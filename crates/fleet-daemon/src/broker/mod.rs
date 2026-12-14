@@ -272,6 +272,11 @@ pub(crate) struct Gates {
     pub(crate) late_snapshot: crate::test_gate::Gate,
     /// A notice delivery, with its entries taken, before the turn is sent.
     pub(crate) send: crate::test_gate::Gate,
+    /// Signals when the broker spawns a peer-mail worker.
+    pub(crate) mail_spawned: crate::test_gate::Gate,
+    pub(crate) mail_taken: crate::test_gate::Gate,
+    pub(crate) mail_exiting: crate::test_gate::Gate<Option<fleet_protocol::error::ErrorCode>>,
+    pub(crate) mail_finished: crate::test_gate::Gate,
     pub(crate) timer_claim: crate::test_gate::Gate,
     pub(crate) timer_wait: crate::test_gate::Gate,
     pub(crate) timer_exited: crate::test_gate::Gate,
@@ -679,6 +684,9 @@ impl SessionHooks for Hooks {
     fn provider_turn_ended(&self, session: SessionId, life: Option<(i64, i64)>) {
         if let Some(inner) = self.0.upgrade() {
             inner.arm_notice(session);
+            if inner.state.lock().mail.contains_key(&session) {
+                inner.spawn_mail(session, true);
+            }
             let check = inner.state.lock().runs.get_mut(&session).and_then(|run| {
                 let proof = run.owned_wait?;
                 let wait = run.background_wait.as_mut()?;

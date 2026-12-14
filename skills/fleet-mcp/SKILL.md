@@ -164,6 +164,8 @@ session may run `fleet mcp-server login <name>` from its shell when the person a
 person still approves in the browser; fleetd audits each call with the session and the
 server. Sign-out and every other person-only action stay the person's, and the HTTP
 endpoint and Remote Control are still refused. Never turn the setting on yourself.
+Claude loads updated managed stdio MCP configuration at its next open. Until then, it keeps the running servers after catalog removal, credential clearing, or a per-session disable.
+Claude skips managed HTTP MCP servers at every open, including after an OAuth token refresh.
 
 Autonomy limits apply to these tools too. An agent may send to, steer, schedule a send for,
 or change the settings or endpoint of another session (`fleet_session_send`,
@@ -207,6 +209,10 @@ Read-only (safe to call freely):
   An agent with `unavailable_reason` cannot start. The field is absent when the daemon
   does not report a problem. A missing `agy` or unsafe Antigravity home affects only that preset.
   An Antigravity agent with endpoint routing reports separate `routed_catalogs`.
+  In `fleet_harnesses`, an ACP agent or endpoint route can include `select_options`.
+  Each option lists its choices and can include a default.
+  Fleet omits `select_options` when the list is empty.
+  Fleet can omit learned route rows or select options near the wire frame limit.
   The built-in Antigravity preset reports `reasoning_effort: true` before Fleet learns
   the model levels. The model rows list levels only after Fleet learns them.
   Call it before choosing `model` / `effort`. Note: by default fleet-run Claude agents
@@ -302,13 +308,36 @@ Create and change things:
   the tool returns an error before any prompt.
   A keyed create requires a verified caller. Only the original caller and request
   can replay a stored result. A session credential alone does not verify the caller.
-- `fleet_session_send` - send a message to an idle, parked or stopped (if it can resume) session; `wait` to get the reply; `attachments` to attach files by absolute path. `if_state` restricts delivery atomically; `steer: true` steers an active turn instead. A send from an agent (and a scheduled send an agent made) is not the user's: it does not reopen a stopped session (`Conflict`; use `fleet_session_resume`) and does not settle the target's open questions or plan.
+
+  The enabled ri preset (`harness: "acp", agent: "ri"`) supports only
+  `permission_mode: "full_access"`. Fleet uses that mode when the field is
+  omitted, subject to the caller's permission floor.
+
+  To enable the ri preset, set `[ri].binary` to the absolute path of the ri
+  executable and restart `fleetd`. Fleet launches the preset from that path and
+  passes endpoint credentials only to the configured executable. ri requires a
+  gateway route for OpenAI Chat endpoints with static headers.
+  The ri preset is experimental. Do not set `[ri].binary` for a routed endpoint yet.
+
+  Setting `[ri].binary` adds ri to the configured ACP agents. If a request
+  omits its agent, Fleet uses `[acp].default_agent`. If `[acp].default_agent`
+  names an unknown agent, `fleetd` warns and ignores it in two cases: no ACP
+  agent is registered and `[ri].binary` is unset, or `[acp].agents` is unset
+  and no custom ACP agent is configured (the Antigravity preset does not count
+  in the second case). In every other case `fleetd` refuses to start.
+  Fleet ignores a default that names the
+  automatically registered Antigravity preset; list Antigravity in `[acp].agents`
+  to make it the default. Without an explicit default, Fleet uses the sole
+  configured agent, excluding the automatically registered Antigravity preset.
+  When adding ri creates multiple choices, name the agent
+  in the request or set `[acp].default_agent` to keep your previous default.
+- `fleet_session_send` - send a message to an idle, parked or stopped (if it can resume) session; `wait` to get the reply; `attachments` to attach files by absolute path. `if_state` restricts delivery atomically. For Claude, Codex, and ACP agents that advertise steering, `steer: true` adds guidance to the running turn. A send from an agent (and a scheduled send an agent made) is not the user's: it does not reopen a stopped session (`Conflict`; use `fleet_session_resume`) and does not settle the target's open questions or plan.
   The first prompt and later sends use the same file checks. Protected stores cannot be attachments or local file references. Linux attachments must be on a supported data filesystem.
   File attachments and local references must not name a multiply linked regular file. An external attachment cannot come from another registered checkout.
   Claude and ACP sessions read the image bytes that Fleet checked.
   A Codex session gets an image by file path, so an image that is swapped after the check can be read.
   Configured credential stores are protected too. A refusal for a protected source does not identify the file or say whether it exists.
-- `fleet_session_steer` - inject guidance into the turn that is running now (Claude, Codex and ACP agents with steering; not the Antigravity preset, whose model guard refuses it: send the message again when the turn ends).
+- `fleet_session_steer` - add guidance to a running turn. Claude and Codex support it. An ACP agent that advertises steering support at initialization takes one steer per running turn. Other ACP agents, and the Antigravity preset, return `Unsupported`. For them, wait with `fleet_session_wait` or interrupt with `fleet_session_interrupt`, then use `fleet_session_send`. The broker can queue eligible peer messages through `fleet_send_message` for delivery after the turn ends.
 - `fleet_schedule_send` - send a message to a session later (`at` or `in_s`); it goes
   through `fleet_session_send`'s path when due. See "Scheduled sends".
 - `fleet_scheduled_sends`, `fleet_scheduled_send` - list scheduled sends (pending, or
@@ -339,6 +368,20 @@ Create and change things:
   choice blocks open, its agent starts on the same conversation with its selected auth. It clears any
   interruption record without sending a continuation. Refused, with the reason, if it cannot resume. `scope:
   tree` also reopens stopped delegates, as parked (lazy).
+  During session start or resume, Fleet can retry a Claude or Codex spawn once
+  if the program file is missing.
+  If the file is still missing after the retry, Codex returns an internal
+  error (`a file needed to start ... was missing`).
+  After its retry, Claude returns an internal error (`failed to launch ...`)
+  if the file is still missing.
+  If Codex cannot find the program before the first spawn, it returns a
+  retryable `unavailable` error without a retry.
+  When a person sends a plain message to an idle Codex session, Fleet checks
+  whether the session's configured program now resolves to another program
+  file. If it does, the session shows one `harness_install_stale` warning per
+  live generation and keeps its process: Fleet does not renew it automatically.
+  To use the current install, call `fleet_session_park`, then send a message or
+  call `fleet_session_resume`. A missing or unreadable program counts as no change.
   A load-only ACP adapter must confirm the saved conversation exists before
   loading it. A refusal leaves the saved binding and prior state in place.
   `next` gives the next step for a guarded model choice. Wait for agent confirmation,
@@ -365,9 +408,14 @@ Create and change things:
   `sessions.usage_limited`. The request checks reach and permission for each row. Shutdown and
   crash resumes wait for the worktree index if the daemon is still loading it. Requests that
   select only usage-limit sessions do not wait for the index. The request returns `resumed`,
-  `continued`, `queued` and `failed` (id and reason). With
-  `continue: true`, shutdown and crash rows resume as before. Each mid-turn shutdown or crash
-  row gets one continuation. The request reopens no usage-limit session and starts no harness.
+  `continued`, `queued` and `failed` (id and reason). With `continue: true`, the request asks
+  Fleet to continue selected sessions that a shutdown or crash interrupted mid-turn.
+
+  During recovery from a daemon shutdown or crash, Fleet opens the harness for an eligible
+  idle Antigravity delegate. Fleet sends no continuation to that idle delegate, regardless
+  of the continuation setting.
+
+  For a usage-limit row with `continue: true`, the request reopens no session and starts no harness.
   Fleet schedules a separate send with fixed continuation text and the same stop guard. The caller
   owns this send. The first send is due now. Each next send is due 10 seconds after the previous
   one. The automatic retry stays unchanged. Fleet reuses a pending send only when the same caller
@@ -375,9 +423,8 @@ Create and change things:
   the fixed continuation text. The first of the automatic retry and separate send to run clears the
   stop. Fleet cancels the other as superseded. `queued` lists these rows. Each send later uses
   normal scheduled-send dispatch with `System` provenance and the idle-or-parked check. With
-  `continue: false`, shutdown and crash rows keep their existing behavior. Fleet clears a
-  usage-limit record and cancels its retry without reopening the session. See the note on usage
-  limits above.
+  `continue: false`, Fleet clears a usage-limit record and cancels its retry without reopening
+  the session. See the note on usage limits above.
 - `fleet_session_fork` - start a new session from a settled session's history, beside
   it in the same worktree; it ends idle, titled `<title> (fork)`. Refused, with the
   reason, mid-turn, with no history yet, or when the harness cannot fork.
@@ -411,8 +458,11 @@ Create and change things:
   on the operation identifier as a turn. Normal sends remain independent. Forks can be refused
   until Fleet persists the history through the original provider lease's close. Update an older
   MCP client if the daemon refuses the request because it cannot decode the receipt. The Antigravity ACP
-  preset requires the agent to advertise `/compact`. Queued compaction fails
-  without sending `/compact` if cancelled prompts outlast their cancel grace.
+  preset requires the agent to advertise `/compact`.
+  `queued: true` means the daemon queued the request. It does not mean
+  the ACP writer queue accepted the prompt. Writer acceptance does not
+  mean that compaction is complete. Queued compaction fails without
+  sending `/compact` if cancelled prompts outlast their cancel grace.
   Retry after those prompts receive their own replies or the agent process
   exits. This also applies after reattach. ACP compaction denies tool
   permissions and questions. It fails if the agent does not reply by the
@@ -521,7 +571,10 @@ one-time allow (Claude, Codex and ACP). Fleet logs daemon-handled allows as
 Questions still go to the person. Claude and Codex cancel requests that have no allow
 option (`permission_auto_cancelled`). For agents other than Antigravity, ACP requests with
 only reject options go to the person (`fleet_session_approve`). For those agents, requests
-that offer only a persistent allow also wait.
+that offer only a persistent allow also wait. While a steer receipt is pending, Fleet
+cancels a permission request in any mode, including `full_access`. Fleet also cancels a
+late permission request from an interrupted turn, and an ambiguous request in the next
+turn while the old prompt stays outstanding.
 Automatic approval belongs to the requesting session: it starts only when that session opens
 or restarts in `full_access`. A lowering, a mode the agent reports below full access, or a
 mode switch that fails or waits turns it off until the next restart, and requests go to the
@@ -655,6 +708,8 @@ task's text) and the new harness reads how much of each kind. The result shows `
 or `{session, cancel_handoff: true}` (alone) drops it. Not with `speed` or
 `permission_mode`. If the new harness does not open, the message is refused and the
 session stays on its harness; the transcript records each handoff (`harness_transition`).
+A handoff into an ACP preset that requires an account proxy is refused with `Unsupported`,
+also with `force`; a `force` from a caller that may not force gets `Unauthorized` first.
 An unresolved source checkpoint can postpone the handoff. The send uses the
 current harness and the session posts a `handoff_checkpoint_pending` notice,
 whether or not it had to reopen. After Fleet confirms the old process exited,
@@ -723,6 +778,7 @@ restart the harness. Explicit `null` records the opt-out even if the route is
 already native. Only the person, as verified by the daemon, can change to an
 endpoint or clear a native choice. An agent within reach can select native sign-in.
 A successful live switch resets usage warnings from the previous endpoint.
+A preset that requires an account proxy refuses every selection, also a stopped session.
 Unsupported harnesses, incompatible APIs, missing profiles and unreadable credentials
 are refused without changing the selection. Requires daemon feature `session.endpoint`.
 Gateway and account-proxy profiles cannot use `env:` with these reserved Codex
@@ -830,15 +886,21 @@ For one-shot start-or-steer delivery use
 `running` and `awaiting_approval` require `steer: true`; this does not answer approvals.
 Without `steer`, busy sends remain `Conflict` with a `fleet_session_steer` hint
 (or `fleet_session_interrupt`/`fleet_session_wait` when the harness cannot steer).
-Claude, Codex and ACP agents with steering can steer (not the Antigravity preset,
-whose model guard refuses a steer). ACP agents without steering return `Unsupported`.
-For Antigravity ACP, a raw `/compact` prompt or steer is refused with
+Claude and Codex support steering.
+For Antigravity ACP, a raw `/compact` prompt is refused with
 `Unsupported` after earlier session, capability, attachment (when present),
 and compaction checks pass. A locally refused prompt sends nothing and does
 not apply a deferred permission-mode restart. Earlier errors keep their
 existing results.
-An ACP agent that steers by prompt sends another prompt within the same fleet turn.
-It accepts up to eight prompts per turn, including the original.
+
+An ACP steer adds input to a running turn. An acceptance receipt confirms
+that the peer accepted the input into that turn. Model processing is a
+separate event. Fleet submits at most one text-only steer per turn to an
+ACP agent that advertises steering.
+Agents that require a named model, such as the Antigravity preset, still refuse steering.
+If Fleet reports unknown delivery,
+avoid resending the same input until you can confirm the peer refused it.
+
 Claude may consume guidance at its next tool boundary or in its next turn. A send with `steer: true` returns
 `status: "accepted"` and the new or steered turn id; `wait` follows that turn.
 If it already has a blocking approval, `wait` returns `awaiting_approval`

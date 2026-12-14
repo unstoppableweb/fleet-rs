@@ -55,7 +55,36 @@ mod patch_shim {
 
     #[test]
     fn patch_shim_fallback_changes_only_process_path() {
+        const FIXTURE: &str = "FLEET_CODEX_SHIM_PATH_FIXTURE";
+        if env::var_os(FIXTURE).is_none() {
+            let output = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "driver::tests::patch_shim::patch_shim_fallback_changes_only_process_path",
+                ])
+                .env_clear()
+                .env(FIXTURE, "1")
+                .env("PATH", "/fixture/bin")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
+        let plan = plan_open(&config(temp.path()), &spec()).unwrap();
+        let paths = process_path(&plan.profile);
+        assert!(paths[0].starts_with(temp.path()) && paths[0].join("apply_patch").is_file());
+        assert_eq!(
+            paths[1..],
+            ["/fixture/bin", "/opt/homebrew/bin", "/usr/local/bin"].map(Path::new),
+            "inherited process PATH must keep the fixed fallback directories"
+        );
+        assert!(!plan.config.0.contains_key(PATH_KEY));
         for policy in [json!({"inherit": "none"}), json!({"exclude": ["PATH"]})] {
             let mut cfg = config(temp.path());
             cfg.extra_thread_config
@@ -111,6 +140,25 @@ mod patch_shim {
         assert_eq!(driver.pool.stats().spawned_total, 2);
         drop((first_lease, same_lease, second_lease));
         driver.pool.shutdown().await;
+    }
+
+    #[test]
+    fn codex_install_check_follows_the_configured_search_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = [temp.path().join("a"), temp.path().join("b")];
+        for dir in &dirs {
+            fs::create_dir(dir).unwrap();
+            fs::copy("/bin/sh", dir.join("codex")).unwrap();
+        }
+        let mut cfg = config(temp.path());
+        cfg.binary = "codex".into();
+        let search = env::join_paths(&dirs).unwrap().into_string().unwrap();
+        let plan = plan_open(&cfg, &session_with_path(&search)).unwrap();
+        let key = plan.profile.with_install_key();
+        assert!(!plan.configured.install_moved(&key));
+        fs::rename(dirs[0].join("codex"), temp.path().join("gone")).unwrap();
+        let moved = plan.configured.install_moved(&key);
+        assert!(moved, "the configured search now finds b/codex");
     }
 
     #[test]

@@ -286,11 +286,18 @@ const READ_ONLY_ACL: [&str; 11] = [
     "only_inherit",
 ];
 
+#[cfg(target_os = "macos")]
+fn acl_command(program: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command.env_clear();
+    command
+}
+
 /// Removes every ACL entry of `path`, inherited ones included (macOS
 /// `chmod -N`), so nothing fleet creates inherits a grant.
 #[cfg(target_os = "macos")]
 fn clear_acl(path: &Path) -> Result<(), String> {
-    let status = std::process::Command::new("/bin/chmod")
+    let status = acl_command("/bin/chmod")
         .arg("-N")
         .arg(path)
         .status()
@@ -306,7 +313,7 @@ fn clear_acl(path: &Path) -> Result<(), String> {
 /// `ls -led`; an unknown permission counts as a change).
 #[cfg(target_os = "macos")]
 fn refuse_write_acl(path: &Path) -> Result<(), String> {
-    let out = std::process::Command::new("/bin/ls")
+    let out = acl_command("/bin/ls")
         .arg("-led")
         .arg(path)
         .output()

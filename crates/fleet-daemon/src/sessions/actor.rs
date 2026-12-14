@@ -125,6 +125,7 @@ use super::pending::{PendingItems, stretched};
 use super::tabs::RowPatch;
 use super::usage::UsageWatch;
 
+const INSTALL_STALE: &str = "This session still uses the previous Codex install. Park the session, then send a message or resume it to use the current install.";
 pub(super) const MODEL_CHOICE_REQUIRED: &str =
     "Choose a model or reasoning effort again before sending a prompt.";
 use super::{EndedTurn, IngestProvider, IngestStatus, TurnSignalTap, clip_model};
@@ -1553,6 +1554,10 @@ pub(super) struct Actor {
     /// (fleet set it again, or the harness withdrew it mid-connection): the
     /// agent is restarted before its next turn when nothing blocks that.
     full_access_restart: bool,
+    /// The harness install changed under this process; said once.
+    install_warned: bool,
+    /// The turn being started is a person's plain send: check the install.
+    install_check: bool,
     /// The harness's own withdrawal (`HarnessEvent::AutomaticWithdrawn`, or
     /// `automatic_withdrawal`) was handled; it is handled once.
     harness_withdrawal_seen: bool,
@@ -1764,6 +1769,8 @@ impl Actor {
             // Granted only to a session opened in full access.
             automatic_withdrawn: !full_access_allowed,
             full_access_restart: false,
+            install_warned: false,
+            install_check: false,
             harness_withdrawal_seen: false,
             approval_mode: None,
             interrupted_turn: None,
@@ -1860,7 +1867,7 @@ impl Actor {
                     None => self.route_notices = None,
                 },
                 event = self.stream.recv() => match event {
-                    Some(event) => self.on_events(event).await,
+                    Some(event) => self.on_events(event, &mut None).await,
                     None => Box::pin(self.on_exited(Some("event stream closed".into()), false)).await,
                 },
                 () = sleep_until_opt(self.model_choice_retry.as_ref().map(|retry| retry.at)) => {
@@ -2774,6 +2781,7 @@ impl Actor {
             return;
         }
         if let Err(error) = super::endpoint::authorize_endpoint_change(
+            &self.env,
             &row,
             command.endpoint,
             command.origin == OpenOrigin::Person,
@@ -3305,7 +3313,7 @@ impl Actor {
             if let Err(error) = self.env.check_harness_launch(&row.harness, origin)
                 && (super::settings::Applied::wanted(&row) != *self.live.settings.lock()
                     || self.live.plugins.desired.load(Ordering::Acquire)
-                        != self.live.plugins.applied.load(Ordering::Acquire)
+                        != self.live.plugins.evaluated.load(Ordering::Acquire)
                     || self.live.process_held_below_floor())
             {
                 return Err(error.into());
@@ -3402,6 +3410,10 @@ impl Actor {
                 debug_assert!(additions.delivery.is_none());
                 additions.delivery = Some(super::hooks::PendingTurnClaim::new(claim, cancel));
             }
+            self.install_check = hands_off
+                && !handoff_pending
+                && !continuation
+                && matches!(provenance, Provenance::Human);
             let started = self
                 .start_turn(
                     turn,
@@ -3427,6 +3439,7 @@ impl Actor {
                         CallError::from(failed)
                     }
                 });
+            self.install_check = false;
             started.map(|()| turn)
         };
         if result.is_err()
@@ -3471,7 +3484,7 @@ impl Actor {
         // Checked before it is queued too, so a caller learns now, not from a
         // skipped compaction later; checked again when it starts.
         self.check_compact_pending(compact.confirm)?;
-        if self.is_busy() {
+        if self.is_busy() || self.native_write_inflight {
             self.compact_instructions(compact.instructions.clone())
                 .await?;
             self.queued_compact = Some(compact);
@@ -3604,6 +3617,7 @@ impl Actor {
     /// A queued compaction may start: the session is idle and not closing.
     fn compact_due(&self) -> bool {
         self.queued_compact.is_some()
+            && !self.native_write_inflight
             && self.closing.is_none()
             && !self.is_busy()
             && self.state == SessionState::Idle
@@ -3845,6 +3859,28 @@ impl Actor {
             )?;
             self.settle_plugins().await?;
             self.settle_settings().await?;
+            // After the reopen decisions: a reopen starts the current install.
+            // A lookup that does not answer in time gives no warning on this send.
+            let handle = Arc::clone(&self.live.handle);
+            let lookup = async move { Ok(handle.install_changed().await) };
+            if std::mem::take(&mut self.install_check)
+                && !self.install_warned
+                && matches!(self.drive(lookup, CALL_TIMEOUT).await, Ok(true))
+            {
+                let notice = Notice {
+                    severity: Severity::Warning,
+                    code: "harness_install_stale".into(),
+                    message: INSTALL_STALE.into(),
+                    limit: None,
+                    compaction: None,
+                };
+                match self.emitter.retain_notice(self.env.store(), notice).await {
+                    Ok(()) => self.install_warned = true,
+                    Err(error) => {
+                        tracing::warn!(session = %self.id, %error, "install warning not kept");
+                    }
+                }
+            }
             Some(hold)
         } else {
             // A compaction applies the current model and effort or is refused.
@@ -4693,6 +4729,9 @@ impl Actor {
             };
             let error = match result {
                 Ok(()) => {
+                    if let Some(claim) = legacy_claim {
+                        claim.commit();
+                    }
                     self.accepted_start = Some((turn, self.held_start.take().is_some()));
                     if matches!(dispatch, Dispatch::Compact { .. }) && self.held_input.is_some() {
                         Box::pin(self.finish_held_input(false, None)).await;
@@ -4705,9 +4744,6 @@ impl Actor {
                             return Err(error);
                         }
                         tracing::warn!(session = %self.id, %turn, ?error, "could not record ownership verdict for an accepted scheduled turn");
-                    }
-                    if let Some(claim) = legacy_claim {
-                        claim.commit();
                     }
                     if self.has_turn(turn) {
                         let cleared = self.accept_turn(turn, restart_continuation);
@@ -4746,6 +4782,11 @@ impl Actor {
                 _ if held && !held_acp => StartOutcome::Refused,
                 _ => StartOutcome::Ambiguous,
             };
+            if outcome == StartOutcome::Ambiguous
+                && let Some(claim) = legacy_claim.take()
+            {
+                claim.restore_after_unknown_dispatch();
+            }
             let held_unknown = held_acp && outcome == StartOutcome::Ambiguous;
             let uncharged_unknown = (!held || held_unknown)
                 && pending
@@ -4951,7 +4992,7 @@ impl Actor {
         const MANAGED_RESTART: &str =
             "Restart the Claude session to apply this managed MCP selection.";
         let desired = self.live.plugins.desired.load(Ordering::Acquire);
-        if desired == self.live.plugins.applied.load(Ordering::Acquire) {
+        if desired == self.live.plugins.evaluated.load(Ordering::Acquire) {
             return Ok(());
         }
         let prepared =
@@ -5928,6 +5969,7 @@ impl Actor {
             .as_ref()
             .map(|active| active.id)
             .or_else(|| self.pending_turn.as_ref().map(|(turn, _)| *turn));
+        let acp = self.live.row.lock().harness.kind == HarnessKind::Acp;
         let usage_stop = self
             .live
             .row
@@ -5971,29 +6013,56 @@ impl Actor {
                 self.expect_echo(turn, &mut input, provenance, EchoKind::Steer);
             }
             let was_inflight = std::mem::replace(&mut self.native_write_inflight, true);
+            let now = Instant::now();
+            let mut proof = acp.then_some(echo);
+            let call = async move { handle.steer_checked(input, epoch).await };
             let steered = self
-                .drive(
-                    async move { handle.steer_checked(input, epoch).await },
-                    CALL_TIMEOUT,
-                )
+                .drive_until(call, Some(now + CALL_TIMEOUT), &mut proof)
                 .await;
+            if acp && steered.is_ok() {
+                let deadline = now + HANDLE_CALL_BUDGET;
+                while proof.is_some() && !self.finished && Instant::now() < deadline {
+                    let Ok(Some(event)) =
+                        tokio::time::timeout_at(deadline, self.stream.recv()).await
+                    else {
+                        break;
+                    };
+                    self.on_events(event, &mut proof).await;
+                }
+                if proof.is_some() {
+                    self.fail_history_write_for(turn).await;
+                } else if !self.finished {
+                    self.flush_items().await;
+                }
+            }
             self.native_write_inflight = was_inflight;
-            if steered.is_err() {
+            let refused = matches!(
+                steered,
+                Err(HarnessError::Busy
+                    | HarnessError::Unsupported(_)
+                    | HarnessError::NotDispatched(_)
+                    | HarnessError::Auth(_)
+                    | HarnessError::Unavailable(_)
+                    | HarnessError::LaunchCancelled)
+            );
+            let unknown = acp
+                && matches!(
+                    steered,
+                    Err(HarnessError::Timeout(_) | HarnessError::Protocol(_))
+                );
+            if steered.is_err() && !unknown {
                 self.forget_echo(echo);
             }
-            if steered
-                .as_ref()
-                .is_err_and(|error| !matches!(error, HarnessError::AuthorityChanged))
+            let ended = turn.filter(|turn| !self.has_turn(*turn));
+            if !matches!(steered, Err(HarnessError::AuthorityChanged))
+                && (steered.is_err() && !(acp && refused) || !acp && ended.is_some())
             {
+                if ended.is_some() {
+                    self.history_quiet = None;
+                }
                 self.fail_history();
             }
-            if let Some(turn) = turn
-                && !self.has_turn(turn)
-            {
-                if !matches!(steered, Err(HarnessError::AuthorityChanged)) {
-                    self.history_quiet = None;
-                    self.fail_history();
-                }
+            if let Some(turn) = ended {
                 self.settle_history(turn).await;
             }
             match steered {
@@ -6004,16 +6073,7 @@ impl Actor {
                 Err(HarnessError::AuthorityChanged) => {
                     return Err(authority_unsettled().not_sent().into());
                 }
-                Err(
-                    error @ (HarnessError::Busy
-                    | HarnessError::Unsupported(_)
-                    | HarnessError::NotDispatched(_)
-                    | HarnessError::Auth(_)
-                    | HarnessError::Unavailable(_)
-                    | HarnessError::LaunchCancelled),
-                ) => {
-                    return Err(ServiceError::from(error).not_sent().into());
-                }
+                Err(error) if refused => return Err(ServiceError::from(error).not_sent().into()),
                 Err(error) => return Err(error.into()),
             }
         }
@@ -7370,7 +7430,7 @@ impl Actor {
         while self.is_busy() && !self.finished {
             tokio::select! {
                 event = self.stream.recv() => match event {
-                    Some(event) => self.on_events(event).await,
+                    Some(event) => self.on_events(event, &mut None).await,
                     None => break,
                 },
                 () = tokio::time::sleep_until(give_up) => {
@@ -7390,7 +7450,8 @@ impl Actor {
         fut: impl Future<Output = Result<T, HarnessError>>,
         limit: Duration,
     ) -> Result<T, HarnessError> {
-        self.drive_until(fut, Some(Instant::now() + limit)).await
+        self.drive_until(fut, Some(Instant::now() + limit), &mut None)
+            .await
     }
 
     async fn drive_approval<T>(
@@ -7414,7 +7475,7 @@ impl Actor {
             .or_else(|| self.pending_turn.as_ref().map(|(turn, _)| *turn));
         let _history = self.env.source_uses.invalidate(self.id).await;
         let was_inflight = std::mem::replace(&mut self.native_write_inflight, true);
-        let result = self.drive_until(fut, deadline).await;
+        let result = self.drive_until(fut, deadline, &mut None).await;
         self.native_write_inflight = was_inflight;
         if matches!(
             &result,
@@ -7435,6 +7496,7 @@ impl Actor {
         &mut self,
         fut: impl Future<Output = Result<T, HarnessError>>,
         deadline: Option<Instant>,
+        proof: &mut Option<ItemId>,
     ) -> Result<T, HarnessError> {
         let mut fut = std::pin::pin!(fut);
         let mut timeout = std::pin::pin!(sleep_until_opt(deadline));
@@ -7449,7 +7511,7 @@ impl Actor {
                     return Err(HarnessError::Timeout("harness did not answer in time"));
                 }
                 Some(event) = self.stream.recv(), if !self.finished => {
-                    self.on_events(event).await;
+                    self.on_events(event, proof).await;
                 }
                 () = sleep_until_opt(self.pending.deadline()) => self.flush_items_timed().await,
             }
@@ -7507,8 +7569,13 @@ impl Actor {
         ))
     }
 
-    /// Handles `first` plus whatever else is already queued (one batch).
-    async fn on_events(&mut self, first: HarnessEvent) {
+    /// Handles one event while a steer waits for proof, otherwise a batch.
+    async fn on_events(&mut self, first: HarnessEvent, proof: &mut Option<ItemId>) {
+        let waiting_for_proof = proof.is_some();
+        if matches!(&first, HarnessEvent::InputSettled { echo, item: Some(_) } if *proof == Some(*echo))
+        {
+            *proof = None;
+        }
         if let HarnessEvent::ToolApprovalDisplay(item) = first {
             self.on_tool_approval_display(item);
             return;
@@ -7520,6 +7587,9 @@ impl Actor {
             return;
         }
         self.stamp_activity();
+        if waiting_for_proof {
+            return;
+        }
         let mut more = Vec::new();
         if self.stream.drain_into(&mut more, EVENT_BATCH - 1) == 0 {
             return;
@@ -11317,6 +11387,10 @@ impl Actor {
             }
             row.clone()
         };
+        #[cfg(test)]
+        if self.state == SessionState::Starting && new == SessionState::Idle {
+            self.env.starting_gate.pause(self.id).await;
+        }
         let previous = std::mem::replace(&mut self.state, new.clone());
         self.sync_phase();
         if matches!(

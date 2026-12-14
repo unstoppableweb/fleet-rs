@@ -96,6 +96,27 @@ pub enum UsageReporting {
     Cumulative,
 }
 
+/// A non-reserved select option advertised by an ACP agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectOptionInfo {
+    /// ACP option ID.
+    pub id: String,
+    /// Label for pickers.
+    pub name: String,
+    /// Choices advertised for this route.
+    pub values: Vec<SelectValueInfo>,
+    /// The default from a fresh session, if it appears in `values`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<String>,
+}
+
+/// One advertised choice, with its exact ACP value ID and display name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectValueInfo {
+    pub id: String,
+    pub name: String,
+}
+
 /// One model a harness can run, for pickers (`list_harnesses`).
 ///
 /// The list is advisory: a harness also accepts model ids it does not list

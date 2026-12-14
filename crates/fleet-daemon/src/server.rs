@@ -52,26 +52,28 @@
 //! graceful shutdown) once there have been no connections, no in-flight
 //! requests and no live or starting sessions for that long.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod conn;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod files;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod handshake;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod idle;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod peer;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod sub;
-#[cfg(unix)]
+#[cfg(windows)]
+pub(crate) mod win_pipe;
+#[cfg(any(unix, windows))]
 mod writer;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -80,13 +82,29 @@ use fleet_core::Timestamp;
 use fleet_protocol::ProtocolRange;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use tokio_util::task::TaskTracker;
 
 use crate::kernel::Kernel;
 
+#[cfg(any(unix, windows))]
+use crate::server::files::FilesGuard;
 #[cfg(unix)]
-use {crate::server::files::FilesGuard, tokio::net::UnixListener};
+use tokio::net::UnixListener;
+
+#[cfg(unix)]
+pub(super) type Stream = tokio::net::UnixStream;
+#[cfg(unix)]
+pub(super) type StreamReadHalf = tokio::net::unix::OwnedReadHalf;
+#[cfg(unix)]
+pub(super) type StreamWriteHalf = tokio::net::unix::OwnedWriteHalf;
+
+#[cfg(windows)]
+pub(super) type Stream = tokio::net::windows::named_pipe::NamedPipeServer;
+#[cfg(windows)]
+pub(super) type StreamReadHalf = tokio::io::ReadHalf<Stream>;
+#[cfg(windows)]
+pub(super) type StreamWriteHalf = tokio::io::WriteHalf<Stream>;
 
 /// Tunables for the server. [`Default`] is what `fleetd` uses.
 #[derive(Debug, Clone)]
@@ -165,11 +183,11 @@ pub enum ServerError {
         source: std::io::Error,
     },
     /// This platform has no transport yet.
-    #[error("the fleetd server is only implemented for Unix platforms")]
+    #[error("the fleetd server is not implemented for this platform")]
     Unsupported,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl ServerError {
     pub(crate) fn io(context: &'static str, path: &Path, source: std::io::Error) -> Self {
         Self::Io {
@@ -203,14 +221,14 @@ pub struct Discovery {
 }
 
 /// A fresh 256-bit secret as 64 lowercase hex characters (auth tokens).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[must_use]
 pub fn new_token() -> String {
     files::new_token()
 }
 
 /// A fresh 256-bit secret as 64 lowercase hex characters (auth tokens).
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 #[must_use]
 pub fn new_token() -> String {
     use rand::RngExt as _;
@@ -231,7 +249,7 @@ pub fn new_token() -> String {
 /// # Errors
 ///
 /// The file could not be written.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     files::write_atomic(path, bytes, 0o600)
 }
@@ -241,13 +259,13 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
 /// # Errors
 ///
 /// Always returns [`ServerError::Unsupported`] on non-Unix platforms.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn write_private_file(_path: &Path, _bytes: &[u8]) -> Result<()> {
     Err(ServerError::Unsupported)
 }
 
 /// Daemon-wide connection gauges and counters.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Debug, Default)]
 pub(crate) struct Metrics {
     /// Open connections (including ones still handshaking).
@@ -261,7 +279,7 @@ pub(crate) struct Metrics {
 }
 
 /// State shared by every connection task.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) struct Shared {
     pub(crate) kernel: Arc<Kernel>,
     pub(crate) opts: ServerOptions,
@@ -313,7 +331,7 @@ pub fn held_input_test_socket(
     Ok(client)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl fmt::Debug for Shared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Shared")
@@ -324,11 +342,11 @@ impl fmt::Debug for Shared {
 }
 
 /// Keeps the connection gauge accurate for the lifetime of a connection.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Debug)]
 pub(crate) struct ConnGuard(Arc<Metrics>);
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl ConnGuard {
     fn new(metrics: &Arc<Metrics>) -> Self {
         metrics.connections.fetch_add(1, Ordering::Relaxed);
@@ -337,7 +355,7 @@ impl ConnGuard {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for ConnGuard {
     fn drop(&mut self) {
         self.0.connections.fetch_sub(1, Ordering::Relaxed);
@@ -354,13 +372,13 @@ impl Drop for ConnGuard {
 /// a running daemon's children, then hands it to [`Server::bind_locked`].
 #[derive(Debug)]
 pub struct InstanceLock {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     _file: std::fs::File,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     starting: Option<PathBuf>,
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl InstanceLock {
     /// Not implemented on this platform.
     #[expect(
@@ -373,7 +391,7 @@ impl InstanceLock {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl InstanceLock {
     /// Creates the run directory (mode 0700), takes the lock, and verifies
     /// that nothing live is listening on the socket.
@@ -385,7 +403,11 @@ impl InstanceLock {
     pub async fn acquire(paths: &crate::config::Paths) -> Result<Self> {
         files::ensure_run_dir(&paths.run_dir)?;
         let file = files::acquire_lock(&paths.run_dir, &paths.socket).await?;
-        if paths.socket.exists() && files::socket_is_live(&paths.socket).await {
+        #[cfg(unix)]
+        let live = paths.socket.exists() && files::socket_is_live(&paths.socket).await;
+        #[cfg(windows)]
+        let live = files::socket_is_live(&paths.socket).await?;
+        if live {
             // E.g. an older daemon that predates the lock file.
             return Err(ServerError::AlreadyRunning {
                 socket: paths.socket.clone(),
@@ -393,7 +415,16 @@ impl InstanceLock {
         }
         let starting = paths.run_dir.join("starting.json");
         let status = format!("{{\"pid\":{},\"state\":\"starting\"}}", std::process::id());
-        let starting = match files::write_atomic(&starting, status.as_bytes(), 0o600) {
+        #[cfg(unix)]
+        let res = files::write_atomic(&starting, status.as_bytes(), 0o600);
+        #[cfg(windows)]
+        let res = {
+            let p = starting.clone();
+            tokio::task::spawn_blocking(move || files::write_atomic(&p, status.as_bytes(), 0o600))
+                .await
+                .map_err(|e| ServerError::io("write file", &starting, std::io::Error::other(e)))?
+        };
+        let starting = match res {
             Ok(()) => Some(starting),
             Err(error) => {
                 tracing::warn!(%error, "could not publish advisory startup status");
@@ -407,7 +438,7 @@ impl InstanceLock {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl InstanceLock {
     fn startup_complete(&self) {
         let Some(starting) = &self.starting else {
@@ -421,7 +452,7 @@ impl InstanceLock {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for InstanceLock {
     fn drop(&mut self) {
         // Still holding the instance lock: a successor cannot publish its
@@ -433,28 +464,33 @@ impl Drop for InstanceLock {
 /// The bound, not-yet-running server.
 #[derive(Debug)]
 pub struct Server {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     inner: UnixServer,
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     _unsupported: (),
 }
 
 #[cfg(unix)]
+type Listener = UnixListener;
+#[cfg(windows)]
+type Listener = win_pipe::WinPipeListener;
+
+#[cfg(any(unix, windows))]
 #[derive(Debug)]
 struct UnixServer {
     shared: Arc<Shared>,
-    listener: UnixListener,
-    /// Removes the socket/discovery files and releases the lock on drop.
+    listener: Listener,
+    /// Removes the socket (Unix) and discovery files and releases the lock on drop.
     files: FilesGuard,
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl Server {
     /// Not implemented on this platform.
     #[expect(
         clippy::unused_async,
         clippy::unused_async_trait_impl,
-        reason = "matches the Unix async signature while non-Unix transport is unimplemented"
+        reason = "matches the async signature while transport is unimplemented"
     )]
     pub async fn bind(_kernel: Arc<Kernel>, _opts: ServerOptions) -> Result<Self> {
         Err(ServerError::Unsupported)
@@ -479,7 +515,7 @@ impl Server {
     #[expect(
         clippy::unused_async,
         clippy::unused_async_trait_impl,
-        reason = "matches the Unix async signature while non-Unix transport is unimplemented"
+        reason = "matches the async signature while transport is unimplemented"
     )]
     pub async fn run(self) -> Result<()> {
         Err(ServerError::Unsupported)
@@ -489,7 +525,7 @@ impl Server {
     #[expect(
         clippy::unused_async,
         clippy::unused_async_trait_impl,
-        reason = "matches the Unix async signature while non-Unix transport is unimplemented"
+        reason = "matches the async signature while transport is unimplemented"
     )]
     pub async fn run_with_pre_shutdown(
         self,
@@ -499,7 +535,7 @@ impl Server {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Server {
     /// Takes the [`InstanceLock`] and binds; see [`Server::bind_locked`].
     pub async fn bind(kernel: Arc<Kernel>, opts: ServerOptions) -> Result<Self> {
@@ -507,7 +543,7 @@ impl Server {
         Self::bind_locked(kernel, opts, lock)
     }
 
-    /// Replaces any stale socket and binds, publishing the token and
+    /// Replaces any stale socket (Unix) and binds, publishing the token and
     /// discovery file.
     ///
     /// Order matters: the lock (and liveness probe) come first, so a second
@@ -520,6 +556,7 @@ impl Server {
         lock: InstanceLock,
     ) -> Result<Self> {
         let paths = Arc::clone(&kernel.deps.paths);
+        #[cfg(unix)]
         if paths.socket.exists() {
             // We hold the lock and the probe found nobody listening.
             tracing::info!(socket = %paths.socket.display(), "removing stale socket");
@@ -529,8 +566,12 @@ impl Server {
         let token = files::new_token();
         files::write_atomic(&paths.token, token.as_bytes(), 0o600)?;
 
+        #[cfg(unix)]
         let listener = UnixListener::bind(&paths.socket)
             .map_err(|e| ServerError::io("bind socket", &paths.socket, e))?;
+        #[cfg(windows)]
+        let listener = win_pipe::WinPipeListener::bind(paths.socket.clone())
+            .map_err(|e| ServerError::io("bind named pipe", &paths.socket, e))?;
         // From here on the guard removes the socket if anything below fails.
         let files = FilesGuard {
             socket: paths.socket.clone(),
@@ -538,6 +579,7 @@ impl Server {
             mcp_token: paths.mcp_token.clone(),
             lock,
         };
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o600))
@@ -645,7 +687,7 @@ impl Server {
     ) -> Result<()> {
         let UnixServer {
             shared,
-            listener,
+            mut listener,
             files,
         } = self.inner;
         // If this future is dropped, connections must still wind down.
@@ -678,8 +720,8 @@ impl Server {
                         break;
                     }
                 }
-                accepted = listener.accept() => match accepted {
-                    Ok((stream, _addr)) => accept(&shared, stream),
+                accepted = accept_next(&mut listener) => match accepted {
+                    Ok(stream) => accept(&shared, stream),
                     Err(error) => {
                         // EMFILE and friends: back off instead of spinning.
                         tracing::error!(%error, "accept failed");
@@ -702,6 +744,7 @@ impl Server {
         }
         // Stop accepting and make the socket unreachable first.
         drop(listener);
+        #[cfg(unix)]
         if let Err(error) = std::fs::remove_file(&files.socket) {
             tracing::debug!(%error, "socket already gone");
         }
@@ -744,7 +787,17 @@ impl Server {
 }
 
 #[cfg(unix)]
-fn accept(shared: &Arc<Shared>, stream: tokio::net::UnixStream) {
+async fn accept_next(listener: &mut Listener) -> std::io::Result<Stream> {
+    listener.accept().await.map(|(stream, _addr)| stream)
+}
+
+#[cfg(windows)]
+async fn accept_next(listener: &mut Listener) -> std::io::Result<Stream> {
+    listener.accept().await
+}
+
+#[cfg(any(unix, windows))]
+fn accept(shared: &Arc<Shared>, stream: Stream) {
     if shared.metrics.connections.load(Ordering::Relaxed)
         >= u64::try_from(shared.opts.max_connections).unwrap_or(u64::MAX)
     {

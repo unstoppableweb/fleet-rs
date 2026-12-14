@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
 use tokio::io::AsyncReadExt;
-use tokio::process::{ChildStderr, Command};
+use tokio::process::ChildStderr;
+#[cfg(any(not(windows), test))]
+use tokio::process::Command;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
@@ -53,6 +55,7 @@ fn retry_busy<T>(
     spawn()
 }
 
+#[cfg(any(not(windows), test))]
 fn start_with_retry<T, U>(
     cmd: &mut Command,
     removals: Option<&RwLock<BTreeSet<String>>>,
@@ -60,7 +63,7 @@ fn start_with_retry<T, U>(
     mut start: impl FnMut(&mut Command) -> io::Result<T>,
     mut register: impl FnMut(T) -> io::Result<U>,
     backoff: impl FnMut(Duration),
-) -> io::Result<(U, usize)> {
+) -> Result<(U, usize)> {
     retry_busy(
         || {
             let names = removals.map(RwLock::read);
@@ -75,10 +78,46 @@ fn start_with_retry<T, U>(
             let child = start(cmd)?;
             let generation = names.as_ref().map_or(0, |names| names.len());
             drop(names);
-            register(child).map(|registered| (registered, generation))
+            Ok(register(child).map(|registered| (registered, generation)))
         },
         backoff,
     )
+    .map_err(|source| ProcError::Spawn {
+        program: cmd.as_std().get_program().to_string_lossy().into_owned(),
+        source,
+    })?
+    .map_err(|source| ProcError::Io {
+        context: "could not register the child process",
+        source,
+    })
+}
+
+#[cfg(windows)]
+fn start_windows_with_retry(
+    spec: &SpawnSpec,
+    removals: Option<&RwLock<BTreeSet<String>>>,
+    protected_env: &[&str],
+    outer_job: Option<std::os::windows::io::BorrowedHandle<'_>>,
+    backoff: impl FnMut(Duration),
+) -> Result<(reaper::Spawned, usize)> {
+    retry_busy(
+        || {
+            let names = removals.map(RwLock::read);
+            let child = crate::win_job::start(spec, names.as_deref(), protected_env, outer_job)?;
+            let generation = names.as_ref().map_or(0, |names| names.len());
+            drop(names);
+            Ok(crate::win_job::register(child).map(|registered| (registered, generation)))
+        },
+        backoff,
+    )
+    .map_err(|source| ProcError::Spawn {
+        program: spec.program.to_string_lossy().into_owned(),
+        source,
+    })?
+    .map_err(|source| ProcError::Io {
+        context: "could not register the child process",
+        source,
+    })
 }
 
 /// Default per-child stderr ring capacity.
@@ -92,6 +131,7 @@ pub const DEFAULT_STDERR_TAIL_BYTES: usize = 16 * 1024;
 /// flight (grandchildren may hold the pipe open forever).
 const POST_EXIT_DRAIN: Duration = Duration::from_millis(250);
 const READ_BUF: usize = 4096;
+const EMERGENCY_ADMISSION_WAIT: Duration = Duration::from_millis(50);
 
 /// Supervisor configuration.
 #[derive(Debug, Clone)]
@@ -147,9 +187,14 @@ pub struct ShutdownAllReport {
 #[derive(Debug)]
 struct Inner {
     config: SupervisorConfig,
+    #[cfg(windows)]
+    outer_job: Option<Arc<std::os::windows::io::OwnedHandle>>,
     children: Mutex<HashMap<u64, Arc<ChildShared>>>,
     spawned_total: AtomicU64,
     closing: AtomicBool,
+    admission: RwLock<()>,
+    #[cfg(all(test, unix))]
+    test_admission: Mutex<Option<crate::tests::SpawnAdmission>>,
 }
 
 /// Spawns and tracks child processes. Cheap to clone; share one per daemon.
@@ -179,11 +224,49 @@ impl Supervisor {
         Self {
             inner: Arc::new(Inner {
                 config,
+                #[cfg(windows)]
+                outer_job: None,
                 children: Mutex::new(HashMap::new()),
                 spawned_total: AtomicU64::new(0),
                 closing: AtomicBool::new(false),
+                admission: RwLock::new(()),
+                #[cfg(all(test, unix))]
+                test_admission: Mutex::new(None),
             }),
         }
+    }
+
+    /// A supervisor with explicit configuration and an outer Windows Job
+    /// Object assigned to every spawned child while suspended
+    /// (`CREATE_SUSPENDED` + `AssignProcessToJobObject` + resume).
+    #[cfg(windows)]
+    #[must_use]
+    pub fn with_outer_job(
+        config: SupervisorConfig,
+        outer_job: Arc<std::os::windows::io::OwnedHandle>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                config,
+                outer_job: Some(outer_job),
+                children: Mutex::new(HashMap::new()),
+                spawned_total: AtomicU64::new(0),
+                closing: AtomicBool::new(false),
+                admission: RwLock::new(()),
+            }),
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_test_admission(&self, admission: crate::tests::SpawnAdmission) {
+        *self.inner.test_admission.lock() = Some(admission);
+    }
+
+    /// The configured outer Windows Job Object handle, if any.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn outer_job(&self) -> Option<&Arc<std::os::windows::io::OwnedHandle>> {
+        self.inner.outer_job.as_ref()
     }
 
     /// Children spawned and not yet reaped.
@@ -258,21 +341,23 @@ impl Supervisor {
             source,
         })?;
 
-        let mut cmd = tokio::process::Command::new(&spec.program);
-        cmd.args(&spec.args)
-            .stdin(spec.stdin)
-            .stdout(spec.stdout)
-            .stderr(spec.stderr)
-            .kill_on_drop(true);
-        if let Some(cwd) = &spec.cwd {
-            cmd.current_dir(cwd);
-        }
-        spec.env.apply(&mut cmd);
-        #[cfg(unix)]
-        configure_unix_spawn(&mut cmd);
-        #[cfg(windows)]
-        cmd.creation_flags(0x0000_0200); // CREATE_NEW_PROCESS_GROUP
+        #[cfg(all(test, unix))]
+        let mut test_admission = self.inner.test_admission.lock().take();
+        #[cfg(all(test, unix))]
+        let test_start = test_admission
+            .take_if(|test| test.point == crate::tests::SpawnPause::BeforeStart)
+            .map(crate::tests::SpawnAdmission::pause);
 
+        let admission = self.inner.admission.read();
+        if self.inner.closing.load(Ordering::Acquire) {
+            return Err(ProcError::ShuttingDown);
+        }
+        #[cfg(all(test, unix))]
+        if test_start.is_some() {
+            return Err(ProcError::Unsupported("test process start"));
+        }
+
+        #[cfg(not(windows))]
         let (
             reaper::Spawned {
                 pid,
@@ -283,18 +368,55 @@ impl Supervisor {
                 stderr,
             },
             removal_generation,
-        ) = start_with_retry(
-            &mut cmd,
-            removals,
-            protected_env,
-            reaper::start,
-            |child| reaper::register(child, self.inner.config.reaper),
-            std::thread::sleep,
-        )
-        .map_err(|source| ProcError::Spawn {
-            program: spec.program.to_string_lossy().into_owned(),
-            source,
-        })?;
+        ) = 'start: {
+            #[cfg(all(test, unix))]
+            if test_admission.is_some() {
+                break 'start (reaper::spawn_fixture(), 0);
+            }
+            let mut cmd = tokio::process::Command::new(&spec.program);
+            cmd.args(&spec.args)
+                .stdin(spec.stdin)
+                .stdout(spec.stdout)
+                .stderr(spec.stderr)
+                .kill_on_drop(true);
+            if let Some(cwd) = &spec.cwd {
+                cmd.current_dir(cwd);
+            }
+            spec.env.apply(&mut cmd);
+            #[cfg(unix)]
+            configure_unix_spawn(&mut cmd);
+
+            break 'start start_with_retry(
+                &mut cmd,
+                removals,
+                protected_env,
+                reaper::start,
+                |child| reaper::register(child, self.inner.config.reaper),
+                std::thread::sleep,
+            )?;
+        };
+        #[cfg(windows)]
+        let (
+            reaper::Spawned {
+                pid,
+                gate,
+                leader,
+                stdin,
+                stdout,
+                stderr,
+            },
+            removal_generation,
+        ) = {
+            use std::os::windows::io::AsHandle;
+            let outer_job = self.inner.outer_job.as_deref().map(AsHandle::as_handle);
+            start_windows_with_retry(
+                &spec,
+                removals,
+                protected_env,
+                outer_job,
+                std::thread::sleep,
+            )?
+        };
         // We asked for a fresh group with the child as leader.
         let pgid = pid;
         let label: Arc<str> = Arc::from(spec.resolved_label());
@@ -324,27 +446,44 @@ impl Supervisor {
 
         // Register before the reaper can possibly finish, so removal can
         // never precede insertion.
-        self.inner.children.lock().insert(id, Arc::clone(&shared));
-        if let Some(orphans) = &self.inner.config.orphans {
-            orphans.record(
-                OrphanRecord::for_pid(pid, pgid, label.to_string())
-                    .with_program(spec.program.to_string_lossy()),
-            );
+        let mut deregister = Deregister {
+            inner: Arc::clone(&self.inner),
+            id,
+            pid,
+            orphan_token: None,
+        };
+        {
+            #[cfg(all(test, unix))]
+            if let Some(test) =
+                test_admission.take_if(|test| test.point == crate::tests::SpawnPause::Registration)
+            {
+                test.pause();
+            }
+            &self.inner.children
         }
-        tracing::debug!(%label, pid, "spawned child");
-
-        runtime.spawn(run_child(
-            leader,
-            stderr,
-            buf,
-            tx,
-            Deregister {
-                inner: Arc::clone(&self.inner),
-                id,
-                pid,
-            },
-            label,
-        ));
+        .lock()
+        .insert(id, Arc::clone(&shared));
+        drop(admission);
+        if self.inner.closing.load(Ordering::Acquire)
+            && let Err(error) = shared.kill_tree()
+        {
+            tracing::warn!(pgid, %error, "could not kill process group");
+        }
+        deregister.orphan_token = self.inner.config.orphans.as_ref().and_then(|orphans| {
+            #[cfg(all(test, unix))]
+            if let Some(test) =
+                test_admission.take_if(|test| test.point == crate::tests::SpawnPause::OrphanRecord)
+            {
+                test.pause();
+            }
+            shared.gate.while_open(|| {
+                let record = OrphanRecord::for_pid(pid, pgid, label.to_string())
+                    .with_program(spec.program.to_string_lossy());
+                orphans.record_tracked(record)
+            })
+        });
+        runtime.spawn(run_child(leader, stderr, buf, tx, deregister, label));
+        tracing::debug!(label = %shared.label, pid, "spawned child");
         Ok(Child {
             shared,
             stdout,
@@ -352,6 +491,21 @@ impl Supervisor {
         })
     }
 
+    fn close_and_snapshot(&self) -> Vec<Arc<ChildShared>> {
+        self.inner.closing.store(true, Ordering::Release);
+        drop(self.inner.admission.write());
+        self.snapshot()
+    }
+
+    fn snapshot(&self) -> Vec<Arc<ChildShared>> {
+        self.inner.children.lock().values().cloned().collect()
+    }
+
+    /// Close admission and wait up to 50 ms for admitted launches.
+    /// New spawns fail at once with `ShuttingDown`.
+    /// Kill the process groups in the snapshot and return the number signalled.
+    /// A late registration kills its own tree.
+    /// Graceful stop waits for admitted launches. Emergency stop waits up to 50 ms for them.
     /// Emergency stop: SIGKILL the process group of every live child, right
     /// now, synchronously (no ladder, no awaiting, no allocation beyond a
     /// small list). For a daemon that must exit immediately (second signal)
@@ -360,7 +514,8 @@ impl Supervisor {
     /// meanwhile is skipped by its gate.
     pub fn kill_all_now(&self) -> usize {
         self.inner.closing.store(true, Ordering::Release);
-        let victims: Vec<Arc<ChildShared>> = self.inner.children.lock().values().cloned().collect();
+        drop(self.inner.admission.try_write_for(EMERGENCY_ADMISSION_WAIT));
+        let victims = self.snapshot();
         let mut signalled = 0;
         for victim in victims {
             match victim.kill_tree() {
@@ -380,8 +535,7 @@ impl Supervisor {
     /// Stdin pipes the caller took via [`Child::take_stdin`] cannot be closed
     /// from here; those children are stopped by SIGTERM/SIGKILL.
     pub async fn shutdown_all(&self, ladder: ShutdownLadder) -> ShutdownAllReport {
-        self.inner.closing.store(true, Ordering::Release);
-        let victims: Vec<Arc<ChildShared>> = self.inner.children.lock().values().cloned().collect();
+        let victims = self.close_and_snapshot();
         let mut report = ShutdownAllReport {
             total: victims.len(),
             ..ShutdownAllReport::default()
@@ -422,13 +576,14 @@ struct Deregister {
     inner: Arc<Inner>,
     id: u64,
     pid: u32,
+    orphan_token: Option<u64>,
 }
 
 impl Drop for Deregister {
     fn drop(&mut self) {
         self.inner.children.lock().remove(&self.id);
-        if let Some(orphans) = &self.inner.config.orphans {
-            orphans.remove(self.pid);
+        if let (Some(orphans), Some(token)) = (&self.inner.config.orphans, self.orphan_token) {
+            orphans.remove_tracked(self.pid, token);
         }
     }
 }
@@ -552,6 +707,110 @@ mod spawn_tests {
     use std::mem::MaybeUninit;
     use std::process::Command;
     use std::ptr;
+    use std::time::Duration;
+
+    use crate::tests::{SpawnPause, pause_spawn};
+
+    #[tokio::test]
+    async fn stop_snapshot_includes_an_admitted_child() {
+        let supervisor = super::Supervisor::new();
+        let (resume, spawn) = pause_spawn(&supervisor, SpawnPause::Registration).await;
+        let snapshot = tokio::task::spawn_blocking(move || {
+            let ready = supervisor.inner.admission.try_write().is_some();
+            let before_resume = ready.then(|| supervisor.close_and_snapshot());
+            resume.send(()).unwrap();
+            before_resume.unwrap_or_else(|| supervisor.close_and_snapshot())
+        })
+        .await
+        .unwrap();
+        let child = spawn.await.unwrap().unwrap();
+        assert_eq!(snapshot.len(), 1, "expected one admitted child");
+        assert_eq!(snapshot[0].pid, child.pid());
+    }
+
+    #[tokio::test]
+    async fn stop_snapshot_proceeds_during_orphan_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let orphans = crate::OrphanRegistry::in_run_dir(dir.path()).unwrap();
+        let supervisor = super::Supervisor::with_config(crate::SupervisorConfig {
+            orphans: Some(orphans),
+            ..crate::SupervisorConfig::default()
+        });
+        let (resume, spawn) = pause_spawn(&supervisor, SpawnPause::OrphanRecord).await;
+        let ready = supervisor.inner.admission.try_write().is_some();
+        let snapshot = ready.then(|| supervisor.close_and_snapshot());
+        resume.send(()).unwrap();
+        let child = spawn.await.unwrap().unwrap();
+        let snapshot = snapshot.expect("expected stop snapshot during orphan recording");
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].pid, child.pid());
+    }
+
+    #[tokio::test]
+    async fn closed_child_preserves_current_orphan_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let orphans = crate::OrphanRegistry::in_run_dir(dir.path()).unwrap();
+        let supervisor = super::Supervisor::with_config(crate::SupervisorConfig {
+            orphans: Some(orphans.clone()),
+            ..crate::SupervisorConfig::default()
+        });
+        let (resume, spawn) = pause_spawn(&supervisor, SpawnPause::OrphanRecord).await;
+        let pid = supervisor.children()[0].pid;
+        let current = crate::OrphanRecord {
+            pid,
+            pgid: pid,
+            start_time: Some(20),
+            label: "current".into(),
+            program: "fixture".into(),
+            spawned_at: 20,
+        };
+        orphans.record(current.clone());
+        resume.send(()).unwrap();
+        let _child = spawn.await.unwrap().unwrap();
+        orphans.flush().await;
+        let stored = crate::OrphanRegistry::open(orphans.path())
+            .unwrap()
+            .inherited();
+        assert_eq!(stored, [current], "expected current orphan record");
+    }
+
+    #[tokio::test]
+    async fn emergency_stop_signals_children_while_graceful_stop_waits() {
+        let supervisor = super::Supervisor::new();
+        let (resume, registered) = pause_spawn(&supervisor, SpawnPause::Registration).await;
+        resume.send(()).unwrap();
+        let _registered = registered.await.unwrap().unwrap();
+        let (resume, spawn) = pause_spawn(&supervisor, SpawnPause::Registration).await;
+        let graceful = supervisor.clone();
+        let graceful = tokio::task::spawn_blocking(move || graceful.close_and_snapshot());
+        let deadline = Duration::from_secs(1);
+        let waiting = tokio::time::timeout(deadline, async {
+            while supervisor.inner.admission.try_read().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let mut emergency = tokio::task::spawn_blocking(move || supervisor.kill_all_now());
+        let stopped = tokio::time::timeout(deadline, &mut emergency).await;
+        resume.send(()).unwrap();
+        if stopped.is_err() {
+            emergency.await.unwrap();
+        }
+        let child = spawn.await.unwrap().unwrap();
+        graceful.await.unwrap();
+        waiting.unwrap();
+        assert_eq!(
+            stopped.ok().map(Result::unwrap),
+            Some(1),
+            "expected emergency stop before registration"
+        );
+        let gate = &child.shared.gate;
+        assert!(
+            gate.kill_requested
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "expected late child to request a kill"
+        );
+    }
 
     #[expect(unsafe_code, reason = "read signal dispositions with sigaction")]
     fn assert_dispositions(expected: libc::sighandler_t) {
@@ -661,6 +920,21 @@ mod spawn_tests {
 #[cfg(test)]
 mod busy_tests {
     use super::*;
+
+    #[test]
+    fn registration_not_found_is_not_a_spawn_failure() {
+        let error = start_with_retry(
+            &mut Command::new("fake-app-server"),
+            None,
+            &[],
+            |_| Ok(()),
+            |()| Err::<(), _>(io::ErrorKind::NotFound.into()),
+            |_| {},
+        )
+        .unwrap_err();
+        let error: &dyn std::error::Error = &error;
+        assert!(matches!(error.downcast_ref(), Some(ProcError::Io { .. })));
+    }
 
     #[test]
     fn app_server_policy_is_locked_only_for_start_and_refreshed_after_backoff() {

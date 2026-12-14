@@ -11,6 +11,10 @@
 //!   `KERN_PROC_PID` supplies `kp_proc.p_starttime` in the same encoding.
 //!   Parent pids come from `KERN_PROC_PID`, which is readable across users.
 //! - Linux parent pids come from field 4 of `/proc/<pid>/stat`.
+//! - Windows: `GetProcessTimes` creation time (`FILETIME` 100-ns ticks since
+//!   1601-01-01 UTC). Parent pids come from handle-pinned `NtQueryInformationProcess(ProcessBasicInformation)` with a
+//!   `creation_time(parent) <= creation_time(child)` check to reject recycled
+//!   parent pids.
 //! - Other targets: `None` (the orphan sweep then refuses to kill, which is
 //!   the safe failure mode).
 //!
@@ -47,9 +51,22 @@ pub fn process_exists(pid: u32) -> Option<bool> {
 }
 
 /// Parent process id of `pid`, or `None` if it cannot be read.
+///
+/// On Windows this walks a pinned handle via `NtQueryInformationProcess(ProcessBasicInformation)` and enforces
+/// `creation_time(parent) <= creation_time(child)` to prevent PID-reuse
+/// misattribution. Prefer [`parent_pid_async`] inside async Tokio tasks.
 #[must_use]
 pub fn parent_pid(pid: u32) -> Option<u32> {
     imp::parent_pid(pid)
+}
+
+/// Async version of [`parent_pid`] that offloads blocking OS queries (such as
+/// Windows `NtQueryInformationProcess(ProcessBasicInformation)`) onto Tokio's blocking pool.
+pub async fn parent_pid_async(pid: u32) -> Option<u32> {
+    tokio::task::spawn_blocking(move || parent_pid(pid))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Unix session id of `pid`, or `None` if it cannot be read.
@@ -593,7 +610,339 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+mod imp {
+    use std::ffi::c_void;
+    use std::mem::{MaybeUninit, size_of};
+    use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, GetLastError, HANDLE, STILL_ACTIVE,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        WaitForSingleObject,
+    };
+
+    #[repr(C)]
+    struct ProcessBasicInformation {
+        exit_status: i32,
+        peb_base_address: *mut c_void,
+        affinity_mask: usize,
+        base_priority: i32,
+        unique_process_id: usize,
+        inherited_from_unique_process_id: usize,
+    }
+    const _: () = assert!(size_of::<ProcessBasicInformation>() == 6 * size_of::<usize>());
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(p: HANDLE, c: u32, i: *mut c_void, l: u32, r: *mut u32)
+        -> i32;
+    }
+
+    /// Seconds between the Windows FILETIME epoch (1601-01-01) and the Unix
+    /// epoch (1970-01-01).
+    const WINDOWS_TO_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
+    /// Number of 100-nanosecond FILETIME intervals in one second.
+    const TICKS_PER_SEC: u64 = 10_000_000;
+
+    fn open_process(pid: u32, access: u32) -> Result<OwnedHandle, u32> {
+        if pid == 0 {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        // SAFETY: `OpenProcess` takes integer arguments and returns either null
+        // or a fresh owned process handle.
+        let raw = unsafe { OpenProcess(access, 0, pid) };
+        if raw.is_null() {
+            // SAFETY: Reads thread-local Win32 error set by `OpenProcess`.
+            return Err(unsafe { GetLastError() });
+        }
+        // SAFETY: `OpenProcess` succeeded and returned a non-null owned handle.
+        Ok(unsafe { OwnedHandle::from_raw_handle(raw.cast()) })
+    }
+
+    pub(super) fn group_members(_pgid: u32) -> Option<Vec<u32>> {
+        None
+    }
+
+    pub(super) fn start_time(pid: u32) -> Option<u64> {
+        let handle = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+        crate::win_job::process_creation_time(handle.as_handle()).ok()
+    }
+
+    pub(super) fn start_unix_secs(start: u64) -> Option<i64> {
+        i64::try_from(start / TICKS_PER_SEC)
+            .ok()?
+            .checked_sub(WINDOWS_TO_UNIX_EPOCH_SECS)
+    }
+
+    pub(super) fn exists(pid: u32) -> Option<bool> {
+        if pid == 0 {
+            return None;
+        }
+        // On Windows, system components (such as antivirus or CSRSS) may keep
+        // a kernel handle open to a terminated process after exit, so
+        // `OpenProcess` alone succeeds on dead processes. Checking
+        // `WaitForSingleObject(h, 0)` distinguishes live processes
+        // (`WAIT_TIMEOUT`) from exited ones (`WAIT_OBJECT_0`).
+        match open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE) {
+            Ok(handle) => {
+                // SAFETY: `handle` is a valid process handle with `SYNCHRONIZE`.
+                let wait = unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) };
+                match wait {
+                    WAIT_TIMEOUT => Some(true),
+                    WAIT_OBJECT_0 => Some(false),
+                    _ => None,
+                }
+            }
+            Err(ERROR_INVALID_PARAMETER) => Some(false),
+            Err(ERROR_ACCESS_DENIED) => {
+                match open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION) {
+                    Ok(handle) => {
+                        let mut code: u32 = 0;
+                        // SAFETY: `handle` is a valid process handle with
+                        // `PROCESS_QUERY_LIMITED_INFORMATION` and `code` is a valid local.
+                        let ok = unsafe {
+                            GetExitCodeProcess(handle.as_raw_handle().cast(), &raw mut code)
+                        };
+                        if ok == 0 {
+                            return None;
+                        }
+                        // Without `SYNCHRONIZE`, an exited process whose exit code
+                        // equals `STILL_ACTIVE` (259) is conservatively treated as
+                        // live.
+                        let still_active = u32::from_ne_bytes(STILL_ACTIVE.to_ne_bytes());
+                        Some(code == still_active)
+                    }
+                    Err(ERROR_INVALID_PARAMETER) => Some(false),
+                    Err(ERROR_ACCESS_DENIED) => Some(true),
+                    Err(_) => None,
+                }
+            }
+            Err(_) => None,
+        }
+    }
+
+    pub(super) fn zombie(pid: u32) -> Option<bool> {
+        if pid == 0 {
+            return None;
+        }
+        match open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE) {
+            Ok(handle) => {
+                // SAFETY: `handle` is a valid process handle with `SYNCHRONIZE`.
+                let wait = unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) };
+                match wait {
+                    WAIT_TIMEOUT => Some(false),
+                    WAIT_OBJECT_0 => Some(true),
+                    _ => None,
+                }
+            }
+            Err(ERROR_ACCESS_DENIED) => {
+                let handle = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+                let mut code: u32 = 0;
+                // SAFETY: `handle` is a valid process handle with
+                // `PROCESS_QUERY_LIMITED_INFORMATION` and `code` is a valid local.
+                let ok =
+                    unsafe { GetExitCodeProcess(handle.as_raw_handle().cast(), &raw mut code) };
+                if ok == 0 {
+                    return None;
+                }
+                // Without `SYNCHRONIZE`, an exited process whose exit code
+                // equals `STILL_ACTIVE` (259) is conservatively treated as
+                // live.
+                let still_active = u32::from_ne_bytes(STILL_ACTIVE.to_ne_bytes());
+                Some(code != still_active)
+            }
+            Err(_) => None,
+        }
+    }
+
+    fn wait_alive(h: BorrowedHandle<'_>) -> Option<bool> {
+        // SAFETY: `h` is a valid process handle opened with `SYNCHRONIZE`.
+        match unsafe { WaitForSingleObject(h.as_raw_handle().cast(), 0) } {
+            WAIT_TIMEOUT => Some(true),
+            WAIT_OBJECT_0 => Some(false),
+            _ => None,
+        }
+    }
+
+    pub(super) fn handle_is_alive(handle: BorrowedHandle<'_>) -> bool {
+        wait_alive(handle).unwrap_or(false)
+    }
+
+    pub(super) fn read_handle_info(
+        expected: u32,
+        h: BorrowedHandle<'_>,
+    ) -> Option<(u64, u32, bool)> {
+        let start = crate::win_job::process_creation_time(h)
+            .ok()
+            .filter(|&s| s != 0)?;
+        let alive = wait_alive(h)?;
+        let (raw, mut pbi, mut ret) = (
+            h.as_raw_handle().cast(),
+            MaybeUninit::<ProcessBasicInformation>::zeroed(),
+            0u32,
+        );
+        let len = u32::try_from(size_of::<ProcessBasicInformation>()).ok()?;
+        // SAFETY: `raw` is a valid process handle, class 0 is `ProcessBasicInformation`, and `pbi` is writable.
+        let st = unsafe {
+            NtQueryInformationProcess(raw, 0, pbi.as_mut_ptr().cast(), len, &raw mut ret)
+        };
+        if st < 0 || usize::try_from(ret).ok()? < size_of::<ProcessBasicInformation>() {
+            return None;
+        }
+        // SAFETY: `NtQueryInformationProcess` succeeded and wrote a full `ProcessBasicInformation`.
+        let pbi = unsafe { pbi.assume_init() };
+        if u32::try_from(pbi.unique_process_id).ok() != Some(expected) {
+            return None;
+        }
+        Some((
+            start,
+            u32::try_from(pbi.inherited_from_unique_process_id).ok()?,
+            alive,
+        ))
+    }
+
+    pub(super) fn step_parent(ppid: u32, cur_start: u64) -> super::StepResult {
+        use super::StepResult::{AccessDenied, Gone, Incomplete, Live};
+        let handle = match open_process(ppid, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE) {
+            Ok(h) => h,
+            Err(ERROR_INVALID_PARAMETER) => return Gone,
+            Err(ERROR_ACCESS_DENIED) => return AccessDenied,
+            Err(_) => return Incomplete,
+        };
+        match read_handle_info(ppid, handle.as_handle()) {
+            None => Incomplete,
+            Some((start, _, _)) if start > cur_start => Incomplete,
+            Some((_, _, false)) => Gone,
+            Some((start, ppid, true)) => Live(start, ppid),
+        }
+    }
+
+    pub(super) fn walk_current(max_depth: usize) -> Option<(u64, super::ParentChain)> {
+        // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for the lifetime of this process.
+        let cur = unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess().cast()) };
+        super::walk_parent_chain_from_handle(std::process::id(), cur, max_depth)
+    }
+
+    pub(super) fn live_start_time(pid: u32) -> Option<u64> {
+        let h = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE).ok()?;
+        let (start, _, alive) = read_handle_info(pid, h.as_handle())?;
+        alive.then_some(start)
+    }
+
+    pub(super) fn parent_pid(pid: u32) -> Option<u32> {
+        let h = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE).ok()?;
+        let (_, w) = super::walk_parent_chain_from_handle(pid, h.as_handle(), 1)?;
+        w.chain.first().map(|&(p, _)| p)
+    }
+}
+
+/// How a handle-pinned Windows ancestor walk terminated.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParentChainStop {
+    /// Reached a verified kernel root (`ppid == 0 || ppid == pid`).
+    Root,
+    /// Encountered an unreadable live parent (`ERROR_ACCESS_DENIED`).
+    AccessDenied,
+    /// Reached a verified ancestor whose parent is absent or exited.
+    ParentGone,
+    /// Stopped early due to identity mismatch, PID reuse or reversed clock, cycle, error, or depth cap.
+    Incomplete,
+}
+
+/// Result of walking verified `(pid, start_time)` ancestors from a pinned handle.
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParentChain {
+    /// Verified `(pid, start_time)` ancestors starting from the immediate parent.
+    pub chain: Vec<(u32, u64)>,
+    /// Why the walk terminated.
+    pub stop: ParentChainStop,
+}
+
+#[cfg(windows)]
+enum StepResult {
+    Live(u64, u32),
+    Gone,
+    AccessDenied,
+    Incomplete,
+}
+
+#[cfg(windows)]
+fn walk_with_stepper(
+    pid: u32,
+    start: u64,
+    first_ppid: u32,
+    max_depth: usize,
+    mut step: impl FnMut(u32, u64) -> StepResult,
+) -> ParentChain {
+    use ParentChainStop as S;
+    let done = |chain, stop| ParentChain { chain, stop };
+    let (mut chain, mut cp, mut cs, mut pp) = (Vec::new(), pid, start, first_ppid);
+    for _ in 0..max_depth {
+        if pp == 0 || pp == cp {
+            return done(chain, S::Root);
+        }
+        if pp == pid || chain.iter().any(|&(p, _)| p == pp) {
+            return done(chain, S::Incomplete);
+        }
+        match step(pp, cs) {
+            StepResult::Live(ps, ppid) if ps != 0 && ps <= cs => {
+                chain.push((pp, ps));
+                (cp, cs, pp) = (pp, ps, ppid);
+            }
+            StepResult::Live(..) | StepResult::Incomplete => return done(chain, S::Incomplete),
+            StepResult::Gone => return done(chain, S::ParentGone),
+            StepResult::AccessDenied => return done(chain, S::AccessDenied),
+        }
+    }
+    done(chain, S::Incomplete)
+}
+
+/// Returns whether the process pinned by `handle` is still alive.
+#[cfg(windows)]
+#[must_use]
+pub fn handle_is_alive(handle: std::os::windows::io::BorrowedHandle<'_>) -> bool {
+    imp::handle_is_alive(handle)
+}
+
+/// Returns the handle-verified creation `FILETIME` of live process `pid`.
+#[cfg(windows)]
+#[must_use]
+pub fn live_process_start_time(pid: u32) -> Option<u64> {
+    imp::live_start_time(pid)
+}
+
+/// Walks up to `max_depth` verified `(pid, start_time)` ancestors from a pinned handle.
+#[cfg(windows)]
+#[must_use]
+pub fn walk_parent_chain_from_handle(
+    pid: u32,
+    handle: std::os::windows::io::BorrowedHandle<'_>,
+    max_depth: usize,
+) -> Option<(u64, ParentChain)> {
+    let (start, ppid, alive) = imp::read_handle_info(pid, handle)?;
+    alive.then(|| {
+        (
+            start,
+            walk_with_stepper(pid, start, ppid, max_depth, imp::step_parent),
+        )
+    })
+}
+
+/// Walks up to `max_depth` verified `(pid, start_time)` ancestors for the current process.
+#[cfg(windows)]
+#[must_use]
+pub fn walk_parent_chain_current(max_depth: usize) -> Option<(u64, ParentChain)> {
+    imp::walk_current(max_depth)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod imp {
     pub(super) fn group_members(_pgid: u32) -> Option<Vec<u32>> {
         None
@@ -641,11 +990,26 @@ mod tests {
         assert_eq!(process_exists(std::process::id()), Some(true));
         // A child this test started, which exits by itself and is reaped:
         // nothing is signalled.
+        #[cfg(unix)]
         let mut child = std::process::Command::new("true")
             .spawn()
             .expect("spawn a child");
+        #[cfg(windows)]
+        let mut child = {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            std::process::Command::new(std::env::current_exe().expect("current_exe"))
+                .args(["--exact", "identity::tests::converts_session_id_result"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .expect("spawn a child")
+        };
         let pid = child.id();
         child.wait().expect("child exits");
+        drop(child);
         assert_eq!(process_exists(pid), Some(false));
     }
 
@@ -666,7 +1030,7 @@ mod tests {
 
     /// The wall-clock start of this test process is a recent second.
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn this_processs_start_is_a_recent_wall_clock_second() {
         let start = process_start_time(std::process::id()).expect("own start time");
         let secs = start_time_unix_secs(start).expect("own wall-clock start");
@@ -775,7 +1139,7 @@ mod tests {
         assert_eq!(process_exists(1), Some(true));
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn own_start_time_is_stable_and_nonzero() {
         let a = process_start_time(std::process::id()).expect("own start time");
@@ -784,10 +1148,98 @@ mod tests {
         assert!(a > 0);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn missing_pid_has_no_start_time() {
         // pid_max is far below this on every supported OS.
         assert_eq!(process_start_time(0x7fff_fff0), None);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_zombie_and_parent_pid_respect_creation_time() {
+        use ParentChainStop as S;
+        use StepResult::{AccessDenied, Gone, Incomplete, Live};
+        use std::os::windows::io::{AsHandle as _, BorrowedHandle};
+        use std::os::windows::process::CommandExt as _;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const PHASE: &str = "FLEET_PROC_IDENTITY_HELPER";
+
+        if std::env::var(PHASE).as_deref() == Ok("wait-eof") {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf);
+            std::process::exit(259);
+        }
+
+        let me = std::process::id();
+        assert_eq!(process_is_zombie(me), Some(false));
+
+        let mut child = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "identity::tests::windows_zombie_and_parent_pid_respect_creation_time",
+            ])
+            .env(PHASE, "wait-eof")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn child");
+        let pid = child.id();
+        assert_eq!(process_is_zombie(pid), Some(false));
+        assert_eq!(parent_pid(pid), Some(me));
+        assert_eq!(parent_pid_async(pid).await, Some(me));
+
+        let me_st = process_start_time(me).unwrap();
+        let (cst, w) = walk_parent_chain_from_handle(pid, child.as_handle(), 8).unwrap();
+        assert_eq!(w.chain.first().copied(), Some((me, me_st)));
+        assert_eq!(process_start_time(pid), Some(cst));
+        assert!(handle_is_alive(child.as_handle()));
+        assert_eq!(walk_parent_chain_current(8).unwrap().0, me_st);
+
+        // Close stdin so the child exits while `child` still holds its OS
+        // process handle (Windows equivalent of an unreaped exited process).
+        drop(child.stdin.take());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while process_is_zombie(pid) == Some(false) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(process_is_zombie(pid), Some(true));
+        assert_eq!(process_exists(pid), Some(false));
+        assert!(!handle_is_alive(child.as_handle()));
+        assert_eq!(live_process_start_time(pid), None);
+        assert!(walk_parent_chain_from_handle(pid, child.as_handle(), 8).is_none());
+
+        // Closing the child handle via `wait` + `drop` finishes cleanup; the
+        // process remains reported non-existent and never live.
+        child.wait().expect("wait");
+        drop(child);
+        assert_eq!(process_exists(pid), Some(false));
+        assert_ne!(process_is_zombie(pid), Some(false));
+
+        let run = |ppid, d, f: fn(u32, u64) -> StepResult| walk_with_stepper(10, 500, ppid, d, f);
+        let pc = |chain, stop| ParentChain { chain, stop };
+        assert_eq!(run(20, 4, |_, _| Live(600, 0)).stop, S::Incomplete);
+        assert_eq!(run(0, 4, |_, _| panic!("no step")).stop, S::Root);
+        assert_eq!(run(10, 4, |_, _| panic!("no step")).stop, S::Root);
+        assert_eq!(run(20, 4, |_, _| AccessDenied).stop, S::AccessDenied);
+        assert_eq!(run(20, 4, |_, _| Gone), pc(vec![], S::ParentGone));
+        assert_eq!(live_process_start_time(me), Some(me_st));
+        assert_eq!(live_process_start_time(0x7fff_fff0), None);
+        let cyc = |p, _| match p {
+            20 => Live(400, 30),
+            30 => Live(300, 20),
+            _ => Incomplete,
+        };
+        assert_eq!(run(20, 4, cyc).stop, S::Incomplete);
+        assert_eq!(
+            run(20, 1, |_, _| Live(400, 30)),
+            pc(vec![(20, 400)], S::Incomplete)
+        );
+        // SAFETY: `GetCurrentProcess` pseudo-handle is valid for the process lifetime.
+        let cur = unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess().cast()) };
+        assert!(walk_parent_chain_from_handle(me.wrapping_add(4), cur, 4).is_none());
     }
 }

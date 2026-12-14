@@ -73,6 +73,7 @@ struct ToolEntry {
     item: ItemId,
     /// The turn in which the agent announced the call (`tool_call`).
     started_in: Option<TurnId>,
+    approved_in: Option<TurnId>,
     call: ToolCall,
     native: CompactString,
     content_preview: Option<String>,
@@ -334,6 +335,15 @@ impl Normalizer {
             .get(id)
             .filter(|tool| tool.started_in == Some(turn) && !tool.call.status.is_terminal())
             .map(|tool| tool.item)
+    }
+
+    pub(crate) fn has_running_tool(&self, name: &str) -> bool {
+        self.turn.is_some()
+            && self.tools.values().any(|tool| {
+                (tool.started_in == self.turn || tool.approved_in == self.turn)
+                    && tool.call.status == ToolStatus::Running
+                    && tool.call.name == name
+            })
     }
 
     pub(crate) fn permission_is_routed(&self, update: &ToolCallUpdate) -> bool {
@@ -744,6 +754,7 @@ impl Normalizer {
             .or_insert_with(|| ToolEntry {
                 item: ItemId::new(),
                 started_in: None,
+                approved_in: None,
                 call: ToolCall {
                     name: CompactString::default(),
                     kind: ToolKind::Other,
@@ -868,6 +879,7 @@ impl Normalizer {
             && entry.call.status == ToolStatus::AwaitingApproval
         {
             entry.call.status = if allowed {
+                entry.approved_in = tool.turn.filter(|turn| Some(*turn) == self.turn);
                 ToolStatus::Running
             } else {
                 ToolStatus::Denied

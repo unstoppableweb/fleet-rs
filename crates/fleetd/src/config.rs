@@ -210,7 +210,7 @@ use fleet_harness_acp::{
 };
 use fleet_harness_claude::{ClaudeConfig, ClaudeDriver, SettingSource, SettingSources};
 use fleet_harness_codex::{CodexConfig, CodexDriver};
-use fleet_proc::Supervisor;
+use fleet_proc::{HARNESS_FALLBACK_DIRS, Supervisor};
 #[cfg(unix)]
 use rustix::fs::{self, Access, Mode, OFlags};
 use serde::{Deserialize, Deserializer};
@@ -222,6 +222,7 @@ pub(crate) struct FileConfig {
     pub(crate) daemon: DaemonConfig,
     pub(crate) claude: ClaudeSection,
     pub(crate) acp: AcpSection,
+    ri: RiSection,
     pub(crate) antigravity: AntigravitySection,
     pub(crate) codex: CodexSection,
     pub(crate) endpoints: Vec<EndpointConfig>,
@@ -359,6 +360,12 @@ pub(crate) struct AcpSection {
     pub(crate) custom: Vec<CustomAgent>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RiSection {
+    binary: Option<PathBuf>,
+}
+
 /// `[antigravity]`: options of the `antigravity` ACP preset.
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -415,6 +422,7 @@ pub(crate) struct CustomAgent {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct CodexSection {
     pub(crate) enabled: bool,
+    /// Keep a configured bare name for PATH lookup at launch.
     pub(crate) binary: Option<PathBuf>,
     /// Default `[[endpoints]]` profile for Codex sessions.
     pub(crate) endpoint: Option<compact_str::CompactString>,
@@ -509,7 +517,12 @@ impl FileConfig {
 
     /// Parses `text`; `origin` names it in errors.
     pub(crate) fn parse(text: &str, origin: &Path) -> anyhow::Result<Self> {
-        toml::from_str(text).with_context(|| format!("invalid config {}", origin.display()))
+        let config: Self =
+            toml::from_str(text).with_context(|| format!("invalid config {}", origin.display()))?;
+        if config.ri.binary.as_deref().is_some_and(Path::is_relative) {
+            bail!("[ri] binary must be an absolute path");
+        }
+        Ok(config)
     }
 
     /// Loads `path`; a missing file is the default configuration.
@@ -563,18 +576,25 @@ fn codex_config(
     section: &CodexSection,
     home: &Path,
     swept: &fleet_proc::SweepReport,
+    fallback_dirs: [&str; 2],
 ) -> CodexConfig {
     let mut codex = CodexConfig::default();
     if let Some(binary) = &section.binary {
+        let path = std::env::var_os("PATH");
+        let dirs = fallback_dirs.map(PathBuf::from);
+        let fallback = cfg!(unix) && path.as_ref().is_some_and(|path| !path.is_empty());
+        let dirs = if fallback { dirs.as_slice() } else { &[] };
+        let candidate = locate_bare(binary.clone(), path.as_deref(), dirs);
+        warn_if_unresolvable("codex", &candidate, false);
         codex.binary.clone_from(binary);
     } else {
         codex.binary = default_binary("codex");
+        warn_if_unresolvable("codex", &codex.binary, true);
     }
     codex.connection.initialize_timeout = codex_initialize_timeout(
         codex.connection.initialize_timeout,
         std::env::var(CODEX_INITIALIZE_TIMEOUT_ENV).ok().as_deref(),
     );
-    warn_if_unresolvable("codex", &codex.binary, section.binary.is_none());
     // Kept beside the child registry: a restart sweeps the old app-server,
     // and this keeps its unconfirmed threads refused until it is gone.
     codex.quarantine_log = Some(
@@ -640,7 +660,7 @@ pub(crate) fn build_drivers(
     }
 
     if cfg.codex.enabled {
-        let codex = codex_config(&cfg.codex, home, swept);
+        let codex = codex_config(&cfg.codex, home, swept, HARNESS_FALLBACK_DIRS);
         #[cfg(unix)]
         let codex = CodexConfig {
             patch_bin: Some(std::path::absolute(home.join("run/codex-bin"))?),
@@ -656,7 +676,7 @@ pub(crate) fn build_drivers(
     }
 
     let mut antigravity_routing = false;
-    if let Some(acp) = build_acp(&cfg.acp, &cfg.antigravity, home, supervisor)? {
+    if let Some(acp) = build_acp(cfg, home, supervisor)? {
         antigravity_routing = acp.capabilities(Some(ANTIGRAVITY_ID)).endpoint_routing;
         let ids = acp
             .agents()
@@ -674,11 +694,11 @@ pub(crate) fn build_drivers(
 }
 
 fn build_acp(
-    section: &AcpSection,
-    antigravity: &AntigravitySection,
+    cfg: &FileConfig,
     home: &Path,
     supervisor: &Supervisor,
 ) -> anyhow::Result<Option<AcpDriver>> {
+    let (section, antigravity, ri) = (&cfg.acp, &cfg.antigravity, &cfg.ri.binary);
     let default_presets = [ANTIGRAVITY_ID.to_owned()];
     let presets = section.agents.as_deref().unwrap_or(&default_presets);
     let node = section
@@ -728,11 +748,19 @@ fn build_acp(
                     AntigravityPreset::Explicit
                 },
             ),
+            "ri" => continue,
             other => bail!(
                 "unknown ACP preset `{other}` in [acp].agents (known: {CLAUDE_ACP_ID}, {CODEX_ACP_ID}, \
                  {ANTIGRAVITY_ID}; use [[acp.custom]] for others)"
             ),
         });
+    }
+    if let Some(binary) = ri.as_ref().filter(|_| !custom_ids.contains("ri")) {
+        let mut agent = AcpAgentConfig::ri(binary, home);
+        if binary.is_absolute() && !is_executable(binary) {
+            agent.unavailable_reason = Some("Set [ri].binary to an executable file".into());
+        }
+        agents.push(agent);
     }
     for custom in &section.custom {
         let mut agent = AcpAgentConfig::new(custom.id.as_str(), &custom.command)
@@ -744,9 +772,6 @@ fn build_acp(
             agent = agent.env(key, value);
         }
         agents.push(agent);
-    }
-    if agents.is_empty() {
-        return Ok(None);
     }
     let mut default_agent = section
         .default_agent
@@ -763,7 +788,9 @@ fn build_acp(
             );
             default_agent = None;
         } else if configured.is_none() {
-            if section.agents.is_none() && section.custom.is_empty() {
+            if (agents.is_empty() && ri.is_none())
+                || (section.agents.is_none() && section.custom.is_empty())
+            {
                 tracing::warn!(
                     agent = default,
                     "Ignoring [acp].default_agent: the ACP agent is not configured"
@@ -773,6 +800,9 @@ fn build_acp(
                 bail!("[acp].default_agent `{default}` is not among the configured ACP agents");
             }
         }
+    }
+    if agents.is_empty() {
+        return Ok(None);
     }
     if uses_node {
         warn_if_unresolvable("acp node", &node, section.node.is_none());
@@ -929,14 +959,12 @@ fn resolves_with(binary: &Path, accepts: impl Fn(&Path) -> bool) -> bool {
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| accepts(&dir.join(binary))))
 }
 
-/// Searched in order for a default harness name not on `PATH`; `~` is `$HOME`.
-const BIN_DIRS: &str = "/opt/homebrew/bin:/usr/local/bin:~/.local/bin:~/.cargo/bin";
-
-/// The [`BIN_DIRS`] searched, as written and as paths (`~/` needs an absolute `$HOME`).
+/// Fallback directories for bare names, as written and as absolute paths.
 fn bin_dirs() -> Vec<(&'static str, PathBuf)> {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let dirs = BIN_DIRS
-        .split(':')
+    let dirs = HARNESS_FALLBACK_DIRS
+        .into_iter()
+        .chain(["~/.local/bin", "~/.cargo/bin"])
         .map(|dir| (dir, home.join(dir.trim_start_matches("~/"))));
     dirs.filter(|(_, dir)| dir.is_absolute()).collect()
 }
@@ -984,6 +1012,37 @@ mod tests {
 
     fn parse(text: &str) -> anyhow::Result<FileConfig> {
         FileConfig::parse(text, Path::new("test.toml"))
+    }
+
+    #[test]
+    fn ri_preset_requires_an_explicit_absolute_binary() {
+        let home = tempfile::tempdir().unwrap();
+        let supervisor = Supervisor::new();
+        let names = |text| {
+            build_drivers(
+                &parse(text).unwrap(),
+                home.path(),
+                &supervisor,
+                &fleet_proc::SweepReport::default(),
+                &DaemonConfig::default(),
+            )
+            .unwrap()
+            .names
+        };
+        assert!(
+            !names("[acp]\nagents = ['ri']")
+                .iter()
+                .any(|name| name.starts_with("acp("))
+        );
+        let error = parse("[ri]\nbinary = 'ri'").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("[ri] binary must be an absolute path")
+        );
+        let binary = home.path().join("ri");
+        let text = format!("[antigravity]\nenabled = false\n[ri]\nbinary = {binary:?}");
+        assert!(names(&text).iter().any(|name| name == "acp(ri)"));
     }
 
     #[test]
@@ -1035,6 +1094,11 @@ mod tests {
             ("[acp]", &[ANTIGRAVITY_ID][..], None),
             ("[acp]\nagents = []", &[][..], None),
             (
+                "[acp]\nagents = []\ndefault_agent = 'unknown'",
+                &[][..],
+                None,
+            ),
+            (
                 "[acp]\nagents = ['claude-acp']",
                 &[CLAUDE_ACP_ID][..],
                 Some(CLAUDE_ACP_ID),
@@ -1058,7 +1122,7 @@ mod tests {
             ),
         ] {
             let cfg = parse(text).unwrap();
-            let driver = build_acp(&cfg.acp, &cfg.antigravity, home.path(), &supervisor).unwrap();
+            let driver = build_acp(&cfg, home.path(), &supervisor).unwrap();
             assert_eq!(driver.is_some(), !expected.is_empty(), "{text}");
             let agents = driver.as_ref().map_or_else(Vec::new, HarnessDriver::agents);
             assert_eq!(
@@ -1089,7 +1153,7 @@ mod tests {
                  display_name = 'Custom bridge'\n{switch}"
             ))
             .unwrap();
-            let driver = build_acp(&cfg.acp, &cfg.antigravity, home.path(), &Supervisor::new())
+            let driver = build_acp(&cfg, home.path(), &Supervisor::new())
                 .unwrap()
                 .unwrap();
             assert_eq!(driver.agents()[0].display_name, "Custom bridge");
@@ -1102,7 +1166,7 @@ mod tests {
     fn a_custom_only_configuration_keeps_its_implicit_acp_default() {
         let home = tempfile::tempdir().unwrap();
         let cfg = parse("[[acp.custom]]\nid = 'custom'\ncommand = 'custom-bridge'").unwrap();
-        let driver = build_acp(&cfg.acp, &cfg.antigravity, home.path(), &Supervisor::new())
+        let driver = build_acp(&cfg, home.path(), &Supervisor::new())
             .unwrap()
             .unwrap();
         assert!(
@@ -1121,7 +1185,7 @@ mod tests {
         std::fs::write(&binary, "not executable").unwrap();
         let mut cfg = parse("").unwrap();
         cfg.antigravity.binary = Some(binary);
-        let driver = build_acp(&cfg.acp, &cfg.antigravity, home.path(), &Supervisor::new())
+        let driver = build_acp(&cfg, home.path(), &Supervisor::new())
             .unwrap()
             .unwrap();
         assert!(driver.agents()[0].unavailable_reason.is_some());
@@ -1136,7 +1200,7 @@ mod tests {
 
         let cfg = parse("[antigravity]\nbinary = '/bin/false'").unwrap();
         let supervisor = Supervisor::new();
-        let open = |home: &Path| build_acp(&cfg.acp, &cfg.antigravity, home, &supervisor);
+        let open = |home: &Path| build_acp(&cfg, home, &supervisor);
         let fresh = tempfile::tempdir().unwrap();
         assert!(open(fresh.path()).unwrap().is_some());
         assert!(
@@ -1201,7 +1265,7 @@ mod tests {
             "[acp]\nagents = [\"antigravity\"]\n[antigravity]",
         ] {
             let cfg = parse(config).unwrap();
-            let driver = build_acp(&cfg.acp, &cfg.antigravity, home.path(), &Supervisor::new())
+            let driver = build_acp(&cfg, home.path(), &Supervisor::new())
                 .unwrap()
                 .expect("the Antigravity preset is enabled");
             assert!(
@@ -1305,7 +1369,7 @@ esac
             Some("cpa")
         );
         let home = tempfile::tempdir().unwrap();
-        build_acp(&cfg.acp, &cfg.antigravity, home.path(), &Supervisor::new()).unwrap();
+        build_acp(&cfg, home.path(), &Supervisor::new()).unwrap();
         let settings = |profile| {
             home.path()
                 .join("acp")
@@ -1593,12 +1657,14 @@ esac
             registry_problem: Some("it cannot be parsed".into()),
             ..fleet_proc::SweepReport::default()
         };
-        assert!(codex_config(&section, home, &damaged).swept_unknown);
+        let config = |report| codex_config(&section, home, report, HARNESS_FALLBACK_DIRS);
+        assert!(config(&damaged).swept_unknown);
         let app_server = unknown(fleet_harness_codex::APP_SERVER_LABEL);
-        assert!(codex_config(&section, home, &app_server).swept_unknown);
-        assert!(!codex_config(&section, home, &unknown("claude")).swept_unknown);
+        assert!(config(&app_server).swept_unknown);
+        let claude = unknown("claude");
+        assert!(!config(&claude).swept_unknown);
         let clear = fleet_proc::SweepReport::default();
-        assert!(!codex_config(&section, home, &clear).swept_unknown);
+        assert!(!config(&clear).swept_unknown);
     }
 
     #[tokio::test]
@@ -1635,6 +1701,56 @@ esac
         assert!(!resolves(Path::new("definitely-not-a-real-binary-xyz")));
         assert!(!resolves(Path::new("/definitely/not/here")));
         assert!(resolves(Path::new("/bin/sh")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_bare_codex_uses_startup_fallback() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const FIXTURE: &str = "FLEET_CODEX_LOOKUP_FIXTURE";
+        if std::env::var_os(FIXTURE).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "config::tests::configured_bare_codex_uses_startup_fallback",
+                ])
+                .env_clear()
+                .env(FIXTURE, "1")
+                .env("PATH", "/fixture/bin")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("fixture-codex");
+        std::fs::write(&binary, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let section = parse("[codex]\nbinary = 'fixture-codex'").unwrap().codex;
+        let warnings = root.path().join("warnings.log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(std::fs::File::create(&warnings).unwrap())
+            .finish();
+        let config = tracing::subscriber::with_default(subscriber, || {
+            codex_config(
+                &section,
+                root.path(),
+                &fleet_proc::SweepReport::default(),
+                [root.path().to_str().unwrap(), "/fixture/other"],
+            )
+        });
+        assert_eq!(
+            config.binary,
+            Path::new("fixture-codex"),
+            "keep the bare name"
+        );
+        assert!(!resolves(&config.binary));
+        assert_eq!(std::fs::metadata(&warnings).unwrap().len(), 0);
     }
 
     #[cfg(unix)]

@@ -8,18 +8,21 @@ use agent_client_protocol::v1::schema::{CloseSessionRequest, SessionId as AcpSes
 use async_trait::async_trait;
 use compact_str::CompactString;
 use fleet_core::acp_lifecycle::{BINDING_CONFLICT, Namespace, NativeKey, NativeStore};
-use fleet_core::capabilities::{ModelInfo, UsageReporting};
+use fleet_core::capabilities::{ModelInfo, SelectOptionInfo, UsageReporting};
 use fleet_core::endpoint::EndpointApi;
-use fleet_core::model::HarnessKind;
-use fleet_core::{Capabilities, EndpointId, OperationId, Timestamp};
+use fleet_core::model::{HarnessKind, PermissionMode};
+use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_HOME_ENV};
+use fleet_core::{Capabilities, EndpointId, OperationId, SessionId, Timestamp};
 use fleet_harness::acp::{AcpFailure, ForkDiscard};
-use fleet_harness::agent_build::{retired_path_edit, valid_path_entry};
+use fleet_harness::agent_build::{reserved_var, retired_path_edit, valid_path_entry};
 use fleet_harness::endpoint::{GatewayEnvNames, ResolvedAuth, ResolvedEndpoint};
 use fleet_harness::{
     AgentInfo, EventSink, HarnessDriver, HarnessError, HarnessSession, ListChanged, SessionSpec,
 };
 use fleet_proc::{ShutdownLadder, Supervisor};
 use parking_lot::Mutex;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::agents::{AcpAgentConfig, EndpointEnvMapping};
 use crate::connection::AgentCaps;
@@ -202,10 +205,12 @@ impl Changed {
 }
 
 /// What an agent's session said it can choose between.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 struct Offers {
+    catalog: CancellationToken,
     models: Vec<ModelInfo>,
     effort: bool,
+    selects: Vec<SelectOptionInfo>,
 }
 
 fn offer_key(
@@ -221,28 +226,59 @@ impl AcpDriver {
         &self,
         agent: &AcpAgentConfig,
         endpoint: Option<EndpointId>,
+        catalog: CancellationToken,
         advertised: Advertised,
     ) -> bool {
         let Advertised {
             models,
+            selects,
             effort,
             defaults_known,
         } = advertised;
-        if models.is_empty() && !effort {
+        let key = offer_key(agent, endpoint);
+        let mut offers = self.offers.lock();
+        if catalog.is_cancelled() {
             return false;
         }
-        let mut offers = self.offers.lock();
-        let current = offers.entry(offer_key(agent, endpoint)).or_default();
-        if !models.is_empty() && (defaults_known || current.models.is_empty()) {
-            let next = Offers { models, effort };
-            let changed = *current != next;
-            *current = next;
-            changed
-        } else {
-            let changed = effort && !current.effort;
-            current.effort |= effort;
-            changed
+        offers.retain(|_, offers| {
+            !offers.catalog.is_cancelled() || !offers.models.is_empty() || offers.effort
+        });
+        let mut changed = false;
+        if !models.is_empty() || effort {
+            let current = offers.entry(key).or_default();
+            if !models.is_empty() && (defaults_known || current.models.is_empty()) {
+                changed = current.models != models || current.effort != effort;
+                current.models = models;
+                current.effort = effort;
+            } else if effort && !current.effort {
+                current.effort = true;
+                changed = true;
+            }
         }
+        let key = (agent.id.clone(), endpoint);
+        if let Some(mut selects) = selects
+            && (!selects.is_empty() || offers.contains_key(&key))
+        {
+            let current = offers.entry(key).or_default();
+            if current.catalog.is_cancelled() {
+                current.selects.clear();
+            }
+            current.catalog = catalog;
+            if !defaults_known {
+                for option in &mut selects {
+                    option.default_value = current
+                        .selects
+                        .iter()
+                        .find(|old| old.id == option.id)
+                        .and_then(|old| old.default_value.as_ref())
+                        .filter(|default| option.values.iter().any(|value| &value.id == *default))
+                        .cloned();
+                }
+            }
+            changed |= current.selects != selects;
+            current.selects = selects;
+        }
+        changed
     }
 
     /// Creates a driver. Must be called within a Tokio runtime only when
@@ -273,7 +309,16 @@ impl AcpDriver {
         });
         let agents: HashMap<_, _> = agents
             .into_iter()
-            .map(|agent| (agent.id.clone(), Arc::new(agent)))
+            .map(|mut agent| {
+                let routed = agent.routed.as_deref().unwrap_or(&agent);
+                if agent.required_account_proxy.is_some()
+                    && !valid_proxy_url_mapping(routed, cfg!(windows))
+                    && agent.unavailable_reason.is_none()
+                {
+                    agent.unavailable_reason = Some(REQUIRED_PROXY_URL_MAPPING.into());
+                }
+                (agent.id.clone(), Arc::new(agent))
+            })
             .collect();
         for agent in agents
             .values()
@@ -372,14 +417,16 @@ impl AcpDriver {
             ));
         }
         let _claim = self.lifecycle.created(key)?;
+        let required = agent.required_account_proxy.is_some();
         let agent = endpoint.and(agent.routed.as_ref()).unwrap_or(agent);
         let slot = self
             .pool
             .acquire_checked(
                 Placement {
                     agent,
+                    routed: endpoint.is_some(),
                     mode: source.reopen_mode(),
-                    env: launch_env(agent, endpoint, launch.env)?,
+                    env: launch_env(agent, endpoint, launch.env, required)?,
                     inherited: InheritedEnv::resolve(launch.env_inherit, &agent.env_inherit),
                     plugins: None,
                     native: Some(id),
@@ -412,7 +459,9 @@ pub(crate) fn capabilities_for(
 ) -> Capabilities {
     Capabilities {
         interrupt: true,
-        steer_mid_turn: config.steer_by_prompt,
+        steer_mid_turn: !config.require_model
+            && config.legacy_steer()
+            && !learned.is_some_and(|caps| caps.steer),
         compact: config.compact_by_command,
         resume: learned.map_or(config.known.resume, AgentCaps::can_resume),
         fork: learned.is_some_and(|c| c.fork),
@@ -436,16 +485,64 @@ pub(crate) fn capabilities_for(
     }
 }
 
+const REQUIRED_PROXY_URL_MAPPING: &str = "required proxy needs an endpoint URL mapping";
+
+fn valid_proxy_url_mapping(agent: &AcpAgentConfig, windows: bool) -> bool {
+    match &agent.env_from_endpoint {
+        None => false,
+        Some(EndpointEnvMapping::Vars {
+            base_url,
+            bearer,
+            api_key,
+        }) => {
+            let valid = |name: &str| {
+                let mut bytes = name.bytes();
+                bytes
+                    .next()
+                    .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+                    && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                    && {
+                        let folded = windows.then(|| name.to_ascii_uppercase());
+                        let key = folded.as_deref().unwrap_or(name);
+                        !reserved_var(key)
+                            && !matches!(key, SESSION_HOME_ENV | SESSION_CREDENTIAL_ENV)
+                    }
+            };
+            let Some(url) = base_url.as_deref().filter(|name| valid(name)) else {
+                return false;
+            };
+            [bearer, api_key].into_iter().flatten().all(|name| {
+                valid(name) && url != name.as_str() && (!windows || !url.eq_ignore_ascii_case(name))
+            })
+        }
+        Some(_) => true,
+    }
+}
+
 /// The environment edits that distinguish one agent process from another for
-/// this session: endpoint routing first, then the session's own env.
+/// this session. Required routing takes precedence over session edits.
 pub(crate) fn launch_env(
     agent: &AcpAgentConfig,
     endpoint: Option<&ResolvedEndpoint>,
     edits: &[(String, Option<String>)],
+    required: bool,
 ) -> Result<Vec<(String, Option<String>)>, HarnessError> {
+    if required && (endpoint.is_none() || !valid_proxy_url_mapping(agent, cfg!(windows))) {
+        return Err(HarnessError::Unsupported(REQUIRED_PROXY_URL_MAPPING));
+    }
     let mut env = Vec::new();
     let gemini = agent.env_from_endpoint == Some(EndpointEnvMapping::Gemini);
     if !gemini && let Some(endpoint) = endpoint {
+        if agent.ri_fleet_home.is_some() && endpoint.api != EndpointApi::OpenAiChat {
+            return Err(HarnessError::Unsupported(
+                "ri requires an OpenAI Chat endpoint",
+            ));
+        }
+        if agent.ri_fleet_home.is_some() && !endpoint.headers.is_empty() {
+            return Err(HarnessError::Unsupported(
+                "ri requires a gateway route for OpenAI Chat endpoints with static headers.",
+            ));
+        }
         // Starting an unrouted process for a session that asked for routing
         // would silently use the wrong account.
         let mapping = agent
@@ -456,6 +553,7 @@ pub(crate) fn launch_env(
             ))?;
         env.extend(mapping.env_edits(endpoint));
     }
+    let route_len = env.len();
     let agent_path = agent.env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v);
     let ferric_bin = edits
         .iter()
@@ -496,6 +594,9 @@ pub(crate) fn launch_env(
         }
         env.extend(EndpointEnvMapping::Gemini.env_edits(endpoint));
     }
+    if required {
+        env.rotate_left(route_len);
+    }
     Ok(env)
 }
 
@@ -507,7 +608,7 @@ impl HarnessDriver for AcpDriver {
 
     async fn retry_acp_close(
         &self,
-        spec: SessionSpec,
+        mut spec: SessionSpec,
         key: NativeKey,
         previous: OperationId,
     ) -> Result<(), HarnessError> {
@@ -520,17 +621,24 @@ impl HarnessDriver for AcpDriver {
             return Err(HarnessError::Unavailable(BINDING_CONFLICT.into()));
         }
         let agent = routed.unwrap_or(configured);
+        if agent.ri_fleet_home.is_some() && spec.permission_mode != PermissionMode::FullAccess {
+            return Err(HarnessError::Unsupported("ri requires Full Access"));
+        }
+        let launch = agent.ri_launch(&mut spec.cwd).await?.map(Arc::new);
+        let agent = launch.as_ref().unwrap_or(agent);
         let journal = spec
             .acp_journal
             .as_ref()
             .ok_or(HarnessError::Unsupported("ACP native close recovery"))?;
-        let env = launch_env(agent, spec.endpoint.as_ref(), &spec.env)?;
+        let required = configured.required_account_proxy.is_some();
+        let env = launch_env(agent, spec.endpoint.as_ref(), &spec.env, required)?;
         let inherited = InheritedEnv::resolve(&spec.env_inherit, &agent.env_inherit);
         let slot = self
             .pool
             .acquire_checked(
                 Placement {
                     agent,
+                    routed: spec.endpoint.is_some(),
                     mode: spec.permission_mode,
                     env,
                     inherited,
@@ -663,6 +771,12 @@ impl HarnessDriver for AcpDriver {
         HarnessKind::Acp
     }
 
+    fn required_account_proxy(&self, agent: Option<&str>) -> Option<(EndpointApi, Option<&str>)> {
+        let config = self.configured_agent(agent).ok()?;
+        let (api, default) = config.required_account_proxy.as_ref()?;
+        Some((*api, default.as_deref()))
+    }
+
     fn capabilities(&self, agent: Option<&str>) -> Capabilities {
         self.capabilities_for_route(agent, None)
     }
@@ -707,20 +821,44 @@ impl HarnessDriver for AcpDriver {
             .unwrap_or_default()
     }
 
+    fn select_options_for_route(
+        &self,
+        agent: Option<&str>,
+        endpoint: Option<EndpointId>,
+    ) -> Vec<SelectOptionInfo> {
+        let Ok(config) = self.resolve(agent) else {
+            return Vec::new();
+        };
+        self.offers
+            .lock()
+            .get(&(config.id.clone(), endpoint))
+            .filter(|offers| !offers.catalog.is_cancelled())
+            .map(|offers| offers.selects.clone())
+            .unwrap_or_default()
+    }
+
     fn catalog_routes(&self, agent: &str) -> Option<Vec<EndpointId>> {
         let config = self.agents.get(agent)?;
-        if config.env_from_endpoint != Some(EndpointEnvMapping::Gemini) {
-            return None;
-        }
         let mut routes: Vec<_> = self
             .offers
             .lock()
-            .keys()
-            .filter(|(id, _)| id == agent)
-            .filter_map(|(_, endpoint)| *endpoint)
+            .iter()
+            .filter(|((id, _), offers)| {
+                id == agent
+                    && (!offers.catalog.is_cancelled()
+                        || !offers.models.is_empty()
+                        || offers.effort)
+            })
+            .filter_map(|((_, endpoint), _)| *endpoint)
             .collect();
         routes.sort_unstable();
-        Some(routes)
+        (config.env_from_endpoint == Some(EndpointEnvMapping::Gemini) || !routes.is_empty())
+            .then_some(routes)
+    }
+
+    fn shares_route_models(&self, agent: &str) -> bool {
+        self.resolve(Some(agent))
+            .is_ok_and(|config| config.env_from_endpoint != Some(EndpointEnvMapping::Gemini))
     }
 
     /// `session/load` restores the conversation under the agent's saved
@@ -760,12 +898,17 @@ impl HarnessDriver for AcpDriver {
 
     async fn open(
         &self,
-        spec: SessionSpec,
+        mut spec: SessionSpec,
         sink: EventSink,
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
         let configured = self.resolve(spec.harness.agent.as_deref())?;
         let routed = spec.endpoint.as_ref().and(configured.routed.as_ref());
         let agent = routed.unwrap_or(configured);
+        if agent.ri_fleet_home.is_some() && spec.permission_mode != PermissionMode::FullAccess {
+            return Err(HarnessError::Unsupported("ri requires Full Access"));
+        }
+        let launch = agent.ri_launch(&mut spec.cwd).await?.map(Arc::new);
+        let agent = launch.as_ref().unwrap_or(agent);
         let namespace = Namespace {
             agent: configured.id.to_string(),
             store: NativeStore::for_route(&configured.id, routed.is_some()),
@@ -821,7 +964,8 @@ impl HarnessDriver for AcpDriver {
                 });
             }
         }
-        let env = launch_env(agent, spec.endpoint.as_ref(), &spec.env)?;
+        let required = configured.required_account_proxy.is_some();
+        let env = launch_env(agent, spec.endpoint.as_ref(), &spec.env, required)?;
         let inherited = InheritedEnv::resolve(&spec.env_inherit, &agent.env_inherit);
         // `agy` reads plugins per workspace folder set: the folder is
         // prepared first, and one process serves sessions that send the same
@@ -837,9 +981,10 @@ impl HarnessDriver for AcpDriver {
             }
             let slot = self
                 .pool
-                .acquire_checked(
+                .acquire_with_open_id(
                     Placement {
                         agent,
+                        routed: spec.endpoint.is_some(),
                         mode: spec.permission_mode,
                         env: env.clone(),
                         inherited: inherited.clone(),
@@ -850,26 +995,36 @@ impl HarnessDriver for AcpDriver {
                             && spec.model_hold.as_ref().is_some_and(|hold| hold.chosen))
                         .then_some(&sink),
                     },
-                    spec.check_open.as_ref(),
+                    spec.launch_check().as_ref(),
+                    Some(spec.session),
                 )
                 .await?;
             let conn = slot.connection();
-            tokio::time::timeout_at(open_deadline, conn.wait_ready())
+            let step = OpenStep::new("initialize", spec.session);
+            let ready = tokio::time::timeout_at(open_deadline, conn.wait_ready())
                 .await
-                .map_err(|_| HarnessError::Timeout("initialize ACP connection"))??;
+                .unwrap_or(Err(HarnessError::Timeout("initialize ACP connection")));
+            step.finish(&ready);
+            ready?;
+            if let Some((_, committed)) = &spec.open_authority {
+                committed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            if agent.ri_fleet_home.is_some() {
+                spec.ensure_can_open()?;
+            }
             if claim.is_some() {
                 let work = conn.router.work_until(open_deadline).await?;
                 break (slot, None, Some(work));
             }
             let connection = Arc::clone(conn);
-            match conn
-                .router
-                .begin_new(
-                    open_deadline,
-                    Some(Arc::new(move || connection.retire_provisional())),
-                )
-                .await
-            {
+            let retire: Arc<dyn Fn() + Send + Sync> =
+                Arc::new(move || connection.retire_provisional());
+            let result = if fork.is_some() {
+                conn.router.begin_fork(open_deadline, Some(retire)).await
+            } else {
+                conn.router.begin_new(open_deadline, Some(retire)).await
+            };
+            match result {
                 Ok(ingress) => break (slot, Some(ingress), None),
                 Err(HarnessError::Busy) => tokio::task::yield_now().await,
                 Err(error) => return Err(error),
@@ -880,6 +1035,7 @@ impl HarnessDriver for AcpDriver {
             on_process(conn.pid());
         }
         let endpoint = spec.endpoint_id;
+        let catalog = spec.endpoint_catalog.clone().unwrap_or_default();
         let result = tokio::time::timeout_at(
             open_deadline,
             session::open(
@@ -909,7 +1065,7 @@ impl HarnessDriver for AcpDriver {
             changed |= before.as_ref() != Some(&caps);
         }
         if let Ok(session) = &result {
-            changed |= self.record_offers(agent, endpoint, session.advertised());
+            changed |= self.record_offers(agent, endpoint, catalog, session.advertised());
         }
         if changed {
             self.changed.notify();
@@ -923,6 +1079,55 @@ impl HarnessDriver for AcpDriver {
 
     async fn shutdown(&self) {
         self.pool.shutdown().await;
+    }
+}
+
+pub(crate) struct OpenStep {
+    step: &'static str,
+    attempt_id: SessionId,
+    started: Instant,
+    elapsed: Option<Duration>,
+    outcome: &'static str,
+}
+
+impl OpenStep {
+    pub(crate) fn new(step: &'static str, attempt_id: SessionId) -> Self {
+        Self {
+            step,
+            attempt_id,
+            started: Instant::now(),
+            elapsed: None,
+            outcome: "cancelled",
+        }
+    }
+
+    pub(crate) fn finish<T>(mut self, result: &Result<T, HarnessError>) {
+        self.record(result);
+    }
+
+    pub(crate) fn record<T>(&mut self, result: &Result<T, HarnessError>) {
+        self.elapsed = Some(self.started.elapsed());
+        self.outcome = match result {
+            Ok(_) => "ok",
+            Err(HarnessError::Timeout(_)) => "timeout",
+            Err(HarnessError::Closed) => "closed",
+            Err(_) => "error",
+        };
+    }
+}
+
+impl Drop for OpenStep {
+    fn drop(&mut self) {
+        let elapsed = self.elapsed.unwrap_or_else(|| self.started.elapsed());
+        tracing::info!(
+            name: "acp_open_step",
+            parent: None,
+            step = self.step,
+            elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            outcome = self.outcome,
+            attempt_id = %self.attempt_id,
+            "acp_open_step"
+        );
     }
 }
 
@@ -963,6 +1168,68 @@ fn close_retry_cancellation_does_not_settle() {
 }
 
 #[cfg(test)]
+#[test]
+fn required_proxy_child_url_mapping() {
+    let route = ResolvedEndpoint {
+        name: "proxy".into(),
+        api: EndpointApi::Anthropic,
+        base_url: "http://127.0.0.1:1/r/test".into(),
+        auth: ResolvedAuth::Bearer(fleet_harness::endpoint::Secret::new("test-token")),
+        headers: std::collections::BTreeMap::new(),
+        compat: fleet_core::endpoint::EndpointCompat::default(),
+        model_override: None,
+    };
+    let inherited = InheritedEnv::Vars(vec![]);
+    for (url, credential, bearer, unix, windows) in [
+        (" \t", "TOKEN", true, false, false),
+        ("PROXY_URL", "FLEET_BUILD_SLOT_TOKEN", true, false, false),
+        ("PATH", "TOKEN", true, false, false),
+        ("PROXY=URL", "TOKEN", true, false, false),
+        ("PROXY\0URL", "TOKEN", true, false, false),
+        ("FLEET_BUILD_SLOT_URL", "TOKEN", true, false, false),
+        ("PROXY_URL", "proxy_url", true, true, false),
+        ("PROXY_URL", "TOKEN", true, true, true),
+        ("STRAßE", "STRASSE", true, false, false),
+        ("PROXY_URL", "Proxy_Url", false, true, false),
+        ("_proxy_url2", "Token_2", true, true, true),
+    ] {
+        let mut agent =
+            AcpAgentConfig::new("fixture", "unused").endpoint_mapping(EndpointEnvMapping::Vars {
+                base_url: Some(url.into()),
+                bearer: bearer.then(|| credential.into()),
+                api_key: (!bearer).then(|| credential.into()),
+            });
+        agent.required_account_proxy = Some((EndpointApi::Anthropic, None));
+        agent.routed = Some(Arc::new(agent.clone()));
+        agent.env_from_endpoint = None;
+        let driver = AcpDriver::new(AcpDriverConfig::new().agent(agent));
+        let preset = &driver.agents["fixture"];
+        let routed = preset.routed.as_deref().unwrap_or(preset);
+        for (windows, allowed) in [(false, unix), (true, windows)] {
+            let valid = valid_proxy_url_mapping(routed, windows);
+            assert_eq!(valid, allowed, "URL {url:?}, Windows {windows}");
+        }
+        let allowed = if cfg!(windows) { windows } else { unix };
+        let available = preset.unavailable_reason.is_none();
+        assert_eq!(available, allowed, "register {url:?}");
+        let session = [(url.into(), Some("native".into()))];
+        let env = launch_env(routed, Some(&route), &session, true);
+        assert_eq!(env.is_ok(), allowed, "launch {url:?}");
+        if let Ok(env) = env {
+            let mut cmd = tokio::process::Command::new("unused");
+            crate::connection::spawn_spec(routed, &routed.command, &inherited, &env)
+                .env_policy()
+                .apply(&mut cmd);
+            for (key, expected) in [(url, route.base_url.as_str()), (credential, "test-token")] {
+                assert!(cmd.as_std().get_envs().any(|(name, value)| {
+                    name == key && value == Some(std::ffi::OsStr::new(expected))
+                }));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod close_retry_tests {
     use super::*;
     use fleet_core::{
@@ -979,6 +1246,33 @@ mod close_retry_tests {
     };
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn ri_refuses_an_ask_mode_cold_close_retry() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let agent = AcpAgentConfig::ri(home.path().join("ri"), home.path());
+        let driver = AcpDriver::new(AcpDriverConfig::new().agent(agent));
+        let mut spec =
+            SessionSpec::new(SessionId::new(), HarnessKind::Acp, workspace.path().into());
+        spec.permission_mode = PermissionMode::Ask;
+        let key = NativeKey {
+            namespace: Namespace {
+                agent: "ri".into(),
+                store: NativeStore::Primary,
+            },
+            native_id: "synthetic-close-retry".into(),
+        };
+        let error = driver
+            .retry_acp_close(spec, key, OperationId::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, HarnessError::Unsupported("ri requires Full Access")),
+            "{error}"
+        );
+        assert!(!home.path().join("acp").exists());
+    }
 
     struct RetryJournal {
         store: Store,

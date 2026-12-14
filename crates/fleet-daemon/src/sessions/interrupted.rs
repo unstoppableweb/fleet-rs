@@ -9,7 +9,7 @@ use std::{
 use fleet_core::{
     SessionId, Timestamp, TurnId,
     event::{Notice, Provenance, Severity, TurnInput},
-    model::{HarnessKind, InterruptionCause, Session},
+    model::{HarnessKind, InterruptionCause, Session, SessionState},
 };
 use fleet_protocol::{
     PageRequest,
@@ -708,6 +708,7 @@ impl SessionManager {
             {
                 continue;
             }
+            let antigravity = self.env.is_antigravity_recovery_target(target_row);
             let mut parent = target_row.parent;
             let mut visited = HashSet::new();
             while let Some(id) = parent {
@@ -716,7 +717,11 @@ impl SessionManager {
                 }
                 let row = match rows.get(&id) {
                     Some(row) => row.clone(),
-                    None => self.get(id).await?,
+                    None => match self.get_optional(id).await? {
+                        Some(row) => row,
+                        None if antigravity => break,
+                        None => return Err(ServiceError::not_found(id)),
+                    },
                 };
                 if row
                     .interrupted
@@ -1036,12 +1041,21 @@ impl SessionManager {
                                     .await?;
                                 }
                             } else {
+                                let antigravity = env.is_antigravity_recovery_target(&row);
+                                let mut ancestor = row.parent.filter(|_| antigravity);
+                                for _ in 0..row.depth {
+                                    let Some(parent) = ancestor else { break };
+                                    ancestor = match env.get_optional_session(parent).await? {
+                                        Some(parent) if parent.state != SessionState::Stopped => parent.parent,
+                                        _ => return Err(ServiceError::conflict("This Antigravity delegate stays parked because a session above it in the delegation chain is stopped or missing.")),
+                                    };
+                                }
                                 let before = env.usage_mark(id);
                                 let reopened = env
                                     .reopen_interrupted(
                                         id,
                                         at,
-                                        row.parent.is_some(),
+                                        row.parent.is_some() && (!antigravity || record.mid_turn),
                                         (&context, origin),
                                         guard.as_ref(),
                                     )

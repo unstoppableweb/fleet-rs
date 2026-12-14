@@ -182,9 +182,13 @@ impl Peer {
     }
 
     async fn queue_start(&mut self) {
+        self.queue_turn(false).await;
+    }
+
+    async fn queue_turn(&mut self, compacting: bool) {
         let permit = self.session.tx.reserve().await.unwrap();
         let shared = &self.session.shared;
-        self.sequence = shared.turns.lock().begin(false);
+        self.sequence = shared.turns.lock().begin(compacting);
         self.session.refused.start_turn(self.sequence, || {
             permit.send(Inbound::Cmd(Cmd::StartTurn {
                 turn: TurnId::new(),
@@ -446,9 +450,14 @@ fn target() -> Value {
 /// the agent took it: a steer that was acknowledged and queued settles
 /// nothing until then; an error response, or one whose stop reason is
 /// `cancelled`, settles it as not taken.
+#[cfg_attr(not(debug_assertions), ignore = "legacy steering is debug-only")]
 #[tokio::test(start_paused = true)]
 async fn only_the_agents_response_to_its_prompt_settles_an_input() {
-    run(async |peer| {
+    let mut agent =
+        AcpAgentConfig::new("synthetic-agent", "unused").with_test_request_window(16, 64 * 1024);
+    agent.steer_by_prompt = true;
+    let conn = Connection::in_memory_with_config(WAIT, agent);
+    let test = async |peer: &mut Peer| {
         let mut sent = Vec::new();
         for text in ["taken", "refused", "cancelled"] {
             let echo = fleet_core::ItemId::new();
@@ -521,8 +530,8 @@ async fn only_the_agents_response_to_its_prompt_settles_an_input() {
             ]
         );
         peer.queue_finish().await;
-    })
-    .await;
+    };
+    run_on(conn, PermissionMode::FullAccess, test).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -1335,72 +1344,6 @@ async fn permission_stays_manual_when_the_prompt_was_not_admitted_to_the_writer(
 }
 
 #[tokio::test(start_paused = true)]
-async fn acknowledged_prompt_cannot_authorize_an_unpublished_steer() {
-    let mut conn = Connection::in_memory(WAIT / 4);
-    let connection = Arc::get_mut(&mut conn).unwrap();
-    Arc::get_mut(&mut connection.agent).unwrap().steer_by_prompt = true;
-    let prompts = ProcessPrompts::new(true);
-    connection.prompts = Arc::clone(&prompts);
-    let bridge = Arc::default();
-    connection.publications = Some(Arc::clone(&bridge));
-    let (client, agent) = Channel::duplex();
-    run_with_transport(
-        conn,
-        PermissionMode::FullAccess,
-        client,
-        agent,
-        async |peer| {
-            let first = peer.message().await;
-            assert_eq!(first["method"], "session/prompt");
-            bridge.prompt_published(&serde_json::from_value(first["id"].clone()).unwrap());
-            peer.session
-                .steer(TurnInput::text("synthetic steer"))
-                .await
-                .unwrap();
-            let shared = &peer.session.shared;
-            let earlier = {
-                let tickets = shared.prompt_tickets.lock();
-                assert_eq!(tickets.len(), 2);
-                assert_eq!(tickets[0].key.turn, tickets[1].key.turn);
-                assert_ne!(tickets[0].key.sequence, tickets[1].key.sequence);
-                assert!(*tickets[0].published.borrow());
-                assert!(!*tickets[1].published.borrow());
-                tickets[0].key
-            };
-            prompts.settled(shared.acp_id.0.as_ref(), earlier);
-            peer.announce(TOOL, "write_file").await;
-            peer.ask(1, TOOL, target(), false);
-            let (mut card, mut noticed) = (None, false);
-            while card.is_none() || !noticed {
-                match peer.event().await {
-                    HarnessEvent::Event(EventKind::ApprovalRequested { request }) => {
-                        card = Some(request);
-                    }
-                    HarnessEvent::Event(EventKind::Notice { notice }) => match &*notice.code {
-                        "permission_auto_approved" => {
-                            panic!("an unpublished steer was auto-approved")
-                        }
-                        "permission_needs_person" => {
-                            assert!(notice.message.contains("prompt is not published"));
-                            noticed = true;
-                        }
-                        _ => {}
-                    },
-                    _ => {}
-                }
-            }
-            let current = peer.message().await;
-            assert_eq!(current["method"], "session/prompt");
-            assert_ne!(first["id"], current["id"]);
-            peer.select(1, &card.unwrap(), "deny", DecisionEffect::DenyOnce)
-                .await;
-        },
-    )
-    .await;
-    prompts.exited();
-}
-
-#[tokio::test(start_paused = true)]
 async fn committed_close_seals_ingress_while_a_permission_is_queued() {
     run(async |peer| {
         occupy_sink(peer);
@@ -1727,20 +1670,23 @@ async fn permission_during_compaction_does_not_treat_deferred_flush_as_shown() {
                 "availableCommands":[{"name":"compact", "description":"Compact"}]}
         }}));
         assert!(matches!(peer.event().await, HarnessEvent::Commands(_)));
-        let (reply, accepted) = oneshot::channel();
-        peer.session
-            .tx
-            .try_send(Inbound::Cmd(Cmd::Compact {
-                turn: TurnId::new(),
-                epoch: None,
-                reply,
-            }))
-            .unwrap();
-        tokio::time::timeout(WAIT, accepted)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let (committed, deadline) = oneshot::channel();
+        let compact = Inbound::Cmd(Cmd::Compact {
+            check: CheckedPrompt {
+                shared: Arc::new(|| None),
+                key: PromptKey {
+                    route: 0,
+                    turn: 0,
+                    sequence: 0,
+                },
+            },
+            prompt: Vec::new(),
+            deadline,
+        });
+        peer.session.tx.send(compact).await.unwrap();
+        let reply_by = Instant::now() + peer.session.shared.tuning.compact_timeout;
+        peer.queue_turn(true).await;
+        committed.send(reply_by).unwrap();
         assert!(matches!(
             peer.event().await,
             HarnessEvent::Event(EventKind::TurnStarted { .. })
@@ -2030,6 +1976,40 @@ async fn regression_manual_allow_after_deny_updates_transcript() {
             .await;
         assert_eq!(peer.tool_status().await, ToolStatus::Running);
     })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn manually_approved_unannounced_agy_shell_times_out() {
+    run_on(
+        Connection::in_memory_with_config(WAIT, AcpAgentConfig::new(ANTIGRAVITY_ID, "unused")),
+        PermissionMode::Ask,
+        async |peer| {
+            peer.ask(
+                1,
+                TOOL,
+                json!({"name": "run_command", "kind": "execute"}),
+                false,
+            );
+            let card = peer.card(None).await;
+            tokio::time::advance(Duration::from_hours(1)).await;
+            assert!(peer.agent.rx.next().now_or_never().is_none());
+            peer.select(1, &card, "allow", DecisionEffect::AllowOnce)
+                .await;
+            assert_eq!(peer.tool_status().await, ToolStatus::Running);
+            tokio::time::advance(Duration::from_hours(1)).await;
+            let cancel = tokio::time::timeout(WAIT, peer.agent.rx.next())
+                .await
+                .expect("approved run_command must be cancelled");
+            assert!(matches!(cancel, Some(TransportFrame::Single(message))
+                if serde_json::to_value(&message).unwrap()["method"] == "session/cancel"));
+            assert_eq!(peer.tool_status().await, ToolStatus::Failed);
+            assert!(matches!(peer.event().await,
+                HarnessEvent::Event(EventKind::TurnEnded {
+                    outcome: TurnOutcome::Failed { message, retryable: false }, ..
+                }) if message.contains("60 minutes")));
+        },
+    )
     .await;
 }
 

@@ -133,6 +133,8 @@ impl EnvScope {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct SpawnProfile {
     pub(crate) binary: OsString,
+    #[cfg(unix)]
+    install_file: Option<(u64, u64)>,
     mode: PermissionMode,
     config_overrides: Vec<(String, String)>,
     env: Vec<(String, Option<String>)>,
@@ -151,12 +153,54 @@ impl SpawnProfile {
     ) -> Self {
         Self {
             binary: binary.into(),
+            #[cfg(unix)]
+            install_file: None,
             mode,
             config_overrides: canonicalize(config_overrides),
             env: canonicalize(env),
             session_assignments: BTreeSet::new(),
             env_scope: EnvScope::default(),
         }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn with_install_key(mut self) -> Self {
+        if let Some((path, file)) = self.install_key() {
+            self.install_file = file;
+            self.binary = path.into_os_string();
+        }
+        self
+    }
+
+    /// The program file this profile resolves to now, as a fresh open
+    /// resolves it: the canonical path, and the file's device and inode.
+    #[cfg(unix)]
+    fn install_key(&self) -> Option<(std::path::PathBuf, Option<(u64, u64)>)> {
+        use rustix::fs::{self, Access};
+        use std::{env, os::unix::fs::MetadataExt as _};
+        let explicit = self.binary.as_encoded_bytes().contains(&b'/');
+        let search = match self.env.iter().find(|(name, _)| name == "PATH") {
+            _ if explicit => Some(OsString::new()),
+            Some((_, path)) => path.as_ref().map(OsString::from),
+            None => env::var_os("PATH").map(|path| fleet_proc::harness_path(&path).unwrap_or(path)),
+        };
+        let path = env::split_paths(&search.unwrap_or_else(|| "/usr/bin:/bin".into()))
+            .map(|dir| dir.join(&self.binary))
+            .find(|path| explicit || path.is_file() && fs::access(path, Access::EXEC_OK).is_ok())?
+            .canonicalize()
+            .ok()?;
+        let file = path.metadata().ok().map(|meta| (meta.dev(), meta.ino()));
+        Some((path, file))
+    }
+
+    /// Whether this configured profile (taken before a launch rewrites it)
+    /// now resolves to another program file than `key`, a pool key. A missing
+    /// program is no change.
+    #[cfg(unix)]
+    pub(crate) fn install_moved(&self, key: &Self) -> bool {
+        self.install_key().is_some_and(|(path, file)| {
+            file.is_some() && (path.as_os_str() != key.binary || file != key.install_file)
+        })
     }
 
     /// Sets how much of the daemon's environment the process inherits.
@@ -255,7 +299,7 @@ impl fmt::Debug for SpawnProfile {
             )
             .field("env_scope", &self.env_scope)
             .field("session_assignment_count", &self.session_assignments.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -349,7 +393,7 @@ impl Connector for SpawnConnector {
         let mut spec = SpawnSpec::new(profile.binary())
             .arg("app-server")
             .label(APP_SERVER_LABEL)
-            .env(profile.env_scope().base_policy());
+            .env(profile.env_scope().base_policy().with_harness_path());
         for (key, value) in profile.config_overrides() {
             spec = spec.arg("-c").arg(format!("{key}={value}"));
         }
@@ -364,13 +408,34 @@ impl Connector for SpawnConnector {
             .copied()
             .chain(profile.session_assignments.iter().map(String::as_str))
             .collect();
-        let mut child = self
-            .supervisor
-            .spawn_with_env_removals(spec, removals.map(Arc::as_ref), &protected)
-            .map_err(|e| CodexError::Launch {
-                program: program.clone(),
-                message: e.to_string(),
-            })?;
+        let child =
+            self.supervisor
+                .spawn_with_env_removals(spec, removals.map(Arc::as_ref), &protected);
+        let mut child = match child {
+            Ok(child) => child,
+            Err(error) => {
+                let missing = matches!(&error, fleet_proc::ProcError::Spawn { source, .. } if source.kind() == std::io::ErrorKind::NotFound);
+                #[cfg(unix)]
+                let missing = missing && {
+                    let profile = profile.clone();
+                    tokio::task::spawn_blocking(move || {
+                        if profile.binary().as_encoded_bytes().contains(&b'/') {
+                            return matches!(std::fs::exists(profile.binary()), Ok(false));
+                        }
+                        profile.with_install_key().install_file.is_none()
+                    })
+                    .await
+                    .unwrap_or(false)
+                };
+                if missing {
+                    return Err(CodexError::MissingStartFile(program));
+                }
+                return Err(CodexError::Launch {
+                    program,
+                    message: error.to_string(),
+                });
+            }
+        };
         let (Some(stdin), Some(stdout)) = (child.take_stdin(), child.take_stdout()) else {
             return Err(CodexError::Launch {
                 program,
@@ -445,6 +510,34 @@ impl ProcessControl for ChildControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn install_key_skips_an_inaccessible_path_entry() {
+        use std::{env, fs, os::unix::fs::PermissionsExt as _};
+
+        if rustix::process::getuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let denied = dir.path().join("denied");
+        let allowed = dir.path().join("allowed");
+        for (directory, mode) in [(&denied, 0o001), (&allowed, 0o755)] {
+            fs::create_dir(directory).unwrap();
+            let binary = directory.join("codex");
+            fs::write(&binary, []).unwrap();
+            fs::set_permissions(binary, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let path = env::join_paths([denied, allowed.clone()]).unwrap();
+        let edits = [("PATH".into(), Some(path.into_string().unwrap()))];
+        let key = SpawnProfile::new("codex", PermissionMode::Ask, [], edits).with_install_key();
+        let expected = allowed.join("codex").canonicalize().unwrap();
+        assert_eq!(
+            key.binary(),
+            expected.as_os_str(),
+            "use the executable PATH entry"
+        );
+    }
 
     #[test]
     fn profiles_are_canonical() {
@@ -832,7 +925,7 @@ mod tests {
                 ))
                 .await
                 .unwrap_err();
-            assert!(matches!(err, CodexError::Launch { .. }), "{err:?}");
+            assert!(matches!(err, CodexError::MissingStartFile(_)), "{err:?}");
         }
 
         #[tokio::test]

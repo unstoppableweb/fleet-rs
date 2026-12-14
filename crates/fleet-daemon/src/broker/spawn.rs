@@ -35,7 +35,7 @@ use super::state::{
 use super::{FollowupDispatch, Inner};
 use crate::ctx::{AdmissionQueue, AdmissionWatch, RequestCtx};
 use crate::endpoints::is_antigravity;
-use crate::error::{ServiceError, ServiceResult};
+use crate::error::{ServiceError, ServiceResult, UnsentCause};
 use crate::reach::SendGuard;
 use crate::sessions::{ChildLaunch, ChildSpec, DelegateRouteChoice, ExpectedCheckout};
 use crate::worktrees::ReuseRequest;
@@ -1023,26 +1023,25 @@ impl Inner {
     async fn spawn_reach(
         &self,
         parent: SessionId,
-        plan: &LaunchPlan,
+        mode: PermissionMode,
         authority: &crate::reach::QueuedAuthority,
     ) -> Result<(), ToolError> {
         let floor = self.reach.queued_sender_floor(parent, authority).await;
-        if plan.permission_mode.within(floor) {
+        if mode.within(floor) {
             return Ok(());
         }
         tracing::warn!(
             target: "fleet::audit",
             parent = %parent,
-            planned = ?plan.permission_mode,
+            planned = ?mode,
             ?floor,
             "refused queued delegate launch outside its parent's reach"
         );
         Err(ToolError::new(
             "policy_blocked",
             format!(
-                "the delegate was to start with permission_mode {:?}, more than you have now ({floor:?}), so it was not started; \
+                "the delegate was to start with permission_mode {mode:?}, more than you have now ({floor:?}), so it was not started; \
                  ask the person, or start one at your own level",
-                plan.permission_mode
             ),
         ))
     }
@@ -1105,7 +1104,10 @@ impl Inner {
         // Checked again at launch: a spawn can wait in its tree's queue while
         // its parent is narrowed. A refusal fails the launch, like any other.
         let refused = match &authority {
-            Some(authority) => self.spawn_reach(parent, &plan, authority).await.err(),
+            Some(authority) => self
+                .spawn_reach(parent, plan.permission_mode, authority)
+                .await
+                .err(),
             None => None,
         };
         let mut launch_grant = None;
@@ -1114,6 +1116,21 @@ impl Inner {
         } else {
             let followups = authority.as_ref().map_or_else(Arc::default, |authority| {
                 Arc::from(authority.followups.as_slice())
+            });
+            let launch_guard: Option<SendGuard> = authority.clone().map(|authority| {
+                let inner = Arc::clone(self);
+                let mode = plan.permission_mode;
+                Arc::new(move || {
+                    let (inner, authority) = (Arc::clone(&inner), authority.clone());
+                    Box::pin(async move {
+                        inner
+                            .spawn_reach(parent, mode, &authority)
+                            .await
+                            .map_err(|error| {
+                                ServiceError::new(ErrorCode::Unauthorized, error.message).not_sent()
+                            })
+                    }) as futures::future::BoxFuture<'static, ServiceResult<()>>
+                }) as SendGuard
             });
             let authority = authority.map(|auth| self.spawn_guard(parent, child, auth));
             let guard =
@@ -1154,6 +1171,7 @@ impl Inner {
                         Arc::clone(&reply),
                         ChildLaunch {
                             guard,
+                            launch_guard,
                             route_choice: plan.route_choice,
                             cancel: Some(cancel.clone()),
                             admission,
@@ -1249,7 +1267,8 @@ impl Inner {
             (Err(error), None) => {
                 // A tool call still waiting is told directly; otherwise the
                 // parent hears of the failure like of any other end.
-                let waiting = reply.as_ref().is_some_and(|r| !r.is_closed());
+                let waiting = reply.as_ref().is_some_and(|r| !r.is_closed())
+                    && error.unsent_cause != Some(UnsentCause::OpenFailed);
                 let reason = CompactString::from(format!("{}: {}", error.code, error.message));
                 self.settle_and_follow(
                     child,

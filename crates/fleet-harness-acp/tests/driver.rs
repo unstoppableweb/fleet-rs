@@ -2397,6 +2397,53 @@ async fn updates_before_the_new_session_response_are_staged_and_routed() {
     driver.shutdown().await;
 }
 
+#[tokio::test]
+async fn open_emits_three_fixed_step_events() {
+    use tracing::instrument::WithSubscriber as _;
+
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .without_time()
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let marker = "synthetic-private-input";
+    let (driver, _) = driver(vec![mock("mock").env("MOCK_SYSTEM_PROMPT", "1")]);
+    let mut spec = spec("mock");
+    spec.system_prompt_append = Some(marker.into());
+    let attempt_id = spec.session.to_string();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let opened = open_spec(&driver, spec).with_subscriber(subscriber).await;
+        driver.shutdown().await;
+        opened.unwrap();
+    })
+    .await
+    .expect("open and shutdown finish within ten seconds");
+
+    let log = log_text(&log);
+    let events: Vec<serde_json::Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|event: &serde_json::Value| event["fields"]["message"] == "acp_open_step")
+        .collect();
+    let steps: Vec<_> = events
+        .iter()
+        .map(|event| event["fields"]["step"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        steps,
+        ["spawn", "initialize", "session/new"],
+        "open emits the exact step list"
+    );
+    for event in events {
+        let fields = &event["fields"];
+        assert!(fields["elapsed_ms"].is_u64());
+        assert_eq!(fields["outcome"], "ok");
+        assert_eq!(fields["attempt_id"].as_str(), Some(attempt_id.as_str()));
+    }
+    assert!(!log.contains(marker), "step logs omit the input marker");
+}
+
 /// The next command report, skipping every other event (a test that wants the
 /// events too reads the stream itself).
 async fn next_report(stream: &mut EventStream) -> fleet_core::commands::CommandReport {
@@ -3361,8 +3408,14 @@ async fn a_guarded_session_takes_no_steer_and_no_compaction_through_a_hold() {
         .await
         .expect("confirmed");
     let steer = session.steer(TurnInput::text("more")).await;
+    #[cfg(debug_assertions)]
     assert!(
         matches!(&steer, Err(HarnessError::Unavailable(m)) if m.contains("middle of a turn")),
+        "{steer:?}"
+    );
+    #[cfg(not(debug_assertions))]
+    assert!(
+        matches!(&steer, Err(HarnessError::Unsupported("steer"))),
         "{steer:?}"
     );
     session.interrupt().await.unwrap();
@@ -4011,6 +4064,122 @@ fn endpoint(base: &str) -> ResolvedEndpoint {
     }
 }
 
+#[tokio::test]
+async fn select_catalog_does_not_fall_back_to_native() {
+    let agent = mock("mock")
+        .env("MOCK_MODELS", "1")
+        .env("MOCK_EFFORTS", "1")
+        .env("MOCK_SELECT_VALUE", "native-only")
+        .endpoint_mapping(EndpointEnvMapping::Gemini);
+    let (driver, _supervisor) = driver(vec![agent]);
+    let route = fleet_core::EndpointId::new();
+    let selects = |endpoint| driver.select_options_for_route(Some("mock"), endpoint);
+    assert_eq!(selects(Some(route)).as_slice(), &[]);
+
+    let (_native, _stream) = open_spec(&driver, spec("mock")).await.unwrap();
+    assert_eq!(selects(None)[0].values[0].id, "native-only");
+    assert_eq!(
+        selects(Some(route)).as_slice(),
+        &[],
+        "a cold route has no offers"
+    );
+
+    let mut request = spec("mock");
+    request.endpoint_id = Some(route);
+    request.endpoint = Some(ResolvedEndpoint {
+        api: EndpointApi::Gemini,
+        ..endpoint("http://127.0.0.1:9/synthetic")
+    });
+    let catalog_token = tokio_util::sync::CancellationToken::new();
+    request.endpoint_catalog = Some(catalog_token.clone());
+    request
+        .env
+        .push(("MOCK_SELECT_VALUE".into(), Some("route-only".into())));
+    let (_routed, _stream) = open_spec(&driver, request).await.unwrap();
+    let catalog = selects(Some(route));
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0].id, "compaction_model");
+    assert_eq!(catalog[0].values[0].id, "route-only");
+    assert_eq!(catalog[0].default_value, None);
+    assert_eq!(selects(None)[0].values[0].id, "native-only");
+    catalog_token.cancel();
+    assert_eq!(selects(Some(route)).as_slice(), &[]);
+    let caps = driver.capabilities_for_route(Some("mock"), Some(route));
+    assert!(caps.reasoning_effort);
+    driver.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_gemini_route_exposes_its_own_selects() {
+    let agent = mock("mock")
+        .env("MOCK_MODELS", "1")
+        .endpoint_mapping(EndpointEnvMapping::Vars {
+            base_url: Some("MOCK_BASE_URL".into()),
+            bearer: Some("MOCK_TOKEN".into()),
+            api_key: None,
+        });
+    let (driver, _supervisor) = driver(vec![agent]);
+    let route = fleet_core::EndpointId::new();
+    let mut request = spec("mock");
+    request.endpoint_id = Some(route);
+    request.endpoint = Some(endpoint("http://127.0.0.1:9/synthetic"));
+    request
+        .env
+        .push(("MOCK_SELECT_VALUE".into(), Some("routed".into())));
+    let (_session, _stream) = open_spec(&driver, request).await.unwrap();
+    assert_eq!(driver.catalog_routes("mock"), Some(vec![route]));
+    assert_eq!(
+        driver.select_options_for_route(Some("mock"), Some(route))[0].values[0].id,
+        "routed"
+    );
+    assert_eq!(
+        driver
+            .select_options_for_route(Some("mock"), None)
+            .as_slice(),
+        &[]
+    );
+    driver.shutdown().await;
+}
+
+#[tokio::test]
+async fn resume_and_fork_preserve_listed_defaults() {
+    let agent = mock("mock")
+        .env("MOCK_MODELS", "1")
+        .env("MOCK_SELECT_VALUE", "learned")
+        .env("MOCK_SELECT_CURRENT", "learned")
+        .env("MOCK_RESUME", "1")
+        .env("MOCK_FORK", "1")
+        .env("MOCK_FORK_MODELS", "1");
+    let (driver, _supervisor) = driver(vec![agent]);
+    let (_fresh, _stream) = open(&driver, "mock").await;
+    let defaults = || {
+        driver
+            .select_options_for_route(Some("mock"), None)
+            .first()
+            .and_then(|option| option.default_value.clone())
+    };
+    assert_eq!(defaults().as_deref(), Some("learned"));
+    let mut fork = resuming("mock", "source");
+    fork.resume_mode = ResumeMode::Fork { at: None };
+    fork.env
+        .push(("MOCK_SELECT_CURRENT".into(), Some("restored".into())));
+    let (_forked, _stream) = open_spec(&driver, fork).await.unwrap();
+    assert_eq!(
+        defaults().as_deref(),
+        Some("learned"),
+        "fork must keep the learned default"
+    );
+    let (_resumed, _stream) = open_spec(&driver, resuming("mock", "source"))
+        .await
+        .unwrap();
+    assert_eq!(
+        defaults().as_deref(),
+        Some("learned"),
+        "omitted options must not change the cache"
+    );
+    driver.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn endpoint_routing_is_part_of_the_process_key() {
     let mapping = EndpointEnvMapping::Vars {
@@ -4232,6 +4401,206 @@ fn log_agent(id: &str, log: &tempfile::NamedTempFile) -> AcpAgentConfig {
 
 fn log_text(log: &tempfile::NamedTempFile) -> String {
     std::fs::read_to_string(log.path()).unwrap()
+}
+
+#[tokio::test]
+async fn ri_refuses_static_headers_on_a_direct_endpoint_before_launch() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let agent = AcpAgentConfig::ri(MOCK, home.path())
+        .env("MOCK_LOG", log.path().display().to_string())
+        .env("MOCK_RI_ENDPOINT", "1")
+        .env("MOCK_MODES", "1")
+        .env("MOCK_START_MODE", "fullAccess")
+        .env("MOCK_MODE_IDS", "fullAccess");
+    let (driver, _) = driver(vec![agent]);
+    let mut request = spec("ri");
+    request.cwd = workspace.path().to_owned();
+    request.permission_mode = PermissionMode::FullAccess;
+    request.endpoint = Some(ResolvedEndpoint {
+        api: EndpointApi::OpenAiChat,
+        auth: ResolvedAuth::Bearer(Secret::new("synthetic-ri-bearer")),
+        headers: BTreeMap::from([("X-Test".into(), "synthetic".into())]),
+        ..endpoint("http://127.0.0.1:1/v1")
+    });
+    let result = open_spec(&driver, request).await;
+    driver.shutdown().await;
+    assert!(log_text(&log).is_empty(), "ri launched");
+    assert!(matches!(
+        result,
+        Err(HarnessError::Unsupported(
+            "ri requires a gateway route for OpenAI Chat endpoints with static headers."
+        ))
+    ));
+}
+
+#[tokio::test]
+async fn ri_rejects_a_non_chat_endpoint_before_mapping() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let agent = AcpAgentConfig::ri(MOCK, home.path());
+    let (driver, supervisor) = driver(vec![agent]);
+    let mut request = spec("ri");
+    request.cwd = workspace.path().to_owned();
+    request.permission_mode = PermissionMode::FullAccess;
+    request.endpoint = Some(ResolvedEndpoint {
+        api: EndpointApi::OpenAiResponses,
+        auth: ResolvedAuth::Bearer(Secret::new("synthetic-ri-bearer")),
+        ..endpoint("http://127.0.0.1:1/v1")
+    });
+    let result = open_spec(&driver, request).await;
+    driver.shutdown().await;
+    assert_eq!(supervisor.spawned_total(), 0);
+    assert!(matches!(result, Err(HarnessError::Unsupported(_))));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn configured_executable_is_checked_on_open() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let binary = home.path().join("ri");
+    let replacement = home.path().join("replacement");
+    std::os::unix::fs::symlink(MOCK, &binary).unwrap();
+    let agent = AcpAgentConfig::ri(&binary, home.path());
+    std::os::unix::fs::symlink("/bin/sh", &replacement).unwrap();
+    std::fs::rename(replacement, binary).unwrap();
+    let (driver, supervisor) = driver(vec![agent]);
+    let mut request = spec("ri");
+    request.cwd = workspace.path().to_owned();
+    request.permission_mode = PermissionMode::FullAccess;
+    request.endpoint = Some(ResolvedEndpoint {
+        api: EndpointApi::OpenAiChat,
+        ..endpoint("http://127.0.0.1:1/v1")
+    });
+    assert!(open_spec(&driver, request).await.is_err());
+    assert_eq!(supervisor.spawned_total(), 0);
+}
+
+#[tokio::test]
+async fn routed_process_exit_reports_status() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("off,fleet_proc::stderr=debug,fleet_harness_acp::connection=debug")
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let _trace = tracing::subscriber::set_default(subscriber);
+    let mut old = routed_mock("old");
+    old.min_version = Some((1, 5));
+    let (driver, _) = driver(vec![old, routed_mock("mock")]);
+    let init = open_spec(&driver, routed_spec("old")).await.err().unwrap();
+    let init = init.to_string();
+    assert!(init.contains("1.5") && !init.contains("0.0.1"));
+    let (session, mut stream) = open_spec(&driver, routed_spec("mock")).await.unwrap();
+    session
+        .start_turn(TurnId::new(), TurnInput::text("crashroute"))
+        .await
+        .unwrap();
+    let (events, error) = wait_for_exit(&mut stream).await;
+    let error = error.expect("crash result");
+    assert!(error.contains("exited with code 17"));
+    assert!(!error.contains("route-token"));
+    assert!(!log_text(&log).contains("route-token"));
+    assert!(!log_text(&log).contains("0.0.1"));
+    assert!(
+        matches!(outcome(&events), TurnOutcome::Failed { message, .. }
+        if message.contains("exited with code 17") && !message.contains("route-token"))
+    );
+}
+
+#[tokio::test]
+async fn routed_rpc_errors_report_the_failed_operation() {
+    let (driver, _) = driver(vec![
+        routed_mock("init").env("MOCK_INIT_ERROR", "1"),
+        routed_mock("prompt"),
+    ]);
+    let init = open_spec(&driver, routed_spec("init"))
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    let (session, mut stream) = open_spec(&driver, routed_spec("prompt")).await.unwrap();
+    let events = run_turn(&session, &mut stream, "failroute").await;
+    assert!(init.contains("initialize") && !init.contains("route-token"));
+    assert!(
+        matches!(outcome(&events), TurnOutcome::Failed { message, .. }
+        if message.contains("session/prompt") && !message.contains("route-token"))
+    );
+    driver.shutdown().await;
+}
+
+fn routed_mock(id: &str) -> AcpAgentConfig {
+    mock(id).endpoint_mapping(EndpointEnvMapping::Vars {
+        base_url: None,
+        bearer: Some("MOCK_ROUTE_VALUE".into()),
+        api_key: None,
+    })
+}
+
+fn routed_spec(id: &str) -> SessionSpec {
+    let mut request = spec(id);
+    request.endpoint = Some(endpoint("http://127.0.0.1:1/v1"));
+    request
+}
+
+#[tokio::test]
+async fn ri_uses_typed_endpoint_env_without_setting_mode() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().join("a workspace");
+    std::fs::create_dir(&cwd).unwrap();
+    let agent = AcpAgentConfig::ri(MOCK, home.path())
+        .env("MOCK_LOG", log.path().display().to_string())
+        .env("MOCK_RI_ENDPOINT", "1")
+        .env("MOCK_MODES", "1")
+        .env("MOCK_START_MODE", "fullAccess")
+        .env("MOCK_MODE_IDS", "fullAccess");
+    let (driver, _) = driver(vec![agent]);
+    assert_eq!(
+        driver.capabilities(Some("ri")).permission_modes,
+        [PermissionMode::FullAccess]
+    );
+    assert!(!driver.capabilities(Some("ri")).resume);
+    let mut request = spec("ri");
+    request.cwd = cwd.clone();
+    request.permission_mode = PermissionMode::FullAccess;
+    request.endpoint = Some(ResolvedEndpoint {
+        api: EndpointApi::OpenAiChat,
+        auth: ResolvedAuth::Bearer(Secret::new("synthetic-ri-bearer")),
+        ..endpoint("http://127.0.0.1:1/v1")
+    });
+    let _routed = open_spec(&driver, request).await.unwrap();
+    let mut native = spec("ri");
+    native.cwd = cwd;
+    native.permission_mode = PermissionMode::FullAccess;
+    let _native = open_spec(&driver, native).await.unwrap();
+    driver.shutdown().await;
+    let trace = log_text(&log);
+    assert!(trace.lines().any(|line| line == "ri typed endpoint"));
+    assert!(trace.lines().any(|line| line == "ri no endpoint"));
+    assert_eq!(
+        trace
+            .lines()
+            .filter(|line| *line == "ri launch paths")
+            .count(),
+        2
+    );
+    assert!(!trace.contains("set_mode"));
+    let mut states = std::fs::read_dir(home.path().join("acp/ri")).unwrap();
+    let state = states.next().unwrap().unwrap();
+    assert!(states.next().is_none());
+    #[cfg(not(unix))]
+    let _ = state;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            state.metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
 }
 
 async fn wait_for_log(log: &tempfile::NamedTempFile, needle: &str) {
@@ -6002,6 +6371,7 @@ fn assert_steer_result(events: &[EventKind], turn: TurnId, expected: &TurnOutcom
     );
 }
 
+#[cfg_attr(not(debug_assertions), ignore = "legacy steering is debug-only")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phase04_steer_keeps_one_turn_with_total_usage() {
     let (driver, _sup) = driver(vec![phase04_agent()]);
@@ -6030,6 +6400,7 @@ async fn phase04_steer_keeps_one_turn_with_total_usage() {
     driver.shutdown().await;
 }
 
+#[cfg_attr(not(debug_assertions), ignore = "legacy steering is debug-only")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phase04_review3_steer_keeps_the_open_assistant_message() {
     let (driver, _sup) = driver(vec![phase04_agent()]);
@@ -6070,6 +6441,7 @@ fn user_texts(events: &[EventKind]) -> Vec<&str> {
         .collect()
 }
 
+#[cfg_attr(not(debug_assertions), ignore = "legacy steering is debug-only")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phase04_review3_ordered_anonymous_echoes_with_a_shared_prefix_are_not_repeated() {
     let (driver, _sup) = driver(vec![phase04_agent()]);
@@ -6087,6 +6459,7 @@ async fn phase04_review3_ordered_anonymous_echoes_with_a_shared_prefix_are_not_r
     driver.shutdown().await;
 }
 
+#[cfg_attr(not(debug_assertions), ignore = "legacy steering is debug-only")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phase04_cancel_waits_for_the_entire_steered_turn() {
     let log = tempfile::NamedTempFile::new().unwrap();
@@ -6128,7 +6501,8 @@ async fn phase04_cancel_waits_for_the_entire_steered_turn() {
 async fn phase04_compaction_uses_the_current_command_list() {
     let (driver, _sup) = driver(vec![phase04_agent()]);
     let caps = driver.capabilities(Some(fleet_harness_acp::ANTIGRAVITY_ID));
-    assert!(caps.steer_mid_turn && caps.compact && !caps.compact_instructions);
+    assert_eq!(caps.steer_mid_turn, cfg!(debug_assertions));
+    assert!(caps.compact && !caps.compact_instructions);
     let (session, mut stream) = open(&driver, fleet_harness_acp::ANTIGRAVITY_ID).await;
     assert!(report_names(&next_report(&mut stream).await).contains(&"compact"));
     assert!(matches!(
@@ -6229,6 +6603,7 @@ async fn phase04_review_interrupt_reaches_agent_while_actor_is_backed_up() {
     );
 }
 
+#[cfg_attr(not(debug_assertions), ignore = "legacy steering is debug-only")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phase04_review3_steer_refuses_a_reply_already_waiting_for_the_actor() {
     let log = tempfile::NamedTempFile::new().unwrap();
@@ -6346,6 +6721,7 @@ async fn phase04_regate_queued_reply_precedes_permission_answer() {
     driver.shutdown().await;
 }
 
+#[cfg_attr(not(debug_assertions), ignore = "legacy steering is debug-only")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phase04_regate_overlapping_permissions_report_cancellation() {
     use tokio::io::AsyncWriteExt as _;
@@ -6423,6 +6799,7 @@ async fn phase04_review_compact_checks_a_queued_replacement_list() {
     assert!(!log_text(&log).contains(": /compact"));
 }
 
+#[cfg_attr(not(debug_assertions), ignore = "legacy steering is debug-only")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phase04_review_bounds_the_number_of_prompts_in_a_turn() {
     let log = tempfile::NamedTempFile::new().unwrap();
@@ -6484,6 +6861,7 @@ async fn phase04_review3_cancel_timeout_releases_a_default_session() {
     driver.shutdown().await;
 }
 
+#[cfg_attr(not(debug_assertions), ignore = "legacy steering is debug-only")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phase04_review4_compaction_waits_for_cancelled_prompts_to_settle() {
     let log = tempfile::NamedTempFile::new().unwrap();
@@ -6599,6 +6977,7 @@ async fn phase04_review4_compaction_timeout_ends_the_turn_and_releases_the_sessi
     driver.shutdown().await;
 }
 
+#[cfg_attr(not(debug_assertions), ignore = "legacy steering is debug-only")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phase04_review5_split_echo_without_an_initial_echo_is_not_repeated() {
     let (driver, _sup) = driver(vec![phase04_agent().env("MOCK_OMIT_FIRST_ECHO", "1")]);
@@ -6993,9 +7372,12 @@ async fn phase04_review5_steer_cannot_send_the_compaction_command() {
     wait_for_log(&log, &format!("prompt {id}: steer-hold-first")).await;
     for command in ["/compact", "  /CoMpAcT notes"] {
         let result = session.steer(TurnInput::text(command)).await;
-        assert!(
-            matches!(result, Err(HarnessError::Unsupported(message)) if message == "use compaction instead of sending /compact as prompt text")
-        );
+        let expected = if cfg!(debug_assertions) {
+            "use compaction instead of sending /compact as prompt text"
+        } else {
+            "steer"
+        };
+        assert!(matches!(result, Err(HarnessError::Unsupported(message)) if message == expected));
     }
     session.interrupt().await.unwrap();
     assert_eq!(

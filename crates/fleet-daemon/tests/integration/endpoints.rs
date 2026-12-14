@@ -29,8 +29,8 @@ use fleet_core::endpoint::{
 };
 use fleet_core::event::{ContentBlock, EventKind, ItemBody, Role, TurnInput, TurnOutcome};
 use fleet_core::model::{
-    Delegation, DelegationStatus, HarnessKind, HarnessRef, InterruptionCause, Session,
-    SessionState, UsageLimitKind,
+    Delegation, DelegationStatus, HarnessKind, HarnessRef, InterruptionCause, PermissionMode,
+    Session, SessionState, UsageLimitKind,
 };
 use fleet_core::scheduled::{ScheduledBy, ScheduledSend, ScheduledState};
 use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_HOME_ENV};
@@ -40,7 +40,9 @@ use fleet_daemon::config::Limits;
 use fleet_daemon::ctx::{Caller, Evidence, RequestCtx, SessionCaller};
 use fleet_daemon::endpoints::{
     AccountProxyConfig, EndpointConfig, EndpointDefaults, RoutingConfig,
+    config_profile_id as profile_id,
 };
+use fleet_daemon::reach::{CallerAuthority, OwnSessions};
 use fleet_daemon::scheduled::Clock;
 use fleet_daemon::sessions::ChildSpec;
 use fleet_daemon::test_support::ManualClock;
@@ -76,6 +78,8 @@ const BEARER_SOURCE: &str = "ANTHROPIC_FLEET_TEST_SYNTHETIC_BEARER";
 #[derive(Clone)]
 struct Opened {
     session: SessionId,
+    check_open: Option<fleet_harness::spi::OpenCheck>,
+    launch_check: Option<fleet_harness::spi::OpenCheck>,
     parent: Option<SessionId>,
     endpoint: Option<ResolvedEndpoint>,
     resume: Option<fleet_core::model::NativeRef>,
@@ -87,6 +91,7 @@ struct Opened {
 
 #[derive(Default)]
 struct Recorder {
+    require_proxy: Arc<AtomicBool>,
     gateway_env: fleet_harness::endpoint::GatewayEnvBinding,
     bearer_probe: Option<Arc<dyn HarnessDriver>>,
     inner: FakeDriver,
@@ -251,6 +256,17 @@ impl HarnessSession for RecordedSession {
 
 #[async_trait]
 impl HarnessDriver for Recorder {
+    fn required_account_proxy(&self, agent: Option<&str>) -> Option<(EndpointApi, Option<&str>)> {
+        match agent? {
+            "required" => Some((EndpointApi::Anthropic, None)),
+            "required-default" => Some((EndpointApi::Anthropic, Some("cpa-claude"))),
+            "antigravity" if self.require_proxy.load(Ordering::Relaxed) => {
+                Some((EndpointApi::Gemini, Some("cpa-gemini")))
+            }
+            _ => None,
+        }
+    }
+
     fn set_gateway_env_names(
         &self,
         names: fleet_harness::endpoint::GatewayEnvNames,
@@ -285,10 +301,14 @@ impl HarnessDriver for Recorder {
     }
 
     fn capabilities(&self, agent: Option<&str>) -> fleet_core::Capabilities {
-        fleet_core::Capabilities {
+        let mut capabilities = fleet_core::Capabilities {
             endpoint_routing: true,
             ..self.inner.capabilities(agent)
+        };
+        if agent == Some("ri") {
+            capabilities.permission_modes = vec![PermissionMode::FullAccess];
         }
+        capabilities
     }
 
     async fn models_for_route(
@@ -317,6 +337,11 @@ impl HarnessDriver for Recorder {
         mut spec: SessionSpec,
         sink: EventSink,
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
+        if spec.harness.agent.as_deref() == Some("ri")
+            && spec.permission_mode != PermissionMode::FullAccess
+        {
+            return Err(HarnessError::Unsupported("ri requires Full Access"));
+        }
         if let Some(probe) = &self.bearer_probe {
             let policy = self.gateway_env.get().unwrap();
             let Some(endpoint) = spec.endpoint.as_ref() else {
@@ -363,6 +388,8 @@ impl HarnessDriver for Recorder {
         });
         self.opened.lock().push(Opened {
             session: spec.session,
+            check_open: spec.check_open.clone(),
+            launch_check: spec.launch_check(),
             parent: spec.parent,
             endpoint: spec.endpoint.clone(),
             resume: spec.resume.clone(),
@@ -1382,6 +1409,250 @@ async fn rig_for(routing: RoutingConfig, kind: HarnessKind) -> Rig {
     rig_with_recorder(routing, recorder).await
 }
 
+async fn required_proxy_rig() -> Rig {
+    let url = "http://127.0.0.1:1";
+    let direct = config_profile("direct", url, EndpointAuth::None, EndpointVia::Direct);
+    let proxy = serde_json::json!({ "name": "cpa", "url": url });
+    let routing = RoutingConfig {
+        endpoints: vec![direct],
+        account_proxies: vec![
+            serde_json::from_value(proxy).unwrap(),
+            serde_json::from_value(serde_json::json!({ "name": "other", "url": url })).unwrap(),
+        ],
+        ..RoutingConfig::default()
+    };
+    rig_for(routing, HarnessKind::Acp).await
+}
+async fn create_routed(rig: &Rig, agent: &str, profile: &str) -> Result<Session, ServiceError> {
+    rig.create(|req| {
+        req.harness = proxy_test_agent(agent);
+        req.endpoint = (!matches!(profile, "" | "native")).then(|| profile_id(profile));
+        req.no_endpoint = profile == "native";
+    })
+    .await
+}
+fn proxy_test_agent(agent: &str) -> HarnessRef {
+    let mut harness = HarnessRef::new(HarnessKind::Acp);
+    harness.agent = Some(agent.into());
+    harness
+}
+#[tokio::test]
+async fn required_proxy_create_rejects_direct_opt_out_and_missing_default() {
+    let rig = required_proxy_rig().await;
+    for (agent, profile) in [
+        ("required", "direct"),
+        ("required-default", "native"),
+        ("required", ""),
+        ("required", "cpa-codex"),
+    ] {
+        let result = create_routed(&rig, agent, profile).await;
+        assert!(result.is_err(), "accepted {agent} with {profile:?}");
+        assert!(rig.opened.lock().is_empty());
+    }
+    for (agent, profile) in [("required", "cpa-claude"), ("required-default", "")] {
+        let row = create_routed(&rig, agent, profile).await.unwrap();
+        assert_eq!(row.endpoint, Some(profile_id("cpa-claude")));
+    }
+    rig.kernel.shutdown().await;
+}
+#[tokio::test]
+async fn required_proxy_route_change_refuses_without_mutation() {
+    let rig = required_proxy_rig().await;
+    let row = create_routed(&rig, "required", "cpa-claude").await.unwrap();
+    let sessions = &rig.kernel.sessions;
+    for parked in [false, true] {
+        if parked {
+            sessions.park(row.id).await.unwrap();
+        }
+        let before = sessions.get(row.id).await.unwrap();
+        for endpoint in [before.endpoint, Some(profile_id("other-claude")), None] {
+            let result = sessions.update_endpoint(row.id, endpoint).await;
+            assert_required_proxy_refusal(result, &before, &rig).await;
+        }
+    }
+    rig.kernel.shutdown().await;
+}
+
+async fn assert_required_proxy_refusal(
+    result: Result<Session, ServiceError>,
+    before: &Session,
+    rig: &Rig,
+) {
+    let after = rig.kernel.sessions.get(before.id).await.unwrap();
+    assert_eq!(after.endpoint, before.endpoint);
+    assert_eq!(after.native_sign_in, before.native_sign_in);
+    assert_eq!(after.state, before.state);
+    assert_eq!(after.handoff, before.handoff);
+    assert_eq!(rig.opened.lock().len(), 1);
+    let error = result.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unsupported);
+    assert_eq!(error.message, "not supported for this agent yet");
+}
+
+#[tokio::test]
+async fn same_route_native_choice_without_driver() {
+    let rig = rig_for(RoutingConfig::default(), HarnessKind::Acp).await;
+    let row = create_routed(&rig, "legacy", "").await.unwrap();
+    rig.kernel.sessions.park(row.id).await.unwrap();
+    rig.kernel.shutdown().await;
+    let kernel = Kernel::open_with(
+        Paths::new(rig.home.path()),
+        DaemonConfig::default(),
+        DriverRegistry::new(),
+        Supervisor::new(),
+        RoutingConfig::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        kernel.sessions.get(row.id).await.unwrap().native_sign_in,
+        Some(false)
+    );
+    assert_eq!(
+        kernel
+            .sessions
+            .update_endpoint(row.id, None)
+            .await
+            .unwrap()
+            .native_sign_in,
+        Some(true)
+    );
+    assert_eq!(
+        kernel.sessions.get(row.id).await.unwrap().native_sign_in,
+        Some(true)
+    );
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn required_proxy_activation_during_health_probe() {
+    for stored in [false, true] {
+        let stub = Stub::start().await;
+        let routing = RoutingConfig {
+            account_proxies: if stored {
+                vec![]
+            } else {
+                vec![proxy(&stub, false)]
+            },
+            ..RoutingConfig::default()
+        };
+        let rig = rig_for(routing, HarnessKind::Acp).await;
+        let endpoints = &rig.kernel.deps.endpoints;
+        if stored {
+            stub.reply_body(200, r#"{"data":[]}"#, false);
+            assert!(
+                endpoints
+                    .set_account_proxy(&stub.url(), None)
+                    .await
+                    .unwrap()
+                    .check
+                    .ok
+            );
+        }
+        let release = Arc::new(tokio::sync::Notify::new());
+        stub.replies.lock().push_back(Canned {
+            body: r#"{"data":[]}"#.into(),
+            release: Some(Arc::clone(&release)),
+            ..Canned::new(200, "probe")
+        });
+        let count = stub.seen().len();
+        let probe = endpoints.test_account_proxy();
+        tokio::pin!(probe);
+        tokio::select! {
+            result = &mut probe => panic!("probe finished early: {result:?}"),
+            () = crate::wait::wait_for("health probe request", || async { (stub.seen().len() > count).then_some(()) }) => {}
+        }
+        let create = tokio::time::timeout(
+            Duration::from_secs(5),
+            create_routed(&rig, "required", "cpa-claude"),
+        );
+        let result = tokio::select! {
+            result = &mut probe => panic!("probe finished during activation: {result:?}"),
+            result = create => result,
+        };
+        release.notify_one();
+        assert!(probe.await.unwrap().check.ok);
+        result
+            .expect("activation waited for the health probe")
+            .unwrap();
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn required_proxy_refuses_removed_proxy_at_activation() {
+    assert_removed_proxy_refused(false).await;
+}
+
+#[tokio::test]
+async fn required_proxy_refuses_removal_before_registration() {
+    assert_removed_proxy_refused(true).await;
+}
+
+async fn assert_removed_proxy_refused(at_registration: bool) {
+    let rig = rig_for(RoutingConfig::default(), HarnessKind::Acp).await;
+    let stub = Stub::start().await;
+    stub.reply_body(200, r#"{"data":[]}"#, false);
+    let endpoints = &rig.kernel.deps.endpoints;
+    assert!(
+        endpoints
+            .set_account_proxy(&stub.url(), None)
+            .await
+            .unwrap()
+            .check
+            .ok
+    );
+    let row = create_routed(&rig, "required", "cpa-claude").await.unwrap();
+    let sessions = &rig.kernel.sessions;
+    sessions.park(row.id).await.unwrap();
+    rig.opened.lock().clear();
+    let (prepared, release) = if at_registration {
+        fleet_daemon::endpoints::pause_before_proxy_register(row.id)
+    } else {
+        sessions.reopen_prepared_pause().arm(row.id)
+    };
+    let reopen = rig.call(RequestBody::ResumeSession {
+        id: row.id,
+        scope: StopScope::Session,
+    });
+    tokio::pin!(reopen);
+    tokio::select! {
+        result = &mut reopen => panic!("reopened before the pause: {result:?}"),
+        result = prepared => result.unwrap(),
+    }
+    let registered = endpoints.route_counters().registered;
+    endpoints.remove_account_proxy().await.unwrap();
+    release.send(()).unwrap();
+    assert!(reopen.await.is_err());
+    assert!(rig.opened.lock().is_empty());
+    assert!(endpoints.route_stats(row.id).is_none());
+    assert_eq!(endpoints.route_counters().registered, registered);
+    rig.kernel.shutdown().await;
+}
+#[tokio::test]
+async fn required_proxy_handoff_refuses_without_mutation() {
+    use fleet_core::Change::Keep;
+    let rig = required_proxy_rig().await;
+    let row = create_routed(&rig, "native", "cpa-claude").await.unwrap();
+    let result = rig
+        .kernel
+        .sessions
+        .queue_handoff(
+            true,
+            row.id,
+            fleet_protocol::HandoffChange::Queue {
+                harness: proxy_test_agent("required-default"),
+                force: false,
+                covers: None,
+            },
+            Keep,
+            Keep,
+        )
+        .await;
+    assert_required_proxy_refusal(result, &row, &rig).await;
+    rig.kernel.shutdown().await;
+}
+
 async fn rig_with_recorder(routing: RoutingConfig, recorder: Recorder) -> Rig {
     rig_with_config(routing, recorder, DaemonConfig::default()).await
 }
@@ -1432,6 +1703,109 @@ fn create_req(cwd: &Path) -> CreateSession {
         disabled_skills: Vec::new(),
         initial_prompt: None,
     }
+}
+
+#[tokio::test]
+async fn ri_defaults_to_full_access_and_replays_before_checking_the_floor() {
+    let rig = rig_with_recorder(
+        RoutingConfig::default(),
+        Recorder {
+            kind: Some(HarnessKind::Acp),
+            ..Recorder::default()
+        },
+    )
+    .await;
+    let mut ctx = RequestCtx::internal();
+    let request = |permission_mode| CreateSession {
+        harness: HarnessRef {
+            kind: HarnessKind::Acp,
+            agent: Some("ri".into()),
+        },
+        permission_mode,
+        ..create_req(rig.cwd.path())
+    };
+    let sessions = &rig.kernel.sessions;
+    let session = sessions.create(&ctx, request(None)).await.unwrap();
+    assert_eq!(session.permission_mode, PermissionMode::FullAccess);
+    let mut authority = CallerAuthority {
+        floor: None,
+        tree: Vec::new(),
+        process: None,
+        own: OwnSessions::default(),
+    };
+    ctx.meta.idempotency_key = Some("ri-create".into());
+    let session = sessions
+        .create_with_authority(&ctx, request(None), &authority)
+        .await
+        .unwrap();
+    assert_eq!(session.permission_mode, PermissionMode::FullAccess);
+    authority.floor = Some(PermissionMode::Ask);
+    let replay = sessions
+        .create_with_authority(&ctx, request(None), &authority)
+        .await
+        .unwrap();
+    assert_eq!(replay.id, session.id);
+    ctx.meta.idempotency_key = Some("ri-create-new".into());
+    let error = sessions
+        .create_with_authority(&ctx, request(None), &authority)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unauthorized);
+    assert_eq!(rig.opened.lock().len(), 2);
+    authority.floor = None;
+    ctx.meta.idempotency_key = Some("ri-correct-mode".into());
+    let error = sessions
+        .create_with_authority(&ctx, request(Some(PermissionMode::Ask)), &authority)
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("requires Full Access"), "{error}");
+    let corrected = sessions
+        .create_with_authority(&ctx, request(Some(PermissionMode::FullAccess)), &authority)
+        .await
+        .unwrap();
+    assert_eq!(corrected.permission_mode, PermissionMode::FullAccess);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn ri_refuses_an_ask_child_before_launch() {
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let binary = home.path().join("ri");
+    std::fs::write(&binary, "#!/bin/sh\n: > \"$0.launched\"\n").unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let acp = fleet_harness_acp::AcpDriver::new(
+        fleet_harness_acp::AcpDriverConfig::new().agent(AcpAgentConfig::ri(&binary, home.path())),
+    );
+    let kernel = Box::pin(Kernel::open_with(
+        Paths::new(home.path()),
+        DaemonConfig::default(),
+        DriverRegistry::new()
+            .with(Arc::new(FakeDriver::default()))
+            .with(Arc::new(acp)),
+        Supervisor::new(),
+        RoutingConfig::default(),
+    ))
+    .await
+    .unwrap();
+    let ctx = RequestCtx::internal();
+    let sessions = &kernel.sessions;
+    let parent = sessions.create(&ctx, create_req(cwd.path())).await.unwrap();
+    assert_eq!(parent.permission_mode, PermissionMode::Ask);
+    let mut request = create_req(cwd.path());
+    request.harness = HarnessRef::new(HarnessKind::Acp);
+    request.harness.agent = Some("ri".into());
+    request.permission_mode = Some(PermissionMode::Ask);
+    let child = sessions
+        .create_child(&ctx, parent.id, request.clone())
+        .await;
+    assert!(!binary.with_extension("launched").exists(), "ri launched");
+    let error = child.unwrap_err();
+    assert!(error.message.contains("ri requires Full Access"), "{error}");
+    request.permission_mode = Some(PermissionMode::AcceptEdits);
+    let error = sessions.create(&ctx, request).await.unwrap_err();
+    assert!(error.message.contains("ACP agent requires Full Access"));
+    kernel.shutdown().await;
 }
 
 impl Rig {
@@ -1485,6 +1859,94 @@ fn profile(name: &str, base_url: &str, via: EndpointVia) -> EndpointProfile {
         compat: EndpointCompat::default(),
         via,
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn endpoint_changes_discard_learned_and_late_selects() {
+    use fleet_harness_acp::{AcpDriver, AcpDriverConfig, EndpointEnvMapping};
+
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let script = r#"
+        select='{"id":"compaction_model","name":"Compaction","category":"model","type":"select","currentValue":"fast","options":[{"value":"fast","name":"Fast"}]}'
+        respond() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
+        while IFS= read -r line; do
+            id=$(printf '%s\n' "$line" | /usr/bin/sed -En 's/.*"id":[ ]*([0-9]+|"[^"]+").*/\1/p')
+            case "$line" in
+                *'"initialize"'*) respond "$id" '{"protocolVersion":1}' ;;
+                *'"session/new"'*)
+                    if [ -f "$1/block" ]; then
+                        : > "$1/entered"
+                        tries=0
+                        while [ ! -f "$1/release" ] && [ "$tries" -lt 500 ]; do /bin/sleep 0.02; tries=$((tries + 1)); done
+                    fi
+                    respond "$id" '{"sessionId":"fixture-'"$$"'","configOptions":['"$select"']}' ;;
+            esac
+        done
+    "#;
+    let agent = AcpAgentConfig::new("scripted", "/bin/sh")
+        .args(["-c", script, "fixture", cwd.path().to_str().unwrap()])
+        .endpoint_mapping(EndpointEnvMapping::Claude);
+    let driver = Arc::new(AcpDriver::new(AcpDriverConfig::new().agent(agent)));
+    let kernel = fleet_daemon::test_support::open(
+        Paths::new(home.path()),
+        DaemonConfig::default(),
+        DriverRegistry::new().with(driver.clone()),
+        Supervisor::new(),
+    )
+    .await
+    .unwrap();
+    let mut profile = profile("ruta", "http://127.0.0.1:9/old", EndpointVia::Direct);
+    let id = profile.id;
+    kernel.deps.endpoints.put(profile.clone()).await.unwrap();
+    let open = async || {
+        let mut request = create_req(cwd.path());
+        request.harness.kind = HarnessKind::Acp;
+        request.harness.agent = Some("scripted".into());
+        request.endpoint = Some(id);
+        let session = kernel
+            .sessions
+            .create(&RequestCtx::internal(), request)
+            .await
+            .unwrap();
+        eventually("scripted ACP idle", async || {
+            matches!(
+                kernel.sessions.get(session.id).await.unwrap().state,
+                SessionState::Idle
+            )
+        })
+        .await;
+    };
+    let selects = || driver.select_options_for_route(Some("scripted"), Some(id));
+    open().await;
+    assert_eq!(selects()[0].values[0].id, "fast");
+    std::fs::write(cwd.path().join("block"), "").unwrap();
+    let edit = async {
+        eventually("old profile open", async || {
+            cwd.path().join("entered").is_file()
+        })
+        .await;
+        profile.base_url = "http://127.0.0.1:9/new".into();
+        kernel.deps.endpoints.put(profile).await.unwrap();
+        let empty = selects().is_empty();
+        std::fs::write(cwd.path().join("release"), "").unwrap();
+        empty
+    };
+    let ((), cleared) = tokio::join!(open(), edit);
+    assert!(cleared, "editing the profile must discard learned selects");
+    assert!(
+        selects().is_empty(),
+        "a late old open must not publish selects"
+    );
+    open().await;
+    assert_eq!(selects()[0].values[0].id, "fast");
+    kernel.deps.endpoints.remove(id).await.unwrap();
+    assert!(
+        selects().is_empty(),
+        "removing the profile must discard learned selects"
+    );
+    assert_eq!(driver.catalog_routes("scripted"), None);
 }
 
 async fn eventually(what: &str, mut check: impl AsyncFnMut() -> bool) {
@@ -1755,7 +2217,7 @@ async fn a_stored_profile_that_fails_validation_is_refused_before_its_secret_is_
         rig.kernel
             .deps
             .endpoints
-            .prepare(id, &harness, None)
+            .prepare(id, &harness, None, None)
             .await
             .unwrap_err(),
         "prepare",
@@ -2407,7 +2869,7 @@ async fn gemini_cooldown_survives_model_listing_until_a_generation_succeeds() {
     let probe = endpoints.test(id).await.unwrap();
     assert!(probe.ok);
     assert_eq!(probe.path, "/v1beta/models");
-    let prepared = endpoints.prepare(id, &harness, None).await.unwrap();
+    let prepared = endpoints.prepare(id, &harness, None, None).await.unwrap();
     let session = SessionId::new();
     let active = endpoints.activate(prepared, session, None).await.unwrap();
     let endpoint = &active.endpoint;
@@ -2698,7 +3160,7 @@ async fn agy_routed_limit_retiring_route_discards_captured_429() {
     let row = rig.kernel.sessions.get(session).await.unwrap();
     let endpoints = &rig.kernel.deps.endpoints;
     let prepared = endpoints
-        .prepare(row.endpoint.unwrap(), &row.harness, None)
+        .prepare(row.endpoint.unwrap(), &row.harness, None, None)
         .await
         .unwrap();
     let replacement = endpoints.activate(prepared, session, None).await.unwrap();
@@ -4754,8 +5216,28 @@ async fn agy_lineage_orders_opt_out_commit_with_an_in_progress_driver_open() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agy_lineage_waiting_driver_open_uses_the_committed_opt_out() {
-    let rig = agy_lineage_rig(Limits::default(), None).await;
+    agy_waiting_for_opt_out(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn required_proxy_refuses_late_lineage_opt_out() {
+    agy_waiting_for_opt_out(true).await;
+}
+
+async fn agy_waiting_for_opt_out(required: bool) {
+    let stub = Stub::start().await;
+    let flag = Arc::new(AtomicBool::new(false));
+    let rig = agy_lineage_rig_with_requirement(
+        Limits::default(),
+        None,
+        None,
+        agy_lineage_routes(&stub),
+        Arc::clone(&flag),
+    )
+    .await;
     let (root, parent) = routed_lineage_parent(&rig, "Proxy parent").await;
+    flag.store(required, Ordering::Relaxed);
+    let open_count = rig.opened.lock().len();
     let (writing, release_write) = rig.kernel.sessions.endpoint_choice_write_pause().arm(root);
     let update = rig.kernel.sessions.update_endpoint(root, None);
     tokio::pin!(update);
@@ -4801,6 +5283,12 @@ async fn agy_lineage_waiting_driver_open_uses_the_committed_opt_out() {
     release_start.send(()).unwrap();
 
     let (failed, view) = launch.await;
+    if required {
+        assert!(failed, "{view}");
+        assert_eq!(rig.opened.lock().len(), open_count);
+        rig.kernel.shutdown().await;
+        return;
+    }
     assert!(!failed, "{view}");
     let child = lineage_child(&view);
     assert_lineage_native(&rig, child).await;
@@ -5033,12 +5521,23 @@ async fn agy_lineage_rig_with_gates(
     model_gate: Option<Arc<OpenGate>>,
     routes: RoutingConfig,
 ) -> Rig {
+    agy_lineage_rig_with_requirement(limits, open_gate, model_gate, routes, Arc::default()).await
+}
+
+async fn agy_lineage_rig_with_requirement(
+    limits: Limits,
+    open_gate: Option<Arc<OpenGate>>,
+    model_gate: Option<Arc<OpenGate>>,
+    routes: RoutingConfig,
+    require_proxy: Arc<AtomicBool>,
+) -> Rig {
     let home = TempDir::new().unwrap();
     let opened = Arc::new(Mutex::new(Vec::new()));
     let drivers = DriverRegistry::new()
         .with(Arc::new(Recorder {
             kind: Some(HarnessKind::Acp),
             default_antigravity: Arc::new(AtomicBool::new(true)),
+            require_proxy,
             lineage_open_gate: open_gate,
             lineage_model_gate: model_gate,
             opened: Arc::clone(&opened),
@@ -8626,6 +9125,171 @@ async fn a_native_lineage_handed_off_to_antigravity_stays_native() {
     assert_eq!(row.harness.agent.as_deref(), Some("antigravity"));
     assert_eq!(row.endpoint, None);
     kernel.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ri_handoff_without_replacement_route_is_not_sent() {
+    for (via, native_sign_in, headers) in [
+        (EndpointVia::Direct, Some(false), true),
+        (EndpointVia::Gateway, Some(false), false),
+        (EndpointVia::Gateway, None, false),
+    ] {
+        assert_handoff_route(HandoffRoute::Ri, via, native_sign_in, headers).await;
+    }
+}
+
+#[tokio::test]
+async fn a_saved_handoff_selects_the_route_for_its_resolved_agent() {
+    assert_handoff_route(
+        HandoffRoute::Resolved,
+        EndpointVia::Gateway,
+        Some(false),
+        false,
+    )
+    .await;
+}
+
+#[derive(PartialEq)]
+enum HandoffRoute {
+    Ri,
+    Resolved,
+}
+
+#[cfg(all(unix, feature = "test-support"))]
+#[tokio::test]
+async fn a_guarded_open_keeps_the_adapter_build_check_live() {
+    use fleet_daemon::config::{AgentBuild, FerricInstall};
+    use std::os::unix::fs::symlink;
+    let build = TempDir::new().unwrap();
+    let bin = build.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    for name in ["cargo", "ferric"] {
+        symlink("/bin/sh", bin.join(name)).unwrap();
+    }
+    let recorder = Recorder {
+        kind: Some(HarnessKind::Acp),
+        ..Recorder::default()
+    };
+    let config = DaemonConfig {
+        agent_build: AgentBuild::Ferric(FerricInstall::inspect(build.path()).unwrap()),
+        ..DaemonConfig::default()
+    };
+    let rig = rig_with_config(RoutingConfig::default(), recorder, config).await;
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = Caller::Unverified {
+        conflicting_session_evidence: false,
+    };
+    let mut req = create_req(rig.cwd.path());
+    req.harness = HarnessRef::new(HarnessKind::Acp);
+    req.permission_mode = Some(PermissionMode::Plan);
+    rig.kernel
+        .handle(&ctx, RequestBody::CreateSession(req))
+        .await
+        .unwrap();
+    let opened = rig.last_open();
+    let check = opened.check_open.unwrap();
+    rig.kernel.sessions.lower_an_authority_floor();
+    assert!(matches!(
+        opened.launch_check.unwrap()(),
+        Err(HarnessError::AuthorityChanged)
+    ));
+    check().unwrap();
+    std::fs::rename(bin.join("cargo"), bin.join("retired")).unwrap();
+    assert!(matches!(check(), Err(HarnessError::Unavailable(_))));
+    rig.kernel.shutdown().await;
+}
+
+async fn assert_handoff_route(
+    target: HandoffRoute,
+    via: EndpointVia,
+    native_sign_in: Option<bool>,
+    headers: bool,
+) {
+    let recorder = Recorder {
+        kind: Some(HarnessKind::Acp),
+        ..Recorder::default()
+    };
+    let default = Arc::clone(&recorder.default_antigravity);
+    let rig = rig_with_recorder(RoutingConfig::default(), recorder).await;
+    let ri = target == HandoffRoute::Ri;
+    let mut route = profile("route", "https://chat.example.test/v1", via);
+    route.api = if ri {
+        EndpointApi::OpenAiChat
+    } else {
+        EndpointApi::Gemini
+    };
+    if headers {
+        route.headers.insert("x-test".into(), "fixture".into());
+    }
+    let endpoints = &rig.kernel.deps.endpoints;
+    let endpoint = endpoints.put(route).await.unwrap().profile.id;
+    let sessions = &rig.kernel.sessions;
+    let ctx = RequestCtx::internal();
+    let request = || CreateSession {
+        harness: HarnessRef {
+            kind: HarnessKind::Acp,
+            agent: Some(if ri { "codex-acp" } else { "custom" }.into()),
+        },
+        permission_mode: Some(PermissionMode::FullAccess),
+        endpoint: Some(endpoint),
+        ..create_req(rig.cwd.path())
+    };
+    let parent = sessions.create(&ctx, request()).await.unwrap();
+    let child = sessions
+        .create_child(&ctx, parent.id, request())
+        .await
+        .unwrap();
+    assert_eq!(child.endpoint, Some(endpoint));
+    assert_eq!(child.native_sign_in, Some(false));
+    if native_sign_in.is_none() {
+        sessions.park(child.id).await.unwrap();
+        let mut saved = sessions.get(child.id).await.unwrap();
+        saved.native_sign_in = native_sign_in;
+        rig.kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::UpsertSession(saved))
+            .await
+            .unwrap();
+    }
+    sessions
+        .queue_handoff(
+            true,
+            child.id,
+            fleet_protocol::HandoffChange::Queue {
+                harness: HarnessRef {
+                    kind: HarnessKind::Acp,
+                    agent: ri.then(|| "ri".into()),
+                },
+                force: false,
+                covers: None,
+            },
+            fleet_core::Change::Keep,
+            fleet_core::Change::Keep,
+        )
+        .await
+        .unwrap();
+    default.store(!ri, Ordering::Relaxed);
+    rig.opened.lock().clear();
+    let sent = sessions
+        .send_turn(&ctx, child.id, TurnInput::text("go"))
+        .await;
+    let launches = rig
+        .opened
+        .lock()
+        .iter()
+        .filter(|open| open.session == child.id)
+        .count();
+    let saved = sessions.get(child.id).await.unwrap();
+    if target == HandoffRoute::Resolved {
+        sent.unwrap();
+    } else {
+        assert_eq!(launches, 0, "handoff must not launch a child");
+        assert!(sent.unwrap_err().not_sent);
+        assert_eq!(saved.harness, child.harness);
+    }
+    assert_eq!(saved.endpoint, Some(endpoint));
+    rig.kernel.shutdown().await;
 }
 
 /// An ancestor that opts into native sign-in after the handoff's first

@@ -479,7 +479,14 @@ impl SessionManager {
         req: CreateSession,
         authority: &CallerAuthority,
     ) -> ServiceResult<Session> {
-        self.create_with_authority_for_method(ctx, req, authority, None, "create_session")
+        self.env
+            .create_session_with_authority(
+                ctx,
+                req,
+                create::CreateAuthority::Fixed(authority),
+                None,
+                "create_session",
+            )
             .await
             .map(|receipt| receipt.session)
     }
@@ -488,12 +495,18 @@ impl SessionManager {
         &self,
         ctx: &RequestCtx,
         req: CreateSession,
-        authority: &CallerAuthority,
+        reach: &Arc<Reach>,
         create_id: Option<SessionId>,
         method: &'static str,
     ) -> ServiceResult<fleet_protocol::response::SessionCreateReceipt> {
         self.env
-            .create_session_with_authority(ctx, req, authority, create_id, method)
+            .create_session_with_authority(
+                ctx,
+                req,
+                create::CreateAuthority::Current(reach),
+                create_id,
+                method,
+            )
             .await
     }
 
@@ -2089,10 +2102,15 @@ impl SessionManager {
         self.env.open_snapshot(id, tail, include_commands).await
     }
 
-    pub(crate) fn accepts_idle_mail(&self, id: SessionId) -> bool {
+    pub(crate) fn accepts_idle_mail(&self, id: SessionId, allow_pending: bool) -> bool {
         self.env.index.live(id).is_some_and(|live| {
             let row = live.row.lock();
-            !row.hidden && row.state == SessionState::Idle
+            let phase = live.phase();
+            // An idle row can precede actor readiness. Let wakes use the actor queue.
+            !row.hidden
+                && row.state == SessionState::Idle
+                && (phase == index::Phase::Idle
+                    || (allow_pending && phase != index::Phase::Closing))
         })
     }
 

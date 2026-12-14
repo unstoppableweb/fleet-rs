@@ -569,8 +569,9 @@ daemon restart without a persisted counter or deleted-child records.
     check, and the `stop_at` guard. The first accepted turn clears the record,
     and the other send is cancelled as `superseded`. With
     `continue_turns: false`, the request clears a usage-limit record and
-    cancels its retry without reopening the session. Restart causes keep their
-    existing behavior.
+    cancels its retry without reopening the session. During shutdown or crash
+    recovery with `continue_turns: false`, Fleet can open an eligible idle
+    Antigravity delegate’s harness without sending a continuation.
     Clients check `sessions.usage_limited` before they send `cause` or
     `interrupted_cause`.
 
@@ -582,7 +583,8 @@ daemon restart without a persisted counter or deleted-child records.
     ordinary admission, `max_starting` and worktree leases. It bounds
     outstanding reopens and shutdown cancels its waits. Manual mode starts
     nothing. Interrupted delegates reopen as parked rows unless they need a
-    continuation; person-stopped descendants are never selected.
+    continuation or are idle Antigravity delegates; person-stopped descendants
+    are never selected.
     Startup recovery checks the Antigravity automatic-resume guard before
     reopening a session or sending a continuation. With `[antigravity]
     auto_resume = false`, it leaves the session parked and
@@ -590,10 +592,12 @@ daemon restart without a persisted counter or deleted-child records.
     An interrupted Antigravity session counts as resumed only after recovery
     opens or finds a live harness. If the driver or agent is missing, the
     agent is unavailable, or the reopen only restores a parked row, recovery
-    keeps the interruption and records the reason. This includes idle delegates
-    and roots that wait for a saved model choice. Usage-limit retries check
-    availability before recovery schedules or dispatches them. Only acceptance
-    by a live harness clears the interruption on a retry.
+    keeps the interruption and records the reason. Recovery opens the harness
+    for idle Antigravity delegates when the guard permits it, unless an
+    ancestor is stopped or missing. Roots that wait for a saved model choice
+    stay parked and keep the interruption. Usage-limit retries check
+    availability before recovery schedules or dispatches them.
+    Only acceptance by a live harness clears the interruption on a retry.
     Both automatic and manual restart recovery wait for the worktree index
     before reopening shutdown or crash sessions. Usage-limit requests do
     not need that wait because they do not reopen sessions.
@@ -1569,8 +1573,7 @@ daemon restart without a persisted counter or deleted-child records.
         is untouched. The first accepted turn clears the record and the other
         send is superseded.
       - An interrupted usage-limit resume without a continuation clears the
-        record and cancels its retry without reopening the session. An
-        interrupted resume for a restart cause keeps its existing behavior.
+        record and cancels its retry without reopening the session.
       - A dismiss, a stop (for a tree stop, its descendants too), a hide (stop
         first, then clear) and worktree removal
         (`clear_removed_worktree_usage`). Each clears the record too.
@@ -1710,8 +1713,8 @@ daemon restart without a persisted counter or deleted-child records.
     returns `Conflict` ("a turn is already running; interrupt it, or steer it
     if the harness supports that"). The daemon hands back any delegate reports
     that it claimed for a refused send. Clients keep the message:
-    the GUI steers where the harness reports `steer_mid_turn` (Codex, Claude,
-    and ACP agents that opt in). Otherwise it leaves the
+    the GUI steers where the harness reports `steer_mid_turn` (Codex and
+    Claude). Otherwise it leaves the
     text in the composer as a draft with Send disabled until the turn ends or is
     interrupted; it clears the box only once the daemon has accepted the
     message, and a refusal leaves the text and shows the reason.
@@ -1807,9 +1810,10 @@ daemon restart without a persisted counter or deleted-child records.
   refuses (busy, hidden, cannot resume) undoes its copies and puts uploads
   back. **Lifetime:** as long as the transcript can show them, per session
   where Canopy keeps them per worktree. Unsent uploads go when the session is
-  stopped and after a day; a session's folder goes when the session row or
-  its worktree is gone (a sweep after `remove_worktree`, `detach_worktree`,
-  `remove_project`, and at start). The blob store is not used: its collector
+  stopped and after a day. The person can remove the unsent uploads of one
+  session with `discard_staged_uploads`. A session's folder goes when the
+  session row or its worktree is gone (a sweep after `remove_worktree`,
+  `detach_worktree`, `remove_project`, and at start). The blob store is not used: its collector
   removes any blob no item column points at within an hour, and agents need a
   named file with its extension.
 
@@ -3003,9 +3007,14 @@ that harness is gone or at its usage limit and costs no model call.
 ## 4. Wire protocol (`fleet-protocol`)
 
 - Transport: Unix domain socket `$FLEET_HOME/run/fleetd.sock` (0700 dir);
-  Windows named pipe later (transport trait; in-memory pair for tests).
+  Windows named pipe `\\.\pipe\fleetd-<16-hex>` with an owner-only protected
+  DACL and mutual `TokenUser` SID checks on accept and connect (plus
+  `discovery.pid` server-PID verification on discovered connects, matching
+  Unix same-user trust parity; transport trait; in-memory pair for tests).
 - Discovery: `$FLEET_HOME/run/daemon.json` `{pid, started_at, protocol:
-  {min,max}, build, socket, mcp_http?}`; auth token in `$FLEET_HOME/run/token` (0600).
+  {min,max}, build, socket, mcp_http?}`; auth token in `$FLEET_HOME/run/token`
+  (0600 on Unix; owner-only protected DACL on Windows for the run dir and
+  private files, plus file-based startup/instance locks).
 - Handshake: client `Hello{protocol range, codec, client_kind}` → server
   `Challenge{nonce}` → client `Auth{proof: hmac_sha256(token, nonce),
   session?: {session, proof: hmac_sha256(session secret, nonce)}}` → server
@@ -3057,7 +3066,19 @@ that harness is gone or at its usage limit and costs no model call.
     Every non-read remote request, and every remote refusal, is audited
     with its device and kind.
   - *Process tree (authority).* From the peer pid (`LOCAL_PEERPID` /
-    `SO_PEERCRED`), `server::peer::classify` decides:
+    `SO_PEERCRED` on Unix; `GetNamedPipeClientProcessId` with a pinned peer
+    handle on Windows, where `agents_job` Job Object membership establishes
+    `Agent` and a complete handle-pinned `NtQueryInformationProcess` ancestry
+    walk to a kernel root — or `ParentGone` only when the daemon is detached
+    (`Leads`) with no current or prior shared console (`shared-session` empty)
+    and no wall-clock reliance — establishes `Outside`, while `ParentGone`
+    under any current or prior shared console, `ERROR_ACCESS_DENIED` hops,
+    reversed-clock or reused parents, incomplete walks, and indeterminate or
+    agent-started daemon sessions fail closed to `Uncertain`; Windows clients
+    verify the server's `TokenUser` SID, discovery PID, and
+    `Welcome.daemon.pid`, matching Unix same-UID parity while wire-protocol
+    mutual proof in `Welcome` remains a tracked follow-up),
+    `server::peer::classify` decides:
     - **InProcess:** the daemon itself. Tests are the person; the external
       HTTP MCP bridge is `Unverified`.
 
@@ -3080,11 +3101,17 @@ that harness is gone or at its usage limit and costs no model call.
       still sees its whole subtree as an agent), and when it was run directly
       (`cargo run`, a test spawning `fleetd`, `fleetd --foreground`, which keep
       terminal signals). Only a proof tells the creator apart from anything
-      else there: the inherited credential's proof makes it the person, and
-      everything else is `Unverified`. fleetd warns about this at start. It
+      else there: on Unix, the inherited credential's proof makes it the
+      person, and everything else is `Unverified`; on Windows, an
+      agent-started daemon returns `Unknown` for its session (because Windows
+      lacks Unix session IDs to bound an agent's subtree across process-tree
+      detachment), so an outside caller fails closed to `Uncertain`
+      (`Unverified` in handshake) even with a valid inherited credential.
+      fleetd warns about this at start. It
       also adds that
       session to `run/shared-session` (one line per terminal, with the leader
-      pid and start time, replaced atomically). Every later fleetd keeps each
+      pid and start time, replaced atomically; on Windows, one line per
+      verified console member). Every later fleetd keeps each
       recorded session's members Uncertain while its leader may still be the
       recorded process, because the earlier daemons' agents may have outlived
       them there. An entry goes only when its leader is provably gone or
@@ -3386,7 +3413,8 @@ that harness is gone or at its usage limit and costs no model call.
   capabilities or offers learned at open; Codex's model list refreshed in the
   background. Drivers report the last two through the harness SPI,
   `HarnessDriver::on_list_changed`, only when the answer really differs; the
-  harness crates know nothing of the daemon), `limits` (`set_limits`, when a
+  harness crates know nothing of the daemon. Endpoint profile changes also
+  invalidate learned routed offers and emit a harnesses event), `limits` (`set_limits`, when a
   stored value was set or forgotten; §9 "Limits"), `mcp_servers` (managed MCP
   catalog changes; §10a), `on_restart` (`set_on_restart`, when the stored
   choice of what a start does with interrupted sessions changed), `canopy`
@@ -3466,9 +3494,10 @@ that harness is gone or at its usage limit and costs no model call.
   nothing existing moved.
 - **Not events** (each a deliberate exception to the rule above):
   `test_endpoint` (a probe: it stores nothing, its result goes to the caller),
-  `stage_attachment` (an upload is private to the composer that sent it until
-  its turn, which is announced; nobody else can show it), `daemon_status` and
-  `get_session_route` (live counters that change continuously: a gauge is
+  `stage_attachment` and `discard_staged_uploads` (an upload is private to the
+  composer that sent it until its turn, which is announced; nobody else can
+  show it, so adding or removing an unsent upload is not announced),
+  `daemon_status` and `get_session_route` (live counters that change continuously: a gauge is
   polled, an event per increment would be the cost the mandate forbids),
   `list_plugin_usage` (derived from project defaults, session selections and
   liveness, each of which has its event: `project_plugins`, `session_plugins`,
@@ -3671,8 +3700,11 @@ that harness is gone or at its usage limit and costs no model call.
 - A keyed session create binds every ledger outcome to the verified caller,
   method, and request with SHA-256. A session credential alone does not verify
   the caller. A keyed create without a verified caller returns a conflict.
-  So does a replay with a missing or different binding. A session row alone
-  does not prove that the effort was confirmed or the prompt was dispatched.
+  So does a replay with a missing or different binding. Fleet replays a keyed
+  create receipt only for the same verified caller and matching request, and
+  checks the current permission floor before a new create or launch. A session
+  row alone does not prove that the effort was confirmed or the prompt was
+  dispatched.
   If the ledger cannot prove the startup outcome, the retry returns a conflict
   and does not send the prompt again.
 - `create_session_with_turn` uses the same create path as `create_session`.
@@ -3699,6 +3731,9 @@ that harness is gone or at its usage limit and costs no model call.
   which parks every resumable session, running ones included (§3 "Session
   lifecycle").
 - Process teardown model (`fleet-proc`; signals fleet sends to its children).
+  - Both stop paths close spawn admission before taking the child snapshot.
+    Graceful stop waits for admitted launches and reaping. Emergency stop
+    waits up to 50 ms for launches. A late registration kills its own tree.
   - Invariants: no signal after the reap. A group signal goes only to the
     group of an owned, unreaped leader whose group id equals its pid, checked
     under the child's gate lock right before the signal. A single-pid signal
@@ -3747,6 +3782,9 @@ that harness is gone or at its usage limit and costs no model call.
     a fork raced past the exit sweep. The restart sweep does not see such a
     member either (it reads only the recorded group); the caller limit below
     lasts only while a recorded process may be alive.
+  - The supervisor samples and records a child's identity while its gate
+    is open. Deregistration removes the record that matches its token.
+    A child that is already reaped gets no record.
   - The restart's orphan sweep (`children.json`) signals nothing. It reads
     each record (identity: pid and start time) and finds it a survivor (the
     leader, or a member of its group that started no earlier, read with the
@@ -4065,6 +4103,18 @@ that harness is gone or at its usage limit and costs no model call.
   the default, off). `daemon_status.counters` gains `canopy.signals_*` and
   `canopy.ingest_*` (§12), omitted at zero.
 - `$FLEET_HOME` and every directory the daemon creates under it are mode 0700.
+  On Windows, strict mode for Fleet-managed private directories and files
+  requires the current `TokenUser` owner and a protected owner-only DACL;
+  non-strict mode for user-created external secret files permits an elevated
+  `TokenOwner` while rejecting any extra writer or access outside the owner,
+  `SYSTEM`, and `Administrators`. Strict mode for Windows private regular
+  files also requires a single hard link (`links == 1`). Tightening an
+  existing owned directory updates only that directory's DACL via
+  `SetKernelObjectSecurity` without rewriting pre-existing descendants, so
+  callers verify any pre-existing child before trusting it. Directory moves
+  (`move_dir_handle_into`) require an owner-only DACL on `src` and recheck the
+  handle identity after the rename. The move supports a `src` that only its
+  owner changes.
 
 ## 5. Persistence (`fleet-store`)
 
@@ -4165,6 +4215,7 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
   not support an in-place downgrade. To return to an older daemon, restore a
   compatible backup. Restoring it may discard all writes after the backup.
   Do not change the store's schema version to bypass the check.
+  A database backup does not restore the staged-upload folder, so a downgrade can leave staged files that the older build counts against its limit. Before the person switches to an older build that lacks `discard_staged_uploads`, they run `fleet session discard-staged-uploads <session>` while a daemon that supports the request still runs.
 - Backup ownership uses a trusted private namespace, `<db>.fleet-backup-state/`,
   verified as owned by the current user with mode 0700. On macOS, extended ACLs
   are also refused when validating private directories/files: their grants can
@@ -5535,7 +5586,7 @@ the sender's floor, and a delegate's mode is capped at its parent's floor.
 | Harness | Process model |
 |---|---|
 | Claude Code | 1 `claude` process per *active* session (stream-json in/out). Idle sessions are **parked** after an idle timeout (process exits; resume via `--resume <id>`), unless they hold pending approvals/background tasks. |
-| Codex | `codex app-server` pool keyed by immutable spawn profile (binary, permission mode, env, endpoint, config overrides). Many threads share one process. Park unloads with `thread/archive`. If the unload is not confirmed, the thread is quarantined and the process drains (other threads keep running). Fleet retires the process if the connection closes, the unload and the session's turn end are both unconfirmed, or Fleet cannot safely quarantine the thread. Resume reloads the conversation and unarchives it when needed. A process drains if its floor falls below its mode (§4 *Reach*). |
+| Codex | `codex app-server` pool keyed by immutable spawn profile (binary, resolved to its install path on Unix, permission mode, env, endpoint, config overrides). Many threads share one process. Park unloads with `thread/archive`. If the unload is not confirmed, the thread is quarantined and the process drains (other threads keep running). Fleet retires the process if the connection closes, the unload and the session's turn end are both unconfirmed, or Fleet cannot safely quarantine the thread. Resume reloads the conversation and unarchives it when needed. A process drains if its floor falls below its mode (§4 *Reach*). When a person sends a plain message to an idle session, Fleet checks whether the session's configured program now resolves to another program file (path, device or inode). If it does, the session warns once per live generation (`harness_install_stale`, kept in the transcript) and keeps its process: Fleet does not renew the session automatically. A send that reopens the session for plugins or settings starts the current install and gives no warning. To use the current install, park the session, then send a message or resume it. A missing or unreadable program counts as no change. A lookup that does not answer within the harness call time limit gives no warning for that send; a later send checks again. |
 | ACP | Adapter process pool keyed by `(agent, version, permission mode, env, endpoint)`; one active session per process; `session/load`/`resume` when supported. A process whose floor falls below its mode drains (§4 *Reach*). |
 
 **SessionManager** enforces admission control: global cap on live child
@@ -5832,6 +5883,8 @@ a process from before the set grew. Until confirmed reap, that process still
 counts against its original placement key, not against other placement keys.
 After removing or changing every entry that names the variable, restart the
 daemon to restore normal inheritance.
+
+On Unix, if the inherited `PATH` is set and nonempty, Fleet appends `/opt/homebrew/bin` and `/usr/local/bin` to it for Claude, Codex and ACP harness launches. Fleet skips each directory that is already in `PATH`. Explicit launch overrides can still replace or remove `PATH`.
 
 | Daemon environment source or carrier | Does this source add a name to the bound set? | Explicit delivery: what is kept, where, and for whom | Default inheritance **before** removal (not explicit delivery) | Scope in PR 259 |
 |---|---|---|---|---|
@@ -6526,6 +6579,16 @@ agents) run as `node <bin.js>`; never `npx` at session start. ACP has no
 background-task concept either (fleet advertises no `terminal` capability), so ACP
 sessions never report background work.
 
+A new-session open takes the guard before its `session/new` request and keeps
+it through the setup after the reply and the staged handoff. The guard checks
+use a 20 s deadline inside the 120 s open budget; a fork keeps the route stall
+limit. Until the handoff, other sessions refuse model, mode and effort changes
+and wait up to 4 s to admit prompts, interrupts and actor decisions; a restore
+open waits up to its open deadline. An open logs `acp_open_step` per step:
+`spawn` (a new process), `initialize` and `session/new` (a new session only). An
+`outcome` is `ok`, `timeout`, `closed`, `cancelled` or `error`; `cancelled` is a
+step that the caller drops before it ends.
+
 **Connection and process lifecycle.**
 This table adds pool and stream rules to the accepted **Native session
 lifecycle (ACP)** table and **Ordered permission reply
@@ -6649,16 +6712,59 @@ interrupts and ends the turn as `Interrupted` even if the agent never answers
 the prompt.
 Agents without the capability keep their text fallback.
 
-ACP agents can opt in to steering with a concurrent `session/prompt`
-(`steer_by_prompt`). Fleet accepts up to eight prompts per turn, including
-the original. The actor admits steers in inbox order and refuses them after
-it handles the final prompt reply. The latest submitted prompt supplies the
-outcome and cumulative usage, regardless of reply order. Steers do not split
-an open assistant message. The adapter consumes prompt echoes in send order.
+An ACP steer adds input to a running turn. An acceptance receipt confirms
+that the peer accepted the input into that turn. Model processing is a
+separate event. Fleet enables generic steering only when the ACP peer
+advertises the JSON boolean `true` at `agentCapabilities._meta.fleet.steer`
+in the session's `initialize` result.
+Agents that require a named model, such as the Antigravity preset, still refuse steering.
+Fleet submits at most one text-only
+steer per turn. It sends a `session/prompt` request with a fresh ID and
+`_meta.fleet.steer: true`. The peer must apply a marked request only to
+the running turn.
+
+The matching reply confirms acceptance only with
+`result._meta.fleet.steerAccepted: true`. The steer reply's
+`stopReason: "end_turn"` applies only to the steer request. A matching
+`-32000` error with `error.data._meta.fleet.steerRefused: true` and a
+reason of `late`, `cancelled`, `full`, or `not_started` confirms that
+the peer refused the input. A missing or malformed receipt, a timeout,
+or EOF after possible dispatch leaves delivery unknown. Fleet skips
+replay when delivery is unknown.
+An accepted steer keeps its original input and sender record. The ACP actor
+buffers the accepted input item and its `InputSettled` event before it reports
+success, and flushes both together. A link loss after the acceptance does not
+discard the buffered output, but the flush can still fail if the daemon sink is
+gone, and the daemon can fail to store the input. The turn keeps its history
+checkpoint until the accepted input is stored. A definite refusal leaves a clean
+turn history intact. A receipt that arrives after the route has closed (after
+Park or Stop) releases its prompt key and publishes no input to the closed
+route; receipts already in the inbox can still be processed during the close.
+The daemon keeps the next send queued until the matching `InputSettled` arrives
+or the call budget ends. If the receipt times out, or the budget ends while the
+route stays live, the daemon marks the history failed, and a later
+`InputSettled` can store the input without clearing that failure.
+
+Only the original prompt's reply supplies the peer's turn outcome and
+usage. Fleet can end the turn on that reply while the steer reply is
+still pending. Fleet drains the steer request separately, and the actor
+settles steer receipts in the order it receives them, and each receipt
+releases its own prompt key. The proof drain stops at the matching event and
+leaves later events queued. The next prompt waits for the matching
+`InputSettled` until the call budget ends, or until Fleet confirms that the
+route has stopped. The daemon queues a compaction request during that hold and
+starts it when the hold clears and the session is idle. A daemon Stop can wait
+behind an active steer call. An ACP Stop can close with a steer reply pending.
+When the peer supports native close and Fleet can send it, Stop waits for the
+native close reply, up to the reply deadline. After the cancel grace, an
+unanswered original prompt alone does not block the next send.
+
 An accepted interrupt immediately revokes pending approvals and sends one
-`session/cancel`. The actor ends a steered turn as interrupted when the
-replies arrive or the cancel grace expires. On grace expiry, the session
+`session/cancel`. After an accepted interrupt, the actor ends a steered turn as interrupted
+when the replies arrive or the cancel grace expires. On grace expiry, the session
 releases the turn slot. Late replies cannot end a newer turn.
+If the original reply arrives after a cancel, the turn keeps the interrupted
+outcome.
 The prompt-bound driver test waits for the mock to register the first prompt
 before steering. The mock shares that prompt's cancellation token with later
 prompts.
@@ -6668,9 +6774,14 @@ deciding whether to send `/compact`. Ordinary prompts and steers cannot send
 this command. The actor refuses compaction while an earlier prompt remains
 outstanding. The native reference carries unsettled state across reattach.
 A prompt settles on its own reply or confirmed exit of its agent process.
-For agents with either switch, the turn's permission policy applies only
-when exactly one outstanding prompt belongs to the active, uncancelled
-ordinary turn. The actor orders permission responses with prompt replies.
+A daemon response with `queued: true` does not confirm ACP acceptance.
+Fleet registers the `/compact` prompt before it reports ACP acceptance.
+It reports acceptance only after the writer queue accepts the prompt.
+Writer acceptance does not mean that compaction is complete.
+For agents with either switch, and for every agent that advertises steering and
+does not require a named model, the turn's permission policy applies only when
+exactly one outstanding prompt belongs to the active, uncancelled ordinary turn.
+The actor orders permission responses with prompt replies.
 The guard keeps the prompt ledger locked through the response commit. An
 answer must be claimed before it can commit. A deadline abandons an
 unclaimed answer. A claimed answer returns the decision sent, even if the
@@ -6682,6 +6793,13 @@ successful wait or shutdown confirms exit for the old process only.
 Compaction never grants permissions, even in FullAccess.
 Compaction refuses question forms. For guarded agents, an ordinary form and
 its answer must belong to the same sole active prompt.
+
+For Antigravity, a turn with an active `run_command` times out after 60 minutes
+without turn progress. The timer counts only time outside approval waits.
+Fleet requests cancellation, fails the turn, and marks the unfinished tool
+call failed. Fleet retires the adapter when its lease is released and preserves
+the existing process-exit checks. Running the command again requires a new
+request.
 
 A `/compact` prompt has 120 seconds to reply by default. The actor checks
 its queued replies before enforcing the deadline. If there is no reply,
@@ -7274,7 +7392,7 @@ The store owns the durable intent and outcome described above.
 | Races and restart | Close during Opening revokes readiness and hands off any committed intent without a gap. Fork during Closing waits within its original bound and revalidates the source. Duplicate Park joins; a duplicate fork against the reserved source is refused. Unexpected actor exit uses the same owner-scoped teardown. No runtime claim survives restart: recover under the durable fence before admitting a cold row. |
 | Outcomes | Proved unsent retires only the matching intent and preserves any prior failure. In-budget native success commits with the final row; settled failure permits only an eligible retry; unknown stays fenced. A replacement process's exit proves neither that the parked process exited nor that the native close succeeded. With no close proof, refuse visibly and tell the person how to retry Stop. An eligible retry must still receive its own native confirmation. A stalled writer returns at its deadline with the fence held until bounded reconciliation. A late reply supplies settlement proof only for its own attempt and generation; it never reopens or makes the expired call succeed. |
 | Fork and teardown (#217) | The history guard, separate from the lifecycle claim, requires a quiet ACP source and a copy point equal to the latest durable native point. Otherwise refuse with a retryable conflict. Teardown never waits for a fork open: it invalidates a fork that has not claimed commit. A fork that claimed commit first may reconcile its child from the commit receipt without blocking source teardown, but may publish only while the exact source fork intent is still pending. |
-| Provisional ingress | `acp_new_reservations` durably records the Fleet session, attempt and original route before `session/new`; the source intent records `session/fork` before dispatch. Check the wire guard and claim the returned lifecycle key without waiting. Stage at most 1,024 updates and 16 MiB for the lesser of the route stall timeout and remaining open time. Cut over atomically; never publish, retry or close an orphan by guessing its ID. |
+| Provisional ingress | `acp_new_reservations` durably records the Fleet session, attempt and original route before `session/new`; the source intent records `session/fork` before dispatch. Check the wire guard and claim the returned lifecycle key without waiting. Stage at most 1,024 updates and 16 MiB for the lesser of the guard limit (20 s for `session/new`, the route stall timeout for `session/fork`) and remaining open time; each wait for room in a session inbox during the handoff ends at the route stall timeout. Cut over atomically; never publish, retry or close an orphan by guessing its ID. |
 | Fresh ACP open on an existing row | Reserve the attempt against the exact saved row generation before `session/new`. Keep the old row and binding visible. The first actor write consumes the matching reservation and atomically publishes the checked binding, row and any handoff item. Before that write, failure preserves the old row and binding and releases only this reservation. A stale reopen or handoff loses the generation check without replacing the row or binding. |
 | Direct ACP New with writer ownership | Fence stream turn enqueues before native open. The checked binding inserts the Fleet row and seeds its writer owner. Install the writer life before promotion or a first turn. Broker reports stay in the existing report ledger and deliver once after installation. Claim the current notice batch before reading and account for every unread page, retrying the same cursor on read failure. Ordinary sends remain retryable conflicts while opening; ordinary notices keep their in-memory wait. An interruption before installation leaves a recoverable row and an owner without a life. Fork keeps its staged owner. |
 | Delegated ACP New with writer ownership | The checked-binding transaction uses `MaterializeLaunch` for the row write, with the exact launch admission and no ordinary upsert fallback. Failed materialization leaves no row, releases the open reservation, and uses the broker's failed-launch settlement to return the parent's charge and notify it once. |
@@ -7356,6 +7474,22 @@ and Park retirement. Check collision rollback, an unbound orphan across
 restart, ordered idle-neighbor updates, all three staging caps at cutover,
 and one-session process isolation. Check visible recovery guidance, binding
 repair and that dispatch-block repair cannot clear the native fence.
+
+**ri preset (`ri`).** Setting `[ri].binary` registers the built-in ri
+preset unless a custom agent already uses the `ri` ID. When an ACP request
+omits the agent, Fleet uses `[acp].default_agent`. If `[acp].default_agent`
+names an unknown agent, `fleetd` warns and ignores it in two cases: no ACP
+agent is registered and `[ri].binary` is unset, or `[acp].agents` is unset
+and no custom ACP agent is configured (the Antigravity preset does not count
+in the second case). In every other case `fleetd` refuses to start.
+Fleet ignores a default that names the
+automatically registered Antigravity preset; list Antigravity in `[acp].agents`
+to make it the default. Without an explicit default, Fleet uses the sole
+configured agent, excluding the automatically registered Antigravity preset.
+If multiple agents count
+toward the implicit default, the request must name an agent. Set
+`[acp].default_agent` to keep an existing default when adding ri.
+The ri preset is experimental. Do not set `[ri].binary` for a routed endpoint yet.
 
 **Antigravity preset (`antigravity`).** The daemon registers the
 preset by default. An explicit `[acp].agents` list replaces the default list.
@@ -7517,6 +7651,7 @@ A process-free daemon config test checks that omitting `telemetry` adds
   native sign-in. Cache model and effort catalogs separately for each endpoint
   profile and for native sign-in. `list_harnesses` returns routed catalogs
   separately. An unknown route never falls back to the native model list.
+  ACP catalogs list only the model and thought level selects.
   The Settings sign-in row uses only native sessions as evidence. Damaged
   routed settings log a warning and disable routing without preventing native
   startup. Native and routed conversations cannot cross homes.
@@ -7709,8 +7844,8 @@ A process-free daemon config test checks that omitting `telemetry` adds
   without HTTP MCP gets neither on any session. The `antigravity` preset
   declares both before launch. The advertised `_meta` key is kept only up to 64 bytes.
 - **Known before launch:** `resume`, `mcp_http`, `model_select` (so the
-  model can change after open), `system_prompt`, `steer_mid_turn` and `compact`.
-  The preset also sets `require_model`. So an open `agy` session reports
+  model can change after open), `system_prompt` and `compact`.
+  The preset also sets `require_model`. An open `agy` session reports
   `steer_mid_turn` false and refuses a steer (see *No mid-turn message*
   below).
   The preset enables both prompt switches above. Each active session uses
@@ -7765,7 +7900,7 @@ A process-free daemon config test checks that omitting `telemetry` adds
   - *No mid-turn message.* A guarded session reports `steer_mid_turn`
     false: a steer could not be confirmed when sent. The daemon refuses a
     steer with `Unsupported` with `unsupported_feature: steer_mid_turn`. The harness also refuses
-    it (`HarnessError::Unavailable`) as a second guard. The caller must send the message again when the
+    it (`HarnessError::Unsupported`) as a second guard. The caller must send the message again when the
     turn ends; it is not kept.
   - *Compaction.* Before a guarded compaction the daemon applies the row's
     current choice in place, so the compaction confirms it; a choice that
@@ -8082,6 +8217,9 @@ conflicts with an ancestor's opt-out. Create a new native delegate instead.
 Changing the global default does not migrate existing sessions. CLI:
 `fleet endpoint list|add|rm|test`, `fleet session new --endpoint <profile>`,
 `fleet session route <id>`, and `fleet proxy` for the connection.
+
+An ACP preset can require a compatible account-proxy profile or named default at launch.
+Fleet refuses native opt-out, endpoint edits on these presets and handoffs to them.
 
 **Switching an existing session's authentication.** `UpdateSessionEndpoint`
 (`session.endpoint` feature) takes an explicit profile id or `null` for native
@@ -8769,6 +8907,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   Queued sends check this rule in their delivery guard. Spawns check before
   launch and guard the child's initial turn after admission and opening; a
   refused first turn stops the child and settles its delegation `failed`.
+  Fleet retries a delegate open when the permission check moves, but only
+  before a launch, a native request or a durable ACP reservation. A
+  permission lowering after ACP initialization, or after a reservation,
+  ends the attempt. For a delegate with a session row, Fleet records
+  `Failed` and gives the parent the reason. The first-turn permission check
+  still applies.
   Mail merged into another turn first passes a cheap synchronous filter
   (recorded process floors only, with no OS probe under the broker lock),
   then travels as separate text blocks with independent queued guards. The
@@ -8841,7 +8985,13 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   ACP checks authority and cancellation before adding a new turn prompt to the writer queue.
   A successful enqueue confirms that the writer queue accepted the prompt.
   A timeout alone leaves queue acceptance unknown.
-  For an ACP steer, the commit point is the handoff to the SDK's `send_request`. ACP checks authority before that handoff. The writer-queue check described above applies to new turn prompts.
+  For an ACP steer, Fleet reserves writer capacity, then rechecks authority,
+  the caller's deadline and continued interest, and the steer reservation
+  for the same open route and active turn. The turn must be free of
+  cancellation and compaction, and the original prompt must still await a
+  reply. Fleet performs these checks synchronously with enqueue. Enqueue
+  commits the request to the writer queue. The matching peer receipt
+  confirms acceptance into the turn.
   Writers never drop queued bytes. The residual:
   bytes queued before a lowering are still
   written when the writer is back-pressured (the agent does not read), so
@@ -10192,8 +10342,8 @@ turn starts, the session actor materializes the stored selection and brings the
 harness up to date (`sessions/plugins.rs`): `HarnessSession::apply_plugins`, or,
 when the harness answers `Unsupported`, park + resume with the new set in the
 `SessionSpec` (restart + resume). A session that is busy with background work
-or cannot resume keeps its old plugins and says so (`plugins_deferred`); any
-failure is a warning notice and a still-pending selection, never a failed turn.
+or cannot resume keeps its old plugins and emits `plugins_deferred`. The
+managed MCP checks for Claude are described below.
 The one thing that does *not* wait for the boundary is the list of skills and
 commands the composer offers (§7): it follows the stored selection at once, so
 a skill switched off disappears from the `/` menu when it is clicked, not when
@@ -10385,8 +10535,10 @@ the project defaults and per-session selection. `fleet project plugins` and
 `fleet session plugins` patch them with `--enable-mcp` and `--disable-mcp`;
 `fleet session new --mcp-server` supplies an independent session override, and
 without it the project default applies. Fleet configures Claude's managed servers separately from plugin MCP servers.
-At a Claude turn boundary, a change to the managed fingerprint revokes the entire managed admission until Fleet restarts the session.
-If Fleet cannot read the stored selection at a Claude turn boundary, it refuses the turn and returns a restart notice.
+A running Claude session keeps its managed MCP servers until its next open, also after a catalog removal, a cleared credential, or a per-session disable.
+If Claude already inherited a variable, an added `env:` credential reference for it takes effect at the next open.
+Fleet reads the selection at open or settlement. For Claude, Fleet refuses the send if it cannot read the selection during settlement. The send fast path skips this read.
+For revoked admission, Fleet restarts Claude if teardown succeeds and the session can restart. Otherwise Fleet refuses the send.
 Fleet starts each admitted managed stdio server with a minimal safe environment and that server's configured assignments.
 Fleet checks a 60-second deadline for managed stdio calls. Managed servers in a session share capacity for calls and cancellations. A stalled pipe write can delay completion in that session, including cancellation on another server, until the write times out and Fleet closes the connection. Other sessions are unaffected.
 The Claude help probe and sessions that do not select a server keep their existing environment inheritance.
@@ -11188,7 +11340,7 @@ One outgoing message, from the top:
 | Message | `message` | Raw DEFLATE from 8 KiB when smaller; 65,470-byte fragments with FINAL and COMPRESSED flags. Fleet reads at most 64 MiB a message (Canopy 256); a larger one ends the session. The writer takes a cap per controller kind (12 MiB for mobile). |
 | Channel | `channel` | AES-256-GCM per direction, nonce `00000000‖u64be(counter)`, AAD `0x20‖sessionId`, strict sequencing; any failure ends the session. |
 | Envelope, handshake | `envelope`, `handshake` | `[type][sessionId][body]`; the signed X25519 handshake (hello1-4, abort) with the initiator's commitment, the length-prefixed transcript, Ed25519 signatures, HKDF traffic keys and the 6-digit SAS. The responder authorizes twice through an `Authorizer` (after hello1, and after hello3 with the same grant) and refuses with Canopy's exact texts, which controllers read as "re-pair". The math is pure functions of the shared secret and the transcript parts, so Canopy-generated vectors test it. |
-| Sessions | `manager` | Routes envelopes by (relay source, session id): admission (4 pending, 8 per peer), the 15 s handshake timer, authorization off the routing loop with a stale-result guard, `unknown_session` aborts (5 s, 256 keys), and teardown when a peer goes offline. Only decryption, the counter check and reassembly run on the routing task; each session's decode task inflates and decodes on a blocking thread. **Memory budgets** cover what a peer holds here (reassembly, messages waiting to be decoded or read, requests whose handlers run): 256 MiB a control session (decoding briefly holds a message about three times: its bytes, the parse and the value), 1 MiB a pair session (open before anyone approves the device), 512 MiB across the manager. A message is charged as it expands (its inflated output chunk by chunk, the reader's own allocations as it parses, then the decoded value's retained size and the materializer's lists before it is materialized), messages waiting to be decoded are limited by the budget rather than a count, and its charge travels with it into the RPC peer until its answer is sent; a session that would go over is closed. A peer's abort or departure closes a session only after what it already sent is delivered. Each session's inbound queue has a slot limit for each kind of message, and no two kinds share slots. Requests have 1,024 slots, and a session whose request slots are full is closed. Replies have 1,024 slots. A request reserves a reply slot when the relay makes room for its frames. If the caller stops waiting or the request times out, the reservation is released. A reply with no reservation is dropped. A message that the RPC parser refuses has 1 slot. `Activity` hints have 32 slots, events 30 and keepalives 1. `session.ended`, the RPC close and the closed event each have a slot of their own, so `session.ended` arrives before the RPC close. A hint or event that finds its limit full is dropped. A session is an `rpc::Transport`: a message's fragments are sealed and sent back to back. A message over 32 MiB is refused whole (`Unencodable`), and the whole message's frames are reserved in the relay socket's shared 64 MiB queue before sealing: when it has no room the send fails `Busy` and the session stays open (an RPC request answers `queue_full`; a keepalive or event is skipped). |
+| Sessions | `manager` | Routes envelopes by (relay source, session id): admission (4 pending, 8 per peer), the 15 s handshake timer, authorization off the routing loop with a stale-result guard, `unknown_session` aborts (5 s, 256 keys), and teardown when a peer goes offline. Only decryption, the counter check and reassembly run on the routing task; each session's decode task inflates and decodes on a blocking thread. **Memory budgets** cover what a peer holds here (reassembly, messages waiting to be decoded or read, requests whose handlers run): 256 MiB a control session (decoding briefly holds a message about three times: its bytes, the parse and the value), 1 MiB a pair session (open before anyone approves the device), 512 MiB across the manager. A message is charged as it expands (its inflated output chunk by chunk, the reader's own allocations as it parses, then the decoded value's retained size and the materializer's lists before it is materialized), messages waiting to be decoded are limited by the budget rather than a count, and its charge travels with it into the RPC peer until its answer is sent; a session that would go over is closed. For a manager budget of at least 192 MiB, only a control session whose total after an increase is at most 16 MiB can use the final 48 MiB of that budget. A peer's abort or departure closes a session only after what it already sent is delivered. Each session's inbound queue has a slot limit for each kind of message, and no two kinds share slots. Requests have 1,024 slots, and a session whose request slots are full is closed. Replies have 1,024 slots. A request reserves a reply slot when the relay makes room for its frames. If the caller stops waiting or the request times out, the reservation is released. A reply with no reservation is dropped. A message that the RPC parser refuses has 1 slot. `Activity` hints have 32 slots, events 30 and keepalives 1. `session.ended`, the RPC close and the closed event each have a slot of their own, so `session.ended` arrives before the RPC close. A hint or event that finds its limit full is dropped. A session is an `rpc::Transport`: a message's fragments are sealed and sent back to back. A message over 32 MiB is refused whole (`Unencodable`), and the whole message's frames are reserved in the relay socket's shared 64 MiB queue before sealing: when it has no room the send fails `Busy` and the session stays open (an RPC request answers `queue_full`; a keepalive or event is skipped). |
 | Relay | `relay` | One WebSocket per identity (`tokio-tungstenite` over the caller's rustls config; no native-tls). The relay URL that comes with each token must be `wss` to public addresses, resolved and pinned; with a loopback Canopy origin, loopback `ws`/`wss` too. Two subprotocols (the token rides in the second; the HTTP upgrade is written by hand, because tungstenite's client handshake traces the whole request), `hello` then `ready` within 15 s (an attempt starts only when its `Ready` and `Disconnected` events both have room, so no socket waits unserviced on a full event channel), the peer map, JSON ping every 10 s and dead after 30 s of silence, `device.update` at most once a second, unknown relay messages and error codes tolerated, and backoff 0.5-30 s ×1.5 with jitter, at the maximum when another process holds the identity (`replaced`, 4409). |
 
 Identity (`identity`, `device`): an Ed25519 key loaded from PKCS#8 (v1 or v2;
@@ -11803,9 +11955,15 @@ private configuration/build-guard internals. The agent test loop selects
 
 macOS Apple Silicon first. Linux: daemon + CLI must build and pass tests
 (CI). Windows: headless libraries and binaries compile for ARM64 and x64.
-Windows runtime support is outside this change, including named-pipe
-transport, process supervision, file vaults, and Windows-specific path
-handling.
+`fleet-proc` uses anonymous `KILL_ON_JOB_CLOSE` Job Objects and
+`RegisterWaitForSingleObject`. A child is created suspended and resumes
+after job assignment. If the supervisor ends between creation and
+assignment, the suspended child stays suspended and runs no user code.
+Windows does not recover named jobs after a supervisor restart. Daemon IPC
+uses local named pipes with owner-only protected DACLs, mutual `TokenUser`
+SID checks, file-based startup and instance locks, and fail-closed caller
+classification. Windows `FileVault`, attachment storage, git worktrees,
+harness adapters, and the GUI follow in later changes.
 
 **Secure storage needs an OS keychain** (owner decision, 2026-11-10).
 - The vault's key-encryption key lives in the macOS login Keychain or the

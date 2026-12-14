@@ -2079,8 +2079,11 @@ pub(crate) enum SessionCommand {
     /// (`--in 15m`). Attached files are read when it is sent; `--if-state`
     /// and `--steer` are checked then too.
     Schedule(ScheduleArgs),
-    /// Inject guidance into a running turn. Supported by Claude, Codex, and
-    /// ACP agents with steering, such as the `antigravity` preset.
+    /// Add guidance to a running turn. Claude and Codex support it. An ACP agent that
+    /// advertises steering takes one steer per running turn. Other ACP agents, and the
+    /// Antigravity preset, return `Unsupported` (exit 5): wait for the turn to end or
+    /// interrupt it, then use `fleet session send`. A raw `/compact` steer to
+    /// Antigravity ACP is refused with exit 1.
     Steer {
         /// Session id.
         session: String,
@@ -2196,6 +2199,8 @@ pub(crate) enum SessionCommand {
         #[arg(long)]
         tree: bool,
     },
+    /// Discard unsent uploads for one session (person only).
+    DiscardStagedUploads { session: String },
     /// Rename a session (its tab).
     Rename {
         /// Session id.
@@ -2257,6 +2262,9 @@ pub(crate) enum SessionCommand {
         /// Recent items to show first (1-500).
         #[arg(long, default_value_t = 50, value_name = "N")]
         tail: u32,
+        /// Exit when the session parks, stops, or fails.
+        #[arg(long)]
+        until_settled: bool,
     },
 }
 

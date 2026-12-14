@@ -404,7 +404,7 @@ fn serve<E: HostEnv>(
                         ("kind", Value::from("event")), ("name", Value::from("ipc.push")),
                         ("payload", Value::object([("channel", Value::from(channels::STALE)), ("args", Value::Array(Vec::new()))])),
                     ]);
-                    if handler.mirror.push_stale(&push, handler.push_eligible(), &transport) { dirty = false; }
+                    if handler.mirror.push_stale(handler.push_eligible(), |view| transport.send_stale(&push, view)) { dirty = false; }
                     next_push = tokio::time::Instant::now() + outbound.push_interval();
                 },
                 _ = eligibility_changes.changed() => {},

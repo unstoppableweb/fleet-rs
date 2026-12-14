@@ -104,7 +104,7 @@ impl Drop for HandoffTicket<'_> {
 
 pub(crate) struct PromptTicket {
     owner: Arc<Publications>,
-    id: RawJsonRpcId,
+    pub(crate) id: RawJsonRpcId,
     checked: bool,
     pub(crate) key: PromptKey,
     pub(crate) published: watch::Receiver<bool>,
@@ -537,6 +537,7 @@ mod tests {
         let pool = Pool::with_test_connection(Arc::clone(&conn));
         let placement = || Placement {
             agent: &conn.agent,
+            routed: false,
             mode: PermissionMode::Ask,
             env: Vec::new(),
             inherited: InheritedEnv::Vars(Vec::new()),

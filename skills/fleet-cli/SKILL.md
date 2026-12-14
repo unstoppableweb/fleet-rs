@@ -58,6 +58,20 @@ project   a repository fleet knows (it keeps its own bare mirror)
   `stopped`, `failed`. `parked` = agent process released, resumable by the next send.
   `stopped` = agent ended; `fleet session send` or `fleet session resume` brings it back
   (see "Lifecycle").
+  During session start or resume, Fleet can retry a Claude or Codex spawn once
+  if the program file is missing.
+  If the file is still missing after the retry, Codex returns an internal
+  error (`a file needed to start ... was missing`).
+  After its retry, Claude returns an internal error (`failed to launch ...`)
+  if the file is still missing.
+  If Codex cannot find the program before the first spawn, it returns a
+  retryable `unavailable` error without a retry.
+  When a person sends a plain message to an idle Codex session, Fleet checks
+  whether the session's configured program now resolves to another program
+  file. If it does, the session shows one `harness_install_stale` warning per
+  live generation and keeps its process: Fleet does not renew it automatically.
+  To use the current install, run `fleet session park`, then send a message or
+  run `fleet session resume`. A missing or unreadable program counts as no change.
 - The `fleet status` running count can be zero before an accepted turn starts.
   Use `fleet session send --wait` to wait for the turn that the send accepts.
 - **`idle+bg` (and `running+bg`)** in a STATE column: the agent has background work it
@@ -155,6 +169,10 @@ project   a repository fleet knows (it keeps its own bare mirror)
   `routed_catalogs` when endpoint routing is available. The unqualified model
   list is for native sign-in. Claude agents read no `CLAUDE.md` or project skills unless
   `fleet harnesses show claude` says so (see "What Claude agents read from your files").
+  In `fleet harnesses --json`, an ACP agent or endpoint route can include `select_options`.
+  Each option lists its choices and can include a default.
+  Fleet omits `select_options` when the list is empty.
+  Fleet can omit learned route rows or select options near the wire frame limit.
   **Native Antigravity terms.** Section 6 of Google's
   [Antigravity terms](https://antigravity.google/terms) permits running
   unmodified `agy` through ACP. `agy` signs in directly; Fleet never handles
@@ -179,6 +197,33 @@ project   a repository fleet knows (it keeps its own bare mirror)
   out of the default route. If the user records an opt-out on an ancestor
   later, already-running descendants keep their route until they end or the
   user stops them.
+  A preset that requires an account proxy refuses `--no-endpoint`. Fleet also
+  refuses every endpoint selection on a session of that preset, also a stopped
+  one, and handoffs to it.
+  Creating a session of that preset needs a compatible account-proxy profile,
+  through `--endpoint` or the preset's named default.
+
+  To enable the ri preset, set `[ri].binary` to the absolute path of the ri
+  executable and restart `fleetd`. Fleet launches the preset from that path and
+  passes endpoint credentials only to the configured executable. Select ri
+  with `--harness acp --agent ri`. The preset defaults to Full Access. To set
+  the mode explicitly, use `--mode full-access`. For routed sessions, select an
+  OpenAI Chat endpoint. ri requires a gateway route for OpenAI Chat endpoints
+  with static headers.
+  The ri preset is experimental. Do not set `[ri].binary` for a routed endpoint yet.
+
+  Setting `[ri].binary` adds ri to the configured ACP agents. If a request
+  omits its agent, Fleet uses `[acp].default_agent`. If `[acp].default_agent`
+  names an unknown agent, `fleetd` warns and ignores it in two cases: no ACP
+  agent is registered and `[ri].binary` is unset, or `[acp].agents` is unset
+  and no custom ACP agent is configured (the Antigravity preset does not count
+  in the second case). In every other case `fleetd` refuses to start.
+  Fleet ignores a default that names the
+  automatically registered Antigravity preset; list Antigravity in `[acp].agents`
+  to make it the default. Without an explicit default, Fleet uses the sole
+  configured agent, excluding the automatically registered Antigravity preset.
+  When adding ri creates multiple choices, name the agent
+  in the request or set `[acp].default_agent` to keep your previous default.
 - Modes (`--mode`): `ask` (default), `accept-edits`, `plan`, `full-access`. fleet
   never raises a session above the mode it was created with.
 
@@ -218,7 +263,11 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 
 - Every command starts the daemon if it is not running, except
   `fleet daemon status` (exit 3 when down) and `fleet daemon stop`. `fleet daemon start`
-  starts it explicitly (`--foreground` keeps it in your terminal).
+  starts it explicitly (`--foreground` keeps it in your terminal; on Windows,
+  `fleet` wires the foreground launcher with scoped Ctrl+C handling and `u8`
+  exit-code forwarding—codes `0`–`255` pass through and other non-zero exit
+  codes map to `1`—while full `fleetd.exe` startup remains blocked until
+  Windows attachment-root and file-vault support land).
   `fleet daemon status` reports `state: starting` and the PID (exit 0) during
   initialization. `fleet status` starts it and prints counters, who the daemon takes the connection for (`connected as:`), and warnings when fleetd does not lead its own Unix session (run directly or with `--foreground`) or when earlier daemons shared terminal sessions: other callers in those sessions are treated as unverified. If a crashed earlier fleetd left processes that may still be running (or its child registry `run/children.json` is damaged), fleet treats no caller outside its own processes as the person until every one is gone: `fleet status` prints `warning:` lines saying so, one per leftover (`still running: pid …, started <time>` for a process whose pid and start time fleet confirmed in both passes of its last check, with its start time as `ps -o lstart=` shows it; `cannot be confirmed: a record of pid …` otherwise; the first 50, then how many more; control characters escaped), and the recovery. `--json` has `outside_callers_limited`, `earlier_children` (each with `pid`, `program`, `label`, `reason` = `survivor` or `unknown`, `started_unix_secs` for a survivor, and `why`), `earlier_children_total` and `earlier_registry_problem`. **If you are an agent:** report the leftovers to your person or lead and never stop any process yourself. The person's recovery, the same as the status and a refusal print: (1) for each `still running` row, check that `ps -o lstart=,command= -p <pid>` shows exactly the start time and the program that the row shows, then stop it yourself; never stop a row that cannot be confirmed. The limit lifts by itself within about 10 seconds once every row is gone. Only if a row that cannot be confirmed, or a damaged registry, remains: (2) send SIGTERM once to fleetd's own pid: `kill -TERM <fleetd pid>` (`fleet daemon stop` is refused during the limit); (3) wait until that fleetd process has exited (`ps -p <fleetd pid>` lists nothing): fleetd closes its socket before it writes the registry, so `fleet daemon status` saying it is not running is too early; (4) only then remove `<home>/run/children.json` (the status prints the resolved path). Removing it does not prove that the leftovers are gone, so do it only after step 1; (5) run `fleet --home <home> daemon start` with the same home (the status prints it). Connections opened during the limit must reconnect after it lifts (each fleet command does). fleet never signals a saved process id. `fleet daemon restart` stops it gracefully (every session that can
   resume is parked and continues on its next message; a running turn is interrupted and
@@ -353,6 +402,11 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   `fleet_delegate_message`, `fleet_send_message`), including what they queue: a message
   held for a later turn is dropped if its sender was narrowed by then, and a delegate
   still waiting for its first slot is not started (its delegation fails).
+  Fleet retries a delegate's open when the permission check moves, but only
+  before a launch, a native request or a durable ACP reservation. A
+  permission lowering after that point ends the attempt: the delegate's
+  session is recorded as failed and the parent gets the reason. The
+  first-turn permission check still applies.
 - Data root: `--home DIR` or `$FLEET_HOME` (default `~/.fleet`). The daemon and its
   socket are per data root. A different root is a different, independent fleet.
   Unix socket paths have a length limit: keep the root short (`/tmp/fl-x`).
@@ -428,11 +482,12 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 | Move, edit or cancel one | `fleet scheduled update <sch> --in 30m --text -`, `fleet scheduled cancel <sch>` |
 | Who is doing what | `fleet session list [--state running] [--worktree W]` |
 | Sessions interrupted by a shutdown, a crash or a usage limit | `fleet session interrupted [list] [--cause CAUSE]`, then `resume (<ses>... | --all)` or `dismiss (<ses>... | --all)` |
-| Read what happened | `fleet session transcript <ses> [--all]`, `fleet session attach <ses>` (a focused response, the agent's reply for Focus Mode, shows as an assistant line that starts with `**Focused Response**`) |
+| Read what happened | `fleet session transcript <ses> [--all]`, `fleet session attach <ses>` (a live viewer that does not end by itself; add `--until-settled` to exit when the session parks, stops or fails; a focused response, the agent's reply for Focus Mode, shows as an assistant line that starts with `**Focused Response**`) |
 | Answer a permission prompt | `fleet session approve <ses> <req>`, `fleet session deny <ses> <req>` |
 | Answer an agent's questions | `fleet session answer <ses> <req> --choice 1=2 --text 2="..."` |
 | Stop a running turn | `fleet session interrupt <ses>` |
 | Free its process, keep it | `fleet session park <ses>` (next `send` resumes) |
+| Remove unsent uploads (person only) | `fleet session discard-staged-uploads <session>`. It removes the unsent staged uploads of that one session (`attachments/<session>/staged`). It keeps sent files and the files of other sessions. It refuses while an upload, another discard, or a send (direct or queued) or an explicit steer that names a staged upload is using that session's staged uploads. A send or an explicit steer that attaches only ordinary local files can proceed while a discard runs. On this refusal, it prints `staged uploads are in use` and exits with code 1. It returns an error if the removal fails. It removes all staged uploads of the session: there is no choice per file and no MCP tool. Use it when a full staged folder (32 files) blocks new uploads for up to 24 hours. A full folder does not block text sends or sends of files that are already staged. |
 | End it | `fleet session stop <ses> [--tree]` |
 | Bring a stopped one back | `fleet session resume <ses> [--tree]` (nothing sent; reports any model choice still needed); or just `send` to it |
 | Try another direction from here | `fleet session fork <ses>` (new tab beside it, same history and settings) |
@@ -485,18 +540,23 @@ is invalid. A pending accepted turn counts as running even before its first even
 
 Steering is opt-in. Plain send still refuses an active turn (`Conflict`, exit 1).
 `fleet session steer <ses> <text|-> [--attach PATH] [--json]` injects guidance into
-that turn and reports `status: "steered"` when accepted. Claude, Codex and
-ACP agents with steering support it. The Antigravity preset's model guard
-refuses it: send the message again when the turn ends.
-ACP agents without steering return `Unsupported` (exit 5).
-For Antigravity ACP, a raw `/compact` prompt or steer is refused with
+that turn and reports `status: "steered"` when accepted. Claude and Codex support steering.
+For Antigravity ACP, a raw `/compact` prompt is refused with
 `Unsupported` after earlier session, capability, attachment (when present),
 and compaction checks pass. A locally refused prompt sends nothing and does
 not apply a deferred permission-mode restart. The CLI returns exit 1 for this
 refusal. Earlier errors keep their existing exit codes, including exit 5 for
-unsupported steering.
-An ACP agent that steers by prompt sends another prompt within the same fleet turn. It accepts up to
-eight prompts per turn, including the original. Claude writes the message
+unsupported steering. A raw `/compact` steer to an Antigravity ACP session is refused the same way, before the steering check, so the CLI also returns exit 1.
+
+An ACP steer adds input to a running turn. An acceptance receipt confirms
+that the peer accepted the input into that turn. Model processing is a
+separate event. Fleet submits at most one text-only steer per turn to an
+ACP agent that advertises steering.
+Agents that require a named model, such as the Antigravity preset, still refuse steering.
+If Fleet reports unknown delivery,
+avoid resending the same input until you can confirm the peer refused it.
+
+Claude writes the message
 into its running CLI input: it folds into the next tool boundary or
 becomes the next turn if no boundary remains. Acceptance does not mean the model
 has consumed it yet.
@@ -933,11 +993,8 @@ fleet session new --harness claude --worktree app/fix-x \
 `fleet session send <ses> "text"` starts a turn on an idle or parked session (parked
 resumes, and so does a **stopped** one that can resume: the prompt runs as its turn, with any
 delegate reports it missed in front, marked `[delegate update]`; one that cannot resume is
-refused with the reason). On a **running**
-session it normally fails with a Conflict, with a hint to use
-`fleet session steer <ses> -` or `fleet session send <ses> - --steer`.
-Claude, Codex and ACP agents with steering can steer (not the Antigravity
-preset: its model guard refuses a steer). For the others, interrupt or wait.
+refused with the reason).
+Claude and Codex support `fleet session steer <ses> -` and `fleet session send <ses> - --steer` during a running turn. An ACP agent that advertises steering support at initialization takes one steer per running turn. Other ACP agents, and the Antigravity preset, return `Unsupported` (exit 5). For them, wait for the ACP turn to end or interrupt it, then send the message. A raw `/compact` steer to an Antigravity ACP session is refused first and returns exit 1. Separately, the broker can queue eligible peer messages for delivery after the turn ends.
 
 Without `--wait`, a held send to a top-level Antigravity session prints an acceptance message, or `status: "held"` and the turn ID in JSON.
 Fleet sends a held message when its turn can start. If the turn cannot start,
@@ -1013,7 +1070,10 @@ fleet session approve <ses> <req> <option> --effect allow-once   # journal no lo
   events. Claude and Codex cancel requests that have no allow option
   (`permission_auto_cancelled`). For agents other than Antigravity,
   ACP requests with only reject options go to the person (`approve`). For those agents,
-  requests that offer only a persistent allow also wait.
+  requests that offer only a persistent allow also wait. While a steer receipt is
+  pending, Fleet cancels a permission request in any mode, including `full-access`.
+  Fleet also cancels a late permission request from an interrupted turn, and an
+  ambiguous request in the next turn while the old prompt stays outstanding.
   Interruption cancels late permissions; it never grants them. Requests with a
   response already in flight are not answered a second time after a mode switch.
   Questions (including Claude `AskUserQuestion`) still need the person. `accept-edits`
@@ -1244,6 +1304,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   and exits nonzero on timeout. "Compaction observed; trigger unknown" does not identify the request
   as the trigger. Without `--wait`, it exits 0 only for acknowledged submission.
   The Antigravity ACP preset requires the agent to advertise `/compact`.
+  `queued: true` means the daemon queued the request. It does not mean
+  the ACP writer queue accepted the prompt. Writer acceptance does not
+  mean that compaction is complete.
   If cancelled ACP prompts outlast the cancel grace, queued compaction fails
   without sending `/compact`. Retry after those prompts receive their own
   replies or the agent process exits. This also applies after reattach.
@@ -1312,7 +1375,12 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   other as superseded. The `queued` list names these sessions. Each send later uses normal
   scheduled-send dispatch with `System` provenance and the idle-or-parked check. With
   `--no-continue`, fleet clears a usage-limit record and cancels its retry without reopening the
-  session. Restart causes keep their existing resume behavior.
+  session.
+
+  During recovery from a daemon shutdown or crash, Fleet opens the harness for an eligible
+  idle Antigravity delegate. Fleet sends no continuation to that idle delegate, regardless
+  of the continuation setting.
+
   Usage-limit sessions are not resumed at daemon start. Fleet retries them itself: shortly after
   the reset time when it is known, else on a probe ladder of 5, 10, 20 and 40 minutes, then every
   60 minutes (each with a small per-session offset). The pending retry is cancelled when the
@@ -1450,8 +1518,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
 - `fleet session plugins <ses> [--enable P] [--disable P] [--enable-skill P:S]
   [--disable-skill P:S] [--enable-mcp NAME] [--disable-mcp NAME]
   [--none | --only P1,P2]` shows (no flags) or changes the selection. A change
-  applies at the next turn and never interrupts a running one. Human and JSON
-  output include enabled managed MCP servers and whether the session is pending.
+  applies at the next turn. A running Claude session keeps its managed MCP servers until
+  its next open, also after a catalog removal, a cleared credential, or a per-session disable. Human and JSON
+  output show enabled managed MCP servers and whether the session is pending.
 - `fleet session new --mcp-server NAME` repeats to override the project's
   managed MCP defaults for that session; without it, the project defaults apply.
 
@@ -1496,10 +1565,7 @@ fleet harnesses set claude --setting-sources default         # forget the choice
   For eligible Codex stream disconnects, transcript JSON shows `retryable: true` and wait output marks the failure retryable; Fleet does not resend the turn.
   Codex todo updates include the provider's explanation when present; they are not
   proposed plans.
-- `fleet session attach <ses> [--tail N]` prints the last N items (default 50, max 500)
-  and then follows live until you kill it. A usage limit's warning prints as
-  `[Warning] <message>`, and a window that resets prints `[Info] usage limit reset
-  (<window>)` on the same stream (`fleet session send --wait` shows these too).
+- `fleet session attach <ses> [--tail N]` prints the last N items (default 50, max 500) and then follows live until you kill it. It is a live viewer, not a wait: it does not end when the session parks. To wait for a session to settle, add `--until-settled`. The command then exits with code 0 when the session is Parked or Stopped, and with code 1 when it is Failed. It checks the first snapshot too, so a session that is already parked exits at once. With `--json` it prints the event that settled the session before it exits; a session that is already settled prints only the tail. If the subscription is lost, or events may have been missed, the command fails and says to attach again. A usage limit's warning prints as `[Warning] <message>`, and a window that resets prints `[Info] usage limit reset (<window>)` on the same stream (`fleet session send --wait` shows these too).
 - `fleet watch [--session S] [--project P] [--deltas]` streams daemon events; add
   `--json` for one JSON event per line. Deltas (token chunks) are off unless asked.
   Without `--session` it also prints catalog changes, whoever made them (another
@@ -1507,7 +1573,8 @@ fleet harnesses set claude --setting-sources default         # forget the choice
   catalog), `endpoints`, `claude_setting_sources`, `harnesses` (a harness's model
   list), `limits` (the agent limits), `project_plugins of <prj>` (a project's
   defaults; `--project` keeps only that project's). Each is a notice, not the new list: the line names the command
-  that reads it again. Changes in quick succession (a loop of `fleet plugin
+  that reads it again. Changed endpoint saves and removals also emit a
+  `harnesses` event. Changes in quick succession (a loop of `fleet plugin
   add`, an import of small items) come as one line, about a quarter of a second
   after the last; a long run with slower steps (each cloning a repository) can
   still arrive as several lines. In JSON the body is
@@ -1709,7 +1776,7 @@ short version:
 
 - `fleet plugin add <dir-or-git-url>` / `fleet plugin add-marketplace <src> [--preview | --only NAME]`
   put plugins in the catalog; `fleet project plugins <p> --enable X` makes them a
-  project default; `fleet session plugins` is per session; changes apply next turn.
+  project default; `fleet session plugins` is per session.
   Both plugin-selection commands accept repeatable `--enable-mcp NAME` and
   `--disable-mcp NAME` flags for managed servers. Plugin-only `--none` and
   `--only` replacements keep the managed-server selection.

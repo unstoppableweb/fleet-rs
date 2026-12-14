@@ -85,8 +85,9 @@ the managed MCP servers are kept. `P:S` names a skill, command or agent of plugi
 creation, independently of `--plugin`.
 
 - A project default only affects **new** sessions; existing sessions are untouched.
-- A session change is stored at once and applied **at the next turn**; a running turn is
-  never interrupted. `fleet session plugins` shows `pending: applies at the next turn`
+- Fleet stores a session change at once. A running turn continues with its current configuration.
+  Claude managed MCP changes stay pending until restart or park. This includes catalog removal, credential clearing, or a per-session disable.
+  The CLI and GUI use a general pending label
   until the harness has caught up. The composer's command list
   (`fleet session commands <ses>`) follows the stored selection immediately and
   overlays only plugins that the harness can load.

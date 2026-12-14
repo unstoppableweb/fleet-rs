@@ -2155,7 +2155,7 @@ enum AntigravityRecoveryCase<'a> {
     Unavailable(&'a str),
     Disabled,
     Unregistered,
-    IdleDelegate,
+    AutoResumeDisabled,
     RootModelChoice,
 }
 
@@ -2174,6 +2174,7 @@ async fn check_parked_antigravity_recovery(case: AntigravityRecoveryCase<'_>, re
     use fleet_harness_acp::{AcpAgentConfig, AcpDriver, AcpDriverConfig};
 
     let config = DaemonConfig {
+        antigravity_auto_resume: !matches!(case, AntigravityRecoveryCase::AutoResumeDisabled),
         limits: limits().into(),
         ..DaemonConfig::default()
     };
@@ -2411,9 +2412,179 @@ async fn unregistered_antigravity_keeps_the_delegate_interruption() {
 }
 
 #[tokio::test]
-async fn idle_antigravity_delegate_keeps_its_interruption_until_the_harness_opens() {
-    assert_parked_antigravity_recovery(AntigravityRecoveryCase::IdleDelegate, "remains parked")
+async fn idle_antigravity_delegate_stays_parked_when_auto_resume_is_disabled() {
+    let case = AntigravityRecoveryCase::AutoResumeDisabled;
+    assert_parked_antigravity_recovery(case, "auto_resume = false").await;
+}
+
+#[tokio::test]
+async fn interrupted_resume_opens_an_idle_antigravity_delegate_but_not_codex() {
+    use fleet_protocol::{request::RequestBody, response::ResponseBody};
+
+    let config = DaemonConfig::default();
+    let registry = || drivers().with(Arc::new(AsKind(FakeDriver::default(), HarnessKind::Acp)));
+    let rig = rig_with_drivers(config.clone(), registry()).await;
+    let root = rig.root(FAST).await;
+    let (_, antigravity) = rig
+        .delegate_row(
+            root.id,
+            json!({"harness": "acp", "agent": "antigravity", "prompt": FAST}),
+        )
         .await;
+    let (_, codex) = rig
+        .delegate_row(root.id, json!({"harness": "codex", "prompt": FAST}))
+        .await;
+    let sessions = [antigravity.id, codex.id];
+    for id in sessions {
+        rig.reported(root.id, id).await;
+        rig.wait_idle(id).await;
+    }
+    rig.kernel.shutdown().await;
+    drop(rig.kernel);
+
+    let restarted = fleet_daemon::test_support::open(
+        Paths::new(&rig.home),
+        config,
+        registry(),
+        Supervisor::new(),
+    )
+    .await
+    .unwrap();
+    for id in sessions {
+        let row = restarted.sessions.get(id).await.unwrap();
+        assert_eq!(row.state, SessionState::Parked);
+        assert!(!row.interrupted.unwrap().mid_turn);
+    }
+    let ResponseBody::InterruptedOutcome(outcome) = restarted
+        .handle(
+            &RequestCtx::internal(),
+            RequestBody::ResumeInterrupted {
+                sessions: sessions.to_vec(),
+                all: false,
+                continue_turns: false,
+                cause: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected an interrupted resume outcome");
+    };
+    assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+    for (id, live) in [(antigravity.id, true), (codex.id, false)] {
+        assert!(outcome.resumed.contains(&id));
+        assert_eq!(restarted.sessions.is_live(id), live);
+        assert!(
+            restarted
+                .sessions
+                .get(id)
+                .await
+                .unwrap()
+                .interrupted
+                .is_none()
+        );
+    }
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn interrupted_resume_without_continuation_keeps_mid_turn_antigravity_delegate_parked() {
+    let config = DaemonConfig::default();
+    let registry = || drivers().with(Arc::new(AsKind(FakeDriver::default(), HarnessKind::Acp)));
+    let rig = rig_with_drivers(config.clone(), registry()).await;
+    let root = rig.root(FAST).await;
+    let prompt = held_prompt("work interrupted by restart");
+    let (_, child) = rig
+        .delegate_row(
+            root.id,
+            json!({"harness": "acp", "agent": "antigravity", "prompt": prompt}),
+        )
+        .await;
+    rig.held_question(child.id).await;
+    rig.kernel.shutdown().await;
+    drop(rig.kernel);
+
+    let paths = Paths::new(&rig.home);
+    let kernel = fleet_daemon::test_support::open(paths, config, registry(), Supervisor::new())
+        .await
+        .unwrap();
+    let sessions = &kernel.sessions;
+    let saved = sessions.get(child.id).await.unwrap().interrupted.unwrap();
+    assert!(saved.mid_turn);
+    let ctx = RequestCtx::internal();
+    let outcome = sessions
+        .resume_interrupted(&ctx, &kernel.broker, vec![child.id], false, false, false)
+        .await
+        .unwrap();
+    assert!(!sessions.is_live(child.id));
+    assert!(outcome.continued.is_empty());
+    assert_eq!(outcome.failed[0].session, child.id);
+    let parked = sessions.get(child.id).await.unwrap();
+    assert_eq!(parked.state, SessionState::Parked);
+    let retained = parked.interrupted.unwrap();
+    assert!(retained.mid_turn);
+    assert_eq!(retained.at, saved.at);
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn restart_recovery_keeps_idle_antigravity_delegate_parked_when_parent_is_stopped() {
+    let config = DaemonConfig::default();
+    let registry = || drivers().with(Arc::new(AsKind(FakeDriver::default(), HarnessKind::Acp)));
+    let rig = rig_with_drivers(config.clone(), registry()).await;
+    let mut cases = Vec::new();
+    for stopped in [true, false] {
+        let parent = rig.root(FAST).await.id;
+        let (_, child) = rig
+            .delegate_row(
+                parent,
+                json!({"harness": "acp", "agent": "antigravity", "prompt": FAST}),
+            )
+            .await;
+        rig.reported(parent, child.id).await;
+        rig.wait_idle(child.id).await;
+        rig.wait_idle(parent).await;
+        if stopped {
+            rig.kernel.sessions.stop(parent).await.unwrap();
+        }
+        cases.push((parent, child.id, stopped));
+    }
+    rig.kernel.shutdown().await;
+    drop(rig.kernel);
+
+    let paths = Paths::new(&rig.home);
+    let kernel = fleet_daemon::test_support::open(paths, config, registry(), Supervisor::new())
+        .await
+        .unwrap();
+    let sessions = &kernel.sessions;
+    for &(_, id, _) in &cases {
+        let row = sessions.get(id).await.unwrap();
+        assert_eq!(row.state, SessionState::Parked);
+        assert!(!row.interrupted.unwrap().mid_turn);
+    }
+    let ctx = RequestCtx::internal();
+    sessions
+        .resume_interrupted(&ctx, &kernel.broker, vec![], true, true, true)
+        .await
+        .unwrap();
+    for (parent, id, stopped) in cases {
+        assert_eq!(sessions.is_live(id), !stopped);
+        let row = sessions.get(id).await.unwrap();
+        if stopped {
+            let reason = "This Antigravity delegate stays parked because a session above it \
+                          in the delegation chain is stopped or missing.";
+            assert_eq!(
+                sessions.get(parent).await.unwrap().state,
+                SessionState::Stopped
+            );
+            assert_eq!(row.state, SessionState::Parked);
+            let interruption = row.interrupted.unwrap();
+            assert_eq!(interruption.resume_error.as_deref(), Some(reason));
+        } else {
+            assert!(row.interrupted.is_none());
+        }
+    }
+    kernel.shutdown().await;
 }
 
 #[tokio::test]
@@ -7200,7 +7371,7 @@ async fn a_delegate_that_cannot_start_fails_cleanly_and_frees_its_slot() {
     .await;
     assert_eq!(d.status, DelegationStatus::Failed);
     assert!(d.reason.as_deref().unwrap().starts_with("launch_failed"));
-    assert!(d.notified, "the parent already knows from its tool call");
+    rig.reported(root.id, d.child).await;
     let stats = rig.kernel.broker.tree_stats(root.id);
     assert_eq!((stats.running, stats.queued, stats.active), (0, 0, 0));
     assert!(
@@ -7881,13 +8052,22 @@ async fn a_follow_up_that_meets_a_busy_delegate_continues_after_its_turn_instead
     let mut ctx = RequestCtx::internal();
     ctx.meta = RequestMeta::idempotent("person-before-follow-up");
     ctx.queued_turn_replies = true;
+    let staged = rig
+        .kernel
+        .attachments
+        .stage(d, "waiting.txt".into(), vec![b'x'])
+        .await
+        .unwrap()
+        .path;
     let queued = rig
         .kernel
         .handle(
             &ctx,
             RequestBody::SendTurn {
                 session: d,
-                input: TurnInput::text(held_prompt("a human talks to D")),
+                input: TurnInput::text(held_prompt("a human talks to D")).with_attachments(vec![
+                    fleet_core::attachment::AttachmentRequest::new(&staged),
+                ]),
                 options: SendOptions::default(),
                 if_busy: SendTurnIfBusy::Queue,
                 source_label: None,
@@ -7902,6 +8082,10 @@ async fn a_follow_up_that_meets_a_busy_delegate_continues_after_its_turn_instead
     else {
         panic!("the person is first in the queue: {queued:?}");
     };
+    let discard = RequestBody::DiscardStagedUploads { session: d };
+    let error = rig.kernel.handle(&ctx, discard).await.unwrap_err();
+    assert_eq!(error.code, fleet_protocol::ErrorCode::Conflict);
+    assert!(staged.is_file());
     let (m, failed) = rig
         .host_call(
             root.id,
@@ -8299,11 +8483,11 @@ async fn live_admitted_rowless_messages_check_planned_mode_before_retuning() {
     assert!(rig.kernel.sessions.get(ask).await.is_err());
     assert_eq!(rig.kernel.broker.tree_stats(parent.id), stats);
 
-    // This spawn passed spawn_reach before waiting for live admission.
-    // Its initial turn must check the parent's newly lowered authority.
+    // Check the parent's authority after live admission.
+    // The Full Access delegate fails before it opens a session.
     rig.kernel.sessions.stop(hog.id).await.unwrap();
     wait_for_within(
-        "full-access first turn is refused",
+        "full-access launch is refused",
         Duration::from_secs(10),
         || async {
             rig.delegation(parent.id, full_access)
@@ -8317,9 +8501,10 @@ async fn live_admitted_rowless_messages_check_planned_mode_before_retuning() {
     let refused = rig.delegation(parent.id, full_access).await;
     assert_eq!(refused.status, DelegationStatus::Failed, "{refused:?}");
     assert_eq!(refused.generation, 1);
+    assert!(refused.reason.unwrap().contains("more than you have now"));
     assert!(matches!(
         rig.session(full_access).await.state,
-        SessionState::Stopped
+        SessionState::Failed { .. }
     ));
     assert!(
         rig.user_texts(full_access).await.is_empty(),

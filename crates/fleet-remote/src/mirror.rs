@@ -26,7 +26,7 @@ use fleet_protocol::{
 };
 use fleet_relay::{
     codec::Value,
-    rpc::{RemoteError, Transport},
+    rpc::{RemoteError, SendError},
 };
 use tokio::{
     sync::{OnceCell, mpsc, watch},
@@ -65,7 +65,34 @@ pub(crate) struct Mirror {
 #[derive(Default)]
 struct Served {
     view: Option<View>,
+    generation: u64,
     reader: SessionDetailState,
+}
+
+impl Served {
+    fn install(&mut self, view: View) {
+        self.generation = self.generation.wrapping_add(1);
+        self.view = Some(view);
+    }
+}
+
+pub(crate) struct StaleView {
+    state: Arc<Mutex<Served>>,
+    generation: u64,
+}
+
+impl StaleView {
+    pub(crate) fn send_if_current(
+        &self,
+        send: impl FnOnce() -> Result<bool, SendError>,
+    ) -> Result<bool, SendError> {
+        let served = lock(&self.state);
+        if served.view.is_some() && served.generation == self.generation {
+            send()
+        } else {
+            Ok(false)
+        }
+    }
 }
 
 /// Where a connection's reader task takes its reads, timers and epoch end.
@@ -157,18 +184,21 @@ impl Mirror {
         self.changed.subscribe()
     }
 
-    /// Sends a session's due stale push while a view is served. Returns
-    /// whether the push mark is done: sent, or dropped because no view is
-    /// served (the next view's install marks it again). The check and the
-    /// send are one step under the mirror's lock: a clear waits for it.
+    /// Queues a session's stale push for the current view. Returns true if
+    /// the queue accepts the push or the mirror has no view.
     pub(crate) fn push_stale(
         &self,
-        push: &Value,
         eligible: bool,
-        transport: &impl Transport,
+        queue: impl FnOnce(StaleView) -> Result<(), SendError>,
     ) -> bool {
         let served = lock(&self.state);
-        served.view.is_none() || (eligible && transport.send(push).is_ok())
+        served.view.is_none()
+            || (eligible
+                && queue(StaleView {
+                    state: Arc::clone(&self.state),
+                    generation: served.generation,
+                })
+                .is_ok())
     }
 
     pub(crate) fn invalidate(&self) {
@@ -387,7 +417,7 @@ impl Mirror {
             let rows = view.rows();
             {
                 let mut served = lock(&self.state);
-                served.view = Some(view);
+                served.install(view);
                 for event in found {
                     read_step(&mut served, event, asks);
                 }
@@ -825,6 +855,7 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fleet_relay::rpc::Transport;
 
     #[test]
     fn a_last_turn_end_stays_while_the_next_turn_runs() {
@@ -976,7 +1007,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_push_is_checked_and_sent_under_the_mirrors_lock() {
+    fn a_stale_push_is_checked_and_queued_under_the_mirrors_lock() {
         let mirror = Mirror {
             state: Arc::new(Mutex::new(Served {
                 view: Some(View::default()),
@@ -990,12 +1021,12 @@ mod tests {
             state: Arc::clone(&mirror.state),
             held: Mutex::new(Vec::new()),
         };
-        assert!(mirror.push_stale(&Value::Null, true, &probe));
-        // While the send runs, a clear cannot take the lock.
+        assert!(mirror.push_stale(true, |_| probe.send(&Value::Null)));
+        // While the queue accepts the push, a clear cannot take the lock.
         assert_eq!(*lock(&probe.held), [true]);
         // With no view, nothing is sent and the mark is done.
         lock(&mirror.state).view = None;
-        assert!(mirror.push_stale(&Value::Null, true, &probe));
+        assert!(mirror.push_stale(true, |_| probe.send(&Value::Null)));
         assert_eq!(lock(&probe.held).len(), 1);
     }
 

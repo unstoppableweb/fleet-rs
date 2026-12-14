@@ -7,6 +7,7 @@
 //! *waiting* happens before this, in the caller, where cancellation is free.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use fleet_core::endpoint::EndpointApi;
@@ -39,6 +40,7 @@ use super::endpoint;
 use super::env::{Admitted, Claim, Env};
 use super::index::{Live, ProcessBindings};
 use crate::config::AgentBuild;
+use crate::credentials::AUTHORITY_RECHECKS;
 use crate::ctx::OpenOrigin;
 use crate::error::{ServiceError, ServiceResult, UnsentCause};
 use crate::reach::SendGuard;
@@ -482,6 +484,12 @@ async fn open_session_inner(
         if !is_new {
             return Err(endpoint::conflicting_reopen());
         }
+        if driver
+            .required_account_proxy(session.harness.agent.as_deref())
+            .is_some()
+        {
+            return Err(ServiceError::invalid(endpoint::INHERITED_NATIVE_ENDPOINT));
+        }
         session.endpoint = None;
         session.native_sign_in = Some(true);
         route_choice.drop_proxy_settings(&mut session.model, &mut session.reasoning_effort);
@@ -608,6 +616,7 @@ async fn open_session_inner(
         .await;
     }
     let mut gemini_route_generation = None;
+    let endpoint_catalog = endpoint.as_ref().map(|prepared| prepared.catalog.clone());
     let (endpoint, route_notices) = match endpoint {
         None => (None, None),
         Some(prepared) => match env
@@ -692,6 +701,7 @@ async fn open_session_inner(
             .then(|| "Use fleet_get_base_branch to inspect this worktree's tracked and effective base. Set it with fleet_set_base_branch for stacked, phase or feature work on a nondefault base and PRs targeting a nondefault base.".to_owned()),
         endpoint,
         endpoint_id: session.endpoint,
+        endpoint_catalog,
         tools: grant.tools,
         plugin_roots: plugins.roots,
         plugin_fingerprint: plugins.fingerprint,
@@ -700,6 +710,7 @@ async fn open_session_inner(
         credential: Some(credential),
         on_process: Some(on_process),
         check_open,
+        open_authority: None,
         resume_mode: resume_mode.clone(),
         reasoning_effort: session.reasoning_effort.clone().or(explicit.effort),
         startup_effort_check: match &first_turn {
@@ -732,7 +743,23 @@ async fn open_session_inner(
     if claimed_model_choice {
         REOPEN_CHOICE_PREPARED_PAUSE.pause(session.id).await;
     }
-    if let Err(error) = env.check_reopen_guard(open_guard).await {
+    let credentials = Arc::clone(&env.deps.credentials);
+    let mut rechecks = 0;
+    let authorized = async {
+        if fork_history.is_none()
+            && let Some(guard) = launch_guard.as_ref()
+        {
+            let generation = credentials
+                .settled_check_within(|| guard(), &mut rechecks)
+                .await?;
+            spec.open_authority = Some((credentials.authority_epoch(generation), Arc::default()));
+            Ok(())
+        } else {
+            env.check_reopen_guard(open_guard).await
+        }
+    }
+    .await;
+    if let Err(error) = authorized.map_err(ServiceError::not_sent) {
         return fail(
             &env,
             handoff.map_or(session, |_| starting.clone()),
@@ -906,10 +933,37 @@ async fn open_session_inner(
     } else {
         false
     };
+    let can_retry = spawning && !starts_managed_stdio;
+    let retry = launch_guard.clone().filter(|_| can_retry);
+    let open_cancel = caller.clone();
     let open_driver = async move {
         managed_open_check?;
-        spec.ensure_can_open()?;
-        driver.open(spec, sink).await
+        let attempt = async |candidate: SessionSpec, events| {
+            if retry.is_some() && open_cancel.is_cancelled() {
+                return Err(HarnessError::LaunchCancelled);
+            }
+            candidate.ensure_can_open()?;
+            driver.open(candidate, events).await
+        };
+        if let Some((guard, (_, committed))) = retry.as_ref().zip(spec.open_authority.clone()) {
+            while rechecks < AUTHORITY_RECHECKS {
+                let result = attempt(spec.clone(), sink.clone()).await;
+                let stale = matches!(result, Err(HarnessError::AuthorityChanged));
+                if !stale || committed.load(Ordering::Relaxed) {
+                    return result;
+                }
+                rechecks += 1;
+                let check = credentials.settled_check_within(|| guard(), &mut rechecks);
+                let seen = tokio::select! {
+                    biased;
+                    () = open_cancel.cancelled() => return Err(HarnessError::LaunchCancelled),
+                    result = check => result.map_err(|error| HarnessError::Auth(error.message))?,
+                };
+                spec.open_authority =
+                    Some((credentials.authority_epoch(seen), Arc::clone(&committed)));
+            }
+        }
+        attempt(spec, sink).await
     };
     let opened = if let Some(fork) = &mut fork_history {
         let permit = fork.route_permit.take();
@@ -943,7 +997,8 @@ async fn open_session_inner(
             let known_refusal = matches!(
                 e,
                 HarnessError::Launch { .. } | HarnessError::Unsupported(_) | HarnessError::Auth(_)
-            ) || refused_restore;
+            ) || refused_restore
+                || matches!(e, HarnessError::MissingStartFile(_));
             let unchanged_history = known_refusal
                 || matches!(
                     e,
@@ -1974,7 +2029,7 @@ async fn fail(
     mut emitter: Emitter,
     on_failure: OnFailure,
     previous: Option<SessionState>,
-    error: ServiceError,
+    mut error: ServiceError,
 ) -> ServiceResult<Opened> {
     tracing::warn!(session = %session.id, class = ?error.code, "opening harness failed");
     if let Some(hooks) = env.hooks() {
@@ -2017,6 +2072,7 @@ async fn fail(
             _ => return Err(error),
         }
     }
+    let failed_delegate = session.parent.is_some() && matches!(on_failure, OnFailure::Fail);
     session.state = match on_failure {
         OnFailure::DiscardFork | OnFailure::KeepExisting | OnFailure::GuardedNew => {
             return Err(error);
@@ -2032,6 +2088,8 @@ async fn fail(
         persist_failed_open(env, &mut emitter, session, previous, start_fence).await
     {
         tracing::warn!(error = %write_error, "persisting failed-start history failed");
+    } else if failed_delegate && error.unsent_cause.is_none() {
+        error.unsent_cause = Some(UnsentCause::OpenFailed);
     }
     Err(error)
 }

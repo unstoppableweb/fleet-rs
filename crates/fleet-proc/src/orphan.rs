@@ -45,7 +45,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
@@ -202,7 +202,8 @@ struct Inner {
     /// over (see [`SweepReport::registry_problem`]).
     problem: Option<String>,
     coalesce: Duration,
-    live: Mutex<HashMap<u32, OrphanRecord>>,
+    next_token: AtomicU64,
+    live: Mutex<HashMap<u32, (u64, OrphanRecord)>>,
     inherited: Mutex<Inherited>,
     dirty: AtomicBool,
     flusher_running: AtomicBool,
@@ -278,6 +279,7 @@ impl OrphanRegistry {
                 path,
                 problem,
                 coalesce,
+                next_token: AtomicU64::new(1),
                 live: Mutex::new(HashMap::new()),
                 inherited: Mutex::new(inherited),
                 dirty: AtomicBool::new(false),
@@ -344,13 +346,28 @@ impl OrphanRegistry {
 
     /// Record a live child. Persisted within one coalescing window.
     pub fn record(&self, rec: OrphanRecord) {
-        self.inner.live.lock().insert(rec.pid, rec);
+        let _ = self.record_tracked(rec);
+    }
+
+    pub(crate) fn record_tracked(&self, rec: OrphanRecord) -> u64 {
+        let token = self.inner.next_token.fetch_add(1, Ordering::Relaxed);
+        self.inner.live.lock().insert(rec.pid, (token, rec));
         self.mark_dirty();
+        token
     }
 
     /// Forget a reaped child.
     pub fn remove(&self, pid: u32) {
         if self.inner.live.lock().remove(&pid).is_some() {
+            self.mark_dirty();
+        }
+    }
+
+    pub(crate) fn remove_tracked(&self, pid: u32, token: u64) {
+        let mut live = self.inner.live.lock();
+        if live.get(&pid).is_some_and(|&(stored, _)| stored == token) {
+            live.remove(&pid);
+            drop(live);
             self.mark_dirty();
         }
     }
@@ -708,7 +725,7 @@ impl Inner {
             let inherited = self.inherited.lock();
             (inherited.children.clone(), inherited.gone.clone())
         };
-        all.extend(self.live.lock().values().cloned());
+        all.extend(self.live.lock().values().map(|(_, rec)| rec.clone()));
         let result = serde_json::to_vec(&FileOut {
             version: FILE_VERSION,
             children: &all,
@@ -1537,5 +1554,26 @@ mod decision_tests {
                 .len(),
             0
         );
+    }
+
+    #[test]
+    fn stale_deregister_token_does_not_erase_newer_record_for_same_pid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("children.json");
+        let reg = super::OrphanRegistry::open(&path).expect("open");
+        let old = reg.record_tracked(record(Some(10)));
+        let new = reg.record_tracked(OrphanRecord {
+            label: "newer".into(),
+            ..record(Some(20))
+        });
+        reg.remove_tracked(500, old);
+        reg.flush_now();
+        let kept = super::OrphanRegistry::open(&path)
+            .expect("reopen")
+            .inherited();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].label, "newer");
+        reg.remove_tracked(500, new);
+        assert_eq!(reg.live_len(), 0);
     }
 }
