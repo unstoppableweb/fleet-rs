@@ -33,6 +33,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use compact_str::CompactString;
+use fleet_core::SessionId;
 use fleet_core::model::PermissionMode;
 use fleet_harness::endpoint::GatewayEnvBinding;
 use fleet_harness::spi::{OpenCheck, check_admission};
@@ -45,6 +46,7 @@ use tokio::time::Instant;
 
 use crate::agents::AcpAgentConfig;
 use crate::connection::{ConnParams, Connection, OnDead};
+use crate::driver::OpenStep;
 use crate::env::InheritedEnv;
 use crate::session::CONFIRM_BUDGET;
 
@@ -578,6 +580,16 @@ impl Pool {
         placement: Placement<'_>,
         build_check: Option<&OpenCheck>,
     ) -> Result<Slot, HarnessError> {
+        self.acquire_with_open_id(placement, build_check, None)
+            .await
+    }
+
+    pub(crate) async fn acquire_with_open_id(
+        &self,
+        placement: Placement<'_>,
+        build_check: Option<&OpenCheck>,
+        open_id: Option<SessionId>,
+    ) -> Result<Slot, HarnessError> {
         let Placement {
             agent,
             routed,
@@ -599,6 +611,8 @@ impl Pool {
             let reaped = inner.reaped.notified();
             tokio::pin!(reaped);
             reaped.as_mut().enable();
+            // Release the placement lock before logging on unwind, too.
+            let spawn_step;
             let settings = {
                 let mut state = inner.state.lock();
                 let removals = inner.gateway_env.get().map(|names| names.read());
@@ -719,6 +733,7 @@ impl Pool {
                             before_spawn();
                         }
                         check_admission(build_check)?;
+                        spawn_step = open_id.map(|id| OpenStep::new("spawn", id));
                         let conn = Connection::spawn(
                             ConnParams {
                                 id: inner.next_id.fetch_add(1, Ordering::Relaxed),
@@ -733,10 +748,17 @@ impl Pool {
                                 on_dead,
                             },
                             &inner.gateway_env,
-                        )?;
-                        conn.reserve_unchecked();
-                        state.insert(Arc::clone(&conn));
-                        return Ok(Slot::placed(inner, conn, native));
+                        );
+                        let slot = conn.map(|conn| {
+                            conn.reserve_unchecked();
+                            state.insert(Arc::clone(&conn));
+                            Slot::placed(inner, conn, native)
+                        });
+                        drop(state);
+                        if let Some(step) = spawn_step {
+                            step.finish(&slot);
+                        }
+                        return slot;
                     }
                 }
             };
@@ -914,6 +936,45 @@ mod tests {
             deadline: Instant::now() + TEST_STALL,
             model_choice: None,
         }
+    }
+
+    #[tokio::test]
+    async fn the_spawn_step_event_is_logged_outside_the_placement_lock() {
+        use tracing_subscriber::{Layer as _, layer::SubscriberExt as _};
+
+        let pool = test_pool(Supervisor::new());
+        let unlocked = Arc::new(Mutex::new(Vec::new()));
+        let writer = {
+            let inner = Arc::clone(&pool.inner);
+            let unlocked = Arc::clone(&unlocked);
+            move || {
+                unlocked.lock().push(inner.state.try_lock().is_some());
+                std::io::sink()
+            }
+        };
+        let layer = tracing_subscriber::fmt::layer()
+            .with_writer(writer)
+            .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
+                meta.name() == "acp_open_step"
+            }));
+        let _trace = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+        let dir = tempfile::tempdir().unwrap();
+        for (command, ok) in [("true".into(), true), (dir.path().join("absent"), false)] {
+            let agent = Arc::new(AcpAgentConfig::new("synthetic", command));
+            let result = Box::pin(pool.acquire_with_open_id(
+                test_placement(&agent, None),
+                None,
+                Some(SessionId::new()),
+            ))
+            .await;
+            assert_eq!(result.is_ok(), ok);
+        }
+        assert_eq!(
+            *unlocked.lock(),
+            [true, true],
+            "each spawn event runs outside the placement lock"
+        );
+        pool.shutdown().await;
     }
 
     fn test_connections(pool: &Pool, agent: &AcpAgentConfig, count: usize) -> Vec<Arc<Connection>> {

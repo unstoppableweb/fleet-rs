@@ -16,6 +16,84 @@ use std::task::Poll;
 
 const STALL: Duration = Duration::from_secs(1);
 
+#[tokio::test(start_paused = true)]
+async fn open_succeeds_when_session_new_replies_after_twelve_seconds() {
+    use tracing_subscriber::{Layer as _, layer::SubscriberExt as _};
+
+    let layer = tracing_subscriber::fmt::layer()
+        .with_writer(|| {
+            let _ = futures::FutureExt::now_or_never(tokio::time::advance(Duration::from_secs(9)));
+            std::io::sink()
+        })
+        .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
+            meta.name() == "acp_open_step"
+        }));
+    let _trace = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+    let (conn, mut peer) =
+        connect_prompt_peer(Connection::in_memory(crate::DEFAULT_STALL_TIMEOUT)).await;
+    let tuning = Tuning {
+        new_session_timeout: Duration::from_secs(120),
+        compact_timeout: STALL,
+        cancel_grace: STALL,
+        close_timeout: STALL,
+        emit_replay: false,
+    };
+    let spec = SessionSpec::new(SessionId::new(), HarnessKind::Acp, std::env::temp_dir());
+    let (sink, _events) = fleet_harness::sink::channel(8);
+    let open = open_test_session(Slot::in_memory(conn), spec, sink, tuning, None);
+    let reply = async {
+        let request = peer.recv().await;
+        assert_eq!(request["method"], "session/new");
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        peer.send(
+            json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessionId":"synthetic-session"}}),
+        )
+        .await;
+    };
+    let started = Instant::now();
+    let (result, ()) = Box::pin(tokio::time::timeout(Duration::from_secs(25), async {
+        tokio::join!(open, reply)
+    }))
+    .await
+    .expect("open and peer finish within 25 seconds");
+    assert!(result.is_ok(), "open succeeds with a 12 s reply");
+    assert!(started.elapsed() >= Duration::from_secs(21));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_open_that_the_caller_cancels_logs_one_cancelled_step() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let _trace = tracing::subscriber::set_default(subscriber);
+    let (conn, mut peer) = connect_prompt_peer(Connection::in_memory(STALL)).await;
+    let tuning = Tuning {
+        new_session_timeout: STALL * 4,
+        compact_timeout: STALL,
+        cancel_grace: STALL,
+        close_timeout: STALL,
+        emit_replay: false,
+    };
+    let spec = SessionSpec::new(SessionId::new(), HarnessKind::Acp, std::env::temp_dir());
+    let (sink, _events) = fleet_harness::sink::channel(8);
+    let open = open_test_session(Slot::in_memory(conn), spec, sink, tuning, None);
+    let (result, request) =
+        Box::pin(async { tokio::join!(tokio::time::timeout(STALL * 2, open), peer.recv()) }).await;
+    assert_eq!(request["method"], "session/new");
+    assert!(result.is_err(), "the caller deadline expires");
+
+    let events: Vec<Value> = std::fs::read_to_string(log.path())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|event: &Value| event["fields"]["step"] == "session/new")
+        .collect();
+    assert_eq!(events.len(), 1, "one started New step is logged");
+    assert_eq!(events[0]["fields"]["outcome"], "cancelled");
+}
+
 async fn test_slot(
     pool: &crate::pool::Pool,
     conn: &Connection,
@@ -2872,7 +2950,7 @@ async fn fork_begin_ack_after_ingress_cutoff_settles_without_sending() {
         });
         child.resume_mode = ResumeMode::Fork { at: None };
         let (sink, _events) = fleet_harness::sink::channel(8);
-        let ingress = conn.router.begin_new(deadline, None).await.unwrap();
+        let ingress = conn.router.begin_fork(deadline, None).await.unwrap();
         let ingress_deadline = ingress.deadline();
         let ownership = Ownership {
             lifecycle: Arc::clone(&lifecycle),
