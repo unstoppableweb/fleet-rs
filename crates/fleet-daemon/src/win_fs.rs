@@ -474,6 +474,8 @@ fn create_private_child_dir_checked(
                 Err(err) => return Err(rollback_created_handle(&dir, err)),
             };
             drop(dir);
+            #[cfg(test)]
+            notify_retry(0);
             let share = if allow_tighten { s } else { SHARE_NO_DELETE };
             let ro = retry_sharing(|| open_child_no_follow(parent, name, a, share, oe, d))?;
             if file_identity(&ro)?.stable_id()? != initial {
@@ -536,6 +538,7 @@ pub fn create_private_child_dir(parent: &File, name: &OsStr) -> io::Result<File>
     create_private_child_dir_checked(parent, name, true, |d| verify_private_handle(d, true, true))
 }
 
+// Verified directories are kept if a later step fails; cleanup applies only to failed creation.
 fn create_private_dir_with(
     path: &Path,
     leaf_op: impl FnOnce(&File, &OsStr) -> io::Result<File>,
@@ -554,6 +557,8 @@ fn create_private_dir_with(
 
 /// Walks existing ancestors without following reparse points and creates each missing
 /// intermediate directory and the leaf with a verified protected owner-only DACL.
+/// A directory that passed its own verification is kept when a later step fails; cleanup
+/// applies only to a new directory that fails its own exclusive verification.
 ///
 /// # Errors
 /// Fails on reparse points, foreign ownership, invalid paths, or OS errors.
@@ -1135,7 +1140,7 @@ mod tests {
 
     #[test]
     fn ancestor_pin_single_link_source_check_concurrent_and_rollback() {
-        use fleet_core::win_fs::FILE_ATTRIBUTE_DIRECTORY;
+        use fleet_core::win_fs::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
         use std::cell::Cell;
         use std::os::windows::ffi::OsStrExt as _;
         use std::rc::Rc;
@@ -1162,19 +1167,11 @@ mod tests {
         }
         let (root, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let rh = open_dir_walk_no_follow(root.path()).unwrap();
-        let (oe, dk, da) = (
-            ChildDisposition::OpenExisting,
-            ChildKind::Directory,
-            DIR_READ_ACCESS,
-        );
-        let (os, pd, sv) = (
-            OsStr::new,
-            |e: io::Error| assert_eq!(e.kind(), ErrorKind::PermissionDenied),
-            |e: io::Error| assert_eq!(e.raw_os_error(), Some(32)),
-        );
-        let open_d = |p: &File, nm: &str, acc: u32, sh: u32| {
-            open_child_no_follow(p, os(nm), acc, sh, oe, dk)
-        };
+        let oe = ChildDisposition::OpenExisting;
+        let (dk, da, os) = (ChildKind::Directory, DIR_READ_ACCESS, OsStr::new);
+        let pd = |e: io::Error| assert_eq!(e.kind(), ErrorKind::PermissionDenied);
+        let sv = |e: io::Error| assert_eq!(e.raw_os_error(), Some(32));
+        let open_d = |p: &File, n, a, s| open_child_no_follow(p, os(n), a, s, oe, dk);
         let (anc, anc_priv) = (root.path().join("anc"), root.path().join("anc/priv"));
         let _ = create_private_dir(&anc_priv).unwrap();
         let adel = open_d(&rh, "anc", DELETE, SHARE_ALL).unwrap();
@@ -1190,36 +1187,29 @@ mod tests {
         pd(verify_private_handle(&pf, false, true).unwrap_err());
         verify_private_handle(&pf, false, false).unwrap();
         drop(pf);
-        let wd_sd = sd_from_sddl("D:P(A;OICI;FA;;;WD)").unwrap();
-        let loosen = |nm| -> io::Result<()> {
-            let h = open_d(&pdir_h, nm, wfs::WRITE_DAC | da, SHARE_ALL)?;
-            apply_protected_dacl(h.as_handle(), wd_sd.0)
-        };
         let ne = create_private_child_dir_checked(&pdir_h, os("ne"), true, |d| {
             let _ = create_private_file_new_in(d, os("c.bin"))?;
             Err(denied("verify fail"))
         })
         .unwrap_err();
-        assert!(
-            ne.kind() == ErrorKind::PermissionDenied
-                && ne.to_string().contains("rollback delete failed")
-        );
+        assert!(ne.to_string().contains("rollback delete failed"));
+        pd(ne);
         let sh_res = create_private_child_dir_checked(&pdir_h, os("mid_sh"), false, |_| {
             sv(open_d(&pdir_h, "mid_sh", wfs::WRITE_DAC | da, SHARE_ALL).unwrap_err());
             Err(denied("verify fail"))
         });
         pd(sh_res.unwrap_err());
         assert!(!pdir.join("mid_sh").exists());
-        let live_p = pdir.join("live.bin");
-        let mut lf = create_private_file_new_in(&pdir_h, os("live.bin")).unwrap();
+        let (live_p, live_f) = (pdir.join("live.bin"), os("live.bin"));
+        let mut lf = create_private_file_new_in(&pdir_h, live_f).unwrap();
         lf.write_all(b"keep").unwrap();
         drop(lf);
         drop(create_private_child_dir(&pdir_h, os("sdir")).unwrap());
         let dacc = DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
         let sd_h = open_d(&pdir_h, "sdir", dacc, SHARE_ALL).unwrap();
-        pd(replace_handle_into(&sd_h, &pdir_h, os("live.bin"), true).unwrap_err());
+        pd(replace_handle_into(&sd_h, &pdir_h, live_f, true).unwrap_err());
         assert_eq!(std::fs::read(&live_p).unwrap(), b"keep");
-        let dup = move_dir_handle_into(&sd_h, &pdir_h, os("live.bin")).unwrap_err();
+        let dup = move_dir_handle_into(&sd_h, &pdir_h, live_f).unwrap_err();
         assert_eq!(dup.kind(), ErrorKind::AlreadyExists);
         move_dir_handle_into(&sd_h, &pdir_h, os("sdir_moved")).unwrap();
         drop(sd_h);
@@ -1228,22 +1218,20 @@ mod tests {
         pd(move_dir_handle_into(&fd, &pdir_h, os("fmove_dst")).unwrap_err());
         drop(fd);
         drop(create_private_child_dir(&pdir_h, os("pubd")).unwrap());
-        loosen("pubd").unwrap();
-        let pub_h = open_d(&pdir_h, "pubd", dacc, SHARE_ALL).unwrap();
+        let wd_sd = sd_from_sddl("D:P(A;OICI;FA;;;WD)").unwrap();
+        let pub_h = open_d(&pdir_h, "pubd", wfs::WRITE_DAC | dacc, SHARE_ALL).unwrap();
+        apply_protected_dacl(pub_h.as_handle(), wd_sd.0).unwrap();
         pd(move_dir_handle_into(&pub_h, &pdir_h, os("pubd_mv")).unwrap_err());
         drop(pub_h);
         assert!(pdir.join("pubd").is_dir() && !pdir.join("pubd_mv").exists());
         let junc = root.path().join("junc");
         std::fs::create_dir(&junc).unwrap();
-        let pr = fleet_core::win_fs::strip_verbatim(
-            &outside.path().canonicalize().unwrap().to_string_lossy(),
-        );
+        let pr = outside.path().canonicalize().unwrap();
+        let pr = fleet_core::win_fs::strip_verbatim(&pr.to_string_lossy());
         let sw: Vec<u16> = os(&format!(r"\??\{pr}")).encode_wide().collect();
         let pw: Vec<u16> = os(&pr).encode_wide().collect();
-        let (sb, pb) = (
-            u16::try_from(sw.len() * 2).unwrap(),
-            u16::try_from(pw.len() * 2).unwrap(),
-        );
+        let u16b = |v: &[u16]| u16::try_from(v.len() * 2).unwrap();
+        let (sb, pb) = (u16b(&sw), u16b(&pw));
         let mut rb = 0xA000_0003u32.to_le_bytes().to_vec();
         for w in [8 + sb + 2 + pb + 2, 0, 0, sb, sb + 2, pb] {
             rb.extend_from_slice(&w.to_le_bytes());
@@ -1253,15 +1241,13 @@ mod tests {
         }
         let set_junc = |p: &Path, acc: u32| -> File {
             let (jw, mut ret, n0) = (encode_wide_nul(p.as_os_str()).unwrap(), 0u32, null_mut());
-            let (rlen, f) = (u32::try_from(rb.len()).unwrap(), 0x0220_0000);
+            let (rlen, f, io) = (u32::try_from(rb.len()).unwrap(), 0x0220_0000, 0x0009_00A4);
             // SAFETY: `jw` is NUL-terminated UTF-16 and `rb` is a valid mount-point buffer.
             unsafe {
                 let r = wfs::CreateFileW(jw.as_ptr(), acc, SHARE_ALL, null_mut(), 3, f, n0);
                 assert_ne!(r, wf::INVALID_HANDLE_VALUE);
-                assert_ne!(
-                    DeviceIoControl(r, 0x0009_00A4, rb.as_ptr(), rlen, n0, 0, &raw mut ret, n0),
-                    0
-                );
+                let ok = DeviceIoControl(r, io, rb.as_ptr(), rlen, n0, 0, &raw mut ret, n0);
+                assert_ne!(ok, 0);
                 File::from_raw_handle(r.cast())
             }
         };
@@ -1284,12 +1270,10 @@ mod tests {
         drop(rh_mv);
         assert!(!pdir.join("moving_dst").exists() && !pdir.join("moving").exists());
         assert_eq!(std::fs::read(&sent).unwrap(), b"safe");
-        for (sn, m) in [
-            ("moved_err", 0u8),
-            ("moved_id", 1),
-            ("moved_nd", 2),
-            ("moved_zid", 3),
-        ] {
+        for (m, sn) in "moved_err moved_id moved_nd moved_zid moved_jmis"
+            .split(' ')
+            .enumerate()
+        {
             let dn = format!("{sn}_dst");
             drop(create_private_child_dir(&pdir_h, os(sn)).unwrap());
             let h = open_d(&pdir_h, sn, dacc, SHARE_NO_DELETE).unwrap();
@@ -1301,7 +1285,11 @@ mod tests {
                 match m {
                     1 => id.file_id ^= 1,
                     2 => id.attributes &= !FILE_ATTRIBUTE_DIRECTORY,
-                    _ => id.file_id = 0,
+                    3 => id.file_id = 0,
+                    _ => {
+                        id.file_id ^= 1;
+                        id.attributes |= FILE_ATTRIBUTE_REPARSE_POINT;
+                    }
                 }
                 Ok(id)
             };
@@ -1315,27 +1303,40 @@ mod tests {
         let mco = open_d(&rh, "mid9", da, SHARE_NO_DELETE).unwrap();
         sv(std::fs::rename(root.path().join("mid9"), root.path().join("mid9_mv")).unwrap_err());
         drop((mco, mh));
-        let set_hook = |f| RETRY_HOOK.with(|h| *h.borrow_mut() = Some(f));
-        let (retries, sub9, hr) = (
-            Rc::new(Cell::new(0usize)),
-            root.path().join("mid9/sub"),
-            HookReset,
-        );
-        let mut del_h = Some(open_d(&rh, "mid9", DELETE, SHARE_ALL).unwrap());
-        let (r1, r2) = (Rc::clone(&retries), Rc::clone(&retries));
-        set_hook(Box::new(move |n| r1.set(n)));
-        sv(create_private_dir(&sub9).unwrap_err());
-        assert_eq!(retries.get(), 4);
-        retries.set(0);
-        set_hook(Box::new(move |n| {
-            r2.set(n);
-            if n == 2 {
-                del_h.take();
+        let (retries, _hr) = (Rc::new(Cell::new(0usize)), HookReset);
+        let set_hook = |f| RETRY_HOOK.with(|h| *h.borrow_mut() = f);
+        let rcases = [
+            ("mid9", false, 0usize),
+            ("mid9", false, 2),
+            ("fmid_err", true, 0),
+            ("fmid_ok", true, 2),
+        ];
+        for (nm, fresh, drop_at) in rcases {
+            let (rh2, r) = (rh.try_clone().unwrap(), Rc::clone(&retries));
+            let mut del_h = (!fresh).then(|| open_d(&rh, nm, DELETE, SHARE_ALL).unwrap());
+            retries.set(0);
+            set_hook(Some(Box::new(move |n| {
+                if n == 0 && r.get() == 0 && del_h.is_none() {
+                    let h = open_child_no_follow(&rh2, os(nm), DELETE, SHARE_ALL, oe, dk).unwrap();
+                    del_h = Some(h);
+                } else if n > 0 {
+                    r.set(n);
+                    if drop_at > 0 && n == drop_at {
+                        del_h.take();
+                    }
+                }
+            })));
+            let sub = root.path().join(nm).join("sub");
+            let res = create_private_dir(&sub);
+            set_hook(None);
+            if drop_at == 0 {
+                sv(res.unwrap_err());
+                assert_eq!(retries.get(), 4);
+            } else {
+                drop(res.unwrap());
+                assert!(retries.get() >= 2 && sub.is_dir());
             }
-        }));
-        drop(create_private_dir(&sub9).unwrap());
-        assert!(retries.get() >= 2 && sub9.is_dir());
-        drop(hr);
+        }
         let (sh, b1) = (root.path().join("par/mid"), Arc::new(Barrier::new(2)));
         let (pa, pb, b2) = (sh.join("a"), sh.join("b"), Arc::clone(&b1));
         let t1 = std::thread::spawn(move || (b1.wait(), create_private_dir(&pa)).1);
