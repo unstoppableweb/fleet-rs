@@ -367,6 +367,16 @@ fn verify_private_sd_for(
     verify_private_sd(sd, owner, dacl, caller, is_dir, strict)
 }
 
+fn verify_strict_owner_sid(owner: ws::PSID) -> io::Result<()> {
+    let user = current_user_sid()?;
+    let caller = CallerToken {
+        user: user.psid(),
+        owner: user.psid(),
+        is_elevated: false,
+    };
+    verify_owner_sid(owner, caller, true).map(|_| ())
+}
+
 fn verify_private_secinfo(
     (sd, osid, dacl): (ws::PSECURITY_DESCRIPTOR, ws::PSID, *mut ws::ACL),
     is_dir: bool,
@@ -442,6 +452,7 @@ thread_local! {
     static RETRY_HOOK: std::cell::RefCell<Option<RetryHook>> =
         const { std::cell::RefCell::new(None) };
     static FAIL_HANDOFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MOVE_ORIG_OWNER: std::cell::Cell<ws::PSID> = const { std::cell::Cell::new(null_mut()) };
 }
 
 fn notify_retry(attempt: usize) {
@@ -1007,11 +1018,8 @@ fn move_private_child_into_with(
         impl FnOnce(&File, &OsStr) -> io::Result<(File, FileIdentity)>,
     ),
 ) -> io::Result<()> {
-    let sp = file_identity(src_parent)?;
-    if sp.is_reparse_point() || !sp.is_dir() {
-        return Err(denied("source parent is not a directory"));
-    }
-    let _ = (sp.stable_id()?, verify_private_handle(dst, true, true)?);
+    verify_private_handle(src_parent, true, true)?;
+    verify_private_handle(dst, true, true)?;
     match open_child_metadata_allow_reparse(dst, dst_name) {
         Ok(_) => return Err(io::Error::from(ErrorKind::AlreadyExists)),
         Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -1043,9 +1051,15 @@ fn move_private_child_into_with(
         Ok(sec) => sec,
         Err(err) => return Err(rel(op, err)),
     };
-    let lock_res = op
-        .as_ref()
-        .map_or(Ok(()), |o| before_lock(o.event()))
+    #[cfg(test)]
+    let orig_owner = {
+        let ov = MOVE_ORIG_OWNER.with(|o| o.replace(null_mut()));
+        if ov.is_null() { orig_owner } else { ov }
+    };
+    if let Err(err) = verify_strict_owner_sid(orig_owner) {
+        return Err(rel(op, err));
+    }
+    let lock_res = before_lock(op.as_ref().map_or(null_mut(), Oplock::event))
         .and_then(|()| apply_protected_dacl(src.as_handle(), lock_sd.raw_descriptor()));
     if let Err(err) = lock_res {
         return Err(rel(op, err));
@@ -1217,6 +1231,28 @@ mod tests {
         let ok = unsafe { ws::GetSecurityDescriptorOwner(sd, &raw mut owner, &raw mut def) };
         assert_ne!(ok, 0);
         owner
+    }
+
+    fn sd_snapshot(f: &File) -> String {
+        let (sd, _, _, _g) = query_security(f).unwrap();
+        let (mut ptr, mut len) = (null_mut::<u16>(), 0u32);
+        let fl = ws::OWNER_SECURITY_INFORMATION | ws::DACL_SECURITY_INFORMATION;
+        // SAFETY: `sd` is valid inside `_g`; `ptr` is freed by `LocalMem`.
+        let ok = unsafe {
+            wsa::ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                wsa::SDDL_REVISION_1,
+                fl,
+                &raw mut ptr,
+                &raw mut len,
+            )
+        };
+        assert!(ok != 0 && !ptr.is_null());
+        let _mem = LocalMem(ptr.cast());
+        let n = usize::try_from(len).unwrap();
+        // SAFETY: `ptr` points to `n` UTF-16 code units allocated by Win32.
+        let slice = unsafe { std::slice::from_raw_parts(ptr, n) };
+        String::from_utf16_lossy(slice.strip_suffix(&[0]).unwrap_or(slice))
     }
 
     fn sid_of(f: &File) -> StableFileId {
@@ -1648,6 +1684,7 @@ mod tests {
             fn drop(&mut self) {
                 RETRY_HOOK.with(|h| *h.borrow_mut() = None);
                 FAIL_HANDOFF.with(|f| f.set(false));
+                MOVE_ORIG_OWNER.with(|o| o.set(null_mut()));
             }
         }
         let (root, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1728,18 +1765,27 @@ mod tests {
         let wd_sd = sd_from_sddl("D:P(A;OICI;FA;;;WD)").unwrap();
         let pub_h = open_d(&pdir_h, "pubd", wfs::WRITE_DAC | dacc, SHARE_ALL).unwrap();
         apply_protected_dacl(pub_h.as_handle(), wd_sd.0).unwrap();
+        let pubd_before = sd_snapshot(&pub_h);
         drop(pub_h);
         pd(mvd("pubd", None, &pdir_h, "pubd_mv").unwrap_err());
         assert!(pdir.join("pubd").is_dir() && !pdir.join("pubd_mv").exists());
-        let (pc, ps) = dacl_ctrl(&open_d(&pdir_h, "pubd", da, SHARE_ALL).unwrap());
+        let pubd_after = open_d(&pdir_h, "pubd", da, SHARE_ALL).unwrap();
+        let (pc, ps) = dacl_ctrl(&pubd_after);
         assert_ne!(pc & ws::SE_DACL_PROTECTED, 0);
         pd(ps.unwrap_err());
-        create_dir(root.path().join("inhd")).unwrap();
-        pd(move_private_dir_into(&rh, os("inhd"), None, &pdir_h, os("inhd_mv")).unwrap_err());
-        assert_eq!(
-            dacl_ctrl(&open_d(&rh, "inhd", da, SHARE_ALL).unwrap()).0 & ws::SE_DACL_PROTECTED,
-            0
-        );
+        assert_eq!(sd_snapshot(&pubd_after), pubd_before);
+        drop(pubd_after);
+        create_dir(pdir.join("inhd")).unwrap();
+        let inhd_h = open_d(&pdir_h, "inhd", da, SHARE_ALL).unwrap();
+        assert_eq!(dacl_ctrl(&inhd_h).0 & ws::SE_DACL_PROTECTED, 0);
+        let inhd_before = sd_snapshot(&inhd_h);
+        drop(inhd_h);
+        pd(mvd("inhd", None, &pdir_h, "inhd_mv").unwrap_err());
+        assert!(pdir.join("inhd").is_dir() && !pdir.join("inhd_mv").exists());
+        let inhd_after = open_d(&pdir_h, "inhd", da, SHARE_ALL).unwrap();
+        assert_eq!(dacl_ctrl(&inhd_after).0 & ws::SE_DACL_PROTECTED, 0);
+        assert_eq!(sd_snapshot(&inhd_after), inhd_before);
+        drop(inhd_after);
         drop(create_private_file_new_in(&pdir_h, os("pubf.bin")).unwrap());
         let pubf_h = of("pubf.bin", wfs::WRITE_DAC | dacc).unwrap();
         apply_protected_dacl(
@@ -1747,6 +1793,7 @@ mod tests {
             sd_from_sddl("D:P(A;;FA;;;WD)").unwrap().0,
         )
         .unwrap();
+        let pubf_before = sd_snapshot(&pubf_h);
         drop(pubf_h);
         let mut saw_pubf = false;
         let pubf_l = (&pdir_h, os("pubf.bin"), None);
@@ -1761,11 +1808,14 @@ mod tests {
         )
         .unwrap_err());
         assert!(saw_pubf && pdir.join("pubf.bin").is_file() && !pdir.join("pubf_mv.bin").exists());
-        let (pfc, pfs) = dacl_ctrl(&of("pubf.bin", dacc).unwrap());
+        let pubf_after = of("pubf.bin", dacc).unwrap();
+        let (pfc, pfs) = dacl_ctrl(&pubf_after);
         assert_ne!(pfc & ws::SE_DACL_PROTECTED, 0);
         pd(pfs.unwrap_err());
-        let junc = root.path().join("junc");
-        std::fs::create_dir(&junc).unwrap();
+        assert_eq!(sd_snapshot(&pubf_after), pubf_before);
+        drop(pubf_after);
+        let junc = pdir.join("junc");
+        drop(create_private_child_dir(&pdir_h, os("junc")).unwrap());
         let pr = outside.path().canonicalize().unwrap();
         let pr = fleet_core::win_fs::strip_verbatim(&pr.to_string_lossy());
         let sw: Vec<u16> = os(&format!(r"\??\{pr}")).encode_wide().collect();
@@ -1809,9 +1859,103 @@ mod tests {
         let rp = |p: &Path, b: &[u8]| {
             open_rp(p, wfs::FILE_WRITE_ATTRIBUTES).and_then(|f| set_rp_h(&f, b))
         };
-        set_rp_h(&open_rp(&junc, wf::GENERIC_WRITE | dacc).unwrap(), &rb).unwrap();
-        pd(move_private_dir_into(&rh, os("junc"), None, &pdir_h, os("junc_mv")).unwrap_err());
+        let jh = open_rp(&junc, wf::GENERIC_WRITE | wfs::WRITE_DAC | dacc).unwrap();
+        set_rp_h(&jh, &rb).unwrap();
+        apply_protected_dacl(
+            jh.as_handle(),
+            owner_only_sd(true).unwrap().raw_descriptor(),
+        )
+        .unwrap();
+        assert!(file_identity(&jh).unwrap().is_reparse_point());
+        let (jsd, jown, jdacl, jg) = query_security(&jh).unwrap();
+        verify_private_secinfo((jsd, jown, jdacl), true, true).unwrap();
+        drop(jg);
+        let j_before = sd_snapshot(&jh);
+        drop(jh);
+        let je = mvd("junc", None, &pdir_h, "junc_mv").unwrap_err();
+        assert!(
+            je.to_string()
+                .contains("locked entry failed identity check")
+        );
+        pd(je);
+        assert!(!pdir.join("junc_mv").exists());
+        let jh_after = open_rp(&junc, dacc).unwrap();
+        assert!(file_identity(&jh_after).unwrap().is_reparse_point());
+        assert_eq!(sd_snapshot(&jh_after), j_before);
+        drop(jh_after);
         std::fs::remove_dir(&junc).unwrap();
+        let ba_sd = sd_from_sddl("O:BAD:P(A;;FA;;;BA)").unwrap();
+        let ba_owner = sd_owner(ba_sd.0);
+        let (mut saw_own_f, mut saw_own_d) = (false, false);
+        let own_f_before = sd_snapshot(&of("pubf.bin", dacc).unwrap());
+        MOVE_ORIG_OWNER.with(|o| o.set(ba_owner));
+        let own_fe = mfw(
+            (&pdir_h, os("pubf.bin"), None),
+            (&pdir_h, os("own_f_mv.bin")),
+            |_| {
+                saw_own_f = true;
+                Ok(())
+            },
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert!(!own_fe.to_string().contains("oplock release failed"));
+        pd(own_fe);
+        assert!(
+            !saw_own_f && pdir.join("pubf.bin").is_file() && !pdir.join("own_f_mv.bin").exists()
+        );
+        assert_eq!(sd_snapshot(&of("pubf.bin", dacc).unwrap()), own_f_before);
+        let own_d_before = sd_snapshot(&open_d(&pdir_h, "pubd", da, SHARE_ALL).unwrap());
+        MOVE_ORIG_OWNER.with(|o| o.set(ba_owner));
+        let own_de = move_private_child_into_with(
+            (&pdir_h, os("pubd"), None),
+            (&pdir_h, os("own_d_mv")),
+            true,
+            (
+                |_| {
+                    saw_own_d = true;
+                    Ok(())
+                },
+                || Ok(()),
+                file_identity,
+                |_: &OsStr| Ok(()),
+                default_post_probe,
+            ),
+        )
+        .unwrap_err();
+        pd(own_de);
+        assert!(!saw_own_d && pdir.join("pubd").is_dir() && !pdir.join("own_d_mv").exists());
+        assert_eq!(
+            sd_snapshot(&open_d(&pdir_h, "pubd", da, SHARE_ALL).unwrap()),
+            own_d_before
+        );
+        verify_strict_owner_sid(u_sid.psid()).unwrap();
+        pd(verify_strict_owner_sid(null_mut()).unwrap_err());
+        pd(verify_strict_owner_sid(ba_owner).unwrap_err());
+        let np_f = create_private_file_new_in(&rh, os("np_f.bin")).unwrap();
+        let np_f_before = sd_snapshot(&np_f);
+        drop(np_f);
+        let np_d = create_private_child_dir(&rh, os("np_d")).unwrap();
+        let np_d_before = sd_snapshot(&np_d);
+        drop(np_d);
+        pd(
+            move_private_file_into(&rh, os("np_f.bin"), None, &pdir_h, os("np_f_mv.bin"))
+                .unwrap_err(),
+        );
+        assert!(root.path().join("np_f.bin").is_file() && !pdir.join("np_f_mv.bin").exists());
+        assert_eq!(
+            sd_snapshot(
+                &open_child_no_follow(&rh, os("np_f.bin"), dacc, SHARE_ALL, oe, ChildKind::File)
+                    .unwrap()
+            ),
+            np_f_before
+        );
+        pd(move_private_dir_into(&rh, os("np_d"), None, &pdir_h, os("np_d_mv")).unwrap_err());
+        assert!(root.path().join("np_d").is_dir() && !pdir.join("np_d_mv").exists());
+        assert_eq!(
+            sd_snapshot(&open_d(&rh, "np_d", da, SHARE_ALL).unwrap()),
+            np_d_before
+        );
         let (stg_p, mut fb) = (pdir.join("stg.bin"), [0x42u8; 24]);
         fb[1..8].fill(0);
         let mut stg = StagedPrivateFile::create_in(&pdir_h, os("stg.bin")).unwrap();

@@ -4112,11 +4112,12 @@ that harness is gone or at its usage limit and costs no model call.
   `dst`, creates an async `SHARE_NONE` handle, holds an `RWH` oplock across
   the `O:{sid}D:P(A;;FR;;;OW)` DACL transition, renames into `dst`, and
   restores `O:{sid}D:P(A;;FA;;;{sid})`. Private moves
-  (`move_private_dir_into`, `move_private_file_into`) lock `src` with
-  `O:{sid}D:P(A;;FR;;;OW)` before staging (using async `SHARE_NONE` and an
-  `RWH` oplock for files, `SHARE_NO_DELETE` for directories), verify staging
-  and destination handles, and on post-stage failure rename `src` back first
-  and restore the owner-only DACL only after rename-back succeeds.
+  (`move_private_dir_into`, `move_private_file_into`) verify strict private
+  `src_parent` and `dst`, verify `src` owner before locking `src` with
+  `O:{sid}D:P(A;;FR;;;OW)` (using async `SHARE_NONE` and an `RWH` oplock for
+  files, `SHARE_NO_DELETE` for directories), verify staging and destination
+  handles, and on post-stage failure rename `src` back first and restore the
+  owner-only DACL only after rename-back succeeds.
 
 ## 5. Persistence (`fleet-store`)
 
