@@ -234,7 +234,8 @@ error code. The tool returns an error and holds nothing if the recipient is stop
 or removed, if authority or launch policy blocks the request, or if the outcome is unknown.
 The turn your message starts on a top-level session carries your message (with any other
 agents' messages queued for it), but none of the delegate reports held for that session:
-they wait for its person's next turn.
+they wait for its person's next turn. While a queued message is being sent to the session,
+a turn takes no other queued messages; with none being sent, it takes them all.
 
 `fleet_sessions` (session version): `scope` (`project` default, `tree`, `children`),
 `title_contains`, `interrupted` (optional; `true` lists only sessions interrupted by a daemon
@@ -281,7 +282,7 @@ is no tool to change them. Errors name the limit in force.
   raised it); answers are paged at 64 KiB; listings at 50 rows. Daemon-wide, queued prompts
   are bounded (64 MiB): beyond that `capacity_exceeded` with `retryable: true`.
 - `fleet_send_message` is rate limited per sender (by default a burst of 10, then one per
-  3 s). The default queue limit is 16 messages per recipient. A full recipient queue returns `capacity_exceeded` to the sender.
+  3 s). The default queue limit is 16 messages per recipient. A full recipient queue returns `capacity_exceeded` to the sender. Messages being sent count against the recipient queue limit and the queued-byte limit until they settle.
 - Notices travel exactly one level up: a parent hears only from its direct delegates, and
   a delegate that has delegates of its own counts as still running until they are done.
 

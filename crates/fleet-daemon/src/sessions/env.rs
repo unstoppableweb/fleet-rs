@@ -326,7 +326,7 @@ pub(super) struct Env {
     #[cfg(test)]
     pub(crate) open_gate: crate::test_gate::Gate,
     /// Pauses a cold open right after the row reads `starting`, before the
-    /// harness is started.
+    /// harness is started. Re-arm it to pause before the Idle phase is published.
     #[cfg(test)]
     pub(crate) starting_gate: crate::test_gate::Gate,
 }

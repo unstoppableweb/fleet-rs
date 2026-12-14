@@ -2077,10 +2077,15 @@ impl SessionManager {
         self.env.open_snapshot(id, tail, include_commands).await
     }
 
-    pub(crate) fn accepts_idle_mail(&self, id: SessionId) -> bool {
+    pub(crate) fn accepts_idle_mail(&self, id: SessionId, allow_pending: bool) -> bool {
         self.env.index.live(id).is_some_and(|live| {
             let row = live.row.lock();
-            !row.hidden && row.state == SessionState::Idle
+            let phase = live.phase();
+            // An idle row can precede actor readiness. Let wakes use the actor queue.
+            !row.hidden
+                && row.state == SessionState::Idle
+                && (phase == index::Phase::Idle
+                    || (allow_pending && phase != index::Phase::Closing))
         })
     }
 
