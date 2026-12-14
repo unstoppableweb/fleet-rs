@@ -473,14 +473,24 @@ fn create_private_child_dir_checked(
                     Err(err) => return Err(rollback_created_handle(&dir, err)),
                 };
                 drop(dir);
-                let ro = retry_sharing(|| {
-                    open_child_no_follow(parent, name, a, SHARE_NO_DELETE, oe, d)
-                })?;
-                if file_identity(&ro)?.stable_id()? != initial {
-                    return Err(denied("directory changed after creation"));
-                }
-                verify_private_handle(&ro, true, true)?;
-                return Ok((ro, Some(initial)));
+                let ro = (|| {
+                    let ro = retry_sharing(|| {
+                        open_child_no_follow(parent, name, a, SHARE_NO_DELETE, oe, d)
+                    })?;
+                    if file_identity(&ro)?.stable_id()? != initial {
+                        return Err(denied("directory changed after creation"));
+                    }
+                    verify_private_handle(&ro, true, true).map(|()| ro)
+                })();
+                return match ro {
+                    Ok(ro) => Ok((ro, Some(initial))),
+                    Err(orig) => Err(match unlink_child_verified(parent, name, true, initial) {
+                        Err(e) if e.kind() != ErrorKind::NotFound => {
+                            io::Error::new(orig.kind(), format!("{orig} (rollback failed: {e})"))
+                        }
+                        _ => orig,
+                    }),
+                };
             }
             let checked = (|| {
                 let initial = file_identity(&dir)?.stable_id()?;
@@ -573,41 +583,29 @@ fn create_private_dir_with(
                 created.push((pidx, comp.as_os_str(), id));
             }
         }
-        leaf_op(
-            pinned.last().ok_or_else(|| io::Error::other("no parent"))?,
-            leaf,
-        )
+        let parent = pinned.last().ok_or_else(|| io::Error::other("no parent"))?;
+        leaf_op(parent, leaf)
     })();
-    match res {
-        Ok(leaf_dir) => {
-            drop(pinned);
-            Ok(leaf_dir)
-        }
-        Err(orig) => {
-            let mut errs = Vec::new();
-            for (pidx, comp, cid) in created.into_iter().rev() {
-                pinned.truncate(pidx + 1);
-                match unlink_child_verified(&pinned[pidx], comp, true, cid) {
-                    Ok(()) => {}
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
-                        ) || e.raw_os_error() == Some(145) => {}
-                    Err(e) => errs.push(e.to_string()),
-                }
-            }
-            drop(pinned);
-            if errs.is_empty() {
-                Err(orig)
-            } else {
-                Err(io::Error::new(
-                    orig.kind(),
-                    format!("{orig} (rollback failed: {})", errs.join("; ")),
-                ))
-            }
+    let Err(orig) = res else {
+        return res;
+    };
+    let mut errs = Vec::new();
+    for (pidx, comp, cid) in created.into_iter().rev() {
+        pinned.truncate(pidx + 1);
+        if let Err(e) = unlink_child_verified(&pinned[pidx], comp, true, cid)
+            && e.kind() != ErrorKind::NotFound
+        {
+            errs.push(format!("{}: {e}", comp.to_string_lossy()));
         }
     }
+    drop(pinned);
+    if errs.is_empty() {
+        return Err(orig);
+    }
+    Err(io::Error::new(
+        orig.kind(),
+        format!("{orig} (rollback failed: {})", errs.join("; ")),
+    ))
 }
 
 /// Walks existing ancestors without following reparse points and creates each missing
@@ -658,15 +656,14 @@ pub fn create_private_file_new(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn move_handle_checked(
-    src: &File,
-    dst: &File,
-    name: &OsStr,
-    is_dir: bool,
-    replace: bool,
-) -> io::Result<()> {
+/// Verifies `src_file` and `dst_dir` identities and renames `src_file` into `dst_dir`.
+///
+/// # Errors
+/// Fails if `src_file` has no valid `StableFileId`, `dst_dir` is not a non-reparse directory
+/// with a valid `StableFileId`, `dst_name` is invalid, or rename fails.
+pub fn replace_handle_into(src: &File, dst: &File, name: &OsStr, replace: bool) -> io::Result<()> {
     let (sid, did) = (file_identity(src)?, file_identity(dst)?);
-    if sid.is_reparse_point() || sid.is_dir() != is_dir {
+    if sid.is_reparse_point() || sid.is_dir() {
         return Err(denied("unexpected source type or reparse point"));
     }
     if did.is_reparse_point() || !did.is_dir() {
@@ -676,18 +673,34 @@ fn move_handle_checked(
     rename_handle_to(src, dst, name, replace)
 }
 
-/// Verifies `src_file` and `dst_dir` identities and renames `src_file` into `dst_dir`.
-///
-/// # Errors
-/// Fails if `src_file` has no valid `StableFileId`, `dst_dir` is not a non-reparse directory
-/// with a valid `StableFileId`, `dst_name` is invalid, or rename fails.
-pub fn replace_handle_into(src: &File, dst: &File, name: &OsStr, replace: bool) -> io::Result<()> {
-    move_handle_checked(src, dst, name, false, replace)
+fn move_dir_handle_into_with(
+    src: &File,
+    dst: &File,
+    name: &OsStr,
+    before_rename: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    verify_private_handle(src, true, true)?;
+    let did = file_identity(dst)?;
+    if did.is_reparse_point() || !did.is_dir() {
+        return Err(denied("destination is not a directory"));
+    }
+    let _ = did.stable_id()?;
+    before_rename()?;
+    rename_handle_to(src, dst, name, false)?;
+    let post = file_identity(src).map_err(|e| rollback_created_handle(src, e))?;
+    if post.is_reparse_point() || !post.is_dir() {
+        let err = denied("directory is a reparse point after the move");
+        return Err(rollback_created_handle(src, err));
+    }
+    Ok(())
 }
 
-/// Verifies `src` and `dst` are non-reparse directories and moves `src` into `dst` without replacing.
+/// Verifies `src` is a private non-reparse directory (`DELETE | READ_CONTROL`, owner-only
+/// DACL) and moves it into non-reparse `dst` without replacing. It checks the identities of
+/// `src` and `dst` before the rename and of the moved handle after it. The move supports a
+/// `src` that only its owner changes.
 pub fn move_dir_handle_into(src: &File, dst: &File, name: &OsStr) -> io::Result<()> {
-    move_handle_checked(src, dst, name, true, false)
+    move_dir_handle_into_with(src, dst, name, || Ok(()))
 }
 
 /// Opens child `name` relative to `dir`, verifies mandatory `StableFileId`, and unlinks via handle.
@@ -1174,23 +1187,28 @@ mod tests {
             ) -> i32;
         }
         let (root, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (rh, oe, dk) = (
+        let (rh, oe, dk, da) = (
             open_dir_walk_no_follow(root.path()).unwrap(),
             ChildDisposition::OpenExisting,
             ChildKind::Directory,
+            DIR_READ_ACCESS,
         );
         let (os, pd, sv) = (
             OsStr::new,
             |e: io::Error| assert_eq!(e.kind(), ErrorKind::PermissionDenied),
             |e: io::Error| assert_eq!(e.raw_os_error(), Some(32)),
         );
+        let open_d = |p: &File, nm: &str, acc: u32, sh: u32| {
+            open_child_no_follow(p, os(nm), acc, sh, oe, dk)
+        };
+        let rb_err = |e: io::Error, sub: &str| {
+            assert!(e.kind() == ErrorKind::PermissionDenied && e.to_string().contains(sub));
+        };
 
-        let (anc, anc_priv) = (
-            root.path().join("anc"),
-            root.path().join("anc").join("priv"),
-        );
+        let anc = root.path().join("anc");
+        let anc_priv = anc.join("priv");
         let _ = create_private_dir(&anc_priv).unwrap();
-        let adel = open_child_no_follow(&rh, os("anc"), DELETE, SHARE_ALL, oe, dk).unwrap();
+        let adel = open_d(&rh, "anc", DELETE, SHARE_ALL).unwrap();
         sv(create_private_file_new(&anc.join("p.bin")).unwrap_err());
         sv(open_existing_private_dir(&anc_priv).unwrap_err());
         drop(adel);
@@ -1205,37 +1223,50 @@ mod tests {
         verify_private_handle(&pf, false, false).unwrap();
         drop(pf);
 
+        let wd_sd = sd_from_sddl("D:P(A;OICI;FA;;;WD)").unwrap();
+        let loosen = |nm| -> io::Result<()> {
+            let h = open_d(&pdir_h, nm, wfs::WRITE_DAC | da, SHARE_ALL)?;
+            apply_protected_dacl(h.as_handle(), wd_sd.0)
+        };
         let ne = create_private_child_dir_checked(&pdir_h, os("ne"), true, |d| {
             let _ = create_private_file_new_in(d, os("c.bin"))?;
             Err(denied("verify fail"))
-        })
-        .unwrap_err();
-        assert!(
-            ne.kind() == ErrorKind::PermissionDenied
-                && ne.to_string().contains("rollback delete failed")
-        );
+        });
+        rb_err(ne.unwrap_err(), "rollback delete failed");
+        let r1 =
+            create_private_child_dir_checked(&pdir_h, os("mid_rb"), false, |_| loosen("mid_rb"));
+        pd(r1.unwrap_err());
+        assert!(!pdir.join("mid_rb").exists());
+        let r2 = create_private_child_dir_checked(&pdir_h, os("mid_rb2"), false, |_| {
+            loosen("mid_rb2")?;
+            std::fs::write(pdir.join("mid_rb2").join("c.bin"), b"x")
+        });
+        rb_err(r2.unwrap_err(), "rollback failed");
+        assert!(pdir.join("mid_rb2").join("c.bin").exists());
 
         let live_p = pdir.join("live.bin");
         let mut lf = create_private_file_new_in(&pdir_h, os("live.bin")).unwrap();
         lf.write_all(b"keep").unwrap();
         drop(lf);
         drop(create_private_child_dir(&pdir_h, os("sdir")).unwrap());
-        let dacc = DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-        let sd_h = open_child_no_follow(&pdir_h, os("sdir"), dacc, SHARE_ALL, oe, dk).unwrap();
+        let dacc = DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+        let sd_h = open_d(&pdir_h, "sdir", dacc, SHARE_ALL).unwrap();
         pd(replace_handle_into(&sd_h, &pdir_h, os("live.bin"), true).unwrap_err());
         assert_eq!(std::fs::read(&live_p).unwrap(), b"keep");
-        assert_eq!(
-            move_dir_handle_into(&sd_h, &pdir_h, os("live.bin"))
-                .unwrap_err()
-                .kind(),
-            ErrorKind::AlreadyExists
-        );
+        let dup = move_dir_handle_into(&sd_h, &pdir_h, os("live.bin")).unwrap_err();
+        assert_eq!(dup.kind(), ErrorKind::AlreadyExists);
         move_dir_handle_into(&sd_h, &pdir_h, os("sdir_moved")).unwrap();
         drop(sd_h);
         assert!(pdir.join("sdir_moved").is_dir() && !pdir.join("sdir").exists());
         let fd = create_private_file_new_in(&pdir_h, os("fmove.bin")).unwrap();
         pd(move_dir_handle_into(&fd, &pdir_h, os("fmove_dst")).unwrap_err());
         drop(fd);
+        drop(create_private_child_dir(&pdir_h, os("pubd")).unwrap());
+        loosen("pubd").unwrap();
+        let pub_h = open_d(&pdir_h, "pubd", dacc, SHARE_ALL).unwrap();
+        pd(move_dir_handle_into(&pub_h, &pdir_h, os("pubd_mv")).unwrap_err());
+        drop(pub_h);
+        assert!(pdir.join("pubd").is_dir() && !pdir.join("pubd_mv").exists());
 
         let junc = root.path().join("junc");
         std::fs::create_dir(&junc).unwrap();
@@ -1255,85 +1286,95 @@ mod tests {
         for u in sw.into_iter().chain(Some(0)).chain(pw).chain(Some(0)) {
             rb.extend_from_slice(&u.to_le_bytes());
         }
-        let (jw, jacc, mut ret, n0) = (
-            encode_wide_nul(junc.as_os_str()).unwrap(),
-            wf::GENERIC_WRITE | dacc,
-            0u32,
-            null_mut(),
-        );
-        // SAFETY: `jw` is NUL-terminated UTF-16 and `rb` is a valid mount-point reparse buffer.
-        let jh = unsafe {
-            let r = wfs::CreateFileW(
-                jw.as_ptr(),
-                jacc,
-                SHARE_ALL,
-                null_mut(),
-                wfs::OPEN_EXISTING,
-                0x0220_0000,
-                n0,
-            );
-            assert_ne!(r, wf::INVALID_HANDLE_VALUE);
-            let rlen = u32::try_from(rb.len()).unwrap();
-            assert_ne!(
-                DeviceIoControl(r, 0x0009_00A4, rb.as_ptr(), rlen, n0, 0, &raw mut ret, n0),
-                0
-            );
-            File::from_raw_handle(r.cast())
+        let set_junc = |p: &Path, acc: u32| -> File {
+            let (jw, mut ret, n0) = (encode_wide_nul(p.as_os_str()).unwrap(), 0u32, null_mut());
+            let (rlen, f) = (u32::try_from(rb.len()).unwrap(), 0x0220_0000);
+            // SAFETY: `jw` is NUL-terminated UTF-16 and `rb` is a valid mount-point buffer.
+            unsafe {
+                let r = wfs::CreateFileW(jw.as_ptr(), acc, SHARE_ALL, null_mut(), 3, f, n0);
+                assert_ne!(r, wf::INVALID_HANDLE_VALUE);
+                let ok =
+                    DeviceIoControl(r, 0x0009_00A4, rb.as_ptr(), rlen, n0, 0, &raw mut ret, n0);
+                assert_ne!(ok, 0);
+                File::from_raw_handle(r.cast())
+            }
         };
+        let jh = set_junc(&junc, wf::GENERIC_WRITE | dacc);
         pd(replace_handle_into(&jh, &pdir_h, os("live.bin"), true).unwrap_err());
         pd(move_dir_handle_into(&jh, &pdir_h, os("junc_mv")).unwrap_err());
         assert_eq!(std::fs::read(&live_p).unwrap(), b"keep");
         drop(jh);
         std::fs::remove_dir(&junc).unwrap();
+        let sent = outside.path().join("sent.txt");
+        std::fs::write(&sent, b"safe").unwrap();
+        drop(create_private_child_dir(&pdir_h, os("moving")).unwrap());
+        let rh_mv = open_d(&pdir_h, "moving", dacc, SHARE_NO_DELETE).unwrap();
+        let jmv = move_dir_handle_into_with(&rh_mv, &pdir_h, os("moving_dst"), || {
+            drop(set_junc(&pdir.join("moving"), wfs::FILE_WRITE_ATTRIBUTES));
+            Ok(())
+        });
+        pd(jmv.unwrap_err());
+        drop(rh_mv);
+        assert!(!pdir.join("moving_dst").exists() && !pdir.join("moving").exists());
+        assert_eq!(std::fs::read(&sent).unwrap(), b"safe");
 
         let (mh, mid) = create_private_intermediate_dir(&rh, os("mid9")).unwrap();
         assert!(mid.is_some());
-        let mco = open_child_no_follow(&rh, os("mid9"), DIR_READ_ACCESS, SHARE_NO_DELETE, oe, dk)
-            .unwrap();
+        let mco = open_d(&rh, "mid9", da, SHARE_NO_DELETE).unwrap();
         sv(std::fs::rename(root.path().join("mid9"), root.path().join("mid9_mv")).unwrap_err());
         drop((mco, mh));
-        let sh = root.path().join("par").join("mid");
-        let (pa, pb) = (sh.join("a"), sh.join("b"));
-        let t1 = std::thread::spawn(move || create_private_dir(&pa));
-        let t2 = std::thread::spawn(move || create_private_dir(&pb));
+        let mut del_h = Some(open_d(&rh, "mid9", DELETE, SHARE_ALL).unwrap());
+        sv(create_private_dir(&root.path().join("mid9").join("sub")).unwrap_err());
+        let mut att = 0u32;
+        let retried = retry_sharing(|| {
+            att += 1;
+            if att == 3 {
+                del_h.take();
+            }
+            open_d(&rh, "mid9", da, SHARE_NO_DELETE)
+        });
+        drop(retried.unwrap());
+        assert_eq!(att, 3);
+        let (sh, b1) = (
+            root.path().join("par").join("mid"),
+            std::sync::Arc::new(std::sync::Barrier::new(2)),
+        );
+        let (pa, pb, b2) = (sh.join("a"), sh.join("b"), std::sync::Arc::clone(&b1));
+        let go = |p: PathBuf, b: std::sync::Arc<std::sync::Barrier>| {
+            std::thread::spawn(move || {
+                b.wait();
+                create_private_dir(&p)
+            })
+        };
+        let (t1, t2) = (go(pa, b1), go(pb, b2));
         t1.join().unwrap().unwrap();
         t2.join().unwrap().unwrap();
 
         let keep = root.path().join("keep10");
         std::fs::create_dir(&keep).unwrap();
-        assert_eq!(
-            create_private_dir(&keep.join("a").join("b").join("CON"))
-                .unwrap_err()
-                .kind(),
-            ErrorKind::InvalidInput
-        );
+        let bad = create_private_dir(&keep.join("a").join("b").join("CON")).unwrap_err();
+        assert_eq!(bad.kind(), ErrorKind::InvalidInput);
         assert!(!keep.join("a").exists());
-        pd(
-            create_private_dir_with(&keep.join("x").join("y").join("l"), |_, _| {
-                Err(denied("boom"))
-            })
-            .unwrap_err(),
-        );
+        let b1 = create_private_dir_with(&keep.join("x").join("y").join("l"), |_, _| {
+            Err(denied("boom"))
+        });
+        pd(b1.unwrap_err());
         assert!(keep.exists() && !keep.join("x").exists());
         let mut blk: Option<File> = None;
         let rbp = create_private_dir_with(&keep.join("m").join("n").join("l"), |_, _| {
             let mh = open_dir_walk_no_follow(&keep.join("m"))?;
-            blk = Some(open_child_no_follow(
-                &mh,
-                os("n"),
-                DIR_READ_ACCESS,
-                SHARE_NO_DELETE,
-                oe,
-                dk,
-            )?);
+            blk = Some(open_d(&mh, "n", da, SHARE_NO_DELETE)?);
             Err(denied("pinned boom"))
-        })
-        .unwrap_err();
+        });
+        rb_err(rbp.unwrap_err(), "rollback failed");
         drop(blk);
-        assert!(
-            rbp.kind() == ErrorKind::PermissionDenied
-                && rbp.to_string().contains("rollback failed")
-        );
+        let d2c = keep.join("d1").join("d2").join("c.bin");
+        let ner = create_private_dir_with(&keep.join("d1").join("d2").join("l"), |_, _| {
+            std::fs::write(&d2c, b"x")?;
+            Err(denied("non-empty boom"))
+        });
+        rb_err(ner.unwrap_err(), "rollback failed");
+        assert!(d2c.exists());
 
         let user = current_user_sid().unwrap();
         let sc = CallerToken {
