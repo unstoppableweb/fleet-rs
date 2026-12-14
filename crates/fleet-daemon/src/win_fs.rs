@@ -814,23 +814,27 @@ impl StagedPrivateFile {
         replace: bool,
         before_rename: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
-        verify_ow_locked_handle(&self.file, false, FILE_GENERIC_READ)?;
-        verify_private_handle(dst, true, true)?;
-        let final_sd = owner_only_sd(false)?;
-        before_rename()?;
-        rename_handle_to(&self.file, dst, name, replace)?;
-        self.published = true;
-        let post = (|| {
+        let pre = (|| {
             verify_ow_locked_handle(&self.file, false, FILE_GENERIC_READ)?;
-            apply_protected_dacl(self.file.as_handle(), final_sd.raw_descriptor())?;
-            verify_private_handle(&self.file, false, true)
+            verify_private_handle(dst, true, true)?;
+            let final_sd = owner_only_sd(false)?;
+            before_rename()?;
+            rename_handle_to(&self.file, dst, name, replace)?;
+            Ok(final_sd)
         })();
-        post.map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!("publish completed, post-publish failed: {e}"),
-            )
-        })
+        self.published = true;
+        let final_sd = match pre {
+            Ok(sd) => sd,
+            Err(err) => return Err(delete_handle_on_error(&self.file, err)),
+        };
+        verify_ow_locked_handle(&self.file, false, FILE_GENERIC_READ)
+            .and_then(|()| apply_protected_dacl(self.file.as_handle(), final_sd.raw_descriptor()))
+            .map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("publish completed, post-publish failed: {e}"),
+                )
+            })
     }
     /// Verifies the staged file and destination directory, renames into `dst`, and restores `FA`.
     pub fn publish_into(self, dst: &File, name: &OsStr, replace: bool) -> io::Result<()> {
@@ -965,30 +969,32 @@ fn move_private_child_into_with(
     };
     let op = (!is_dir).then(|| Oplock::arm(&src)).transpose()?;
     verify_private_handle(&src, is_dir, true)?;
-    let pre_id = file_identity(&src)?.stable_id()?;
-    if expected_id.is_some_and(|exp| exp != pre_id) {
-        return Err(io::Error::new(
-            ErrorKind::ResourceBusy,
-            "stable id mismatch",
-        ));
-    }
     if let Some(ref o) = op {
         before_lock(o.st.0.3)?;
     }
-    let staging_name = format!(".fleet-move-{:032x}", rand::random::<u128>());
-    let staging = OsStr::new(&staging_name);
     apply_protected_dacl(src.as_handle(), lock_sd.raw_descriptor())?;
-    let pre_stage = (|| {
+    let pre_stage = (|| -> io::Result<(StableFileId, String)> {
         if let Some(o) = op {
             o.release()?;
         }
         verify_ow_locked_handle(&src, is_dir, FILE_GENERIC_READ)?;
+        let pre_id = file_identity(&src)?.stable_id()?;
+        if expected_id.is_some_and(|exp| exp != pre_id) {
+            return Err(io::Error::new(
+                ErrorKind::ResourceBusy,
+                "stable id mismatch",
+            ));
+        }
+        let staging_name = format!(".fleet-move-{:032x}", rand::random::<u128>());
         before_stage()?;
-        rename_handle_to(&src, dst, staging, false)
+        rename_handle_to(&src, dst, OsStr::new(&staging_name), false)?;
+        Ok((pre_id, staging_name))
     })();
-    if let Err(err) = pre_stage {
-        return Err(restore_dacl_err(&src, &final_sd, err));
-    }
+    let (pre_id, staging_name) = match pre_stage {
+        Ok(v) => v,
+        Err(err) => return Err(restore_dacl_err(&src, &final_sd, err)),
+    };
+    let staging = OsStr::new(&staging_name);
     let restore = |cur: &OsStr, err: io::Error| {
         restore_moved_child(&src, (src_parent, src_name, cur, pre_id), &final_sd, err)
     };
@@ -1012,12 +1018,7 @@ fn move_private_child_into_with(
         check_moved_id(pub_id, pre_id, is_dir)?;
         verify_ow_locked_handle(&published, is_dir, FILE_GENERIC_READ)?;
         drop(published);
-        apply_protected_dacl(src.as_handle(), final_sd.raw_descriptor())?;
-        if let Err(e) = verify_private_handle(&src, is_dir, true) {
-            let _ = apply_protected_dacl(src.as_handle(), lock_sd.raw_descriptor());
-            return Err(e);
-        }
-        Ok(())
+        apply_protected_dacl(src.as_handle(), final_sd.raw_descriptor())
     })();
     if let Err(err) = finish {
         return Err(restore(dst_name, err));
@@ -1142,6 +1143,22 @@ mod tests {
 
     fn sid_of(f: &File) -> StableFileId {
         file_identity(f).unwrap().stable_id().unwrap()
+    }
+
+    fn mfw(
+        src: (&File, &OsStr, Option<StableFileId>),
+        dst: (&File, &OsStr),
+        bl: impl FnOnce(wf::HANDLE) -> io::Result<()>,
+        bs: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let hk = (
+            bl,
+            bs,
+            file_identity,
+            |_: &OsStr| Ok(()),
+            default_post_probe,
+        );
+        move_private_child_into_with(src, dst, false, hk)
     }
 
     #[test]
@@ -1793,6 +1810,11 @@ mod tests {
         bad_dst.write_all(b"x").unwrap();
         pd(bad_dst.publish_into(&rh, live_f, true).unwrap_err());
         assert!(!pdir.join("bd.bin").exists() && !root.path().join("live.bin").exists());
+        let dst_f = of("live.bin", dacc).unwrap();
+        let stg_df = StagedPrivateFile::create_in(&pdir_h, os("df.bin")).unwrap();
+        pd(stg_df.publish_into(&dst_f, os("x.bin"), true).unwrap_err());
+        assert!(!pdir.join("df.bin").exists() && fs::read(&live_p).unwrap() == b"keep");
+        pd(move_private_file_into(&pdir_h, os("fmove_dst"), None, &dst_f, os("x")).unwrap_err());
         let nodc = pdir.join("nodc");
         let nodc_h = create_private_child_dir(&pdir_h, os("nodc")).unwrap();
         let mut nk_f = create_private_file_new_in(&nodc_h, live_f).unwrap();
@@ -1809,11 +1831,8 @@ mod tests {
         assert!(
             !pdir.join("ndc.bin").exists() && fs::read(nodc.join("live.bin")).unwrap() == b"keep"
         );
-        apply_protected_dacl(
-            nodc_w.as_handle(),
-            owner_only_sd(true).unwrap().raw_descriptor(),
-        )
-        .unwrap();
+        let sd_d = owner_only_sd(true).unwrap();
+        apply_protected_dacl(nodc_w.as_handle(), sd_d.raw_descriptor()).unwrap();
         drop((nodc_w, nodc_h));
         let ow = OwnerOnlySd::from_dacl_body("(A;;FR;;;OW)").unwrap();
         let mk_stg = |file| StagedPrivateFile {
@@ -1838,6 +1857,10 @@ mod tests {
         let p7_id = sid_of(&p7.file);
         p7.published = true;
         drop(p7);
+        let p7_nd = of("p7.bin", READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE).unwrap();
+        let p7_de = mk_stg(p7_nd).publish_into(&rh, os("x"), false).unwrap_err();
+        assert!(p7_de.to_string().contains("rollback delete failed"));
+        pd(p7_de);
         let p7_e = mk_stg(of("p7.bin", dacc).unwrap())
             .publish_into(&pdir_h, os("p7_live.bin"), false)
             .unwrap_err();
@@ -1873,7 +1896,7 @@ mod tests {
         pd(mvf("mf.bin", None, "mf_d.bin").unwrap_err());
         drop(mf_wd);
         verify_private_handle(&of("mf.bin", dacc).unwrap(), false, true).unwrap();
-        let (pc2, mut mt) = (pdir_h.try_clone().unwrap(), None);
+        let (pc2, mut mt, mut lk) = (pdir_h.try_clone().unwrap(), None, false);
         let (fl, fd) = ((&pdir_h, os("mf.bin"), None), (&pdir_h, os("mf_d.bin")));
         let bl = |ev| {
             mt = Some(std::thread::spawn(move || nt_open_wd(&pc2, os("mf.bin"))));
@@ -1881,28 +1904,24 @@ mod tests {
             assert_eq!(unsafe { wth::WaitForSingleObject(ev, 5000) }, wo);
             Ok(())
         };
-        let mf_h1 = (
-            bl,
-            || Ok(()),
-            file_identity,
-            |_: &OsStr| Ok(()),
-            default_post_probe,
-        );
-        pd(move_private_child_into_with(fl, fd, false, mf_h1).unwrap_err());
+        pd(mfw(fl, fd, bl, || Ok(())).unwrap_err());
         let _ = mt.unwrap().join().unwrap();
+        let mf_h = of("mf.bin", dacc).unwrap();
+        verify_private_handle(&mf_h, false, true).unwrap();
+        let fl_bad = (&pdir_h, os("mf.bin"), bi(sid_of(&mf_h)));
+        drop(mf_h);
+        let bl2 = |_| {
+            lk = true;
+            Ok(())
+        };
+        ck(mfw(fl_bad, fd, bl2, || Ok(())), K::ResourceBusy);
+        assert!(lk);
         verify_private_handle(&of("mf.bin", dacc).unwrap(), false, true).unwrap();
         let bs = || {
             d5(&pdir.join("mf.bin"), wfs::FILE_WRITE_ATTRIBUTES);
             Ok(())
         };
-        let mf_h2 = (
-            |_| Ok(()),
-            bs,
-            file_identity,
-            |_: &OsStr| Ok(()),
-            default_post_probe,
-        );
-        move_private_child_into_with(fl, fd, false, mf_h2).unwrap();
+        mfw(fl, fd, |_| Ok(()), bs).unwrap();
         for (m, sn) in "m_err m_id m_nd m_zid m_jmis m_nf m_ok m_rp m_stg m_dup m_sid"
             .split(' ')
             .enumerate()
@@ -1996,21 +2015,12 @@ mod tests {
                 Err(io::Error::other("blk2"))
             };
             let h = (|_| Ok(()), || Ok(()), file_identity, bp, pp);
-            let e = move_private_child_into_with(
-                (&pdir_h, os(sn), Some(pre)),
-                (&pdir_h, os(&dn)),
-                true,
-                h,
-            )
-            .unwrap_err();
-            let (wn, msg) = (
-                if at_dst { dn.as_str() } else { stg_n.as_str() },
-                e.to_string(),
-            );
-            assert!(
-                msg.contains(wn) && msg.contains(&format!("{pre:?}")),
-                "{msg}"
-            );
+            let (sl, dl) = ((&pdir_h, os(sn), Some(pre)), (&pdir_h, os(&dn)));
+            let msg = move_private_child_into_with(sl, dl, true, h)
+                .unwrap_err()
+                .to_string();
+            let wn = if at_dst { dn.as_str() } else { stg_n.as_str() };
+            assert!(msg.contains(wn) && msg.contains(&format!("{pre:?}")));
             let sh = open_child_metadata_allow_reparse(&pdir_h, os(wn)).unwrap();
             verify_ow_locked_handle(&sh, true, FILE_GENERIC_READ).unwrap();
         }
@@ -2018,19 +2028,9 @@ mod tests {
         let de = restore_dacl_err(&of("live.bin", READ_CONTROL).unwrap(), &sd0, denied("x"));
         assert!(de.to_string().contains("dacl restore failed"));
         pd(de);
-        let d_no = open_d(
-            &pdir_h,
-            "sdir_moved",
-            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            SHARE_ALL,
-        )
-        .unwrap();
-        let re = restore_moved_child(
-            &d_no,
-            (&pdir_h, os("sdir_back"), os("sdir_moved"), sid_of(&d_no)),
-            &sd1,
-            denied("y"),
-        );
+        let d_no = open_d(&pdir_h, "sdir_moved", DELETE | SYNCHRONIZE, SHARE_ALL).unwrap();
+        let rl = (&pdir_h, os("sdir_back"), os("sdir_moved"), sid_of(&d_no));
+        let re = restore_moved_child(&d_no, rl, &sd1, denied("y"));
         assert!(re.to_string().contains("dacl restore failed"));
         pd(re);
         assert_eq!(std::fs::read(&sent).unwrap(), b"safe");
