@@ -4728,6 +4728,9 @@ impl Actor {
             };
             let error = match result {
                 Ok(()) => {
+                    if let Some(claim) = legacy_claim {
+                        claim.commit();
+                    }
                     self.accepted_start = Some((turn, self.held_start.take().is_some()));
                     if matches!(dispatch, Dispatch::Compact { .. }) && self.held_input.is_some() {
                         Box::pin(self.finish_held_input(false, None)).await;
@@ -4740,9 +4743,6 @@ impl Actor {
                             return Err(error);
                         }
                         tracing::warn!(session = %self.id, %turn, ?error, "could not record ownership verdict for an accepted scheduled turn");
-                    }
-                    if let Some(claim) = legacy_claim {
-                        claim.commit();
                     }
                     if self.has_turn(turn) {
                         let cleared = self.accept_turn(turn, restart_continuation);
@@ -4781,6 +4781,11 @@ impl Actor {
                 _ if held && !held_acp => StartOutcome::Refused,
                 _ => StartOutcome::Ambiguous,
             };
+            if outcome == StartOutcome::Ambiguous
+                && let Some(claim) = legacy_claim.take()
+            {
+                claim.restore_after_unknown_dispatch();
+            }
             let held_unknown = held_acp && outcome == StartOutcome::Ambiguous;
             let uncharged_unknown = (!held || held_unknown)
                 && pending

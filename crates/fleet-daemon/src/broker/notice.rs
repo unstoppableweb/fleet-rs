@@ -1517,6 +1517,25 @@ impl Inner {
 
     // ---- agent mail ------------------------------------------------------------
 
+    #[cfg(test)]
+    pub(super) fn claim_mail_worker(
+        self: &Arc<Self>,
+        session: SessionId,
+    ) -> (Life, impl Future<Output = ()> + use<>) {
+        let (mail, token) = self.claim_head(session, false).unwrap();
+        let mut worker = MailWorker {
+            inner: Arc::clone(self),
+            session,
+            token: Some(token),
+            may_send: false,
+        };
+        let inner = Arc::clone(self);
+        (
+            token,
+            async move { inner.deliver_mail(mail, &mut worker).await },
+        )
+    }
+
     fn claim_head(&self, session: SessionId, on_idle: bool) -> Option<(Mail, Life)> {
         let mut st = self.state.lock();
         if self.closing() || !self.sessions.accepts_idle_mail(session, on_idle) {
@@ -1682,13 +1701,17 @@ struct Claim {
 #[derive(Clone, Copy)]
 enum ClaimDisposition {
     Restore,
+    RestoreWithoutWake,
     Consumed,
     Committed,
 }
 
 impl Claim {
     fn release(&mut self, disposition: ClaimDisposition) {
-        let delivered = !matches!(disposition, ClaimDisposition::Restore);
+        let delivered = matches!(
+            disposition,
+            ClaimDisposition::Consumed | ClaimDisposition::Committed
+        );
         let entries = std::mem::take(&mut self.entries);
         // A refused rider is consumed even if the surrounding turn fails.
         let mail: Vec<Mail> = std::mem::take(&mut self.mail)
@@ -1757,7 +1780,7 @@ impl Claim {
                 .mail_life
                 .take()
                 .and_then(|token| st.finish_mail(self.session, token, false));
-            if !delivered && current && mail_idle.is_some() {
+            if !delivered && mail_idle.is_some() {
                 st.restore_mail(self.session, mail);
             }
             inner.interest_changed(&st, self.session);
@@ -1766,7 +1789,7 @@ impl Claim {
             }
             mail_idle
         };
-        if mail_idle == Some(true) {
+        if mail_idle == Some(true) && !matches!(disposition, ClaimDisposition::RestoreWithoutWake) {
             inner.spawn_mail(self.session, true);
         }
         if !entries.is_empty() {
@@ -1874,6 +1897,10 @@ impl TurnClaim for Claim {
 
     fn undo(mut self: Box<Self>) {
         self.release(ClaimDisposition::Restore);
+    }
+
+    fn restore_after_unknown_dispatch(mut self: Box<Self>) {
+        self.release(ClaimDisposition::RestoreWithoutWake);
     }
 }
 

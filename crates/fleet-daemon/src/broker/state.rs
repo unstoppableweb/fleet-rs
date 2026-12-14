@@ -2051,8 +2051,7 @@ impl State {
         taken
     }
 
-    /// Puts messages back in front of what waits for `to` (in their order).
-    /// Not subject to the cap or the budget: they were already accepted.
+    /// Puts the claimed head and riders back in the queue by their own claim token.
     pub(crate) fn restore_mail(&mut self, to: SessionId, mails: Vec<Mail>) {
         if mails.is_empty() {
             return;
