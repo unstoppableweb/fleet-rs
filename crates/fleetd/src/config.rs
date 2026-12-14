@@ -460,7 +460,9 @@ impl CustomAgent {
         {
             bail!("[[acp.custom]] default_profile must name a profile");
         }
-        if !proxy.mapping().valid_for_required_proxy() {
+        let vars = [&proxy.base_url_env, &proxy.bearer_env];
+        let home = |key: &String| key.eq_ignore_ascii_case(fleet_client::FLEET_HOME_ENV);
+        if !proxy.mapping().valid_for_required_proxy() || self.env.keys().chain(vars).any(home) {
             bail!("[[acp.custom]] use two distinct, valid proxy variable names");
         }
         for name in [&proxy.base_url_env, &proxy.bearer_env] {
@@ -1109,15 +1111,18 @@ mod tests {
             ("cpa-claude", " ", "default_profile"),
             (",bearer_env='ROUTE_TOKEN'", "", "missing field"),
             ("ROUTE_URL", "PATH", "variable names"),
+            ("ROUTE_TOKEN", "FLEET_HOME", "variable names"),
             ("}\n", "}\nenv={ROUTE_TOKEN='sample'}", "literal env"),
         ] {
-            let error = parse(&CUSTOM.replace(field, value)).unwrap_err();
-            assert!(format!("{error:#}").contains(reason), "{reason}");
+            let result = parse(&CUSTOM.replace(field, value));
+            let matches = result.is_err_and(|err| format!("{err:#}").contains(reason));
+            assert!(matches, "{field}: {reason}");
         }
     }
     #[cfg(unix)]
     #[tokio::test]
-    async fn required_proxy_routes_only_to_the_child_environment() -> anyhow::Result<()> {
+    async fn proxy_url_and_bearer_are_absent_from_args_config_session_row_and_ready_events()
+    -> anyhow::Result<()> {
         use fleet_daemon::{Kernel, Paths, bus::Delivery, ctx::RequestCtx};
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let dir = tempfile::tempdir()?;
