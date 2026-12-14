@@ -197,6 +197,9 @@ project   a repository fleet knows (it keeps its own bare mirror)
   out of the default route. If the user records an opt-out on an ancestor
   later, already-running descendants keep their route until they end or the
   user stops them.
+  A preset that requires an account proxy refuses `--no-endpoint`. Fleet also
+  refuses endpoint changes on a live or parked session of that preset, and
+  handoffs to it.
 
   To enable the ri preset, set `[ri].binary` to the absolute path of the ri
   executable and restart `fleetd`. Fleet launches the preset from that path and

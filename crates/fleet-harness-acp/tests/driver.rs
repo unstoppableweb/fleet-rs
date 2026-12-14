@@ -4237,26 +4237,6 @@ async fn restart_cleanup_closes_only_the_known_child_on_an_acp_endpoint() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn required_proxy_needs_a_url_mapping_before_launch() {
-    for base_url in [None, Some("MOCK_BASE_URL".into())] {
-        let valid = base_url.is_some();
-        let mut agent = mock("mock").endpoint_mapping(EndpointEnvMapping::Vars {
-            base_url,
-            bearer: Some("MOCK_TOKEN".into()),
-            api_key: None,
-        });
-        agent.required_account_proxy = Some((EndpointApi::Anthropic, None));
-        let (driver, supervisor) = driver(vec![agent]);
-        let mut spec = spec("mock");
-        spec.endpoint = Some(endpoint("http://127.0.0.1:1/r/a"));
-        let result = open_spec(&driver, spec).await;
-        assert_eq!(result.is_ok(), valid);
-        assert_eq!(supervisor.spawned_total(), u64::from(valid));
-        driver.shutdown().await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn routing_an_agent_without_an_endpoint_mapping_is_refused() {
     let (driver, supervisor) = driver(vec![mock("mock")]);
     let mut s = spec("mock");

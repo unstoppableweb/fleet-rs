@@ -344,6 +344,14 @@ impl Env {
                 if harness == row.harness {
                     HandoffEdit::Cancel
                 } else {
+                    if driver
+                        .required_account_proxy(harness.agent.as_deref())
+                        .is_some()
+                    {
+                        return Err(ServiceError::unsupported(
+                            super::endpoint::REQUIRED_PROXY_UNSUPPORTED,
+                        ));
+                    }
                     self.check_harness_launch(&harness, origin)?;
                     if let SessionState::Failed { reason } = &row.state {
                         return Err(ServiceError::conflict(format!(
@@ -655,9 +663,6 @@ impl Env {
                 .native_sign_in_in_lineage(row)
                 .await
                 .map_err(|e| (e, HandoffFailure::SignIn))?;
-        let requires_proxy = driver
-            .required_account_proxy(target.harness.agent.as_deref())
-            .is_some();
         target.endpoint = match row.native_sign_in {
             Some(false) if lineage_native => None,
             Some(false) => {
@@ -665,7 +670,6 @@ impl Env {
                 // but whose credential fails refuses the handoff, never sends
                 // the history to another profile.
                 let suits = match row.endpoint {
-                    Some(endpoint) if requires_proxy => Some(endpoint),
                     Some(endpoint) => self
                         .deps
                         .endpoints
@@ -704,12 +708,6 @@ impl Env {
             }
             _ => None,
         };
-        if target.endpoint.is_none() && requires_proxy {
-            return Err((
-                ServiceError::invalid("this agent requires an account-proxy endpoint"),
-                HandoffFailure::SignIn,
-            ));
-        }
         Ok(HandoffTarget {
             target,
             pending,

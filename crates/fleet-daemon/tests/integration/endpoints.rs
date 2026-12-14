@@ -263,9 +263,6 @@ impl HarnessDriver for Recorder {
             "antigravity" if self.require_proxy.load(Ordering::Relaxed) => {
                 Some((EndpointApi::Gemini, Some("cpa-gemini")))
             }
-            "legacy" if self.require_proxy.load(Ordering::Relaxed) => {
-                Some((EndpointApi::Anthropic, None))
-            }
             _ => None,
         }
     }
@@ -1418,7 +1415,10 @@ async fn required_proxy_rig() -> Rig {
     let proxy = serde_json::json!({ "name": "cpa", "url": url });
     let routing = RoutingConfig {
         endpoints: vec![direct],
-        account_proxies: vec![serde_json::from_value(proxy).unwrap()],
+        account_proxies: vec![
+            serde_json::from_value(proxy).unwrap(),
+            serde_json::from_value(serde_json::json!({ "name": "other", "url": url })).unwrap(),
+        ],
         ..RoutingConfig::default()
     };
     rig_for(routing, HarnessKind::Acp).await
@@ -1460,43 +1460,33 @@ async fn required_proxy_route_change_refuses_without_mutation() {
     let rig = required_proxy_rig().await;
     let row = create_routed(&rig, "required", "cpa-claude").await.unwrap();
     let sessions = &rig.kernel.sessions;
-    for endpoint in [None, Some(profile_id("direct"))] {
-        assert!(sessions.update_endpoint(row.id, endpoint).await.is_err());
-        let current = sessions.get(row.id).await.unwrap();
-        assert_eq!(current.endpoint, row.endpoint);
-        assert_eq!(current.state, row.state);
-        assert_eq!(rig.opened.lock().len(), 1);
+    for parked in [false, true] {
+        if parked {
+            sessions.park(row.id).await.unwrap();
+        }
+        let before = sessions.get(row.id).await.unwrap();
+        for endpoint in [before.endpoint, Some(profile_id("other-claude")), None] {
+            let result = sessions.update_endpoint(row.id, endpoint).await;
+            assert_required_proxy_refusal(result, &before, &rig).await;
+        }
     }
     rig.kernel.shutdown().await;
 }
 
-#[tokio::test]
-async fn required_proxy_refuses_same_native_route() {
-    let flag = Arc::new(AtomicBool::new(false));
-    let rig = rig_with_recorder(
-        RoutingConfig::default(),
-        Recorder {
-            kind: Some(HarnessKind::Acp),
-            require_proxy: Arc::clone(&flag),
-            ..Recorder::default()
-        },
-    )
-    .await;
-    let live = create_routed(&rig, "legacy", "").await.unwrap();
-    let cold = create_routed(&rig, "legacy", "").await.unwrap();
-    let sessions = &rig.kernel.sessions;
-    sessions.park(cold.id).await.unwrap();
-    flag.store(true, Ordering::Relaxed);
-    for id in [live.id, cold.id] {
-        let before = sessions.get(id).await.unwrap();
-        assert_eq!(before.native_sign_in, Some(false));
-        assert!(sessions.update_endpoint(id, None).await.is_err());
-        let after = sessions.get(id).await.unwrap();
-        assert_eq!(after.native_sign_in, before.native_sign_in);
-        assert_eq!(after.endpoint, before.endpoint);
-        assert_eq!(after.state, before.state);
-    }
-    rig.kernel.shutdown().await;
+async fn assert_required_proxy_refusal(
+    result: Result<Session, ServiceError>,
+    before: &Session,
+    rig: &Rig,
+) {
+    let after = rig.kernel.sessions.get(before.id).await.unwrap();
+    assert_eq!(after.endpoint, before.endpoint);
+    assert_eq!(after.native_sign_in, before.native_sign_in);
+    assert_eq!(after.state, before.state);
+    assert_eq!(after.handoff, before.handoff);
+    assert_eq!(rig.opened.lock().len(), 1);
+    let error = result.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unsupported);
+    assert_eq!(error.message, "not supported for this agent yet");
 }
 
 #[tokio::test]
@@ -1640,25 +1630,26 @@ async fn assert_removed_proxy_refused(at_registration: bool) {
     rig.kernel.shutdown().await;
 }
 #[tokio::test]
-async fn required_proxy_handoff_refuses_before_target_open() {
+async fn required_proxy_handoff_refuses_without_mutation() {
     use fleet_core::Change::Keep;
     let rig = required_proxy_rig().await;
-    let row = create_routed(&rig, "native", "native").await.unwrap();
-    let sessions = &rig.kernel.sessions;
-    let change = fleet_protocol::HandoffChange::Queue {
-        harness: proxy_test_agent("required-default"),
-        force: false,
-        covers: None,
-    };
-    sessions
-        .queue_handoff(true, row.id, change, Keep, Keep)
-        .await
-        .unwrap();
-    let result = sessions
-        .send_turn(&RequestCtx::internal(), row.id, TurnInput::text("go"))
+    let row = create_routed(&rig, "native", "cpa-claude").await.unwrap();
+    let result = rig
+        .kernel
+        .sessions
+        .queue_handoff(
+            true,
+            row.id,
+            fleet_protocol::HandoffChange::Queue {
+                harness: proxy_test_agent("required-default"),
+                force: false,
+                covers: None,
+            },
+            Keep,
+            Keep,
+        )
         .await;
-    assert!(result.unwrap_err().message.ends_with("could not sign in"));
-    assert_eq!(rig.opened.lock().len(), 1);
+    assert_required_proxy_refusal(result, &row, &rig).await;
     rig.kernel.shutdown().await;
 }
 
