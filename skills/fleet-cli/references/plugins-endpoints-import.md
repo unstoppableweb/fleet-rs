@@ -17,7 +17,7 @@ fleet plugin add-marketplace https://github.com/org/agent-plugins.git --preview 
 fleet plugin add-marketplace https://github.com/org/agent-plugins.git --only ud-rust --only ud-perf
 fleet plugins                                          # list the catalog (including built-ins)
 fleet plugin list                                      # the same catalog (SOURCE shows where from)
-fleet plugin skills ud-rust                            # skills / commands / agents / MCP servers inside
+fleet plugin skills ud-rust                            # skills, commands, agents, MCP servers and extension
 fleet plugin update ud-rust                            # re-read from its recorded source (--all for every plugin)
 fleet plugin usage ud-rust                             # which project defaults and sessions select it
 fleet plugin rm ud-rust                                # also removes it from every selection
@@ -48,6 +48,9 @@ fleet plugin rm ud-rust                                # also removes it from ev
   keep their loaded copy until their next turn.
 - By default, Fleet keeps an unpinned root until its modification time is at least 24 hours old.
   A path in a prompt does not pin the root.
+- `fleet plugin skills` marks a valid extension as `executable`. In JSON,
+  `inventory.extension` gives its ID and executable mark. Fleet reports a warning
+  if it refuses an extension. The rest of the plugin stays available.
 - A native Antigravity plugin has `plugin.json` or `.antigravity-plugin/plugin.json`.
   A native-only plugin supplies only its selected skills to Antigravity sessions.
   Other harnesses skip it. Fleet does not run MCP servers or hooks declared in a

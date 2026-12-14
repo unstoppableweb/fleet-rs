@@ -12,8 +12,8 @@
 //! Order of operations (each step feeds the next):
 //!
 //! 1. read the stored root and choose the layout to read it as (the target
-//!    layout when the plugin carries it, else Claude, Codex, Source). Collect
-//!    Antigravity's MCP file exclusions from the original files;
+//!    layout when the plugin carries it, else Claude, Codex, Source). Strip
+//!    extension files and collect Antigravity's MCP file exclusions;
 //! 2. remove the switched-off members *in that layout* (a skill directory, a
 //!    command or agent file) and fix explicit path lists in the manifest;
 //! 3. strip MCP declarations ([`crate::strip_mcp`]) and keep the servers;
@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 
 use crate::error::{PluginError, ProjectionError, StoreError};
+use crate::extension::strip_extension_files;
 use crate::filemap::{FileMap, FileMapExt};
 use crate::layout::Layout;
 use crate::mcp::{McpServer, referenced_mcp_configs, strip_mcp, strip_mcp_with_exclusions};
@@ -120,6 +121,7 @@ fn build(
     }
     let from = read_layout(source, target).ok_or(EffectiveError::NoRoute(target))?;
     let mut files = store.read_root(source)?;
+    strip_extension_files(&mut files);
     let parsed = if from == Layout::Agy {
         let index = crate::plugin::SkillIndex::new(&files);
         crate::plugin::parse_manifest_layout(&files, from, &index)?

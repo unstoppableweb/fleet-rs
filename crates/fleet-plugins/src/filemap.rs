@@ -7,6 +7,9 @@ use std::path::Path;
 use bytes::Bytes;
 
 use crate::error::{FileMapError, PathError};
+use crate::extension::{
+    COMPONENT, ExtensionError, MANIFEST, is_extension_file, strip_extension_files,
+};
 use crate::path::RelPath;
 
 /// A plugin as `relative path -> bytes`, sorted by path.
@@ -103,8 +106,27 @@ impl Default for ReadDirOptions {
 pub fn read_dir(root: &Path, options: &ReadDirOptions) -> Result<FileMap, FileMapError> {
     let mut files = FileMap::new();
     let mut total: u64 = 0;
-    walk(root, "", options, &mut files, &mut total)?;
+    walk(root, "", options, &mut files, &mut total, None)?;
     Ok(files)
+}
+
+/// Reads a catalog source, with separate refusal for the two extension files.
+pub fn read_catalog_dir(root: &Path) -> Result<(FileMap, Option<ExtensionError>), FileMapError> {
+    let mut files = FileMap::new();
+    let mut total = 0;
+    let mut problem = None;
+    walk(
+        root,
+        "",
+        &ReadDirOptions::default(),
+        &mut files,
+        &mut total,
+        Some(&mut problem),
+    )?;
+    if problem.is_some() {
+        strip_extension_files(&mut files);
+    }
+    Ok((files, problem))
 }
 
 fn io_err(op: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> FileMapError {
@@ -118,12 +140,18 @@ fn walk(
     options: &ReadDirOptions,
     files: &mut FileMap,
     total: &mut u64,
+    mut extension_problem: Option<&mut Option<ExtensionError>>,
 ) -> Result<(), FileMapError> {
     let mut entries = fs::read_dir(dir)
         .map_err(io_err("read directory", dir))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(io_err("read directory", dir))?;
-    entries.sort_by_key(fs::DirEntry::file_name);
+    // Give the ordinary plugin first use of the shared byte and file limits.
+    entries.sort_by_key(|entry| {
+        let name = entry.file_name();
+        let deferred = extension_problem.is_some() && name.to_str().is_some_and(is_extension_file);
+        (deferred, name)
+    });
     for entry in entries {
         let path = entry.path();
         let name = entry
@@ -133,6 +161,15 @@ fn walk(
         if options.exclude_names.contains(&name) {
             continue;
         }
+        if let Some(problem) = extension_problem.as_deref_mut()
+            && is_extension_file(&name)
+        {
+            if problem.is_none() {
+                *problem =
+                    read_extension_entry(&entry, &path, name, &options.limits, files, total).err();
+            }
+            continue;
+        }
         let rel = if prefix.is_empty() {
             name
         } else {
@@ -140,55 +177,94 @@ fn walk(
         };
         let file_type = entry.file_type().map_err(io_err("stat", &path))?;
         if file_type.is_dir() {
-            walk(&path, &rel, options, files, total)?;
+            walk(&path, &rel, options, files, total, None)?;
         } else if file_type.is_file() {
-            let size = entry.metadata().map_err(io_err("stat", &path))?.len();
-            if size > options.limits.max_file_bytes {
-                return Err(FileMapError::FileTooLarge {
-                    path: rel,
-                    size,
-                    limit: options.limits.max_file_bytes,
-                });
-            }
-            if total.saturating_add(size) > options.limits.max_total_bytes {
-                return Err(FileMapError::PluginTooLarge {
-                    size: total.saturating_add(size),
-                    limit: options.limits.max_total_bytes,
-                });
-            }
-            if files.len() >= options.limits.max_files {
-                return Err(FileMapError::TooManyFiles {
-                    count: files.len() + 1,
-                    limit: options.limits.max_files,
-                });
-            }
-            // The size `stat` reported can be stale (the file can grow): the
-            // read itself is capped, and the caps apply to what was read.
-            let cap = options
-                .limits
-                .max_file_bytes
-                .min(options.limits.max_total_bytes.saturating_sub(*total));
-            let bytes = read_capped(&path, cap)?;
-            let read = bytes.len() as u64;
-            if read > options.limits.max_file_bytes {
-                return Err(FileMapError::FileTooLarge {
-                    path: rel,
-                    size: read,
-                    limit: options.limits.max_file_bytes,
-                });
-            }
-            *total = total.saturating_add(read);
-            if *total > options.limits.max_total_bytes {
-                return Err(FileMapError::PluginTooLarge {
-                    size: *total,
-                    limit: options.limits.max_total_bytes,
-                });
-            }
-            files.insert(RelPath::new(rel)?, Bytes::from(bytes));
+            read_file(&entry, &path, rel, &options.limits, files, total)?;
         } else {
             return Err(FileMapError::NotRegular(path));
         }
     }
+    Ok(())
+}
+
+fn read_extension_entry(
+    entry: &fs::DirEntry,
+    path: &Path,
+    name: String,
+    limits: &FileMapLimits,
+    files: &mut FileMap,
+    total: &mut u64,
+) -> Result<(), ExtensionError> {
+    if !matches!(name.as_str(), MANIFEST | COMPONENT) {
+        return Err(ExtensionError::UnsafePath);
+    }
+    let file_type = entry
+        .file_type()
+        .map_err(|_| ExtensionError::UnreadableMember)?;
+    if !file_type.is_file() {
+        return Err(ExtensionError::UnsafePath);
+    }
+    let component = name == COMPONENT;
+    read_file(entry, path, name, limits, files, total).map_err(|error| match error {
+        FileMapError::FileTooLarge { .. } if component => ExtensionError::ComponentTooLarge,
+        FileMapError::FileTooLarge { .. }
+        | FileMapError::PluginTooLarge { .. }
+        | FileMapError::TooManyFiles { .. } => ExtensionError::MemberOverBudget,
+        FileMapError::NotRegular(_) | FileMapError::Path(_) => ExtensionError::UnsafePath,
+        _ => ExtensionError::UnreadableMember,
+    })
+}
+
+fn read_file(
+    entry: &fs::DirEntry,
+    path: &Path,
+    rel: String,
+    limits: &FileMapLimits,
+    files: &mut FileMap,
+    total: &mut u64,
+) -> Result<(), FileMapError> {
+    let size = entry.metadata().map_err(io_err("stat", path))?.len();
+    if size > limits.max_file_bytes {
+        return Err(FileMapError::FileTooLarge {
+            path: rel,
+            size,
+            limit: limits.max_file_bytes,
+        });
+    }
+    if total.saturating_add(size) > limits.max_total_bytes {
+        return Err(FileMapError::PluginTooLarge {
+            size: total.saturating_add(size),
+            limit: limits.max_total_bytes,
+        });
+    }
+    if files.len() >= limits.max_files {
+        return Err(FileMapError::TooManyFiles {
+            count: files.len() + 1,
+            limit: limits.max_files,
+        });
+    }
+    // Cap the read and check the actual size.
+    let cap = limits
+        .max_file_bytes
+        .min(limits.max_total_bytes.saturating_sub(*total));
+    let bytes = read_capped(path, cap)?;
+    let read = bytes.len() as u64;
+    if read > limits.max_file_bytes {
+        return Err(FileMapError::FileTooLarge {
+            path: rel,
+            size: read,
+            limit: limits.max_file_bytes,
+        });
+    }
+    let new_total = total.saturating_add(read);
+    if new_total > limits.max_total_bytes {
+        return Err(FileMapError::PluginTooLarge {
+            size: new_total,
+            limit: limits.max_total_bytes,
+        });
+    }
+    files.insert(RelPath::new(rel)?, Bytes::from(bytes));
+    *total = new_total;
     Ok(())
 }
 

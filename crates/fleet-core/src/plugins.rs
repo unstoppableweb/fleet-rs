@@ -30,6 +30,9 @@ pub const MAX_ENABLED_PLUGINS: usize = 256;
 /// Most managed MCP servers one selection may enable.
 pub const MAX_ENABLED_MCP_SERVERS: usize = 64;
 
+/// Prefix of a catalog warning for a refused extension member.
+pub const EXTENSION_WARNING_PREFIX: &str = "extension ignored ";
+
 /// Most disabled-skill entries one selection may carry.
 pub const MAX_DISABLED_SKILLS: usize = 4096;
 
@@ -121,6 +124,13 @@ pub struct PluginMcpServer {
     pub transport: CompactString,
 }
 
+/// An executable member of a plugin's source root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginExtension {
+    pub id: CompactString,
+    pub executable: bool,
+}
+
 /// What a plugin provides, as read from its manifest and files.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -135,6 +145,9 @@ pub struct PluginInventory {
     pub mcp_servers: Vec<PluginMcpServer>,
     /// Number of configured hooks (carried inert; hooks are not translated).
     pub hooks: u32,
+    /// Extension metadata for catalog display.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extension: Option<PluginExtension>,
 }
 
 impl PluginInventory {
@@ -543,6 +556,22 @@ pub struct SessionPluginsInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extension_inventory_is_additive() {
+        let marker = serde_json::json!({"id": "checklist", "executable": true});
+        let inventory: PluginInventory =
+            serde_json::from_value(serde_json::json!({"extension": marker})).unwrap();
+        assert_eq!(
+            serde_json::to_value(inventory).unwrap()["extension"],
+            marker
+        );
+
+        let legacy: PluginInventory = serde_json::from_str(r#"{"hooks":1}"#).unwrap();
+        let json = serde_json::to_value(legacy).unwrap();
+        assert_eq!(json["hooks"], 1);
+        assert!(json.get("extension").is_none());
+    }
 
     #[test]
     fn managed_mcp_patch_is_additive_bounded_and_normalized() {

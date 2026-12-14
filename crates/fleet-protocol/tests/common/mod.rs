@@ -1327,6 +1327,7 @@ pub(crate) fn plugin_entry() -> fleet_core::plugins::PluginEntry {
                 transport: "stdio".into(),
             }],
             hooks: 0,
+            extension: None,
         },
         warnings: vec!["a warning".into()],
         added_at: T0,

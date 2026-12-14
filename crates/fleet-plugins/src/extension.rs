@@ -1,0 +1,193 @@
+//! Validation for an executable member of a plugin.
+
+use std::collections::HashSet;
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::{BUILTIN_PLUGIN_NAME, FileMap};
+
+pub(crate) const MANIFEST: &str = "fleet-extension.toml";
+pub(crate) const COMPONENT: &str = "extension.wasm";
+const COMPONENT_HEADER: &[u8] = b"\0asm\x0d\0\x01\0";
+const MAX_COMPONENT: usize = 16 * 1024 * 1024;
+const MAX_SCHEMA: usize = 16 * 1024;
+
+/// Fixed diagnostics. The type holds no value from the source.
+#[derive(Debug, thiserror::Error)]
+pub enum ExtensionError {
+    #[error("[unsafe_path]: Use regular files with the exact extension file names.")]
+    UnsafePath,
+    #[error("[unreadable_member]: An extension file could not be read.")]
+    UnreadableMember,
+    #[error("[member_over_budget]: The extension exceeds the plugin file limits.")]
+    MemberOverBudget,
+    #[error("[invalid_manifest]: Expected a valid extension manifest.")]
+    InvalidManifest,
+    #[error("[unsupported_api]: Expected extension API 0.1.")]
+    UnsupportedApi,
+    #[error("[invalid_extension_id]: The plugin name is not a valid extension ID.")]
+    InvalidExtensionId,
+    #[error("[reserved_extension_id]: The extension ID is reserved.")]
+    ReservedExtensionId,
+    #[error("[unknown_grant]: The manifest requests an unknown grant.")]
+    UnknownGrant,
+    #[error("[duplicate_grant]: A grant is listed more than once.")]
+    DuplicateGrant,
+    #[error("[too_many_tools]: The manifest can declare at most 32 tools.")]
+    TooManyTools,
+    #[error("[invalid_tool_name]: A tool name is invalid.")]
+    InvalidToolName,
+    #[error("[duplicate_tool_id]: A tool name is listed more than once.")]
+    DuplicateToolId,
+    #[error("[invalid_schema]: A tool input schema must have type object.")]
+    InvalidSchema,
+    #[error("[schema_too_large]: A tool input schema exceeds 16 KiB.")]
+    SchemaTooLarge,
+    #[error("[too_many_tabs]: The manifest can declare at most four tabs.")]
+    TooManyTabs,
+    #[error("[invalid_tab_id]: A tab ID is invalid.")]
+    InvalidTabId,
+    #[error("[duplicate_tab_id]: A tab ID is listed more than once.")]
+    DuplicateTabId,
+    #[error("[component_missing]: Expected extension.wasm beside the manifest.")]
+    ComponentMissing,
+    #[error("[component_too_large]: The component exceeds 16 MiB.")]
+    ComponentTooLarge,
+    #[error("[invalid_component]: Expected a WebAssembly component header.")]
+    InvalidComponent,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    api: String,
+    #[serde(default)]
+    tools: Vec<Tool>,
+    #[serde(default)]
+    tabs: Vec<Tab>,
+    #[serde(default)]
+    grants: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tool {
+    name: String,
+    #[serde(rename = "description")]
+    _description: String,
+    input_schema: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tab {
+    id: String,
+    #[serde(rename = "title")]
+    _title: String,
+}
+
+pub(crate) fn is_extension_file(name: &str) -> bool {
+    name.eq_ignore_ascii_case(MANIFEST) || name.eq_ignore_ascii_case(COMPONENT)
+}
+
+/// Removes reserved files or subtrees at the plugin root.
+pub fn strip_extension_files(files: &mut FileMap) {
+    files.retain(|path, _| {
+        let root = path.as_str().split('/').next().unwrap_or_default();
+        !is_extension_file(root)
+    });
+}
+
+/// Checks the extension in a bounded catalog file map. Returns false if absent.
+pub fn validate_extension(files: &FileMap, plugin_name: &str) -> Result<bool, ExtensionError> {
+    let Some(manifest) = files.get(MANIFEST) else {
+        return if files.contains_key(COMPONENT) {
+            Err(ExtensionError::InvalidManifest)
+        } else {
+            Ok(false)
+        };
+    };
+    if plugin_name.eq_ignore_ascii_case(BUILTIN_PLUGIN_NAME) {
+        return Err(ExtensionError::ReservedExtensionId);
+    }
+    if !valid_id(plugin_name) {
+        return Err(ExtensionError::InvalidExtensionId);
+    }
+    let component = files
+        .get(COMPONENT)
+        .ok_or(ExtensionError::ComponentMissing)?;
+    if component.len() > MAX_COMPONENT {
+        return Err(ExtensionError::ComponentTooLarge);
+    }
+    if !component.starts_with(COMPONENT_HEADER) {
+        return Err(ExtensionError::InvalidComponent);
+    }
+    let manifest = std::str::from_utf8(manifest).map_err(|_| ExtensionError::InvalidManifest)?;
+    let manifest: Manifest =
+        toml::from_str(manifest).map_err(|_| ExtensionError::InvalidManifest)?;
+    manifest.validate()?;
+    Ok(true)
+}
+
+impl Manifest {
+    fn validate(&self) -> Result<(), ExtensionError> {
+        if self.api != "0.1" {
+            return Err(ExtensionError::UnsupportedApi);
+        }
+        let mut grants = HashSet::new();
+        for grant in &self.grants {
+            if !matches!(grant.as_str(), "tools" | "ui.session_panel") {
+                return Err(ExtensionError::UnknownGrant);
+            }
+            if !grants.insert(grant) {
+                return Err(ExtensionError::DuplicateGrant);
+            }
+        }
+        if self.tools.len() > 32 {
+            return Err(ExtensionError::TooManyTools);
+        }
+        let mut names = HashSet::new();
+        for tool in &self.tools {
+            if !valid_name(&tool.name, 24, b'_') {
+                return Err(ExtensionError::InvalidToolName);
+            }
+            if !names.insert(&tool.name) {
+                return Err(ExtensionError::DuplicateToolId);
+            }
+            if tool.input_schema.get("type").and_then(Value::as_str) != Some("object") {
+                return Err(ExtensionError::InvalidSchema);
+            }
+            let schema = serde_json::to_vec(&tool.input_schema)
+                .map_err(|_| ExtensionError::InvalidSchema)?;
+            if schema.len() > MAX_SCHEMA {
+                return Err(ExtensionError::SchemaTooLarge);
+            }
+        }
+        if self.tabs.len() > 4 {
+            return Err(ExtensionError::TooManyTabs);
+        }
+        let mut ids = HashSet::new();
+        for tab in &self.tabs {
+            if !valid_id(&tab.id) {
+                return Err(ExtensionError::InvalidTabId);
+            }
+            if !ids.insert(&tab.id) {
+                return Err(ExtensionError::DuplicateTabId);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.starts_with('-') && valid_name(id, 20, b'-')
+}
+
+fn valid_name(name: &str, limit: usize, separator: u8) -> bool {
+    !name.is_empty()
+        && name.len() <= limit
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == separator)
+}

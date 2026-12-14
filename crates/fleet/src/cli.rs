@@ -499,7 +499,7 @@ pub(crate) enum PluginCommand {
         /// Plugin name.
         name: String,
     },
-    /// Show what a plugin provides: skills, commands, agents, MCP servers.
+    /// Show a plugin's skills, commands, agents, MCP servers and extension.
     Skills {
         /// Plugin name.
         plugin: String,
