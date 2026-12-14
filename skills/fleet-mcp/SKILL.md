@@ -708,6 +708,7 @@ task's text) and the new harness reads how much of each kind. The result shows `
 or `{session, cancel_handoff: true}` (alone) drops it. Not with `speed` or
 `permission_mode`. If the new harness does not open, the message is refused and the
 session stays on its harness; the transcript records each handoff (`harness_transition`).
+A handoff into an ACP preset that requires an account proxy is refused with `Unsupported`, also with `force`.
 An unresolved source checkpoint can postpone the handoff. The send uses the
 current harness and the session posts a `handoff_checkpoint_pending` notice,
 whether or not it had to reopen. After Fleet confirms the old process exited,
@@ -776,6 +777,7 @@ restart the harness. Explicit `null` records the opt-out even if the route is
 already native. Only the person, as verified by the daemon, can change to an
 endpoint or clear a native choice. An agent within reach can select native sign-in.
 A successful live switch resets usage warnings from the previous endpoint.
+A preset that requires an account proxy refuses every selection, also a stopped session.
 Unsupported harnesses, incompatible APIs, missing profiles and unreadable credentials
 are refused without changing the selection. Requires daemon feature `session.endpoint`.
 Gateway and account-proxy profiles cannot use `env:` with these reserved Codex

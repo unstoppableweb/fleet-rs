@@ -500,6 +500,7 @@ fn valid_proxy_url_mapping(agent: &AcpAgentConfig, windows: bool) -> bool {
             let folded = windows.then(|| url.to_uppercase());
             let key = folded.as_deref().unwrap_or(url);
             !url.trim().is_empty()
+                && !url.contains(['=', '\0'])
                 && !key.starts_with(OLD_SLOT_PREFIX)
                 && [bearer, api_key]
                     .into_iter()
@@ -1120,6 +1121,8 @@ fn required_proxy_child_url_mapping() {
     let inherited = InheritedEnv::Vars(vec![]);
     for (url, credential, bearer, unix, windows) in [
         (" \t", "TOKEN", true, false, false),
+        ("PROXY=URL", "TOKEN", true, false, false),
+        ("PROXY\0URL", "TOKEN", true, false, false),
         ("FLEET_BUILD_SLOT_URL", "TOKEN", true, false, false),
         ("PROXY_URL", "proxy_url", true, true, false),
         ("PROXY_URL", "TOKEN", true, true, true),
@@ -1139,11 +1142,8 @@ fn required_proxy_child_url_mapping() {
         let preset = &driver.agents["fixture"];
         let routed = preset.routed.as_deref().unwrap_or(preset);
         for (windows, allowed) in [(false, unix), (true, windows)] {
-            assert_eq!(
-                valid_proxy_url_mapping(routed, windows),
-                allowed,
-                "URL {url:?}, Windows {windows}"
-            );
+            let valid = valid_proxy_url_mapping(routed, windows);
+            assert_eq!(valid, allowed, "URL {url:?}, Windows {windows}");
         }
         let allowed = if cfg!(windows) { windows } else { unix };
         let available = preset.unavailable_reason.is_none();
