@@ -4101,7 +4101,14 @@ that harness is gone or at its usage limit and costs no model call.
   requires the current `TokenUser` owner and a protected owner-only DACL;
   non-strict mode for user-created external secret files permits an elevated
   `TokenOwner` while rejecting any extra writer or access outside the owner,
-  `SYSTEM`, and `Administrators`.
+  `SYSTEM`, and `Administrators`. Strict mode for Windows private regular
+  files also requires a single hard link (`links == 1`). Tightening an
+  existing owned directory updates only that directory's DACL via
+  `SetKernelObjectSecurity` without rewriting pre-existing descendants, so
+  callers verify any pre-existing child before trusting it. Directory moves
+  (`move_dir_handle_into`) require an owner-only DACL on `src` and recheck the
+  handle identity after the rename. The move supports a `src` that only its
+  owner changes.
 
 ## 5. Persistence (`fleet-store`)
 
