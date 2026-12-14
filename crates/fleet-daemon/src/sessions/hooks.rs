@@ -492,6 +492,8 @@ pub trait SessionHooks: Send + Sync + 'static {
 
     fn actor_unregistered(&self, _session: SessionId, _writer_life: (i64, i64)) {}
 
+    fn mail_actor_ended(&self, _session: SessionId, _life: &super::ActorLife) {}
+
     /// Whether `session` is a delegate with an active delegation run: a
     /// turn of it that fails is reported to the parent, so the session gets
     /// no usage-limit resume of its own. A lookup; it must not block.

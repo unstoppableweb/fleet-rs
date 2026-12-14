@@ -42,17 +42,19 @@ use fleet_core::handoff::InputOrigin;
 use fleet_core::model::{DelegationPhase, DelegationStatus, Session, SessionState};
 use fleet_core::source::{MessageSource, SentSource};
 use fleet_core::{ReservationId, SessionId, TurnId};
-use fleet_store::broker_delivery::{GenerationId, WakeReservation, steer};
+use fleet_store::broker_delivery::{GenerationId, WakeReservation, owner_snapshot, steer};
 use fleet_store::slot_reservation::SlotReservationProof;
 
 use super::settle::{DAEMON_RESTARTED, Outcome};
-use super::state::{Away, GrantedJob, Job, Life, Mail, NoticeEntry, Notices, State, TurnStamp};
+use super::state::{
+    Away, GrantedJob, Job, Life, Mail, MailWait, NoticeEntry, Notices, State, TurnStamp,
+};
 use super::{Inner, ResumeAttempt};
 use crate::ctx::{OpenOrigin, RequestCtx};
 use crate::error::{ServiceError, UnsentCause};
 use crate::sessions::{
-    PreparedTurn, REPORT_STEER_BUDGET, ReportSteer, ReportSteerOutcome, TurnClaim, TurnFrom,
-    TurnRider,
+    ActorLife, PreparedTurn, REPORT_STEER_BUDGET, ReportSteer, ReportSteerOutcome, TurnClaim,
+    TurnFrom, TurnRider,
 };
 use fleet_protocol::error::ErrorCode;
 
@@ -311,7 +313,11 @@ impl Inner {
     }
 
     pub(super) fn spawn_mail(self: &Arc<Self>, session: SessionId, on_idle: bool) {
-        let Some((mail, token)) = self.claim_head(session, on_idle) else {
+        self.launch_mail(session, self.claim_head(session, on_idle));
+    }
+
+    fn launch_mail(self: &Arc<Self>, session: SessionId, claim: Option<(Mail, Life)>) {
+        let Some((mail, token)) = claim else {
             return;
         };
         let mut worker = MailWorker {
@@ -1400,7 +1406,8 @@ impl Inner {
             let mail_life = if self.closing() {
                 None
             } else {
-                st.claim_mail(session, usize::MAX, false)
+                let actor = self.sessions.mail_actor(session);
+                st.claim_mail(session, usize::MAX, false, actor)
             };
             let mut mail = match mail_life.and_then(|_| st.mail.get(&session)) {
                 Some(queue) => Vec::from(queue.clone()),
@@ -1536,13 +1543,95 @@ impl Inner {
         )
     }
 
-    fn claim_head(&self, session: SessionId, on_idle: bool) -> Option<(Mail, Life)> {
+    fn claim_head(self: &Arc<Self>, id: SessionId, on_idle: bool) -> Option<(Mail, Life)> {
         let mut st = self.state.lock();
-        if self.closing() || !self.sessions.accepts_idle_mail(session, on_idle) {
+        let mail = st.mail.get(&id)?.front()?.clone();
+        if let Some(wait) = st.mail_waits.get_mut(&id) {
+            self.arm_mail_wait(id, wait);
             return None;
         }
-        let token = st.claim_mail(session, 1, on_idle)?;
-        Some((st.mail.get(&session)?.front()?.clone(), token))
+        if self.closing() {
+            return None;
+        }
+        let actor = self.sessions.idle_mail_actor(id, on_idle, false)?;
+        let token = st.claim_mail(id, 1, on_idle, Some(actor))?;
+        Some((mail, token))
+    }
+
+    fn arm_mail_wait(self: &Arc<Self>, session: SessionId, (actor, timer): &mut MailWait) {
+        if timer.is_some() || self.closing() {
+            return;
+        }
+        let cancel = self.deps.shutdown.child_token();
+        *timer = Some(cancel.clone().drop_guard());
+        let actor = actor.clone();
+        let inner = Arc::clone(self);
+        tokio::spawn(async move {
+            let ready = || {
+                inner
+                    .sessions
+                    .idle_mail_actor(session, false, true)
+                    .as_ref()
+                    == Some(&actor)
+            };
+            let fence_clear = || {
+                inner.deps.store.read(move |conn| {
+                    Ok(owner_snapshot(conn, session)?
+                        .is_none_or(|owner| !owner.has_execution_fence()))
+                })
+            };
+            let poll = async {
+                loop {
+                    if ready() && matches!(fence_clear().await, Ok(true)) {
+                        let mut st = inner.state.lock();
+                        if !cancel.is_cancelled() && ready() {
+                            st.mail_waits.remove(&session);
+                            let mail = st.mail.get(&session).and_then(|mail| mail.front()).cloned();
+                            let token = st.claim_mail(session, 1, true, Some(actor.clone()));
+                            inner.interest_changed(&st, session);
+                            drop(st);
+                            inner.launch_mail(session, mail.zip(token));
+                            return;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            };
+            let _ = cancel.run_until_cancelled(poll).await;
+        });
+    }
+
+    pub(super) fn end_mail_life(self: &Arc<Self>, id: SessionId, actor: &ActorLife) {
+        let mut st = self.state.lock();
+        if let Some((life, _)) = st.mail_waits.get(&id)
+            && life == actor
+        {
+            st.mail_waits.remove(&id);
+        }
+        let claim = st
+            .mail_claims
+            .get(&id)
+            .filter(|claim| claim.actor.as_ref() == Some(actor));
+        let unknown = claim.is_some_and(|claim| claim.may_send);
+        if let Some(claim) = claim {
+            let token = claim.token;
+            st.finish_mail(id, token, !unknown);
+        }
+        self.interest_changed(&st, id);
+        drop(st);
+        if unknown {
+            let inner = Arc::clone(self);
+            tokio::spawn(async move {
+                let notice = Notice {
+                    severity: Severity::Warning,
+                    code: "delivery_unknown".into(),
+                    message: "Queued mail delivery is unknown.".into(),
+                    limit: None,
+                    compaction: None,
+                };
+                let _ = inner.sessions.post_notice(id, notice).await;
+            });
+        }
     }
 
     async fn deliver_mail(self: &Arc<Self>, mail: Mail, worker: &mut MailWorker) {
@@ -1567,8 +1656,9 @@ impl Inner {
                 if let Some(check) = authority {
                     check().await?;
                 }
-                if !inner.state.lock().mail_claim_is_current(session, token) {
-                    return Err(ServiceError::conflict("mail claim expired").not_sent());
+                match inner.state.lock().mail_claims.get_mut(&session) {
+                    Some(claim) if claim.token == token => claim.may_send = true,
+                    _ => return Err(ServiceError::conflict("mail claim expired").not_sent()),
                 }
                 Ok(())
             })
@@ -1583,8 +1673,7 @@ impl Inner {
                 Provenance::Agent { from: mail.from },
                 Some(guard),
             )
-            .await
-            .map(|_| ());
+            .await;
         let retry = sent
             .as_ref()
             .is_err_and(|e| matches!(classify(e), Delivery::Later | Delivery::Retry));
@@ -1598,7 +1687,7 @@ impl Inner {
             .mail_exiting
             .pause_with(session, sent.as_ref().err().map(|error| error.code))
             .await;
-        if let Some(idle) = worker.finish(retry)
+        if let Some(idle) = worker.finish(retry, sent.is_ok())
             && (!retry || (idle && sent.as_ref().is_err_and(|error| error.not_sent)))
         {
             self.spawn_mail(session, idle);
@@ -1614,10 +1703,14 @@ struct MailWorker {
 }
 
 impl MailWorker {
-    fn finish(&mut self, keep: bool) -> Option<bool> {
+    fn finish(&mut self, keep: bool, sent: bool) -> Option<bool> {
         let token = self.token.take()?;
         let mut st = self.inner.state.lock();
+        let actor = st.mail_claims.get(&self.session)?.actor.clone()?;
         let idle = st.finish_mail(self.session, token, keep)?;
+        if sent {
+            st.mail_waits.insert(self.session, (actor, None));
+        }
         self.inner.interest_changed(&st, self.session);
         Some(idle)
     }
@@ -1625,7 +1718,7 @@ impl MailWorker {
 
 impl Drop for MailWorker {
     fn drop(&mut self) {
-        if let Some(idle) = self.finish(!self.may_send) {
+        if let Some(idle) = self.finish(!self.may_send, false) {
             if self.may_send {
                 tracing::warn!(session = %self.session, "queued mail delivery is unknown");
             }
@@ -1826,6 +1919,14 @@ impl TurnClaim for Claim {
     ) -> futures::future::BoxFuture<'claim, crate::error::ServiceResult<bool>> {
         use fleet_store::broker_delivery::{Acceptance, InputTarget, cutover};
 
+        // A cold carrier can keep its token across an unsent reopen.
+        if let Some(token) = self.mail_life
+            && let Some(claim) = self.inner.state.lock().mail_claims.get_mut(&self.session)
+            && claim.token == token
+            && claim.actor.is_none()
+        {
+            claim.actor = self.inner.sessions.mail_actor(self.session);
+        }
         if self.life.is_none() || self.inner.delivery.get().is_none() {
             return Box::pin(std::future::ready(Ok(false)));
         }

@@ -1302,6 +1302,10 @@ impl Registration {
     }
 
     fn unregister(&mut self) {
+        self.live.set_phase(Phase::Closing);
+        if let Some(hooks) = self.env.hooks() {
+            hooks.mail_actor_ended(self.live.id, &self.live.generation);
+        }
         let close = self.live.acp_close.lock();
         self.env.index.remove_live(&self.live);
         drop(close);
@@ -11264,6 +11268,9 @@ impl Actor {
         });
         let uncharged_delegate_fenced =
             self.owned_turn.is_some() && self.live.row.lock().parent.is_some();
+        if let Some(hooks) = self.env.hooks() {
+            hooks.mail_actor_ended(self.id, &self.live.generation);
+        }
         if owned.is_none()
             && (report_wait || charged.is_some() || uncharged_delegate_fenced)
             && !confirmed

@@ -702,6 +702,106 @@ async fn a_turn_after_shutdown_opens_no_mail_claim() {
 }
 
 #[tokio::test]
+async fn park_settles_the_open_mail_claim_before_reopen() {
+    let rig = Box::pin(mail_step("the mail rig opens", Rig::new())).await;
+    let root = mail_step("the recipient opens", rig.root()).await;
+    let inner = rig.inner();
+    let (taken, release) = inner.gates.mail_taken.arm(root);
+    queue_peer_mail(&rig, root, "parked head");
+    inner.spawn_mail(root, false);
+    mail_step("the head is claimed", taken).await.unwrap();
+    let sessions = &rig.kernel.sessions;
+    let (ended, teardown) = sessions.mail_exit_gate().arm(root);
+    let inspect = async {
+        ended.await.unwrap();
+        let free = inner.state.lock().mail_claim_token(root).is_none();
+        assert!(free, "park frees the mail claim before teardown");
+        teardown.send(()).unwrap();
+    };
+    let park = async { tokio::join!(sessions.park(root), inspect).0 };
+    let result = Box::pin(mail_step("the recipient parks", park)).await;
+    result.unwrap();
+    Box::pin(mail_step("the recipient reopens", rig.resume(root))).await;
+    let carrier = rig.person_writes(root, "carrier");
+    Box::pin(mail_step("the carrier turn ends", carrier)).await;
+    let texts = mail_step("the transcript is available", rig.user_texts(root)).await;
+    let restored = texts.concat().contains("parked head");
+    assert!(restored, "park restores the unsent head");
+    release.send(()).unwrap();
+    mail_step("the mail rig shuts down", rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
+async fn queued_mail_moves_after_a_sent_turn_ends_without_a_wake() {
+    Box::pin(mail_moves_without_wake(false)).await;
+}
+
+#[tokio::test]
+async fn a_stale_generation_leaves_the_mail_claim_unchanged() {
+    let rig = Box::pin(mail_step("the mail rig opens", Rig::new())).await;
+    let root = mail_step("the recipient opens", rig.root()).await;
+    let sessions = &rig.kernel.sessions;
+    let stale = sessions.mail_actor(root).unwrap();
+    let park = sessions.park(root);
+    Box::pin(mail_step("the recipient parks", park))
+        .await
+        .unwrap();
+    Box::pin(mail_step("the recipient reopens", rig.resume(root))).await;
+    let inner = rig.inner();
+    let (taken, _release) = inner.gates.mail_taken.arm(root);
+    queue_peer_mail(&rig, root, "current head");
+    inner.spawn_mail(root, false);
+    mail_step("the head is claimed", taken).await.unwrap();
+    let claim = || inner.state.lock().mail_claim_token(root);
+    let current = claim().expect("the replacement has a claim");
+    inner.end_mail_life(root, &stale);
+    let unchanged = claim() == Some(current);
+    assert!(
+        unchanged,
+        "the stale generation leaves the current claim unchanged"
+    );
+    mail_step("the mail rig shuts down", rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
+async fn the_mail_timer_starts_the_next_head_after_a_sent_turn() {
+    Box::pin(mail_moves_without_wake(true)).await;
+}
+
+async fn mail_moves_without_wake(skip_event: bool) {
+    let rig = Box::pin(mail_step("the mail rig opens", Rig::new())).await;
+    let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    *rig.probe.dispatch.lock() = Some(dispatch);
+    mail_step("cutover starts", enable_cutover(&rig)).await;
+    let root = rig.root_with("fake:chunks=1,steer=1,dispatch_gate=1");
+    let root = mail_step("the recipient opens", root).await;
+    let inner = rig.inner();
+    queue_peer_mail(&rig, root, "!wait");
+    inner.spawn_mail(root, false);
+    let first = retry_dispatch(&mut attempts).await;
+    queue_peer_mail(&rig, root, "next head");
+    first.reply.send(Ok(())).unwrap();
+    wait_for("the first head is consumed", || async {
+        let state = inner.state.lock();
+        (state.mail.get(&root)?.front()?.text == "next head").then_some(())
+    })
+    .await;
+    let check = if skip_event {
+        inner.gates.skip_mail_turn_end.arm(root);
+        "the timer starts the next head"
+    } else {
+        inner.gates.skip_mail_end_wake.arm(root);
+        "the next head dispatches"
+    };
+    let end = rig.end_person_send_turn(root, first.turn);
+    Box::pin(mail_step("the sent turn ends", end)).await;
+    let next = tokio::time::timeout(Duration::from_secs(10), attempts.recv()).await;
+    assert!(matches!(next, Ok(Some(_))), "{check}");
+    next.unwrap().unwrap().reply.send(Ok(())).unwrap();
+    mail_step("the mail rig shuts down", rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
 async fn cutover_restart_clears_only_the_provider_turn_with_cessation_proof() {
     use fleet_core::event::{EventKind, Provenance};
     use fleet_store::broker_delivery::{DispatchTransport, TransportProcess, owner_snapshot};

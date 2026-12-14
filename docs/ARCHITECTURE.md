@@ -9274,6 +9274,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     refused with a retryable `capacity_exceeded`. That bound and the tree's
     `max_tree_queue` stay refusal points on purpose: they bound the memory a
     flood of accepted work can hold, which waiting longer cannot.
+
+    After a send of queued mail succeeds, a waiting message arms one timer for
+    that actor life. It checks, 250 ms apart, that the actor is idle and the
+    store holds no execution fence, then makes one start attempt and ends. It
+    also ends when the actor life ends, the queue is taken or the daemon stops.
   - *Notices* are batched `Limits.notice_quiet` (750 ms) after the latest,
     `notice_cap` (2.5 s) after the first. Idle parent: a turn with
     `Provenance::DelegateNotice{child}`; busy: normally delivered when its turn ends,
