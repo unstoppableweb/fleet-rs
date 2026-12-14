@@ -332,6 +332,7 @@ impl Actor {
         conditions: InputConditions,
         dispatch: &Dispatch,
         retry_cancel: Option<tokio_util::sync::CancellationToken>,
+        mail_current: Option<impl Fn() -> bool + Send + Sync + 'static>,
     ) -> Result<(), StartFailed> {
         #[cfg(test)]
         self.env.before_owned_input_commit.pause(self.id).await;
@@ -357,6 +358,7 @@ impl Actor {
             conditions,
             move || {
                 !shutdown.is_cancelled()
+                    && mail_current.as_ref().is_none_or(|current| current())
                     && cancel.as_ref().is_none_or(|token| !token.is_cancelled())
                     && retry_cancel
                         .as_ref()

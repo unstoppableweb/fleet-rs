@@ -118,6 +118,7 @@ mod error;
 mod host;
 mod legacy_recovery;
 mod notice;
+pub(crate) use notice::MailWorker;
 mod persist;
 mod person_send;
 pub(crate) use person_send::PersonSendResponse;
@@ -272,6 +273,7 @@ pub(crate) struct Gates {
     /// Signals when the broker spawns a peer-mail worker.
     pub(crate) mail_spawned: crate::test_gate::Gate,
     pub(crate) mail_taken: crate::test_gate::Gate,
+    pub(crate) mail_admitted: crate::test_gate::Gate,
     pub(crate) mail_exiting: crate::test_gate::Gate<Option<fleet_protocol::error::ErrorCode>>,
     pub(crate) mail_finished: crate::test_gate::Gate,
     pub(crate) skip_mail_end_wake: crate::test_gate::FailOnce,

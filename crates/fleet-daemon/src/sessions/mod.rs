@@ -864,7 +864,7 @@ impl SessionManager {
         provenance: Provenance,
         guard: Option<crate::reach::SendGuard>,
     ) -> ServiceResult<TurnId> {
-        self.send_turn_with_dispatch_fence(ctx, id, input, provenance, guard, None, false)
+        self.send_turn_with_dispatch_fence(ctx, id, input, provenance, guard, None, false, None)
             .await
     }
 
@@ -878,6 +878,7 @@ impl SessionManager {
         guard: Option<crate::reach::SendGuard>,
         dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
         explicit: bool,
+        mail_worker: Option<std::sync::Weak<crate::broker::MailWorker>>,
     ) -> ServiceResult<TurnId> {
         let origin = OpenOrigin::from_turn(&ctx.caller, &provenance);
         self.env
@@ -890,6 +891,7 @@ impl SessionManager {
                 ops::TurnPlan {
                     guard,
                     dispatch_fence,
+                    mail_worker,
                     explicit,
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),
                     ..ops::TurnPlan::default()
@@ -1030,6 +1032,7 @@ impl SessionManager {
                     guard,
                     dispatch_fence: None,
                     usage_stop,
+                    mail_worker: None,
                     riders: Vec::new(),
                     delivery: None,
                     restart_continuation: None,

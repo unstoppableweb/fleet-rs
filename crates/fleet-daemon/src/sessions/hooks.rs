@@ -118,6 +118,10 @@ pub struct SessionEnd {
 /// Input held back for a session, claimed by [`SessionHooks::prepare_turn`]
 /// until the turn it was prepended to is known to have started or not.
 pub trait TurnClaim: Send {
+    fn mark_mail_submitted(&self, _actor: &super::ActorLife) -> bool {
+        true
+    }
+
     /// The exact slot owned by a broker wake, if this claim supplies it.
     fn reservation(&self) -> Option<crate::broker::ResumeAttempt> {
         None

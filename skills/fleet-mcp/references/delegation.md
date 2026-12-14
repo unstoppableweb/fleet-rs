@@ -236,6 +236,9 @@ The turn your message starts on a top-level session carries your message (with a
 agents' messages queued for it), but none of the delegate reports held for that session:
 they wait for its person's next turn. While a queued message is being sent to the session,
 a turn takes no other queued messages; with none being sent, it takes them all.
+After a queued mail send succeeds, a waiting message can start on a timer with no turn-end wake.
+The timer waits until the same actor is idle and the execution fence is clear, then tries once.
+An open claim of unknown delivery ends at actor exit; its recipient can get `delivery_unknown`.
 
 `fleet_sessions` (session version): `scope` (`project` default, `tree`, `children`),
 `title_contains`, `interrupted` (optional; `true` lists only sessions interrupted by a daemon

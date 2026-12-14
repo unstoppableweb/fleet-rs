@@ -1615,6 +1615,7 @@ impl Inner {
                         Some(guard),
                         dispatch_fence,
                         false,
+                        None,
                     )
                     .await
                     .map(|_| ())

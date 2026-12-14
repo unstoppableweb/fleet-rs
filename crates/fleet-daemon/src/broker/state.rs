@@ -1981,6 +1981,7 @@ impl State {
         if count == 0 {
             return None;
         }
+        self.mail_waits.remove(&to);
         let token = self.new_life();
         self.mail_claims.insert(
             to,
@@ -1989,7 +1990,7 @@ impl State {
                 count,
                 idle_pending: false,
                 actor,
-                may_send: limit != 1,
+                may_send: false,
             },
         );
         Some(token)
@@ -2001,12 +2002,28 @@ impl State {
             .is_some_and(|claim| claim.token == token)
     }
 
+    pub(super) fn mark_mail_submitted(
+        &mut self,
+        to: SessionId,
+        token: Life,
+        actor: &ActorLife,
+    ) -> bool {
+        self.mail_claims.get_mut(&to).is_some_and(|claim| {
+            if claim.token != token || claim.actor.as_ref() != Some(actor) {
+                return false;
+            }
+            claim.may_send = true;
+            true
+        })
+    }
+
     /// Returns the pending idle notice for the claim that settled.
     pub(super) fn finish_mail(&mut self, to: SessionId, token: Life, keep: bool) -> Option<bool> {
         if !self.mail_claim_is_current(to, token) {
             return None;
         }
         let claim = self.mail_claims.remove(&to)?;
+        self.mail_waits.remove(&to);
         if !keep {
             for _ in 0..claim.count {
                 self.pop_mail(to);
