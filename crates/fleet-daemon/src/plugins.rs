@@ -2315,7 +2315,7 @@ fn real_file(base: &Path, rel: &str) -> bool {
 }
 
 /// Largest `marketplace.json` read.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const MAX_MARKETPLACE_BYTES: u64 = 1024 * 1024;
 
 /// The text of `dir/.claude-plugin/marketplace.json`, read through real
@@ -2331,12 +2331,25 @@ fn marketplace_json(dir: &Path) -> Option<String> {
     read_marketplace_json(fd.into())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn marketplace_json(dir: &Path) -> Option<String> {
+    let folder = real_subdir(dir, Path::new(".claude-plugin")).ok()?;
+    let path = std::path::absolute(folder.join("marketplace.json")).ok()?;
+    let file = fleet_core::win_fs::open_file_walk_no_follow(
+        &path,
+        fleet_core::win_fs::FILE_GENERIC_READ,
+        fleet_core::win_fs::SHARE_ALL,
+    )
+    .ok()?;
+    read_marketplace_json(file)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn marketplace_json(_dir: &Path) -> Option<String> {
     None
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn read_marketplace_json(file: std::fs::File) -> Option<String> {
     use std::io::Read as _;
     if !file.metadata().ok()?.is_file() {
@@ -2610,5 +2623,32 @@ mod tests {
             Some(r#"{"plugins":[]}"#)
         );
         assert!(read_marketplace_json(opened_fifo.into()).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_marketplace_json_reads_regular_file_and_enforces_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let meta = tmp.path().join(".claude-plugin");
+        std::fs::create_dir(&meta).unwrap();
+        std::fs::create_dir(tmp.path().join("good")).unwrap();
+        let json_path = meta.join("marketplace.json");
+        std::fs::write(&json_path, r#"{"plugins":[{"source":"./good"}]}"#).unwrap();
+        assert_eq!(
+            marketplace_json(tmp.path()).as_deref(),
+            Some(r#"{"plugins":[{"source":"./good"}]}"#)
+        );
+        assert_eq!(
+            marketplace_candidates(tmp.path()),
+            vec![tmp.path().join("good")]
+        );
+        let mut big = String::from(r#"{"plugins":[],"pad":""#);
+        big.push_str(&" ".repeat(usize::try_from(MAX_MARKETPLACE_BYTES).unwrap()));
+        big.push_str("\"}");
+        std::fs::write(&json_path, big).unwrap();
+        assert!(marketplace_json(tmp.path()).is_none());
+        std::fs::remove_file(&json_path).unwrap();
+        std::fs::create_dir(&json_path).unwrap();
+        assert!(marketplace_json(tmp.path()).is_none());
     }
 }

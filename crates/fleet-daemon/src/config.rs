@@ -152,7 +152,8 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     }
     #[cfg(windows)]
     {
-        fleet_core::win_ipc_acl::ensure_private_dir(dir)
+        let abs = std::path::absolute(dir)?;
+        crate::win_fs::create_private_dir(&abs).map(|_| ())
     }
     #[cfg(not(any(unix, windows)))]
     {

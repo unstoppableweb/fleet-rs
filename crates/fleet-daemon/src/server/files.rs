@@ -4,13 +4,13 @@
 //! Everything here is startup/shutdown-only, so it uses plain `std::fs` (a
 //! handful of tiny syscalls) rather than bouncing through `spawn_blocking`.
 
-use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
 use std::io::{self, Write as _};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-#[cfg(windows)]
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rand::RngExt as _;
@@ -45,7 +45,9 @@ pub(super) fn ensure_run_dir(dir: &Path) -> Result<(), ServerError> {
 /// Creates `dir` (and parents) with a protected owner-only DACL on Windows.
 #[cfg(windows)]
 pub(super) fn ensure_run_dir(dir: &Path) -> Result<(), ServerError> {
-    fleet_core::win_ipc_acl::ensure_private_dir(dir)
+    std::path::absolute(dir)
+        .and_then(|abs| crate::win_fs::create_private_dir(&abs))
+        .map(|_| ())
         .map_err(|source| ServerError::io("prepare run dir", dir, source))
 }
 
@@ -171,31 +173,43 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), S
 
 #[cfg(windows)]
 pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ServerError> {
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(
-        ".{}.{}.tmp",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let tmp = PathBuf::from(tmp);
-    let _ = fs::remove_file(&tmp);
-    #[expect(clippy::verbose_bit_mask, reason = "octal permission mask is clearer")]
-    let res = (|| {
-        let mut f = if (mode & 0o077) == 0 {
-            fleet_core::win_ipc_acl::create_private_file_new(&tmp)?
-        } else {
-            OpenOptions::new().write(true).create_new(true).open(&tmp)?
-        };
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        super::win_pipe::atomic_replace_file(&tmp, path)
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
+    let err = |source| ServerError::io("write file", path, source);
+    if (mode & 0o077) != 0 {
+        return Err(err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "non-private file mode refused",
+        )));
     }
-    res.map_err(|source| ServerError::io("write file", path, source))
+    let raw = path.as_os_str().as_encoded_bytes();
+    let bad_tail = [b"\\".as_slice(), b"/", b"\\.", b"/.", b"\\..", b"/.."]
+        .into_iter()
+        .any(|s| raw.ends_with(s))
+        || matches!(raw, b"." | b"..");
+    let bad_comp = path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+        || matches!(
+            path.components().next_back(),
+            Some(std::path::Component::CurDir)
+        );
+    if bad_tail || bad_comp {
+        return Err(err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid file path component",
+        )));
+    }
+    let abs = std::path::absolute(path).map_err(err)?;
+    let (Some(parent), Some(leaf)) = (abs.parent(), abs.file_name()) else {
+        return Err(err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path has no parent or leaf",
+        )));
+    };
+    let parent_dir = crate::win_fs::open_existing_private_dir(parent).map_err(err)?;
+    let mut staged = crate::win_fs::StagedPrivateFile::create_temp_in(&parent_dir).map_err(err)?;
+    staged.write_all(bytes).map_err(err)?;
+    staged.sync_all().map_err(err)?;
+    staged.publish_into(&parent_dir, leaf, true).map_err(err)
 }
 
 /// A fresh 256-bit token as 64 lowercase hex characters.
@@ -258,12 +272,52 @@ mod tests {
         drop(first);
         assert!(!marker.exists());
         drop(InstanceLock::acquire(&paths).await.expect("reacquire"));
-        let path = dir.path().join("daemon.json");
+        let path = &paths.discovery;
         for b in [&b"first"[..], &b"second"[..]] {
-            write_atomic(&path, b, 0o600).expect("write");
-            assert_eq!(fs::read(&path).expect("read"), b);
+            write_atomic(path, b, 0o600).expect("write");
+            assert_eq!(fs::read(path).expect("read"), b);
         }
         #[cfg(windows)]
-        fleet_core::win_ipc_acl::verify_private_handle(&File::open(&path).unwrap(), false).unwrap();
+        {
+            crate::win_fs::verify_private_handle(&File::open(path).unwrap(), false, true).unwrap();
+            assert!(write_atomic(path, b"bad", 0o644).is_err());
+            assert!(write_atomic(&dir.path().join("daemon.json"), b"bad", 0o600).is_err());
+            assert!(
+                write_atomic(&paths.run_dir.join("sub\\..\\daemon.json"), b"bad", 0o600).is_err()
+            );
+            assert!(write_atomic(&paths.run_dir.join("."), b"bad", 0o600).is_err());
+            assert!(
+                write_atomic(Path::new(&format!("{}\\", path.display())), b"bad", 0o600).is_err()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn startup_sweeps_staging_leftovers_only_after_lock() {
+        let dir = crate::test_tempdir::tempdir().expect("tempdir");
+        let paths = Paths::new(dir.path());
+        let first = InstanceLock::acquire(&paths).await.expect("first lock");
+
+        // While the first daemon holds the lock, a competing acquire must fail and leave staged files alone.
+        let stage_f = paths.run_dir.join(".fleet-stage-live");
+        let move_d = paths.run_dir.join(".fleet-move-live");
+        let keep_f = paths.run_dir.join("keep.txt");
+        fs::write(&stage_f, b"in-flight").unwrap();
+        fs::create_dir(&move_d).unwrap();
+        fs::write(move_d.join("child"), b"x").unwrap();
+        fs::write(&keep_f, b"keep").unwrap();
+
+        let second = InstanceLock::acquire(&paths).await.expect_err("second");
+        assert!(matches!(second, ServerError::AlreadyRunning { .. }));
+        assert!(stage_f.exists() && move_d.exists() && keep_f.exists());
+
+        // After the first daemon releases the lock, the next startup acquires and sweeps leftovers.
+        drop(first);
+        let third = InstanceLock::acquire(&paths).await.expect("third lock");
+        assert!(!stage_f.exists());
+        assert!(!move_d.exists());
+        assert_eq!(fs::read(&keep_f).unwrap(), b"keep");
+        drop(third);
     }
 }

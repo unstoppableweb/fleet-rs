@@ -4,7 +4,7 @@
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::File;
 use std::io::{self, ErrorKind};
-use std::mem::{MaybeUninit, offset_of, size_of};
+use std::mem::{MaybeUninit, align_of, offset_of, size_of};
 use std::os::windows::ffi::OsStringExt as _;
 use std::os::windows::io::{
     AsHandle as _, AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle,
@@ -13,13 +13,14 @@ use std::path::Path;
 use std::ptr::{self, null_mut};
 
 use fleet_core::win_fs::{
-    ChainedError, ChildDisposition, ChildKind, DELETE, DIR_READ_ACCESS, FILE_GENERIC_READ,
-    FILE_READ_ATTRIBUTES, FileIdentity, READ_CONTROL, SHARE_ALL, SHARE_NO_DELETE, SYNCHRONIZE,
-    StableFileId, delete_handle, delete_handle_on_error, file_identity,
-    open_child_metadata_allow_reparse, open_child_no_follow, open_child_no_follow_raw,
-    open_child_no_follow_sd, open_child_no_follow_sd_async, open_dir_walk_pinned_no_follow,
-    open_parent_and_leaf_no_follow, rename_handle_to, reopen_dir_handle_no_follow,
-    retry_sharing_with, walk_existing_prefix_pinned_no_follow_with,
+    ChainedError, ChildDisposition, ChildKind, DELETE, DIR_READ_ACCESS, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+    FileIdentity, READ_CONTROL, SHARE_ALL, SHARE_NO_DELETE, SYNCHRONIZE, StableFileId,
+    delete_handle, delete_handle_on_error, file_identity, open_child_metadata_allow_reparse,
+    open_child_no_follow, open_child_no_follow_raw, open_child_no_follow_sd,
+    open_child_no_follow_sd_async, open_dir_walk_pinned_no_follow, open_parent_and_leaf_no_follow,
+    rename_handle_to, reopen_dir_handle_no_follow, retry_sharing_with,
+    walk_existing_prefix_pinned_no_follow_with,
 };
 use fleet_core::win_ipc_acl::OwnerOnlySd;
 use windows_sys::Win32::Foundation as wf;
@@ -658,6 +659,19 @@ pub fn create_private_dir(path: &Path) -> io::Result<File> {
     create_private_dir_with(path, create_private_child_dir)
 }
 
+/// Creates a private leaf directory without creating missing parents or tightening an existing
+/// directory; if the leaf already exists, verifies strict privacy without mutating its DACL.
+pub(crate) fn create_private_dir_no_tighten(path: &Path) -> io::Result<File> {
+    let (pinned, tail) = walk_existing_prefix_pinned_no_follow_with(path, notify_retry)?;
+    let [leaf] = tail.as_slice() else {
+        return Err(io::Error::from(ErrorKind::NotFound));
+    };
+    let parent = pinned.last().ok_or_else(|| io::Error::other("no parent"))?;
+    create_private_child_dir_checked(parent, leaf, false, |d| {
+        verify_private_handle(d, true, true)
+    })
+}
+
 fn create_private_file_new_in_checked(
     dir: &File,
     name: &OsStr,
@@ -1112,12 +1126,15 @@ fn verify_ow_locked_handle(file: &File, is_dir: bool, expected_mask: u32) -> io:
     verify_ow_locked_security(file, expected_mask)
 }
 
-fn reject_reserved_prefix(name: &OsStr) -> io::Result<()> {
+pub(crate) fn is_reserved_prefix(name: &OsStr) -> bool {
     let b = name.as_encoded_bytes();
-    let hit = [b".fleet-stage-".as_slice(), b".fleet-move-"]
+    [b".fleet-stage-".as_slice(), b".fleet-move-"]
         .into_iter()
-        .any(|p| b.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p)));
-    (!hit)
+        .any(|p| b.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p)))
+}
+
+fn reject_reserved_prefix(name: &OsStr) -> io::Result<()> {
+    (!is_reserved_prefix(name))
         .then_some(())
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "reserved prefix"))
 }
@@ -1751,6 +1768,135 @@ pub fn unlink_child_verified(
         ));
     }
     delete_handle(&h)
+}
+
+/// Enumerates direct child `(name, file_attributes)` entries handle-relative from an open
+/// directory handle via an isolated reopened scan handle, excluding `.` and `..`.
+pub(crate) fn enumerate_dir_children(dir: &File) -> io::Result<Vec<(OsString, u32)>> {
+    let scan = reopen_dir_handle_no_follow(
+        dir,
+        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        SHARE_ALL,
+    )?;
+    let (head, entry_min, align) = (
+        offset_of!(wfs::FILE_FULL_DIR_INFO, FileName),
+        size_of::<wfs::FILE_FULL_DIR_INFO>(),
+        align_of::<wfs::FILE_FULL_DIR_INFO>().max(8),
+    );
+    let (h, mut buf, mut class, mut out) = (
+        scan.as_raw_handle().cast(),
+        vec![0u64; 1024],
+        wfs::FileFullDirectoryRestartInfo,
+        Vec::new(),
+    );
+    loop {
+        let bytes = buf.len() * size_of::<u64>();
+        let cap = u32::try_from(bytes).unwrap_or(u32::MAX);
+        // SAFETY: `scan` is valid; `buf` is 8-byte aligned and writable for `cap` bytes.
+        if unsafe { wfs::GetFileInformationByHandleEx(h, class, buf.as_mut_ptr().cast(), cap) } == 0
+        {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error().map(i32::cast_unsigned) {
+                Some(wf::ERROR_NO_MORE_FILES | wf::ERROR_FILE_NOT_FOUND) => return Ok(out),
+                Some(wf::ERROR_MORE_DATA | wf::ERROR_INSUFFICIENT_BUFFER) if buf.len() < 65_536 => {
+                    buf.resize(buf.len().saturating_mul(2), 0);
+                    continue;
+                }
+                _ => return Err(err),
+            }
+        }
+        class = wfs::FileFullDirectoryInfo;
+        let mut off = 0usize;
+        loop {
+            if off.saturating_add(entry_min) > bytes || !off.is_multiple_of(align) {
+                return Err(io::Error::other("invalid directory entry alignment"));
+            }
+            // SAFETY: `off` is 8-byte aligned (>= `FILE_FULL_DIR_INFO`) and `off + size_of <= bytes`.
+            let (next, attrs, nlen) = unsafe {
+                let e = &*buf.as_ptr().add(off / 8).cast::<wfs::FILE_FULL_DIR_INFO>();
+                (
+                    usize::try_from(e.NextEntryOffset).unwrap_or(usize::MAX),
+                    e.FileAttributes,
+                    usize::try_from(e.FileNameLength).unwrap_or(usize::MAX),
+                )
+            };
+            let start = off.saturating_add(head);
+            if nlen == 0 || ((nlen | start) & 1) != 0 || start.saturating_add(nlen) > bytes {
+                return Err(io::Error::other("invalid directory entry name"));
+            }
+            // SAFETY: `start` is 2-byte aligned and `start + nlen <= bytes`.
+            let wide = unsafe {
+                std::slice::from_raw_parts(buf.as_ptr().cast::<u16>().add(start / 2), nlen / 2)
+            };
+            if wide != [u16::from(b'.')] && wide != [u16::from(b'.'), u16::from(b'.')] {
+                out.push((OsString::from_wide(wide), attrs));
+            }
+            if next == 0 {
+                break;
+            }
+            let next_off = off
+                .checked_add(next)
+                .filter(|&n| n > off && n < bytes)
+                .ok_or_else(|| io::Error::other("invalid directory entry offset"))?;
+            off = next_off;
+        }
+    }
+}
+
+fn sweep_entry_recursive(parent: &File, name: &OsStr, attrs: u32, depth: usize) -> io::Result<()> {
+    if depth > 32 {
+        return Err(denied("staging leftover nesting exceeds limit"));
+    }
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(denied("reparse point in staging leftover"));
+    }
+    let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    let acc =
+        if is_dir { FILE_LIST_DIRECTORY } else { 0 } | DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    let kind = if is_dir {
+        ChildKind::Directory
+    } else {
+        ChildKind::File
+    };
+    let h = match open_child_no_follow(
+        parent,
+        name,
+        acc,
+        SHARE_NO_DELETE,
+        ChildDisposition::OpenExisting,
+        kind,
+    ) {
+        Ok(h) => h,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if is_dir {
+        for (child, child_attrs) in enumerate_dir_children(&h)? {
+            sweep_entry_recursive(&h, &child, child_attrs, depth + 1)?;
+        }
+    }
+    delete_handle(&h)
+}
+
+/// Sweeps `.fleet-stage-*` and `.fleet-move-*` leftovers inside an open strict private directory.
+pub(crate) fn sweep_private_staging_leftovers_in(dir: &File) -> io::Result<()> {
+    verify_private_handle(dir, true, true)?;
+    for (name, attrs) in enumerate_dir_children(dir)? {
+        if is_reserved_prefix(&name) {
+            sweep_entry_recursive(dir, &name, attrs, 0)?;
+        }
+    }
+    Ok(())
+}
+
+/// Sweeps `.fleet-stage-*` and `.fleet-move-*` leftovers in strict private directory `dir_path`.
+/// Returns `Ok(())` if `dir_path` does not exist; fails closed on non-private dirs or reparse points.
+pub(crate) fn sweep_private_staging_leftovers(dir_path: &Path) -> io::Result<()> {
+    match open_existing_private_dir(dir_path) {
+        Ok(dir) => sweep_private_staging_leftovers_in(&dir),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]
@@ -4098,7 +4244,8 @@ mod tests {
                 && rd("swap_after.bin") == b"swapped"
         );
         // Target handle stays open through post-restore verification and closes before rename;
-        // marking delete-pending before the recheck fails closed at recheck with OS error 5.
+        // both pin tests (`pin_del.bin`, `pin_keep.bin`) assume no other handle is open on the target.
+        // Marking delete-pending before the recheck fails closed at recheck with OS error 5.
         let mark_del_pending = |name: &OsStr| -> io::Result<()> {
             let del_h = open_child_no_follow(
                 &dh,
@@ -4133,6 +4280,8 @@ mod tests {
                 && !pdir.join("stg_pin_del.bin").exists()
                 && !dst_p.join("pin_del.bin").exists()
         );
+        // `after_restore` runs right after `apply_protected_dacl` sets the owner-only `FA` DACL,
+        // before `verify_private_handle` and `drop(pinned_target)`.
         wr_d("pin_keep.bin", b"orig-pin").unwrap();
         let mut saw_pin_pending = false;
         mk_s("stg_pin.bin", b"new-pin")
@@ -4187,5 +4336,165 @@ mod tests {
             handle_leaf_name(&deep_f).unwrap() == os("DeepLeaf.txt")
                 && handle_leaf_name(&vol_root).is_err()
         );
+    }
+
+    #[test]
+    fn sweep_private_staging_leftovers_cleans_and_refuses_unsafe_entries() {
+        use std::os::windows::ffi::OsStrExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let keep_out = outside.path().join("precious.txt");
+        std::fs::write(&keep_out, b"do-not-delete").unwrap();
+
+        // Missing directory is a clean no-op; plain non-private directory fails closed.
+        sweep_private_staging_leftovers(&root.path().join("missing")).unwrap();
+        assert_eq!(
+            sweep_private_staging_leftovers(root.path())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+
+        let pdir = root.path().join("priv");
+        let ph = create_private_dir(&pdir).unwrap();
+        std::fs::write(pdir.join("live.bin"), b"live").unwrap();
+        std::fs::write(pdir.join(".staged.lock"), b"lock").unwrap();
+        std::fs::create_dir(pdir.join("live_sub")).unwrap();
+        std::fs::write(pdir.join("live_sub/a.txt"), b"ok").unwrap();
+
+        // Leftover `.fleet-stage-*` (including OW-locked) and `.fleet-move-*` files & nested dirs.
+        std::fs::write(pdir.join(".fleet-stage-1"), b"s1").unwrap();
+        std::fs::write(pdir.join(".FLEET-STAGE-UPPER"), b"s2").unwrap();
+        std::fs::write(pdir.join(".fleet-move-file"), b"m1").unwrap();
+        let ow = OwnerOnlySd::from_dacl_body("(A;;FR;;;OW)").unwrap();
+        let stage_locked = pdir.join(".fleet-stage-locked");
+        std::fs::write(&stage_locked, b"locked-file").unwrap();
+        let ow_f = open_child_no_follow(
+            &ph,
+            OsStr::new(".fleet-stage-locked"),
+            wfs::WRITE_DAC | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            SHARE_ALL,
+            ChildDisposition::OpenExisting,
+            ChildKind::File,
+        )
+        .unwrap();
+        apply_protected_dacl(ow_f.as_handle(), ow.raw_descriptor()).unwrap();
+        drop(ow_f);
+
+        let mv_dir = pdir.join(".fleet-move-dir");
+        std::fs::create_dir_all(mv_dir.join("nested/inner")).unwrap();
+        std::fs::write(mv_dir.join("nested/inner/leaf.bin"), b"leaf").unwrap();
+        let ow_d = open_child_no_follow(
+            &ph,
+            OsStr::new(".fleet-move-dir"),
+            wfs::WRITE_DAC | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            SHARE_ALL,
+            ChildDisposition::OpenExisting,
+            ChildKind::Directory,
+        )
+        .unwrap();
+        apply_protected_dacl(ow_d.as_handle(), ow.raw_descriptor()).unwrap();
+        drop(ow_d);
+
+        sweep_private_staging_leftovers(&pdir).unwrap();
+        assert!(!pdir.join(".fleet-stage-1").exists());
+        assert!(!pdir.join(".FLEET-STAGE-UPPER").exists());
+        assert!(!stage_locked.exists());
+        assert!(!pdir.join(".fleet-move-file").exists());
+        assert!(!mv_dir.exists());
+        assert_eq!(std::fs::read(pdir.join("live.bin")).unwrap(), b"live");
+        assert_eq!(std::fs::read(pdir.join(".staged.lock")).unwrap(), b"lock");
+        assert_eq!(std::fs::read(pdir.join("live_sub/a.txt")).unwrap(), b"ok");
+
+        let make_junction = |junc: &Path, target: &Path| {
+            std::fs::create_dir(junc).unwrap();
+            let pr = target.canonicalize().unwrap();
+            let pr = fleet_core::win_fs::strip_verbatim(&pr.to_string_lossy());
+            let sw: Vec<u16> = OsStr::new(&format!(r"\??\{pr}")).encode_wide().collect();
+            let pw: Vec<u16> = OsStr::new(&pr).encode_wide().collect();
+            let (sb, pb) = (
+                u16::try_from(sw.len() * 2).unwrap(),
+                u16::try_from(pw.len() * 2).unwrap(),
+            );
+            let mut rb = 0xA000_0003u32.to_le_bytes().to_vec();
+            for w in [8 + sb + 2 + pb + 2, 0, 0, sb, sb + 2, pb] {
+                rb.extend_from_slice(&w.to_le_bytes());
+            }
+            for u in sw.into_iter().chain(Some(0)).chain(pw).chain(Some(0)) {
+                rb.extend_from_slice(&u.to_le_bytes());
+            }
+            let jw = encode_wide_nul(junc.as_os_str()).unwrap();
+            let mut ret = 0u32;
+            // SAFETY: `jw` is NUL-terminated UTF-16 and `rb` is a valid NTFS mount-point reparse buffer.
+            unsafe {
+                let raw = wfs::CreateFileW(
+                    jw.as_ptr(),
+                    wf::GENERIC_WRITE,
+                    SHARE_ALL,
+                    null_mut(),
+                    3,
+                    0x0220_0000,
+                    null_mut(),
+                );
+                assert_ne!(raw, wf::INVALID_HANDLE_VALUE);
+                let h = OwnedHandle::from_raw_handle(raw.cast());
+                let ok = DeviceIoControl(
+                    h.as_raw_handle().cast(),
+                    0x0009_00A4,
+                    rb.as_ptr().cast(),
+                    u32::try_from(rb.len()).unwrap(),
+                    null_mut(),
+                    0,
+                    &raw mut ret,
+                    null_mut(),
+                );
+                assert_ne!(ok, 0);
+            }
+        };
+
+        // Top-level leftover junction is refused without touching target.
+        let top_junc = pdir.join(".fleet-move-junc");
+        make_junction(&top_junc, outside.path());
+        assert_eq!(
+            sweep_private_staging_leftovers(&pdir).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(std::fs::read(&keep_out).unwrap(), b"do-not-delete");
+        std::fs::remove_dir(&top_junc).unwrap();
+
+        // Junction nested inside a leftover dir is refused without touching target.
+        let nested_dir = pdir.join(".fleet-move-nested");
+        std::fs::create_dir(&nested_dir).unwrap();
+        let inner_junc = nested_dir.join("inner-junc");
+        make_junction(&inner_junc, outside.path());
+        assert_eq!(
+            sweep_private_staging_leftovers(&pdir).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(std::fs::read(&keep_out).unwrap(), b"do-not-delete");
+        std::fs::remove_dir(&inner_junc).unwrap();
+        sweep_private_staging_leftovers(&pdir).unwrap();
+        assert!(!nested_dir.exists());
+
+        // `create_private_dir_no_tighten` creates a private leaf, refuses missing parents,
+        // accepts an existing private dir, and fails closed without mutating an insecure dir.
+        let nt_new = root.path().join("nt_new");
+        let _ = create_private_dir_no_tighten(&nt_new).unwrap();
+        let _ = create_private_dir_no_tighten(&nt_new).unwrap();
+        assert_eq!(
+            create_private_dir_no_tighten(&root.path().join("no_parent/leaf"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        let nt_bad = root.path().join("nt_bad");
+        std::fs::create_dir(&nt_bad).unwrap();
+        let bad_h = open_dir_walk_no_follow(&nt_bad).unwrap();
+        let before_sd = sd_snapshot(&bad_h);
+        assert_eq!(
+            create_private_dir_no_tighten(&nt_bad).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(sd_snapshot(&bad_h), before_sd);
     }
 }

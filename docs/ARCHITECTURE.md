@@ -4158,22 +4158,25 @@ that harness is gone or at its usage limit and costs no model call.
   `SHARE_NO_DELETE` for dirs), verify staging and `dst` handles and re-verify
   `dst` after publish rename, and on post-stage failure verify `src_parent`,
   rename `src` back under its original name, re-verify `src_parent`, and
-  restore the original DACL. Move rollback queries the source leaf name via
-  `FileNormalizedNameInfo` and falls back to `FileNameInfo` on Win32 errors
-  `1` (`ERROR_INVALID_FUNCTION`), `50` (`ERROR_NOT_SUPPORTED`), or `87`
-  (`ERROR_INVALID_PARAMETER`) on filesystem or filter drivers (such as SMB or
-  non-NTFS volumes) that do not implement `FileNormalizedNameInfo`;
-  `FileNameInfo` returns the opened name spelling (which can be an 8.3 alias);
-  `handle_leaf_name` checks single-component syntax (non-empty, not `.` or
-  `..`, and no NUL, `/`, or `:`), and rollback renames `src` handle-relative
-  to `src_parent`. On incomplete move rollback, the entry stays at
-  `.fleet-move-*`, the destination name, or its original name with the
-  owner-read descriptor; the error reports the leaf name and `StableFileId`
-  when available, or `id=unavailable` when identity lookup fails or has not
-  run.
-  Callers reopen without following links and verify again after a move. No
-  daemon code calls `StagedPrivateFile` or private move helpers: the daemon
-  private writer and the token write do not use them.
+  restore the original DACL. Before staging, a private move queries the source
+  leaf name for rollback via `FileNormalizedNameInfo` and falls back to
+  `FileNameInfo` on Win32 errors `1` (`ERROR_INVALID_FUNCTION`), `50`
+  (`ERROR_NOT_SUPPORTED`), or `87` (`ERROR_INVALID_PARAMETER`) on filesystem or
+  filter drivers (such as SMB or non-NTFS volumes) that do not implement
+  `FileNormalizedNameInfo`; `FileNameInfo` may return a non-normalized
+  spelling, including an 8.3 alias; `handle_leaf_name` checks single-component
+  syntax (non-empty, not `.` or `..`, and no NUL, `/`, or `:`), and rollback
+  renames `src` handle-relative to `src_parent`. On incomplete move rollback,
+  the entry stays at `.fleet-move-*`, the destination name, or its original
+  name with the owner-read descriptor; the error reports the leaf name and
+  `StableFileId` when available, or `id=unavailable` when identity lookup fails
+  or has not run.
+  Callers reopen without following links and verify again after a move. On
+  Windows, `server/files.rs` and `secrets/vault.rs` write through
+  `StagedPrivateFile`; `server.rs` (`InstanceLock::acquire`) sweeps `run_dir`
+  `.fleet-stage-*` and `.fleet-move-*` leftovers after lock acquisition, and
+  `secrets/vault.rs` (`remove_temporaries`) sweeps vault leftovers. Private
+  move helpers remain unwired for the attachments follow-up.
 
 ## 5. Persistence (`fleet-store`)
 
@@ -12042,8 +12045,9 @@ assignment, the suspended child stays suspended and runs no user code.
 Windows does not recover named jobs after a supervisor restart. Daemon IPC
 uses local named pipes with owner-only protected DACLs, mutual `TokenUser`
 SID checks, file-based startup and instance locks, and fail-closed caller
-classification. Windows `FileVault`, attachment storage, git worktrees,
-harness adapters, and the GUI follow in later changes.
+classification. Windows `FileVault` and daemon runtime file writes use
+`StagedPrivateFile` and handle-relative no-reparse checks; attachment storage,
+git worktrees, harness adapters, and the GUI follow in later changes.
 
 **Secure storage needs an OS keychain** (owner decision, 2026-11-10).
 - The vault's key-encryption key lives in the macOS login Keychain or the

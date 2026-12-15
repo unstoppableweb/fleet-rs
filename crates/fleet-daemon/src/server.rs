@@ -413,6 +413,19 @@ impl InstanceLock {
                 socket: paths.socket.clone(),
             });
         }
+        #[cfg(windows)]
+        {
+            let run_dir = paths.run_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                let abs = std::path::absolute(&run_dir)?;
+                crate::win_fs::sweep_private_staging_leftovers(&abs)
+            })
+            .await
+            .map_err(|e| {
+                ServerError::io("sweep run dir", &paths.run_dir, std::io::Error::other(e))
+            })?
+            .map_err(|e| ServerError::io("sweep run dir", &paths.run_dir, e))?;
+        }
         let starting = paths.run_dir.join("starting.json");
         let status = format!("{{\"pid\":{},\"state\":\"starting\"}}", std::process::id());
         #[cfg(unix)]
