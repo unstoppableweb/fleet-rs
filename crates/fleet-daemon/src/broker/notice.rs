@@ -852,6 +852,7 @@ impl Inner {
                 reservation: wake_attempt,
                 mail: Vec::new(),
                 mail_life: None,
+                mail_attempt: None,
                 accepting: false,
                 sender_releases: true,
             });
@@ -1400,7 +1401,12 @@ impl Inner {
             let mail_life = if self.closing() {
                 None
             } else {
-                st.claim_mail(session, usize::MAX, false)
+                st.claim_mail(
+                    session,
+                    usize::MAX,
+                    false,
+                    self.sessions.mail_actor(session),
+                )
             };
             let mut mail = match mail_life.and_then(|_| st.mail.get(&session)) {
                 Some(queue) => Vec::from(queue.clone()),
@@ -1500,6 +1506,7 @@ impl Inner {
                 reservation: None,
                 mail,
                 mail_life,
+                mail_attempt: None,
                 accepting: false,
                 sender_releases: false,
             })),
@@ -1538,10 +1545,11 @@ impl Inner {
 
     fn claim_head(&self, session: SessionId, on_idle: bool) -> Option<(Mail, Life)> {
         let mut st = self.state.lock();
-        if self.closing() || !self.sessions.accepts_idle_mail(session, on_idle) {
+        if self.closing() {
             return None;
         }
-        let token = st.claim_mail(session, 1, on_idle)?;
+        let actor = self.sessions.idle_mail_actor(session, on_idle)?;
+        let token = st.claim_mail(session, 1, on_idle, Some(actor))?;
         Some((st.mail.get(&session)?.front()?.clone(), token))
     }
 
@@ -1576,12 +1584,17 @@ impl Inner {
         worker.may_send = true;
         let sent = self
             .sessions
-            .send_turn_as_guarded(
+            .send_queued_mail(
                 &notice_ctx(),
                 session,
                 mail_input(&mail.from, &mail.text),
                 Provenance::Agent { from: mail.from },
-                Some(guard),
+                guard,
+                MailClaimHandle {
+                    inner: Arc::clone(self),
+                    session,
+                    token,
+                },
             )
             .await
             .map(|_| ());
@@ -1603,6 +1616,73 @@ impl Inner {
         {
             self.spawn_mail(session, idle);
         }
+    }
+}
+
+/// Identifies the queued prefix that belongs to a turn.
+#[derive(Clone)]
+pub struct MailClaimHandle {
+    inner: Arc<Inner>,
+    session: SessionId,
+    token: Life,
+}
+
+impl std::fmt::Debug for MailClaimHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MailClaimHandle")
+            .field("session", &self.session)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Connects actor and writer evidence to the mail claim.
+#[derive(Clone, Debug)]
+pub struct MailAttempt {
+    claim: MailClaimHandle,
+    actor: crate::sessions::MailActor,
+    id: uuid::Uuid,
+}
+
+impl MailClaimHandle {
+    pub(crate) fn bind(self, actor: crate::sessions::MailActor) -> MailAttempt {
+        let attempt = MailAttempt {
+            claim: self,
+            actor,
+            id: uuid::Uuid::now_v7(),
+        };
+        attempt.observe(super::MailEvidence::Bind);
+        attempt
+    }
+}
+
+impl MailAttempt {
+    pub(crate) fn observe(&self, evidence: super::MailEvidence) {
+        self.claim.inner.state.lock().transition_mail(
+            self.claim.session,
+            self.claim.token,
+            &self.actor,
+            self.id,
+            evidence,
+        );
+    }
+
+    pub(crate) fn writer_admitted(
+        &self,
+        operation: uuid::Uuid,
+        fence: fleet_store::broker_delivery::cutover::InputWriterFence<'_>,
+    ) -> bool {
+        let mut state = self.claim.inner.state.lock();
+        let admitted = fence.claim();
+        if admitted {
+            state.transition_mail(
+                self.claim.session,
+                self.claim.token,
+                &self.actor,
+                self.id,
+                super::MailEvidence::WriterAdmitted(operation),
+            );
+        }
+        admitted
     }
 }
 
@@ -1694,6 +1774,7 @@ struct Claim {
     reservation: Option<ResumeAttempt>,
     mail: Vec<(Mail, Arc<AtomicBool>)>,
     mail_life: Option<Life>,
+    mail_attempt: Option<MailAttempt>,
     accepting: bool,
     sender_releases: bool,
 }
@@ -1808,6 +1889,18 @@ impl Claim {
 }
 
 impl TurnClaim for Claim {
+    fn mail_claim(&self) -> Option<MailClaimHandle> {
+        self.mail_life.map(|token| MailClaimHandle {
+            inner: Arc::clone(&self.inner),
+            session: self.session,
+            token,
+        })
+    }
+
+    fn set_mail_attempt(&mut self, mail: Option<MailAttempt>) {
+        self.mail_attempt = mail;
+    }
+
     fn reservation(&self) -> Option<ResumeAttempt> {
         self.reservation
     }
@@ -1849,16 +1942,30 @@ impl TurnClaim for Claim {
             let operation = uuid::Uuid::now_v7();
             #[cfg(test)]
             inner.gates.report_acceptance_writing.pause(parent).await;
-            let verdict = cutover::commit_owned_input_until_shutdown(
+            let mail = self.mail_attempt.clone();
+            let verdict = cutover::commit_owned_input_with_fence(
                 &self.inner.deps.store,
                 operation,
                 acceptance,
                 owner,
                 conditions,
-                move || !cancel.is_cancelled() && !inner.closing(),
+                move |fence| {
+                    !cancel.is_cancelled()
+                        && !inner.closing()
+                        && match &mail {
+                            Some(mail) => mail.writer_admitted(operation, fence),
+                            None => fence.claim(),
+                        }
+                },
                 self.inner.deps.shutdown.cancelled(),
             )
             .await;
+            if let Some(mail) = &self.mail_attempt {
+                mail.observe(super::MailEvidence::WriterResult(
+                    operation,
+                    verdict.clone(),
+                ));
+            }
             match verdict {
                 cutover::InputCommit::Committed => {
                     #[cfg(test)]
