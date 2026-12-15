@@ -458,7 +458,9 @@ impl Vault for FileVault {
     }
     fn get(&self, id: &str) -> Result<Option<Secret>, SecretError> {
         use fleet_core::win_fs as w;
-        let (lim, dir, u) = (entry_limit(id), self.directory()?, |_| unavailable());
+        let (_shared, lim, dir, u) = (LOCK.read(), entry_limit(id), self.directory()?, |_| {
+            unavailable()
+        });
         let acc = w::FILE_GENERIC_READ | w::READ_CONTROL;
         let Some(f) = opt_not_found(open_win_child(&dir, Self::filename(id).as_ref(), acc))? else {
             return Ok(None);
@@ -848,6 +850,35 @@ mod tests {
             .unwrap();
         writer.join().unwrap();
         assert_eq!(vault.get("entry").unwrap().unwrap().expose(), "value");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_put_and_get_on_same_key_never_fail() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let vault = Arc::new(FileVault::open(root.path().join("secrets")).unwrap());
+        vault.put("entry", &Secret::new("v-init")).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let (vault, done) = (Arc::clone(&vault), Arc::clone(&done));
+            std::thread::spawn(move || {
+                let mut reads = 0usize;
+                while !done.load(Ordering::Acquire) || reads < 64 {
+                    let val = vault.get("entry").unwrap().unwrap();
+                    assert!(val.expose().starts_with("v-"), "{}", val.expose());
+                    reads += 1;
+                }
+            })
+        };
+        for i in 0..64 {
+            vault.put("entry", &Secret::new(format!("v-{i}"))).unwrap();
+        }
+        done.store(true, Ordering::Release);
+        reader.join().unwrap();
     }
 
     #[cfg(unix)]

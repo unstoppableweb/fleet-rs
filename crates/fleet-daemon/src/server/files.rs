@@ -183,15 +183,26 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), S
         )));
     }
     let raw = path.as_os_str().as_encoded_bytes();
-    let has_parent = path.parent().is_some_and(|p| !p.as_os_str().is_empty());
-    let bad_prefix = raw.get(..4).is_some_and(|p| p == br"\\?\" || p == br"\\.\")
-        || path.components().any(|c| match c {
+    let has_parent = path.parent().is_some_and(|p| {
+        !p.as_os_str().is_empty() && p.components().any(|c| !matches!(c, Component::Prefix(_)))
+    });
+    let (mut has_prefix, mut has_root, mut bad_component) = (false, false, false);
+    for c in path.components() {
+        match c {
             Component::Prefix(p) => {
-                p.kind().is_verbatim() || matches!(p.kind(), Prefix::DeviceNS(_))
+                has_prefix = true;
+                if p.kind().is_verbatim() || matches!(p.kind(), Prefix::DeviceNS(_)) {
+                    bad_component = true;
+                }
             }
-            Component::ParentDir => true,
-            _ => false,
-        });
+            Component::RootDir => has_root = true,
+            Component::ParentDir => bad_component = true,
+            _ => {}
+        }
+    }
+    let bad_prefix = raw.get(..4).is_some_and(|p| p == br"\\?\" || p == br"\\.\")
+        || bad_component
+        || (has_prefix && !has_root);
     // Reject trailing separators, dots, or spaces BEFORE `std::path::absolute` (Win32
     // `GetFullPathNameW` silently strips trailing `.` and `' '` from non-verbatim paths).
     let bad_tail = raw.ends_with(b"\\")
@@ -312,6 +323,8 @@ mod tests {
                 PathBuf::from(format!(r"\\?\{}", path.display())),
                 PathBuf::from(format!(r"\\.\{}", path.display())),
                 PathBuf::from("bare-file.tmp"),
+                PathBuf::from("C:bare-file.tmp"),
+                PathBuf::from(r"C:sub\file.tmp"),
             ];
             for bad in &bad_cases {
                 let err = write_atomic(bad, b"bad", 0o600).unwrap_err();
@@ -322,6 +335,7 @@ mod tests {
                 );
             }
             assert!(!Path::new("bare-file.tmp").exists());
+            assert!(!Path::new("C:bare-file.tmp").exists());
             // No `.fleet-stage-*` files were created in `run_dir`.
             let run_h = crate::win_fs::open_existing_private_dir(&paths.run_dir).unwrap();
             let leftovers: Vec<_> = crate::win_fs::enumerate_dir_children(&run_h)

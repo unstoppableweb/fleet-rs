@@ -2678,12 +2678,31 @@ mod tests {
         .unwrap();
         assert_eq!(marketplace_candidates(&empty), Vec::<PathBuf>::new());
 
-        let colon_dir = tmp.path().join("plugins/team:tools");
-        std::fs::create_dir_all(&colon_dir).unwrap();
+        let colon_mkt = tmp.path().join("colon-manifest");
+        let colon_dir = colon_mkt.join("plugins/team:tools");
+        std::fs::create_dir_all(colon_mkt.join(".claude-plugin")).unwrap();
+        std::fs::create_dir_all(colon_dir.join(".claude-plugin")).unwrap();
+        std::fs::write(
+            colon_dir.join(".claude-plugin/plugin.json"),
+            r#"{"name":"team-tools"}"#,
+        )
+        .unwrap();
         assert_eq!(
-            real_subdir(tmp.path(), Path::new("plugins/team:tools")).unwrap(),
+            real_subdir(&colon_mkt, Path::new("plugins/team:tools")).unwrap(),
             colon_dir
         );
+        std::fs::write(
+            colon_mkt.join(".claude-plugin/marketplace.json"),
+            r#"{"plugins":[{"source":"./plugins/team:tools"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(marketplace_candidates(&colon_mkt), vec![colon_dir.clone()]);
+        std::fs::write(
+            colon_mkt.join(".claude-plugin/marketplace.json"),
+            r#"{"plugins":[{"source":"plugins/team:tools"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(marketplace_candidates(&colon_mkt), vec![colon_dir]);
     }
 
     #[cfg(windows)]

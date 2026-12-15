@@ -1071,18 +1071,16 @@ mod tests {
                 "{link_err}"
             );
 
-            // End-to-end `SecretStore::resolve` via `/`-rooted `file:` ref also refuses vault & hard link.
+            // End-to-end `SecretStore::resolve` via `//?/<drive>:/...` keeps the drive letter.
             let to_rooted = |p: &std::path::Path| -> String {
                 let s = p.to_str().expect("utf-8 path");
-                let rest = s.get(2..).expect("drive path").replace('\\', "/");
-                let abs = std::path::absolute(&rest).expect("absolute path");
-                assert!(
-                    fleet_core::win_fs::path_eq_ci(&abs, p),
-                    "rooted path mismatch: {} vs {}",
-                    abs.display(),
-                    p.display()
-                );
-                rest
+                if let Some(rest) = s.strip_prefix(r"\\?\") {
+                    format!("//?/{}", rest.replace('\\', "/"))
+                } else if let Some(rest) = s.strip_prefix(r"\\") {
+                    format!("//{}", rest.replace('\\', "/"))
+                } else {
+                    format!("//?/{}", s.replace('\\', "/"))
+                }
             };
             let store = SecretStore::with_ttl(Duration::ZERO).with_vault_dir(vault_dir.clone());
             let got = store
