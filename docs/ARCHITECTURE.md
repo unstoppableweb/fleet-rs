@@ -4110,20 +4110,22 @@ that harness is gone or at its usage limit and costs no model call.
   shared reopen and recheck `StableFileId` by parent and name. Atomic file
   publication uses `StagedPrivateFile`: it verifies strict private `dir` and
   `dst`, creates an async `SHARE_NONE` handle, holds an `RWH` oplock across
-  the `O:{sid}D:P(A;;FR;;;OW)` DACL transition, restores
-  `O:{sid}D:P(A;;FA;;;{sid})` while holding `SHARE_NONE`, re-verifies `dst`,
-  and renames into `dst`. Private moves (`move_private_dir_into`,
+  the `O:{sid}D:P(A;;FR;;;OW)` DACL transition, re-verifies `dst` and any
+  replacement target identity, restores `O:{sid}D:P(A;;FA;;;{sid})` under an
+  `RWH` oplock while holding `SHARE_NONE`, re-verifies the staged handle, and
+  renames into `dst`. Private moves (`move_private_dir_into`,
   `move_private_file_into`) verify strict private `src_parent` and `dst`,
-  verify `src` owner before locking `src` with `O:{sid}D:P(A;;FR;;;OW)`
-  (using async `SHARE_NONE` and an `RWH` oplock for files, `SHARE_NO_DELETE`
-  for directories), verify staging and destination handles and re-verify
-  `dst` after publish rename, and on post-stage failure verify `src_parent`,
-  rename `src` back under its original name, re-verify `src_parent`, and
-  restore the original DACL. If a move rollback does not complete, the entry
-  stays at its `.fleet-move-*` name with the owner-read descriptor. Callers
-  reopen without following links and verify again after a move. No daemon
-  code calls `StagedPrivateFile` or the private move helpers: the daemon
-  private writer and the token write do not use them.
+  verify `src` owner before locking `src` with `O:{sid}D:P(A;;FR;;;OW)` (using
+  async `SHARE_NONE` and an `RWH` oplock for files, `SHARE_NO_DELETE` for
+  directories), verify staging and destination handles and re-verify `dst`
+  after publish rename, and on post-stage failure verify `src_parent`, rename
+  `src` back under its original name, re-verify `src_parent`, and restore the
+  original DACL. If a move rollback does not complete, the entry stays at its
+  `.fleet-move-*` name, at the destination name, or at its original name with
+  the owner-read descriptor, and the returned error reports the leaf name and
+  `StableFileId`. Callers reopen without following links and verify again
+  after a move. No daemon code calls `StagedPrivateFile` or the private move
+  helpers: the daemon private writer and the token write do not use them.
 
 ## 5. Persistence (`fleet-store`)
 
