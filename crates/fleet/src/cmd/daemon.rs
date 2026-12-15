@@ -335,17 +335,22 @@ fn print_status(status: &DaemonStatus, home: &str) -> std::io::Result<()> {
             count => format!("{count} terminal sessions recorded from earlier daemons"),
         };
         let warning = if shared.unknown {
+            let pid = status.daemon.pid;
+            let marker = if cfg!(unix) {
+                "warning: Check $FLEET_HOME/run/shared-session.unknown for a marker that indicates an incomplete record.\n"
+            } else {
+                ""
+            };
             format!(
-                "warning: callers sharing {sessions} are treated as unverified because the shared-session record is unreadable or damaged; once no fleetd --foreground shell is left, remove $FLEET_HOME/run/shared-session to clear the damaged record"
+                "warning: The shared-session state is unknown. Fleetd treats every caller that would qualify as outside as unverified.\n\
+                 warning: Check $FLEET_HOME/run/shared-session for unreadable or damaged data. Keep valid entries if you repair this record.\n\
+                 {marker}warning: Stop fleetd (PID {pid}). Wait for that process to exit before you change these files.\n\
+                 warning: Remove a file only if you confirm that no process from an earlier shared session is running."
             )
         } else {
             format!("warning: callers sharing {sessions} are treated as unverified")
         };
         out::line(&warning)?;
-        #[cfg(unix)]
-        if shared.unknown {
-            out::line("warning: also remove $FLEET_HOME/run/shared-session.unknown if present")?;
-        }
     }
     for line in leftover_lines(status, home, &jiff::tz::TimeZone::system()) {
         out::line(&line)?;

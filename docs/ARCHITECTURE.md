@@ -3120,8 +3120,15 @@ that harness is gone or at its usage limit and costs no model call.
       left alone and limits outside authority. A Unix daemon that shares a
       session adds an unknown-leader line when the start time is unavailable.
       If the record is unreadable, it writes `run/shared-session.unknown`.
-      The line or marker keeps outside callers Uncertain until cleared. A
-      shared daemon stops startup when the record write fails.
+      An unknown state makes every caller that would qualify as Outside
+      Uncertain. On Unix, check the record and the separate marker. Keep
+      valid entries if you repair the record. Stop fleetd and wait for it to
+      exit before you change either file. Remove a file only if you confirm
+      that no process from an earlier shared session is running.
+      A shared daemon stops startup when the record write fails.
+      An older fleetd does not read the marker. Before you start it,
+      repair the record to include each earlier shared session with live
+      processes, or remove the marker if no such process is running.
     - **Outside:** the walk reached init, the peer's session leader is alive,
       and the peer's start time did not change during the walk.
     - **Uncertain:** anything else. A failed lookup, a peer that exited, a
