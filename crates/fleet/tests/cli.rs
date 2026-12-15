@@ -898,7 +898,7 @@ fn status_json_starts_the_daemon_and_reports_it() {
     assert!(text.contains("uptime"), "{text}");
     assert!(text.contains("connected as: the person"), "{text}");
 
-    // Check the selected home's paths, daemon PID, and seeded row preservation.
+    // Check the state, selected home's paths, recovery pointer, and saved rows.
     let selected = Fleet::new();
     let args = ["--home", selected.home.path().to_str().unwrap(), "status"];
     let run = selected.home.path().join("run");
@@ -924,14 +924,19 @@ fn status_json_starts_the_daemon_and_reports_it() {
     let status = fleet.json(&args);
     assert_eq!(status["shared_sessions"]["recorded"], 1);
     assert_eq!(status["shared_sessions"]["unknown"], true);
-    let pid = status["daemon"]["pid"].as_u64().unwrap();
     let text = fleet.ok(&args);
     let record_line = format!("record is at {}.", record_path.display());
     let marker_line = format!("marker at {}.", marker_path.display());
     assert!(text.contains(&record_line), "{text}");
     assert!(text.contains(&marker_line), "{text}");
-    assert!(text.contains(&format!("`kill -TERM {pid}`")), "{text}");
-    assert!(text.contains(&format!("`ps -p {pid}`")), "{text}");
+    assert!(
+        text.contains("warning: The shared-session state is unknown. Fleetd treats every caller that would qualify as outside as unverified."),
+        "{text}"
+    );
+    assert!(
+        text.contains("warning: Recovery steps are for the person: see \"Callers\" in section 4 of docs/ARCHITECTURE.md."),
+        "{text}"
+    );
     let saved = std::fs::read(record_path).unwrap();
     assert!(saved.starts_with(record.as_bytes()));
     assert_eq!(std::fs::read(marker_path).unwrap(), b"unknown leader\n");

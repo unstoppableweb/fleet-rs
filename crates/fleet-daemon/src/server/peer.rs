@@ -187,16 +187,11 @@ pub(crate) fn sessions_at_start(
         Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
         Err(error) => {
-            let hold = if cfg!(unix) {
-                " and its marker is removed"
-            } else {
-                ""
-            };
             tracing::error!(
                 %error,
                 path = %path.display(),
-                "cannot read the shared-session record: until it is readable again (or removed by \
-                 the person){hold}, no caller outside fleetd's own tree is treated as the person"
+                "cannot read the shared-session record. \
+                 Recovery steps are for the person: see \"Callers\" in section 4 of docs/ARCHITECTURE.md."
             );
             None
         }
@@ -244,17 +239,17 @@ pub(crate) fn sessions_at_start(
         );
     }
     if let DaemonSession::Shares(sid) = daemon {
-        let unrecordable = |why: &str| {
+        let unrecordable = |target: &std::path::Path, why: &str| {
             std::io::Error::other(format!(
                 "fleetd shares a terminal's Unix session (started as a shell job) and cannot \
                  record it in {} ({why}); start it from its own session instead (without \
                  --foreground, or with `setsid`)",
-                path.display()
+                target.display()
             ))
         };
         #[cfg(windows)]
         if text.is_none() {
-            return Err(unrecordable("the record cannot be read"));
+            return Err(unrecordable(&path, "the record cannot be read"));
         }
         let target = &path;
         #[cfg(unix)]
@@ -277,7 +272,7 @@ pub(crate) fn sessions_at_start(
         {
             let _ = sid;
             if startup.3 || startup.2.is_empty() || startup.2.iter().any(|&(_, s)| s == 0) {
-                return Err(unrecordable("shared console members are unknown"));
+                return Err(unrecordable(target, "shared console members are unknown"));
             }
             for &(pid, started) in &startup.2 {
                 let ptxt = pid.to_string();
@@ -285,7 +280,7 @@ pub(crate) fn sessions_at_start(
                 kept.push(format!("{pid} {started}"));
             }
         }
-        write_atomically(target, &kept).map_err(|error| unrecordable(&error.to_string()))?;
+        write_atomically(target, &kept).map_err(|e| unrecordable(target, &e.to_string()))?;
     } else if text.is_some()
         && let Err(error) = write_atomically(&path, &kept)
     {
@@ -911,6 +906,17 @@ mod tests {
         assert!(original.is_dir());
         assert!(shared.shared_unknown);
         assert!(next.expect("startup with a readable record").shared_unknown);
+    }
+
+    #[test]
+    fn shared_session_marker_write_error_names_the_marker() {
+        let run = tempfile::tempdir().expect("run dir");
+        std::fs::create_dir(run.path().join(super::SHARED_SESSION_FILE)).expect("record directory");
+        std::fs::create_dir(run.path().join("shared-session.unknown")).expect("marker directory");
+        let error = super::sessions_at_start(run.path(), DaemonSession::Shares(u32::MAX))
+            .expect_err("marker write error")
+            .to_string();
+        assert!(error.contains("shared-session.unknown ("), "{error}");
     }
 
     #[test]
