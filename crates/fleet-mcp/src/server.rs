@@ -857,7 +857,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_create",
-        description = "Start a new agent session in a worktree (or an absolute cwd) with a harness (claude, codex, acp, fake), optional model, permission mode and title. With `prompt`, check `initial_turn_error` before you call fleet_session_wait.",
+        description = "Start a new agent session in a worktree (or an absolute cwd) with a harness (claude, codex, acp, fake), optional model, permission mode and title. With `prompt` the first turn starts immediately; then call fleet_session_wait for the reply.",
         annotations(
             title = "Create session",
             read_only_hint = false,
@@ -1894,15 +1894,15 @@ impl FleetMcp {
             disabled_skills: Vec::new(),
             initial_prompt: opt_text(args.prompt).map(TurnInput::text),
         };
+        let started = params.initial_prompt.is_some();
+        if started && params.select.is_some() {
+            return Err(ToolError::invalid("Use select without a prompt."));
+        }
         let client = self.client().await?;
-        match mutate(&client, meta, RequestBody::CreateSessionWithTurn(params)).await? {
-            ResponseBody::SessionCreated(receipt) => {
-                let mut value = serde_json::json!(SessionView::from(receipt.session));
-                let started = matches!(receipt.initial_turn, Some(Ok(_)));
-                if let Some(Err(error)) = receipt.initial_turn {
-                    value["initial_turn_error"] =
-                        serde_json::json!({"code":error.code,"message":error.message});
-                }
+        match mutate(&client, meta, RequestBody::CreateSession(params)).await? {
+            ResponseBody::Session(session) => {
+                let mut value = serde_json::to_value(SessionView::from(session))
+                    .map_err(|e| ToolError::failed(e.to_string()))?;
                 if started && let Some(object) = value.as_object_mut() {
                     object.insert(
                         "next".into(),

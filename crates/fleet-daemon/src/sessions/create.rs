@@ -782,7 +782,7 @@ impl Env {
                         &driver.select_options_for_route(harness.agent.as_deref(), endpoint_id),
                     ))
             {
-                return Err(ServiceError::invalid(endpoint::NO_SELECT));
+                return Err(ServiceError::invalid(endpoint::NO_SELECT).not_sent());
             }
             if let Some(effort) = effort {
                 let caps = driver.capabilities_for_route(harness.agent.as_deref(), endpoint_id);

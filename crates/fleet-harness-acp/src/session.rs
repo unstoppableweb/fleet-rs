@@ -218,6 +218,8 @@ pub(crate) enum Cmd {
     /// The events `open` produced; the actor emits them so that it stays the
     /// only emitter (`Exited` last).
     Init(Vec<HarnessEvent>),
+    SelectOffer(bool),
+    SelectBarrier(oneshot::Sender<()>),
     /// A mode/model change finished.
     SettingApplied(Setting),
     Close(CloseMode),
@@ -3174,13 +3176,16 @@ pub(crate) async fn open(
         }
     };
     if let Some(choice) = spec.select.as_deref() {
-        let offers = session.advertised().selects.unwrap_or_default();
-        if !choice.offered_by(&offers) {
+        if !choice.offered_by(&session.advertised().selects.unwrap_or_default()) {
             return Err(reject_open(select_error().not_dispatched()).await);
         }
         let mut options = session.shared.options.lock();
         options.select.clone_from(&spec.select);
         options.select_offered = isolate(&mut options.values, choice);
+    }
+    let mut _early = None;
+    if let Some(guard) = ingress.take_if(|_| spec.select.is_some()) {
+        _early = Some(guard.finish(ownership.open_deadline).await?);
     }
     if let Err(error) = session.enforce_initial_mode(&spec, &mut events).await {
         return Err(reject_open(error).await);
@@ -3238,6 +3243,10 @@ pub(crate) async fn open(
         let deadline = ownership.open_deadline.min(Instant::now() + CONFIRM_BUDGET);
         let apply = async {
             let _config = session.config_lock(deadline).await?;
+            let (done, reply) = oneshot::channel();
+            let barrier = Inbound::Cmd(Cmd::SelectBarrier(done));
+            session.tx.send(barrier).await.ok()?;
+            reply.await.ok()?;
             let setting = ModelChoice {
                 config_id: choice.id.clone(),
                 value: choice.value.clone(),
@@ -4291,7 +4300,8 @@ fn confirmed_select(reply: &[SessionConfigOption], choice: &SelectChoice) -> boo
 
 fn isolate(options: &mut [SessionConfigOption], choice: &SelectChoice) -> bool {
     use SessionConfigOptionCategory::{Model, ThoughtLevel};
-    let offered = choice.offered_by(&advertised_selects(options, false));
+    let ids = options.iter().filter(|opt| opt.id.0.as_ref() == choice.id);
+    let offered = ids.count() == 1 && choice.offered_by(&advertised_selects(options, false));
     for (category, ids) in [
         (Model, &["model"][..]),
         (ThoughtLevel, &["effort", "thought_level"][..]),
@@ -4594,11 +4604,13 @@ fn mode_request(
                     sent.block_task(),
                 )
                 .await?;
-                let result = check_mode_reply(&response.config_options, &config_id, &target);
-                let mut options = shared.options.lock();
-                if let Some(choice) = &options.select {
-                    options.select_offered =
-                        choice.offered_by(&advertised_selects(&response.config_options, false));
+                let mut values = response.config_options;
+                let result = check_mode_reply(&values, &config_id, &target);
+                let select = shared.options.lock().select.clone();
+                if let Some(choice) = select {
+                    let msg = Inbound::Cmd(Cmd::SelectOffer(isolate(&mut values, &choice)));
+                    let router = &shared.conn.router;
+                    router.route_prompt_done(&shared.acp_id.0, msg).await;
                 }
                 result
             })
@@ -4946,10 +4958,8 @@ impl AcpSession {
             let _turns = self.shared.turns.lock();
             self.shared.check_open()?;
             let mut options = self.shared.options.lock();
-            if let Some(extra) = &options.select
-                && extra.id == choice.config_id
-                && !options.select_offered
-            {
+            let extra = options.select.as_deref();
+            if !options.select_offered && extra.is_some_and(|opt| opt.id == choice.config_id) {
                 return Err(select_error());
             }
             self.send_choice(&mut options, what, choice, Some(done));
@@ -7293,6 +7303,14 @@ impl Actor {
                 // reported now, as one at open.
                 self.then_flush().await
             }
+            Cmd::SelectOffer(offered) => {
+                self.shared.options.lock().select_offered = offered;
+                Flow::Continue
+            }
+            Cmd::SelectBarrier(done) => {
+                let _ = done.send(());
+                Flow::Continue
+            }
             Cmd::SettingApplied(setting) => self.on_setting(setting).await,
             Cmd::Close(mode) => Flow::Close(mode),
             Cmd::Abort {
@@ -8563,6 +8581,8 @@ impl Actor {
                         | Cmd::Respond { .. }
                         | Cmd::Abort { .. }
                         | Cmd::Init(..)
+                        | Cmd::SelectOffer(_)
+                        | Cmd::SelectBarrier(_)
                         | Cmd::Close(_)
                         | Cmd::SettingApplied(_) => {}
                     },

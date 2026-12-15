@@ -2790,6 +2790,12 @@ async fn a_failed_turn_is_visible_after_the_fact_in_transcript_sessions_and_wait
     let env = Env::new();
     let cwd = tempfile::tempdir().unwrap();
     let mcp = Mcp::connect(env.options()).await;
+    let args = json!({"cwd":cwd.path(),"harness":"fake","prompt":"hi","select":{"id":"other","value":"tiny"}});
+    let out = mcp.call("fleet_session_create", args).await;
+    assert_eq!(out.text, "invalid arguments: Use select without a prompt.");
+    assert!(out.is_error);
+    let all = mcp.call("fleet_sessions", json!({})).await.ok();
+    assert_eq!(all["items"], json!([]));
     let created = mcp
         .call(
             "fleet_session_create",
@@ -2905,13 +2911,6 @@ async fn a_failed_turn_is_visible_after_the_fact_in_transcript_sessions_and_wait
         (waited["status"].as_str(), waited["reply"].as_str()),
         (Some("idle"), Some("echo: fine"))
     );
-    let args = json!({"harness":"fake", "agent":"fake:busy_implement=1", "cwd":cwd.path(),
-        "prompt":fleet_core::plan::IMPLEMENT_PROMPT, "idempotency_key":"refused"});
-    let first = mcp.call("fleet_session_create", args.clone()).await.ok();
-    let replay = mcp.call("fleet_session_create", args).await.ok();
-    assert!(first["initial_turn_error"].is_object() && first.get("next").is_none());
-    assert_eq!(replay["id"], first["id"]);
-    assert_eq!(replay["initial_turn_error"], first["initial_turn_error"]);
 }
 
 /// A turn that was just sent has no last turn: the idle row would otherwise

@@ -268,12 +268,6 @@ impl Env {
                 "this harness cannot route an endpoint",
             ));
         }
-        if let Some(choice) = &row.select
-            && !choice
-                .offered_by(&driver.select_options_for_route(harness.agent.as_deref(), endpoint))
-        {
-            return Err(ServiceError::invalid(NO_SELECT));
-        }
         prepare(self, endpoint, true, &harness, row.model.as_deref()).await?;
         Ok(())
     }

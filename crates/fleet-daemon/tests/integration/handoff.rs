@@ -380,12 +380,15 @@ async fn open_acp_lifecycle_kernel(
     use fleet_harness_acp::{AcpAgentConfig, AcpDriver, AcpDriverConfig, KnownAgentCaps};
 
     let script = r#"
-        effort=low; other=large
+        model=fast; effort=low; other=large
+        if [ -f "$2/select" ]; then scenario=$(cat "$2/select"); fi
+        case "$scenario" in notified) model=slow ;; cold|learned|guard) printf N >> "$2/order" ;; esac
         options() {
-            [ -f "$2/select" ] || return 0
-            if [ "$effort" = high ] && [ "$(cat "$2/select")" = withdrawn ]; then printf ',"configOptions":[]'; return; fi
-            if [ -f "$2/resume-was-sent" ] && [ "$(cat "$2/select")" = missing ]; then return; fi
-            printf ',"configOptions":[{"id":"model","name":"Model","type":"select","category":"model","currentValue":"fast","options":[{"value":"fast","name":"Fast"}]},{"id":"effort","name":"Effort","type":"select","category":"thought_level","currentValue":"%s","options":[{"value":"high","name":"High"}]},{"id":"other","name":"Other","type":"select","category":"model","currentValue":"%s","options":[{"value":"tiny","name":"Tiny"}]}]' "$effort" "$other"
+            [ -n "$scenario" ] && [ ! -f "$2/resume-was-sent" ] || return 0
+            if [ "$effort" = high ] && [ "$scenario" = gone ]; then printf ',"configOptions":[]'; return; fi
+            if [ "$scenario" = notified ]; then printf ',"modes":{"currentModeId":"plan","availableModes":[{"id":"plan","name":"Plan"},{"id":"ask","name":"Ask"}]}'; fi
+            if [ "$scenario" = dup ] && [ "$effort" = high ]; then extra='{"id":"other","type":"select","name":"Copy","currentValue":"a","options":[{"value":"a","name":"A"}]},'; fi
+            printf ',"configOptions":[%s{"id":"model","name":"Model","type":"select","category":"model","currentValue":"%s","options":[{"value":"fast","name":"Fast"}]},{"id":"effort","name":"Effort","type":"select","category":"thought_level","currentValue":"%s","options":[{"value":"high","name":"High"}]},{"id":"other","name":"Other","type":"select","category":"model","currentValue":"%s","options":[{"value":"tiny","name":"Tiny"}]}]' "$extra" "$model" "$effort" "$other"
         }
         while IFS= read -r line; do
             id=$(printf '%s\n' "$line" | /usr/bin/sed -En 's/.*"id":[ ]*([0-9]+|"[^"]+").*/\1/p')
@@ -395,10 +398,13 @@ async fn open_acp_lifecycle_kernel(
                 *'"session/new"'*)
                     while [ -f "$2/block-new" ] && [ ! -f "$2/release-new" ]; do /bin/sleep 0.01; done
                     printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"synthetic-acp-%s"%s}}\n' "$id" "$$" "$(options "$@")" ;;
+                *'"session/set_mode"'*) printf M >> "$2/order"
+                    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"synthetic-acp-%s","update":{"sessionUpdate":"config_option_update","configOptions":[]}}}\n{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$$" "$id" ;;
                 *'"session/set_config_option"'*)
                     case "$line" in
+                        *'"configId":"model"'*'"value":"fast"'*) model=fast; printf B >> "$2/order" ;;
                         *'"configId":"effort"'*'"value":"high"'*) effort=high; printf E >> "$2/order" ;;
-                        *'"configId":"other"'*'"value":"tiny"'*) [ "$(cat "$2/select")" = mismatch ] || other=tiny; printf S >> "$2/order" ;;
+                        *'"configId":"other"'*'"value":"tiny"'*) [ "$scenario" = mismatch ] || other=tiny; printf S >> "$2/order" ;;
                     esac
                     printf '{"jsonrpc":"2.0","id":%s,"result":{"_meta":{}%s}}\n' "$id" "$(options "$@")" ;;
                 *'"session/resume"'*)
@@ -491,7 +497,7 @@ async fn open_acp_lifecycle_kernel(
     .unwrap()
 }
 
-async fn select_case(case: &str) -> String {
+async fn select_case(case: &str, order: &str, error: &str) {
     use AcpFixtureResume::{Guarded, Resume};
     let rig = acp_lifecycle_rig(if case == "guard" { Guarded } else { Resume }).await;
     std::fs::write(rig.cwd.path().join("select"), case).unwrap();
@@ -499,62 +505,63 @@ async fn select_case(case: &str) -> String {
     req.harness = acp_fixture_harness();
     let sessions = &rig.kernel.sessions;
     let ctx = RequestCtx::internal();
+    req.model = (case == "notified").then(|| "fast".into());
     if case != "cold" {
         sessions.create(&ctx, req.clone()).await.unwrap();
     }
-    let effort = matches!(case, "prompt" | "withdrawn");
-    req.reasoning_effort = effort.then(|| "high".into());
-    req.initial_prompt = (effort || case == "mismatch").then(|| TurnInput::text("hello"));
+    req.model = None;
+    sessions.force_reopen(case == "missing");
+    req.reasoning_effort = matches!(case, "prompt" | "gone" | "dup").then(|| "high".into());
+    req.initial_prompt = (case != "resume").then(|| TurnInput::text("hello"));
     let value = if case == "learned" { "Tiny" } else { "tiny" };
     req.select = serde_json::from_value(serde_json::json!({"id":"other","value":value})).unwrap();
     let result = sessions.create(&ctx, req).await;
     if let Ok(row) = &result {
-        rig.wait(row.id, case, |row| row.state == SessionState::Idle)
-            .await;
-        if matches!(case, "resume" | "missing") {
+        rig.wait(row.id, case, |row| !row.state.is_busy()).await;
+        if case == "resume" {
             let scope = fleet_protocol::StopScope::Session;
             sessions.park(row.id).await.unwrap();
             let id = fleet_core::EndpointId::new();
             let route = serde_json::json!({"id":id,"api":"anthropic","name":"test","base_url":"http://127.0.0.1:9","via":"direct"});
             let profile = serde_json::from_value(route).unwrap();
             rig.kernel.deps.endpoints.put(profile).await.unwrap();
-            let change = sessions.update_endpoint(row.id, Some(id)).await;
-            assert!(change.is_err_and(|error| error.message == ROUTE_ERROR));
-            assert_eq!(rig.get(row.id).await.endpoint, row.endpoint);
+            assert!(sessions.update_endpoint(row.id, Some(id)).await.is_ok());
+            assert_eq!(rig.get(row.id).await.endpoint, Some(id));
             assert!(sessions.resume(&ctx, row.id, scope).await.is_ok());
         }
     }
     rig.kernel.shutdown().await;
-    let order = std::fs::read_to_string(rig.cwd.path().join("order")).unwrap_or_default();
-    if matches!(case, "withdrawn" | "mismatch") {
-        assert_eq!(order, if effort { "E" } else { "S" });
-        assert!(result.as_ref().is_err_and(|error| error.not_sent));
-    }
-    result.map_or_else(|err| err.message, |_| order)
+    let sent = std::fs::read_to_string(rig.cwd.path().join("order")).unwrap_or_default();
+    assert_eq!(sent, order);
+    assert!(case != "missing" || rig.cwd.path().join("resume-was-sent").exists());
+    let failed = result.err().map(|err| (err.message, err.not_sent));
+    assert_eq!(failed, (!error.is_empty()).then(|| (error.into(), true)));
 }
 
 #[tokio::test]
 async fn acp_select_route_mismatch() {
-    assert_eq!(select_case("cold").await, ROUTE_ERROR);
-    assert_eq!(select_case("learned").await, ROUTE_ERROR);
+    select_case("cold", "", ROUTE_ERROR).await;
+    select_case("learned", "N", ROUTE_ERROR).await;
 }
 
 #[tokio::test]
 async fn acp_select_initial_prompt() {
-    assert_eq!(select_case("prompt").await, "ESP");
-    assert_eq!(select_case("withdrawn").await, SELECT_ERROR);
+    select_case("prompt", "ESP", "").await;
+    select_case("gone", "E", SELECT_ERROR).await;
+    select_case("notified", "MBM", SELECT_ERROR).await;
+    select_case("dup", "E", SELECT_ERROR).await;
 }
 
 #[tokio::test]
 async fn acp_select_reply_mismatch() {
-    assert_eq!(select_case("guard").await, ROUTE_ERROR);
-    assert_eq!(select_case("mismatch").await, SELECT_ERROR);
+    select_case("guard", "N", ROUTE_ERROR).await;
+    select_case("mismatch", "S", SELECT_ERROR).await;
 }
 
 #[tokio::test]
 async fn acp_select_resume() {
-    assert_eq!(select_case("resume").await, "S");
-    assert_eq!(select_case("missing").await, "S");
+    select_case("resume", "S", "").await;
+    select_case("missing", "SP", "").await;
 }
 
 fn acp_fixture_harness() -> HarnessRef {

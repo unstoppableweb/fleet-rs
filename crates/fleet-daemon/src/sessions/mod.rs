@@ -1062,6 +1062,11 @@ impl SessionManager {
         &self.env.verdicts_pause
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn force_reopen(&self, enabled: bool) {
+        self.env.force_reopen.store(enabled, Ordering::SeqCst);
+    }
+
     /// Fails the next handoff context build (the apply then fails).
     #[cfg(feature = "test-support")]
     pub fn fail_next_handoff_context(&self) {

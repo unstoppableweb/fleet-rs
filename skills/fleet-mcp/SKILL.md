@@ -214,6 +214,7 @@ Read-only (safe to call freely):
   Fleet omits `select_options` when the list is empty.
   Fleet can omit learned route rows or select options near the wire frame limit.
   For one extra ACP option, pass `select: {id, value}` to `fleet_session_create`.
+  MCP does not take select together with an initial prompt.
   Use the exact option ID and value ID from the selected route, not the names.
   If the list is empty, create a session on that route without `select` first.
   Agents with a model guard do not accept this choice.
@@ -309,7 +310,6 @@ Create and change things:
   mark). Refused while sessions are live or changes are uncommitted, unless `force`, which stops
   the sessions. Recycling resets nothing. Requires the `worktree.reuse` daemon feature.
 - `fleet_session_create` - start a session (optionally with a first `prompt`).
-  If the result includes `initial_turn_error`, do not wait for a reply.
   For `harness: "acp", agent: "antigravity"`, a standalone create accepts `effort`
   before Fleet learns the model levels. If Antigravity does not offer the level,
   the tool returns an error before any prompt.

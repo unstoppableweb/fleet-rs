@@ -7851,7 +7851,8 @@ A process-free daemon config test checks that omitting `telemetry` adds
   and endpoint catalog. An unknown or empty catalog does not permit a choice.
   Fleet refuses the choice if the agent requires a model guard.
   Fleet stores the request in the session row. A fork does not copy the extra
-  select choice. A handoff clears it. A new endpoint must offer the choice.
+  select choice. A handoff clears it.
+  A select open admits peer work before Fleet sets the permission mode.
   At creation, Fleet checks the offer again after it sets the permission
   mode, primary model and effort. Then it sets the extra option.
   The set reply must show that ID once, as a select with the requested
