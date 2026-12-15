@@ -213,7 +213,11 @@ impl Paths {
 
     /// Reads the discovery descriptor; `None` when the file does not exist.
     pub(crate) fn read_discovery(&self) -> Result<Option<Discovery>> {
-        match read_runtime_file(&self.discovery) {
+        self.decode_discovery(std::fs::read(&self.discovery))
+    }
+
+    fn decode_discovery(&self, res: io::Result<Vec<u8>>) -> Result<Option<Discovery>> {
+        match res {
             Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| {
                 ClientError::Protocol(format!(
                     "bad discovery file {}: {e}",
@@ -230,37 +234,62 @@ impl Paths {
 
     /// Reads the auth token (the file's text, trimmed, as raw bytes — the
     /// HMAC key); `None` when the file does not exist.
+    #[cfg(not(windows))]
     pub(crate) fn read_token(&self) -> Result<Option<Vec<u8>>> {
-        match read_runtime_file(&self.token) {
+        self.decode_token(std::fs::read(&self.token))
+    }
+
+    fn decode_token(&self, res: io::Result<Vec<u8>>) -> Result<Option<Vec<u8>>> {
+        match res {
             Ok(bytes) => Ok(Some(bytes.trim_ascii().to_vec())),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(ClientError::io(format!("read {}", self.token.display()), e)),
         }
     }
+
+    #[cfg(windows)]
+    pub(crate) async fn read_discovery_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<Discovery>> {
+        let res = read_runtime_file_until(&self.discovery, deadline).await;
+        self.decode_discovery(res)
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn read_token_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<Vec<u8>>> {
+        let res = read_runtime_file_until(&self.token, deadline).await;
+        self.decode_token(res)
+    }
 }
 
 #[cfg(windows)]
-fn read_runtime_file(path: &Path) -> io::Result<Vec<u8>> {
+async fn read_runtime_file_until(
+    path: &Path,
+    deadline: tokio::time::Instant,
+) -> io::Result<Vec<u8>> {
     const ERROR_SHARING_VIOLATION: i32 = 32;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
     let mut delay = std::time::Duration::from_millis(2);
     loop {
-        match std::fs::read(path) {
-            Err(e)
-                if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
-                    && std::time::Instant::now() < deadline =>
-            {
-                std::thread::sleep(delay);
+        let owned = path.to_path_buf();
+        let res = tokio::task::spawn_blocking(move || std::fs::read(owned))
+            .await
+            .map_err(io::Error::other)?;
+        match res {
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(e);
+                }
+                tokio::time::sleep(delay.min(remaining)).await;
                 delay = (delay * 2).min(std::time::Duration::from_millis(25));
             }
             other => return other,
         }
     }
-}
-
-#[cfg(not(windows))]
-fn read_runtime_file(path: &Path) -> io::Result<Vec<u8>> {
-    std::fs::read(path)
 }
 
 /// Contents of the discovery file (`run/daemon.json`), as `fleetd` writes it.

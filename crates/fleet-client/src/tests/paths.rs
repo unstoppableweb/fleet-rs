@@ -97,11 +97,15 @@ fn windows_daemon_lock_and_starting_pid_contract() {
 }
 
 #[cfg(windows)]
-#[test]
-fn windows_discovery_and_token_reads_retry_sharing_violation_only() {
+#[tokio::test(flavor = "current_thread")]
+async fn windows_discovery_and_token_reads_retry_sharing_violation_until_deadline() {
     use std::os::windows::fs::OpenOptionsExt as _;
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    };
+    use std::time::Duration;
 
     let home = tempfile::tempdir().unwrap();
     let paths = Paths::new(home.path());
@@ -117,7 +121,7 @@ fn windows_discovery_and_token_reads_retry_sharing_violation_only() {
     std::fs::write(&paths.discovery, serde_json::to_vec(&sample).unwrap()).unwrap();
     std::fs::write(&paths.token, b"tok123\n").unwrap();
 
-    let hold_exclusive = |path: std::path::PathBuf| {
+    let hold_exclusive = |path: std::path::PathBuf, hold: Duration| {
         let (tx, rx) = mpsc::channel();
         let t = std::thread::spawn(move || {
             let f = std::fs::OpenOptions::new()
@@ -127,26 +131,75 @@ fn windows_discovery_and_token_reads_retry_sharing_violation_only() {
                 .open(&path)
                 .unwrap();
             tx.send(()).unwrap();
-            std::thread::sleep(Duration::from_millis(35));
+            std::thread::sleep(hold);
             drop(f);
         });
         rx.recv().unwrap();
         t
     };
 
-    let t = hold_exclusive(paths.discovery.clone());
-    assert_eq!(paths.read_discovery().unwrap(), Some(sample));
+    // Transient sharing violation succeeds asynchronously while other tasks run.
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let ticker = {
+        let (ticks, stop) = (Arc::clone(&ticks), Arc::clone(&stop));
+        tokio::spawn(async move {
+            while !stop.load(Ordering::Acquire) {
+                ticks.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    };
+    let t = hold_exclusive(paths.discovery.clone(), Duration::from_millis(50));
+    let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+    assert_eq!(paths.read_discovery_until(dl).await.unwrap(), Some(sample));
+    t.join().unwrap();
+    stop.store(true, Ordering::Release);
+    ticker.await.unwrap();
+    assert!(ticks.load(Ordering::Relaxed) >= 2);
+
+    let t = hold_exclusive(paths.token.clone(), Duration::from_millis(40));
+    let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+    assert_eq!(
+        paths.read_token_until(dl).await.unwrap(),
+        Some(b"tok123".to_vec())
+    );
     t.join().unwrap();
 
-    let t = hold_exclusive(paths.token.clone());
-    assert_eq!(paths.read_token().unwrap(), Some(b"tok123".to_vec()));
+    // Sharing violation past the deadline stops at the deadline and returns OS error 32.
+    let t = hold_exclusive(paths.discovery.clone(), Duration::from_millis(350));
+    let sync_start = tokio::time::Instant::now();
+    let sync_err = paths.read_discovery().unwrap_err();
+    assert!(sync_start.elapsed() < Duration::from_millis(100));
+    assert!(matches!(
+        sync_err,
+        crate::ClientError::Io { ref source, .. } if source.raw_os_error() == Some(32)
+    ));
+    let mut opts = crate::ConnectOptions::new(fleet_protocol::ClientKind::Cli, "test");
+    opts.handshake_timeout = Duration::from_millis(60);
+    let connector = crate::Connector::new(paths.clone(), opts);
+    let started = tokio::time::Instant::now();
+    let err = connector.connect().await.unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(50) && elapsed < Duration::from_millis(250),
+        "unexpected deadline duration: {elapsed:?}"
+    );
+    assert!(
+        matches!(
+            err,
+            crate::ClientError::Io { ref source, .. } if source.raw_os_error() == Some(32)
+        ),
+        "{err}"
+    );
     t.join().unwrap();
 
     // Non-sharing I/O errors fail without entering the retry loop.
     std::fs::remove_file(&paths.discovery).unwrap();
     std::fs::create_dir(&paths.discovery).unwrap();
-    let started = Instant::now();
-    let err = paths.read_discovery().unwrap_err();
+    let started = tokio::time::Instant::now();
+    let dl = started + Duration::from_secs(2);
+    let err = paths.read_discovery_until(dl).await.unwrap_err();
     assert!(
         started.elapsed() < Duration::from_millis(200),
         "non-sharing error retried: {:?}",
