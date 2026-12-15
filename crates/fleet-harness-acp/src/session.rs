@@ -4293,17 +4293,20 @@ fn isolate(options: &mut [SessionConfigOption], choice: &SelectChoice) {
 fn primary<'a>(
     options: &'a [SessionConfigOption],
     category: &SessionConfigOptionCategory,
-) -> impl Iterator<Item = &'a SessionConfigOption> + use<'a> {
-    let mut candidates = options.iter().filter(|option| {
+) -> impl Iterator<Item = &'a SessionConfigOption> {
+    let candidates = options.iter().filter(move |option| {
         option.category.as_ref() == Some(category)
             && matches!(option.kind, SessionConfigKind::Select(_))
     });
-    let named = candidates
-        .clone()
-        .find(|option| matches!(option.id.0.as_ref(), "model" | "effort" | "thought_level"));
-    named
-        .or_else(|| candidates.next().filter(|_| candidates.next().is_none()))
-        .into_iter()
+    let named = candidates.clone().find(|option| match category {
+        SessionConfigOptionCategory::Model => option.id.0.as_ref() == "model",
+        SessionConfigOptionCategory::ThoughtLevel => {
+            matches!(option.id.0.as_ref(), "effort" | "thought_level")
+        }
+        _ => false,
+    });
+    let rest = candidates.filter(move |option| named.is_none_or(|first| first.id != option.id));
+    named.into_iter().chain(rest)
 }
 
 /// The current value id of the `what` selector, if the agent has one.
@@ -5221,7 +5224,7 @@ impl AcpSession {
                 && turn.is_some()
                 && !confirmed_select(&last, choice)
             {
-                return Err(select_error());
+                return Err(select_error().not_dispatched());
             }
             let cleared = options.want_effort.is_some() && !offers_effort(&last);
             if cleared {
@@ -9328,6 +9331,10 @@ mod tests {
         options.insert(0, select("other", Model, "smart", &[("smart", "Smart")]));
         assert_eq!(current_of(&options, Named::Model), Some("fast"));
         assert_eq!(find_model(&options, "smart").unwrap().config_id, "model");
+        options[0] = select("compaction_model", Model, "tiny", &[("tiny", "Tiny")]);
+        options[1] = select("chat_model", Model, "fast", &[("fast", "Fast")]);
+        let choice = find_model(&options, "fast");
+        assert!(choice.is_some_and(|model| model.config_id == "chat_model"));
     }
 
     #[test]
