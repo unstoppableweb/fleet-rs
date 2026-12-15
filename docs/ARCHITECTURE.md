@@ -4158,7 +4158,14 @@ that harness is gone or at its usage limit and costs no model call.
   `SHARE_NO_DELETE` for dirs), verify staging and `dst` handles and re-verify
   `dst` after publish rename, and on post-stage failure verify `src_parent`,
   rename `src` back under its original name, re-verify `src_parent`, and
-  restore the original DACL. On incomplete move rollback, the entry stays at
+  restore the original DACL. Move rollback queries the source leaf name via
+  `FileNormalizedNameInfo` and falls back to `FileNameInfo` on Win32 errors
+  `1` (`ERROR_INVALID_FUNCTION`), `50` (`ERROR_NOT_SUPPORTED`), or `87`
+  (`ERROR_INVALID_PARAMETER`) on filesystem or filter drivers (such as SMB or
+  non-NTFS volumes) that do not implement `FileNormalizedNameInfo`;
+  `FileNameInfo` returns the opened name spelling (which can be an 8.3 alias)
+  and is validated as a single path component inside `src_parent`. On
+  incomplete move rollback, the entry stays at
   `.fleet-move-*`, the destination name, or its original name with the
   owner-read descriptor; the error reports the leaf name and `StableFileId`
   when available, or `id=unavailable` when identity lookup fails or has not
