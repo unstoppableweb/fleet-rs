@@ -1940,6 +1940,30 @@ fn recover_empty_dacl_leftover(parent: &File, name: &OsStr, is_dir: bool) -> io:
     if (ctrl & ws::SE_DACL_PROTECTED) == 0 || dacl.is_null() || acl_ace_count(dacl)? != 0 {
         return Err(denied("restricted staging leftover has unexpected DACL"));
     }
+    if !is_dir {
+        let mut std_info = MaybeUninit::<wfs::FILE_STANDARD_INFO>::zeroed();
+        let len = u32::try_from(size_of::<wfs::FILE_STANDARD_INFO>()).unwrap_or(0);
+        // SAFETY: `h` is a valid file handle and `std_info` is writable `FILE_STANDARD_INFO`.
+        if unsafe {
+            wfs::GetFileInformationByHandleEx(
+                h.as_raw_handle().cast(),
+                wfs::FileStandardInfo,
+                std_info.as_mut_ptr().cast(),
+                len,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `GetFileInformationByHandleEx(FileStandardInfo)` succeeded.
+        let std_info = unsafe { std_info.assume_init() };
+        if std_info.Directory {
+            return Err(denied("restricted staging leftover type mismatch"));
+        }
+        if std_info.NumberOfLinks != 1 {
+            return Err(denied("hard-linked staging leftover"));
+        }
+    }
     let next_sd = owner_only_sd(is_dir)?;
     apply_protected_dacl(h.as_handle(), next_sd.raw_descriptor())
 }
@@ -1980,6 +2004,7 @@ fn sweep_entry_recursive(parent: &File, name: &OsStr, attrs: u32, depth: usize) 
                     Err(e2) => return Err(e2),
                 },
                 Err(e2) if e2.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(e2) if e2.kind() == ErrorKind::PermissionDenied => return Err(e2),
                 Err(_) => return Err(e),
             }
         }
@@ -4569,6 +4594,41 @@ mod tests {
         std::fs::remove_file(&hl_peer).unwrap();
         sweep_private_staging_leftovers(&pdir).unwrap();
         assert!(!hl_leftover.exists());
+
+        // Hard-linked empty-DACL leftover is refused BEFORE mutating its DACL.
+        let hl_empty = pdir.join(".fleet-stage-empty-hl");
+        let hl_empty_peer = pdir.join("empty-hl-peer.bin");
+        std::fs::write(&hl_empty, b"empty-shared").unwrap();
+        std::fs::hard_link(&hl_empty, &hl_empty_peer).unwrap();
+        let he_w = open_child_no_follow(
+            &ph,
+            OsStr::new(".fleet-stage-empty-hl"),
+            READ_CONTROL | wfs::WRITE_DAC | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            SHARE_ALL,
+            ChildDisposition::OpenExisting,
+            ChildKind::File,
+        )
+        .unwrap();
+        apply_protected_dacl(he_w.as_handle(), empty_sd.raw_descriptor()).unwrap();
+        let empty_hl_before = sd_snapshot(&he_w);
+        drop(he_w);
+        let he_err = sweep_private_staging_leftovers(&pdir).unwrap_err();
+        assert_eq!(he_err.kind(), ErrorKind::PermissionDenied);
+        assert!(he_err.to_string().contains("hard-linked"), "{he_err}");
+        let he_chk =
+            open_child_owner_dac_no_follow(&ph, OsStr::new(".fleet-stage-empty-hl"), false)
+                .unwrap();
+        assert_eq!(sd_snapshot(&he_chk), empty_hl_before);
+        apply_protected_dacl(
+            he_chk.as_handle(),
+            owner_only_sd(false).unwrap().raw_descriptor(),
+        )
+        .unwrap();
+        drop(he_chk);
+        assert_eq!(std::fs::read(&hl_empty_peer).unwrap(), b"empty-shared");
+        std::fs::remove_file(&hl_empty_peer).unwrap();
+        sweep_private_staging_leftovers(&pdir).unwrap();
+        assert!(!hl_empty.exists());
 
         let make_junction = |junc: &Path, target: &Path| {
             std::fs::create_dir(junc).unwrap();

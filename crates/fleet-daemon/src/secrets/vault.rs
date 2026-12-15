@@ -209,7 +209,7 @@ impl FileVault {
         let (_exclusive, dir) = (LOCK.write(), self.directory()?);
         crate::win_fs::sweep_private_staging_leftovers_in(&dir).map_err(|_| unavailable())?;
         for name in Self::windows_files(&dir, |n| n.starts_with(".tmp-"))? {
-            unlink_win_child(&dir, name.as_ref())?;
+            unlink_win_child(&dir, name.as_ref(), true)?;
         }
         Ok(())
     }
@@ -388,10 +388,33 @@ fn opt_not_found<T>(res: std::io::Result<T>) -> Result<Option<T>, SecretError> {
     }
 }
 #[cfg(windows)]
-fn unlink_win_child(dir: &File, name: &std::ffi::OsStr) -> Result<(), SecretError> {
+fn unlink_win_child(
+    dir: &File,
+    name: &std::ffi::OsStr,
+    require_single_link: bool,
+) -> Result<(), SecretError> {
     use fleet_core::win_fs as w;
     let acc = w::DELETE | w::FILE_READ_ATTRIBUTES | w::SYNCHRONIZE;
-    if let Some(f) = opt_not_found(open_win_child(dir, name, acc))? {
+    let share = if require_single_link {
+        w::SHARE_NO_DELETE
+    } else {
+        w::SHARE_ALL
+    };
+    let open = w::open_child_no_follow(
+        dir,
+        name,
+        acc,
+        share,
+        w::ChildDisposition::OpenExisting,
+        w::ChildKind::File,
+    );
+    if let Some(f) = opt_not_found(open)? {
+        if require_single_link {
+            let id = w::file_identity(&f).map_err(|_| unavailable())?;
+            if id.is_reparse_point() || id.is_dir() || id.links != 1 {
+                return Err(unavailable());
+            }
+        }
         w::delete_handle(&f).map_err(|_| unavailable())?;
     }
     Ok(())
@@ -436,7 +459,7 @@ impl Vault for FileVault {
     }
     fn delete(&self, id: &str) -> Result<(), SecretError> {
         let (_exclusive, dir) = (LOCK.write(), self.directory()?);
-        unlink_win_child(&dir, Self::filename(id).as_ref())
+        unlink_win_child(&dir, Self::filename(id).as_ref(), false)
     }
     fn lost_headers(&self) -> Result<Vec<Secret>, SecretError> {
         let is_lost = |n: &str| {
@@ -718,6 +741,18 @@ mod tests {
         v2.sweep_startup_leftovers(&lock).unwrap();
         assert!(!tmp.exists() && !stg.exists() && !mv.exists());
         assert_eq!(v2.get("keep").unwrap().unwrap().expose(), "secret-val");
+
+        // Hard-linked `.tmp-*` leftover is refused without unlinking either link.
+        let tmp_hl = paths.secrets.join(".tmp-hardlink");
+        let tmp_peer = root.path().join("tmp-hardlink-peer");
+        std::fs::write(&tmp_hl, b"shared-tmp").unwrap();
+        std::fs::hard_link(&tmp_hl, &tmp_peer).unwrap();
+        assert!(v2.sweep_startup_leftovers(&lock).is_err());
+        assert_eq!(std::fs::read(&tmp_hl).unwrap(), b"shared-tmp");
+        assert_eq!(std::fs::read(&tmp_peer).unwrap(), b"shared-tmp");
+        std::fs::remove_file(&tmp_peer).unwrap();
+        v2.sweep_startup_leftovers(&lock).unwrap();
+        assert!(!tmp_hl.exists());
         drop(lock);
     }
 

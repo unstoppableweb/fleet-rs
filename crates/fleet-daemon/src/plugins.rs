@@ -2074,13 +2074,18 @@ fn marketplace_candidates(dir: &Path) -> Vec<PathBuf> {
                     .iter()
                     .filter_map(|plugin| plugin.get("source")?.as_str())
                     .filter_map(|source| {
-                        let rel = source.strip_prefix("./").unwrap_or(source);
-                        if rel.is_empty()
-                            || rel.starts_with(['/', '\\'])
-                            || rel.contains(['\\', ':'])
-                        {
+                        if source.is_empty() || source.contains(['\\', ':']) {
                             return None;
                         }
+                        let rel = if matches!(source, "." | "./") {
+                            ""
+                        } else {
+                            let r = source.trim_start_matches("./");
+                            if r.is_empty() || r.starts_with('/') {
+                                return None;
+                            }
+                            r
+                        };
                         real_subdir(dir, Path::new(rel)).ok()
                     })
                     .collect::<BTreeSet<_>>(),
@@ -2112,17 +2117,27 @@ fn marketplace_candidates(dir: &Path) -> Vec<PathBuf> {
     // agent-plugins source layout first: it carries the richest metadata.
     found.extend(children("plugins", Layout::Source.marker_paths()));
     if let Some(listed) = listed {
-        if found.is_empty() {
+        if !found.is_empty() {
+            let native = listed.into_iter().filter(|candidate| {
+                !found.contains(candidate)
+                    && Layout::Agy
+                        .marker_paths()
+                        .iter()
+                        .any(|marker| real_file(candidate, marker))
+            });
+            return found.iter().cloned().chain(native).collect();
+        }
+        if !listed.is_empty() {
             return listed.into_iter().collect();
         }
-        let native = listed.into_iter().filter(|candidate| {
-            !found.contains(candidate)
-                && Layout::Agy
-                    .marker_paths()
-                    .iter()
-                    .any(|marker| real_file(candidate, marker))
-        });
-        return found.iter().cloned().chain(native).collect();
+        if Layout::ALL
+            .into_iter()
+            .flat_map(Layout::marker_paths)
+            .any(|marker| real_file(dir, marker))
+        {
+            return vec![dir.to_path_buf()];
+        }
+        return Vec::new();
     }
     if found.is_empty() {
         found.extend(children("claude-plugins", Layout::Claude.marker_paths()));
@@ -2638,27 +2653,70 @@ mod tests {
         assert!(read_marketplace_json(opened_fifo.into()).is_none());
     }
 
+    #[test]
+    fn marketplace_root_sources_and_fallback_work_while_escape_paths_fail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("escape");
+        std::fs::create_dir(&outside).unwrap();
+
+        // Explicit `"./"` and `"."` root sources resolve to the marketplace root.
+        for (label, src) in [("dot-slash", "./"), ("dot", ".")] {
+            let m = tmp.path().join(label);
+            std::fs::create_dir_all(m.join(".claude-plugin")).unwrap();
+            std::fs::write(
+                m.join(".claude-plugin/marketplace.json"),
+                format!(r#"{{"plugins":[{{"source":"{src}"}}]}}"#),
+            )
+            .unwrap();
+            assert_eq!(marketplace_candidates(&m), vec![m.clone()], "{label}");
+        }
+
+        // Root-level plugin marker fallback runs when filtered marketplace entries leave no child candidates.
+        let fallback = tmp.path().join("root-fallback");
+        std::fs::create_dir_all(fallback.join(".claude-plugin")).unwrap();
+        std::fs::write(fallback.join("plugin.yaml"), "name: root-plug\n").unwrap();
+        std::fs::write(
+            fallback.join(".claude-plugin/marketplace.json"),
+            r#"{"plugins":[{"source":"C:escape"},{"source":"..\\escape"},{"source":"../escape"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(marketplace_candidates(&fallback), vec![fallback.clone()]);
+
+        // Unsafe drive, root, backslash, and parent paths are refused while `./good` resolves.
+        let market = tmp.path().join("market");
+        let meta = market.join(".claude-plugin");
+        std::fs::create_dir_all(&meta).unwrap();
+        std::fs::create_dir(market.join("good")).unwrap();
+        let abs_out = outside.display().to_string().replace('\\', "\\\\");
+        let doc = format!(
+            r#"{{"plugins":[{{"source":"./good"}},{{"source":"C:escape"}},{{"source":"C:\\escape"}},{{"source":"{abs_out}"}},{{"source":"\\escape"}},{{"source":"/escape"}},{{"source":"..\\escape"}},{{"source":"../escape"}},{{"source":"./..\\escape"}},{{"source":""}}]}}"#
+        );
+        std::fs::write(meta.join("marketplace.json"), &doc).unwrap();
+        assert_eq!(marketplace_candidates(&market), vec![market.join("good")]);
+        for bad in [
+            "C:escape",
+            r"C:\escape",
+            r"\escape",
+            r"..\escape",
+            "../escape",
+        ] {
+            assert!(real_subdir(&market, Path::new(bad)).is_err(), "{bad}");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_marketplace_json_reads_regular_file_and_enforces_cap() {
         let tmp = tempfile::tempdir().unwrap();
         let market = tmp.path().join("market");
-        let outside = tmp.path().join("escape");
         let meta = market.join(".claude-plugin");
         std::fs::create_dir_all(&meta).unwrap();
         std::fs::create_dir(market.join("good")).unwrap();
-        std::fs::create_dir(&outside).unwrap();
         let json_path = meta.join("marketplace.json");
-        let abs_out = outside.display().to_string().replace('\\', "\\\\");
-        let doc = format!(
-            r#"{{"plugins":[{{"source":"./good"}},{{"source":"C:escape"}},{{"source":"C:\\escape"}},{{"source":"{abs_out}"}},{{"source":"\\escape"}},{{"source":"..\\escape"}},{{"source":"../escape"}},{{"source":"./..\\escape"}},{{"source":"."}},{{"source":"./"}}]}}"#
-        );
-        std::fs::write(&json_path, &doc).unwrap();
-        assert_eq!(marketplace_json(&market).as_deref(), Some(doc.as_str()));
+        let doc = r#"{"plugins":[{"source":"./good"}]}"#;
+        std::fs::write(&json_path, doc).unwrap();
+        assert_eq!(marketplace_json(&market).as_deref(), Some(doc));
         assert_eq!(marketplace_candidates(&market), vec![market.join("good")]);
-        for bad in ["C:escape", r"C:\escape", r"\escape", r"..\escape"] {
-            assert!(real_subdir(&market, Path::new(bad)).is_err(), "{bad}");
-        }
         let mut big = String::from(r#"{"plugins":[],"pad":""#);
         big.push_str(&" ".repeat(usize::try_from(MAX_MARKETPLACE_BYTES).unwrap()));
         big.push_str("\"}");

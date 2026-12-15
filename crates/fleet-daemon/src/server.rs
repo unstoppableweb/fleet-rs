@@ -448,6 +448,28 @@ impl InstanceLock {
         paths: &crate::config::Paths,
         #[cfg(windows)] before_sweep: impl FnOnce() + Send + 'static,
     ) -> Result<Self> {
+        #[cfg(windows)]
+        let home = {
+            let abs_home = std::path::absolute(&paths.home)
+                .map_err(|e| ServerError::io("resolve home dir", &paths.home, e))?;
+            let abs_run = std::path::absolute(&paths.run_dir)
+                .map_err(|e| ServerError::io("resolve run dir", &paths.run_dir, e))?;
+            let expected_run = abs_home.join("run");
+            let parent_ok = abs_run
+                .parent()
+                .is_some_and(|p| fleet_core::win_fs::path_eq_ci(p, &abs_home));
+            if !parent_ok || !fleet_core::win_fs::path_eq_ci(&abs_run, &expected_run) {
+                return Err(ServerError::io(
+                    "validate run dir",
+                    &paths.run_dir,
+                    std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "run dir does not match home dir",
+                    ),
+                ));
+            }
+            abs_home
+        };
         files::ensure_run_dir(&paths.run_dir)?;
         let file = files::acquire_lock(&paths.run_dir, &paths.socket).await?;
         #[cfg(unix)]
@@ -496,7 +518,7 @@ impl InstanceLock {
             #[cfg(windows)]
             file,
             #[cfg(windows)]
-            home: paths.home.clone(),
+            home,
             starting,
         })
     }

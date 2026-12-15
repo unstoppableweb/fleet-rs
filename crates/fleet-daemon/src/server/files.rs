@@ -393,5 +393,18 @@ mod tests {
             acquired.is_some(),
             "lock releases after blocking sweep ends"
         );
+        drop(acquired);
+
+        // Mismatched `home` and `run_dir` must fail closed before locking or sweeping.
+        let other = crate::test_tempdir::tempdir().expect("other tempdir");
+        let mut mismatched = Paths::new(dir.path());
+        mismatched.run_dir = other.path().join("run");
+        let mismatch_err = InstanceLock::acquire(&mismatched)
+            .await
+            .expect_err("mismatched run_dir must be refused");
+        assert!(
+            matches!(mismatch_err, ServerError::Io { ref source, .. } if source.kind() == io::ErrorKind::PermissionDenied),
+            "{mismatch_err}"
+        );
     }
 }
