@@ -1668,6 +1668,8 @@ impl MailClaimHandle {
                     });
                 }
                 if wake {
+                    #[cfg(test)]
+                    self.inner.gates.mail_wake.signal(self.session);
                     self.inner.spawn_mail(self.session, true);
                 }
             }

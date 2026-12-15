@@ -248,6 +248,8 @@ pub(crate) struct Inner {
     #[cfg(feature = "test-support")]
     reopen_load_pause: crate::sessions::TestPause,
     #[cfg(feature = "test-support")]
+    mail_lookup_pause: crate::sessions::TestPause,
+    #[cfg(feature = "test-support")]
     notice_claim_gate: tokio::sync::RwLock<()>,
     #[cfg(feature = "test-support")]
     turn_end_check: Mutex<Option<(SessionId, oneshot::Sender<bool>)>>,
@@ -274,6 +276,7 @@ pub(crate) struct Gates {
     pub(crate) send: crate::test_gate::Gate,
     /// Signals when the broker spawns a peer-mail worker.
     pub(crate) mail_spawned: crate::test_gate::Gate,
+    pub(crate) mail_wake: crate::test_gate::Gate,
     pub(crate) mail_taken: crate::test_gate::Gate,
     pub(crate) mail_lookup: crate::test_gate::FailOnce,
     pub(crate) mail_writer_admitted: crate::test_gate::Gate,
@@ -947,6 +950,19 @@ impl Broker {
     }
 
     #[cfg(feature = "test-support")]
+    pub fn mail_lookup_pause(&self) -> &crate::sessions::TestPause {
+        &self.inner.mail_lookup_pause
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn queued_mail_for_test(&self, session: SessionId) -> Vec<String> {
+        let state = self.inner.state.lock();
+        state.mail.get(&session).map_or_else(Vec::new, |queue| {
+            queue.iter().map(|mail| mail.text.clone()).collect()
+        })
+    }
+
+    #[cfg(feature = "test-support")]
     pub async fn pause_notice_claim_for_test(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
         self.inner.notice_claim_gate.write().await
     }
@@ -999,6 +1015,8 @@ impl Broker {
             gates: Gates::default(),
             #[cfg(feature = "test-support")]
             reopen_load_pause: crate::sessions::TestPause::default(),
+            #[cfg(feature = "test-support")]
+            mail_lookup_pause: crate::sessions::TestPause::default(),
             #[cfg(feature = "test-support")]
             notice_claim_gate: tokio::sync::RwLock::default(),
             #[cfg(feature = "test-support")]

@@ -3780,6 +3780,58 @@ async fn queued_reach_mail_riders_are_rechecked_after_opening() {
         "person continues"
     );
     rig.kernel.shutdown().await;
+    Box::pin(check_refused_carrier_mail()).await;
+}
+
+async fn check_refused_carrier_mail() {
+    use fleet_core::Change::Keep;
+    use fleet_daemon::ServiceError;
+
+    let rig = rig(limits()).await;
+    let sessions = &rig.kernel.sessions;
+    let peer = rig.root_with_mode(PermissionMode::FullAccess).await.id;
+    sessions.park(peer).await.unwrap();
+    let denied = rig.root_with_mode(PermissionMode::FullAccess).await.id;
+    let deferred = rig.root_with_mode(PermissionMode::FullAccess).await.id;
+    let allowed = rig.root_with_mode(PermissionMode::FullAccess).await.id;
+    for (from, text) in [
+        (denied, "denied"),
+        (deferred, "deferred"),
+        (allowed, "allowed"),
+    ] {
+        let args = json!({"to": peer, "message": text, "wake": false});
+        let (out, failed) = rig.host_call(from, "fleet_send_message", args).await;
+        assert!(!failed, "{out}");
+        assert_eq!(out["delivery"], "held_until_next_turn");
+    }
+    sessions
+        .update_settings(denied, Keep, Keep, Some(PermissionMode::Ask), None)
+        .await
+        .unwrap();
+    let broker = &rig.kernel.broker;
+    let (reached, release) = broker.mail_lookup_pause().arm(deferred);
+    drop(release);
+    let reached = Mutex::new(reached);
+    let guard: fleet_daemon::reach::SendGuard = Arc::new(move || {
+        let checked = reached.lock().try_recv().is_ok();
+        Box::pin(async move {
+            if checked {
+                return Err(ServiceError::conflict("the carrier guard refuses the turn"));
+            }
+            Ok(())
+        })
+    });
+    let input = TurnInput::text("carrier");
+    let ctx = RequestCtx::internal();
+    let send = sessions.send_turn_as_guarded(&ctx, peer, input, Provenance::Human, Some(guard));
+    let error = Box::pin(send).await.unwrap_err();
+    assert_eq!(error.code, fleet_protocol::error::ErrorCode::Conflict);
+    assert_eq!(error.message, "the carrier guard refuses the turn");
+    assert!(
+        broker.queued_mail_for_test(peer) == ["deferred", "allowed"],
+        "the queue keeps deferred and allowed mail"
+    );
+    rig.kernel.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

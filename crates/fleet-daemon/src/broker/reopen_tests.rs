@@ -340,18 +340,19 @@ async fn a_wake_recorded_before_a_dispatch_does_not_resend_at_once_after_an_ambi
     assert!(
         matches!(attempt.input.content.as_slice(), [ContentBlock::Text { text }] if text.ends_with("queued mail"))
     );
-    Box::pin(accept_mail_input(&rig, root, attempt.input.echo_id())).await;
+    let notices = claim_notices(&rig);
+    let (mut wake, _signal) = inner.gates.mail_wake.arm(root);
+    queue_peer_mail(&rig, root, "tail");
     let timeout = Err(HarnessError::Timeout("dispatch"));
     attempt.reply.send(timeout).unwrap();
     let verdict = mail_step("mail verdict", exiting).await.unwrap();
     assert_eq!(verdict, Some(Timeout));
 
-    let (mut next, _signal) = inner.gates.mail_spawned.arm(root);
     let (finished, _signal) = inner.gates.mail_finished.arm(root);
     finish.send(()).unwrap();
     mail_step("the worker exits", finished).await.unwrap();
-    assert!(next.try_recv().is_err(), "the mail waits for a new wake");
-    assert_eq!(mail_queue(&rig, root), [] as [String; 0]);
+    assert!(wake.try_recv().is_err(), "the tail waits for a new wake");
+    Box::pin(check_timeout_tail(&rig, root, &mut attempts, notices)).await;
     Box::pin(rig.kernel.shutdown()).await;
 }
 
@@ -367,19 +368,39 @@ async fn gated_mail_rig() -> (
     (rig, root, attempts)
 }
 
-async fn accept_mail_input(rig: &Rig, root: SessionId, echo: fleet_core::ItemId) {
-    let receipt = HarnessEvent::InputSettled {
-        echo,
-        item: Some(echo),
-    };
-    rig.probe.sink(root).send(receipt).await.unwrap();
-    let accepted =
-        move |db: &rusqlite::Connection| fleet_store::items::input_recorded(db, root, echo);
-    let store = &rig.kernel.deps.store;
-    Box::pin(wait_for("the recipient accepts the input", || async {
-        store.read(accepted).await.unwrap().then_some(())
-    }))
-    .await;
+async fn check_timeout_tail(
+    rig: &Rig,
+    root: SessionId,
+    attempts: &mut ClaimDispatches,
+    mut notices: crate::bus::Subscription,
+) {
+    assert!(
+        mail_queue(rig, root) == ["tail"],
+        "the queue contains only the tail"
+    );
+    let warnings = tokio::time::timeout(WAIT, async {
+        loop {
+            let count = claim_warning_count(&mut notices, root).await;
+            if count > 0 {
+                break count;
+            }
+        }
+    })
+    .await
+    .unwrap_or(0);
+    assert!(warnings == 1, "one delivery warning appears");
+    rig.actor_idle(root).await;
+    assert!(attempts.try_recv().is_err());
+    let (finished, _signal) = rig.inner().gates.mail_finished.arm(root);
+    rig.inner().after_idle(root);
+    let attempt = retry_dispatch(attempts).await;
+    assert!(
+        matches!(attempt.input.content.as_slice(), [ContentBlock::Text { text }] if text.ends_with("\ntail"))
+    );
+    attempt.reply.send(Ok(())).unwrap();
+    mail_step("the tail worker exits", finished).await.unwrap();
+    assert_eq!(mail_queue(rig, root), [] as [String; 0]);
+    assert!(attempts.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -387,7 +408,8 @@ async fn a_carrier_with_an_ambiguous_dispatch_keeps_the_head_unsent_wake() {
     let (rig, root, mut attempts) = gated_mail_rig().await;
     let inner = rig.inner();
     queue_peer_mail(&rig, root, "rider");
-    let (mut worker, _signal) = inner.gates.mail_spawned.arm(root);
+    let notices = claim_notices(&rig);
+    let (mut wake, _signal) = inner.gates.mail_wake.arm(root);
     let ctx = RequestCtx::internal();
     let sessions = &rig.kernel.sessions;
     let send = sessions.send_turn(&ctx, root, TurnInput::text("carrier"));
@@ -396,7 +418,7 @@ async fn a_carrier_with_an_ambiguous_dispatch_keeps_the_head_unsent_wake() {
         assert_eq!(attempt.input.content.len(), 2);
         assert_eq!(Box::pin(rig.state(root)).await, SessionState::Idle);
         inner.after_idle(root);
-        Box::pin(accept_mail_input(&rig, root, attempt.input.echo_id())).await;
+        queue_peer_mail(&rig, root, "tail");
         attempt
             .reply
             .send(Err(HarnessError::Timeout("dispatch")))
@@ -406,8 +428,8 @@ async fn a_carrier_with_an_ambiguous_dispatch_keeps_the_head_unsent_wake() {
         result.unwrap_err().code,
         fleet_protocol::error::ErrorCode::Timeout
     );
-    assert!(worker.try_recv().is_err(), "the rider waits for a new wake");
-    assert_eq!(mail_queue(&rig, root), [] as [String; 0]);
+    assert!(wake.try_recv().is_err(), "the tail waits for a new wake");
+    Box::pin(check_timeout_tail(&rig, root, &mut attempts, notices)).await;
     Box::pin(rig.kernel.shutdown()).await;
 }
 
@@ -4361,11 +4383,8 @@ async fn queue_codex_handoff(rig: &Rig, recipient: SessionId) {
     );
 }
 
-async fn check_delegate_mail_reopen(rig: &Rig, parent: SessionId, handoff: bool) {
+async fn check_mail_reopen(rig: &Rig, recipient: SessionId, handoff: bool) {
     let sessions = &rig.kernel.sessions;
-    let agent = format!("{LONG},restart_settings=1");
-    let recipient = rig.delegate(parent, &agent, &"x".repeat(400)).await;
-    rig.finish(parent, recipient).await;
     rig.wait_state(recipient, &SessionState::Idle).await;
     let generation = sessions.mail_actor(recipient).unwrap();
     if handoff {
@@ -4389,10 +4408,10 @@ async fn check_delegate_mail_reopen(rig: &Rig, parent: SessionId, handoff: bool)
     assert_eq!(
         mail_queue(rig, recipient),
         [] as [String; 0],
-        "the reopened delegate takes the queued message"
+        "the reopened session takes the queued message"
     );
     assert_ne!(sessions.mail_actor(recipient).unwrap(), generation);
-    let texts = wait_for("the delegate receives the message", || async {
+    let texts = wait_for("the session receives the message", || async {
         let texts = rig.user_texts(recipient).await;
         texts
             .iter()
@@ -4484,8 +4503,30 @@ async fn guarded_delegate_handoff_rechecks_authority_before_driver_open() {
             )
             .await;
         for handoff in [false, true] {
-            Box::pin(check_delegate_mail_reopen(&rig, parent, handoff)).await;
+            let agent = format!("{LONG},restart_settings=1");
+            let recipient = rig.delegate(parent, &agent, &"x".repeat(400)).await;
+            rig.finish(parent, recipient).await;
+            Box::pin(check_mail_reopen(&rig, recipient, handoff)).await;
         }
+        let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        *rig.probe.dispatch.lock() = Some(dispatch);
+        let root = rig
+            .root_with("fake:chunks=1,restart_settings=1,dispatch_gate=1")
+            .await;
+        let mut check = Box::pin(check_mail_reopen(&rig, root, false));
+        let mut count = 0;
+        loop {
+            tokio::select! {
+                () = &mut check => break,
+                Some(attempt) = attempts.recv() => {
+                    assert_eq!(attempt.session, root);
+                    assert!(claim_adapter_input(&attempt));
+                    count += 1;
+                    attempt.reply.send(Ok(())).unwrap();
+                }
+            }
+        }
+        assert_eq!(count, 1);
         let recipient = rig.long_delegate(parent).await;
         rig.finish(parent, recipient).await;
         rig.wait_state(recipient, &SessionState::Idle).await;

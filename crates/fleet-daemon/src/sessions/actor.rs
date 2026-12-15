@@ -4383,6 +4383,25 @@ impl Actor {
                     }
                     rechecks += 1;
                 };
+                let mut refused = Vec::new();
+                let mut omitted = Vec::new();
+                let mut denied = Vec::new();
+                for (rider, verdict) in riders.iter().zip(verdicts) {
+                    if let Err(error) = verdict
+                        && rider.block < input.content.len()
+                    {
+                        refused.push(rider.block);
+                        if let Some(position) = rider.mail_position {
+                            omitted.push(position);
+                            if error.code == fleet_protocol::error::ErrorCode::Unauthorized {
+                                denied.push(position);
+                            }
+                        }
+                    }
+                }
+                if !mail_from_worker && let Some(mail) = &mail {
+                    mail.observe(crate::broker::MailEvidence::Select { omitted, denied });
+                }
                 if let Err(refused) = own {
                     if mail_from_worker && let Some(mail) = &mail {
                         mail.observe(crate::broker::MailEvidence::Select {
@@ -4422,25 +4441,6 @@ impl Actor {
                         return Ok(());
                     }
                     return Err(CallError::Rejected(refused).into());
-                }
-                let mut refused = Vec::new();
-                let mut omitted = Vec::new();
-                let mut denied = Vec::new();
-                for (rider, verdict) in riders.iter().zip(verdicts) {
-                    if let Err(error) = verdict
-                        && rider.block < input.content.len()
-                    {
-                        refused.push(rider.block);
-                        if let Some(position) = rider.mail_position {
-                            omitted.push(position);
-                            if error.code == fleet_protocol::error::ErrorCode::Unauthorized {
-                                denied.push(position);
-                            }
-                        }
-                    }
-                }
-                if !mail_from_worker && let Some(mail) = &mail {
-                    mail.observe(crate::broker::MailEvidence::Select { omitted, denied });
                 }
                 refused.sort_unstable();
                 for &block in refused.iter().rev() {

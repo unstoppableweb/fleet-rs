@@ -602,7 +602,7 @@ impl Env {
                             }
                             self.check_harness_launch(&live.row.lock().harness, request.origin)?;
                             if let Some(mail) = &plan.mail
-                                && live.row.lock().parent.is_some()
+                                && (reopen.is_err() || live.row.lock().parent.is_some())
                             {
                                 mail.prepare_reopen(&live.generation);
                             }

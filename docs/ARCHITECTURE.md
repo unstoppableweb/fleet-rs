@@ -1673,7 +1673,9 @@ daemon restart without a persisted counter or deleted-child records.
     reads the same generation. Every committed report remains inspectable.
     - *Away.* The broker marks a parent as `stopped` when it stops or fails with active delegates.
       The `session_ended` hook clears queued notices before the actor releases its slot.
-      Eligible unsent mail stays in queue order. The `session_resumed` hook marks the parent
+      A failed session releases its queued mail and the byte charge for that mail.
+      A visible stop or an ordinary park keeps eligible unsent mail in queue order.
+      The `session_resumed` hook marks the parent
       as `reopening`. When the guard drops, `reopen_ended` clears only the matching reopen ID.
     - *Loading and inspection.* A stopped parent has no runnable batch.
       Reopen merges at most one store page (500 durable rows) with live arrivals,

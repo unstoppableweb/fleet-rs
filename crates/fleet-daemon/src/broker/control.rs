@@ -690,6 +690,12 @@ impl Inner {
                         "the authority lookup is unavailable",
                     ));
                 }
+                #[cfg(feature = "test-support")]
+                if !inner.mail_lookup_pause.released(from, ()).await {
+                    return Err(ServiceError::internal(
+                        "the authority lookup is unavailable",
+                    ));
+                }
                 let floor = inner
                     .reach
                     .queued_sender_floor_checked(from, &authority)
