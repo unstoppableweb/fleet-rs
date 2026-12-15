@@ -46,6 +46,45 @@ pub fn session_homes_unknown_from_env() -> bool {
     std::env::var_os(SESSION_HOME_ENV).is_some_and(|value| value == SESSION_HOME_UNKNOWN)
 }
 
+#[cfg(windows)]
+fn windows_dir_id(path: &std::path::Path) -> std::io::Result<crate::win_fs::StableFileId> {
+    let canon = std::fs::canonicalize(path)?;
+    let file = crate::win_fs::open_dir_walk_no_follow(&canon)?;
+    crate::win_fs::file_identity(&file)?.stable_id()
+}
+
+#[cfg(windows)]
+fn same_windows_fallback_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let abs_eq = || {
+        matches!(
+            (std::path::absolute(a), std::path::absolute(b)),
+            (Ok(aa), Ok(ab)) if crate::win_fs::path_eq_ci(&aa, &ab)
+        )
+    };
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => crate::win_fs::path_eq_ci(&ca, &cb),
+        (Ok(ca), Err(_)) => {
+            std::path::absolute(b).is_ok_and(|ab| crate::win_fs::path_eq_ci(&ca, &ab)) || abs_eq()
+        }
+        (Err(_), Ok(cb)) => {
+            std::path::absolute(a).is_ok_and(|aa| crate::win_fs::path_eq_ci(&aa, &cb)) || abs_eq()
+        }
+        (Err(_), Err(_)) => abs_eq(),
+    }
+}
+
+#[cfg(windows)]
+fn same_windows_existing_with(
+    a: &std::path::Path,
+    b: &std::path::Path,
+    id_fn: impl Fn(&std::path::Path) -> std::io::Result<crate::win_fs::StableFileId>,
+) -> bool {
+    match (id_fn(a), id_fn(b)) {
+        (Ok(fa), Ok(fb)) => fa == fb,
+        _ => same_windows_fallback_path(a, b),
+    }
+}
+
 /// Whether `a` and `b` are the same directory: the same device and inode
 /// when both exist (so a macOS firmlink or a bind mount, two paths to one
 /// directory, still match), the same absolute path when neither exists, and
@@ -59,24 +98,15 @@ pub fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
             a.dev() == b.dev() && a.ino() == b.ino()
         }
         #[cfg(windows)]
-        (Ok(_), Ok(_)) => matches!(
-            (
-                std::fs::canonicalize(a)
-                    .and_then(|canon| crate::win_fs::open_dir_walk_no_follow(&canon))
-                    .and_then(|file| crate::win_fs::file_identity(&file)?.stable_id()),
-                std::fs::canonicalize(b)
-                    .and_then(|canon| crate::win_fs::open_dir_walk_no_follow(&canon))
-                    .and_then(|file| crate::win_fs::file_identity(&file)?.stable_id()),
-            ),
-            (Ok(fa), Ok(fb)) if fa == fb
-        ),
+        (Ok(_), Ok(_)) => same_windows_existing_with(a, b, windows_dir_id),
         #[cfg(not(any(unix, windows)))]
         (Ok(_), Ok(_)) => std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok(),
         #[cfg(windows)]
-        (Err(_), Err(_)) => matches!(
-            (std::path::absolute(a), std::path::absolute(b)),
-            (Ok(aa), Ok(ab)) if crate::win_fs::path_eq_ci(&aa, &ab)
-        ),
+        (Err(_), Err(_)) => same_windows_fallback_path(a, b),
+        #[cfg(windows)]
+        (Ok(_), Err(e)) | (Err(e), Ok(_)) if e.kind() != std::io::ErrorKind::NotFound => {
+            same_windows_fallback_path(a, b)
+        }
         #[cfg(not(windows))]
         (Err(_), Err(_)) => std::path::absolute(a).ok() == std::path::absolute(b).ok(),
         _ => false,
@@ -278,6 +308,47 @@ mod tests {
                 .to_ascii_uppercase()
                 .replace('\\', "/");
             assert!(same_dir(&missing_a, std::path::Path::new(&miss_alt)));
+
+            let file_a = dir_a.path().join("entry.txt");
+            let file_b = dir_b.path().join("entry.txt");
+            std::fs::write(&file_a, b"a").unwrap();
+            std::fs::write(&file_b, b"b").unwrap();
+            let file_a_alt = crate::file_uri::strip_verbatim(&file_a.to_string_lossy())
+                .to_ascii_uppercase()
+                .replace('\\', "/");
+            assert!(same_dir(&file_a, std::path::Path::new(&file_a_alt)));
+            assert!(!same_dir(&file_a, &file_b));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_dir_windows_falls_back_on_identity_errors() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let raw = crate::file_uri::strip_verbatim(&dir_a.path().to_string_lossy());
+        let alt = raw.to_ascii_uppercase().replace('\\', "/");
+        let junc = dir_b.path().join("redirect");
+        crate::win_fs::tests::create_ntfs_junction(&junc, dir_a.path()).unwrap();
+
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::Unsupported,
+        ] {
+            let fail = |_: &std::path::Path| Err(std::io::Error::from(kind));
+            assert!(same_windows_existing_with(
+                dir_a.path(),
+                std::path::Path::new(&alt),
+                fail
+            ));
+            assert!(same_windows_existing_with(dir_a.path(), &junc, fail));
+            assert!(!same_windows_existing_with(
+                dir_a.path(),
+                dir_b.path(),
+                fail
+            ));
+        }
+
+        std::fs::remove_dir(&junc).unwrap();
     }
 }

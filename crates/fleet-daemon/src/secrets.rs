@@ -113,6 +113,9 @@ impl SecretSource {
             };
         }
         if let Some(path) = text.strip_prefix("file:") {
+            #[cfg(windows)]
+            let ok = fleet_core::file_uri::is_host_secret_file_path(path);
+            #[cfg(not(windows))]
             let ok = !path.is_empty()
                 && (path.starts_with('/') || path.starts_with("~/"))
                 && !path.contains('\0');
@@ -380,7 +383,11 @@ impl SecretStore {
 }
 
 fn expand(path: &str) -> PathBuf {
-    match path.strip_prefix("~/") {
+    #[cfg(windows)]
+    let home_tail = path.strip_prefix("~/").or_else(|| path.strip_prefix(r"~\"));
+    #[cfg(not(windows))]
+    let home_tail = path.strip_prefix("~/");
+    match home_tail {
         Some(rest) => directories::BaseDirs::new()
             .map_or_else(|| PathBuf::from("."), |d| d.home_dir().to_path_buf())
             .join(rest),
@@ -651,6 +658,70 @@ mod tests {
         ] {
             assert!(SecretSource::parse(&r(bad)).is_err(), "{bad}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_references_parse_and_expand() {
+        for raw in [
+            r"file:C:\tokens\tok",
+            "file:C:/tokens/tok",
+            r"file:\\?\C:\tokens\tok",
+            "file:~/sub/tok",
+            r"file:~\sub\tok",
+        ] {
+            assert_eq!(
+                SecretSource::parse(&r(raw)).unwrap(),
+                SecretSource::File(raw.strip_prefix("file:").unwrap().to_owned()),
+                "{raw}"
+            );
+        }
+        for bad in [
+            "file:/etc/tok",
+            "file:~/",
+            r"file:~\",
+            "file:~/../x",
+            r"file:~\..\x",
+            r"file:C:\CON",
+            "file:C:rel",
+        ] {
+            assert!(SecretSource::parse(&r(bad)).is_err(), "{bad}");
+        }
+        let home = directories::BaseDirs::new()
+            .map_or_else(|| PathBuf::from("."), |d| d.home_dir().to_path_buf());
+        assert_eq!(expand("~/sub/tok"), home.join("sub/tok"));
+        assert_eq!(expand(r"~\sub\tok"), home.join(r"sub\tok"));
+        assert_eq!(expand(r"C:\tokens\tok"), PathBuf::from(r"C:\tokens\tok"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_file_references_parse_and_expand() {
+        for raw in [
+            "file:/etc/tok",
+            "file:~/sub/tok",
+            "file:~/../shared/token",
+            "file:~/C:token",
+            "file:~/",
+        ] {
+            assert_eq!(
+                SecretSource::parse(&r(raw)).unwrap(),
+                SecretSource::File(raw.strip_prefix("file:").unwrap().to_owned()),
+                "{raw}"
+            );
+        }
+        for bad in [
+            r"file:C:\tokens\tok",
+            r"file:~\sub\tok",
+            "file:relative/path",
+            "file:/a\0b",
+        ] {
+            assert!(SecretSource::parse(&r(bad)).is_err(), "{bad}");
+        }
+        let home = directories::BaseDirs::new()
+            .map_or_else(|| PathBuf::from("."), |d| d.home_dir().to_path_buf());
+        assert_eq!(expand("~/sub/tok"), home.join("sub/tok"));
+        assert_eq!(expand(r"~\sub\tok"), PathBuf::from(r"~\sub\tok"));
     }
 
     #[tokio::test]

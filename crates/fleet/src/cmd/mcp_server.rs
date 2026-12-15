@@ -1258,15 +1258,24 @@ mod tests {
             assert!(parse_reference(r"file:C:\secrets\tok", &name, "TOKEN").is_ok());
             assert!(parse_reference(r"file:C:\a\..\b", &name, "TOKEN").is_ok());
             assert!(parse_reference(r"file:~\sub\tok", &name, "TOKEN").is_ok());
-            assert!(parse_reference("file:/etc/tok", &name, "TOKEN").is_err());
+            for bad in ["file:/etc/tok", "file:~/", "file:~/../x", "file:~/C:token"] {
+                assert!(parse_reference(bad, &name, "TOKEN").is_err(), "{bad}");
+            }
         }
         #[cfg(not(windows))]
         {
-            assert!(parse_reference("file:/etc/tok", &name, "TOKEN").is_ok());
-            assert!(parse_reference("file:/a/../b", &name, "TOKEN").is_ok());
+            for ok in [
+                "file:/etc/tok",
+                "file:/a/../b",
+                "file:~/",
+                "file:~/../shared/token",
+                "file:~/C:token",
+            ] {
+                assert!(parse_reference(ok, &name, "TOKEN").is_ok(), "{ok}");
+            }
             assert!(parse_reference(r"file:C:\secrets\tok", &name, "TOKEN").is_err());
         }
-        for bad in ["file:~/", "file:~/../x", r"file:~\..\x", "file:C:rel"] {
+        for bad in [r"file:~\..\x", "file:C:rel"] {
             assert!(parse_reference(bad, &name, "TOKEN").is_err(), "{bad}");
         }
     }

@@ -36,23 +36,20 @@ fn has_control_byte(s: &str) -> bool {
 }
 
 fn is_secret_file_path_for(path: &str, windows: bool) -> bool {
+    if !windows {
+        return !path.contains('\0') && (path.starts_with('/') || path.starts_with("~/"));
+    }
     if path.is_empty() || has_control_byte(path) {
         return false;
     }
-    if let Some(tail) = path
-        .strip_prefix("~/")
-        .or_else(|| windows.then(|| path.strip_prefix(r"~\")).flatten())
-    {
+    if let Some(tail) = path.strip_prefix("~/").or_else(|| path.strip_prefix(r"~\")) {
         let bytes = tail.as_bytes();
         let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
         return !tail.is_empty()
             && !tail.starts_with(['/', '\\'])
             && !has_drive
             && !has_dotdot(tail, true)
-            && (!windows || !has_reserved_windows_segment(tail));
-    }
-    if !windows {
-        return path.starts_with('/');
+            && !has_reserved_windows_segment(tail);
     }
     let clean = path.strip_prefix(r"\\?\").unwrap_or(path);
     is_windows_drive_path(clean) && !has_reserved_windows_segment(&clean[3..])
@@ -99,6 +96,7 @@ fn parse_unc(rest: &str, allow_backslash: bool) -> Option<(&str, &str, &str)> {
     });
     let host_ok = !host.is_empty()
         && !matches!(host, "." | ".." | "?")
+        && !host.eq_ignore_ascii_case("localhost")
         && !host.contains(':')
         && !host.chars().any(char::is_whitespace);
     (host_ok && !share.is_empty() && !matches!(share, "." | "..") && !has_dotdot(tail, true))
@@ -186,7 +184,8 @@ fn parse_uri(uri: &str, flags: u8) -> Option<Cow<'_, str>> {
     let (scheme, rest) = uri.split_once("://")?;
     if !scheme.eq_ignore_ascii_case("file")
         || rest.is_empty()
-        || has_control_byte(rest)
+        || (win && has_control_byte(rest))
+        || (!win && rest.contains('\0'))
         || (!allow_percent && rest.contains('%'))
     {
         return None;
@@ -256,16 +255,20 @@ mod tests {
 
         for (uri, flags, want) in [
             ("file:///tmp/a b", ux_lit, Some("/tmp/a b")),
+            ("file:///tmp/a\tb", ux_lit, Some("/tmp/a\tb")),
+            ("file:///tmp/a\0b", ux_lit, None),
             ("FILE://LOCALHOST/tmp/a", 0, Some("/tmp/a")),
             ("file:///C:/a", ux_lit, Some("/C:/a")),
             ("file://s/sh/a", ux_lit, None),
             ("file:////s/sh/a", win_lit, Some(r"\\s\sh\a")),
             ("file:///tmp/a b", win_lit, Some("/tmp/a b")),
+            ("file:///tmp/a\tb", win_lit, None),
         ] {
             assert_eq!(parse_uri(uri, flags).as_deref(), want, "{uri}");
         }
 
         assert_eq!(path_to_literal_uri("/tmp/a b"), "file:///tmp/a b");
+        assert_eq!(path_to_literal_uri("/tmp/a\tb"), "file:///tmp/a\tb");
         for (src, uri, back) in [
             (r"C:\a\b", "file:///C:/a/b", r"C:\a\b"),
             (r"\\?\C:\a\b", "file:///C:/a/b", r"C:\a\b"),
@@ -299,6 +302,8 @@ mod tests {
             "file://C:/a",
             "file://localhost/C:/a/../x",
             "file://localhost//s/sh",
+            "file:////localhost/share/x",
+            "file:////LOCALHOST/share/x",
             "file:////./pipe/x",
             "file:////?/C:/a",
             "file:////s/",
@@ -318,7 +323,9 @@ mod tests {
             "file:///C:/a%20b",
             "file:///tmp/r",
             "file://localhost/tmp/r",
+            "file://localhost/share/x",
             "file://localhost/s",
+            "file:////localhost/share/x",
             "file:///tmp/a/../b",
         ] {
             assert_eq!(parse_uri(bad, 1), None, "{bad}");
@@ -328,6 +335,9 @@ mod tests {
             r"\\s",
             r"\\s\",
             r"\\\sh",
+            r"\\localhost\share\x",
+            r"\\LOCALHOST\share\x",
+            r"\\?\UNC\localhost\share\x",
             r"\\s\sh\..\x",
             r"C:\a\..\x",
             r"\\.\pipe\x",
@@ -361,15 +371,20 @@ mod tests {
             (r"C:\a\k", false, true),
             ("C:/a/k", false, true),
             (r"\\?\C:\a\k", false, true),
-            ("~/", false, false),
+            ("~/", true, false),
             (r"~\", false, false),
-            ("~/../x", false, false),
+            ("~/../x", true, false),
+            ("~/../shared/token", true, false),
+            ("~/C:token", true, false),
             (r"~\..\x", false, false),
-            (r"~/C:\x", false, false),
-            ("~//x", false, false),
+            (r"~/C:\x", true, false),
+            ("~//x", true, false),
             (r"~\a\..\b", false, false),
             (r"C:\a\..\b", false, true),
             ("/a/../b", true, false),
+            ("/a\tb", true, false),
+            ("/a\0b", false, false),
+            ("~/a\0b", false, false),
             ("C:rel", false, false),
             ("rel/k", false, false),
             (r"C:\CON", false, false),
@@ -385,5 +400,73 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_host_localhost_unc_is_refused() {
+        for raw in [
+            r"\\localhost\share\x",
+            r"\\LOCALHOST\share\x",
+            r"\\?\UNC\localhost\share\x",
+        ] {
+            assert!(try_path_to_literal_uri(raw).is_none(), "{raw}");
+            assert!(path_to_encoded_uri(Path::new(raw)).is_none(), "{raw}");
+            assert_eq!(strip_literal_uri(&path_to_literal_uri(raw)), None, "{raw}");
+        }
+        assert_eq!(strip_literal_uri("file:////localhost/share/x"), None);
+        assert_eq!(parse_local_file_uri("file://localhost/share/x"), None);
+        assert_eq!(
+            parse_local_file_uri("file://localhost/C:/r").as_deref(),
+            Some(r"C:\r")
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_host_file_uri_and_path_rules() {
+        for ok in [
+            "/etc/tok",
+            "~/sub/tok",
+            "~/../shared/token",
+            "~/C:token",
+            "~/",
+            "/tmp/a\tb",
+        ] {
+            assert!(is_host_secret_file_path(ok), "{ok}");
+        }
+        for bad in ["", "rel/tok", r"C:\a\k", r"~\sub\tok", "/a\0b", "~/a\0b"] {
+            assert!(!is_host_secret_file_path(bad), "{bad}");
+        }
+
+        assert_eq!(
+            strip_literal_uri("file:///tmp/a\tb/shot.png").as_deref(),
+            Some("/tmp/a\tb/shot.png")
+        );
+        assert_eq!(strip_literal_uri("file:///tmp/a\0b"), None);
+        assert_eq!(
+            strip_literal_uri("file://localhost/tmp/a").as_deref(),
+            Some("/tmp/a")
+        );
+        assert_eq!(strip_literal_uri("file://s/sh/a"), None);
+        assert_eq!(
+            strip_literal_uri(&path_to_literal_uri(r"\\localhost\share\x")),
+            None
+        );
+        assert!(try_path_to_literal_uri(r"\\localhost\share\x").is_none());
+        assert_eq!(path_to_literal_uri("/tmp/a\tb"), "file:///tmp/a\tb");
+        assert_eq!(
+            parse_local_file_uri("file:///tmp/a").as_deref(),
+            Some("/tmp/a")
+        );
+        assert_eq!(
+            parse_local_file_uri("file://localhost/tmp/a").as_deref(),
+            Some("/tmp/a")
+        );
+        assert_eq!(parse_local_file_uri("file://s/sh/a"), None);
+        assert_eq!(
+            parse_unencoded_local_file_url("file:///tmp/a"),
+            Some(PathBuf::from("/tmp/a"))
+        );
     }
 }
