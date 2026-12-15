@@ -7849,14 +7849,14 @@ A process-free daemon config test checks that omitting `telemetry` adds
   refuses the entire request if it includes `select` and the daemon does not
   advertise `session.select`. The daemon requires an exact match in the agent
   and endpoint catalog. An unknown or empty catalog does not permit a choice.
+  Fleet refuses the choice if the agent requires a model guard.
   Fleet stores the request in the session row. A fork does not copy the extra
-  select choice.
-  A handoff clears it. On open and resume, Fleet checks the fresh offer and
-  applies the extra option after permission mode, primary model and effort.
-  The set reply must contain exactly one option with that ID. It must be a
-  select with the requested current value. Otherwise the open fails.
-  A guarded agent also confirms the primary settings before the prompt.
-  The last reply must show the extra choice. A notification does not confirm it.
+  select choice. A handoff clears it. A new endpoint must offer the choice.
+  At creation, Fleet checks the offer again after it sets the permission
+  mode, primary model and effort. Then it sets the extra option.
+  The set reply must show that ID once, as a select with the requested
+  current value. Otherwise the open fails. Fleet does not set the option
+  on resume or load. After resume, Fleet cannot promise the value.
 - **Resume and model guard (phase 03).** A resume or load resets `agy` to
   its default model and effort (`gemini-4-neon`, `high`). The preset sets
   `AcpAgentConfig::require_model` on both the native and CLIProxyAPI-routed
@@ -7864,7 +7864,7 @@ A process-free daemon config test checks that omitting `telemetry` adds
   - *Standalone creation.* `fleet session new` and `fleet_session_create`
     accept a named effort for the built-in Antigravity preset before the route
     has a learned catalog. Fleet checks the model's levels when the route has
-    a catalog. Without an extra select choice, Fleet confirms the pair once during
+    a catalog. Fleet confirms the model and effort with `agy` once during
     create. It checks an idle create at open. If the create includes a prompt,
     its check replaces the normal confirmation for that prompt, before dispatch.
     If `agy` omits the selector or does not offer the level, create returns an

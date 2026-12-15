@@ -712,7 +712,7 @@ async fn open_session_inner(
         open_authority: None,
         resume_mode: resume_mode.clone(),
         reasoning_effort: session.reasoning_effort.clone().or(explicit.effort),
-        select: session.select.clone(),
+        select: session.select.as_ref().filter(|_| is_new || first_turn.as_ref().is_some_and(|turn| turn.announce_failure)).cloned(),
         startup_effort_check: match &first_turn {
             Some(first) if first.confirm_startup_effort => StartupEffortCheck::FirstPrompt(first.turn),
             None if guarded_new && session.parent.is_none() && session.reasoning_effort.is_some() => {

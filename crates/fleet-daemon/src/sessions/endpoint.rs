@@ -28,6 +28,7 @@ use super::index::{Live, Slot};
 use crate::endpoints::{Prepared, is_antigravity};
 use crate::error::{ServiceError, ServiceResult};
 
+pub(super) const NO_SELECT: &str = "This route does not offer the requested select choice.";
 const ROUTE_OPEN_PERMITS: u32 = 65_536;
 pub(super) const REQUIRED_PROXY_UNSUPPORTED: &str = "not supported for this agent yet";
 
@@ -266,6 +267,12 @@ impl Env {
             return Err(ServiceError::unsupported(
                 "this harness cannot route an endpoint",
             ));
+        }
+        if let Some(choice) = &row.select
+            && !choice
+                .offered_by(&driver.select_options_for_route(harness.agent.as_deref(), endpoint))
+        {
+            return Err(ServiceError::invalid(NO_SELECT));
         }
         prepare(self, endpoint, true, &harness, row.model.as_deref()).await?;
         Ok(())

@@ -216,7 +216,8 @@ Read-only (safe to call freely):
   For one extra ACP option, pass `select: {id, value}` to `fleet_session_create`.
   Use the exact option ID and value ID from the selected route, not the names.
   If the list is empty, create a session on that route without `select` first.
-  Fleet requires confirmation before the first prompt and again on resume.
+  Agents with a model guard do not accept this choice.
+  Fleet checks the value before the first prompt. After resume, Fleet cannot promise the value.
   To change or clear the choice, create a new session.
   The built-in Antigravity preset reports `reasoning_effort: true` before Fleet learns
   the model levels. The model rows list levels only after Fleet learns them.
@@ -308,6 +309,7 @@ Create and change things:
   mark). Refused while sessions are live or changes are uncommitted, unless `force`, which stops
   the sessions. Recycling resets nothing. Requires the `worktree.reuse` daemon feature.
 - `fleet_session_create` - start a session (optionally with a first `prompt`).
+  If the result includes `initial_turn_error`, do not wait for a reply.
   For `harness: "acp", agent: "antigravity"`, a standalone create accepts `effort`
   before Fleet learns the model levels. If Antigravity does not offer the level,
   the tool returns an error before any prompt.

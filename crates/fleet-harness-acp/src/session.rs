@@ -625,6 +625,7 @@ struct ModeSurface {
 #[derive(Default)]
 struct SessionOptions {
     select: Option<Box<SelectChoice>>,
+    select_offered: bool,
     values: Vec<SessionConfigOption>,
     applied_turn_model: Option<(TurnId, CompactString)>,
     /// Requests queued on the wire but not yet applied by the actor.
@@ -715,9 +716,20 @@ impl SessionOptions {
         if self.pending > 0 || self.uncertain {
             return (None, None);
         }
+        let current = |category| {
+            self.values
+                .iter()
+                .filter(|o| o.category.as_ref() == Some(&category))
+                .find_map(|o| match &o.kind {
+                    SessionConfigKind::Select(select) => {
+                        Some(CompactString::from(select.current_value.0.as_ref()))
+                    }
+                    _ => None,
+                })
+        };
         (
-            current_of(&self.values, Named::Model).map(Into::into),
-            current_of(&self.values, Named::Effort).map(Into::into),
+            current(SessionConfigOptionCategory::Model),
+            current(SessionConfigOptionCategory::ThoughtLevel),
         )
     }
 }
@@ -3164,12 +3176,11 @@ pub(crate) async fn open(
     if let Some(choice) = spec.select.as_deref() {
         let offers = session.advertised().selects.unwrap_or_default();
         if !choice.offered_by(&offers) {
-            return Err(reject_open(select_error()).await);
+            return Err(reject_open(select_error().not_dispatched()).await);
         }
         let mut options = session.shared.options.lock();
-        isolate(&mut options.values, choice);
-        isolate(&mut options.replied, choice);
         options.select.clone_from(&spec.select);
+        options.select_offered = isolate(&mut options.values, choice);
     }
     if let Err(error) = session.enforce_initial_mode(&spec, &mut events).await {
         return Err(reject_open(error).await);
@@ -3227,10 +3238,6 @@ pub(crate) async fn open(
         let deadline = ownership.open_deadline.min(Instant::now() + CONFIRM_BUDGET);
         let apply = async {
             let _config = session.config_lock(deadline).await?;
-            if required {
-                let strict = startup_effort_check != StartupEffortCheck::None;
-                session.confirm_by(deadline, strict).await.ok()?;
-            }
             let setting = ModelChoice {
                 config_id: choice.id.clone(),
                 value: choice.value.clone(),
@@ -3240,7 +3247,7 @@ pub(crate) async fn open(
             confirmed_select(&reply, choice).then_some(())
         };
         if !matches!(tokio::time::timeout_at(deadline, apply).await, Ok(Some(()))) {
-            return Err(reject_open(select_error()).await);
+            return Err(reject_open(select_error().not_dispatched()).await);
         }
     } else if creating && startup_effort_check == StartupEffortCheck::Open {
         let deadline = ownership.open_deadline.min(Instant::now() + CONFIRM_BUDGET);
@@ -4282,40 +4289,40 @@ fn confirmed_select(reply: &[SessionConfigOption], choice: &SelectChoice) -> boo
         if select.current_value.0.as_ref() == choice.value && found.next().is_none())
 }
 
-fn isolate(options: &mut [SessionConfigOption], choice: &SelectChoice) {
-    for option in options {
-        if option.id.0.as_ref() == choice.id {
-            option.category = None;
+fn isolate(options: &mut [SessionConfigOption], choice: &SelectChoice) -> bool {
+    use SessionConfigOptionCategory::{Model, ThoughtLevel};
+    let offered = choice.offered_by(&advertised_selects(options, false));
+    for (category, ids) in [
+        (Model, &["model"][..]),
+        (ThoughtLevel, &["effort", "thought_level"][..]),
+    ] {
+        let primary = options.iter().position(|option| {
+            option.category.as_ref() == Some(&category)
+                && ids.contains(&option.id.0.as_ref())
+                && matches!(option.kind, SessionConfigKind::Select(_))
+        });
+        for (index, option) in options.iter_mut().enumerate() {
+            if option.category.as_ref() == Some(&category)
+                && (option.id.0.as_ref() == choice.id
+                    || primary.is_some_and(|first| first != index))
+            {
+                option.category = None;
+            }
         }
     }
-}
-
-fn primary<'a>(
-    options: &'a [SessionConfigOption],
-    category: &SessionConfigOptionCategory,
-) -> impl Iterator<Item = &'a SessionConfigOption> {
-    let candidates = options.iter().filter(move |option| {
-        option.category.as_ref() == Some(category)
-            && matches!(option.kind, SessionConfigKind::Select(_))
-    });
-    let named = candidates.clone().find(|option| match category {
-        SessionConfigOptionCategory::Model => option.id.0.as_ref() == "model",
-        SessionConfigOptionCategory::ThoughtLevel => {
-            matches!(option.id.0.as_ref(), "effort" | "thought_level")
-        }
-        _ => false,
-    });
-    let rest = candidates.filter(move |option| named.is_none_or(|first| first.id != option.id));
-    named.into_iter().chain(rest)
+    offered
 }
 
 /// The current value id of the `what` selector, if the agent has one.
 fn current_of(options: &[SessionConfigOption], what: Named) -> Option<&str> {
     let category = what.category();
-    primary(options, &category).find_map(|o| match &o.kind {
-        SessionConfigKind::Select(select) => Some(select.current_value.0.as_ref()),
-        _ => None,
-    })
+    options
+        .iter()
+        .filter(|o| o.category.as_ref() == Some(&category))
+        .find_map(|o| match &o.kind {
+            SessionConfigKind::Select(select) => Some(select.current_value.0.as_ref()),
+            _ => None,
+        })
 }
 
 /// Finds the model config option and the value id matching `model`.
@@ -4356,7 +4363,10 @@ fn find_choice(
     category: &SessionConfigOptionCategory,
     wanted: &str,
 ) -> Option<ModelChoice> {
-    for option in primary(options, category) {
+    for option in options {
+        if option.category.as_ref() != Some(category) {
+            continue;
+        }
         let SessionConfigKind::Select(select) = &option.kind else {
             continue;
         };
@@ -4392,10 +4402,13 @@ pub(crate) fn catalog_of(
     variants: &[String],
 ) -> Vec<fleet_core::capabilities::ModelInfo> {
     let select_of = |category: &SessionConfigOptionCategory| {
-        primary(options, category).find_map(|o| match &o.kind {
-            SessionConfigKind::Select(s) => Some(s),
-            _ => None,
-        })
+        options
+            .iter()
+            .filter(|o| o.category.as_ref() == Some(category))
+            .find_map(|o| match &o.kind {
+                SessionConfigKind::Select(s) => Some(s),
+                _ => None,
+            })
     };
     let efforts: Vec<String> = select_of(&SessionConfigOptionCategory::ThoughtLevel)
         .map(|s| {
@@ -4537,14 +4550,17 @@ fn advertised_selects(
 
 /// Whether an agent's config options include a reasoning-effort selector.
 pub(crate) fn offers_effort(options: &[SessionConfigOption]) -> bool {
-    current_of(options, Named::Effort).is_some()
+    options.iter().any(|o| {
+        o.category.as_ref() == Some(&SessionConfigOptionCategory::ThoughtLevel)
+            && matches!(o.kind, SessionConfigKind::Select(_))
+    })
 }
 
 /// Sends the request that moves the agent to mode `target`. The request is
 /// enqueued on the wire before this returns (so changes keep their order);
 /// the returned future awaits the response.
 fn mode_request(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     kind: &ModeKind,
     target: &str,
 ) -> BoxFuture<'static, Result<(), HarnessError>> {
@@ -4569,6 +4585,7 @@ fn mode_request(
                 target,
             ));
             let (config_id, target) = (config_id.clone(), target.to_owned());
+            let shared = Arc::clone(shared);
             Box::pin(async move {
                 let response = rpc(
                     timeout,
@@ -4577,7 +4594,13 @@ fn mode_request(
                     sent.block_task(),
                 )
                 .await?;
-                check_mode_reply(&response.config_options, &config_id, &target)
+                let result = check_mode_reply(&response.config_options, &config_id, &target);
+                let mut options = shared.options.lock();
+                if let Some(choice) = &options.select {
+                    options.select_offered =
+                        choice.offered_by(&advertised_selects(&response.config_options, false));
+                }
+                result
             })
         }
         ModeKind::None => Box::pin(async {
@@ -4922,7 +4945,14 @@ impl AcpSession {
         {
             let _turns = self.shared.turns.lock();
             self.shared.check_open()?;
-            self.send_choice(&mut self.shared.options.lock(), what, choice, Some(done));
+            let mut options = self.shared.options.lock();
+            if let Some(extra) = &options.select
+                && extra.id == choice.config_id
+                && !options.select_offered
+            {
+                return Err(select_error());
+            }
+            self.send_choice(&mut options, what, choice, Some(done));
         }
         reply.await.unwrap_or(Err(HarnessError::Closed))
     }
@@ -5220,12 +5250,6 @@ impl AcpSession {
         // record says so.
         let cleared = {
             let mut options = shared.options.lock();
-            if let Some(choice) = &options.select
-                && turn.is_some()
-                && !confirmed_select(&last, choice)
-            {
-                return Err(select_error().not_dispatched());
-            }
             let cleared = options.want_effort.is_some() && !offers_effort(&last);
             if cleared {
                 options.want_effort = None;
@@ -7013,9 +7037,9 @@ impl Actor {
                         // The cache follows; a guarded prompt still asks.
                         let mut options = self.shared.options.lock();
                         options.values.clone_from(&u.config_options);
-                        let SessionOptions { select, values, .. } = &mut *options;
-                        if let Some(choice) = select {
-                            isolate(values, choice);
+                        let cache = &mut *options;
+                        if let Some(choice) = &cache.select {
+                            cache.select_offered = isolate(&mut cache.values, choice);
                         }
                         #[cfg(feature = "test-support")]
                         if let Some(gate) = &self.shared.agent.config_values_gate {
@@ -7367,7 +7391,7 @@ impl Actor {
     ) {
         let mut options = self.shared.options.lock();
         if let (Ok(values), Some(choice)) = (&mut result, options.select.as_deref()) {
-            isolate(values, choice);
+            options.select_offered = isolate(values, choice);
         }
         // A reply to a request an earlier instance of this session sent
         // (a reopen on the same process) was not counted here.
@@ -9329,7 +9353,10 @@ mod tests {
         use SessionConfigOptionCategory::Model;
         let mut options = agent_options();
         options.insert(0, select("other", Model, "smart", &[("smart", "Smart")]));
-        assert_eq!(current_of(&options, Named::Model), Some("fast"));
+        assert_eq!(current_of(&options, Named::Model), Some("smart"));
+        assert_eq!(find_model(&options, "smart").unwrap().config_id, "other");
+        let extra = serde_json::json!({"id":"other", "value":"smart"});
+        isolate(&mut options, &serde_json::from_value(extra).unwrap());
         assert_eq!(find_model(&options, "smart").unwrap().config_id, "model");
         options[0] = select("compaction_model", Model, "tiny", &[("tiny", "Tiny")]);
         options[1] = select("chat_model", Model, "fast", &[("fast", "Fast")]);

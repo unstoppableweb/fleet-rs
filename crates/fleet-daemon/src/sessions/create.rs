@@ -777,13 +777,12 @@ impl Env {
             let endpoint_id = endpoint.as_ref().map(crate::endpoints::Prepared::id);
             if let Some(choice) = &select
                 && (harness.kind != HarnessKind::Acp
+                    || driver.confirms_settings(harness.agent.as_deref())
                     || !choice.offered_by(
                         &driver.select_options_for_route(harness.agent.as_deref(), endpoint_id),
                     ))
             {
-                return Err(ServiceError::invalid(
-                    "This route does not offer the requested select choice.",
-                ));
+                return Err(ServiceError::invalid(endpoint::NO_SELECT));
             }
             if let Some(effort) = effort {
                 let caps = driver.capabilities_for_route(harness.agent.as_deref(), endpoint_id);

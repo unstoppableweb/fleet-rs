@@ -40,6 +40,8 @@ use parking_lot::Mutex;
 use tempfile::TempDir;
 
 const WAIT: Duration = Duration::from_secs(20);
+const SELECT_ERROR: &str = "The agent did not confirm the select choice. Set the choice again.";
+const ROUTE_ERROR: &str = "This route does not offer the requested select choice.";
 
 #[tokio::test]
 async fn hidden_interrupted_handoff_keeps_reopen_tab_guidance() {
@@ -381,6 +383,8 @@ async fn open_acp_lifecycle_kernel(
         effort=low; other=large
         options() {
             [ -f "$2/select" ] || return 0
+            if [ "$effort" = high ] && [ "$(cat "$2/select")" = withdrawn ]; then printf ',"configOptions":[]'; return; fi
+            if [ -f "$2/resume-was-sent" ] && [ "$(cat "$2/select")" = missing ]; then return; fi
             printf ',"configOptions":[{"id":"model","name":"Model","type":"select","category":"model","currentValue":"fast","options":[{"value":"fast","name":"Fast"}]},{"id":"effort","name":"Effort","type":"select","category":"thought_level","currentValue":"%s","options":[{"value":"high","name":"High"}]},{"id":"other","name":"Other","type":"select","category":"model","currentValue":"%s","options":[{"value":"tiny","name":"Tiny"}]}]' "$effort" "$other"
         }
         while IFS= read -r line; do
@@ -393,7 +397,6 @@ async fn open_acp_lifecycle_kernel(
                     printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"synthetic-acp-%s"%s}}\n' "$id" "$$" "$(options "$@")" ;;
                 *'"session/set_config_option"'*)
                     case "$line" in
-                        *'"configId":"model"'*) other=large; printf M >> "$2/order" ;;
                         *'"configId":"effort"'*'"value":"high"'*) effort=high; printf E >> "$2/order" ;;
                         *'"configId":"other"'*'"value":"tiny"'*) [ "$(cat "$2/select")" = mismatch ] || other=tiny; printf S >> "$2/order" ;;
                     esac
@@ -436,10 +439,8 @@ async fn open_acp_lifecycle_kernel(
         done
     "#;
     let caps = match resume {
-        AcpFixtureResume::Resume | AcpFixtureResume::Guarded => {
-            r#"{"sessionCapabilities":{"resume":{},"close":{}}}"#
-        }
-        AcpFixtureResume::ResumeWithFork => {
+        AcpFixtureResume::Resume => r#"{"sessionCapabilities":{"resume":{},"close":{}}}"#,
+        AcpFixtureResume::ResumeWithFork | AcpFixtureResume::Guarded => {
             r#"{"sessionCapabilities":{"resume":{},"close":{},"fork":{}}}"#
         }
         AcpFixtureResume::Steer => {
@@ -459,6 +460,7 @@ async fn open_acp_lifecycle_kernel(
             caps,
             cwd.to_str().unwrap(),
         ])
+        .endpoint_mapping(fleet_harness_acp::EndpointEnvMapping::Claude)
         .known(known);
     agent.steer_input_gate = Arc::clone(&log.steer_input_gate);
     agent.require_model = matches!(resume, AcpFixtureResume::Guarded);
@@ -492,59 +494,67 @@ async fn open_acp_lifecycle_kernel(
 async fn select_case(case: &str) -> String {
     use AcpFixtureResume::{Guarded, Resume};
     let rig = acp_lifecycle_rig(if case == "guard" { Guarded } else { Resume }).await;
-    let cwd = rig.cwd.path();
-    std::fs::write(cwd.join("select"), case).unwrap();
-    let mut raw = serde_json::json!({"cwd":cwd,"harness":acp_fixture_harness()});
-    let create = |raw| serde_json::from_value(raw).unwrap();
+    std::fs::write(rig.cwd.path().join("select"), case).unwrap();
+    let mut req = create_req(rig.cwd.path());
+    req.harness = acp_fixture_harness();
     let sessions = &rig.kernel.sessions;
     let ctx = RequestCtx::internal();
     if case != "cold" {
-        sessions.create(&ctx, create(raw.clone())).await.unwrap();
+        sessions.create(&ctx, req.clone()).await.unwrap();
     }
-    raw["reasoning_effort"] = serde_json::json!((case == "prompt").then_some("high"));
-    raw["initial_prompt"] = serde_json::json!((case == "prompt").then(|| TurnInput::text("hello")));
+    let effort = matches!(case, "prompt" | "withdrawn");
+    req.reasoning_effort = effort.then(|| "high".into());
+    req.initial_prompt = (effort || case == "mismatch").then(|| TurnInput::text("hello"));
     let value = if case == "learned" { "Tiny" } else { "tiny" };
-    raw["select"] = serde_json::json!({"id":"other","value":value});
-    let result = sessions.create(&ctx, create(raw)).await;
+    req.select = serde_json::from_value(serde_json::json!({"id":"other","value":value})).unwrap();
+    let result = sessions.create(&ctx, req).await;
     if let Ok(row) = &result {
-        if case == "resume" {
+        rig.wait(row.id, case, |row| row.state == SessionState::Idle)
+            .await;
+        if matches!(case, "resume" | "missing") {
             let scope = fleet_protocol::StopScope::Session;
             sessions.park(row.id).await.unwrap();
-            sessions.resume(&ctx, row.id, scope).await.unwrap();
-        } else if case == "guard" {
-            assert!(rig.turn(row.id, "hello").await.unwrap_err().not_sent);
-        } else if case == "prompt" {
-            rig.wait(row.id, case, |row| row.state == SessionState::Idle)
-                .await;
+            let id = fleet_core::EndpointId::new();
+            let route = serde_json::json!({"id":id,"api":"anthropic","name":"test","base_url":"http://127.0.0.1:9","via":"direct"});
+            let profile = serde_json::from_value(route).unwrap();
+            rig.kernel.deps.endpoints.put(profile).await.unwrap();
+            let change = sessions.update_endpoint(row.id, Some(id)).await;
+            assert!(change.is_err_and(|error| error.message == ROUTE_ERROR));
+            assert_eq!(rig.get(row.id).await.endpoint, row.endpoint);
+            assert!(sessions.resume(&ctx, row.id, scope).await.is_ok());
         }
     }
     rig.kernel.shutdown().await;
-    let order = std::fs::read_to_string(cwd.join("order")).unwrap_or_default();
+    let order = std::fs::read_to_string(rig.cwd.path().join("order")).unwrap_or_default();
+    if matches!(case, "withdrawn" | "mismatch") {
+        assert_eq!(order, if effort { "E" } else { "S" });
+        assert!(result.as_ref().is_err_and(|error| error.not_sent));
+    }
     result.map_or_else(|err| err.message, |_| order)
 }
 
 #[tokio::test]
 async fn acp_select_route_mismatch() {
-    let message = "This route does not offer the requested select choice.";
-    assert_eq!(select_case("cold").await, message);
-    assert_eq!(select_case("learned").await, message);
+    assert_eq!(select_case("cold").await, ROUTE_ERROR);
+    assert_eq!(select_case("learned").await, ROUTE_ERROR);
 }
 
 #[tokio::test]
 async fn acp_select_initial_prompt() {
     assert_eq!(select_case("prompt").await, "ESP");
+    assert_eq!(select_case("withdrawn").await, SELECT_ERROR);
 }
 
 #[tokio::test]
 async fn acp_select_reply_mismatch() {
-    let message = "The agent did not confirm the select choice. Set the choice again.";
-    assert_eq!(select_case("mismatch").await, message);
-    assert_eq!(select_case("guard").await, "MSM");
+    assert_eq!(select_case("guard").await, ROUTE_ERROR);
+    assert_eq!(select_case("mismatch").await, SELECT_ERROR);
 }
 
 #[tokio::test]
 async fn acp_select_resume() {
-    assert_eq!(select_case("resume").await, "SS");
+    assert_eq!(select_case("resume").await, "S");
+    assert_eq!(select_case("missing").await, "S");
 }
 
 fn acp_fixture_harness() -> HarnessRef {
