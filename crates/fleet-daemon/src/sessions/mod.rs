@@ -727,7 +727,7 @@ impl SessionManager {
         }
     }
 
-    /// Whether the running agent of `id` got the fleet tools at its open;
+    /// Whether the running agent of `id` can send focused responses;
     /// `None` when it has no running agent.
     #[must_use]
     pub fn fleet_tools(&self, id: SessionId) -> Option<bool> {
@@ -735,28 +735,36 @@ impl SessionManager {
     }
 
     pub(crate) fn tool_caller(&self, caller: &Caller, generation: Option<u64>) -> Option<Session> {
+        self.with_tool_caller(caller, generation, Session::clone)
+    }
+
+    // The callback runs under the live index, session row, and credential guards.
+    pub(crate) fn with_tool_caller<T>(
+        &self,
+        caller: &Caller,
+        generation: Option<u64>,
+        use_caller: impl FnOnce(&Session) -> T,
+    ) -> Option<T> {
         let id = *caller.session()?;
         let generation = generation?;
+        let credentials = &self.env.deps.credentials;
         self.env.index.with_live(id, |live| {
-            if !live.fleet_tools || live.credential_generation != Some(generation) {
+            if !live.tool_grant || live.credential_generation != Some(generation) {
                 return None;
             }
-            let session = live.shown_row();
-            if !session.state.is_live() {
-                return None;
-            }
-            self.env
-                .deps
-                .credentials
-                .run_tool_session(caller, Some(generation))?;
-            Some(session)
+            live.with_shown_row(|session| {
+                if !session.state.is_live() {
+                    return None;
+                }
+                credentials.with_run_tool_authority(caller, generation, || use_caller(session))
+            })
         })
     }
 
     #[cfg(test)]
     pub(crate) fn run_tool_generation(&self, id: SessionId) -> Option<u64> {
         let live = self.env.index.live(id)?;
-        live.credential_generation.filter(|_| live.fleet_tools)
+        live.credential_generation
     }
 
     /// Writes the agent's focused response `text` into `id`'s transcript, in

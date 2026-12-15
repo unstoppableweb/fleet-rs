@@ -135,6 +135,38 @@ async fn run_tool_json_parity() {
 }
 
 #[test]
+fn run_tool_uses_the_first_session_home_after_explicit_homes() {
+    let fleet = Fleet::new_as_person();
+    let issuer = fleet.home.path();
+    let missing = issuer.join("no-daemon-home");
+    let refused = "Unauthorized: run tool requires";
+    let offline = "fleet daemon is not running";
+    for (args, configured, first, expected) in [
+        (&[][..], None, issuer, refused),
+        (&[], Some(missing.as_path()), issuer, offline),
+        (
+            &["--home", issuer.to_str().unwrap()],
+            Some(missing.as_path()),
+            &missing,
+            refused,
+        ),
+    ] {
+        let mut command = fleet.cmd(&["run", "tool", "fleet_sessions"]);
+        command.env("HOME", &missing).env_remove("FLEET_HOME").env(
+            "FLEET_SESSION_HOME",
+            std::env::join_paths([first, missing.as_path()]).unwrap(),
+        );
+        if let Some(home) = configured {
+            command.env("FLEET_HOME", home);
+        }
+        let output = command.args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+}
+
+#[test]
 fn dispatch_repair_cli_has_no_confirmation_bypass() {
     let help = Command::new(env!("CARGO_BIN_EXE_fleet"))
         .args(["session", "repair-dispatch-blocked", "--help"])

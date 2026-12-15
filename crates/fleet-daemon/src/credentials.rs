@@ -141,19 +141,20 @@ pub(crate) enum Liveness {
 /// `kill(pid, 0)` proves the pid absent (`ESRCH`); any other failure to read
 /// it is `Unknown`, never taken for an exit.
 pub(crate) fn os_liveness(identity: ProcessIdentity) -> Liveness {
-    match process_start_time(identity.pid) {
+    #[cfg(any(target_os = "macos", windows))]
+    let observation = fleet_proc::process_start_time_and_exit(identity.pid);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let observation = process_start_time(identity.pid).map(|start| (start, false));
+    match observation {
+        Some((start, exited)) if start != identity.start_time || exited => Liveness::Gone,
         #[cfg(target_os = "linux")]
-        Some(start_time) if start_time == identity.start_time => {
-            // An unreaped zombie retains its PID.
-            match fleet_proc::process_is_zombie(identity.pid) {
-                Some(true) => Liveness::Gone,
-                Some(false) => Liveness::Current,
-                None => Liveness::Unknown,
-            }
-        }
+        Some(_) => match fleet_proc::process_is_zombie(identity.pid) {
+            Some(true) => Liveness::Gone,
+            Some(false) => Liveness::Current,
+            None => Liveness::Unknown,
+        },
         #[cfg(not(target_os = "linux"))]
-        Some(start_time) if start_time == identity.start_time => Liveness::Current,
-        Some(_) => Liveness::Gone,
+        Some(_) => Liveness::Current,
         None => {
             #[cfg(unix)]
             {
@@ -669,11 +670,12 @@ impl Credentials {
         }
     }
 
-    pub(crate) fn run_tool_session(
+    pub(crate) fn with_run_tool_authority<T>(
         &self,
         caller: &Caller,
-        generation: Option<u64>,
-    ) -> Option<(SessionId, u64)> {
+        generation: u64,
+        use_authority: impl FnOnce() -> T,
+    ) -> Option<T> {
         let Caller::Session(SessionCaller {
             session: Some(session),
             harness: Some(root),
@@ -682,14 +684,13 @@ impl Credentials {
         else {
             return None;
         };
-        let generation = generation?;
         let inner = self.inner.lock();
         let issued = inner.issued.get(session)?;
         let bound = inner.processes.get(root)?;
         (issued.generation == generation
             && bound.iter().any(|(id, _)| id == session)
             && (self.probe)(*root) == Liveness::Current)
-            .then_some((*session, generation))
+            .then(use_authority)
     }
 
     fn revoke(&self, session: &SessionId, generation: u64) {
@@ -700,6 +701,17 @@ impl Credentials {
             issued.wipe();
             drop(inner.issued.remove(session));
         }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn try_revoke_for_test(&self, session: SessionId) -> Option<()> {
+        let mut inner = self.inner.try_lock()?;
+        let Some(issued) = inner.issued.get_mut(&session) else {
+            panic!("missing credential");
+        };
+        issued.wipe();
+        drop(inner.issued.remove(&session));
+        Some(())
     }
 
     fn unbind(&self, identity: ProcessIdentity, session: &SessionId, generation: u64) {

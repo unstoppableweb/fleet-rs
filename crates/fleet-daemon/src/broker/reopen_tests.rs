@@ -62,8 +62,17 @@ async fn run_tool_refusal(case: &str) {
     let session = rig.root().await;
     let credentials = &rig.kernel.deps.credentials;
     let mut root = (case == "root_exit").then(|| {
-        tokio::process::Command::new("sh")
-            .args(["-c", "read -r ignored"])
+        #[cfg(not(windows))]
+        let mut child = tokio::process::Command::new("sh");
+        #[cfg(not(windows))]
+        child.args(["-c", "read -r ignored"]);
+        #[cfg(windows)]
+        let mut child = tokio::process::Command::new("cmd.exe");
+        #[cfg(windows)]
+        child
+            .args(["/D", "/C", "set /P fleet_test_root="])
+            .creation_flags(0x0800_0000);
+        child
             .stdin(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
@@ -135,7 +144,6 @@ async fn run_tool_refusal(case: &str) {
                     "root_exit" => {
                         let root = root.as_mut().unwrap();
                         drop(root.stdin.take());
-                        #[cfg(target_os = "linux")]
                         tokio::time::timeout(WAIT, async {
                             while fleet_proc::process_is_zombie(pid) != Some(true) {
                                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -143,11 +151,7 @@ async fn run_tool_refusal(case: &str) {
                         })
                         .await
                         .expect("root must exit before dispatch");
-                        #[cfg(not(target_os = "linux"))]
-                        tokio::time::timeout(WAIT, root.wait())
-                            .await
-                            .unwrap()
-                            .unwrap();
+                        assert_eq!(fleet_proc::process_start_time(pid), Some(start_time));
                     }
                     _ => {
                         rig.kernel.sessions.park(session).await.unwrap();
@@ -157,7 +161,6 @@ async fn run_tool_refusal(case: &str) {
                 assert_eq!(rig.kernel.sessions.fleet_tools(session), Some(true));
                 release.send(()).unwrap();
             });
-            #[cfg(target_os = "linux")]
             if let Some(root) = root.as_mut() {
                 tokio::time::timeout(WAIT, root.wait())
                     .await
@@ -244,6 +247,7 @@ async fn run_tool_refuses_lost_process_at_dispatch() {
     run_tool_refusal("unbind").await;
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[tokio::test]
 async fn run_tool_refuses_exited_root_at_dispatch() {
     run_tool_refusal("root_exit").await;
@@ -275,6 +279,58 @@ async fn run_tool_delivers_valid_queued_reply() {
 #[tokio::test]
 async fn run_tool_caller_cannot_approve_its_own_session() {
     run_tool_refusal("approval").await;
+}
+
+#[tokio::test]
+async fn run_tool_requires_the_broker_grant_on_an_older_codex_thread() {
+    use crate::ctx::{Caller, Evidence, ProcessIdentity, SessionCaller};
+    use fleet_protocol::ErrorCode;
+
+    let rig = Rig::new().await;
+    let kernel = &rig.kernel;
+    let store = &kernel.deps.store;
+    let session = rig
+        .root_with_harness(HarnessKind::Codex, "fake:chunks=1")
+        .await;
+    let pid = std::process::id();
+    let start_time = fleet_proc::process_start_time(pid).unwrap();
+    for granted in [true, false] {
+        kernel.sessions.park(session).await.unwrap();
+        let mut row = kernel.sessions.get(session).await.unwrap();
+        row.native.extra = json!({"dynamic_tools": ["fleet_delegate"]});
+        store
+            .write(fleet_store::WriteCmd::UpsertSession(row))
+            .await
+            .unwrap();
+        *rig.probe.without_tool_grant.lock() = !granted;
+        rig.resume(session).await;
+        assert_eq!(kernel.sessions.fleet_tools(session), Some(false));
+        let credentials = &kernel.deps.credentials;
+        let _binding = credentials.bind_process(pid, start_time, session, PermissionMode::Ask);
+        let ctx = RequestCtx {
+            caller: Caller::Session(SessionCaller {
+                session: Some(session),
+                evidence: Evidence::Both,
+                harness: Some(ProcessIdentity { pid, start_time }),
+            }),
+            tool_credential_generation: kernel.sessions.run_tool_generation(session),
+            ..RequestCtx::internal()
+        };
+        let request = RequestBody::RunTool {
+            name: "fleet_sessions".into(),
+            args: json!({"scope": "tree"}),
+        };
+        let result = Box::pin(kernel.handle(&ctx, request)).await;
+        if granted {
+            match result.expect("admit the granted Codex thread") {
+                ResponseBody::ToolResult { is_error, .. } => assert!(!is_error),
+                other => panic!("expected tool result, got {other:?}"),
+            }
+        } else {
+            assert_eq!(result.unwrap_err().code, ErrorCode::Unauthorized);
+        }
+    }
+    kernel.shutdown().await;
 }
 
 #[tokio::test]
@@ -2438,6 +2494,7 @@ struct ControlledFake {
     refuse_open_auth: Mutex<Option<SessionId>>,
     refuse_restore_auth: Mutex<Option<SessionId>>,
     advertise_speed: Mutex<bool>,
+    without_tool_grant: Mutex<bool>,
     fail_peer_steer: Arc<Mutex<Option<SessionId>>>,
     dispatch: Mutex<Option<tokio::sync::mpsc::UnboundedSender<DispatchAttempt>>>,
     report_steer: Mutex<Option<tokio::sync::mpsc::UnboundedSender<ReportSteerAttempt>>>,
@@ -2455,6 +2512,7 @@ impl HarnessDriver for ControlledFake {
     fn capabilities(&self, agent: Option<&str>) -> fleet_core::Capabilities {
         let mut caps = self.driver.capabilities(agent);
         caps.speed |= *self.advertise_speed.lock();
+        caps.in_band_tools &= !*self.without_tool_grant.lock();
         caps
     }
     async fn models(&self, agent: Option<&str>) -> Vec<fleet_core::capabilities::ModelInfo> {

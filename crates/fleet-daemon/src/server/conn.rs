@@ -1041,8 +1041,14 @@ pub(crate) async fn queued_run_tool_response_for_test(
     revoke: bool,
     goodbye: bool,
 ) -> Result<Response, Box<dyn std::error::Error>> {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
     use fleet_core::event::ApprovalShapes;
     use fleet_protocol::ClientCodec;
+    use tokio::sync::oneshot;
+
+    use super::writer::RUN_TOOL_POLL;
 
     const WAIT: Duration = Duration::from_secs(30);
     let caller = ctx.caller.clone();
@@ -1079,10 +1085,31 @@ pub(crate) async fn queued_run_tool_response_for_test(
     ))
     .await?;
     assert_eq!(pending.len(), 1);
-    if revoke {
-        let session = caller.session().ok_or("missing caller session")?;
-        kernel.sessions.park(*session).await?;
-    }
+    let session = *caller.session().ok_or("missing caller session")?;
+    let credentials = Arc::clone(&kernel.deps.credentials);
+    let (attempt, attempted) = oneshot::channel();
+    let (release, mut released) = oneshot::channel();
+    let mut attempt = Some(attempt);
+    let poll = move |cx: &mut Context<'_>| {
+        if !revoke {
+            return Poll::Ready(());
+        }
+        if let Some(attempt) = attempt.take() {
+            let _ = attempt.send(credentials.try_revoke_for_test(session));
+        }
+        Pin::new(&mut released).poll(cx).map(drop)
+    };
+    let park = async {
+        if revoke {
+            assert!(
+                attempted.await?.is_none(),
+                "revocation must wait for the first write poll"
+            );
+            kernel.sessions.park(session).await?;
+        }
+        let _ = release.send(());
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
 
     let (sender, receiver) = tokio::net::UnixStream::pair()?;
     let (_, write_half) = sender.into_split();
@@ -1091,8 +1118,8 @@ pub(crate) async fn queued_run_tool_response_for_test(
         close.send(Some(CloseMode::Goodbye(GoodbyeReason::Shutdown)))?;
     }
     let codec = fleet_protocol::Codec::MessagePack;
-    tokio::time::timeout(
-        WAIT,
+    let writer = RUN_TOOL_POLL.scope(
+        std::cell::RefCell::new(Box::new(poll)),
         run_writer(
             write_half,
             pending,
@@ -1107,7 +1134,10 @@ pub(crate) async fn queued_run_tool_response_for_test(
                 session_labels: false,
             },
         ),
-    )
+    );
+    Box::pin(tokio::time::timeout(WAIT, async {
+        tokio::try_join!(park, async { Ok(writer.await?) })
+    }))
     .await??;
     let mut wire = FramedRead::new(receiver, ClientCodec::new(codec));
     let frame = wire.next().await.ok_or("missing RunTool response")?;

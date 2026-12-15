@@ -36,6 +36,14 @@ const INITIAL_BUF: usize = 16 * 1024;
 /// A buffer that grew past this (one huge message) is replaced after use.
 const MAX_RETAINED_BUF: usize = 1024 * 1024;
 
+#[cfg(all(test, unix))]
+type WriteProbe = Box<dyn FnMut(&mut std::task::Context<'_>) -> std::task::Poll<()>>;
+
+#[cfg(all(test, unix))]
+tokio::task_local! {
+    pub(super) static RUN_TOOL_POLL: std::cell::RefCell<WriteProbe>;
+}
+
 /// A message queued for a connection's writer.
 #[derive(Debug)]
 pub(super) enum Outbound {
@@ -257,19 +265,30 @@ async fn flush(
             let mut refused = false;
             // The socket may wait before it accepts the first byte.
             count = poll_fn(|cx| {
-                if !refused
-                    && reply
-                        .sessions
-                        .tool_caller(&reply.caller, reply.generation)
-                        .is_none()
-                {
+                let mut write = |bytes: &[u8]| {
+                    #[cfg(all(test, unix))]
+                    std::task::ready!(
+                        RUN_TOOL_POLL
+                            .try_with(|probe| probe.borrow_mut()(cx))
+                            .unwrap_or(std::task::Poll::Ready(()))
+                    );
+                    Pin::new(&mut *sock).poll_write(cx, bytes)
+                };
+                if !refused {
+                    if let Some(result) =
+                        reply
+                            .sessions
+                            .with_tool_caller(&reply.caller, reply.generation, |_| write(buf))
+                    {
+                        return result;
+                    }
                     refused = true;
                     buf.clear();
                     let error =
                         Response::err(reply.reply.id, ServiceError::run_tool_unauthorized().into());
                     encode_or_substitute(buf, codec, &Outbound::response(error));
                 }
-                Pin::new(&mut *sock).poll_write(cx, buf)
+                write(buf)
             })
             .await?;
             if count == 0 {

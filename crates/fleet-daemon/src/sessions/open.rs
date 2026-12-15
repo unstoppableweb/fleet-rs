@@ -1357,6 +1357,7 @@ async fn open_session_inner(
     );
     live.writer_life = actor_owner.and_then(|owner| Some((owner.incarnation, owner.life?)));
     live.fleet_tools = fleet_tools;
+    live.tool_grant = tools_given;
     live.credential_generation = Some(credential_generation);
     // Cwd-only sessions protect their checkout without changing their row.
     live.worktree = admitted.worktree_id();
