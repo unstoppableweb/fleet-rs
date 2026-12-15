@@ -871,6 +871,9 @@ impl<'a> Oplock<'a> {
             // SAFETY: IRP completion or abort wait finished; no kernel pointer to `state` remains.
             unsafe { drop(Box::from_raw(state)) };
         }
+        // On a reap timeout or reap wait error, `state` stays allocated (one `OplockState` per
+        // timeout); pending kernel I/O can still write to its `OVERLAPPED` buffer on later
+        // completion.
         res
     }
     fn release(mut self) -> io::Result<()> {
@@ -1101,6 +1104,15 @@ impl StagedPrivateFile {
     }
     /// Verifies the staged file, destination directory, and any replacement target, restores `FA`
     /// under an `RWH` oplock, re-verifies the staged file, and commits via one handle rename into
+    /// `dst`.
+    ///
+    /// Between oplock release and the publish rename, the staged file holds an owner-only
+    /// descriptor; only the same user or a principal with backup/restore or take-ownership
+    /// privilege can open it for `WRITE_DAC` or `WRITE_ATTRIBUTES`, matching their access on the
+    /// published file, with no access granted to any other principal. NTFS has no handle-bound
+    /// replace-by-name call and a delete-blocking target hold rejects the replacing rename;
+    /// between the `StableFileId` recheck and a replacing rename inside `dst`, only the same user
+    /// or a privileged principal can swap the target entry, matching their existing access on
     /// `dst`.
     pub fn publish_into(self, dst: &File, name: &OsStr, replace: bool) -> io::Result<()> {
         self.publish_into_with(dst, name, replace, || Ok(()), |_, _| Ok(()))
@@ -3137,23 +3149,27 @@ mod tests {
                 && rd("ins_after.bin") == b"inserted"
         );
         wr_d("swap_after.bin", b"first").unwrap();
+        let sw_orig =
+            sid_of(&open_child_metadata_allow_reparse(&dh, os("swap_after.bin")).unwrap());
         let sw_e = mk_s(".fleet-stage-swp", b"staged-swp")
             .publish_into_with(
                 &dh,
                 os("swap_after.bin"),
                 true,
                 || {
-                    std::fs::remove_file(dst_p.join("swap_after.bin"))?;
+                    std::fs::rename(dst_p.join("swap_after.bin"), dst_p.join("swap_aside.bin"))?;
                     wr_d("swap_after.bin", b"swapped")
                 },
                 ok2,
             )
             .unwrap_err();
+        let sw_new = sid_of(&open_child_metadata_allow_reparse(&dh, os("swap_after.bin")).unwrap());
         assert!(
             sw_e.kind() == K::PermissionDenied
                 && sw_e
                     .to_string()
                     .contains("replace target changed before publish")
+                && sw_new != sw_orig
                 && !pdir.join(".fleet-stage-swp").exists()
                 && rd("swap_after.bin") == b"swapped"
         );

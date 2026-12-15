@@ -4113,19 +4113,28 @@ that harness is gone or at its usage limit and costs no model call.
   the `O:{sid}D:P(A;;FR;;;OW)` DACL transition, re-verifies `dst` and any
   replacement target identity, restores `O:{sid}D:P(A;;FA;;;{sid})` under an
   `RWH` oplock while holding `SHARE_NONE`, re-verifies the staged handle, and
-  renames into `dst`. Private moves (`move_private_dir_into`,
-  `move_private_file_into`) verify strict private `src_parent` and `dst`,
-  verify `src` owner before locking `src` with `O:{sid}D:P(A;;FR;;;OW)` (using
-  async `SHARE_NONE` and an `RWH` oplock for files, `SHARE_NO_DELETE` for
-  directories), verify staging and destination handles and re-verify `dst`
-  after publish rename, and on post-stage failure verify `src_parent`, rename
-  `src` back under its original name, re-verify `src_parent`, and restore the
-  original DACL. If a move rollback does not complete, the entry stays at its
-  `.fleet-move-*` name, at the destination name, or at its original name with
-  the owner-read descriptor, and the returned error reports the leaf name and
-  `StableFileId`. Callers reopen without following links and verify again
-  after a move. No daemon code calls `StagedPrivateFile` or the private move
-  helpers: the daemon private writer and the token write do not use them.
+  renames into `dst`. Between oplock release and rename, only the same user or
+  a principal with backup/restore or take-ownership privilege can open the
+  owner-only staged file for `WRITE_DAC` or `WRITE_ATTRIBUTES`, matching their
+  published-file access with no access to other principals. NTFS has no
+  handle-bound replace-by-name call and a delete-blocking target hold rejects
+  a replacing rename; between `StableFileId` recheck and replacing rename in
+  `dst`, only the same user or a privileged principal can swap the target,
+  matching their access on `dst`. On an oplock reap timeout or wait error, one
+  `OplockState` stays allocated; pending kernel I/O can still write to its
+  `OVERLAPPED` buffer on later completion. Private moves
+  (`move_private_dir_into`, `move_private_file_into`) verify strict private
+  `src_parent` and `dst`, verify `src` owner before locking `src` with
+  `O:{sid}D:P(A;;FR;;;OW)` (async `SHARE_NONE` + `RWH` oplock for files,
+  `SHARE_NO_DELETE` for dirs), verify staging and `dst` handles and re-verify
+  `dst` after publish rename, and on post-stage failure verify `src_parent`,
+  rename `src` back under its original name, re-verify `src_parent`, and
+  restore the original DACL. On incomplete move rollback, the entry stays at
+  `.fleet-move-*`, the destination name, or its original name with the
+  owner-read descriptor, and the error reports leaf name and `StableFileId`.
+  Callers reopen without following links and verify again after a move. No
+  daemon code calls `StagedPrivateFile` or private move helpers: the daemon
+  private writer and the token write do not use them.
 
 ## 5. Persistence (`fleet-store`)
 
