@@ -1072,40 +1072,40 @@ mod tests {
             );
 
             // End-to-end `SecretStore::resolve` via `/`-rooted `file:` ref also refuses vault & hard link.
-            let to_rooted = |p: &std::path::Path| -> Option<String> {
-                let s = p.to_str()?;
-                let rest = s.get(2..)?.replace('\\', "/");
-                let abs = std::path::absolute(&rest).ok()?;
-                fleet_core::win_fs::path_eq_ci(&abs, p).then_some(rest)
+            let to_rooted = |p: &std::path::Path| -> String {
+                let s = p.to_str().expect("utf-8 path");
+                let rest = s.get(2..).expect("drive path").replace('\\', "/");
+                let abs = std::path::absolute(&rest).expect("absolute path");
+                assert!(
+                    fleet_core::win_fs::path_eq_ci(&abs, p),
+                    "rooted path mismatch: {} vs {}",
+                    abs.display(),
+                    p.display()
+                );
+                rest
             };
             let store = SecretStore::with_ttl(Duration::ZERO).with_vault_dir(vault_dir.clone());
-            if let Some(rooted_good) = to_rooted(&good) {
-                let got = store
-                    .resolve(&r(&format!("file:{rooted_good}")))
-                    .await
-                    .unwrap();
-                assert_eq!(got.expose(), "plain-tok");
-            }
-            if let Some(rooted_entry) = to_rooted(&entry_path) {
-                let err = store
-                    .resolve(&r(&format!("file:{rooted_entry}")))
-                    .await
-                    .unwrap_err();
-                assert!(
-                    matches!(err, SecretError::Invalid(ref m) if m.contains("secret vault")),
-                    "{err}"
-                );
-            }
-            if let Some(rooted_hard) = to_rooted(&hard) {
-                let err = store
-                    .resolve(&r(&format!("file:{rooted_hard}")))
-                    .await
-                    .unwrap_err();
-                assert!(
-                    matches!(err, SecretError::Invalid(ref m) if m.contains("secret vault")),
-                    "{err}"
-                );
-            }
+            let got = store
+                .resolve(&r(&format!("file:{}", to_rooted(&good))))
+                .await
+                .unwrap();
+            assert_eq!(got.expose(), "plain-tok");
+            let err = store
+                .resolve(&r(&format!("file:{}", to_rooted(&entry_path))))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, SecretError::Invalid(ref m) if m.contains("secret vault")),
+                "{err}"
+            );
+            let err = store
+                .resolve(&r(&format!("file:{}", to_rooted(&hard))))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, SecretError::Invalid(ref m) if m.contains("secret vault")),
+                "{err}"
+            );
 
             // Hard-linked non-vault file is refused.
             let good_link = priv_dir.join("good-link.txt");

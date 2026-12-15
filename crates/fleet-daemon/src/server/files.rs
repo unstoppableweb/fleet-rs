@@ -183,6 +183,7 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), S
         )));
     }
     let raw = path.as_os_str().as_encoded_bytes();
+    let has_parent = path.parent().is_some_and(|p| !p.as_os_str().is_empty());
     let bad_prefix = raw.get(..4).is_some_and(|p| p == br"\\?\" || p == br"\\.\")
         || path.components().any(|c| match c {
             Component::Prefix(p) => {
@@ -198,7 +199,7 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), S
         || raw.ends_with(b".")
         || raw.ends_with(b" ")
         || matches!(path.components().next_back(), Some(Component::CurDir));
-    if bad_prefix || bad_tail {
+    if !has_parent || bad_prefix || bad_tail {
         return Err(inv("invalid file path"));
     }
     let bad_leaf = |leaf: &std::ffi::OsStr| {
@@ -310,6 +311,7 @@ mod tests {
                 missing.join(".fleet-stage-reserved"),
                 PathBuf::from(format!(r"\\?\{}", path.display())),
                 PathBuf::from(format!(r"\\.\{}", path.display())),
+                PathBuf::from("bare-file.tmp"),
             ];
             for bad in &bad_cases {
                 let err = write_atomic(bad, b"bad", 0o600).unwrap_err();
@@ -319,6 +321,7 @@ mod tests {
                     bad.display()
                 );
             }
+            assert!(!Path::new("bare-file.tmp").exists());
             // No `.fleet-stage-*` files were created in `run_dir`.
             let run_h = crate::win_fs::open_existing_private_dir(&paths.run_dir).unwrap();
             let leftovers: Vec<_> = crate::win_fs::enumerate_dir_children(&run_h)

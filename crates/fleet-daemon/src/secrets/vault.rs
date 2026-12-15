@@ -206,10 +206,19 @@ impl FileVault {
 
     #[cfg(windows)]
     fn remove_temporaries(&self) -> Result<(), SecretError> {
+        use fleet_core::win_fs::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
         let (_exclusive, dir) = (LOCK.write(), self.directory()?);
         crate::win_fs::sweep_private_staging_leftovers_in(&dir).map_err(|_| unavailable())?;
-        for name in Self::windows_files(&dir, |n| n.starts_with(".tmp-"))? {
-            unlink_win_child(&dir, name.as_ref(), true)?;
+        for (name, attrs) in
+            crate::win_fs::enumerate_dir_children(&dir).map_err(|_| unavailable())?
+        {
+            if !has_tmp_prefix(&name) {
+                continue;
+            }
+            if (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 {
+                return Err(unavailable());
+            }
+            unlink_win_child(&dir, &name, true)?;
         }
         Ok(())
     }
@@ -365,6 +374,16 @@ impl Vault for FileVault {
         }
         Ok(unsealed)
     }
+}
+
+#[cfg(windows)]
+fn has_tmp_prefix(name: &std::ffi::OsStr) -> bool {
+    use std::os::windows::ffi::OsStrExt as _;
+    let mut it = name.encode_wide();
+    b".tmp-".iter().all(|&want| {
+        it.next()
+            .is_some_and(|u| u8::try_from(u).is_ok_and(|c| c.eq_ignore_ascii_case(&want)))
+    })
 }
 
 #[cfg(windows)]
@@ -753,6 +772,54 @@ mod tests {
         std::fs::remove_file(&tmp_peer).unwrap();
         v2.sweep_startup_leftovers(&lock).unwrap();
         assert!(!tmp_hl.exists());
+
+        // Non-Unicode UTF-16 tail after `.tmp-` is matched and removed.
+        let bad_utf16 = <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[
+            u16::from(b'.'),
+            u16::from(b't'),
+            u16::from(b'm'),
+            u16::from(b'p'),
+            u16::from(b'-'),
+            0xD800,
+        ]);
+        let bad_utf16_path = paths.secrets.join(&bad_utf16);
+        std::fs::write(&bad_utf16_path, b"non-unicode-tail").unwrap();
+        v2.sweep_startup_leftovers(&lock).unwrap();
+        assert!(!bad_utf16_path.exists());
+
+        // `.tmp-*` subdirectory fails the sweep with the generic vault error.
+        let tmp_dir = paths.secrets.join(".tmp-subdir");
+        std::fs::create_dir(&tmp_dir).unwrap();
+        assert_eq!(
+            v2.sweep_startup_leftovers(&lock).unwrap_err(),
+            unavailable()
+        );
+        assert!(tmp_dir.is_dir());
+        std::fs::remove_dir(&tmp_dir).unwrap();
+
+        // `.tmp-*` NTFS junction fails the sweep without touching its target.
+        let outside = tempfile::tempdir().unwrap();
+        let outside_keep = outside.path().join("keep.txt");
+        std::fs::write(&outside_keep, b"intact").unwrap();
+        let tmp_junc = paths.secrets.join(".tmp-junc");
+        let status = std::os::windows::process::CommandExt::creation_flags(
+            std::process::Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(&tmp_junc)
+                .arg(outside.path())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+            0x0800_0000,
+        )
+        .status()
+        .unwrap();
+        assert!(status.success());
+        assert_eq!(
+            v2.sweep_startup_leftovers(&lock).unwrap_err(),
+            unavailable()
+        );
+        assert_eq!(std::fs::read(&outside_keep).unwrap(), b"intact");
+        std::fs::remove_dir(&tmp_junc).unwrap();
         drop(lock);
     }
 

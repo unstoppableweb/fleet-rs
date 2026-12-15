@@ -2074,18 +2074,23 @@ fn marketplace_candidates(dir: &Path) -> Vec<PathBuf> {
                     .iter()
                     .filter_map(|plugin| plugin.get("source")?.as_str())
                     .filter_map(|source| {
-                        if source.is_empty() || source.contains(['\\', ':']) {
-                            return None;
-                        }
-                        let rel = if matches!(source, "." | "./") {
-                            ""
-                        } else {
-                            let r = source.trim_start_matches("./");
-                            if r.is_empty() || r.starts_with('/') {
+                        #[cfg(windows)]
+                        let rel = {
+                            if source.is_empty() || source.contains(['\\', ':']) {
                                 return None;
                             }
-                            r
+                            if matches!(source, "." | "./") {
+                                ""
+                            } else {
+                                let r = source.trim_start_matches("./");
+                                if r.is_empty() || r.starts_with('/') {
+                                    return None;
+                                }
+                                r
+                            }
                         };
+                        #[cfg(not(windows))]
+                        let rel = source.trim_start_matches("./");
                         real_subdir(dir, Path::new(rel)).ok()
                     })
                     .collect::<BTreeSet<_>>(),
@@ -2117,27 +2122,26 @@ fn marketplace_candidates(dir: &Path) -> Vec<PathBuf> {
     // agent-plugins source layout first: it carries the richest metadata.
     found.extend(children("plugins", Layout::Source.marker_paths()));
     if let Some(listed) = listed {
-        if !found.is_empty() {
-            let native = listed.into_iter().filter(|candidate| {
-                !found.contains(candidate)
-                    && Layout::Agy
-                        .marker_paths()
-                        .iter()
-                        .any(|marker| real_file(candidate, marker))
-            });
-            return found.iter().cloned().chain(native).collect();
-        }
-        if !listed.is_empty() {
+        if found.is_empty() {
+            #[cfg(windows)]
+            if listed.is_empty()
+                && Layout::ALL
+                    .into_iter()
+                    .flat_map(Layout::marker_paths)
+                    .any(|marker| real_file(dir, marker))
+            {
+                return vec![dir.to_path_buf()];
+            }
             return listed.into_iter().collect();
         }
-        if Layout::ALL
-            .into_iter()
-            .flat_map(Layout::marker_paths)
-            .any(|marker| real_file(dir, marker))
-        {
-            return vec![dir.to_path_buf()];
-        }
-        return Vec::new();
+        let native = listed.into_iter().filter(|candidate| {
+            !found.contains(candidate)
+                && Layout::Agy
+                    .marker_paths()
+                    .iter()
+                    .any(|marker| real_file(candidate, marker))
+        });
+        return found.iter().cloned().chain(native).collect();
     }
     if found.is_empty() {
         found.extend(children("claude-plugins", Layout::Claude.marker_paths()));
@@ -2300,6 +2304,7 @@ async fn local_source(path: &Path) -> Result<(), String> {
 /// repository or a marketplace is untrusted content): a symlink or a file at
 /// any component is refused, never followed.
 fn real_subdir(base: &Path, sub: &Path) -> Result<PathBuf, String> {
+    #[cfg(windows)]
     if sub.as_os_str().as_encoded_bytes().contains(&b':') {
         return Err(format!(
             "the sub-directory `{}` must be a relative path without drive prefixes",
@@ -2653,6 +2658,35 @@ mod tests {
         assert!(read_marketplace_json(opened_fifo.into()).is_none());
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_marketplace_manifest_and_real_subdir_behavior() {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty = tmp.path().join("empty-manifest");
+        std::fs::create_dir_all(empty.join(".claude-plugin")).unwrap();
+        std::fs::write(empty.join("plugin.yaml"), "name: root-plug\n").unwrap();
+        std::fs::write(
+            empty.join(".claude-plugin/marketplace.json"),
+            r#"{"plugins":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(marketplace_candidates(&empty), Vec::<PathBuf>::new());
+        std::fs::write(
+            empty.join(".claude-plugin/marketplace.json"),
+            r#"{"plugins":[{"source":"./missing"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(marketplace_candidates(&empty), Vec::<PathBuf>::new());
+
+        let colon_dir = tmp.path().join("plugins/team:tools");
+        std::fs::create_dir_all(&colon_dir).unwrap();
+        assert_eq!(
+            real_subdir(tmp.path(), Path::new("plugins/team:tools")).unwrap(),
+            colon_dir
+        );
+    }
+
+    #[cfg(windows)]
     #[test]
     fn marketplace_root_sources_and_fallback_work_while_escape_paths_fail() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2682,7 +2716,7 @@ mod tests {
         .unwrap();
         assert_eq!(marketplace_candidates(&fallback), vec![fallback.clone()]);
 
-        // Unsafe drive, root, backslash, and parent paths are refused while `./good` resolves.
+        // Unsafe drive, root, backslash, colon, and parent paths are refused while `./good` resolves.
         let market = tmp.path().join("market");
         let meta = market.join(".claude-plugin");
         std::fs::create_dir_all(&meta).unwrap();
@@ -2699,6 +2733,7 @@ mod tests {
             r"\escape",
             r"..\escape",
             "../escape",
+            "plugins/team:tools",
         ] {
             assert!(real_subdir(&market, Path::new(bad)).is_err(), "{bad}");
         }
