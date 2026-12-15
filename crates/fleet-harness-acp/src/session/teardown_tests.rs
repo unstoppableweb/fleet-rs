@@ -134,6 +134,50 @@ async fn an_open_that_the_caller_cancels_logs_one_cancelled_step() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn final_select_reply_is_applied_before_a_later_config_update() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let (gate, update) = std::sync::mpsc::sync_channel(0);
+    let mut agent = AcpAgentConfig::new("synthetic-agent", "unused");
+    agent.config_values_gate = Some(Arc::new(move |locked| gate.send(locked).unwrap()));
+    let conn = Connection::in_memory_with_config(STALL, agent);
+    let (conn, mut peer) = connect_prompt_peer(conn).await;
+    let up = conn.wait_ready().await.unwrap();
+    let slot = Slot::in_memory(Arc::clone(&conn));
+    let (launch, _) = launch_in_mode(up.cx.clone(), conn, false, PermissionMode::Ask);
+    let mut spec = SessionSpec::new(SessionId::new(), HarnessKind::Acp, std::env::temp_dir());
+    spec.select = serde_json::from_value(json!({"id":"other","value":"tiny"})).unwrap();
+    let (sink, _events) = fleet_harness::sink::channel(8);
+    let open = tokio::spawn(open_test_session(slot, spec, sink, launch.tuning, None));
+    let mut options = json!([
+        {"id":"model","name":"Model","type":"select","category":"model","currentValue":"fast","options":[{"value":"fast","name":"Fast"},{"value":"slow","name":"Slow"}]},
+        {"id":"effort","name":"Effort","type":"select","category":"thought_level","currentValue":"low","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]},
+        {"id":"other","name":"Other","type":"select","category":"model","currentValue":"large","options":[{"value":"large","name":"Large"},{"value":"tiny","name":"Tiny"}]}
+    ]);
+    let new = peer.recv().await;
+    assert_eq!(new["method"], "session/new");
+    let id = "synthetic-session";
+    let result = json!({"sessionId":id,"configOptions":options});
+    peer.send(json!({"jsonrpc":"2.0","id":new["id"],"result":result}))
+        .await;
+    let request = peer.recv().await;
+    assert_eq!(request["method"], "session/set_config_option");
+    assert_eq!(request["params"]["configId"], "other");
+    assert_eq!(request["params"]["value"], "tiny");
+    options[2]["currentValue"] = json!("tiny");
+    let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{"configOptions":options}});
+    options[0]["currentValue"] = json!("slow");
+    let notice = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":id,
+        "update":{"sessionUpdate":"config_option_update","configOptions":options}}});
+    let frames = format!("{reply}\n{notice}\n");
+    peer.output.write_all(frames.as_bytes()).await.unwrap();
+    assert!(update.recv_timeout(STALL).unwrap());
+    let session = open.await.unwrap().unwrap();
+    let options = session.shared.options.lock();
+    assert_eq!(current_of(&options.values, Named::Model), Some("slow"));
+}
+
 async fn test_slot(
     pool: &crate::pool::Pool,
     conn: &Connection,
