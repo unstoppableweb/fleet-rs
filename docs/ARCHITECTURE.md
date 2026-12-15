@@ -4125,9 +4125,10 @@ that harness is gone or at its usage limit and costs no model call.
   `dst`, only the same user or a privileged principal can swap the target,
   matching their access on `dst`. On an oplock reap timeout or wait error, one
   `OplockState` stays allocated; pending kernel I/O can still write to its
-  `OVERLAPPED` buffer on later completion. The private create, publish, and
-  move helpers reject caller-supplied names starting with `.fleet-stage-` or
-  `.fleet-move-` case-insensitively. Private moves
+  `OVERLAPPED` buffer on later completion. The private create and publish
+  helpers reject caller names starting with `.fleet-stage-` or `.fleet-move-`
+  case-insensitively, and private moves reject those prefixes on destination
+  names. Private moves
   (`move_private_dir_into`, `move_private_file_into`) verify strict private
   `src_parent` and `dst`, verify `src` owner before locking `src` with
   `O:{sid}D:P(A;;FR;;;OW)` (async `SHARE_NONE` + `RWH` oplock for files,
@@ -4136,7 +4137,8 @@ that harness is gone or at its usage limit and costs no model call.
   rename `src` back under its original name, re-verify `src_parent`, and
   restore the original DACL. On incomplete move rollback, the entry stays at
   `.fleet-move-*`, the destination name, or its original name with the
-  owner-read descriptor, and the error reports leaf name and `StableFileId`.
+  owner-read descriptor; the error reports the leaf name and `StableFileId`
+  when available, or `id=unavailable` when identity lookup fails.
   Callers reopen without following links and verify again after a move. No
   daemon code calls `StagedPrivateFile` or private move helpers: the daemon
   private writer and the token write do not use them.

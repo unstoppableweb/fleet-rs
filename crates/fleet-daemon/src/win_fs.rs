@@ -69,6 +69,44 @@ fn with_step(step: &'static str, source: io::Error) -> io::Error {
     io::Error::new(source.kind(), StepError(step, source))
 }
 
+#[derive(Debug)]
+struct ChainedError {
+    label: String,
+    primary: io::Error,
+    cleanup: Option<io::Error>,
+}
+
+impl std::fmt::Display for ChainedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.cleanup {
+            Some(ce) => write!(f, "{} ({}: {ce})", self.primary, self.label),
+            None => f.write_str(&self.label),
+        }
+    }
+}
+
+impl std::error::Error for ChainedError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.primary)
+    }
+}
+
+fn chain_err(
+    kind: ErrorKind,
+    label: String,
+    primary: io::Error,
+    cleanup: Option<io::Error>,
+) -> io::Error {
+    io::Error::new(
+        kind,
+        ChainedError {
+            label,
+            primary,
+            cleanup,
+        },
+    )
+}
+
 struct LocalMem(wf::HLOCAL);
 
 impl Drop for LocalMem {
@@ -717,23 +755,19 @@ fn check_oplock_cancel(
     OplockCancel(ws, we, c1, c2, rw, rwe, go, ge): OplockCancel,
 ) -> io::Result<()> {
     let mut parts: Vec<String> = Vec::new();
-    let mut kind: Option<ErrorKind> = None;
+    let mut primary: Option<io::Error> = None;
     let mut broken = false;
-    let ov_err = rw == wf::WAIT_OBJECT_0 && go == 0 && ge != wf::ERROR_OPERATION_ABORTED;
+    let signaled = ws == wf::WAIT_OBJECT_0;
     match ws {
-        wf::WAIT_OBJECT_0 if !ov_err => {
-            broken = true;
-            parts.push("oplock broken".to_owned());
-        }
         wf::WAIT_TIMEOUT | wf::WAIT_OBJECT_0 => {}
         wf::WAIT_FAILED => {
             let e = os_err(we);
-            kind.get_or_insert(e.kind());
             parts.push(format!("oplock wait failed: {e}"));
+            primary.get_or_insert(e);
         }
         other => {
-            kind.get_or_insert(ErrorKind::Other);
             parts.push(format!("oplock wait status={other}"));
+            primary.get_or_insert_with(|| io::Error::other(format!("oplock wait status={other}")));
         }
     }
     if c1.0 == 0 {
@@ -741,56 +775,70 @@ fn check_oplock_cancel(
         match c2 {
             Some((0, e2_code)) => {
                 let e2 = os_err(e2_code);
-                kind.get_or_insert(e2.kind());
                 parts.push(format!(
                     "oplock cancel failed: targeted={e1}; fallback={e2}"
                 ));
+                primary.get_or_insert(e2);
             }
             Some(_) => {
-                kind.get_or_insert(e1.kind());
                 parts.push(format!("oplock cancel: targeted={e1}; fallback=ok"));
+                primary.get_or_insert(e1);
             }
             None => {
-                kind.get_or_insert(e1.kind());
                 parts.push(format!("oplock cancel failed: targeted={e1}"));
+                primary.get_or_insert(e1);
             }
         }
     }
     match rw {
         wf::WAIT_OBJECT_0 => {
             if go != 0 {
-                if !broken {
-                    parts.push("oplock broken".to_owned());
-                }
                 broken = true;
+                parts.insert(0, "oplock broken".to_owned());
             } else if ge != wf::ERROR_OPERATION_ABORTED {
                 let e = os_err(ge);
-                kind.get_or_insert(e.kind());
                 parts.push(format!("oplock overlapped result failed: {e}"));
+                primary.get_or_insert(e);
+            } else if signaled {
+                let e = os_err(ge);
+                parts.push(format!("oplock signaled before abort: {e}"));
+                primary.get_or_insert(e);
             }
         }
         wf::WAIT_FAILED => {
+            if signaled {
+                parts.push("oplock event signaled".to_owned());
+            }
             let e = os_err(rwe);
-            kind.get_or_insert(e.kind());
             parts.push(format!("oplock reap wait failed: {e}"));
+            primary.get_or_insert(e);
         }
         wf::WAIT_TIMEOUT => {
-            kind.get_or_insert(ErrorKind::TimedOut);
+            if signaled {
+                parts.push("oplock event signaled".to_owned());
+            }
             parts.push("oplock reap timed out".to_owned());
+            primary.get_or_insert_with(|| io::Error::from(ErrorKind::TimedOut));
         }
         other => {
-            kind.get_or_insert(ErrorKind::Other);
+            if signaled {
+                parts.push("oplock event signaled".to_owned());
+            }
             parts.push(format!("oplock reap wait status={other}"));
+            primary.get_or_insert_with(|| {
+                io::Error::other(format!("oplock reap wait status={other}"))
+            });
         }
     }
     if broken {
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            parts.join("; "),
-        ));
+        let msg = parts.join("; ");
+        return Err(match primary {
+            Some(src) => chain_err(ErrorKind::PermissionDenied, msg, src, None),
+            None => io::Error::new(ErrorKind::PermissionDenied, msg),
+        });
     }
-    if let Some(k) = kind {
-        return Err(io::Error::new(k, parts.join("; ")));
+    if let Some(src) = primary {
+        return Err(chain_err(src.kind(), parts.join("; "), src, None));
     }
     Ok(())
 }
@@ -938,7 +986,12 @@ impl Drop for Oplock<'_> {
 fn release_oplock_err(op: Oplock<'_>, err: io::Error) -> io::Error {
     match op.release() {
         Ok(()) => err,
-        Err(oe) => io::Error::new(err.kind(), format!("{err} (oplock release failed: {oe})")),
+        Err(oe) => chain_err(
+            err.kind(),
+            "oplock release failed".to_owned(),
+            err,
+            Some(oe),
+        ),
     }
 }
 
@@ -1096,14 +1149,9 @@ impl StagedPrivateFile {
             reject_reserved_prefix(name)?;
             verify_ow_locked_handle(&self.file, false, FILE_GENERIC_READ)?;
             verify_private_handle(dst, true, true)?;
-            let (acc, oe, any) = (
-                FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                ChildDisposition::OpenExisting,
-                ChildKind::Any,
-            );
             // NTFS keeps its `StableFileId` pinned while the handle is open; pass `replace = false` when absent.
             let pinned_target = if replace {
-                match open_child_no_follow(dst, name, acc, SHARE_ALL, oe, any) {
+                match open_child_metadata_allow_reparse(dst, name) {
                     Ok(existing) => {
                         let id = file_identity(&existing)
                             .map_err(|e| with_step("query existing target identity", e))?;
@@ -1127,7 +1175,7 @@ impl StagedPrivateFile {
             verify_private_handle(dst, true, true)
                 .map_err(|e| with_step("pre-rename dst verify", e))?;
             let (do_replace, ()) = if let Some((existing, expected_sid)) = pinned_target {
-                let cur = open_child_no_follow(dst, name, acc, SHARE_ALL, oe, any)
+                let cur = open_child_metadata_allow_reparse(dst, name)
                     .map_err(|e| with_step("recheck existing target", e))?;
                 let cur_id = file_identity(&cur)
                     .map_err(|e| with_step("recheck existing target identity", e))?;
@@ -1320,11 +1368,11 @@ fn restore_dacl_err(
         Ok(()) => err,
         Err(de) => {
             let id_s = id.map_or_else(|| "unavailable".to_owned(), |v| format!("{v:?}"));
-            let msg = format!(
-                "{err} (dacl restore failed for {} id={id_s}: {de})",
+            let label = format!(
+                "dacl restore failed for {} id={id_s}",
                 leaf.to_string_lossy()
             );
-            io::Error::new(err.kind(), msg)
+            chain_err(err.kind(), label, err, Some(de))
         }
     }
 }
@@ -1335,31 +1383,31 @@ fn restore_moved_child(
     restore_sd: ws::PSECURITY_DESCRIPTOR,
     err: io::Error,
 ) -> io::Error {
-    let fmt_keep = |why: &str, name: &OsStr, re: io::Error| {
-        io::Error::new(
-            err.kind(),
-            format!(
-                "{err} ({why} for {} id={pre_id:?}: {re})",
-                name.to_string_lossy()
-            ),
-        )
+    let fmt_keep = |why: &str, name: &OsStr, primary: io::Error, re: io::Error| {
+        let label = format!("{why} for {} id={pre_id:?}", name.to_string_lossy());
+        chain_err(primary.kind(), label, primary, Some(re))
     };
     if let Err(pe) = verify_private_handle(src_parent, true, true) {
-        return fmt_keep("restore skipped, src_parent not private", cur_name, pe);
+        return fmt_keep("restore skipped, src_parent not private", cur_name, err, pe);
     }
     if let Err(re) = rename_handle_to(src, src_parent, src_name, false) {
-        return fmt_keep("restore rename failed", cur_name, re);
+        return fmt_keep("restore rename failed", cur_name, err, re);
     }
     #[cfg(test)]
     if let Some(hook) = POST_RENAME_BACK.with(|h| h.borrow_mut().take()) {
         hook();
     }
     if let Err(pe) = verify_private_handle(src_parent, true, true) {
-        return fmt_keep("restore dacl skipped, src_parent not private", src_name, pe);
+        return fmt_keep(
+            "restore dacl skipped, src_parent not private",
+            src_name,
+            err,
+            pe,
+        );
     }
     match apply_rollback_dacl(src, restore_sd) {
         Ok(()) => err,
-        Err(de) => fmt_keep("dacl restore failed", src_name, de),
+        Err(de) => fmt_keep("dacl restore failed", src_name, err, de),
     }
 }
 
@@ -2271,7 +2319,12 @@ mod tests {
         assert_eq!(sd_snapshot(&jh_after), j_before);
         drop(jh_after);
         let j_stg = StagedPrivateFile::create_in(&pdir_h, os("junc_stg.bin")).unwrap();
-        pd(j_stg.publish_into(&pdir_h, os("junc"), true).unwrap_err());
+        let j_re = j_stg.publish_into(&pdir_h, os("junc"), true).unwrap_err();
+        assert!(
+            j_re.to_string()
+                .contains("replace target is not a regular file")
+        );
+        pd(j_re);
         assert!(!pdir.join("junc_stg.bin").exists());
         assert!(
             file_identity(&open_rp(&junc, dacc).unwrap())
@@ -2507,10 +2560,14 @@ mod tests {
         )
         .unwrap_err();
         let _ = brk_t.unwrap().join().unwrap();
+        let brk_os = std::error::Error::source(&brk_e)
+            .and_then(|s| s.downcast_ref::<io::Error>())
+            .and_then(io::Error::raw_os_error);
         assert!(
             brk_e
                 .to_string()
                 .contains("oplock release failed: oplock broken")
+                && brk_os == Some(5)
         );
         pd(brk_e);
         assert!(!pdir.join("brk_dacl.bin").exists());
@@ -2525,35 +2582,51 @@ mod tests {
             wf::WAIT_FAILED,
             wf::ERROR_OPERATION_ABORTED,
         );
+        let src_os = |e: &io::Error| {
+            std::error::Error::source(e)
+                .and_then(|s| s.downcast_ref::<io::Error>())
+                .and_then(io::Error::raw_os_error)
+        };
         let mk_oc = OplockCancel;
         check_oplock_cancel(mk_oc(wt, 0, (1, 0), None, wo, 0, 0, ab)).unwrap();
         let fb_ok =
             check_oplock_cancel(mk_oc(wt, 0, (0, 5), Some((1, 0)), wo, 0, 0, ab)).unwrap_err();
         assert!(
             fb_ok.kind() == K::PermissionDenied
+                && src_os(&fb_ok) == Some(5)
                 && fb_ok.to_string().contains("targeted=")
                 && fb_ok.to_string().contains("fallback=ok")
+        );
+        // All 4 initial-signal (ws == WAIT_OBJECT_0) outcomes:
+        let sig_brk = check_oplock_cancel(mk_oc(wo, 0, (1, 0), None, wo, 0, 1, 0)).unwrap_err();
+        assert!(
+            sig_brk.kind() == K::PermissionDenied && sig_brk.to_string().contains("oplock broken")
+        );
+        let sig_ab = check_oplock_cancel(mk_oc(wo, 0, (1, 0), None, wo, 0, 0, ab)).unwrap_err();
+        assert!(
+            sig_ab.kind() == os_err(ab).kind()
+                && sig_ab.kind() != K::PermissionDenied
+                && src_os(&sig_ab) == Some(995)
+                && sig_ab.to_string().contains("oplock signaled before abort")
+                && !sig_ab.to_string().contains("oplock broken")
         );
         let sig_err = check_oplock_cancel(mk_oc(wo, 0, (1, 0), None, wo, 0, 0, 6)).unwrap_err();
         assert!(
             sig_err.kind() == os_err(6).kind()
                 && sig_err.kind() != K::PermissionDenied
+                && src_os(&sig_err) == Some(6)
                 && sig_err
                     .to_string()
                     .contains("oplock overlapped result failed")
                 && !sig_err.to_string().contains("oplock broken")
         );
+        let sig_to = check_oplock_cancel(mk_oc(wo, 0, (1, 0), None, wt, 0, 0, 0)).unwrap_err();
+        assert!(
+            sig_to.kind() == K::TimedOut
+                && sig_to.to_string().contains("oplock reap timed out")
+                && !sig_to.to_string().contains("oplock broken")
+        );
         for (oc, k, needle) in [
-            (
-                mk_oc(wo, 0, (1, 0), None, wo, 0, 0, ab),
-                K::PermissionDenied,
-                "oplock broken",
-            ),
-            (
-                mk_oc(wo, 0, (1, 0), None, wo, 0, 1, 0),
-                K::PermissionDenied,
-                "oplock broken",
-            ),
             (
                 mk_oc(wf_e, 5, (1, 0), None, wo, 0, 0, ab),
                 K::PermissionDenied,
@@ -2724,9 +2797,15 @@ mod tests {
         drop(create_private_file_new_in(&pdir_h, os("rp_tgt.bin")).unwrap());
         rp(&rp_tgt_p, &fb).unwrap();
         let rp_rep = StagedPrivateFile::create_in(&pdir_h, os("rp_rep.bin")).unwrap();
-        pd(rp_rep
+        let rp_re = rp_rep
             .publish_into(&pdir_h, os("rp_tgt.bin"), true)
-            .unwrap_err());
+            .unwrap_err();
+        assert!(
+            rp_re.kind() == K::PermissionDenied
+                && rp_re
+                    .to_string()
+                    .contains("replace target is not a regular file")
+        );
         assert!(!pdir.join("rp_rep.bin").exists());
         let rp_chk = open_rp(&rp_tgt_p, dacc).unwrap();
         assert!(file_identity(&rp_chk).unwrap().is_reparse_point());
@@ -3277,7 +3356,7 @@ mod tests {
             false,
             (
                 |_| Ok(()),
-                || Err(io::Error::other("pre-stage abort")),
+                || Err(os_err(32)),
                 file_identity,
                 |_| Ok(()),
                 default_post_probe,
@@ -3285,10 +3364,14 @@ mod tests {
         )
         .unwrap_err();
         let pfm = pfe.to_string();
+        let pf_os = std::error::Error::source(&pfe)
+            .and_then(|s| s.downcast_ref::<io::Error>())
+            .and_then(io::Error::raw_os_error);
         assert!(
             pfm.contains("dacl restore failed")
                 && pfm.contains("PreFail.txt")
                 && pfm.contains(&format!("{pf_id:?}"))
+                && pf_os == Some(32)
         );
         let rb2_id = sid_of(&create_private_child_dir(&ms_h, os("rb2")).unwrap());
         let w_src_c = w_src.try_clone().unwrap();
@@ -3306,16 +3389,20 @@ mod tests {
                 |_| Ok(()),
                 || Ok(()),
                 file_identity,
-                |_| Err(io::Error::other("abort")),
+                |_| Err(os_err(5)),
                 default_post_probe,
             ),
         )
         .unwrap_err();
         let rb2_m = rb2_e.to_string();
+        let rb2_os = std::error::Error::source(&rb2_e)
+            .and_then(|s| s.downcast_ref::<io::Error>())
+            .and_then(io::Error::raw_os_error);
         assert!(
             rb2_m.contains("restore dacl skipped, src_parent not private")
                 && rb2_m.contains("rb2")
                 && rb2_m.contains(&format!("{rb2_id:?}"))
+                && rb2_os == Some(5)
         );
         verify_ow_locked_handle(
             &open_child_metadata_allow_reparse(&ms_h, os("rb2")).unwrap(),
@@ -3362,7 +3449,11 @@ mod tests {
         wr_d("exist.bin", b"orig-live").unwrap();
         let ok = || Ok(());
         let ok2 = |_: &File, _: wf::HANDLE| Ok(());
-        let ps = mk_s("stg_sync.bin", b"unsynced");
+        let mut ps = mk_s("stg_sync.bin", b"first");
+        ps.sync_all().unwrap();
+        assert!(ps.synced);
+        ps.write_all(b"-more").unwrap();
+        assert!(!ps.synced);
         FAIL_STAGE_IO.with(|f| f.set(true));
         let pse = ps.publish_into(&dh, os("exist.bin"), true).unwrap_err();
         assert!(
@@ -3370,6 +3461,12 @@ mod tests {
                 && !pdir.join("stg_sync.bin").exists()
                 && rd("exist.bin") == b"orig-live"
         );
+        let mut ps2 = mk_s("stg_sync2.bin", b"first");
+        ps2.sync_all().unwrap();
+        ps2.write_all(b"-more").unwrap();
+        assert!(!ps2.synced);
+        ps2.publish_into(&dh, os("was_synced.bin"), false).unwrap();
+        assert!(!pdir.join("stg_sync2.bin").exists() && rd("was_synced.bin") == b"first-more");
         let rse = mk_s("stg_rs.bin", b"new-sec")
             .publish_into_with(
                 &dh,
@@ -3445,6 +3542,9 @@ mod tests {
             .unwrap_err();
         assert!(
             dir_err.kind() == K::PermissionDenied
+                && dir_err
+                    .to_string()
+                    .contains("replace target is not a regular file")
                 && !pdir.join("stg_dir.bin").exists()
                 && pdir.join("CaseDir").is_dir()
         );
