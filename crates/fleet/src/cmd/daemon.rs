@@ -336,16 +336,22 @@ fn print_status(status: &DaemonStatus, home: &str) -> std::io::Result<()> {
         };
         let warning = if shared.unknown {
             let pid = status.daemon.pid;
-            let marker = if cfg!(unix) {
-                "warning: Check $FLEET_HOME/run/shared-session.unknown for a marker that indicates an incomplete record.\n"
+            let home = crate::render::terminal_safe(home.trim_end_matches('/'));
+            let recovery = if cfg!(unix) {
+                format!(
+                    "warning: Check for the separate marker at {home}/run/shared-session.unknown.\n\
+                     warning: Send SIGTERM once with `kill -TERM {pid}`. Wait until `ps -p {pid}` shows no process."
+                )
             } else {
-                ""
+                format!(
+                    "warning: Stop fleetd (PID {pid}). Wait for that process to exit before you change the record."
+                )
             };
             format!(
                 "warning: The shared-session state is unknown. Fleetd treats every caller that would qualify as outside as unverified.\n\
-                 warning: Check $FLEET_HOME/run/shared-session for unreadable or damaged data. Keep valid entries if you repair this record.\n\
-                 {marker}warning: Stop fleetd (PID {pid}). Wait for that process to exit before you change these files.\n\
-                 warning: Remove a file only if you confirm that no process from an earlier shared session is running."
+                 warning: The shared-session record is at {home}/run/shared-session.\n\
+                 {recovery}\n\
+                 warning: For recovery, see \"Callers\" in section 4 of docs/ARCHITECTURE.md."
             )
         } else {
             format!("warning: callers sharing {sessions} are treated as unverified")

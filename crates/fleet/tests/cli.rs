@@ -898,26 +898,43 @@ fn status_json_starts_the_daemon_and_reports_it() {
     assert!(text.contains("uptime"), "{text}");
     assert!(text.contains("connected as: the person"), "{text}");
 
-    // Check the recovery text and keep the valid row when a marker is present.
-    let fleet = Fleet::new();
-    let run = fleet.home.path().join("run");
+    // Check the selected home's paths, daemon PID, and seeded row preservation.
+    let selected = Fleet::new();
+    let args = ["--home", selected.home.path().to_str().unwrap(), "status"];
+    let run = selected.home.path().join("run");
     std::fs::create_dir(&run).unwrap();
-    let sid = fleet_proc::session_id(std::process::id()).unwrap();
+    let mut leader = ChildGuard(
+        Command::new("python3")
+            .arg("-c")
+            .arg("import os,sys; os.setsid(); print(1,flush=True); sys.stdin.read()")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = leader.stdout.as_mut().unwrap();
+    stdout.read_exact(&mut [0]).unwrap();
+    let sid = leader.id();
     let start = fleet_proc::process_start_time(sid).unwrap();
     let record = format!("{sid} {start}\n");
     let record_path = run.join("shared-session");
     std::fs::write(&record_path, &record).unwrap();
-    std::fs::write(run.join("shared-session.unknown"), "unknown leader\n").unwrap();
-    let status = fleet.json(&["status"]);
+    let marker_path = run.join("shared-session.unknown");
+    std::fs::write(&marker_path, "unknown leader\n").unwrap();
+    let status = fleet.json(&args);
     assert_eq!(status["shared_sessions"]["recorded"], 1);
     assert_eq!(status["shared_sessions"]["unknown"], true);
     let pid = status["daemon"]["pid"].as_u64().unwrap();
-    let text = fleet.ok(&["status"]);
-    assert!(text.contains(&format!(
-        "warning: The shared-session state is unknown. Fleetd treats every caller that would qualify as outside as unverified.\nwarning: Check $FLEET_HOME/run/shared-session for unreadable or damaged data. Keep valid entries if you repair this record.\nwarning: Check $FLEET_HOME/run/shared-session.unknown for a marker that indicates an incomplete record.\nwarning: Stop fleetd (PID {pid}). Wait for that process to exit before you change these files.\nwarning: Remove a file only if you confirm that no process from an earlier shared session is running."
-    )), "{text}");
-    assert_eq!(std::fs::read(record_path).unwrap(), record.as_bytes());
-    assert!(run.join("shared-session.unknown").is_file());
+    let text = fleet.ok(&args);
+    let record_line = format!("record is at {}.", record_path.display());
+    let marker_line = format!("marker at {}.", marker_path.display());
+    assert!(text.contains(&record_line), "{text}");
+    assert!(text.contains(&marker_line), "{text}");
+    assert!(text.contains(&format!("`kill -TERM {pid}`")), "{text}");
+    assert!(text.contains(&format!("`ps -p {pid}`")), "{text}");
+    let saved = std::fs::read(record_path).unwrap();
+    assert!(saved.starts_with(record.as_bytes()));
+    assert_eq!(std::fs::read(marker_path).unwrap(), b"unknown leader\n");
 }
 
 /// A damaged child registry from an earlier run: what it left is unknown, so
