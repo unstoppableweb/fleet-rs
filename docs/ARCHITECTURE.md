@@ -3117,8 +3117,25 @@ that harness is gone or at its usage limit and costs no model call.
       them there. An entry goes only when its leader is provably gone or
       replaced, so the record is bounded by the terminals still open. An
       unparsable line is kept. A record that exists but cannot be read is
-      left alone, and until it can be read again no peer outside fleetd's
-      tree passes for the person (logged as an error).
+      left alone and limits outside authority. A Unix daemon that shares a
+      session adds an unknown-leader line when the start time is unavailable.
+      If the record is unreadable, it writes `run/shared-session.unknown`.
+      An unknown state makes every caller that would qualify as Outside
+      Uncertain. Recovery steps are for the person. Run
+      `fleet --home <home> daemon status` for the selected home. It
+      shows the daemon PID and does not start fleetd. On Unix, send
+      `kill -TERM <pid>` once to that PID and wait until `ps -p <pid>`
+      shows no process. Confirm that no daemon is running or starting.
+      Do not run commands that start fleetd during repair. Keep valid
+      entries. Fleetd writes `unknown leader` to keep the restriction
+      across starts. Change or remove that line, drop a malformed entry,
+      or remove either file only after you confirm that no process from
+      an earlier shared session is running.
+      A shared daemon stops startup when the record write fails.
+      Before you start an older fleetd, copy the `unknown leader` line
+      from the marker into the record if the marker exists. Keep the
+      existing entries. An older fleetd keeps lines it cannot parse and
+      treats the record as damaged. This keeps the restriction in effect.
     - **Outside:** the walk reached init, the peer's session leader is alive,
       and the peer's start time did not change during the walk.
     - **Uncertain:** anything else. A failed lookup, a peer that exited, a
@@ -3171,7 +3188,10 @@ that harness is gone or at its usage limit and costs no model call.
       what the daemon takes this connection for;
     - `shared_sessions {leads_own_session, recorded, unknown}`: whether fleetd
       leads its own Unix session, how many terminal sessions it keeps
-      unverified, and whether that record is damaged.
+      unverified, and whether the shared-session state is unknown.
+      `unknown` is true if the record is unreadable or damaged, if it
+      contains an `unknown leader` line, or if the marker exists.
+      It is also true if fleetd cannot check for the marker.
 
     `fleet status` prints both, so the person can see why they would be
     refused before anything is. The harness process is bound to its session
