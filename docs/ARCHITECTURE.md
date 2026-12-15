@@ -4138,7 +4138,8 @@ that harness is gone or at its usage limit and costs no model call.
   restore the original DACL. On incomplete move rollback, the entry stays at
   `.fleet-move-*`, the destination name, or its original name with the
   owner-read descriptor; the error reports the leaf name and `StableFileId`
-  when available, or `id=unavailable` when identity lookup fails.
+  when available, or `id=unavailable` when identity lookup fails or has not
+  run.
   Callers reopen without following links and verify again after a move. No
   daemon code calls `StagedPrivateFile` or private move helpers: the daemon
   private writer and the token write do not use them.

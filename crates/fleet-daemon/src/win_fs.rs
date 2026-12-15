@@ -13,13 +13,13 @@ use std::path::Path;
 use std::ptr::{self, null_mut};
 
 use fleet_core::win_fs::{
-    ChildDisposition, ChildKind, DELETE, DIR_READ_ACCESS, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES,
-    FileIdentity, READ_CONTROL, SHARE_ALL, SHARE_NO_DELETE, SYNCHRONIZE, StableFileId,
-    delete_handle, delete_handle_on_error, file_identity, open_child_metadata_allow_reparse,
-    open_child_no_follow, open_child_no_follow_raw, open_child_no_follow_sd,
-    open_child_no_follow_sd_async, open_dir_walk_pinned_no_follow, open_parent_and_leaf_no_follow,
-    rename_handle_to, reopen_dir_handle_no_follow, retry_sharing_with,
-    walk_existing_prefix_pinned_no_follow_with,
+    ChainedError, ChildDisposition, ChildKind, DELETE, DIR_READ_ACCESS, FILE_GENERIC_READ,
+    FILE_READ_ATTRIBUTES, FileIdentity, READ_CONTROL, SHARE_ALL, SHARE_NO_DELETE, SYNCHRONIZE,
+    StableFileId, delete_handle, delete_handle_on_error, file_identity,
+    open_child_metadata_allow_reparse, open_child_no_follow, open_child_no_follow_raw,
+    open_child_no_follow_sd, open_child_no_follow_sd_async, open_dir_walk_pinned_no_follow,
+    open_parent_and_leaf_no_follow, rename_handle_to, reopen_dir_handle_no_follow,
+    retry_sharing_with, walk_existing_prefix_pinned_no_follow_with,
 };
 use fleet_core::win_ipc_acl::OwnerOnlySd;
 use windows_sys::Win32::Foundation as wf;
@@ -69,41 +69,29 @@ fn with_step(step: &'static str, source: io::Error) -> io::Error {
     io::Error::new(source.kind(), StepError(step, source))
 }
 
-#[derive(Debug)]
-struct ChainedError {
-    label: String,
-    primary: io::Error,
-    cleanup: Option<io::Error>,
-}
-
-impl std::fmt::Display for ChainedError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.cleanup {
-            Some(ce) => write!(f, "{} ({}: {ce})", self.primary, self.label),
-            None => f.write_str(&self.label),
-        }
-    }
-}
-
-impl std::error::Error for ChainedError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.primary)
-    }
-}
-
 fn chain_err(
     kind: ErrorKind,
     label: String,
     primary: io::Error,
     cleanup: Option<io::Error>,
 ) -> io::Error {
-    io::Error::new(
-        kind,
-        ChainedError {
-            label,
-            primary,
-            cleanup,
-        },
+    let message = match &cleanup {
+        Some(ce) => format!("{primary} ({label}: {ce})"),
+        None => label,
+    };
+    ChainedError::into_io_error(kind, message, primary, cleanup)
+}
+
+fn open_child_attrs_allow_reparse(dir: &File, name: &OsStr) -> io::Result<File> {
+    open_child_no_follow_raw(
+        dir,
+        name,
+        (
+            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            SHARE_ALL,
+            ChildDisposition::OpenExisting,
+            ChildKind::Any,
+        ),
     )
 }
 
@@ -512,7 +500,7 @@ thread_local! {
     static RETRY_HOOK: std::cell::RefCell<Option<RetryHook>> =
         const { std::cell::RefCell::new(None) };
     static FAIL_HANDOFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static FAIL_STAGE_IO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_STAGE_IO: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static FAIL_RESTORE_DACL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static POST_RENAME_BACK: std::cell::RefCell<Option<PostRenameBackHook>> =
         const { std::cell::RefCell::new(None) };
@@ -751,11 +739,32 @@ const OPLOCK_REAP_TIMEOUT_MS: u32 = 5_000;
 #[derive(Clone, Copy)]
 struct OplockCancel(u32, u32, (i32, u32), Option<(i32, u32)>, u32, u32, i32, u32);
 
+fn push_chained_err(
+    primary: &mut Option<io::Error>,
+    cleanup: &mut Option<io::Error>,
+    err: io::Error,
+) {
+    if primary.is_none() {
+        *primary = Some(err);
+    } else if let Some(prev) = cleanup.take() {
+        let msg = format!("{prev}; {err}");
+        *cleanup = Some(ChainedError::into_io_error(
+            prev.kind(),
+            msg,
+            prev,
+            Some(err),
+        ));
+    } else {
+        *cleanup = Some(err);
+    }
+}
+
 fn check_oplock_cancel(
     OplockCancel(ws, we, c1, c2, rw, rwe, go, ge): OplockCancel,
 ) -> io::Result<()> {
     let mut parts: Vec<String> = Vec::new();
     let mut primary: Option<io::Error> = None;
+    let mut cleanup: Option<io::Error> = None;
     let mut broken = false;
     let signaled = ws == wf::WAIT_OBJECT_0;
     match ws {
@@ -763,30 +772,49 @@ fn check_oplock_cancel(
         wf::WAIT_FAILED => {
             let e = os_err(we);
             parts.push(format!("oplock wait failed: {e}"));
-            primary.get_or_insert(e);
+            push_chained_err(&mut primary, &mut cleanup, e);
         }
         other => {
             parts.push(format!("oplock wait status={other}"));
-            primary.get_or_insert_with(|| io::Error::other(format!("oplock wait status={other}")));
+            push_chained_err(
+                &mut primary,
+                &mut cleanup,
+                io::Error::other(format!("oplock wait status={other}")),
+            );
         }
     }
+    let mut c1_not_found = false;
+    let mut c1_secondary: Option<io::Error> = None;
     if c1.0 == 0 {
-        let e1 = os_err(c1.1);
-        match c2 {
-            Some((0, e2_code)) => {
-                let e2 = os_err(e2_code);
-                parts.push(format!(
-                    "oplock cancel failed: targeted={e1}; fallback={e2}"
-                ));
-                primary.get_or_insert(e2);
-            }
-            Some(_) => {
-                parts.push(format!("oplock cancel: targeted={e1}; fallback=ok"));
-                primary.get_or_insert(e1);
-            }
-            None => {
-                parts.push(format!("oplock cancel failed: targeted={e1}"));
-                primary.get_or_insert(e1);
+        if c1.1 == wf::ERROR_NOT_FOUND {
+            c1_not_found = true;
+        } else {
+            let e1 = os_err(c1.1);
+            match c2 {
+                Some((0, e2_code)) if e2_code == wf::ERROR_NOT_FOUND => {
+                    c1_not_found = true;
+                    let e2 = os_err(e2_code);
+                    parts.push(format!(
+                        "oplock cancel failed: targeted={e1}; fallback={e2}"
+                    ));
+                    push_chained_err(&mut primary, &mut cleanup, e1);
+                }
+                Some((0, e2_code)) => {
+                    let e2 = os_err(e2_code);
+                    parts.push(format!(
+                        "oplock cancel failed: targeted={e1}; fallback={e2}"
+                    ));
+                    push_chained_err(&mut primary, &mut cleanup, e2);
+                    c1_secondary = Some(e1);
+                }
+                Some(_) => {
+                    parts.push(format!("oplock cancel: targeted={e1}; fallback=ok"));
+                    push_chained_err(&mut primary, &mut cleanup, e1);
+                }
+                None => {
+                    parts.push(format!("oplock cancel failed: targeted={e1}"));
+                    push_chained_err(&mut primary, &mut cleanup, e1);
+                }
             }
         }
     }
@@ -798,11 +826,15 @@ fn check_oplock_cancel(
             } else if ge != wf::ERROR_OPERATION_ABORTED {
                 let e = os_err(ge);
                 parts.push(format!("oplock overlapped result failed: {e}"));
-                primary.get_or_insert(e);
+                push_chained_err(&mut primary, &mut cleanup, e);
             } else if signaled {
                 let e = os_err(ge);
                 parts.push(format!("oplock signaled before abort: {e}"));
-                primary.get_or_insert(e);
+                push_chained_err(&mut primary, &mut cleanup, e);
+            } else if c1_not_found {
+                let e = os_err(ge);
+                parts.push(format!("oplock aborted before cancel: {e}"));
+                push_chained_err(&mut primary, &mut cleanup, e);
             }
         }
         wf::WAIT_FAILED => {
@@ -811,34 +843,50 @@ fn check_oplock_cancel(
             }
             let e = os_err(rwe);
             parts.push(format!("oplock reap wait failed: {e}"));
-            primary.get_or_insert(e);
+            push_chained_err(&mut primary, &mut cleanup, e);
         }
         wf::WAIT_TIMEOUT => {
             if signaled {
                 parts.push("oplock event signaled".to_owned());
             }
             parts.push("oplock reap timed out".to_owned());
-            primary.get_or_insert_with(|| io::Error::from(ErrorKind::TimedOut));
+            push_chained_err(
+                &mut primary,
+                &mut cleanup,
+                io::Error::from(ErrorKind::TimedOut),
+            );
         }
         other => {
             if signaled {
                 parts.push("oplock event signaled".to_owned());
             }
             parts.push(format!("oplock reap wait status={other}"));
-            primary.get_or_insert_with(|| {
-                io::Error::other(format!("oplock reap wait status={other}"))
-            });
+            push_chained_err(
+                &mut primary,
+                &mut cleanup,
+                io::Error::other(format!("oplock reap wait status={other}")),
+            );
         }
+    }
+    if let Some(e1) = c1_secondary {
+        push_chained_err(&mut primary, &mut cleanup, e1);
     }
     if broken {
         let msg = parts.join("; ");
         return Err(match primary {
-            Some(src) => chain_err(ErrorKind::PermissionDenied, msg, src, None),
+            Some(src) => {
+                ChainedError::into_io_error(ErrorKind::PermissionDenied, msg, src, cleanup)
+            }
             None => io::Error::new(ErrorKind::PermissionDenied, msg),
         });
     }
     if let Some(src) = primary {
-        return Err(chain_err(src.kind(), parts.join("; "), src, None));
+        return Err(ChainedError::into_io_error(
+            src.kind(),
+            parts.join("; "),
+            src,
+            cleanup,
+        ));
     }
     Ok(())
 }
@@ -1118,8 +1166,11 @@ impl StagedPrivateFile {
     }
     fn sync_file(&self) -> io::Result<()> {
         #[cfg(test)]
-        if FAIL_STAGE_IO.with(|f| f.replace(false)) {
-            return Err(io::Error::other("injected staged sync failure"));
+        {
+            let code = FAIL_STAGE_IO.with(|f| f.replace(0));
+            if code != 0 {
+                return Err(os_err(code));
+            }
         }
         self.file.sync_all()
     }
@@ -1151,7 +1202,7 @@ impl StagedPrivateFile {
             verify_private_handle(dst, true, true)?;
             // NTFS keeps its `StableFileId` pinned while the handle is open; pass `replace = false` when absent.
             let pinned_target = if replace {
-                match open_child_metadata_allow_reparse(dst, name) {
+                match open_child_attrs_allow_reparse(dst, name) {
                     Ok(existing) => {
                         let id = file_identity(&existing)
                             .map_err(|e| with_step("query existing target identity", e))?;
@@ -1175,7 +1226,7 @@ impl StagedPrivateFile {
             verify_private_handle(dst, true, true)
                 .map_err(|e| with_step("pre-rename dst verify", e))?;
             let (do_replace, ()) = if let Some((existing, expected_sid)) = pinned_target {
-                let cur = open_child_metadata_allow_reparse(dst, name)
+                let cur = open_child_attrs_allow_reparse(dst, name)
                     .map_err(|e| with_step("recheck existing target", e))?;
                 let cur_id = file_identity(&cur)
                     .map_err(|e| with_step("recheck existing target identity", e))?;
@@ -1689,6 +1740,12 @@ mod tests {
         file_identity(f).unwrap().stable_id().unwrap()
     }
 
+    fn cleanup_err(e: &io::Error) -> Option<&io::Error> {
+        e.get_ref()
+            .and_then(|s| s.downcast_ref::<ChainedError>())
+            .and_then(ChainedError::cleanup)
+    }
+
     fn mfw(
         src: (&File, &OsStr, Option<StableFileId>),
         dst: (&File, &OsStr),
@@ -2114,7 +2171,7 @@ mod tests {
             fn drop(&mut self) {
                 RETRY_HOOK.with(|h| *h.borrow_mut() = None);
                 FAIL_HANDOFF.with(|f| f.set(false));
-                FAIL_STAGE_IO.with(|f| f.set(false));
+                FAIL_STAGE_IO.with(|f| f.set(0));
                 MOVE_ORIG_OWNER.with(|o| o.set(null_mut()));
             }
         }
@@ -2587,6 +2644,7 @@ mod tests {
                 .and_then(|s| s.downcast_ref::<io::Error>())
                 .and_then(io::Error::raw_os_error)
         };
+        let cleanup_os = |e: &io::Error| cleanup_err(e).and_then(io::Error::raw_os_error);
         let mk_oc = OplockCancel;
         check_oplock_cancel(mk_oc(wt, 0, (1, 0), None, wo, 0, 0, ab)).unwrap();
         let fb_ok =
@@ -2594,94 +2652,204 @@ mod tests {
         assert!(
             fb_ok.kind() == K::PermissionDenied
                 && src_os(&fb_ok) == Some(5)
+                && cleanup_err(&fb_ok).is_none()
                 && fb_ok.to_string().contains("targeted=")
                 && fb_ok.to_string().contains("fallback=ok")
         );
-        // All 4 initial-signal (ws == WAIT_OBJECT_0) outcomes:
-        let sig_brk = check_oplock_cancel(mk_oc(wo, 0, (1, 0), None, wo, 0, 1, 0)).unwrap_err();
+        // Initial-signal (ws == WAIT_OBJECT_0) outcomes with c1=(0, ERROR_NOT_FOUND):
+        let nf = wf::ERROR_NOT_FOUND;
+        let sig_brk = check_oplock_cancel(mk_oc(wo, 0, (0, nf), None, wo, 0, 1, 0)).unwrap_err();
         assert!(
-            sig_brk.kind() == K::PermissionDenied && sig_brk.to_string().contains("oplock broken")
+            sig_brk.kind() == K::PermissionDenied
+                && sig_brk.to_string() == "oplock broken"
+                && cleanup_err(&sig_brk).is_none()
         );
-        let sig_ab = check_oplock_cancel(mk_oc(wo, 0, (1, 0), None, wo, 0, 0, ab)).unwrap_err();
+        let sig_ab = check_oplock_cancel(mk_oc(wo, 0, (0, nf), None, wo, 0, 0, ab)).unwrap_err();
         assert!(
             sig_ab.kind() == os_err(ab).kind()
                 && sig_ab.kind() != K::PermissionDenied
                 && src_os(&sig_ab) == Some(995)
+                && cleanup_err(&sig_ab).is_none()
                 && sig_ab.to_string().contains("oplock signaled before abort")
                 && !sig_ab.to_string().contains("oplock broken")
+                && !sig_ab.to_string().contains("oplock cancel")
         );
-        let sig_err = check_oplock_cancel(mk_oc(wo, 0, (1, 0), None, wo, 0, 0, 6)).unwrap_err();
+        let sig_err = check_oplock_cancel(mk_oc(wo, 0, (0, nf), None, wo, 0, 0, 6)).unwrap_err();
         assert!(
             sig_err.kind() == os_err(6).kind()
                 && sig_err.kind() != K::PermissionDenied
                 && src_os(&sig_err) == Some(6)
+                && cleanup_err(&sig_err).is_none()
                 && sig_err
                     .to_string()
                     .contains("oplock overlapped result failed")
                 && !sig_err.to_string().contains("oplock broken")
+                && !sig_err.to_string().contains("oplock cancel")
         );
-        let sig_to = check_oplock_cancel(mk_oc(wo, 0, (1, 0), None, wt, 0, 0, 0)).unwrap_err();
+        let sig_to = check_oplock_cancel(mk_oc(wo, 0, (0, nf), None, wt, 0, 0, 0)).unwrap_err();
         assert!(
             sig_to.kind() == K::TimedOut
+                && cleanup_err(&sig_to).is_none()
                 && sig_to.to_string().contains("oplock reap timed out")
                 && !sig_to.to_string().contains("oplock broken")
         );
-        for (oc, k, needle) in [
+        // Targeted cancel failure, fallback outcome, and completion error combinations:
+        for (oc, k, p_os, c_os, needle) in [
             (
                 mk_oc(wf_e, 5, (1, 0), None, wo, 0, 0, ab),
                 K::PermissionDenied,
+                Some(5),
+                None,
                 "oplock wait failed",
             ),
             (
                 mk_oc(wt, 0, (1, 0), None, wf_e, 5, 0, 0),
                 K::PermissionDenied,
+                Some(5),
+                None,
                 "oplock reap wait failed",
             ),
             (
                 mk_oc(wt, 0, (0, 87), Some((0, 5)), wt, 0, 0, 0),
                 K::PermissionDenied,
+                Some(5),
+                None,
                 "fallback=",
             ),
             (
                 mk_oc(wt, 0, (0, 87), Some((1, 0)), wt, 0, 0, 0),
                 os_err(87).kind(),
+                Some(87),
+                None,
                 "oplock reap timed out",
             ),
             (
                 mk_oc(wt, 0, (0, 87), Some((0, 5)), wf_e, 6, 0, 0),
                 K::PermissionDenied,
+                Some(5),
+                None,
                 "oplock reap wait failed",
             ),
             (
                 mk_oc(wt, 0, (0, 87), Some((0, 5)), wo, 0, 0, ab),
                 K::PermissionDenied,
+                Some(5),
+                Some(87),
                 "targeted=",
             ),
             (
-                mk_oc(wt, 0, (0, 1168), None, wo, 0, 0, ab),
-                os_err(1168).kind(),
-                "targeted",
+                mk_oc(wt, 0, (0, 87), Some((0, 5)), wo, 0, 1, 0),
+                K::PermissionDenied,
+                Some(5),
+                Some(87),
+                "oplock broken",
             ),
             (
-                mk_oc(wt, 0, (0, 1168), None, wo, 0, 1, 0),
+                mk_oc(wt, 0, (0, nf), None, wo, 0, 0, ab),
+                os_err(ab).kind(),
+                Some(995),
+                None,
+                "oplock aborted before cancel",
+            ),
+            (
+                mk_oc(wt, 0, (0, nf), None, wo, 0, 0, 6),
+                os_err(6).kind(),
+                Some(6),
+                None,
+                "oplock overlapped result failed",
+            ),
+            (
+                mk_oc(wt, 0, (0, nf), None, wo, 0, 1, 0),
                 K::PermissionDenied,
+                None,
+                None,
                 "oplock broken",
             ),
             (
                 mk_oc(wt, 0, (0, 87), Some((1, 0)), wo, 0, 0, 5),
                 os_err(87).kind(),
+                Some(87),
+                Some(5),
+                "oplock overlapped result failed",
+            ),
+            (
+                mk_oc(wo, 0, (0, 87), Some((1, 0)), wo, 0, 0, ab),
+                os_err(87).kind(),
+                Some(87),
+                Some(995),
+                "oplock signaled before abort",
+            ),
+            (
+                mk_oc(wt, 0, (0, 87), Some((1, 0)), wf_e, 6, 0, 0),
+                os_err(87).kind(),
+                Some(87),
+                Some(6),
+                "oplock reap wait failed",
+            ),
+            (
+                mk_oc(wt, 0, (0, 87), Some((0, nf)), wo, 0, 0, ab),
+                os_err(87).kind(),
+                Some(87),
+                Some(995),
+                "oplock aborted before cancel",
+            ),
+            (
+                mk_oc(wt, 0, (0, 87), Some((0, nf)), wo, 0, 0, 6),
+                os_err(87).kind(),
+                Some(87),
+                Some(6),
+                "oplock overlapped result failed",
+            ),
+            (
+                mk_oc(wt, 0, (0, 87), None, wo, 0, 0, 5),
+                os_err(87).kind(),
+                Some(87),
+                Some(5),
                 "oplock overlapped result failed",
             ),
             (
                 mk_oc(wt, 0, (1, 0), None, wo, 0, 0, 5),
                 K::PermissionDenied,
+                Some(5),
+                None,
                 "oplock overlapped result failed",
             ),
         ] {
             let e = check_oplock_cancel(oc).unwrap_err();
             assert_eq!(e.kind(), k, "{e}");
+            assert_eq!(src_os(&e), p_os, "{e}");
+            if let Some(exp_c) = c_os {
+                assert_eq!(cleanup_os(&e), Some(exp_c), "{e}");
+            }
             assert!(e.to_string().contains(needle), "{e}");
         }
+        let fb_to =
+            check_oplock_cancel(mk_oc(wt, 0, (0, 87), Some((1, 0)), wt, 0, 0, 0)).unwrap_err();
+        assert_eq!(src_os(&fb_to), Some(87));
+        assert_eq!(cleanup_err(&fb_to).map(io::Error::kind), Some(K::TimedOut));
+        let triple =
+            check_oplock_cancel(mk_oc(wt, 0, (0, 87), Some((0, 5)), wo, 0, 0, 6)).unwrap_err();
+        assert_eq!(triple.kind(), K::PermissionDenied);
+        assert_eq!(src_os(&triple), Some(5));
+        let triple_c = cleanup_err(&triple).unwrap();
+        assert_eq!(src_os(triple_c), Some(6));
+        assert_eq!(cleanup_os(triple_c), Some(87));
+        let mut sig_cancel_calls = 0usize;
+        let (sig_raw_ab, sig_raw_done) = cancel_reap_raw(
+            null_mut(),
+            null_mut(),
+            ptr::null(),
+            |_, _| (wo, 0),
+            |_, _| {
+                sig_cancel_calls += 1;
+                (0, nf)
+            },
+            |_, _| (0, ab),
+        );
+        assert!(sig_raw_done && sig_cancel_calls == 1);
+        let sig_raw_e = check_oplock_cancel(sig_raw_ab).unwrap_err();
+        assert_eq!(src_os(&sig_raw_e), Some(995));
+        assert!(cleanup_err(&sig_raw_e).is_none());
         let (mut waits, mut ov_calls) = (Vec::new(), 0usize);
         let (to_res, to_done) = cancel_reap_raw(
             null_mut(),
@@ -3180,7 +3348,7 @@ mod tests {
 
         let mut ss = StagedPrivateFile::create_in(&ph, os("sfail.bin")).unwrap();
         ss.write_all(b"part2").unwrap();
-        FAIL_STAGE_IO.with(|f| f.set(true));
+        FAIL_STAGE_IO.with(|f| f.set(wf::ERROR_DISK_FULL));
         assert!(ss.sync_all().is_err());
         assert!(ss.flush().is_err());
         assert!(ss.publish_into(&ph, live_f, true).is_err());
@@ -3454,13 +3622,90 @@ mod tests {
         assert!(ps.synced);
         ps.write_all(b"-more").unwrap();
         assert!(!ps.synced);
-        FAIL_STAGE_IO.with(|f| f.set(true));
+        FAIL_STAGE_IO.with(|f| f.set(wf::ERROR_DISK_FULL));
         let pse = ps.publish_into(&dh, os("exist.bin"), true).unwrap_err();
         assert!(
             pse.to_string().contains("sync staged file")
                 && !pdir.join("stg_sync.bin").exists()
                 && rd("exist.bin") == b"orig-live"
         );
+        // When both staged sync and rollback delete fail, both OS error codes are retained.
+        let mut s_both = mk_s("stg_both.bin", b"unsynced");
+        s_both.published = true;
+        drop(s_both);
+        let s_both_ro = open_child_no_follow(
+            &ph,
+            os("stg_both.bin"),
+            READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            SHARE_ALL,
+            oe,
+            ChildKind::File,
+        )
+        .unwrap();
+        let s_both_stg = StagedPrivateFile {
+            file: s_both_ro,
+            offset: 0,
+            published: false,
+            failed: false,
+            synced: false,
+        };
+        FAIL_STAGE_IO.with(|f| f.set(wf::ERROR_DISK_FULL));
+        let both_e = s_both_stg
+            .publish_into(&dh, os("exist.bin"), true)
+            .unwrap_err();
+        let both_c = both_e
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<ChainedError>())
+            .unwrap();
+        let both_sync_os = std::error::Error::source(both_c.primary())
+            .and_then(|e| e.downcast_ref::<io::Error>())
+            .and_then(io::Error::raw_os_error);
+        let both_del_os = both_c.cleanup().and_then(io::Error::raw_os_error);
+        assert!(
+            both_e.to_string().contains("sync staged file")
+                && both_e.to_string().contains("rollback delete failed")
+                && both_sync_os == Some(112)
+                && both_del_os == Some(5)
+                && rd("exist.bin") == b"orig-live"
+        );
+        let s_both_del = open_child_no_follow(
+            &ph,
+            os("stg_both.bin"),
+            DELETE | SYNCHRONIZE,
+            SHARE_ALL,
+            oe,
+            ChildKind::File,
+        )
+        .unwrap();
+        delete_handle(&s_both_del).unwrap();
+        drop(s_both_del);
+        // A replacement target whose ACL denies READ_CONTROL can be probed and replaced.
+        wr_d("no_rc.bin", b"orig-no-rc").unwrap();
+        let no_rc_w = open_child_no_follow(
+            &dh,
+            os("no_rc.bin"),
+            wfs::WRITE_DAC | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            SHARE_ALL,
+            oe,
+            ChildKind::File,
+        )
+        .unwrap();
+        let no_rc_sd = OwnerOnlySd::from_dacl_body("(A;;0x00110080;;;OW)").unwrap();
+        apply_protected_dacl(no_rc_w.as_handle(), no_rc_sd.raw_descriptor()).unwrap();
+        drop(no_rc_w);
+        assert_eq!(
+            open_child_metadata_allow_reparse(&dh, os("no_rc.bin"))
+                .unwrap_err()
+                .kind(),
+            K::PermissionDenied
+        );
+        mk_s("stg_no_rc.bin", b"replaced-no-rc")
+            .publish_into(&dh, os("no_rc.bin"), true)
+            .unwrap();
+        assert!(!pdir.join("stg_no_rc.bin").exists() && rd("no_rc.bin") == b"replaced-no-rc");
+        let no_rc_after = open_child_metadata_allow_reparse(&dh, os("no_rc.bin")).unwrap();
+        verify_private_handle(&no_rc_after, false, true).unwrap();
+        drop(no_rc_after);
         let mut ps2 = mk_s("stg_sync2.bin", b"first");
         ps2.sync_all().unwrap();
         ps2.write_all(b"-more").unwrap();
