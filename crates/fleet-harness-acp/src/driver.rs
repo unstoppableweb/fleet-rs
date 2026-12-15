@@ -1060,7 +1060,9 @@ impl HarnessDriver for AcpDriver {
         // What `list_harnesses` answers for this agent comes from these two
         // maps: the daemon is told when either really changed.
         let mut changed = false;
-        if let Some(caps) = conn.caps_now() {
+        if let Some(mut caps) = conn.caps_now() {
+            // Routing belongs to the connection.
+            caps.routed = false;
             let before = self.learned.lock().insert(agent.id.clone(), caps.clone());
             changed |= before.as_ref() != Some(&caps);
         }
