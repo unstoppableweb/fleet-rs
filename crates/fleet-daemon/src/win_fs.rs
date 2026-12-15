@@ -2965,7 +2965,12 @@ mod tests {
                 (0, ab)
             },
         );
-        assert!(waits == [0, OPLOCK_REAP_TIMEOUT_MS] && !to_done && ov_calls == 0);
+        assert!(
+            waits == [0, OPLOCK_REAP_TIMEOUT_MS]
+                && waits[1] < wth::INFINITE
+                && !to_done
+                && ov_calls == 0
+        );
         let to_err = check_oplock_cancel(to_res).unwrap_err();
         assert!(
             to_err.kind() == K::TimedOut && to_err.to_string().contains("oplock reap timed out")
@@ -3854,8 +3859,8 @@ mod tests {
         FAIL_STAGE_IO.with(|f| f.set(wf::ERROR_DISK_FULL));
         let pse = ps
             .publish_into_with(
-                &dh,
-                os("exist.bin"),
+                &ph,
+                os("CaseDir"),
                 true,
                 || {
                     saw_before_rename = true;
@@ -3866,9 +3871,10 @@ mod tests {
             .unwrap_err();
         assert!(
             pse.to_string().contains("sync staged file")
+                && src_os(&pse) == Some(112)
                 && !saw_before_rename
                 && !pdir.join("stg_sync.bin").exists()
-                && rd("exist.bin") == b"orig-live"
+                && pdir.join("CaseDir").is_dir()
         );
         // When both staged sync and rollback delete fail, both OS error codes are retained.
         let mut s_both = mk_s("stg_both.bin", b"unsynced");
