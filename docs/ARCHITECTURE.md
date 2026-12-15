@@ -4130,10 +4130,11 @@ that harness is gone or at its usage limit and costs no model call.
   shared reopen and recheck `StableFileId` by parent and name. Atomic file
   publication uses `StagedPrivateFile`: it verifies strict private `dir` and
   `dst`, creates an async `SHARE_NONE` handle, holds an `RWH` oplock across
-  the `O:{sid}D:P(A;;FR;;;OW)` DACL transition, re-verifies `dst` and any
-  replacement target identity, flushes unsynced data, sets
+  the `O:{sid}D:P(A;;FR;;;OW)` DACL transition, flushes unsynced data,
+  re-verifies `dst` and any replacement target identity, sets
   `O:{sid}D:P(A;;FA;;;{sid})` under an `RWH` oplock while holding
-  `SHARE_NONE`, re-verifies the staged handle, and renames into `dst`.
+  `SHARE_NONE`, re-verifies the staged handle, drops the target handle, and
+  renames into `dst`.
   Starting when `O:{sid}D:P(A;;FA;;;{sid})` is set (for attribute-only opens
   that do not break an oplock) and between oplock release and rename, only the
   same user or a principal with backup/restore or take-ownership privilege can

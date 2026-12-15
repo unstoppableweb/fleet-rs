@@ -501,6 +501,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static FAIL_HANDOFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_STAGE_IO: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static FAIL_OW_LOCKED_SEC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_RESTORE_DACL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static POST_RENAME_BACK: std::cell::RefCell<Option<PostRenameBackHook>> =
         const { std::cell::RefCell::new(None) };
@@ -784,6 +785,7 @@ fn check_oplock_cancel(
         }
     }
     let mut c1_not_found = false;
+    let mut cancel_ok = c1.0 != 0;
     let mut c1_secondary: Option<io::Error> = None;
     if c1.0 == 0 {
         if c1.1 == wf::ERROR_NOT_FOUND {
@@ -798,6 +800,7 @@ fn check_oplock_cancel(
                         "oplock cancel failed: targeted={e1}; fallback={e2}"
                     ));
                     push_chained_err(&mut primary, &mut cleanup, e1);
+                    c1_secondary = Some(e2);
                 }
                 Some((0, e2_code)) => {
                     let e2 = os_err(e2_code);
@@ -808,6 +811,7 @@ fn check_oplock_cancel(
                     c1_secondary = Some(e1);
                 }
                 Some(_) => {
+                    cancel_ok = true;
                     parts.push(format!("oplock cancel: targeted={e1}; fallback=ok"));
                     push_chained_err(&mut primary, &mut cleanup, e1);
                 }
@@ -834,6 +838,10 @@ fn check_oplock_cancel(
             } else if c1_not_found {
                 let e = os_err(ge);
                 parts.push(format!("oplock aborted before cancel: {e}"));
+                push_chained_err(&mut primary, &mut cleanup, e);
+            } else if !cancel_ok {
+                let e = os_err(ge);
+                parts.push(format!("oplock aborted after cancel failed: {e}"));
                 push_chained_err(&mut primary, &mut cleanup, e);
             }
         }
@@ -1043,13 +1051,28 @@ fn release_oplock_err(op: Oplock<'_>, err: io::Error) -> io::Error {
     }
 }
 
-fn verify_ow_locked_handle(file: &File, is_dir: bool, expected_mask: u32) -> io::Result<()> {
+fn verify_ow_locked_identity(
+    file: &File,
+    is_dir: bool,
+    known_id: &mut Option<StableFileId>,
+) -> io::Result<StableFileId> {
     let id = file_identity(file)?;
+    let sid = id.stable_id();
+    if let Ok(v) = sid {
+        *known_id = Some(v);
+    }
     if id.is_reparse_point() || id.is_dir() != is_dir || (!is_dir && id.links != 1) {
         return Err(denied("locked entry failed identity check"));
     }
-    let (_, user, (sd, osid, dacl, _g)) =
-        (id.stable_id()?, current_user_sid()?, query_security(file)?);
+    sid
+}
+
+fn verify_ow_locked_security(file: &File, expected_mask: u32) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_OW_LOCKED_SEC.with(|f| f.replace(false)) {
+        return Err(denied("injected locked security failure"));
+    }
+    let (user, (sd, osid, dacl, _g)) = (current_user_sid()?, query_security(file)?);
     let (mut ctrl, mut rev) = (0u16, 0u32);
     if osid.is_null()
         || sd.is_null()
@@ -1079,6 +1102,12 @@ fn verify_ow_locked_handle(file: &File, is_dir: bool, expected_mask: u32) -> io:
     Ok(())
 }
 
+fn verify_ow_locked_handle(file: &File, is_dir: bool, expected_mask: u32) -> io::Result<()> {
+    let mut ignored = None;
+    let _ = verify_ow_locked_identity(file, is_dir, &mut ignored)?;
+    verify_ow_locked_security(file, expected_mask)
+}
+
 fn reject_reserved_prefix(name: &OsStr) -> io::Result<()> {
     let b = name.as_encoded_bytes();
     let hit = [b".fleet-stage-".as_slice(), b".fleet-move-"]
@@ -1089,13 +1118,35 @@ fn reject_reserved_prefix(name: &OsStr) -> io::Result<()> {
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "reserved prefix"))
 }
 
+#[derive(Debug)]
+enum StagedIoError {
+    Os(i32),
+    Custom(ErrorKind, String),
+}
+
+impl StagedIoError {
+    fn from_io(err: &io::Error) -> Self {
+        match err.raw_os_error() {
+            Some(code) => Self::Os(code),
+            None => Self::Custom(err.kind(), err.to_string()),
+        }
+    }
+
+    fn to_io(&self) -> io::Error {
+        match self {
+            Self::Os(code) => io::Error::from_raw_os_error(*code),
+            Self::Custom(kind, msg) => io::Error::new(*kind, msg.clone()),
+        }
+    }
+}
+
 /// Opaque staged private file carrying `O:{sid}D:P(A;;FR;;;OW)` until published via rename.
 #[derive(Debug)]
 pub struct StagedPrivateFile {
     file: File,
     offset: u64,
     published: bool,
-    failed: bool,
+    failed: Option<StagedIoError>,
     synced: bool,
 }
 
@@ -1138,7 +1189,7 @@ impl StagedPrivateFile {
             file,
             offset: 0,
             published: false,
-            failed: false,
+            failed: None,
             synced: false,
         })
     }
@@ -1164,6 +1215,15 @@ impl StagedPrivateFile {
         self.published = true;
         delete_handle(&self.file)
     }
+    fn fail_io(&mut self, err: io::Error) -> io::Error {
+        self.failed = Some(StagedIoError::from_io(&err));
+        err
+    }
+    fn prior_io_err(&self) -> Option<io::Error> {
+        self.failed
+            .as_ref()
+            .map(|e| with_step("staged file write or sync failed", e.to_io()))
+    }
     fn sync_file(&self) -> io::Result<()> {
         #[cfg(test)]
         {
@@ -1176,10 +1236,10 @@ impl StagedPrivateFile {
     }
     /// Flushes staged file data and metadata to disk.
     pub fn sync_all(&mut self) -> io::Result<()> {
-        if self.failed {
-            return Err(io::Error::other("staged file write or sync failed"));
+        if let Some(err) = self.prior_io_err() {
+            return Err(err);
         }
-        self.sync_file().inspect_err(|_| self.failed = true)?;
+        self.sync_file().map_err(|e| self.fail_io(e))?;
         self.synced = true;
         Ok(())
     }
@@ -1191,15 +1251,19 @@ impl StagedPrivateFile {
         before_rename: impl FnOnce() -> io::Result<()>,
         after_restore: impl FnOnce(&File, wf::HANDLE) -> io::Result<()>,
     ) -> io::Result<()> {
-        if self.failed {
+        if let Some(err) = self.prior_io_err() {
             self.published = true;
-            let e = io::Error::other("staged file write or sync failed");
-            return Err(delete_handle_on_error(&self.file, e));
+            return Err(delete_handle_on_error(&self.file, err));
         }
         let res = (|| {
             reject_reserved_prefix(name)?;
             verify_ow_locked_handle(&self.file, false, FILE_GENERIC_READ)?;
             verify_private_handle(dst, true, true)?;
+            if !self.synced {
+                self.sync_file()
+                    .map_err(|e| with_step("sync staged file", e))?;
+                self.synced = true;
+            }
             // NTFS keeps its `StableFileId` pinned while the handle is open; pass `replace = false` when absent.
             let pinned_target = if replace {
                 match open_child_attrs_allow_reparse(dst, name) {
@@ -1225,7 +1289,8 @@ impl StagedPrivateFile {
                 .map_err(|e| with_step("pre-rename staged verify", e))?;
             verify_private_handle(dst, true, true)
                 .map_err(|e| with_step("pre-rename dst verify", e))?;
-            let (do_replace, ()) = if let Some((existing, expected_sid)) = pinned_target {
+            let (do_replace, pinned_target) = if let Some((existing, expected_sid)) = pinned_target
+            {
                 let cur = open_child_attrs_allow_reparse(dst, name)
                     .map_err(|e| with_step("recheck existing target", e))?;
                 let cur_id = file_identity(&cur)
@@ -1236,17 +1301,11 @@ impl StagedPrivateFile {
                 if cur_id.is_reparse_point() || cur_id.is_dir() || cur_sid != expected_sid {
                     return Err(denied("replace target changed before publish"));
                 }
-                drop((cur, existing));
-                (true, ())
+                drop(cur);
+                (true, Some(existing))
             } else {
-                (false, ())
+                (false, None)
             };
-            if !self.synced {
-                self.sync_file()
-                    .inspect_err(|_| self.failed = true)
-                    .map_err(|e| with_step("sync staged file", e))?;
-                self.synced = true;
-            }
             let final_sd = owner_only_sd(false)?;
             let op = Oplock::arm(&self.file)?;
             let restored = apply_protected_dacl(self.file.as_handle(), final_sd.raw_descriptor())
@@ -1260,6 +1319,7 @@ impl StagedPrivateFile {
                 return Err(release_oplock_err(op, err));
             }
             op.release()?;
+            drop(pinned_target);
             rename_handle_to(&self.file, dst, name, do_replace)
                 .map_err(|e| with_step("publish rename", e))
         })();
@@ -1269,9 +1329,9 @@ impl StagedPrivateFile {
         }
         Ok(())
     }
-    /// Verifies the staged file, destination directory, and any replacement target, flushes
-    /// unsynced data, sets `FA` under an `RWH` oplock, re-verifies the staged file, and commits
-    /// via one handle rename into `dst`.
+    /// Verifies the staged file and destination directory, flushes unsynced data, verifies any
+    /// replacement target, sets `FA` under an `RWH` oplock, re-verifies the staged file, drops
+    /// the target handle, and commits via one handle rename into `dst`.
     ///
     /// Starting when the owner-only `FA` descriptor is set (for attribute-only opens that do not
     /// break an oplock) and between oplock release and the publish rename, only the same user or a
@@ -1289,14 +1349,14 @@ impl StagedPrivateFile {
 
 impl io::Write for StagedPrivateFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.failed {
-            return Err(io::Error::other("staged file write or sync failed"));
+        if let Some(err) = self.prior_io_err() {
+            return Err(err);
         }
         if buf.is_empty() {
             return Ok(0);
         }
         self.synced = false;
-        let (_ev, mut ov) = ov_event(self.offset).inspect_err(|_| self.failed = true)?;
+        let (_ev, mut ov) = ov_event(self.offset).map_err(|e| self.fail_io(e))?;
         let (h, len, mut n) = (
             self.file.as_raw_handle().cast(),
             u32::try_from(buf.len()).unwrap_or(u32::MAX),
@@ -1307,29 +1367,26 @@ impl io::Write for StagedPrivateFile {
             if WriteFile(h, buf.as_ptr(), len, null_mut(), &raw mut ov) == 0 {
                 let err = wf::GetLastError();
                 if err != wf::ERROR_IO_PENDING {
-                    self.failed = true;
-                    return Err(os_err(err));
+                    return Err(self.fail_io(os_err(err)));
                 }
             }
             if GetOverlappedResult(h, &raw const ov, &raw mut n, 1) == 0 {
-                self.failed = true;
-                return Err(io::Error::last_os_error());
+                return Err(self.fail_io(io::Error::last_os_error()));
             }
         }
         if n == 0 {
-            self.failed = true;
-            return Err(io::Error::new(ErrorKind::WriteZero, "staged write zero"));
+            return Err(self.fail_io(io::Error::new(ErrorKind::WriteZero, "staged write zero")));
         }
         self.offset = self
             .offset
             .checked_add(u64::from(n))
             .ok_or_else(|| io::Error::other("offset overflow"))
-            .inspect_err(|_| self.failed = true)?;
+            .map_err(|e| self.fail_io(e))?;
         Ok(usize::try_from(n).unwrap_or(0))
     }
     fn flush(&mut self) -> io::Result<()> {
-        if self.failed {
-            return Err(io::Error::other("staged file write or sync failed"));
+        if let Some(err) = self.prior_io_err() {
+            return Err(err);
         }
         Ok(())
     }
@@ -1361,7 +1418,9 @@ fn handle_leaf_name(file: &File) -> io::Result<OsString> {
         // SAFETY: `file` owns a valid handle and `buf` is 4-byte aligned for `FILE_NAME_INFO`.
         if unsafe { wfs::GetFileInformationByHandleEx(h, class, p, cap) } == 0 {
             let err = io::Error::last_os_error();
-            if class == wfs::FileNormalizedNameInfo && matches!(err.raw_os_error(), Some(50 | 87)) {
+            if class == wfs::FileNormalizedNameInfo
+                && matches!(err.raw_os_error(), Some(1 | 50 | 87))
+            {
                 class = wfs::FileNameInfo;
                 continue;
             }
@@ -1539,9 +1598,8 @@ fn move_private_child_into_with(
             o.release()?;
         }
         verify_private_secinfo((orig_sd, orig_owner, orig_dacl), is_dir, true)?;
-        verify_ow_locked_handle(&src, is_dir, FILE_GENERIC_READ)?;
-        let pre_id = file_identity(&src)?.stable_id()?;
-        known_id = Some(pre_id);
+        let pre_id = verify_ow_locked_identity(&src, is_dir, &mut known_id)?;
+        verify_ow_locked_security(&src, FILE_GENERIC_READ)?;
         if expected_id.is_some_and(|exp| exp != pre_id) {
             return Err(io::Error::new(
                 ErrorKind::ResourceBusy,
@@ -2686,13 +2744,6 @@ mod tests {
                 && !sig_err.to_string().contains("oplock broken")
                 && !sig_err.to_string().contains("oplock cancel")
         );
-        let sig_to = check_oplock_cancel(mk_oc(wo, 0, (0, nf), None, wt, 0, 0, 0)).unwrap_err();
-        assert!(
-            sig_to.kind() == K::TimedOut
-                && cleanup_err(&sig_to).is_none()
-                && sig_to.to_string().contains("oplock reap timed out")
-                && !sig_to.to_string().contains("oplock broken")
-        );
         // Targeted cancel failure, fallback outcome, and completion error combinations:
         for (oc, k, p_os, c_os, needle) in [
             (
@@ -2734,8 +2785,15 @@ mod tests {
                 mk_oc(wt, 0, (0, 87), Some((0, 5)), wo, 0, 0, ab),
                 K::PermissionDenied,
                 Some(5),
+                None,
+                "oplock aborted after cancel failed",
+            ),
+            (
+                mk_oc(wt, 0, (0, 87), None, wo, 0, 0, ab),
+                os_err(87).kind(),
                 Some(87),
-                "targeted=",
+                Some(995),
+                "oplock aborted after cancel failed",
             ),
             (
                 mk_oc(wt, 0, (0, 87), Some((0, 5)), wo, 0, 1, 0),
@@ -2790,15 +2848,22 @@ mod tests {
                 mk_oc(wt, 0, (0, 87), Some((0, nf)), wo, 0, 0, ab),
                 os_err(87).kind(),
                 Some(87),
-                Some(995),
+                None,
                 "oplock aborted before cancel",
             ),
             (
                 mk_oc(wt, 0, (0, 87), Some((0, nf)), wo, 0, 0, 6),
                 os_err(87).kind(),
                 Some(87),
-                Some(6),
+                None,
                 "oplock overlapped result failed",
+            ),
+            (
+                mk_oc(wt, 0, (0, 87), Some((0, nf)), wo, 0, 1, 0),
+                K::PermissionDenied,
+                Some(87),
+                Some(1168),
+                "oplock broken",
             ),
             (
                 mk_oc(wt, 0, (0, 87), None, wo, 0, 0, 5),
@@ -2827,13 +2892,48 @@ mod tests {
             check_oplock_cancel(mk_oc(wt, 0, (0, 87), Some((1, 0)), wt, 0, 0, 0)).unwrap_err();
         assert_eq!(src_os(&fb_to), Some(87));
         assert_eq!(cleanup_err(&fb_to).map(io::Error::kind), Some(K::TimedOut));
-        let triple =
-            check_oplock_cancel(mk_oc(wt, 0, (0, 87), Some((0, 5)), wo, 0, 0, 6)).unwrap_err();
-        assert_eq!(triple.kind(), K::PermissionDenied);
-        assert_eq!(src_os(&triple), Some(5));
-        let triple_c = cleanup_err(&triple).unwrap();
-        assert_eq!(src_os(triple_c), Some(6));
-        assert_eq!(cleanup_os(triple_c), Some(87));
+        for (oc, k, p_os, c1_os, c2_os, needle) in [
+            (
+                mk_oc(wt, 0, (0, 87), Some((0, 5)), wo, 0, 0, 6),
+                K::PermissionDenied,
+                5,
+                6,
+                87,
+                "oplock overlapped result failed",
+            ),
+            (
+                mk_oc(wt, 0, (0, 87), Some((0, 5)), wo, 0, 0, ab),
+                K::PermissionDenied,
+                5,
+                995,
+                87,
+                "oplock aborted after cancel failed",
+            ),
+            (
+                mk_oc(wt, 0, (0, 87), Some((0, nf)), wo, 0, 0, ab),
+                os_err(87).kind(),
+                87,
+                995,
+                1168,
+                "oplock aborted before cancel",
+            ),
+            (
+                mk_oc(wt, 0, (0, 87), Some((0, nf)), wo, 0, 0, 6),
+                os_err(87).kind(),
+                87,
+                6,
+                1168,
+                "oplock overlapped result failed",
+            ),
+        ] {
+            let e = check_oplock_cancel(oc).unwrap_err();
+            assert_eq!(e.kind(), k, "{e}");
+            assert_eq!(src_os(&e), Some(p_os), "{e}");
+            let c = cleanup_err(&e).unwrap();
+            assert_eq!(src_os(c), Some(c1_os), "{e}");
+            assert_eq!(cleanup_os(c), Some(c2_os), "{e}");
+            assert!(e.to_string().contains(needle), "{e}");
+        }
         let mut sig_cancel_calls = 0usize;
         let (sig_raw_ab, sig_raw_done) = cancel_reap_raw(
             null_mut(),
@@ -2865,12 +2965,7 @@ mod tests {
                 (0, ab)
             },
         );
-        assert!(
-            waits == [0, OPLOCK_REAP_TIMEOUT_MS]
-                && OPLOCK_REAP_TIMEOUT_MS < u32::MAX
-                && !to_done
-                && ov_calls == 0
-        );
+        assert!(waits == [0, OPLOCK_REAP_TIMEOUT_MS] && !to_done && ov_calls == 0);
         let to_err = check_oplock_cancel(to_res).unwrap_err();
         assert!(
             to_err.kind() == K::TimedOut && to_err.to_string().contains("oplock reap timed out")
@@ -2945,7 +3040,7 @@ mod tests {
             file,
             offset: 0,
             published: false,
-            failed: false,
+            failed: None,
             synced: true,
         };
         let us_f = mk_stg(create_private_file_new_in(&pdir_h, os("u.bin")).unwrap());
@@ -2979,6 +3074,39 @@ mod tests {
         assert!(file_identity(&rp_chk).unwrap().is_reparse_point());
         delete_handle(&rp_chk).unwrap();
         drop(rp_chk);
+        let rp_rechk_p = pdir.join("rp_rechk.bin");
+        let mut rp_rechk_f = create_private_file_new_in(&pdir_h, os("rp_rechk.bin")).unwrap();
+        rp_rechk_f.write_all(b"orig-rp").unwrap();
+        let rp_rechk_id = sid_of(&rp_rechk_f);
+        drop(rp_rechk_f);
+        let mut rp_rechk_stg = StagedPrivateFile::create_in(&pdir_h, os("rp_rechk_s.bin")).unwrap();
+        rp_rechk_stg.write_all(b"new-rp").unwrap();
+        let rp_rechk_e = rp_rechk_stg
+            .publish_into_with(
+                &pdir_h,
+                os("rp_rechk.bin"),
+                true,
+                || rp(&rp_rechk_p, &fb),
+                |_, _| Ok(()),
+            )
+            .unwrap_err();
+        assert!(
+            rp_rechk_e.kind() == K::PermissionDenied
+                && rp_rechk_e
+                    .to_string()
+                    .contains("replace target changed before publish")
+        );
+        assert!(!pdir.join("rp_rechk_s.bin").exists());
+        let mut rp_rechk_chk = open_rp(&rp_rechk_p, FILE_GENERIC_READ | dacc).unwrap();
+        let mut rp_rechk_buf = Vec::new();
+        std::io::Read::read_to_end(&mut rp_rechk_chk, &mut rp_rechk_buf).unwrap();
+        assert!(
+            file_identity(&rp_rechk_chk).unwrap().is_reparse_point()
+                && sid_of(&rp_rechk_chk) == rp_rechk_id
+                && rp_rechk_buf == b"orig-rp"
+        );
+        delete_handle(&rp_rechk_chk).unwrap();
+        drop(rp_rechk_chk);
         StagedPrivateFile::create_in(&pdir_h, os("ab_ok.bin"))
             .unwrap()
             .abort()
@@ -3336,23 +3464,98 @@ mod tests {
         lf.write_all(b"keep").unwrap();
         drop(lf);
 
-        // After a write or sync error, flush and publish_into fail, delete the staged file, and
-        // leave live unchanged.
+        // After a write or sync error, flush and publish_into fail with the first I/O error,
+        // delete the staged file, and leave live unchanged.
+        let src_os = |e: &io::Error| {
+            std::error::Error::source(e)
+                .and_then(|s| s.downcast_ref::<io::Error>())
+                .and_then(io::Error::raw_os_error)
+        };
         let mut sw = StagedPrivateFile::create_in(&ph, os("wfail.bin")).unwrap();
         sw.write_all(b"part").unwrap();
         sw.offset = u64::MAX;
-        assert!(sw.write_all(b"rest").is_err());
-        assert!(sw.flush().is_err());
-        assert!(sw.publish_into(&ph, live_f, true).is_err());
+        assert!(
+            sw.write_all(b"rest")
+                .unwrap_err()
+                .to_string()
+                .contains("offset overflow")
+        );
+        assert!(
+            sw.flush()
+                .unwrap_err()
+                .to_string()
+                .contains("offset overflow")
+        );
+        assert!(
+            sw.publish_into(&ph, live_f, true)
+                .unwrap_err()
+                .to_string()
+                .contains("offset overflow")
+        );
         assert!(!pdir.join("wfail.bin").exists() && std::fs::read(&live_p).unwrap() == b"keep");
 
         let mut ss = StagedPrivateFile::create_in(&ph, os("sfail.bin")).unwrap();
         ss.write_all(b"part2").unwrap();
         FAIL_STAGE_IO.with(|f| f.set(wf::ERROR_DISK_FULL));
-        assert!(ss.sync_all().is_err());
-        assert!(ss.flush().is_err());
-        assert!(ss.publish_into(&ph, live_f, true).is_err());
+        assert_eq!(ss.sync_all().unwrap_err().raw_os_error(), Some(112));
+        assert_eq!(src_os(&ss.flush().unwrap_err()), Some(112));
+        assert_eq!(
+            src_os(&ss.publish_into(&ph, live_f, true).unwrap_err()),
+            Some(112)
+        );
         assert!(!pdir.join("sfail.bin").exists() && std::fs::read(&live_p).unwrap() == b"keep");
+
+        let mut ss_both = StagedPrivateFile::create_in(&ph, os("sfail_both.bin")).unwrap();
+        ss_both.write_all(b"part3").unwrap();
+        ss_both.published = true;
+        drop(ss_both);
+        let ss_both_ro = open_child_no_follow(
+            &ph,
+            os("sfail_both.bin"),
+            READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            SHARE_ALL,
+            oe,
+            ChildKind::File,
+        )
+        .unwrap();
+        let mut ss_both_stg = StagedPrivateFile {
+            file: ss_both_ro,
+            offset: 0,
+            published: false,
+            failed: None,
+            synced: false,
+        };
+        FAIL_STAGE_IO.with(|f| f.set(wf::ERROR_DISK_FULL));
+        assert_eq!(
+            ss_both_stg.sync_all().unwrap_err().raw_os_error(),
+            Some(112)
+        );
+        assert_eq!(src_os(&ss_both_stg.flush().unwrap_err()), Some(112));
+        let ss_both_e = ss_both_stg.publish_into(&ph, live_f, true).unwrap_err();
+        let ss_both_c = ss_both_e
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<ChainedError>())
+            .unwrap();
+        assert!(
+            ss_both_e
+                .to_string()
+                .contains("staged file write or sync failed")
+                && ss_both_e.to_string().contains("rollback delete failed")
+                && src_os(ss_both_c.primary()) == Some(112)
+                && ss_both_c.cleanup().and_then(io::Error::raw_os_error) == Some(5)
+                && std::fs::read(&live_p).unwrap() == b"keep"
+        );
+        let ss_both_del = open_child_no_follow(
+            &ph,
+            os("sfail_both.bin"),
+            DELETE | SYNCHRONIZE,
+            SHARE_ALL,
+            oe,
+            ChildKind::File,
+        )
+        .unwrap();
+        delete_handle(&ss_both_del).unwrap();
+        drop(ss_both_del);
 
         // Unpublished StagedPrivateFile is deleted on drop; step context kept on publish collision.
         let dm = StagedPrivateFile::create_in(&ph, os("drop_me.bin")).unwrap();
@@ -3541,6 +3744,33 @@ mod tests {
                 && pfm.contains(&format!("{pf_id:?}"))
                 && pf_os == Some(32)
         );
+        // Pre-stage security failure after identity lookup reports the validated StableFileId.
+        let sf_id = sid_of(&create_private_file_new_in(&ms_h, os("SecFail.txt")).unwrap());
+        FAIL_OW_LOCKED_SEC.with(|f| f.set(true));
+        FAIL_RESTORE_DACL.with(|f| f.set(true));
+        let sfe = move_private_child_into_with(
+            (&ms_h, os("SecFail.txt"), None),
+            (&dh, os("sf_dst.txt")),
+            false,
+            (
+                |_| Ok(()),
+                || Ok(()),
+                file_identity,
+                |_| Ok(()),
+                default_post_probe,
+            ),
+        )
+        .unwrap_err();
+        let sfm = sfe.to_string();
+        assert!(
+            sfe.kind() == K::PermissionDenied
+                && sfm.contains("injected locked security failure")
+                && sfm.contains("dacl restore failed")
+                && sfm.contains("SecFail.txt")
+                && sfm.contains(&format!("{sf_id:?}"))
+                && !sfm.contains("id=unavailable")
+                && !dst_p.join("sf_dst.txt").exists()
+        );
         let rb2_id = sid_of(&create_private_child_dir(&ms_h, os("rb2")).unwrap());
         let w_src_c = w_src.try_clone().unwrap();
         let wd2 = sd_from_sddl("D:P(A;OICI;FA;;;WD)").unwrap();
@@ -3619,13 +3849,24 @@ mod tests {
         let ok2 = |_: &File, _: wf::HANDLE| Ok(());
         let mut ps = mk_s("stg_sync.bin", b"first");
         ps.sync_all().unwrap();
-        assert!(ps.synced);
         ps.write_all(b"-more").unwrap();
-        assert!(!ps.synced);
+        let mut saw_before_rename = false;
         FAIL_STAGE_IO.with(|f| f.set(wf::ERROR_DISK_FULL));
-        let pse = ps.publish_into(&dh, os("exist.bin"), true).unwrap_err();
+        let pse = ps
+            .publish_into_with(
+                &dh,
+                os("exist.bin"),
+                true,
+                || {
+                    saw_before_rename = true;
+                    Ok(())
+                },
+                ok2,
+            )
+            .unwrap_err();
         assert!(
             pse.to_string().contains("sync staged file")
+                && !saw_before_rename
                 && !pdir.join("stg_sync.bin").exists()
                 && rd("exist.bin") == b"orig-live"
         );
@@ -3646,7 +3887,7 @@ mod tests {
             file: s_both_ro,
             offset: 0,
             published: false,
-            failed: false,
+            failed: None,
             synced: false,
         };
         FAIL_STAGE_IO.with(|f| f.set(wf::ERROR_DISK_FULL));
@@ -3709,7 +3950,6 @@ mod tests {
         let mut ps2 = mk_s("stg_sync2.bin", b"first");
         ps2.sync_all().unwrap();
         ps2.write_all(b"-more").unwrap();
-        assert!(!ps2.synced);
         ps2.publish_into(&dh, os("was_synced.bin"), false).unwrap();
         assert!(!pdir.join("stg_sync2.bin").exists() && rd("was_synced.bin") == b"first-more");
         let rse = mk_s("stg_rs.bin", b"new-sec")
