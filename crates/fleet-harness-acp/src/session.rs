@@ -3195,7 +3195,13 @@ pub(crate) async fn open(
     }
     let mut _early = None;
     if let Some(guard) = ingress.take_if(|_| spec.select.is_some()) {
-        _early = Some(guard.finish(ownership.open_deadline).await?);
+        let deadline = ownership.open_deadline;
+        #[cfg(feature = "test-support")]
+        let deadline = session.shared.agent.select_deadline.unwrap_or(deadline);
+        match guard.finish(deadline).await {
+            Ok(guard) => _early = Some(guard),
+            Err(error) => return Err(reject_open(error.not_dispatched()).await),
+        }
     }
     if let Err(error) = session.enforce_initial_mode(&spec, &mut events).await {
         return Err(reject_open(error).await);

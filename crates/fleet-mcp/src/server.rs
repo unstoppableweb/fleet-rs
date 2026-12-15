@@ -857,7 +857,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_create",
-        description = "Start a new agent session in a worktree (or an absolute cwd) with a harness (claude, codex, acp, fake), optional model, permission mode and title. With `prompt` the first turn starts immediately; then call fleet_session_wait for the reply.",
+        description = "Start a new agent session in a worktree (or an absolute cwd) with a harness (claude, codex, acp, fake), optional model, permission mode and title. With `prompt` the first turn starts immediately; then call fleet_session_wait for the reply. Do not combine `select` and `prompt`. Create the session with `select`, then call `fleet_session_send`.",
         annotations(
             title = "Create session",
             read_only_hint = false,

@@ -1186,6 +1186,7 @@ async fn session_speed_survives_store_reopen() {
     let path = db_path(&dir);
     let mut row = session();
     row.speed = fleet_core::SessionSpeed::Ultrafast;
+    row.select = serde_json::from_str(r#"{"id":"other","value":"tiny"}"#).unwrap();
     {
         let store = Store::open(&path, StoreConfig::default()).unwrap();
         put(&store, &row).await;
@@ -1199,4 +1200,5 @@ async fn session_speed_survives_store_reopen() {
         .unwrap()
         .unwrap();
     assert_eq!(read.speed, fleet_core::SessionSpeed::Ultrafast);
+    assert_eq!(read.select, row.select);
 }

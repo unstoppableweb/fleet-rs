@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use AcpFixtureResume::{Expire, Guarded, Resume, ResumeWithFork};
 use async_trait::async_trait;
 use fleet_core::event::{ContentBlock, EventKind, Item, ItemBody, Role, TurnInput};
 use fleet_core::handoff::{HandoffFailure, TransitionOutcome};
@@ -346,6 +347,7 @@ struct Rig {
 enum AcpFixtureResume {
     Resume,
     Guarded,
+    Expire,
     ResumeWithFork,
     Steer,
     LoadOnly,
@@ -446,7 +448,7 @@ async fn open_acp_lifecycle_kernel(
     "#;
     let caps = match resume {
         AcpFixtureResume::Resume => r#"{"sessionCapabilities":{"resume":{},"close":{}}}"#,
-        AcpFixtureResume::ResumeWithFork | AcpFixtureResume::Guarded => {
+        ResumeWithFork | Guarded | Expire => {
             r#"{"sessionCapabilities":{"resume":{},"close":{},"fork":{}}}"#
         }
         AcpFixtureResume::Steer => {
@@ -469,7 +471,8 @@ async fn open_acp_lifecycle_kernel(
         .endpoint_mapping(fleet_harness_acp::EndpointEnvMapping::Claude)
         .known(known);
     agent.steer_input_gate = Arc::clone(&log.steer_input_gate);
-    agent.require_model = matches!(resume, AcpFixtureResume::Guarded);
+    agent.require_model = matches!(resume, Guarded);
+    agent.select_deadline = matches!(resume, Expire).then(tokio::time::Instant::now);
     agent.compact_by_command = matches!(resume, AcpFixtureResume::Steer);
     let mut config = AcpDriverConfig::new().agent(agent);
     config.supervisor = Some(supervisor.clone());
@@ -497,9 +500,8 @@ async fn open_acp_lifecycle_kernel(
     .unwrap()
 }
 
-async fn select_case(case: &str, order: &str, error: &str) {
-    use AcpFixtureResume::{Guarded, Resume};
-    let rig = acp_lifecycle_rig(if case == "guard" { Guarded } else { Resume }).await;
+async fn select_case(mode: AcpFixtureResume, case: &str, order: &str, error: &str) {
+    let rig = acp_lifecycle_rig(mode).await;
     std::fs::write(rig.cwd.path().join("select"), case).unwrap();
     let mut req = create_req(rig.cwd.path());
     req.harness = acp_fixture_harness();
@@ -518,12 +520,23 @@ async fn select_case(case: &str, order: &str, error: &str) {
     let result = sessions.create(&ctx, req).await;
     if let Ok(row) = &result {
         rig.wait(row.id, case, |row| !row.state.is_busy()).await;
+        if case == "fork" {
+            rig.wait(row.id, case, |row| row.last_turn.is_some()).await;
+            sessions.park(row.id).await.unwrap();
+            let child = sessions.fork(&ctx, row.id).await;
+            assert!(child.is_ok_and(|child| child.select.is_none()));
+            for want in [Some(row.select.as_deref().unwrap()), None] {
+                rig.claude_fails.store(want.is_some(), Ordering::Relaxed);
+                rig.queue(row.id, CLAUDE, None, false).await.unwrap();
+                assert_eq!(rig.turn(row.id, "go").await.is_err(), want.is_some());
+                assert_eq!(rig.get(row.id).await.select.as_deref(), want);
+            }
+        }
         if case == "resume" {
             let scope = fleet_protocol::StopScope::Session;
             sessions.park(row.id).await.unwrap();
             let id = fleet_core::EndpointId::new();
-            let route = serde_json::json!({"id":id,"api":"anthropic","name":"test","base_url":"http://127.0.0.1:9","via":"direct"});
-            let profile = serde_json::from_value(route).unwrap();
+            let profile = serde_json::from_value(serde_json::json!({"id":id,"api":"anthropic","name":"test","base_url":"http://127.0.0.1:9","via":"direct"})).unwrap();
             rig.kernel.deps.endpoints.put(profile).await.unwrap();
             assert!(sessions.update_endpoint(row.id, Some(id)).await.is_ok());
             assert_eq!(rig.get(row.id).await.endpoint, Some(id));
@@ -540,28 +553,30 @@ async fn select_case(case: &str, order: &str, error: &str) {
 
 #[tokio::test]
 async fn acp_select_route_mismatch() {
-    select_case("cold", "", ROUTE_ERROR).await;
-    select_case("learned", "N", ROUTE_ERROR).await;
+    select_case(Resume, "cold", "", ROUTE_ERROR).await;
+    select_case(Resume, "learned", "N", ROUTE_ERROR).await;
 }
 
 #[tokio::test]
 async fn acp_select_initial_prompt() {
-    select_case("prompt", "ESP", "").await;
-    select_case("gone", "E", SELECT_ERROR).await;
-    select_case("notified", "MBM", SELECT_ERROR).await;
-    select_case("dup", "E", SELECT_ERROR).await;
+    select_case(Resume, "prompt", "ESP", "").await;
+    select_case(Resume, "gone", "E", SELECT_ERROR).await;
+    select_case(Resume, "notified", "MBM", SELECT_ERROR).await;
+    select_case(Resume, "dup", "E", SELECT_ERROR).await;
 }
 
 #[tokio::test]
 async fn acp_select_reply_mismatch() {
-    select_case("guard", "N", ROUTE_ERROR).await;
-    select_case("mismatch", "S", SELECT_ERROR).await;
+    select_case(Guarded, "guard", "N", ROUTE_ERROR).await;
+    select_case(Expire, "expire", "", "finish ACP provisional handoff").await;
+    select_case(Resume, "mismatch", "S", SELECT_ERROR).await;
 }
 
 #[tokio::test]
 async fn acp_select_resume() {
-    select_case("resume", "S", "").await;
-    select_case("missing", "SP", "").await;
+    select_case(Resume, "resume", "S", "").await;
+    select_case(ResumeWithFork, "fork", "SP", "").await;
+    select_case(Resume, "missing", "SP", "").await;
 }
 
 fn acp_fixture_harness() -> HarnessRef {
