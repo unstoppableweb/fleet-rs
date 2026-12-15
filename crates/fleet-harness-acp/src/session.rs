@@ -3224,8 +3224,11 @@ pub(crate) async fn open(
             // The row's wanted id (the one source of truth), applied and
             // confirmed before each prompt.
             *session.shared.options.lock().want(what) = Some(wanted.to_owned());
-        } else if let Err(fault) = session.apply_named(what, wanted).await {
-            fault.report(&mut events);
+        } else {
+            let select = spec.select.as_deref();
+            if let Err(error) = session.apply_named(what, wanted, select, &mut events).await {
+                return Err(reject_open(error).await);
+            }
         }
     }
     // Owner Q4, option (b): a guarded session that names no model runs on
@@ -3256,6 +3259,8 @@ pub(crate) async fn open(
         None
     };
     if let Some(choice) = spec.select.as_deref() {
+        #[cfg(feature = "test-support")]
+        wait_select_update(session.shared.agent.select_update.as_ref()).await;
         let deadline = ownership.open_deadline.min(Instant::now() + CONFIRM_BUDGET);
         let apply = async {
             let _config = session.config_lock(deadline).await?;
@@ -4269,23 +4274,6 @@ impl Named {
     }
 }
 
-/// Why a setting the session names is not in place.
-struct Fault {
-    code: &'static str,
-    message: String,
-}
-
-impl Fault {
-    /// Reports the fault as a warning: the agent keeps its own setting.
-    fn report(self, events: &mut Vec<HarnessEvent>) {
-        events.push(HarnessEvent::Event(notice_event(
-            Severity::Warning,
-            self.code,
-            format!("{}; the agent keeps its own", self.message),
-        )));
-    }
-}
-
 /// What a confirmed reply shows in place, for the daemon's record: the model,
 /// and the effort or none when the model has no effort selector.
 fn confirmed_pair(reply: &[SessionConfigOption]) -> ChosenSettings {
@@ -4299,6 +4287,14 @@ fn confirmed_pair(reply: &[SessionConfigOption]) -> ChosenSettings {
         } else {
             SettingNow::NotApplicable
         },
+    }
+}
+
+#[cfg(feature = "test-support")]
+async fn wait_select_update(update: Option<&CancellationToken>) {
+    if let Some(update) = update {
+        let ready = tokio::time::timeout(CONFIRM_BUDGET, update.cancelled()).await;
+        assert!(ready.is_ok(), "no config update after reply");
     }
 }
 
@@ -4611,7 +4607,6 @@ fn mode_request(
                 target,
             ));
             let (config_id, target) = (config_id.clone(), target.to_owned());
-            let shared = Arc::clone(shared);
             Box::pin(async move {
                 let response = rpc(
                     timeout,
@@ -4620,15 +4615,7 @@ fn mode_request(
                     sent.block_task(),
                 )
                 .await?;
-                let mut values = response.config_options;
-                let result = check_mode_reply(&values, &config_id, &target);
-                let select = shared.options.lock().select.clone();
-                if let Some(choice) = select {
-                    let msg = Inbound::Cmd(Cmd::SelectOffer(isolate(&mut values, &choice)));
-                    let router = &shared.conn.router;
-                    router.route_prompt_done(&shared.acp_id.0, msg).await;
-                }
-                result
+                check_mode_reply(&response.config_options, &config_id, &target)
             })
         }
         ModeKind::None => Box::pin(async {
@@ -4840,7 +4827,13 @@ impl AcpSession {
         match plan_mode(wire, &shared.agent.mode_overrides, &surface) {
             ModePlan::Noop => Ok(()),
             ModePlan::Set(target) => {
-                let result = mode_request(shared, &surface.kind, &target).await;
+                let result = match (spec.select.as_deref(), &surface.kind) {
+                    (Some(select), ModeKind::ConfigOption(id)) => self
+                        .select_config(select, None, id, &target)
+                        .await?
+                        .map(drop),
+                    _ => mode_request(shared, &surface.kind, &target).await,
+                };
                 match result {
                     Ok(()) => {
                         let mut modes = shared.modes.lock();
@@ -4932,34 +4925,129 @@ impl AcpSession {
         }
     }
 
-    /// Puts the named `wanted` value of `what` in place, on an agent without
-    /// `require_model`. `Err` says why it is not (a warning).
-    async fn apply_named(&self, what: Named, wanted: &str) -> Result<(), Fault> {
+    async fn select_config(
+        &self,
+        select: &SelectChoice,
+        what: Option<Named>,
+        id: &str,
+        target: &str,
+    ) -> Result<Result<Vec<SessionConfigOption>, HarnessError>, HarnessError> {
+        let shared = &self.shared;
+        let method = "session/set_config_option";
+        let permit = reserve_dispatch(&self.tx).await?;
+        let (done, reply) = oneshot::channel();
+        let id = acp::SessionConfigId::new(id);
+        let request = SetSessionConfigOptionRequest::new(shared.acp_id.clone(), id.clone(), target);
+        let prepared = shared.cx.prepare_request(request);
+        let cancel = prepared.cancellation_handle();
+        let state = (permit, done, select.clone(), id, target.to_owned());
+        let slot = Arc::new(Mutex::new(Some(state)));
+        let complete = move |result: Result<Vec<SessionConfigOption>, HarnessError>| {
+            let Some((permit, done, select, id, target)) = slot.lock().take() else {
+                return;
+            };
+            if let Some(what) = what {
+                let setting = Setting::Named {
+                    what,
+                    result,
+                    done: Some(done),
+                    ticket: None,
+                };
+                permit.send(Inbound::Cmd(Cmd::SettingApplied(setting)));
+            } else {
+                let result = result.and_then(|mut values| {
+                    let checked = check_mode_reply(&values, &id.0, &target);
+                    let offered = isolate(&mut values, &select);
+                    permit.send(Inbound::Cmd(Cmd::SelectOffer(offered)));
+                    checked.map(|()| values)
+                });
+                let _ = done.send(result);
+            }
+        };
+        let callback = complete.clone();
+        let caps = shared.caps.clone();
+        let (sent, wait) = oneshot::channel();
+        let registered = {
+            let _turns = shared.turns.lock();
+            shared.check_open().map_err(HarnessError::not_dispatched)?;
+            let mut options = shared.options.lock();
+            options.pending += usize::from(what.is_some());
+            prepared.on_receiving_result(move |result| async move {
+                let result = result.map_err(|error| map_rpc_error(&error, method, &caps));
+                callback(result.map(|response| response.config_options));
+                let _ = sent.send(());
+                Ok(())
+            })
+        };
+        match registered {
+            Err(error) => complete(Err(map_rpc_error(&error, method, &shared.caps))),
+            Ok(()) => match tokio::time::timeout(shared.tuning.new_session_timeout, wait).await {
+                Ok(Ok(())) => (),
+                Ok(Err(_)) => complete(Err(HarnessError::Closed)),
+                Err(_) => {
+                    complete(Err(HarnessError::Timeout(method)));
+                    let _ = cancel.cancel();
+                }
+            },
+        }
+        let received = tokio::select! {
+            result = reply => result.ok(),
+            () = self.tx.closed() => None,
+        };
+        if let Some(result) = received {
+            if !self.tx.is_closed() && !matches!(result, Err(HarnessError::Closed)) {
+                return Ok(result);
+            }
+        } else {
+            let mut options = shared.options.lock();
+            options.pending = options.pending.saturating_sub(usize::from(what.is_some()));
+        }
+        Err(HarnessError::Closed.not_dispatched())
+    }
+
+    async fn apply_named(
+        &self,
+        what: Named,
+        wanted: &str,
+        select: Option<&SelectChoice>,
+        events: &mut Vec<HarnessEvent>,
+    ) -> Result<(), HarnessError> {
+        let mut warn = |code: &str, message: String| {
+            events.push(HarnessEvent::Event(notice_event(
+                Severity::Warning,
+                code,
+                format!("{message}; the agent keeps its own"),
+            )));
+        };
         let (unavailable, failed) = what.codes();
         let noun = what.noun();
         let found = what.find(&self.shared.options.lock().values, wanted);
-        let choice = found.ok_or_else(|| Fault {
-            code: unavailable,
-            message: format!("the agent offers no {noun} matching `{wanted}`"),
-        })?;
+        let Some(choice) = found else {
+            warn(
+                unavailable,
+                format!("the agent offers no {noun} matching `{wanted}`"),
+            );
+            return Ok(());
+        };
         if choice.is_current {
             return Ok(());
         }
-        let failed = |message| Fault {
-            code: failed,
-            message,
+        let reply = match select {
+            Some(select) => {
+                self.select_config(select, Some(what), &choice.config_id, &choice.value)
+                    .await?
+            }
+            None => self.request(what, &choice).await,
         };
-        let reply = self
-            .request(what, &choice)
-            .await
-            .map_err(|e| failed(format!("setting the {noun} to `{wanted}` failed: {e}")))?;
-        if current_of(&reply, what) == Some(choice.value.as_str()) {
-            Ok(())
-        } else {
-            Err(failed(format!(
-                "the agent did not switch the {noun} to `{wanted}`"
-            )))
-        }
+        let message = match reply {
+            Ok(values) if current_of(&values, what) == Some(choice.value.as_str()) => {
+                return Ok(());
+            }
+            Ok(_) => format!("the agent did not switch the {noun} to `{wanted}`"),
+            Err(error) => format!("setting the {noun} to `{wanted}` failed: {error}"),
+        };
+        warn(failed, message);
+        Ok(())
     }
 
     /// Sends `choice` and waits for the agent's reply, which the actor has
@@ -5349,8 +5437,12 @@ impl AcpSession {
             return;
         }
         let inbox = self.tx.downgrade();
+        #[cfg(feature = "test-support")]
+        let update = self.shared.agent.select_update.clone();
         tokio::spawn(async move {
             let result = response.await;
+            #[cfg(feature = "test-support")]
+            wait_select_update(update.as_ref()).await;
             if let Some(tx) = inbox.upgrade() {
                 let setting = Setting::Named {
                     what,

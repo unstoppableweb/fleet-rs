@@ -275,6 +275,8 @@ pub struct AcpAgentConfig {
     #[cfg(feature = "test-support")]
     pub select_deadline: Option<tokio::time::Instant>,
     #[cfg(feature = "test-support")]
+    pub select_update: Option<tokio_util::sync::CancellationToken>,
+    #[cfg(feature = "test-support")]
     pub mode_report_gate: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(feature = "test-support")]
     pub config_values_gate: Option<Arc<dyn Fn(bool) + Send + Sync>>,
@@ -388,6 +390,8 @@ impl AcpAgentConfig {
             test_request_window: None,
             #[cfg(feature = "test-support")]
             select_deadline: None,
+            #[cfg(feature = "test-support")]
+            select_update: None,
             #[cfg(feature = "test-support")]
             mode_report_gate: None,
             #[cfg(feature = "test-support")]
