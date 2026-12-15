@@ -4111,18 +4111,23 @@ that harness is gone or at its usage limit and costs no model call.
   publication uses `StagedPrivateFile`: it verifies strict private `dir` and
   `dst`, creates an async `SHARE_NONE` handle, holds an `RWH` oplock across
   the `O:{sid}D:P(A;;FR;;;OW)` DACL transition, re-verifies `dst` and any
-  replacement target identity, restores `O:{sid}D:P(A;;FA;;;{sid})` under an
-  `RWH` oplock while holding `SHARE_NONE`, re-verifies the staged handle, and
-  renames into `dst`. Between oplock release and rename, only the same user or
-  a principal with backup/restore or take-ownership privilege can open the
-  owner-only staged file for `WRITE_DAC` or `WRITE_ATTRIBUTES`, matching their
-  published-file access with no access to other principals. NTFS has no
+  replacement target identity, flushes unsynced data, sets
+  `O:{sid}D:P(A;;FA;;;{sid})` under an `RWH` oplock while holding
+  `SHARE_NONE`, re-verifies the staged handle, and renames into `dst`.
+  Starting when `O:{sid}D:P(A;;FA;;;{sid})` is set (for attribute-only opens
+  that do not break an oplock) and between oplock release and rename, only the
+  same user or a principal with backup/restore or take-ownership privilege can
+  open the owner-only staged file for `WRITE_DAC`, `WRITE_OWNER`,
+  `FILE_WRITE_EA`, or `FILE_WRITE_ATTRIBUTES`, matching their published-file
+  access with no access to other principals. NTFS has no
   handle-bound replace-by-name call and a delete-blocking target hold rejects
   a replacing rename; between `StableFileId` recheck and replacing rename in
   `dst`, only the same user or a privileged principal can swap the target,
   matching their access on `dst`. On an oplock reap timeout or wait error, one
   `OplockState` stays allocated; pending kernel I/O can still write to its
-  `OVERLAPPED` buffer on later completion. Private moves
+  `OVERLAPPED` buffer on later completion. The private create, publish, and
+  move helpers reject caller-supplied names starting with `.fleet-stage-` or
+  `.fleet-move-` case-insensitively. Private moves
   (`move_private_dir_into`, `move_private_file_into`) verify strict private
   `src_parent` and `dst`, verify `src` owner before locking `src` with
   `O:{sid}D:P(A;;FR;;;OW)` (async `SHARE_NONE` + `RWH` oplock for files,
