@@ -4128,12 +4128,15 @@ that harness is gone or at its usage limit and costs no model call.
   callers verify any pre-existing child before trusting it. New private
   directories keep a metadata-only handle open across the handoff to the
   shared reopen and recheck `StableFileId` by parent and name. Atomic file
-  publication uses `StagedPrivateFile`: it verifies strict private `dir` and
-  `dst`, creates an async `SHARE_NONE` handle, holds an `RWH` oplock across
-  the `O:{sid}D:P(A;;FR;;;OW)` DACL transition, re-verifies `dst` and any
-  replacement target identity, flushes unsynced data, sets
-  `O:{sid}D:P(A;;FA;;;{sid})` under an `RWH` oplock while holding
-  `SHARE_NONE`, re-verifies the staged handle, and renames into `dst`.
+  publication uses `StagedPrivateFile`. Creation verifies strict private
+  `dir`, opens an async `SHARE_NONE` handle, and holds an `RWH` oplock across
+  the `O:{sid}D:P(A;;FR;;;OW)` DACL transition. Publication verifies the
+  staged file and strict private `dst`, flushes unsynced data, probes and
+  pins any replacement target, then rechecks the staged file, `dst`, and
+  replacement target identity before setting `O:{sid}D:P(A;;FA;;;{sid})`
+  under an `RWH` oplock while holding `SHARE_NONE`, re-verifying the staged
+  handle, dropping the target handle, and renaming into `dst`. Flushing runs
+  before the target probe.
   Starting when `O:{sid}D:P(A;;FA;;;{sid})` is set (for attribute-only opens
   that do not break an oplock) and between oplock release and rename, only the
   same user or a principal with backup/restore or take-ownership privilege can
