@@ -456,14 +456,18 @@ impl CustomAgent {
         if proxy
             .default_profile
             .as_ref()
-            .is_some_and(|name| name.trim().is_empty())
+            .is_none_or(|name| name.trim().is_empty())
         {
             bail!("[[acp.custom]] default_profile must name a profile");
         }
         let vars = [&proxy.base_url_env, &proxy.bearer_env];
         let home = |key: &String| key.eq_ignore_ascii_case(fleet_client::FLEET_HOME_ENV);
-        if !proxy.mapping().valid_for_required_proxy() || self.env.keys().chain(vars).any(home) {
-            bail!("[[acp.custom]] use two distinct, valid proxy variable names");
+        let valid = |key| proxy.mapping().valid_for_required_proxy(key);
+        if !valid(None) || vars.into_iter().any(home) {
+            bail!("[[acp.custom]] required_account_proxy needs distinct, valid variable names");
+        }
+        if self.env.keys().any(|key| home(key) || !valid(Some(key))) {
+            bail!("[[acp.custom]] literal env needs valid variable names");
         }
         for name in [&proxy.base_url_env, &proxy.bearer_env] {
             if self
@@ -1104,20 +1108,31 @@ mod tests {
     #[test]
     fn custom_agent_rejects_invalid_launch_settings() {
         assert!(parse(CUSTOM).is_ok(), "valid launch settings parse");
+        let mut mismatches = Vec::new();
         for (field, value, reason) in [
             ("'full_access'", "", "permission_modes"),
             ("full_access", "ask", "permission_modes"),
             ("anthropic", "gemini", "anthropic"),
             ("cpa-claude", " ", "default_profile"),
+            (",default_profile='cpa-claude'", "", "default_profile"),
             (",bearer_env='ROUTE_TOKEN'", "", "missing field"),
             ("ROUTE_URL", "PATH", "variable names"),
             ("ROUTE_TOKEN", "FLEET_HOME", "variable names"),
+            ("ROUTE_URL", "ROUTE_TOKEN", "required_account_proxy"),
+            ("ROUTE_URL", "FlEeT_HoMe", "required_account_proxy"),
+            ("}\n", "}\nenv={FLEET_HOME='sample'}", "literal env"),
+            ("}\n", "}\nenv={FlEeT_HoMe='sample'}", "literal env"),
+            ("}\n", "}\nenv={' FLEET_HOME '='sample'}", "literal env"),
+            ("}\n", "}\nenv={PATH='sample'}", "literal env"),
             ("}\n", "}\nenv={ROUTE_TOKEN='sample'}", "literal env"),
         ] {
             let result = parse(&CUSTOM.replace(field, value));
             let matches = result.is_err_and(|err| format!("{err:#}").contains(reason));
-            assert!(matches, "{field}: {reason}");
+            if !matches {
+                mismatches.push(reason);
+            }
         }
+        assert!(mismatches.is_empty(), "{mismatches:?}");
     }
     #[cfg(unix)]
     #[tokio::test]

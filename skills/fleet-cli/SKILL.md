@@ -197,8 +197,8 @@ project   a repository fleet knows (it keeps its own bare mirror)
   out of the default route. If the user records an opt-out on an ancestor
   later, already-running descendants keep their route until they end or the
   user stops them.
-  For an ACP agent that requires an account proxy, use `--endpoint` or its
-  named default at creation. A custom agent needs an Anthropic proxy profile.
+  Only custom agents with `required_account_proxy` need an Anthropic proxy
+  profile. Use `--endpoint` or the named default at creation.
   Fleet refuses `--no-endpoint` and all endpoint edits. It refuses handoffs to the
   agent at queue time and on saved handoffs, without launching the target.
   If the agent supports only Full Access, omit `--mode` or use `--mode full-access`.

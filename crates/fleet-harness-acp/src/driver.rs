@@ -491,17 +491,17 @@ fn valid_proxy_url_mapping(agent: &AcpAgentConfig, windows: bool) -> bool {
     agent
         .env_from_endpoint
         .as_ref()
-        .is_some_and(|mapping| valid_proxy_mapping(mapping, windows))
+        .is_some_and(|mapping| valid_proxy_mapping(mapping, windows, None))
 }
 
 impl EndpointEnvMapping {
     #[must_use]
-    pub fn valid_for_required_proxy(&self) -> bool {
-        valid_proxy_mapping(self, cfg!(windows))
+    pub fn valid_for_required_proxy(&self, env_key: Option<&str>) -> bool {
+        valid_proxy_mapping(self, cfg!(windows), env_key)
     }
 }
 
-fn valid_proxy_mapping(mapping: &EndpointEnvMapping, windows: bool) -> bool {
+fn valid_proxy_mapping(mapping: &EndpointEnvMapping, windows: bool, env_key: Option<&str>) -> bool {
     match mapping {
         EndpointEnvMapping::Vars {
             base_url,
@@ -526,7 +526,7 @@ fn valid_proxy_mapping(mapping: &EndpointEnvMapping, windows: bool) -> bool {
             };
             [bearer, api_key].into_iter().flatten().all(|name| {
                 valid(name) && url != name.as_str() && (!windows || !url.eq_ignore_ascii_case(name))
-            })
+            }) && env_key.is_none_or(valid)
         }
         _ => true,
     }
