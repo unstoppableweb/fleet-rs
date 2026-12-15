@@ -684,7 +684,16 @@ impl Inner {
             let inner = Arc::clone(&inner);
             let authority = authority.clone();
             Box::pin(async move {
-                let floor = inner.reach.queued_sender_floor(from, &authority).await;
+                #[cfg(test)]
+                if inner.gates.mail_lookup.take(to) {
+                    return Err(ServiceError::internal(
+                        "the authority lookup is unavailable",
+                    ));
+                }
+                let floor = inner
+                    .reach
+                    .queued_sender_floor_checked(from, &authority)
+                    .await?;
                 let row = inner.sessions.get(to).await?;
                 let ceiling = inner.sessions.autonomy(to, row.permission_mode).ceiling;
                 if ceiling.within(floor) {

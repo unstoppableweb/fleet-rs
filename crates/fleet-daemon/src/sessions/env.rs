@@ -78,6 +78,17 @@ impl Admission {
     }
 }
 
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct MailClaimChecks {
+    pub receipt: crate::test_gate::Gate,
+    /// The verdict records the adapter result.
+    pub verdict_write: crate::test_gate::FailOnce,
+    pub held_receiver: crate::test_gate::Switch,
+    pub held_start: crate::test_gate::Gate,
+    pub writer_fence: crate::test_gate::Gate,
+}
+
 pub(super) struct Env {
     pub(super) deps: Deps,
     pub(super) drivers: DriverRegistry,
@@ -306,6 +317,8 @@ pub(super) struct Env {
     pub(crate) scheduled_waiting_for_actor: crate::test_gate::Gate,
     #[cfg(test)]
     pub(crate) before_owned_input_commit: crate::test_gate::Gate,
+    #[cfg(test)]
+    pub(crate) mail_claim_checks: MailClaimChecks,
     #[cfg(test)]
     pub(crate) before_first_turn_dispatch: crate::test_gate::Gate,
     #[cfg(test)]
@@ -745,6 +758,8 @@ impl Env {
             #[cfg(test)]
             before_owned_input_commit: crate::test_gate::Gate::default(),
             #[cfg(test)]
+            mail_claim_checks: MailClaimChecks::default(),
+            #[cfg(test)]
             before_first_turn_dispatch: crate::test_gate::Gate::default(),
             #[cfg(test)]
             scheduled_command_queued: crate::test_gate::Gate::default(),
@@ -828,6 +843,9 @@ impl Drop for Claim {
     fn drop(&mut self) {
         if self.armed {
             self.env.index.release_opening(self.id, &self.generation);
+            if let Some(hooks) = self.env.hooks() {
+                hooks.mail_actor_ended(self.id, &self.generation);
+            }
         }
     }
 }

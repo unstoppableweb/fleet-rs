@@ -352,34 +352,35 @@ impl Actor {
             input: input.clone(),
             reports: Vec::new(),
         };
-        let operation = Uuid::now_v7();
-        let writer_mail = mail.cloned();
-        let verdict = cutover::commit_owned_input_with_fence(
-            self.env.store(),
-            operation,
-            acceptance,
-            owner.key,
-            conditions,
-            move |fence| {
-                !shutdown.is_cancelled()
-                    && cancel.as_ref().is_none_or(|token| !token.is_cancelled())
-                    && retry_cancel
-                        .as_ref()
-                        .is_none_or(|token| !token.is_cancelled())
-                    && match &writer_mail {
-                        Some(mail) => mail.writer_admitted(operation, fence),
-                        None => fence.claim(),
-                    }
-            },
-            self.env.deps.shutdown.cancelled(),
-        )
-        .await;
-        if let Some(mail) = mail {
-            mail.observe(crate::broker::MailEvidence::WriterResult(
-                operation,
-                verdict.clone(),
-            ));
-        }
+        #[cfg(test)]
+        let (env, session) = (self.env.clone(), self.id);
+        let admit = move || {
+            let permitted = !shutdown.is_cancelled()
+                && cancel.as_ref().is_none_or(|token| !token.is_cancelled())
+                && retry_cancel
+                    .as_ref()
+                    .is_none_or(|token| !token.is_cancelled());
+            #[cfg(test)]
+            if permitted {
+                env.mail_claim_checks.writer_fence.pause_writer(session);
+            }
+            permitted
+        };
+        let verdict = if let Some(mail) = mail {
+            mail.write_input(acceptance, owner.key, conditions, admit)
+                .await
+        } else {
+            cutover::commit_owned_input_until_shutdown(
+                self.env.store(),
+                Uuid::now_v7(),
+                acceptance,
+                owner.key,
+                conditions,
+                admit,
+                self.env.deps.shutdown.cancelled(),
+            )
+            .await
+        };
         match verdict {
             cutover::InputCommit::Committed => Ok(()),
             cutover::InputCommit::Refused(reason) => {
@@ -488,6 +489,12 @@ impl Actor {
         else {
             return Ok(());
         };
+        #[cfg(test)]
+        if self.env.mail_claim_checks.verdict_write.take(self.id) {
+            return Err(unresolved(ServiceError::unavailable(
+                "the verdict write is unavailable",
+            )));
+        }
         let change = owner.dispatch(self.id, attempt, DispatchUpdate::Resolve(verdict));
         self.env
             .store()

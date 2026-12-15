@@ -32,6 +32,20 @@ impl Gate {
         self.pause_with(session, ()).await;
     }
 
+    pub(crate) fn pause_writer(&self, session: SessionId) {
+        if let Some((reached, mut release)) = self.take(session) {
+            let _ = reached.send(());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            while matches!(release.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the writer gate has a release"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+
     pub(crate) fn signal(&self, session: SessionId) {
         if let Some((reached, _)) = self.take(session) {
             let _ = reached.send(());

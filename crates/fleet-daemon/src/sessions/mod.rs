@@ -127,7 +127,8 @@ pub use hooks::{
     OpenGrant, PreparedTurn, Reopen, ReopenId, SessionEnd, SessionHooks, SharedHooks, TurnClaim,
     TurnEnd, TurnEndSource, TurnFrom, TurnRider, UsageLimitHit,
 };
-pub(crate) use index::Generation as MailActor;
+#[doc(hidden)]
+pub use index::Generation as MailActor;
 use open::OpenRequest;
 pub use read::{OpenSnapshot, SessionDetail};
 use tabs::RowPatch;
@@ -300,6 +301,14 @@ impl SessionManager {
         notice: fleet_core::event::Notice,
     ) -> ServiceResult<()> {
         self.env.post_notice(id, notice).await
+    }
+
+    pub(crate) async fn post_mail_notice(
+        &self,
+        id: SessionId,
+        notice: fleet_core::event::Notice,
+    ) -> ServiceResult<()> {
+        self.env.post_notice_once(id, notice).await
     }
 
     /// Creates the manager.
@@ -681,6 +690,11 @@ impl SessionManager {
     #[cfg(test)]
     pub(crate) fn before_first_turn_dispatch(&self) -> &crate::test_gate::Gate {
         &self.env.before_first_turn_dispatch
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mail_claim_checks(&self) -> &env::MailClaimChecks {
+        &self.env.mail_claim_checks
     }
 
     #[cfg(test)]
@@ -1842,11 +1856,6 @@ impl SessionManager {
             })
     }
 
-    /// The current in-memory floor, if the sender still has a live harness.
-    pub(crate) fn live_floor(&self, id: SessionId) -> Option<PermissionMode> {
-        self.env.index.live(id).map(|live| live.autonomy().floor)
-    }
-
     /// Changes a session's model, reasoning effort (`Reset` = back to the
     /// default) and/or permission mode. Stored at once; the harness takes a
     /// model or effort before the next turn, a permission mode at once when
@@ -2107,7 +2116,10 @@ impl SessionManager {
     }
 
     pub(crate) fn mail_actor(&self, id: SessionId) -> Option<MailActor> {
-        Some(self.env.index.live(id)?.generation.clone())
+        match self.env.index.get(id)? {
+            index::Slot::Opening(generation) => Some(generation),
+            index::Slot::Live(live) => Some(live.generation.clone()),
+        }
     }
 
     pub(crate) fn idle_mail_actor(&self, id: SessionId, allow_pending: bool) -> Option<MailActor> {

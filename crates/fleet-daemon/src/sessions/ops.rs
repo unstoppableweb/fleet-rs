@@ -1239,7 +1239,7 @@ impl Env {
         self: &Arc<Self>,
         id: SessionId,
         generation: &super::index::Generation,
-        first: FirstTurnSpec,
+        mut first: FirstTurnSpec,
         request: OpenRequest<'_>,
         reopen_guard: Option<&SendGuard>,
     ) -> Result<Opened, Option<ServiceError>> {
@@ -1276,6 +1276,26 @@ impl Env {
             tracing::debug!(session = %id, state = ?session.state, hidden = session.hidden, "a first turn that needs a restart found its session changed");
             return Err(None);
         }
+        if first
+            .delivery
+            .as_ref()
+            .and_then(super::hooks::PendingTurnClaim::mail_claim)
+            .is_some()
+        {
+            drop(first.delivery.take());
+            let prepared = self.prepare_turn(
+                id,
+                (*first.preflight_input).clone(),
+                &first.provenance,
+                (session.parent.is_none(), false),
+                session.permission_mode,
+            );
+            first.input = prepared.input;
+            first.riders = prepared.riders;
+            first.delivery = prepared
+                .claim
+                .map(|claim| super::hooks::PendingTurnClaim::new(claim, request.caller.clone()));
+        }
         Box::pin(self.open_cold_once(claim, session, Some(first), request, reopen_guard))
             .await
             .map_err(Some)
@@ -1288,6 +1308,23 @@ impl Env {
         self: &Arc<Self>,
         id: SessionId,
         notice: Notice,
+    ) -> ServiceResult<()> {
+        self.post_notice_to_session(id, notice, true).await
+    }
+
+    pub(super) async fn post_notice_once(
+        self: &Arc<Self>,
+        id: SessionId,
+        notice: Notice,
+    ) -> ServiceResult<()> {
+        self.post_notice_to_session(id, notice, false).await
+    }
+
+    async fn post_notice_to_session(
+        self: &Arc<Self>,
+        id: SessionId,
+        notice: Notice,
+        retry_gone: bool,
     ) -> ServiceResult<()> {
         loop {
             let changed = self.index.slot_changed();
@@ -1303,7 +1340,10 @@ impl Env {
                         .await
                     {
                         Ok(()) => return Ok(()),
-                        Err(CallError::Gone | CallError::Reopen) => {}
+                        Err(CallError::Gone | CallError::Reopen) if retry_gone => {}
+                        Err(error @ (CallError::Gone | CallError::Reopen)) => {
+                            return Err(error.into_service(id));
+                        }
                         Err(CallError::Rejected(error) | CallError::Busy(error)) => {
                             return Err(error);
                         }

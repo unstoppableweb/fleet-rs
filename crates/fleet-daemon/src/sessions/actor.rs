@@ -2298,6 +2298,10 @@ impl Actor {
     }
 
     fn held_receiver(&self, row: &Session) -> bool {
+        #[cfg(test)]
+        if self.env.mail_claim_checks.held_receiver.is_on(self.id) {
+            return true;
+        }
         row.parent.is_none()
             && crate::endpoints::is_antigravity(&row.harness)
             && self.env.driver_for(row.harness.kind).is_ok_and(|driver| {
@@ -4249,6 +4253,23 @@ impl Actor {
         } else {
             None
         };
+        let mail_from_worker = mail.is_some();
+        let mail = mail
+            .or_else(|| {
+                delivery
+                    .as_ref()
+                    .and_then(super::hooks::PendingTurnClaim::mail_claim)
+            })
+            .map(|claim| {
+                claim
+                    .bind(self.live.generation.clone())
+                    .ok_or_else(Self::mail_released)
+            })
+            .transpose()?;
+        let _mail_exit = mail.as_ref().map(crate::broker::MailAttempt::on_exit);
+        if let (Some(claim), Some(mail)) = (&delivery, &mail) {
+            claim.set_mail_attempt(mail.clone());
+        }
         let input_owner = self.input_owner(turn, reservation, superseding).await?;
         let (owner, waiting) =
             input_owner.map_or((None, None), |(owner, waiting)| (Some(owner), waiting));
@@ -4324,17 +4345,6 @@ impl Actor {
         // The input as it was before any refused rider was taken out: each
         // pass below starts from it.
         let given = input;
-        let mail = mail
-            .or_else(|| {
-                delivery
-                    .as_ref()
-                    .and_then(super::hooks::PendingTurnClaim::mail_claim)
-            })
-            .map(|claim| claim.bind(self.live.generation.clone()));
-        if let (Some(claim), Some(mail)) = (&delivery, &mail) {
-            claim.set_mail_attempt(mail.clone());
-        }
-        let mut mail_echo = None;
         let mut legacy_claim = None;
         let mut committed_input: Option<TurnInput> = None;
         let mut reports_committed = false;
@@ -4374,6 +4384,16 @@ impl Actor {
                     rechecks += 1;
                 };
                 if let Err(refused) = own {
+                    if mail_from_worker && let Some(mail) = &mail {
+                        mail.observe(crate::broker::MailEvidence::Select {
+                            omitted: vec![0],
+                            denied: (refused.code
+                                == fleet_protocol::error::ErrorCode::Unauthorized)
+                                .then_some(0)
+                                .into_iter()
+                                .collect(),
+                        });
+                    }
                     if committed_input.is_some() {
                         if !reports_committed
                             && owner.is_some_and(|owner| owner.key.reservation.is_none())
@@ -4403,14 +4423,25 @@ impl Actor {
                     }
                     return Err(CallError::Rejected(refused).into());
                 }
-                // By block index, highest first so the others stay put.
-                let mut refused: Vec<usize> = riders
-                    .iter()
-                    .zip(verdicts)
-                    .filter(|(_, verdict)| verdict.is_err())
-                    .map(|(rider, _)| rider.block)
-                    .filter(|&block| block < input.content.len())
-                    .collect();
+                let mut refused = Vec::new();
+                let mut omitted = Vec::new();
+                let mut denied = Vec::new();
+                for (rider, verdict) in riders.iter().zip(verdicts) {
+                    if let Err(error) = verdict
+                        && rider.block < input.content.len()
+                    {
+                        refused.push(rider.block);
+                        if let Some(position) = rider.mail_position {
+                            omitted.push(position);
+                            if error.code == fleet_protocol::error::ErrorCode::Unauthorized {
+                                denied.push(position);
+                            }
+                        }
+                    }
+                }
+                if !mail_from_worker && let Some(mail) = &mail {
+                    mail.observe(crate::broker::MailEvidence::Select { omitted, denied });
+                }
                 refused.sort_unstable();
                 for &block in refused.iter().rev() {
                     input.content.remove(block);
@@ -4523,6 +4554,7 @@ impl Actor {
                                 reservation,
                                 deadline,
                                 owner.map(|owner| (owner.key, conditions.clone())),
+                                mail.is_some(),
                             )
                             .await
                     }
@@ -4685,6 +4717,9 @@ impl Actor {
             if let Some(claim) = &dispatch_claim {
                 claim.set_may_run(true);
             }
+            let mail_warning = mail
+                .as_ref()
+                .is_some_and(crate::broker::MailAttempt::carries_mail);
             let mut mail_submission = None;
             let result = match dispatch.clone() {
                 _ if self.held_start.as_ref().is_some_and(|(_, applied)| {
@@ -4695,18 +4730,23 @@ impl Actor {
                     Err(HarnessError::AuthorityChanged)
                 }
                 Dispatch::Turn { cancel, .. } => {
-                    if let (Some(echo), Some(mail)) = (echo, &mail)
-                        && input.meta.origins().contains(&InputOrigin::Mail)
-                    {
+                    if let (Some(echo), Some(mail)) = (echo, &mail) {
                         let submission = uuid::Uuid::now_v7();
-                        mail.observe(crate::broker::MailEvidence::Submit(submission));
-                        if mail_echo != Some(echo)
+                        if !mail.observe(crate::broker::MailEvidence::Submit(submission)) {
+                            self.forget_echo(echo);
+                            if committed_input.is_some() {
+                                self.end_refused_input(turn, Self::mail_released()).await;
+                            } else {
+                                self.restore_failed_start();
+                            }
+                            return Err(Self::mail_released().into());
+                        }
+                        if mail.carries_mail()
                             && let Some(owed) = self.echoes_owed.last_mut()
                             && owed.record.echo == echo
                         {
                             owed.mail = Some((mail.clone(), submission));
                         }
-                        mail_echo = Some(echo);
                         mail_submission = Some((mail, submission));
                     }
                     let routed = self.routed_antigravity_generation().map(|generation| {
@@ -4763,6 +4803,12 @@ impl Actor {
                     .await
                 }
             };
+            let receipt = mail.as_ref().and_then(crate::broker::MailAttempt::outcome);
+            let result = if receipt == Some(crate::broker::MailVerdict::Refused) && result.is_ok() {
+                Err(HarnessError::NotDispatched(Box::new(HarnessError::Busy)))
+            } else {
+                result
+            };
             let error = match result {
                 Ok(()) => {
                     if let Some((mail, submission)) = mail_submission {
@@ -4770,6 +4816,7 @@ impl Actor {
                             submission,
                             crate::broker::MailVerdict::Sent,
                         ));
+                        mail.settle();
                     }
                     if let Some(claim) = legacy_claim {
                         claim.commit();
@@ -4813,6 +4860,7 @@ impl Actor {
             let held = self.held_start.is_some();
             let held_acp = held && self.live.row.lock().harness.kind == HarnessKind::Acp;
             let outcome = match error {
+                _ if receipt == Some(crate::broker::MailVerdict::Refused) => StartOutcome::Refused,
                 HarnessError::Busy
                 | HarnessError::Unsupported(_)
                 | HarnessError::NotDispatched(_)
@@ -4825,6 +4873,9 @@ impl Actor {
                 _ => StartOutcome::Ambiguous,
             };
             if let Some((mail, submission)) = mail_submission {
+                if matches!(error, HarnessError::AuthorityChanged) {
+                    mail.observe(crate::broker::MailEvidence::AuthorityDeferred);
+                }
                 let verdict = if outcome == StartOutcome::Refused {
                     crate::broker::MailVerdict::Refused
                 } else {
@@ -4832,19 +4883,17 @@ impl Actor {
                 };
                 mail.observe(crate::broker::MailEvidence::Adapter(submission, verdict));
             }
-            if outcome == StartOutcome::Ambiguous
-                && let Some(claim) = legacy_claim.take()
-            {
-                claim.restore_after_unknown_dispatch();
-            }
             let held_unknown = held_acp && outcome == StartOutcome::Ambiguous;
             let uncharged_unknown = (!held || held_unknown)
                 && pending
                 && owner.map_or(!delegated, |owner| owner.key.reservation.is_none())
                 && matches!(dispatch, Dispatch::Turn { .. })
+                && (mail.is_none() || outcome == StartOutcome::Ambiguous)
                 && (matches!(error, HarnessError::Timeout(_))
                     || (!delegated && outcome == StartOutcome::Ambiguous));
-            let verdict = if uncharged_unknown && !delegated {
+            let verdict = if receipt == Some(crate::broker::MailVerdict::Sent) {
+                broker_delivery::DispatchVerdict::Sent
+            } else if uncharged_unknown && !delegated {
                 broker_delivery::DispatchVerdict::RetireUnchargedUnknown
             } else if outcome == StartOutcome::Refused {
                 broker_delivery::DispatchVerdict::DefinitelyRefused
@@ -4852,13 +4901,19 @@ impl Actor {
                 broker_delivery::DispatchVerdict::Unknown
             };
             if held_unknown {
-                self.held_input_notice(turn, "delivery_unknown", "The previous turn's delivery is unknown. It will not be sent again automatically.").await;
-                self.flush_items().await;
+                let held_warning = mail
+                    .as_ref()
+                    .is_some_and(crate::broker::MailAttempt::settle_held);
+                if !mail_warning || held_warning {
+                    self.held_input_notice(turn, "delivery_unknown", "The previous turn's delivery is unknown. It will not be sent again automatically.").await;
+                    self.flush_items().await;
+                }
                 self.held_start.take();
             }
             self.record_owned_dispatch(turn, verdict).await?;
             if uncharged_unknown || held_unknown {
-                self.emitter.emit(EventKind::Notice {
+                if !mail_warning {
+                    self.emitter.emit(EventKind::Notice {
                     notice: Notice {
                         severity: Severity::Warning,
                         code: "delivery_unknown".into(),
@@ -4866,7 +4921,8 @@ impl Actor {
                         limit: None,
                         compaction: None,
                     },
-                });
+                    });
+                }
                 if uncharged_unknown {
                     self.restore_failed_start();
                 }
@@ -4890,16 +4946,18 @@ impl Actor {
                         )
                         && self.charged_input_unknown()
                     {
-                        let message = self.busy_send().message;
-                        self.emitter.emit(EventKind::Notice {
-                            notice: Notice {
-                                severity: Severity::Warning,
-                                code: "delivery_unknown".into(),
-                                message,
-                                limit: None,
-                                compaction: None,
-                            },
-                        });
+                        if !mail_warning {
+                            let message = self.busy_send().message;
+                            self.emitter.emit(EventKind::Notice {
+                                notice: Notice {
+                                    severity: Severity::Warning,
+                                    code: "delivery_unknown".into(),
+                                    message,
+                                    limit: None,
+                                    compaction: None,
+                                },
+                            });
+                        }
                         return Ok(());
                     }
                     return Err(StartFailed {
@@ -4944,7 +5002,7 @@ impl Actor {
                         outcome: StartOutcome::EndedUnsent,
                     });
                 }
-                if !held && !retried_refusal {
+                if mail.is_none() && !held && !retried_refusal {
                     retried_refusal = true;
                     continue;
                 }
@@ -4967,7 +5025,8 @@ impl Actor {
             {
                 claim.set_may_run(false);
             }
-            if !held
+            if mail.is_none()
+                && !held
                 && matches!(error, HarnessError::AuthorityChanged)
                 && rechecks < AUTHORITY_RECHECKS
             {
@@ -4989,6 +5048,10 @@ impl Actor {
                 outcome,
             });
         }
+    }
+
+    fn mail_released() -> ServiceError {
+        ServiceError::conflict("the queued input claim has ended").not_sent()
     }
 
     fn restore_failed_start(&mut self) {
@@ -5599,6 +5662,8 @@ impl Actor {
     /// that item; without, it did not, and nothing is recorded. Returns the
     /// echo of a late original to use only for correction of an existing item.
     async fn on_input_settled(&mut self, echo: ItemId, item: Option<ItemId>) -> Option<ItemId> {
+        #[cfg(test)]
+        self.env.mail_claim_checks.receipt.pause(self.id).await;
         self.prune_echoes_owed();
         // The proof of which item is the prompt: the mark moves to the item
         // the harness reported. When that is not the echo, a naming-only write
@@ -11327,6 +11392,7 @@ impl Actor {
             tracing::error!(session = %self.id, "harness exited without release proof");
             if let Some(hooks) = self.env.hooks() {
                 hooks.report_wait_exit_unconfirmed(self.id);
+                hooks.mail_actor_ended(self.id, &self.live.generation);
             }
         } else if let Some(hooks) = self.env.hooks() {
             let parent = self.live.row.lock().parent;
@@ -11342,6 +11408,7 @@ impl Actor {
             };
             hooks.session_ended(SessionEnd {
                 session: self.id,
+                mail_actor: Some(self.live.generation.clone()),
                 parent,
                 state: terminal.clone(),
                 ancestor: self.closing_ancestor,

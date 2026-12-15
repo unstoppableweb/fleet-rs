@@ -255,6 +255,7 @@ impl Env {
                 owned: None,
                 unused: None,
                 writer_life: None,
+                mail_actor: None,
             });
         }
         Ok(())

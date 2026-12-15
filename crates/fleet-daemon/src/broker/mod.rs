@@ -275,6 +275,8 @@ pub(crate) struct Gates {
     /// Signals when the broker spawns a peer-mail worker.
     pub(crate) mail_spawned: crate::test_gate::Gate,
     pub(crate) mail_taken: crate::test_gate::Gate,
+    pub(crate) mail_lookup: crate::test_gate::FailOnce,
+    pub(crate) mail_writer_admitted: crate::test_gate::Gate,
     pub(crate) mail_exiting: crate::test_gate::Gate<Option<fleet_protocol::error::ErrorCode>>,
     pub(crate) mail_finished: crate::test_gate::Gate,
     pub(crate) timer_claim: crate::test_gate::Gate,
@@ -765,6 +767,7 @@ impl SessionHooks for Hooks {
             // and what it can no longer take is cleared before a reopen can
             // load anything for it.
             inner.routes.revoke(event.session);
+            inner.end_mail(event.session, event.mail_actor.as_ref());
             let shutting_down = inner.closing();
             let scope = inner.left(&event, shutting_down);
             let _ = inner.events.send(HookEvent::End {
@@ -772,6 +775,12 @@ impl SessionHooks for Hooks {
                 scope,
                 shutting_down,
             });
+        }
+    }
+
+    fn mail_actor_ended(&self, session: SessionId, generation: &crate::sessions::MailActor) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.end_mail(session, Some(generation));
         }
     }
 
@@ -788,7 +797,6 @@ impl SessionHooks for Hooks {
             st.senders.remove(&session);
             st.away.insert(session, state::Away::Stopped);
             st.drop_batch(session);
-            st.take_mail(session);
             inner.interest_changed(&st, session);
         }
     }

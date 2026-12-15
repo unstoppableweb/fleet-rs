@@ -33,7 +33,7 @@ use fleet_core::model::{Delegation, DelegationStatus, DelegationWait, HarnessRef
 use fleet_core::{EndpointId, ProjectId, ReservationId, SessionId, Timestamp, TurnId, WorktreeId};
 use fleet_harness::LaunchCancellation;
 use fleet_store::broker_delivery::GenerationId;
-use fleet_store::broker_delivery::cutover::InputCommit;
+use fleet_store::broker_delivery::cutover::{InputCommit, InputWriterFence};
 use fleet_store::slot_reservation::{ReservationIssuer, SlotReservation, SlotReservationProof};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -1108,6 +1108,12 @@ struct MailClaim {
     actor: Option<crate::sessions::MailActor>,
     attempt: Option<Uuid>,
     phase: MailPhase,
+    worker: bool,
+    ended: bool,
+    omitted: Vec<usize>,
+    denied: Vec<usize>,
+    owner: Option<MailOwner>,
+    release_pending: bool,
 }
 
 enum MailPhase {
@@ -1128,13 +1134,41 @@ pub(crate) enum MailVerdict {
     Unknown,
 }
 
+pub(super) type MailOwner = (
+    fleet_store::broker_delivery::InputOwner,
+    fleet_store::broker_delivery::TurnStamp,
+);
+
+pub(super) enum MailEffect {
+    Hold,
+    Release(MailOwner),
+    Settled { wake: bool, warn: bool },
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum MailEnd<'a> {
+    Unbound { sent: bool },
+    Attempt(Uuid),
+    Released,
+    Life(Option<&'a crate::sessions::MailActor>),
+}
+
 pub(crate) enum MailEvidence {
     Bind,
-    WriterAdmitted(Uuid),
+    WriterAdmitted(
+        Uuid,
+        fleet_store::broker_delivery::InputOwner,
+        fleet_store::broker_delivery::TurnStamp,
+    ),
     WriterResult(Uuid, InputCommit),
     Submit(Uuid),
     Adapter(Uuid, MailVerdict),
     Receipt(Uuid, Option<fleet_core::ItemId>),
+    Select {
+        omitted: Vec<usize>,
+        denied: Vec<usize>,
+    },
+    AuthorityDeferred,
 }
 
 /// Why a delegate is being stopped, recorded before the stop so the
@@ -2012,6 +2046,12 @@ impl State {
                 actor,
                 attempt: None,
                 phase: MailPhase::Held,
+                worker: limit == 1,
+                ended: false,
+                omitted: Vec::new(),
+                denied: Vec::new(),
+                owner: None,
+                release_pending: false,
             },
         );
         Some(token)
@@ -2024,6 +2064,7 @@ impl State {
         actor: &crate::sessions::MailActor,
         attempt: Uuid,
         evidence: MailEvidence,
+        fence: Option<InputWriterFence<'_>>,
     ) -> bool {
         let Some(claim) = self.mail_claims.get_mut(&session) else {
             return false;
@@ -2032,7 +2073,9 @@ impl State {
             return false;
         }
         if matches!(evidence, MailEvidence::Bind) {
-            if !matches!(claim.phase, MailPhase::Held)
+            if claim.ended
+                || claim.attempt.is_some()
+                || !matches!(claim.phase, MailPhase::Held)
                 || claim.actor.as_ref().is_some_and(|bound| bound != actor)
             {
                 return false;
@@ -2045,8 +2088,12 @@ impl State {
             return false;
         }
         match (&mut claim.phase, evidence) {
-            (phase @ MailPhase::Held, MailEvidence::WriterAdmitted(operation)) => {
+            (phase @ MailPhase::Held, MailEvidence::WriterAdmitted(operation, owner, stamp)) => {
+                if claim.ended || !fence.is_some_and(InputWriterFence::claim) {
+                    return false;
+                }
                 *phase = MailPhase::WriterAdmitted(operation);
+                claim.owner = Some((owner, stamp));
             }
             (
                 phase @ MailPhase::WriterAdmitted(_),
@@ -2057,19 +2104,17 @@ impl State {
                 }
                 *phase = match verdict {
                     InputCommit::Committed => MailPhase::InputCommitted,
-                    InputCommit::Rejected | InputCommit::Refused(_) => MailPhase::Held,
+                    InputCommit::Rejected | InputCommit::Refused(_) => {
+                        claim.owner = None;
+                        MailPhase::Held
+                    }
                     InputCommit::Unresolved => MailPhase::WriterAdmitted(operation),
                 };
             }
             (
-                phase @ (MailPhase::Held
-                | MailPhase::InputCommitted
-                | MailPhase::Submitting {
-                    outcome: Some(MailVerdict::Refused),
-                    ..
-                }),
+                phase @ (MailPhase::Held | MailPhase::InputCommitted),
                 MailEvidence::Submit(submission),
-            ) => {
+            ) if !claim.ended => {
                 *phase = MailPhase::Submitting {
                     attempt: submission,
                     outcome: None,
@@ -2099,9 +2144,34 @@ impl State {
                     MailVerdict::Refused
                 });
             }
+            (MailPhase::Held, MailEvidence::Select { omitted, denied }) if !claim.ended => {
+                claim.omitted = omitted;
+                claim.denied = denied;
+            }
+            (_, MailEvidence::AuthorityDeferred) => {
+                claim.denied.clear();
+                claim.idle_pending = false;
+            }
             _ => return false,
         }
         true
+    }
+
+    pub(super) fn mail_outcome(&self, to: SessionId, token: Life) -> Option<MailVerdict> {
+        let claim = self
+            .mail_claims
+            .get(&to)
+            .filter(|claim| claim.token == token)?;
+        match claim.phase {
+            MailPhase::Submitting { outcome, .. } => outcome,
+            _ => None,
+        }
+    }
+
+    pub(super) fn mail_has_riders(&self, to: SessionId, token: Life) -> bool {
+        self.mail_claims
+            .get(&to)
+            .is_some_and(|claim| claim.token == token && claim.omitted.len() < claim.count)
     }
 
     pub(super) fn mail_claim_is_current(&self, to: SessionId, token: Life) -> bool {
@@ -2110,18 +2180,81 @@ impl State {
             .is_some_and(|claim| claim.token == token)
     }
 
-    /// Returns the pending idle notice for the claim that settled.
-    pub(super) fn finish_mail(&mut self, to: SessionId, token: Life, keep: bool) -> Option<bool> {
-        if !self.mail_claim_is_current(to, token) {
-            return None;
+    pub(super) fn settle_mail(
+        &mut self,
+        to: SessionId,
+        token: Life,
+        end: MailEnd<'_>,
+    ) -> MailEffect {
+        let Some(claim) = self
+            .mail_claims
+            .get_mut(&to)
+            .filter(|claim| claim.token == token)
+        else {
+            return MailEffect::Hold;
+        };
+        let lifecycle = matches!(end, MailEnd::Life(_));
+        let sent = match end {
+            MailEnd::Unbound { sent } if claim.attempt.is_none() => sent,
+            MailEnd::Attempt(attempt) if claim.attempt == Some(attempt) => false,
+            MailEnd::Life(actor) if claim.actor.as_ref() == actor => false,
+            MailEnd::Released if claim.release_pending => {
+                claim.owner = None;
+                false
+            }
+            _ => return MailEffect::Hold,
+        };
+        claim.ended = true;
+        if lifecycle {
+            claim.idle_pending = false;
+            claim.worker = false;
         }
-        let claim = self.mail_claims.remove(&to)?;
-        if !keep {
-            for _ in 0..claim.count {
-                self.pop_mail(to);
+        let verdict = match claim.phase {
+            MailPhase::WriterAdmitted(_) => return MailEffect::Hold,
+            MailPhase::Submitting { outcome, .. } => outcome.unwrap_or(MailVerdict::Unknown),
+            _ if sent => MailVerdict::Sent,
+            _ => MailVerdict::Refused,
+        };
+        if verdict == MailVerdict::Refused
+            && let Some(owner) = claim.owner
+        {
+            if std::mem::replace(&mut claim.release_pending, true) {
+                return MailEffect::Hold;
+            }
+            return MailEffect::Release(owner);
+        }
+        let Some(claim) = self.mail_claims.remove(&to) else {
+            return MailEffect::Hold;
+        };
+        if let Some(queue) = self.mail.get_mut(&to) {
+            for index in (0..claim.count).rev() {
+                let remove = claim.denied.contains(&index)
+                    || (verdict != MailVerdict::Refused && !claim.omitted.contains(&index));
+                if remove && let Some(mail) = queue.remove(index) {
+                    self.queued_bytes -= mail.text.len();
+                }
+            }
+            if queue.is_empty() {
+                self.mail.remove(&to);
             }
         }
-        Some(claim.idle_pending)
+        MailEffect::Settled {
+            wake: !lifecycle
+                && verdict != MailVerdict::Unknown
+                && claim.omitted.len() == claim.denied.len()
+                && (claim.idle_pending || (claim.worker && verdict == MailVerdict::Sent)),
+            warn: verdict == MailVerdict::Unknown && claim.omitted.len() < claim.count,
+        }
+    }
+
+    pub(super) fn mail_token(&self, to: SessionId) -> Option<Life> {
+        Some(self.mail_claims.get(&to)?.token)
+    }
+
+    pub(super) fn mail_ended(&self, to: SessionId, token: Life) -> bool {
+        self.mail_claims
+            .get(&to)
+            .is_some_and(|claim| claim.token == token && claim.ended)
     }
 
     /// Queues `mail` for `to`.
@@ -2152,6 +2285,7 @@ impl State {
     }
 
     /// The oldest message waiting for `to`.
+    #[cfg(test)]
     pub(crate) fn pop_mail(&mut self, to: SessionId) -> Option<Mail> {
         let queue = self.mail.get_mut(&to)?;
         let mail = queue.pop_front();
@@ -2165,6 +2299,7 @@ impl State {
     }
 
     /// Every message waiting for `to`, oldest first.
+    #[cfg(test)]
     pub(crate) fn take_mail(&mut self, to: SessionId) -> Vec<Mail> {
         self.mail_claims.remove(&to);
         let taken: Vec<Mail> = self.mail.remove(&to).map(Vec::from).unwrap_or_default();
@@ -2177,6 +2312,7 @@ impl State {
     /// They go behind the prefix of an open claim, or at the front when the caller
     /// has settled its own claim. The caller checks the claim token. The caps and
     /// the byte budget do not apply.
+    #[cfg(test)]
     pub(crate) fn restore_mail(&mut self, to: SessionId, mails: Vec<Mail>) {
         if mails.is_empty() {
             return;

@@ -1256,6 +1256,7 @@ mod tests {
                 .set_origins(vec![InputOrigin::Person, InputOrigin::Mail]);
             let mut riders = vec![TurnRider {
                 block: 1,
+                mail_position: None,
                 guard: Arc::new(|| Box::pin(async { Ok(()) })),
             }];
             put_context(
@@ -1427,6 +1428,7 @@ mod tests {
             .set_origins(vec![InputOrigin::Person, InputOrigin::Mail]);
         let mut riders = vec![TurnRider {
             block: 1,
+            mail_position: None,
             guard: Arc::new(|| Box::pin(async { Ok(()) })),
         }];
         put_context(&mut input, &mut riders, "context".into());

@@ -232,10 +232,9 @@ starting, the tool can return `queued` without a `note`. For a definite unsent r
 policy, the tool can hold the message for an eligible parked recipient. The `note` gives the
 error code. The tool returns an error and holds nothing if the recipient is stopped, failed,
 or removed, if authority or launch policy blocks the request, or if the outcome is unknown.
-The turn your message starts on a top-level session carries your message (with any other
-agents' messages queued for it), but none of the delegate reports held for that session:
-they wait for its person's next turn. While a queued message is being sent to the session,
-a turn takes no other queued messages; with none being sent, it takes them all.
+On a top-level session, a turn that your message starts leaves held delegate reports for the person's next turn.
+It takes eligible queued messages in order if the session has no other send of queued messages in progress.
+If Fleet cannot confirm delivery, it removes the submitted messages from the queue and tries to post one warning per attempt.
 
 `fleet_sessions` (session version): `scope` (`project` default, `tree`, `children`),
 `title_contains`, `interrupted` (optional; `true` lists only sessions interrupted by a daemon
