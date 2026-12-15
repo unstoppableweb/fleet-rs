@@ -7844,6 +7844,19 @@ A process-free daemon config test checks that omitting `telemetry` adds
   below).
   The preset enables both prompt switches above. Each active session uses
   its own process. An idle process can be reused when its route is clear.
+- **Extra ACP select option.** All three create requests accept one optional
+  `select: {id, value}`. Old clients omit it. Old daemons ignore it. The client
+  refuses the entire request if it includes `select` and the daemon does not
+  advertise `session.select`. The daemon requires an exact match in the agent
+  and endpoint catalog. An unknown or empty catalog does not permit a choice.
+  Fleet stores the request in the session row. A fork does not copy the extra
+  select choice.
+  A handoff clears it. On open and resume, Fleet checks the fresh offer and
+  applies the extra option after permission mode, primary model and effort.
+  The set reply must contain exactly one option with that ID. It must be a
+  select with the requested current value. Otherwise the open fails.
+  A guarded agent also confirms the primary settings before the prompt.
+  The last reply must show the extra choice. A notification does not confirm it.
 - **Resume and model guard (phase 03).** A resume or load resets `agy` to
   its default model and effort (`gemini-4-neon`, `high`). The preset sets
   `AcpAgentConfig::require_model` on both the native and CLIProxyAPI-routed
@@ -7851,7 +7864,7 @@ A process-free daemon config test checks that omitting `telemetry` adds
   - *Standalone creation.* `fleet session new` and `fleet_session_create`
     accept a named effort for the built-in Antigravity preset before the route
     has a learned catalog. Fleet checks the model's levels when the route has
-    a catalog. Fleet confirms the model and effort with `agy` once during
+    a catalog. Without an extra select choice, Fleet confirms the pair once during
     create. It checks an idle create at open. If the create includes a prompt,
     its check replaces the normal confirmation for that prompt, before dispatch.
     If `agy` omits the selector or does not offer the level, create returns an

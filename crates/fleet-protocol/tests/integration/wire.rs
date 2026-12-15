@@ -43,6 +43,15 @@ fn json<T: Serialize>(value: &T) -> String {
 }
 
 #[test]
+fn acp_select_present() {
+    let raw = serde_json::json!({"harness":{"kind":"acp"},"select":{"id":"other","value":"tiny"}});
+    let params: request::CreateSession = serde_json::from_value(raw.clone()).unwrap();
+    for wire in across::<_, serde_json::Value>(&params) {
+        assert_eq!(wire["select"], raw["select"]);
+    }
+}
+
+#[test]
 fn session_labels_round_trip_and_default() {
     #[derive(Deserialize)]
     struct OldSession {

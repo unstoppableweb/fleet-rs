@@ -175,6 +175,7 @@ pub struct SessionSpec {
     pub resume_mode: ResumeMode,
     /// Reasoning effort hint (harness-specific value, e.g. `low`/`high`).
     pub reasoning_effort: Option<CompactString>,
+    pub select: Option<Box<fleet_core::capabilities::SelectChoice>>,
     /// Confirmation that belongs to the standalone create, not later turns.
     pub startup_effort_check: StartupEffortCheck,
     /// Per-session speed, applied on every turn including resume.
@@ -305,6 +306,7 @@ impl SessionSpec {
             env_inherit: EnvInherit::default(),
             resume_mode: ResumeMode::default(),
             reasoning_effort: None,
+            select: None,
             startup_effort_check: StartupEffortCheck::None,
             speed: fleet_core::SessionSpeed::Normal,
             mcp_servers: Vec::new(),

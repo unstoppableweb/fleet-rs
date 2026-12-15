@@ -922,6 +922,7 @@ fn cleared(body: &EventBody, id: SessionId) -> bool {
 fn request(cwd: &Path, agent: Option<&str>) -> CreateSession {
     CreateSession {
         labels: fleet_core::session_labels::SessionLabels::default(),
+        select: None,
         speed: None,
         harness: HarnessRef {
             kind: HarnessKind::Fake,

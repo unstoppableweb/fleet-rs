@@ -379,6 +379,7 @@ pub(crate) fn session() -> Session {
         model_choice: None,
         handoff: None,
         labels: fleet_core::session_labels::SessionLabels::default(),
+        select: None,
         native_sign_in: None,
         id: session_id(),
         parent: None,
@@ -556,6 +557,7 @@ pub(crate) fn delta_batch() -> DeltaBatch {
 pub(crate) fn all_requests() -> Vec<RequestBody> {
     let create = CreateSession {
         labels: fleet_core::session_labels::SessionLabels::default(),
+        select: None,
         mcp_servers: None,
         harness: HarnessRef::new(HarnessKind::Codex),
         worktree: Some(worktree_id()),

@@ -309,6 +309,7 @@ impl Live {
                 &RequestCtx::internal(),
                 CreateSession {
                     labels: fleet_core::session_labels::SessionLabels::default(),
+                    select: None,
                     speed: None,
                     mcp_servers: None,
                     harness: HarnessRef::new(kind),

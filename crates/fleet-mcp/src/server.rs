@@ -1866,6 +1866,12 @@ impl FleetMcp {
         };
         let meta = meta(args.idempotency_key)?;
         let params = CreateSession {
+            select: args.select.map(|choice| {
+                Box::new(fleet_core::capabilities::SelectChoice {
+                    id: choice.id,
+                    value: choice.value,
+                })
+            }),
             labels: fleet_core::session_labels::SessionLabels::default(),
             harness: HarnessRef {
                 kind: args

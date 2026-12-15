@@ -377,6 +377,11 @@ async fn open_acp_lifecycle_kernel(
     use fleet_harness_acp::{AcpAgentConfig, AcpDriver, AcpDriverConfig, KnownAgentCaps};
 
     let script = r#"
+        effort=low; other=large
+        options() {
+            [ -f "$2/select" ] || return 0
+            printf ',"configOptions":[{"id":"effort","name":"Effort","type":"select","category":"thought_level","currentValue":"%s","options":[{"value":"high","name":"High"}]},{"id":"other","name":"Other","type":"select","category":"model","currentValue":"%s","options":[{"value":"tiny","name":"Tiny"}]}]' "$effort" "$other"
+        }
         while IFS= read -r line; do
             id=$(printf '%s\n' "$line" | /usr/bin/sed -En 's/.*"id":[ ]*([0-9]+|"[^"]+").*/\1/p')
             case "$line" in
@@ -384,13 +389,19 @@ async fn open_acp_lifecycle_kernel(
                     printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":%s}}\n' "$id" "$1" ;;
                 *'"session/new"'*)
                     while [ -f "$2/block-new" ] && [ ! -f "$2/release-new" ]; do /bin/sleep 0.01; done
-                    printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"synthetic-acp-%s"}}\n' "$id" "$$" ;;
+                    printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"synthetic-acp-%s"%s}}\n' "$id" "$$" "$(options "$@")" ;;
+                *'"session/set_config_option"'*)
+                    case "$line" in
+                        *'"configId":"effort"'*'"value":"high"'*) effort=high; printf E >> "$2/order" ;;
+                        *'"configId":"other"'*'"value":"tiny"'*) [ "$(cat "$2/select")" = mismatch ] || other=tiny; printf S >> "$2/order" ;;
+                    esac
+                    printf '{"jsonrpc":"2.0","id":%s,"result":{"_meta":{}%s}}\n' "$id" "$(options "$@")" ;;
                 *'"session/resume"'*)
                     : > "$2/resume-was-sent"
                     if [ -f "$2/refuse-restore" ]; then
                         printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"synthetic provider detail"}}\n' "$id"
                     else
-                        printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+                        printf '{"jsonrpc":"2.0","id":%s,"result":{"_meta":{}%s}}\n' "$id" "$(options "$@")"
                     fi ;;
                 *'"session/fork"'*)
                     : > "$2/fork-was-sent"
@@ -414,6 +425,7 @@ async fn open_acp_lifecycle_kernel(
                         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","_meta":{"fleet":{"steerAccepted":true}}}}\n' "$id"
                     fi ;;
                 *'"session/prompt"'*)
+                    if [ -f "$2/select" ]; then printf P >> "$2/order"; fi
                     printf '%s\n' "$line" >> "$2/prompt-requests"
                     : > "$2/prompt-was-sent"
                     while [ -f "$2/block-prompt" ] && [ ! -f "$2/release-prompt" ]; do /bin/sleep 0.01; done
@@ -470,6 +482,58 @@ async fn open_acp_lifecycle_kernel(
     )
     .await
     .unwrap()
+}
+
+async fn select_case(case: &str) -> String {
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
+    let cwd = rig.cwd.path();
+    std::fs::write(cwd.join("select"), case).unwrap();
+    let mut raw = serde_json::json!({"cwd":cwd,"harness":acp_fixture_harness()});
+    let create = |raw| serde_json::from_value(raw).unwrap();
+    let sessions = &rig.kernel.sessions;
+    let ctx = RequestCtx::internal();
+    if case != "cold" {
+        sessions.create(&ctx, create(raw.clone())).await.unwrap();
+    }
+    raw["reasoning_effort"] = serde_json::json!((case == "prompt").then_some("high"));
+    raw["initial_prompt"] = serde_json::json!((case == "prompt").then(|| TurnInput::text("hello")));
+    raw["select"] = serde_json::json!({"id":"other","value":"tiny"});
+    let result = sessions.create(&ctx, create(raw)).await;
+    if let Ok(row) = &result {
+        if case == "resume" {
+            let scope = fleet_protocol::StopScope::Session;
+            sessions.park(row.id).await.unwrap();
+            sessions.resume(&ctx, row.id, scope).await.unwrap();
+        } else if case == "prompt" {
+            rig.wait(row.id, case, |row| row.state == SessionState::Idle)
+                .await;
+        }
+    }
+    rig.kernel.shutdown().await;
+    let order = std::fs::read_to_string(cwd.join("order")).unwrap_or_default();
+    result.map_or_else(|err| err.message, |_| order)
+}
+
+#[tokio::test]
+async fn acp_select_route_mismatch() {
+    let message = "This route does not offer the requested select choice.";
+    assert_eq!(select_case("cold").await, message);
+}
+
+#[tokio::test]
+async fn acp_select_initial_prompt() {
+    assert_eq!(select_case("prompt").await, "ESP");
+}
+
+#[tokio::test]
+async fn acp_select_reply_mismatch() {
+    let message = "The agent did not confirm the select choice. Set the choice again.";
+    assert_eq!(select_case("mismatch").await, message);
+}
+
+#[tokio::test]
+async fn acp_select_resume() {
+    assert_eq!(select_case("resume").await, "SS");
 }
 
 fn acp_fixture_harness() -> HarnessRef {
@@ -2175,6 +2239,7 @@ async fn open_kernel(
 fn create_req(cwd: &Path) -> CreateSession {
     CreateSession {
         labels: fleet_core::session_labels::SessionLabels::default(),
+        select: None,
         speed: None,
         mcp_servers: None,
         harness: FAKE,

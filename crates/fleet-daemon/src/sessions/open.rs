@@ -712,6 +712,7 @@ async fn open_session_inner(
         open_authority: None,
         resume_mode: resume_mode.clone(),
         reasoning_effort: session.reasoning_effort.clone().or(explicit.effort),
+        select: session.select.clone(),
         startup_effort_check: match &first_turn {
             Some(first) if first.confirm_startup_effort => StartupEffortCheck::FirstPrompt(first.turn),
             None if guarded_new && session.parent.is_none() && session.reasoning_effort.is_some() => {
@@ -1832,6 +1833,7 @@ mod origin_tests {
                     &RequestCtx::internal(),
                     CreateSession {
                         labels: fleet_core::session_labels::SessionLabels::default(),
+                        select: None,
                         harness: HarnessRef::new(HarnessKind::Fake),
                         cwd: Some(home.path().to_path_buf()),
                         worktree: None,

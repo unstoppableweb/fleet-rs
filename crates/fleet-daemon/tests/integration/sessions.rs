@@ -200,6 +200,7 @@ impl Rig {
 fn create_req(cwd: &Path, agent: Option<&str>, prompt: Option<&str>) -> CreateSession {
     CreateSession {
         labels: fleet_core::session_labels::SessionLabels::default(),
+        select: None,
         speed: None,
         mcp_servers: None,
         harness: HarnessRef {
@@ -2597,6 +2598,7 @@ async fn recovery_parks_or_fails_sessions_left_live() {
             model_choice: None,
             handoff: None,
             labels: fleet_core::session_labels::SessionLabels::default(),
+            select: None,
             native_sign_in: None,
             id,
             parent: None,

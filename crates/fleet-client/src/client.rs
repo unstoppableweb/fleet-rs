@@ -553,6 +553,14 @@ impl Client {
         if matches!(body,
             RequestBody::CreateSession(params)
             | RequestBody::CreateSessionWithTurn(params)
+            | RequestBody::CreateSessionWithTurnAndSubscribe(params) if params.select.is_some())
+            && !self.manifest().has_feature(feature::SESSION_SELECT)
+        {
+            return Err(ClientError::SelectUnsupported);
+        }
+        if matches!(body,
+            RequestBody::CreateSession(params)
+            | RequestBody::CreateSessionWithTurn(params)
             | RequestBody::CreateSessionWithTurnAndSubscribe(params) if !params.labels.is_empty())
             && !self
                 .manifest()
