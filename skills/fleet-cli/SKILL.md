@@ -203,11 +203,11 @@ project   a repository fleet knows (it keeps its own bare mirror)
   out of the default route. If the user records an opt-out on an ancestor
   later, already-running descendants keep their route until they end or the
   user stops them.
-  A preset that requires an account proxy refuses `--no-endpoint`. Fleet also
-  refuses every endpoint selection on a session of that preset, also a stopped
-  one, and handoffs to it.
-  Creating a session of that preset needs a compatible account-proxy profile,
-  through `--endpoint` or the preset's named default.
+  Only custom agents with `required_account_proxy` need an Anthropic proxy
+  profile. Use `--endpoint` or the named default at creation.
+  Fleet refuses `--no-endpoint` and all endpoint edits. It refuses handoffs to the
+  agent at queue time and on saved handoffs, without launching the target.
+  If the agent supports only Full Access, omit `--mode` or use `--mode full-access`.
 
   To enable the ri preset, set `[ri].binary` to the absolute path of the ri
   executable and restart `fleetd`. Fleet launches the preset from that path and
@@ -261,6 +261,10 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   exit-code forwarding—codes `0`–`255` pass through and other non-zero exit
   codes map to `1`—while full `fleetd.exe` startup remains blocked until
   Windows attachment-root and file-vault support land).
+  An unknown shared-session state makes every otherwise-outside caller
+  unverified. Status gives the file paths. **If you are an agent:**
+  report this state to the person and never stop fleetd or change
+  these files.
   `fleet daemon status` reports `state: starting` and the PID (exit 0) during
   initialization. `fleet status` starts it and prints counters, who the daemon takes the connection for (`connected as:`), and warnings when fleetd does not lead its own Unix session (run directly or with `--foreground`) or when earlier daemons shared terminal sessions: other callers in those sessions are treated as unverified. If a crashed earlier fleetd left processes that may still be running (or its child registry `run/children.json` is damaged), fleet treats no caller outside its own processes as the person until every one is gone: `fleet status` prints `warning:` lines saying so, one per leftover (`still running: pid …, started <time>` for a process whose pid and start time fleet confirmed in both passes of its last check, with its start time as `ps -o lstart=` shows it; `cannot be confirmed: a record of pid …` otherwise; the first 50, then how many more; control characters escaped), and the recovery. `--json` has `outside_callers_limited`, `earlier_children` (each with `pid`, `program`, `label`, `reason` = `survivor` or `unknown`, `started_unix_secs` for a survivor, and `why`), `earlier_children_total` and `earlier_registry_problem`. **If you are an agent:** report the leftovers to your person or lead and never stop any process yourself. The person's recovery, the same as the status and a refusal print: (1) for each `still running` row, check that `ps -o lstart=,command= -p <pid>` shows exactly the start time and the program that the row shows, then stop it yourself; never stop a row that cannot be confirmed. The limit lifts by itself within about 10 seconds once every row is gone. Only if a row that cannot be confirmed, or a damaged registry, remains: (2) send SIGTERM once to fleetd's own pid: `kill -TERM <fleetd pid>` (`fleet daemon stop` is refused during the limit); (3) wait until that fleetd process has exited (`ps -p <fleetd pid>` lists nothing): fleetd closes its socket before it writes the registry, so `fleet daemon status` saying it is not running is too early; (4) only then remove `<home>/run/children.json` (the status prints the resolved path). Removing it does not prove that the leftovers are gone, so do it only after step 1; (5) run `fleet --home <home> daemon start` with the same home (the status prints it). Connections opened during the limit must reconnect after it lifts (each fleet command does). fleet never signals a saved process id. `fleet daemon restart` stops it gracefully (every session that can
   resume is parked and continues on its next message; a running turn is interrupted and

@@ -278,6 +278,8 @@ impl RelayHandle {
     /// Drains queued frames for at most two seconds, then closes the socket
     /// and waits for the relay task. Call after stopping session producers.
     pub async fn shutdown_gracefully(&self) {
+        #[cfg(feature = "testing")]
+        crate::testing::HOLD_UNTIL_DRAIN.with(|hold| hold.send_replace(false));
         let _ = timeout(Duration::from_secs(2), async {
             while self.outbound.state().queued_bytes != 0 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1260,6 +1262,11 @@ where
                 }
             }
             frame = outbound.next_frame() => {
+                #[cfg(feature = "testing")]
+                if device.kind.is_none() {
+                    let mut hold = crate::testing::HOLD_UNTIL_DRAIN.with(watch::Sender::subscribe);
+                    let _ = hold.wait_for(|held| !*held).await;
+                }
                 let frame_bytes = frame.len();
                 let sent = write_message(
                     sink,

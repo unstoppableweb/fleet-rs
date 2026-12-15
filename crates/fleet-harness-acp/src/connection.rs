@@ -137,10 +137,11 @@ pub struct AuthMethodInfo {
     pub name: String,
 }
 
-/// What an agent advertised in its `initialize` response.
+/// What an agent advertised in `initialize`, with local connection policy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AgentCaps {
+    pub(crate) routed: bool,
     /// `session/load` is supported.
     pub load_session: bool,
     /// `session/resume` is supported.
@@ -1168,6 +1169,10 @@ fn tail_of(s: &str, max: usize) -> &str {
 /// Longest `_meta` vendor key fleet keeps from an agent's `initialize`.
 const MAX_META_KEY_BYTES: usize = 64;
 
+pub(crate) fn routed_rpc_error(method: &str, code: i32) -> String {
+    format!("{method} failed (code {code})")
+}
+
 /// Sends `initialize` (protocol v1, no fs, no terminal) and records what the
 /// agent advertises.
 async fn initialize(
@@ -1187,7 +1192,12 @@ async fn initialize(
     let response = match tokio::time::timeout(timeout, cx.send_request(request).block_task()).await
     {
         Err(_) => return Err(ConnectError::Timeout("initialize")),
-        Ok(Err(_)) if routed => return Err(ConnectError::Protocol("initialize failed".into())),
+        Ok(Err(error)) if routed => {
+            return Err(ConnectError::Protocol(routed_rpc_error(
+                "initialize",
+                error.code.into(),
+            )));
+        }
         Ok(Err(error)) => {
             return Err(ConnectError::Protocol(format!(
                 "initialize failed: {}",
@@ -1204,6 +1214,7 @@ async fn initialize(
     }
     let caps = &response.agent_capabilities;
     Ok(AgentCaps {
+        routed,
         load_session: caps.load_session,
         resume: caps.session_capabilities.resume.is_some(),
         close: caps.session_capabilities.close.is_some(),

@@ -168,6 +168,11 @@ impl OwnerOnlySd {
         let sid = current_user_sid_string()?;
         Self::from_sddl(&format!("O:{sid}D:P({ace_prefix};;;{sid})"))
     }
+    /// Builds `O:{sid}D:P{body}` for the current user's `TokenUser` SID.
+    pub fn from_dacl_body(body: &str) -> io::Result<Self> {
+        let sid = current_user_sid_string()?;
+        Self::from_sddl(&format!("O:{sid}D:P{body}"))
+    }
     fn from_sddl(sddl: &str) -> io::Result<Self> {
         let (wide, mut raw) = (encode_wide_nul(OsStr::new(sddl))?, ptr::null_mut());
         // SAFETY: `wide` is NUL-terminated UTF-16 (`SDDL_REVISION_1` = 1); freed by `LocalMem`.

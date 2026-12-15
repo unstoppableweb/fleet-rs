@@ -1882,12 +1882,14 @@ async fn endpoint_changes_discard_learned_and_late_selects() {
                         tries=0
                         while [ ! -f "$1/release" ] && [ "$tries" -lt 500 ]; do /bin/sleep 0.02; tries=$((tries + 1)); done
                     fi
-                    respond "$id" '{"sessionId":"fixture-'"$$"'","configOptions":['"$select"']}' ;;
+                    respond "$id" '{"sessionId":"fixture-'"$$"'","configOptions":['"$select"'],"modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"},{"id":"bypassPermissions","name":"Full access"}]}}' ;;
+                *'"session/set_mode"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"%s"}}\n' "$id" "$ANTHROPIC_BASE_URL" ;;
             esac
         done
     "#;
     let agent = AcpAgentConfig::new("scripted", "/bin/sh")
         .args(["-c", script, "fixture", cwd.path().to_str().unwrap()])
+        .permission_modes(vec![PermissionMode::Ask, PermissionMode::FullAccess])
         .endpoint_mapping(EndpointEnvMapping::Claude);
     let driver = Arc::new(AcpDriver::new(AcpDriverConfig::new().agent(agent)));
     let kernel = fleet_daemon::test_support::open(
@@ -1898,13 +1900,18 @@ async fn endpoint_changes_discard_learned_and_late_selects() {
     )
     .await
     .unwrap();
-    let mut profile = profile("ruta", "http://127.0.0.1:9/old", EndpointVia::Direct);
+    let mut profile = profile(
+        "ruta",
+        "http://127.0.0.1:9/route-marker",
+        EndpointVia::Direct,
+    );
     let id = profile.id;
     kernel.deps.endpoints.put(profile.clone()).await.unwrap();
     let open = async || {
         let mut request = create_req(cwd.path());
         request.harness.kind = HarnessKind::Acp;
         request.harness.agent = Some("scripted".into());
+        request.permission_mode = Some(PermissionMode::FullAccess);
         request.endpoint = Some(id);
         let session = kernel
             .sessions
@@ -1920,7 +1927,19 @@ async fn endpoint_changes_discard_learned_and_late_selects() {
         .await;
     };
     let selects = || driver.select_options_for_route(Some("scripted"), Some(id));
+    let bus = kernel.bus();
+    let subscribe = |after| bus.subscribe(SubscriptionFilter::default(), after).unwrap();
+    let mut live = subscribe(None);
     open().await;
+    let code = "permission_mode_unmapped";
+    let message = notice(&mut live, code).await;
+    assert!(
+        !message.contains("route-marker"),
+        "unexpected mode RPC text"
+    );
+    assert!(message.contains("session/set_mode") && message.contains("-32603"));
+    let mut replay = subscribe(Some(live.head()));
+    assert_eq!(notice(&mut replay, code).await, message);
     assert_eq!(selects()[0].values[0].id, "fast");
     std::fs::write(cwd.path().join("block"), "").unwrap();
     let edit = async {
@@ -9150,8 +9169,15 @@ async fn a_saved_handoff_selects_the_route_for_its_resolved_agent() {
     .await;
 }
 
+#[tokio::test]
+async fn saved_handoff_to_a_required_proxy_agent_is_refused() {
+    let target = HandoffRoute::Proxy;
+    assert_handoff_route(target, EndpointVia::Gateway, Some(false), false).await;
+}
+
 #[derive(PartialEq)]
 enum HandoffRoute {
+    Proxy,
     Ri,
     Resolved,
 }
@@ -9211,7 +9237,12 @@ async fn assert_handoff_route(
         ..Recorder::default()
     };
     let default = Arc::clone(&recorder.default_antigravity);
-    let rig = rig_with_recorder(RoutingConfig::default(), recorder).await;
+    let required = Arc::clone(&recorder.require_proxy);
+    let mut routes = RoutingConfig::default();
+    if target == HandoffRoute::Proxy {
+        routes = agy_lineage_routes(&Stub::start().await);
+    }
+    let rig = rig_with_recorder(routes, recorder).await;
     let ri = target == HandoffRoute::Ri;
     let mut route = profile("route", "https://chat.example.test/v1", via);
     route.api = if ri {
@@ -9223,7 +9254,10 @@ async fn assert_handoff_route(
         route.headers.insert("x-test".into(), "fixture".into());
     }
     let endpoints = &rig.kernel.deps.endpoints;
-    let endpoint = endpoints.put(route).await.unwrap().profile.id;
+    let endpoint = match target {
+        HandoffRoute::Proxy => profile_id("cpa-gemini"),
+        _ => endpoints.put(route).await.unwrap().profile.id,
+    };
     let sessions = &rig.kernel.sessions;
     let ctx = RequestCtx::internal();
     let request = || CreateSession {
@@ -9271,6 +9305,7 @@ async fn assert_handoff_route(
         .await
         .unwrap();
     default.store(!ri, Ordering::Relaxed);
+    required.store(target == HandoffRoute::Proxy, Ordering::Relaxed);
     rig.opened.lock().clear();
     let sent = sessions
         .send_turn(&ctx, child.id, TurnInput::text("go"))
