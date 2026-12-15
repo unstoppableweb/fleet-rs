@@ -612,9 +612,11 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
+    use std::collections::HashMap;
     use std::ffi::c_void;
-    use std::mem::{MaybeUninit, size_of};
+    use std::mem::{MaybeUninit, offset_of, size_of};
     use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+    use std::ptr;
 
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, GetLastError, HANDLE, STILL_ACTIVE,
@@ -637,10 +639,52 @@ mod imp {
     }
     const _: () = assert!(size_of::<ProcessBasicInformation>() == 6 * size_of::<usize>());
 
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+
+    #[repr(C)]
+    struct SystemProcessInformationPrefix {
+        next_entry_offset: u32,
+        number_of_threads: u32,
+        working_set_private_size: i64,
+        hard_fault_count: u32,
+        number_of_threads_high_watermark: u32,
+        cycle_time: u64,
+        create_time: i64,
+        user_time: i64,
+        kernel_time: i64,
+        image_name: UnicodeString,
+        base_priority: i32,
+        unique_process_id: usize,
+        inherited_from_unique_process_id: usize,
+    }
+    const _: () = assert!(offset_of!(SystemProcessInformationPrefix, create_time) == 0x20);
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(offset_of!(SystemProcessInformationPrefix, unique_process_id) == 0x50);
+        assert!(
+            offset_of!(
+                SystemProcessInformationPrefix,
+                inherited_from_unique_process_id
+            ) == 0x58
+        );
+    };
+
+    const SYSTEM_PROCESS_INFORMATION_CLASS: u32 = 5;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = i32::from_ne_bytes(0xC000_0004u32.to_ne_bytes());
+    const INITIAL_SYS_INFO_BYTES: usize = 256 * 1024;
+    const MAX_SYS_INFO_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_SYS_INFO_ATTEMPTS: usize = 8;
+
     #[link(name = "ntdll")]
     unsafe extern "system" {
         fn NtQueryInformationProcess(p: HANDLE, c: u32, i: *mut c_void, l: u32, r: *mut u32)
         -> i32;
+        fn NtQuerySystemInformation(c: u32, i: *mut c_void, l: u32, r: *mut u32) -> i32;
     }
 
     /// Seconds between the Windows FILETIME epoch (1601-01-01) and the Unix
@@ -773,14 +817,7 @@ mod imp {
         wait_alive(handle).unwrap_or(false)
     }
 
-    pub(super) fn read_handle_info(
-        expected: u32,
-        h: BorrowedHandle<'_>,
-    ) -> Option<(u64, u32, bool)> {
-        let start = crate::win_job::process_creation_time(h)
-            .ok()
-            .filter(|&s| s != 0)?;
-        let alive = wait_alive(h)?;
+    fn query_basic_info_pids(h: BorrowedHandle<'_>) -> Option<(u32, u32)> {
         let (raw, mut pbi, mut ret) = (
             h.as_raw_handle().cast(),
             MaybeUninit::<ProcessBasicInformation>::zeroed(),
@@ -796,29 +833,202 @@ mod imp {
         }
         // SAFETY: `NtQueryInformationProcess` succeeded and wrote a full `ProcessBasicInformation`.
         let pbi = unsafe { pbi.assume_init() };
-        if u32::try_from(pbi.unique_process_id).ok() != Some(expected) {
-            return None;
-        }
         Some((
-            start,
+            u32::try_from(pbi.unique_process_id).ok()?,
             u32::try_from(pbi.inherited_from_unique_process_id).ok()?,
-            alive,
         ))
     }
 
-    pub(super) fn step_parent(ppid: u32, cur_start: u64) -> super::StepResult {
-        use super::StepResult::{AccessDenied, Gone, Incomplete, Live};
-        let handle = match open_process(ppid, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE) {
-            Ok(h) => h,
+    pub(super) fn read_handle_info(
+        expected: u32,
+        h: BorrowedHandle<'_>,
+    ) -> Option<(u64, u32, bool)> {
+        let start = crate::win_job::process_creation_time(h)
+            .ok()
+            .filter(|&s| s != 0)?;
+        let alive = wait_alive(h)?;
+        let (pbi_pid, ppid) = query_basic_info_pids(h)?;
+        (pbi_pid == expected).then_some((start, ppid, alive))
+    }
+
+    fn read_handle_info_limited(expected: u32, h: BorrowedHandle<'_>) -> Option<(u64, u32, bool)> {
+        let start = crate::win_job::process_creation_time(h)
+            .ok()
+            .filter(|&s| s != 0)?;
+        let mut code: u32 = 0;
+        // SAFETY: `h` is a valid process handle with
+        // `PROCESS_QUERY_LIMITED_INFORMATION` and `code` is a valid local.
+        if unsafe { GetExitCodeProcess(h.as_raw_handle().cast(), &raw mut code) } == 0 {
+            return None;
+        }
+        let still_active = u32::from_ne_bytes(STILL_ACTIVE.to_ne_bytes());
+        let (pbi_pid, ppid) = query_basic_info_pids(h)?;
+        (pbi_pid == expected).then_some((start, ppid, code == still_active))
+    }
+
+    pub(super) fn parse_system_process_info(bytes: &[u8]) -> Option<HashMap<u32, (u64, u32)>> {
+        let min_entry = size_of::<SystemProcessInformationPrefix>();
+        if bytes.is_empty() {
+            return Some(HashMap::new());
+        }
+        let mut entries = HashMap::new();
+        let mut offset = 0usize;
+        loop {
+            let end = offset.checked_add(min_entry)?;
+            if end > bytes.len() {
+                return None;
+            }
+            // SAFETY: `offset + size_of::<SystemProcessInformationPrefix>() <= bytes.len()`
+            // and `read_unaligned` handles arbitrary byte offsets without alignment UB.
+            let entry = unsafe {
+                ptr::read_unaligned(
+                    bytes
+                        .as_ptr()
+                        .add(offset)
+                        .cast::<SystemProcessInformationPrefix>(),
+                )
+            };
+            if entry.number_of_threads > 0 && entry.unique_process_id != 0 {
+                let pid = u32::try_from(entry.unique_process_id).ok()?;
+                let ppid = u32::try_from(entry.inherited_from_unique_process_id).ok()?;
+                let start = u64::try_from(entry.create_time).ok()?;
+                if entries.insert(pid, (start, ppid)).is_some() {
+                    return None;
+                }
+            }
+            let next = usize::try_from(entry.next_entry_offset).ok()?;
+            if next == 0 {
+                break;
+            }
+            if next < min_entry {
+                return None;
+            }
+            let next_offset = offset.checked_add(next)?;
+            if next_offset > bytes.len() {
+                return None;
+            }
+            offset = next_offset;
+        }
+        Some(entries)
+    }
+
+    pub(super) fn query_system_process_info() -> Option<HashMap<u32, (u64, u32)>> {
+        let mut buf_bytes = INITIAL_SYS_INFO_BYTES;
+        for _ in 0..MAX_SYS_INFO_ATTEMPTS {
+            let words = buf_bytes.div_ceil(size_of::<u64>());
+            let alloc_bytes = words.checked_mul(size_of::<u64>())?;
+            let len = u32::try_from(alloc_bytes).ok()?;
+            let mut buf: Vec<u64> = vec![0; words];
+            let mut returned = 0u32;
+            // SAFETY: `buf` is writable for `len` bytes and aligned to 8 bytes;
+            // `returned` is a valid local `u32`.
+            let st = unsafe {
+                NtQuerySystemInformation(
+                    SYSTEM_PROCESS_INFORMATION_CLASS,
+                    buf.as_mut_ptr().cast(),
+                    len,
+                    &raw mut returned,
+                )
+            };
+            if st == STATUS_INFO_LENGTH_MISMATCH {
+                let hinted = usize::try_from(returned).ok()?.saturating_add(64 * 1024);
+                let next = buf_bytes.saturating_mul(2).max(hinted);
+                if next > MAX_SYS_INFO_BYTES {
+                    return None;
+                }
+                buf_bytes = next;
+                continue;
+            }
+            if st < 0 {
+                return None;
+            }
+            let used = usize::try_from(returned).ok()?;
+            if used == 0 || used > alloc_bytes {
+                return None;
+            }
+            // SAFETY: `buf` holds `alloc_bytes` initialized bytes and `used <= alloc_bytes`.
+            let raw = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), used) };
+            return parse_system_process_info(raw);
+        }
+        None
+    }
+
+    #[derive(Default)]
+    pub(super) enum ProcessSnapshot {
+        #[default]
+        Unloaded,
+        Loaded(HashMap<u32, (u64, u32)>),
+        Unavailable,
+    }
+
+    impl ProcessSnapshot {
+        #[cfg(test)]
+        pub(super) fn from_entries(entries: Option<HashMap<u32, (u64, u32)>>) -> Self {
+            match entries {
+                Some(map) => Self::Loaded(map),
+                None => Self::Unavailable,
+            }
+        }
+
+        fn get_or_query(&mut self) -> Option<&HashMap<u32, (u64, u32)>> {
+            if matches!(self, Self::Unloaded) {
+                *self = match query_system_process_info() {
+                    Some(map) => Self::Loaded(map),
+                    None => Self::Unavailable,
+                };
+            }
+            match self {
+                Self::Loaded(map) => Some(map),
+                Self::Unloaded | Self::Unavailable => None,
+            }
+        }
+    }
+
+    pub(super) fn step_parent_from_snapshot(
+        ppid: u32,
+        cur_start: u64,
+        snapshot: &mut ProcessSnapshot,
+    ) -> super::StepResult {
+        use super::StepResult::{AccessDenied, Gone, Live};
+        let Some(entries) = snapshot.get_or_query() else {
+            return AccessDenied;
+        };
+        match entries.get(&ppid).copied() {
+            None => Gone,
+            Some((start, _)) if start > cur_start => Gone,
+            Some((start, parent)) => Live(start, parent),
+        }
+    }
+
+    pub(super) fn step_parent(
+        ppid: u32,
+        cur_start: u64,
+        snapshot: &mut ProcessSnapshot,
+    ) -> super::StepResult {
+        use super::StepResult::{Gone, Incomplete, Live};
+        let info = match open_process(ppid, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE) {
+            Ok(h) => read_handle_info(ppid, h.as_handle()),
             Err(ERROR_INVALID_PARAMETER) => return Gone,
-            Err(ERROR_ACCESS_DENIED) => return AccessDenied,
+            Err(ERROR_ACCESS_DENIED) => {
+                match open_process(ppid, PROCESS_QUERY_LIMITED_INFORMATION) {
+                    Ok(h) => match read_handle_info_limited(ppid, h.as_handle()) {
+                        Some(info) => Some(info),
+                        None => return step_parent_from_snapshot(ppid, cur_start, snapshot),
+                    },
+                    Err(ERROR_INVALID_PARAMETER) => return Gone,
+                    Err(ERROR_ACCESS_DENIED) => {
+                        return step_parent_from_snapshot(ppid, cur_start, snapshot);
+                    }
+                    Err(_) => return Incomplete,
+                }
+            }
             Err(_) => return Incomplete,
         };
-        match read_handle_info(ppid, handle.as_handle()) {
+        match info {
             None => Incomplete,
-            Some((start, _, _)) if start > cur_start => Incomplete,
+            Some((start, _, _)) if start > cur_start => Gone,
             Some((_, _, false)) => Gone,
-            Some((start, ppid, true)) => Live(start, ppid),
+            Some((start, parent, true)) => Live(start, parent),
         }
     }
 
@@ -849,9 +1059,9 @@ pub enum ParentChainStop {
     Root,
     /// Encountered an unreadable live parent (`ERROR_ACCESS_DENIED`).
     AccessDenied,
-    /// Reached a verified ancestor whose parent is absent or exited.
+    /// Reached a verified ancestor whose parent is absent, exited, or replaced by a newer process.
     ParentGone,
-    /// Stopped early due to identity mismatch, PID reuse or reversed clock, cycle, error, or depth cap.
+    /// Stopped early due to identity mismatch, zero start time, equal-time cycle, error, or depth cap.
     Incomplete,
 }
 
@@ -888,14 +1098,25 @@ fn walk_with_stepper(
         if pp == 0 || pp == cp {
             return done(chain, S::Root);
         }
-        if pp == pid || chain.iter().any(|&(p, _)| p == pp) {
-            return done(chain, S::Incomplete);
+        if let Some(visited_start) = (pp == pid)
+            .then_some(start)
+            .or_else(|| chain.iter().find_map(|&(p, s)| (p == pp).then_some(s)))
+        {
+            return done(
+                chain,
+                if visited_start > cs {
+                    S::ParentGone
+                } else {
+                    S::Incomplete
+                },
+            );
         }
         match step(pp, cs) {
             StepResult::Live(ps, ppid) if ps != 0 && ps <= cs => {
                 chain.push((pp, ps));
                 (cp, cs, pp) = (pp, ps, ppid);
             }
+            StepResult::Live(ps, _) if ps > cs => return done(chain, S::ParentGone),
             StepResult::Live(..) | StepResult::Incomplete => return done(chain, S::Incomplete),
             StepResult::Gone => return done(chain, S::ParentGone),
             StepResult::AccessDenied => return done(chain, S::AccessDenied),
@@ -927,12 +1148,16 @@ pub fn walk_parent_chain_from_handle(
     max_depth: usize,
 ) -> Option<(u64, ParentChain)> {
     let (start, ppid, alive) = imp::read_handle_info(pid, handle)?;
-    alive.then(|| {
-        (
-            start,
-            walk_with_stepper(pid, start, ppid, max_depth, imp::step_parent),
-        )
-    })
+    if !alive {
+        return None;
+    }
+    let mut snapshot = imp::ProcessSnapshot::default();
+    Some((
+        start,
+        walk_with_stepper(pid, start, ppid, max_depth, |p, cs| {
+            imp::step_parent(p, cs, &mut snapshot)
+        }),
+    ))
 }
 
 /// Walks up to `max_depth` verified `(pid, start_time)` ancestors for the current process.
@@ -1221,19 +1446,31 @@ mod tests {
 
         let run = |ppid, d, f: fn(u32, u64) -> StepResult| walk_with_stepper(10, 500, ppid, d, f);
         let pc = |chain, stop| ParentChain { chain, stop };
-        assert_eq!(run(20, 4, |_, _| Live(600, 0)).stop, S::Incomplete);
+        assert_eq!(run(20, 4, |_, _| Live(600, 0)).stop, S::ParentGone);
+        assert_eq!(run(20, 4, |_, _| Live(0, 0)).stop, S::Incomplete);
         assert_eq!(run(0, 4, |_, _| panic!("no step")).stop, S::Root);
         assert_eq!(run(10, 4, |_, _| panic!("no step")).stop, S::Root);
         assert_eq!(run(20, 4, |_, _| AccessDenied).stop, S::AccessDenied);
         assert_eq!(run(20, 4, |_, _| Gone), pc(vec![], S::ParentGone));
         assert_eq!(live_process_start_time(me), Some(me_st));
         assert_eq!(live_process_start_time(0x7fff_fff0), None);
-        let cyc = |p, _| match p {
+        let descendant_cyc = |p, _| match p {
             20 => Live(400, 30),
             30 => Live(300, 20),
             _ => Incomplete,
         };
-        assert_eq!(run(20, 4, cyc).stop, S::Incomplete);
+        assert_eq!(run(20, 4, descendant_cyc).stop, S::ParentGone);
+        let root_descendant_cyc = |p, _| match p {
+            20 => Live(400, 10),
+            _ => Incomplete,
+        };
+        assert_eq!(run(20, 4, root_descendant_cyc).stop, S::ParentGone);
+        let equal_cyc = |p, _| match p {
+            20 => Live(400, 30),
+            30 => Live(400, 20),
+            _ => Incomplete,
+        };
+        assert_eq!(run(20, 4, equal_cyc).stop, S::Incomplete);
         assert_eq!(
             run(20, 1, |_, _| Live(400, 30)),
             pc(vec![(20, 400)], S::Incomplete)
@@ -1241,5 +1478,195 @@ mod tests {
         // SAFETY: `GetCurrentProcess` pseudo-handle is valid for the process lifetime.
         let cur = unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess().cast()) };
         assert!(walk_parent_chain_from_handle(me.wrapping_add(4), cur, 4).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_system_process_info_fallback_and_current_walk() {
+        use ParentChainStop as S;
+        use std::collections::HashMap;
+
+        // Build two valid 96-byte entries plus one zero-thread exited entry.
+        const ENTRY_SIZE: usize = 96;
+        let write_entry =
+            |buf: &mut [u8], next: u32, threads: u32, create: i64, pid: u64, ppid: u64| {
+                buf[0..4].copy_from_slice(&next.to_ne_bytes());
+                buf[4..8].copy_from_slice(&threads.to_ne_bytes());
+                buf[0x20..0x28].copy_from_slice(&create.to_ne_bytes());
+                #[cfg(target_pointer_width = "64")]
+                {
+                    buf[0x50..0x58].copy_from_slice(&pid.to_ne_bytes());
+                    buf[0x58..0x60].copy_from_slice(&ppid.to_ne_bytes());
+                }
+                #[cfg(target_pointer_width = "32")]
+                {
+                    buf[0x44..0x48].copy_from_slice(&u32::try_from(pid).unwrap().to_ne_bytes());
+                    buf[0x48..0x4C].copy_from_slice(&u32::try_from(ppid).unwrap().to_ne_bytes());
+                }
+            };
+
+        let mut raw = vec![0u8; ENTRY_SIZE * 3];
+        write_entry(&mut raw[0..ENTRY_SIZE], 96, 2, 1000, 200, 4);
+        write_entry(&mut raw[ENTRY_SIZE..ENTRY_SIZE * 2], 96, 0, 900, 300, 4);
+        write_entry(&mut raw[ENTRY_SIZE * 2..ENTRY_SIZE * 3], 0, 8, 500, 4, 0);
+
+        let parsed = imp::parse_system_process_info(&raw).expect("valid buffer");
+        assert_eq!(parsed.get(&200), Some(&(1000, 4)));
+        assert_eq!(parsed.get(&4), Some(&(500, 0)));
+        assert_eq!(parsed.get(&300), None);
+
+        // Reject truncated buffer, short stride, and out-of-bounds NextEntryOffset.
+        assert!(imp::parse_system_process_info(&raw[..32]).is_none());
+        let mut short_stride = vec![0u8; ENTRY_SIZE * 2];
+        write_entry(&mut short_stride[0..ENTRY_SIZE], 16, 1, 1000, 200, 4);
+        assert!(imp::parse_system_process_info(&short_stride).is_none());
+        let mut oob = vec![0u8; ENTRY_SIZE];
+        write_entry(&mut oob[0..ENTRY_SIZE], 256, 1, 1000, 200, 4);
+        assert!(imp::parse_system_process_info(&oob).is_none());
+
+        // Reject negative create_time and duplicate live PIDs fail-closed.
+        let mut neg_time = vec![0u8; ENTRY_SIZE];
+        write_entry(&mut neg_time[0..ENTRY_SIZE], 0, 1, -1, 200, 4);
+        assert!(imp::parse_system_process_info(&neg_time).is_none());
+        let mut dup_pid = vec![0u8; ENTRY_SIZE * 2];
+        write_entry(&mut dup_pid[0..ENTRY_SIZE], 96, 1, 1000, 200, 4);
+        write_entry(&mut dup_pid[ENTRY_SIZE..ENTRY_SIZE * 2], 0, 1, 1001, 200, 4);
+        assert!(imp::parse_system_process_info(&dup_pid).is_none());
+
+        let mut snap = imp::ProcessSnapshot::from_entries(Some(parsed));
+        let walked = walk_with_stepper(500, 1500, 200, 8, |p, cs| {
+            imp::step_parent_from_snapshot(p, cs, &mut snap)
+        });
+        assert_eq!(walked.chain, vec![(200, 1000), (4, 500)]);
+        assert_eq!(walked.stop, S::Root);
+
+        let mut reused_snap =
+            imp::ProcessSnapshot::from_entries(Some(HashMap::from([(200, (2000, 4))])));
+        let reused = walk_with_stepper(500, 1500, 200, 8, |p, cs| {
+            imp::step_parent_from_snapshot(p, cs, &mut reused_snap)
+        });
+        assert_eq!(reused.stop, S::ParentGone);
+
+        let mut missing_snap = imp::ProcessSnapshot::from_entries(Some(HashMap::new()));
+        let missing = walk_with_stepper(500, 1500, 200, 8, |p, cs| {
+            imp::step_parent_from_snapshot(p, cs, &mut missing_snap)
+        });
+        assert_eq!(missing.stop, S::ParentGone);
+
+        let mut failed_snap = imp::ProcessSnapshot::from_entries(None);
+        let failed = walk_with_stepper(500, 1500, 200, 8, |p, cs| {
+            imp::step_parent_from_snapshot(p, cs, &mut failed_snap)
+        });
+        assert_eq!(failed.stop, S::AccessDenied);
+
+        // Live query includes this process with matching creation time.
+        let me = std::process::id();
+        let me_start = process_start_time(me).expect("own start time");
+        let live_entries = imp::query_system_process_info().expect("live system process info");
+        let (snap_start, _) = live_entries.get(&me).copied().expect("own entry");
+        assert_eq!(snap_start, me_start);
+
+        // Live walk of the current process reaches Root or ParentGone.
+        let (walk_start, chain) = walk_parent_chain_current(64).expect("walk current");
+        assert_eq!(walk_start, me_start);
+        assert!(
+            matches!(chain.stop, S::Root | S::ParentGone),
+            "unexpected stop: {:?}",
+            chain.stop
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_short_lived_parent_grandchild_reports_parent_gone() {
+        use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+        use std::os::windows::io::{
+            AsHandle as _, AsRawHandle as _, FromRawHandle as _, OwnedHandle,
+        };
+        use std::os::windows::process::CommandExt as _;
+        use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, TerminateProcess, WaitForSingleObject,
+        };
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const PHASE: &str = "FLEET_PROC_GRANDCHILD_HELPER";
+        const TEST_NAME: &str =
+            "identity::tests::windows_short_lived_parent_grandchild_reports_parent_gone";
+
+        match std::env::var(PHASE).as_deref() {
+            Ok("grandchild") => {
+                let mut buf = Vec::new();
+                let _ = std::io::stdin().read_to_end(&mut buf);
+                std::process::exit(0);
+            }
+            Ok("parent") => {
+                let gc = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+                    .args(["--exact", TEST_NAME, "--nocapture"])
+                    .env(PHASE, "grandchild")
+                    .stdin(std::process::Stdio::inherit())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                    .expect("spawn grandchild");
+                let mut out = std::io::stdout().lock();
+                writeln!(out, "GC_PID={}", gc.id()).expect("write grandchild pid");
+                out.flush().expect("flush");
+                std::process::exit(0);
+            }
+            _ => {}
+        }
+
+        let mut parent = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(PHASE, "parent")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn intermediate parent");
+
+        let parent_stdin = parent.stdin.take().expect("parent stdin");
+        let parent_stdout = parent.stdout.take().expect("parent stdout");
+        let gc_pid: u32 = BufReader::new(parent_stdout)
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|line| {
+                line.strip_prefix("GC_PID=")
+                    .and_then(|s| s.trim().parse().ok())
+            })
+            .expect("read grandchild pid");
+
+        let status = parent.wait().expect("wait parent");
+        assert!(status.success());
+        drop(parent);
+
+        // SAFETY: `OpenProcess` returns null or an owned process handle for `gc_pid`.
+        let raw_gc = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | 0x0001,
+                0,
+                gc_pid,
+            )
+        };
+        assert!(!raw_gc.is_null(), "open live grandchild");
+        // SAFETY: `raw_gc` is non-null and owned.
+        let gc_handle = unsafe { OwnedHandle::from_raw_handle(raw_gc.cast()) };
+
+        let (_, walked) =
+            walk_parent_chain_from_handle(gc_pid, gc_handle.as_handle(), 16).expect("walk gc");
+        assert_eq!(walked.chain, Vec::<(u32, u64)>::new());
+        assert_eq!(walked.stop, ParentChainStop::ParentGone);
+
+        drop(parent_stdin);
+        // SAFETY: `gc_handle` is a valid process handle with `SYNCHRONIZE` and `PROCESS_TERMINATE`.
+        let wait = unsafe { WaitForSingleObject(gc_handle.as_raw_handle().cast(), 5_000) };
+        if wait != 0 {
+            // SAFETY: Fallback termination if grandchild did not exit on stdin EOF.
+            let _ = unsafe { TerminateProcess(gc_handle.as_raw_handle().cast(), 1) };
+            // SAFETY: Waits for termination completion.
+            let _ = unsafe { WaitForSingleObject(gc_handle.as_raw_handle().cast(), 5_000) };
+        }
     }
 }
