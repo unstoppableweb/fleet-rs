@@ -2074,7 +2074,14 @@ fn marketplace_candidates(dir: &Path) -> Vec<PathBuf> {
                     .iter()
                     .filter_map(|plugin| plugin.get("source")?.as_str())
                     .filter_map(|source| {
-                        real_subdir(dir, Path::new(source.trim_start_matches("./"))).ok()
+                        let rel = source.strip_prefix("./").unwrap_or(source);
+                        if rel.is_empty()
+                            || rel.starts_with(['/', '\\'])
+                            || rel.contains(['\\', ':'])
+                        {
+                            return None;
+                        }
+                        real_subdir(dir, Path::new(rel)).ok()
                     })
                     .collect::<BTreeSet<_>>(),
             )
@@ -2278,6 +2285,12 @@ async fn local_source(path: &Path) -> Result<(), String> {
 /// repository or a marketplace is untrusted content): a symlink or a file at
 /// any component is refused, never followed.
 fn real_subdir(base: &Path, sub: &Path) -> Result<PathBuf, String> {
+    if sub.as_os_str().as_encoded_bytes().contains(&b':') {
+        return Err(format!(
+            "the sub-directory `{}` must be a relative path without drive prefixes",
+            sub.display()
+        ));
+    }
     let mut dir = base.to_path_buf();
     for part in sub.components() {
         if !matches!(part, std::path::Component::Normal(_)) {
@@ -2629,26 +2642,30 @@ mod tests {
     #[test]
     fn windows_marketplace_json_reads_regular_file_and_enforces_cap() {
         let tmp = tempfile::tempdir().unwrap();
-        let meta = tmp.path().join(".claude-plugin");
-        std::fs::create_dir(&meta).unwrap();
-        std::fs::create_dir(tmp.path().join("good")).unwrap();
+        let market = tmp.path().join("market");
+        let outside = tmp.path().join("escape");
+        let meta = market.join(".claude-plugin");
+        std::fs::create_dir_all(&meta).unwrap();
+        std::fs::create_dir(market.join("good")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
         let json_path = meta.join("marketplace.json");
-        std::fs::write(&json_path, r#"{"plugins":[{"source":"./good"}]}"#).unwrap();
-        assert_eq!(
-            marketplace_json(tmp.path()).as_deref(),
-            Some(r#"{"plugins":[{"source":"./good"}]}"#)
+        let abs_out = outside.display().to_string().replace('\\', "\\\\");
+        let doc = format!(
+            r#"{{"plugins":[{{"source":"./good"}},{{"source":"C:escape"}},{{"source":"C:\\escape"}},{{"source":"{abs_out}"}},{{"source":"\\escape"}},{{"source":"..\\escape"}},{{"source":"../escape"}},{{"source":"./..\\escape"}},{{"source":"."}},{{"source":"./"}}]}}"#
         );
-        assert_eq!(
-            marketplace_candidates(tmp.path()),
-            vec![tmp.path().join("good")]
-        );
+        std::fs::write(&json_path, &doc).unwrap();
+        assert_eq!(marketplace_json(&market).as_deref(), Some(doc.as_str()));
+        assert_eq!(marketplace_candidates(&market), vec![market.join("good")]);
+        for bad in ["C:escape", r"C:\escape", r"\escape", r"..\escape"] {
+            assert!(real_subdir(&market, Path::new(bad)).is_err(), "{bad}");
+        }
         let mut big = String::from(r#"{"plugins":[],"pad":""#);
         big.push_str(&" ".repeat(usize::try_from(MAX_MARKETPLACE_BYTES).unwrap()));
         big.push_str("\"}");
         std::fs::write(&json_path, big).unwrap();
-        assert!(marketplace_json(tmp.path()).is_none());
+        assert!(marketplace_json(&market).is_none());
         std::fs::remove_file(&json_path).unwrap();
         std::fs::create_dir(&json_path).unwrap();
-        assert!(marketplace_json(tmp.path()).is_none());
+        assert!(marketplace_json(&market).is_none());
     }
 }

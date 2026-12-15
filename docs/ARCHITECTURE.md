@@ -4175,8 +4175,9 @@ that harness is gone or at its usage limit and costs no model call.
   Windows, `server/files.rs` and `secrets/vault.rs` write through
   `StagedPrivateFile`; `server.rs` (`InstanceLock::acquire`) sweeps `run_dir`
   `.fleet-stage-*` and `.fleet-move-*` leftovers after lock acquisition, and
-  `secrets/vault.rs` (`remove_temporaries`) sweeps vault leftovers. Private
-  move helpers remain unwired for the attachments follow-up.
+  `secrets/vault.rs` (`sweep_startup_leftovers`) sweeps vault leftovers under
+  an owned `InstanceLock` for the same data root. Private move helpers remain
+  unwired for the attachments follow-up.
 
 ## 5. Persistence (`fleet-store`)
 

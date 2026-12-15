@@ -173,7 +173,9 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), S
 
 #[cfg(windows)]
 pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ServerError> {
+    use std::path::{Component, Prefix};
     let err = |source| ServerError::io("write file", path, source);
+    let inv = |msg| err(io::Error::new(io::ErrorKind::InvalidInput, msg));
     if (mode & 0o077) != 0 {
         return Err(err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -181,30 +183,43 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), S
         )));
     }
     let raw = path.as_os_str().as_encoded_bytes();
-    let bad_tail = [b"\\".as_slice(), b"/", b"\\.", b"/.", b"\\..", b"/.."]
-        .into_iter()
-        .any(|s| raw.ends_with(s))
-        || matches!(raw, b"." | b"..");
-    let bad_comp = path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-        || matches!(
-            path.components().next_back(),
-            Some(std::path::Component::CurDir)
-        );
-    if bad_tail || bad_comp {
-        return Err(err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid file path component",
-        )));
+    let bad_prefix = raw.get(..4).is_some_and(|p| p == br"\\?\" || p == br"\\.\")
+        || path.components().any(|c| match c {
+            Component::Prefix(p) => {
+                p.kind().is_verbatim() || matches!(p.kind(), Prefix::DeviceNS(_))
+            }
+            Component::ParentDir => true,
+            _ => false,
+        });
+    // Reject trailing separators, dots, or spaces BEFORE `std::path::absolute` (Win32
+    // `GetFullPathNameW` silently strips trailing `.` and `' '` from non-verbatim paths).
+    let bad_tail = raw.ends_with(b"\\")
+        || raw.ends_with(b"/")
+        || raw.ends_with(b".")
+        || raw.ends_with(b" ")
+        || matches!(path.components().next_back(), Some(Component::CurDir));
+    if bad_prefix || bad_tail {
+        return Err(inv("invalid file path"));
+    }
+    let bad_leaf = |leaf: &std::ffi::OsStr| {
+        let b = leaf.as_encoded_bytes();
+        b.is_empty()
+            || b.ends_with(b".")
+            || b.ends_with(b" ")
+            || b.iter().any(|&c| matches!(c, 0 | b'/' | b'\\' | b':'))
+            || fleet_core::win_fs::is_reserved_device_name(&leaf.to_string_lossy())
+            || crate::win_fs::is_reserved_prefix(leaf)
+    };
+    if path.file_name().is_none_or(bad_leaf) {
+        return Err(inv("invalid leaf file name"));
     }
     let abs = std::path::absolute(path).map_err(err)?;
     let (Some(parent), Some(leaf)) = (abs.parent(), abs.file_name()) else {
-        return Err(err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "path has no parent or leaf",
-        )));
+        return Err(inv("path has no parent or leaf"));
     };
+    if bad_leaf(leaf) {
+        return Err(inv("invalid leaf file name"));
+    }
     let parent_dir = crate::win_fs::open_existing_private_dir(parent).map_err(err)?;
     let mut staged = crate::win_fs::StagedPrivateFile::create_temp_in(&parent_dir).map_err(err)?;
     staged.write_all(bytes).map_err(err)?;
@@ -282,13 +297,36 @@ mod tests {
             crate::win_fs::verify_private_handle(&File::open(path).unwrap(), false, true).unwrap();
             assert!(write_atomic(path, b"bad", 0o644).is_err());
             assert!(write_atomic(&dir.path().join("daemon.json"), b"bad", 0o600).is_err());
-            assert!(
-                write_atomic(&paths.run_dir.join("sub\\..\\daemon.json"), b"bad", 0o600).is_err()
-            );
-            assert!(write_atomic(&paths.run_dir.join("."), b"bad", 0o600).is_err());
-            assert!(
-                write_atomic(Path::new(&format!("{}\\", path.display())), b"bad", 0o600).is_err()
-            );
+            // Reject invalid paths/leaf names BEFORE opening parent or staging any temp file.
+            let missing = paths.run_dir.join("absent-parent");
+            let bad_cases = [
+                paths.run_dir.join("sub\\..\\daemon.json"),
+                paths.run_dir.join("."),
+                PathBuf::from(format!("{}\\", path.display())),
+                missing.join("trailing-dot."),
+                missing.join("trailing-space "),
+                missing.join("CON"),
+                missing.join("ads:stream"),
+                missing.join(".fleet-stage-reserved"),
+                PathBuf::from(format!(r"\\?\{}", path.display())),
+                PathBuf::from(format!(r"\\.\{}", path.display())),
+            ];
+            for bad in &bad_cases {
+                let err = write_atomic(bad, b"bad", 0o600).unwrap_err();
+                assert!(
+                    matches!(err, ServerError::Io { ref source, .. } if source.kind() == io::ErrorKind::InvalidInput),
+                    "{}: {err}",
+                    bad.display()
+                );
+            }
+            // No `.fleet-stage-*` files were created in `run_dir`.
+            let run_h = crate::win_fs::open_existing_private_dir(&paths.run_dir).unwrap();
+            let leftovers: Vec<_> = crate::win_fs::enumerate_dir_children(&run_h)
+                .unwrap()
+                .into_iter()
+                .filter(|(n, _)| crate::win_fs::is_reserved_prefix(n))
+                .collect();
+            assert!(leftovers.is_empty(), "{leftovers:?}");
         }
     }
 
@@ -319,5 +357,41 @@ mod tests {
         assert!(!move_d.exists());
         assert_eq!(fs::read(&keep_f).unwrap(), b"keep");
         drop(third);
+
+        // Cancelling `InstanceLock::acquire` during the blocking sweep must keep the lock held
+        // until the blocking sweep finishes.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let p_cancel = paths.clone();
+        let handle = tokio::spawn(async move {
+            InstanceLock::acquire_with_sweep_hook(&p_cancel, move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            })
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("sweep entered timeout")
+            .expect("sweep entered");
+        handle.abort();
+        let _ = handle.await;
+        let blocked = InstanceLock::acquire(&paths)
+            .await
+            .expect_err("lock stays held while blocking sweep runs");
+        assert!(matches!(blocked, ServerError::AlreadyRunning { .. }));
+        let _ = release_tx.send(());
+        let mut acquired = None;
+        for _ in 0..40 {
+            if let Ok(lock) = InstanceLock::acquire(&paths).await {
+                acquired = Some(lock);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            acquired.is_some(),
+            "lock releases after blocking sweep ends"
+        );
     }
 }

@@ -372,10 +372,29 @@ impl Drop for ConnGuard {
 /// a running daemon's children, then hands it to [`Server::bind_locked`].
 #[derive(Debug)]
 pub struct InstanceLock {
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     _file: std::fs::File,
+    #[cfg(windows)]
+    file: Arc<std::fs::File>,
+    #[cfg(windows)]
+    home: PathBuf,
     #[cfg(any(unix, windows))]
     starting: Option<PathBuf>,
+}
+
+/// Owned handle keeping the Windows instance lock alive across a blocking vault startup sweep.
+#[cfg(windows)]
+#[derive(Debug)]
+pub(crate) struct VaultSweepGuard {
+    _file: Arc<std::fs::File>,
+    home: PathBuf,
+}
+
+#[cfg(windows)]
+impl VaultSweepGuard {
+    pub(crate) fn home_dir(&self) -> &Path {
+        &self.home
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -401,6 +420,34 @@ impl InstanceLock {
     /// [`ServerError::AlreadyRunning`] when another daemon holds the lock or
     /// answers on the socket.
     pub async fn acquire(paths: &crate::config::Paths) -> Result<Self> {
+        Self::acquire_inner(
+            paths,
+            #[cfg(windows)]
+            || {},
+        )
+        .await
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn vault_sweep_guard(&self) -> VaultSweepGuard {
+        VaultSweepGuard {
+            _file: Arc::clone(&self.file),
+            home: self.home.clone(),
+        }
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) async fn acquire_with_sweep_hook(
+        paths: &crate::config::Paths,
+        before_sweep: impl FnOnce() + Send + 'static,
+    ) -> Result<Self> {
+        Self::acquire_inner(paths, before_sweep).await
+    }
+
+    async fn acquire_inner(
+        paths: &crate::config::Paths,
+        #[cfg(windows)] before_sweep: impl FnOnce() + Send + 'static,
+    ) -> Result<Self> {
         files::ensure_run_dir(&paths.run_dir)?;
         let file = files::acquire_lock(&paths.run_dir, &paths.socket).await?;
         #[cfg(unix)]
@@ -413,29 +460,28 @@ impl InstanceLock {
                 socket: paths.socket.clone(),
             });
         }
-        #[cfg(windows)]
-        {
-            let run_dir = paths.run_dir.clone();
-            tokio::task::spawn_blocking(move || {
-                let abs = std::path::absolute(&run_dir)?;
-                crate::win_fs::sweep_private_staging_leftovers(&abs)
-            })
-            .await
-            .map_err(|e| {
-                ServerError::io("sweep run dir", &paths.run_dir, std::io::Error::other(e))
-            })?
-            .map_err(|e| ServerError::io("sweep run dir", &paths.run_dir, e))?;
-        }
         let starting = paths.run_dir.join("starting.json");
         let status = format!("{{\"pid\":{},\"state\":\"starting\"}}", std::process::id());
         #[cfg(unix)]
         let res = files::write_atomic(&starting, status.as_bytes(), 0o600);
         #[cfg(windows)]
-        let res = {
-            let p = starting.clone();
-            tokio::task::spawn_blocking(move || files::write_atomic(&p, status.as_bytes(), 0o600))
-                .await
-                .map_err(|e| ServerError::io("write file", &starting, std::io::Error::other(e)))?
+        let (file, res) = {
+            let (run_dir, p) = (paths.run_dir.clone(), starting.clone());
+            // Keep `file` owned inside the blocking task so cancelling the async future
+            // cannot release the instance lock while the leftover sweep or marker write runs.
+            tokio::task::spawn_blocking(move || {
+                before_sweep();
+                let abs = std::path::absolute(&run_dir)
+                    .map_err(|e| ServerError::io("sweep run dir", &run_dir, e))?;
+                crate::win_fs::sweep_private_staging_leftovers(&abs)
+                    .map_err(|e| ServerError::io("sweep run dir", &run_dir, e))?;
+                let res = files::write_atomic(&p, status.as_bytes(), 0o600);
+                Ok::<_, ServerError>((Arc::new(file), res))
+            })
+            .await
+            .map_err(|e| {
+                ServerError::io("sweep run dir", &paths.run_dir, std::io::Error::other(e))
+            })??
         };
         let starting = match res {
             Ok(()) => Some(starting),
@@ -445,7 +491,12 @@ impl InstanceLock {
             }
         };
         Ok(Self {
+            #[cfg(unix)]
             _file: file,
+            #[cfg(windows)]
+            file,
+            #[cfg(windows)]
+            home: paths.home.clone(),
             starting,
         })
     }
