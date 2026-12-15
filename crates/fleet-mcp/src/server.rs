@@ -857,7 +857,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_create",
-        description = "Start a new agent session in a worktree (or an absolute cwd) with a harness (claude, codex, acp, fake), optional model, permission mode and title. With `prompt` the first turn starts immediately; then call fleet_session_wait for the reply.",
+        description = "Start a new agent session in a worktree (or an absolute cwd) with a harness (claude, codex, acp, fake), optional model, permission mode and title. With `prompt` the first turn starts immediately; then call fleet_session_wait for the reply. Do not combine `select` and `prompt`. Create the session with `select`, then call `fleet_session_send`.",
         annotations(
             title = "Create session",
             read_only_hint = false,
@@ -1866,6 +1866,12 @@ impl FleetMcp {
         };
         let meta = meta(args.idempotency_key)?;
         let params = CreateSession {
+            select: args.select.map(|choice| {
+                Box::new(fleet_core::capabilities::SelectChoice {
+                    id: choice.id,
+                    value: choice.value,
+                })
+            }),
             labels: fleet_core::session_labels::SessionLabels::default(),
             harness: HarnessRef {
                 kind: args
@@ -1889,6 +1895,9 @@ impl FleetMcp {
             initial_prompt: opt_text(args.prompt).map(TurnInput::text),
         };
         let started = params.initial_prompt.is_some();
+        if started && params.select.is_some() {
+            return Err(ToolError::invalid("Use select without a prompt."));
+        }
         let client = self.client().await?;
         match mutate(&client, meta, RequestBody::CreateSession(params)).await? {
             ResponseBody::Session(session) => {

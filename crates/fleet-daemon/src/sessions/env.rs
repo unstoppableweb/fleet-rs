@@ -238,6 +238,8 @@ pub(super) struct Env {
     /// actor's queue (`SessionManager::edit_queued`).
     #[cfg(feature = "test-support")]
     pub(crate) edit_queued: QueuedProbe,
+    #[cfg(feature = "test-support")]
+    pub(crate) force_reopen: AtomicBool,
     /// Fails the next handoff record write (`due_sent`) as a store error.
     #[cfg(feature = "test-support")]
     pub(crate) fail_handoff_writes: std::sync::atomic::AtomicBool,
@@ -700,6 +702,8 @@ impl Env {
             close_pauses: ClosePauses::default(),
             #[cfg(feature = "test-support")]
             edit_queued: QueuedProbe::default(),
+            #[cfg(feature = "test-support")]
+            force_reopen: AtomicBool::new(false),
             #[cfg(feature = "test-support")]
             fail_handoff_writes: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "test-support")]

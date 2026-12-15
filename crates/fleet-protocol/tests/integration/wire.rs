@@ -43,6 +43,20 @@ fn json<T: Serialize>(value: &T) -> String {
 }
 
 #[test]
+fn acp_select_present() {
+    let raw = serde_json::json!({"harness":{"kind":"acp"},"select":{"id":"other","value":"tiny"}});
+    let params: request::CreateSession = serde_json::from_value(raw.clone()).unwrap();
+    for wire in across::<_, serde_json::Value>(&params) {
+        assert_eq!(wire["select"], raw["select"]);
+    }
+    let old = serde_json::to_value(session()).unwrap();
+    let mut row: fleet_core::model::Session = serde_json::from_value(old).unwrap();
+    assert!(row.select.is_none());
+    row.select = params.select;
+    round_trip(&ResponseBody::Session(row));
+}
+
+#[test]
 fn session_labels_round_trip_and_default() {
     #[derive(Deserialize)]
     struct OldSession {

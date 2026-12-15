@@ -437,10 +437,19 @@ pub(crate) struct SessionArgs {
     pub session: String,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SelectArg {
+    pub id: String,
+    pub value: String,
+}
+
 /// Arguments of `fleet_session_create`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SessionCreateArgs {
+    /// One extra select option from the ACP route. Use the exact option and value IDs. Do not combine `select` and `prompt`. Create the session with `select`, then call `fleet_session_send`.
+    pub select: Option<SelectArg>,
     /// Harness family. Default `claude`.
     pub harness: Option<HarnessArg>,
     /// Agent within the family (e.g. an ACP registry id such as `gemini`).
@@ -840,6 +849,12 @@ pub(crate) struct SessionUsageArgs {
 mod tests {
     use super::SessionEndpointArgs;
     use serde_json::json;
+
+    #[test]
+    fn acp_select_mcp_parameter() {
+        let schema = schemars::schema_for!(super::SessionCreateArgs);
+        assert!(schema.as_value()["properties"]["select"].is_object());
+    }
 
     #[test]
     fn endpoint_choice_requires_an_explicit_value_or_null() {

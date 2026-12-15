@@ -215,6 +215,7 @@ impl Rig {
         self.client
             .create_session(CreateSession {
                 labels: fleet_core::session_labels::SessionLabels::default(),
+                select: None,
                 speed: None,
                 mcp_servers: None,
                 harness: HarnessRef {
@@ -1170,6 +1171,7 @@ async fn a_session_without_plugins_does_not_borrow_the_list_of_one_that_loads_th
         .client
         .create_session(CreateSession {
             labels: fleet_core::session_labels::SessionLabels::default(),
+            select: None,
             speed: None,
             mcp_servers: None,
             harness: HarnessRef {
@@ -1205,6 +1207,7 @@ async fn a_session_without_plugins_does_not_borrow_the_list_of_one_that_loads_th
         .client
         .create_session(CreateSession {
             labels: fleet_core::session_labels::SessionLabels::default(),
+            select: None,
             speed: None,
             mcp_servers: None,
             harness: HarnessRef {

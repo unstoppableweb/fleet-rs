@@ -266,8 +266,8 @@ async fn run<E: HostEnv>(env: Arc<E>, mut stopped: oneshot::Receiver<()>) {
     while sessions.next().await.is_some() {}
     mirror_task.stop().await;
     writer.stop().await;
-    manager.shutdown_and_wait().await;
     relay.shutdown_gracefully().await;
+    manager.shutdown_and_wait().await;
 }
 
 fn serve<E: HostEnv>(

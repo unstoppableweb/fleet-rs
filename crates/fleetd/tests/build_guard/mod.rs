@@ -232,6 +232,7 @@ impl Rig {
         self.client
             .create_session(CreateSession {
                 labels: fleet_core::session_labels::SessionLabels::default(),
+                select: None,
                 harness: HarnessRef {
                     kind,
                     agent: agent.map(Into::into),
@@ -745,6 +746,7 @@ async fn ultrafast_admission_reports_a_ferric_change_during_discovery() {
         .client
         .create_session(CreateSession {
             labels: fleet_core::session_labels::SessionLabels::default(),
+            select: None,
             harness: HarnessRef {
                 kind: HarnessKind::Codex,
                 agent: None,

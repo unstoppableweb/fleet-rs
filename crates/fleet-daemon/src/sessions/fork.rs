@@ -1171,6 +1171,7 @@ impl Env {
                 .unwrap_or_default();
             let req = CreateSession {
                 labels: fleet_core::session_labels::SessionLabels::default(),
+                select: None,
                 harness: source.harness.clone(),
                 worktree: source.worktree_id,
                 cwd: source.worktree_id.is_none().then(|| source.cwd.clone()),

@@ -457,10 +457,8 @@ pub struct DaemonStatus {
     /// cannot verify.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller: Option<CallerView>,
-    /// Whether fleetd leads its own Unix session, how many terminal sessions
-    /// earlier daemons shared that it still treats as unverified, and whether
-    /// that record is unreadable or damaged (then nobody outside fleetd's tree
-    /// passes for the person).
+    /// Unix session leadership, the number of recorded sessions that remain
+    /// unverified, and the [unknown state](SharedSessionsView::unknown).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_sessions: Option<SharedSessionsView>,
     /// Children of an earlier daemon run that were still running when this
@@ -635,7 +633,9 @@ pub struct SharedSessionsView {
     pub leads_own_session: bool,
     /// Earlier terminal sessions that remain unverified while their leader is alive.
     pub recorded: u32,
-    /// Whether the shared-session record is unreadable or damaged.
+    /// True if the record is unreadable, is damaged, or contains an
+    /// `unknown leader` line. Also true if the marker exists or fleetd
+    /// cannot check for it.
     pub unknown: bool,
 }
 

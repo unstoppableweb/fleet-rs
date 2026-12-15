@@ -96,6 +96,21 @@ pub enum UsageReporting {
     Cumulative,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectChoice {
+    pub id: String,
+    pub value: String,
+}
+
+impl SelectChoice {
+    #[must_use]
+    pub fn offered_by(&self, options: &[SelectOptionInfo]) -> bool {
+        options.iter().any(|option| {
+            option.id == self.id && option.values.iter().any(|entry| entry.id == self.value)
+        })
+    }
+}
+
 /// A non-reserved select option advertised by an ACP agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelectOptionInfo {
