@@ -177,21 +177,15 @@ impl Paths {
     /// Best-effort PID of a daemon in startup, including backup/migration.
     #[cfg(windows)]
     pub fn starting_pid(&self) -> Option<u32> {
-        use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
         #[derive(Deserialize)]
         struct Starting {
             pid: u32,
             state: String,
         }
-        // `FILE_FLAG_OPEN_REPARSE_POINT` = 0x0020_0000; `REPARSE_POINT` = 0x0400.
-        let mut opts = std::fs::OpenOptions::new();
-        let file = opts
-            .read(true)
-            .custom_flags(0x0020_0000)
-            .open(self.run_dir.join("starting.json"))
-            .ok()?;
+        let path = self.run_dir.join("starting.json");
+        let file = fleet_core::win_ipc_acl::open_private_read(&path).ok()?;
         let meta = file.metadata().ok()?;
-        if (meta.file_attributes() & 0x0400) != 0 || !meta.is_file() || meta.len() > 4096 {
+        if !meta.is_file() || meta.len() > 4096 {
             return None;
         }
         let mut buf = Vec::new();

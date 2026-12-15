@@ -1,31 +1,28 @@
 //! Windows owner-only security descriptors, private dirs/files, and pipe-server SID checks.
 #![expect(unsafe_code, reason = "isolated Win32 FFI for owner-only IPC ACLs")]
 
+use std::borrow::Cow;
 use std::ffi::{OsStr, c_void};
-use std::fs::{File, Metadata, OpenOptions};
-use std::mem::{MaybeUninit, offset_of, size_of};
+use std::fs::File;
+use std::mem::{offset_of, size_of};
 use std::os::windows::ffi::OsStrExt as _;
-use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::windows::io::{AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle};
 use std::{io, path::Path, ptr};
+
+use crate::win_fs;
 
 type Raw = *mut c_void;
 type M = *mut Raw;
 type P16 = *const u16;
 #[repr(C)]
-struct Sa(u32, Raw, i32);
-#[repr(C)]
 struct Ace(u8, u8, u16, u32, u32);
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentProcess() -> Raw;
-    fn GetLastError() -> u32;
     fn LocalFree(mem: Raw) -> Raw;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Raw;
     fn GetNamedPipeServerProcessId(pipe: Raw, pid: *mut u32) -> i32;
-    fn GetFileInformationByHandle(handle: Raw, info: *mut [u32; 13]) -> i32;
-    fn CreateDirectoryW(path: P16, sa: *const Sa) -> i32;
-    fn CreateFileW(p: P16, a: u32, s: u32, sa: *const Sa, c: u32, f: u32, t: Raw) -> Raw;
+    fn ReOpenFile(h: Raw, a: u32, s: u32, f: u32) -> Raw;
 }
 #[link(name = "advapi32")]
 unsafe extern "system" {
@@ -33,6 +30,7 @@ unsafe extern "system" {
     fn GetTokenInformation(t: Raw, c: u32, i: Raw, l: u32, r: *mut u32) -> i32;
     fn EqualSid(a: Raw, b: Raw) -> i32;
     fn IsValidSid(sid: Raw) -> i32;
+    fn IsWellKnownSid(sid: Raw, well_known_sid_type: u32) -> i32;
     fn GetLengthSid(sid: Raw) -> u32;
     fn ConvertSidToStringSidW(sid: Raw, out: *mut *mut u16) -> i32;
     #[link_name = "ConvertStringSecurityDescriptorToSecurityDescriptorW"]
@@ -41,6 +39,7 @@ unsafe extern "system" {
     fn GetSecurityDescriptorControl(sd: Raw, ctrl: *mut u16, rev: *mut u32) -> i32;
     fn GetAclInformation(acl: Raw, info: Raw, len: u32, class: u32) -> i32;
     fn GetAce(acl: Raw, index: u32, ace: M) -> i32;
+    fn SetKernelObjectSecurity(handle: Raw, sec_info: u32, sd: Raw) -> i32;
 }
 fn os_err(c: u32) -> io::Error {
     io::Error::from_raw_os_error(i32::try_from(c).unwrap_or(0))
@@ -184,28 +183,161 @@ impl OwnerOnlySd {
     pub fn raw_descriptor(&self) -> Raw {
         self.0.0
     }
-    fn sa(&self) -> Sa {
-        Sa(u32::try_from(size_of::<Sa>()).unwrap_or(0), self.0.0, 0)
+}
+
+const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+const WRITE_DAC: u32 = 0x0004_0000;
+const WRITE_OWNER: u32 = 0x0008_0000;
+const GENERIC_ALL: u32 = 0x1000_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const GENERIC_READ: u32 = 0x8000_0000;
+const FILE_WRITE_DATA: u32 = 0x0000_0002;
+const FILE_APPEND_DATA: u32 = 0x0000_0004;
+const FILE_WRITE_EA: u32 = 0x0000_0010;
+const FILE_DELETE_CHILD: u32 = 0x0000_0040;
+const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+const UNTRUSTED_WRITE_MASK: u32 = WRITE_DAC
+    | WRITE_OWNER
+    | win_fs::DELETE
+    | GENERIC_WRITE
+    | GENERIC_ALL
+    | FILE_WRITE_DATA
+    | FILE_APPEND_DATA
+    | FILE_WRITE_EA
+    | FILE_DELETE_CHILD
+    | FILE_WRITE_ATTRIBUTES;
+const WIN_LOCAL_SYSTEM_SID: u32 = 22;
+const WIN_BUILTIN_ADMINISTRATORS_SID: u32 = 26;
+const PRIVATE_RW_ACCESS: u32 = GENERIC_READ | GENERIC_WRITE | win_fs::READ_CONTROL;
+const PRIVATE_CREATE_ACCESS: u32 =
+    GENERIC_WRITE | win_fs::READ_CONTROL | win_fs::FILE_READ_ATTRIBUTES;
+const PRIVATE_APPEND_ACCESS: u32 =
+    FILE_APPEND_DATA | win_fs::SYNCHRONIZE | win_fs::READ_CONTROL | win_fs::FILE_READ_ATTRIBUTES;
+
+fn query_owner_and_dacl(file: &File) -> io::Result<(Raw, Raw, Raw, LocalMem)> {
+    let (z, mp): (Raw, M) = (ptr::null_mut(), ptr::null_mut());
+    let (mut ow, mut dc, mut sd) = (z, z, z);
+    // SAFETY: `SE_FILE_OBJECT` = 1, `OWNER | DACL` = 0x5; `sd` is freed by `LocalMem`.
+    let st = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            1,
+            5,
+            &raw mut ow,
+            mp,
+            &raw mut dc,
+            mp,
+            &raw mut sd,
+        )
+    };
+    if st != 0 || sd.is_null() {
+        return Err(os_err(st));
     }
+    Ok((sd, ow, dc, LocalMem(sd)))
+}
+
+fn acl_ace_count(dacl: Raw) -> io::Result<u32> {
+    let mut info = [0u32; 3];
+    // SAFETY: `ACL_SIZE_INFORMATION` is 12 bytes (`[u32; 3]`, class 2); element 0 is `AceCount`.
+    nz(unsafe { GetAclInformation(dacl, info.as_mut_ptr().cast(), 12, 2) } != 0)?;
+    Ok(info[0])
+}
+
+fn read_allowed_ace(dacl: Raw, idx: u32, allow_deny: bool) -> io::Result<Option<(u8, u32, Raw)>> {
+    let mut ace: Raw = ptr::null_mut();
+    // SAFETY: `idx < AceCount` and `dacl` points inside a valid security descriptor.
+    if unsafe { GetAce(dacl, idx, &raw mut ace) } == 0 || ace.is_null() {
+        return Err(denied("bad ACE"));
+    }
+    // SAFETY: Every Win32 ACE begins with the 4-byte `ACE_HEADER` (`kind`, `flags`, `size`).
+    let (kind, flags, sz) = unsafe {
+        let b = ace.cast::<u8>();
+        (*b, *b.add(1), usize::from(*ace.cast::<u16>().add(1)))
+    };
+    match kind {
+        1 | 6 if allow_deny => Ok(None),
+        1 | 6 => Err(denied("deny ACE not permitted in strict DACL")),
+        0 => {
+            let off = offset_of!(Ace, 4);
+            if sz < size_of::<Ace>() || sz < off + 8 {
+                return Err(denied("truncated ACE"));
+            }
+            // SAFETY: `ace` holds `Ace` with an 8-byte SID header; `GetLengthSid` runs only if valid.
+            let (mask, sid, sid_ok) = unsafe {
+                let aa = &*ace.cast::<Ace>();
+                let sp: Raw = (&raw const aa.4).cast_mut().cast();
+                let valid = IsValidSid(sp) != 0 && {
+                    let len = usize::try_from(GetLengthSid(sp)).unwrap_or(usize::MAX);
+                    off.checked_add(len).is_some_and(|end| end <= sz)
+                };
+                (aa.3, sp, valid)
+            };
+            if !sid_ok {
+                return Err(denied("invalid SID in ACE"));
+            }
+            Ok(Some((flags, mask, sid)))
+        }
+        _ => Err(denied("unsupported ACE type")),
+    }
+}
+
+fn verify_strict_owner(owner: Raw, usid: Raw) -> io::Result<()> {
+    // SAFETY: `owner` and `usid` are valid SID pointers when non-null.
+    if owner.is_null() || unsafe { EqualSid(owner, usid) } == 0 {
+        return Err(denied("owned by another principal"));
+    }
+    Ok(())
+}
+
+fn is_system_or_admin_sid(sid: Raw) -> bool {
+    // SAFETY: `sid` was validated by `IsValidSid` inside `read_allowed_ace`.
+    unsafe {
+        IsWellKnownSid(sid, WIN_LOCAL_SYSTEM_SID) != 0
+            || IsWellKnownSid(sid, WIN_BUILTIN_ADMINISTRATORS_SID) != 0
+    }
+}
+
+fn verify_safe_to_tighten(dacl: Raw, usid: Raw) -> io::Result<()> {
+    if dacl.is_null() {
+        return Err(denied("null DACL grants untrusted access"));
+    }
+    for idx in 0..acl_ace_count(dacl)? {
+        let Some((_, mask, sid)) = read_allowed_ace(dacl, idx, true)? else {
+            continue;
+        };
+        // SAFETY: `sid` is validated within ACE bounds and `usid` is valid.
+        let trusted = unsafe { EqualSid(sid, usid) != 0 } || is_system_or_admin_sid(sid);
+        if !trusted && (mask & UNTRUSTED_WRITE_MASK) != 0 {
+            return Err(denied(
+                "existing directory grants untrusted write or permission rights",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn apply_protected_dacl(file: &File, sd: Raw) -> io::Result<()> {
+    // SAFETY: `file` has `WRITE_DAC` and `sd` is a valid self-relative security descriptor.
+    nz(
+        unsafe { SetKernelObjectSecurity(file.as_raw_handle(), DACL_SECURITY_INFORMATION, sd) }
+            != 0,
+    )
 }
 
 /// Strictly verifies `file` is a non-reparse file/dir owned by the current user with a protected
 /// owner-only full-control DACL.
 pub fn verify_private_handle(file: &File, expect_dir: bool) -> io::Result<()> {
     let chk = |ok: bool, msg| ok.then_some(()).ok_or_else(|| denied(msg));
-    let (mut fi, fh) = (MaybeUninit::<[u32; 13]>::zeroed(), file.as_raw_handle());
-    // SAFETY: `fh` is valid; `BY_HANDLE_FILE_INFORMATION` is 52 bytes (`[u32; 13]`).
-    nz(unsafe { GetFileInformationByHandle(fh, fi.as_mut_ptr()) } != 0)?;
-    // SAFETY: `GetFileInformationByHandle` succeeded (`[0]` = attrs, `[10]` = `nNumberOfLinks`).
-    let f = unsafe { fi.assume_init() };
-    let t_ok = (f[0] & 0x0400) == 0 && ((f[0] & 0x0010) != 0) == expect_dir;
-    chk(t_ok && (expect_dir || f[10] == 1), "bad type or hard link")?;
-    let ((_ub, usid), z, mp): (_, Raw, M) = (current_user_sid()?, ptr::null_mut(), ptr::null_mut());
-    let (mut ow, mut dc, mut sd) = (z, z, z);
-    // SAFETY: `SE_FILE_OBJECT` = 1, `OWNER | DACL` = 0x5; `sd` is freed by `LocalMem`.
-    let st = unsafe { GetSecurityInfo(fh, 1, 5, &raw mut ow, mp, &raw mut dc, mp, &raw mut sd) };
-    (st == 0).then_some(()).ok_or_else(|| os_err(st))?;
-    let (_guard, mut ctrl, mut rev, mut info) = (LocalMem(sd), 0u16, 0u32, [0u32; 3]);
+    let id = win_fs::file_identity(file)?;
+    let t_ok = !id.is_reparse_point() && id.is_dir() == expect_dir;
+    chk(
+        t_ok && (expect_dir || id.links == 1),
+        "bad type or hard link",
+    )?;
+    let _ = id.stable_id()?;
+    let (_ub, usid) = current_user_sid()?;
+    let (sd, ow, dc, _guard) = query_owner_and_dacl(file)?;
+    let (mut ctrl, mut rev) = (0u16, 0u32);
     // SAFETY: `ow`, `usid`, and `sd` are valid inside `_guard` (`SE_DACL_PROTECTED` = 0x1000).
     let ok = !ow.is_null()
         && !dc.is_null()
@@ -213,129 +345,339 @@ pub fn verify_private_handle(file: &File, expect_dir: bool) -> io::Result<()> {
         && unsafe { GetSecurityDescriptorControl(sd, &raw mut ctrl, &raw mut rev) != 0 }
         && (ctrl & 0x1000) != 0;
     chk(ok, "non-owner, unprotected, or null DACL")?;
-    // SAFETY: `ACL_SIZE_INFORMATION` is 12 bytes (`[u32; 3]`, class 2); element 0 is `AceCount`.
-    nz(unsafe { GetAclInformation(dc, info.as_mut_ptr().cast(), 12, 2) } != 0)?;
-    let (mut has_owner, off) = (false, offset_of!(Ace, 4));
-    for idx in 0..info[0] {
-        let mut ace: Raw = ptr::null_mut();
-        // SAFETY: `idx < AceCount` and `dc` is valid inside `_guard`.
-        let got = unsafe { GetAce(dc, idx, &raw mut ace) } != 0 && !ace.is_null();
-        chk(got, "bad ACE")?;
-        // SAFETY: Every Win32 ACE begins with the 4-byte `ACE_HEADER` (`kind`, `flags`, `size`).
-        let (kind, flags, sz) = unsafe {
-            let b = ace.cast::<u8>();
-            (*b, *b.add(1), usize::from(*ace.cast::<u16>().add(1)))
+    let mut has_owner = false;
+    for idx in 0..acl_ace_count(dc)? {
+        let Some((flags, mask, sid)) = read_allowed_ace(dc, idx, false)? else {
+            continue;
         };
-        chk(
-            kind == 0 && sz >= size_of::<Ace>() && sz >= off + 8,
-            "bad ACE",
-        )?;
-        // SAFETY: `ace` holds `Ace` with an 8-byte SID header; `GetLengthSid` runs only if valid.
-        let (mask, sid, sid_ok) = unsafe {
-            let aa = &*ace.cast::<Ace>();
-            let sp: Raw = (&raw const aa.4).cast_mut().cast();
-            let valid = IsValidSid(sp) != 0 && {
-                let len = usize::try_from(GetLengthSid(sp)).unwrap_or(usize::MAX);
-                off.checked_add(len).is_some_and(|end| end <= sz)
-            };
-            (aa.3, sp, valid)
-        };
-        // SAFETY: `sid` and `usid` are valid SIDs when `sid_ok` is true.
-        let same = sid_ok && unsafe { EqualSid(sid, usid) != 0 };
-        chk(same, "foreign ACE SID")?;
-        let full = (mask & 0x001F_01FF) == 0x001F_01FF || (mask & 0x1000_0000) != 0;
+        // SAFETY: `sid` and `usid` are valid SIDs.
+        chk(unsafe { EqualSid(sid, usid) != 0 }, "foreign ACE SID")?;
+        let full = (mask & 0x001F_01FF) == 0x001F_01FF || (mask & GENERIC_ALL) != 0;
         let dir_ok = !expect_dir || ((flags & 0x03) == 0x03 && (flags & 0x04) == 0);
         has_owner |= full && (flags & 0x08) == 0 && dir_ok;
     }
     chk(has_owner, "DACL missing full owner access")
 }
-fn is_regular_dir(meta: &Metadata) -> bool {
-    (meta.file_attributes() & 0x0400) == 0 && meta.file_type().is_dir()
-}
-fn verify_ancestors_no_reparse(path: &Path) -> io::Result<()> {
-    for anc in path.ancestors().skip(1) {
-        if !anc.as_os_str().is_empty() && !is_regular_dir(&std::fs::symlink_metadata(anc)?) {
-            return Err(denied("ancestor is not a regular directory"));
-        }
+
+fn resolve_walk_path(path: &Path) -> io::Result<Cow<'_, Path>> {
+    if path.is_absolute() {
+        Ok(Cow::Borrowed(path))
+    } else {
+        Ok(Cow::Owned(std::path::absolute(path)?))
     }
+}
+
+fn create_private_child_dir(parent: &File, name: &OsStr, allow_tighten: bool) -> io::Result<File> {
+    let (sd, acc, all) = (
+        OwnerOnlySd::for_user_ace("A;OICI;FA")?,
+        win_fs::DIR_READ_ACCESS,
+        win_fs::SHARE_ALL,
+    );
+    let (oe, cr, dir_kind) = (
+        win_fs::ChildDisposition::OpenExisting,
+        win_fs::ChildDisposition::CreateNew,
+        win_fs::ChildKind::Directory,
+    );
+    // SAFETY: `sd.raw_descriptor()` is a valid Win32 security descriptor alive for the call.
+    match unsafe {
+        win_fs::open_child_no_follow_sd(
+            parent,
+            name,
+            acc | win_fs::DELETE,
+            0,
+            cr,
+            dir_kind,
+            sd.raw_descriptor(),
+        )
+    } {
+        Ok(dir) => {
+            let initial = match win_fs::file_identity(&dir)
+                .and_then(|id| id.stable_id())
+                .and_then(|id| verify_private_handle(&dir, true).map(|()| id))
+            {
+                Ok(id) => id,
+                Err(err) => return Err(win_fs::delete_handle_on_error(&dir, err)),
+            };
+            let meta = win_fs::reopen_dir_handle_no_follow(
+                &dir,
+                win_fs::FILE_READ_ATTRIBUTES | win_fs::SYNCHRONIZE,
+                all,
+            )?;
+            if win_fs::file_identity(&meta)?.stable_id()? != initial {
+                return Err(denied("directory id changed"));
+            }
+            drop(dir);
+            let share = if allow_tighten {
+                all
+            } else {
+                win_fs::SHARE_NO_DELETE
+            };
+            let ro = win_fs::retry_sharing_with(
+                || win_fs::open_child_no_follow(parent, name, acc, share, oe, dir_kind),
+                |_| {},
+            )?;
+            if win_fs::file_identity(&ro)?.stable_id()? != initial {
+                return Err(denied("directory changed after creation"));
+            }
+            verify_private_handle(&ro, true)?;
+            drop(meta);
+            return Ok(ro);
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    if !allow_tighten {
+        let ro = win_fs::retry_sharing_with(
+            || {
+                win_fs::open_child_no_follow(
+                    parent,
+                    name,
+                    acc,
+                    win_fs::SHARE_NO_DELETE,
+                    oe,
+                    dir_kind,
+                )
+            },
+            |_| {},
+        )?;
+        verify_private_handle(&ro, true)?;
+        return Ok(ro);
+    }
+    let ro = win_fs::retry_sharing_with(
+        || win_fs::open_child_no_follow(parent, name, acc, all, oe, dir_kind),
+        |_| {},
+    )?;
+    let initial = win_fs::file_identity(&ro)?.stable_id()?;
+    if verify_private_handle(&ro, true).is_ok() {
+        return Ok(ro);
+    }
+    let (_ub, usid) = current_user_sid()?;
+    let (_, ro_owner, ro_dacl, _g1) = query_owner_and_dacl(&ro)?;
+    verify_strict_owner(ro_owner, usid)?;
+    verify_safe_to_tighten(ro_dacl, usid)?;
+
+    let rw = win_fs::retry_sharing_with(
+        || {
+            win_fs::open_child_no_follow(
+                parent,
+                name,
+                WRITE_DAC | acc,
+                win_fs::SHARE_NO_DELETE,
+                oe,
+                dir_kind,
+            )
+        },
+        |_| {},
+    )?;
+    if win_fs::file_identity(&rw)?.stable_id()? != initial {
+        return Err(denied("directory changed before ACL update"));
+    }
+    let (_, rw_owner, rw_dacl, _g2) = query_owner_and_dacl(&rw)?;
+    verify_strict_owner(rw_owner, usid)?;
+    verify_safe_to_tighten(rw_dacl, usid)?;
+    apply_protected_dacl(&rw, sd.raw_descriptor())?;
+    verify_private_handle(&rw, true)?;
+    let final_ro = win_fs::open_child_no_follow(parent, name, acc, all, oe, dir_kind)?;
+    if win_fs::file_identity(&final_ro)?.stable_id()? != initial {
+        return Err(denied("directory changed after ACL update"));
+    }
+    verify_private_handle(&final_ro, true)?;
+    drop(rw);
+    Ok(final_ro)
+}
+
+/// Ensures `dir` exists as a non-reparse owner-only directory (`O:{sid}D:P(A;OICI;FA;;;{sid})`).
+///
+/// Walks existing ancestors without following reparse points, creates missing components with
+/// a protected owner-only DACL, and tightens an existing user-owned leaf directory whose DACL
+/// grants no untrusted write or permission rights.
+pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    let abs = resolve_walk_path(dir)?;
+    let (mut pinned, tail) = win_fs::walk_existing_prefix_pinned_no_follow(&abs)?;
+    let Some((leaf, intermediates)) = tail.split_last() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path has no leaf",
+        ));
+    };
+    for comp in intermediates {
+        let parent = pinned.last().ok_or_else(|| io::Error::other("no parent"))?;
+        pinned.push(create_private_child_dir(parent, comp, false)?);
+    }
+    let parent = pinned.last().ok_or_else(|| io::Error::other("no parent"))?;
+    let _leaf = create_private_child_dir(parent, leaf, true)?;
+    drop(pinned);
     Ok(())
 }
-/// Ensures `dir` exists as a non-reparse owner-only directory (`O:{sid}D:P(A;OICI;FA;;;{sid})`).
-pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    let (abs, mut opts) = (std::path::absolute(dir)?, OpenOptions::new());
-    opts.read(true)
-        .access_mode(0x0002_0080)
-        .custom_flags(0x0220_0000);
-    let (mut missing, mut cur) = (Vec::new(), abs.as_path());
-    loop {
-        match std::fs::symlink_metadata(cur) {
-            Ok(_) if missing.is_empty() => {
-                verify_ancestors_no_reparse(&abs)?;
-                return verify_private_handle(&opts.open(&abs)?, true);
-            }
-            Ok(meta) if is_regular_dir(&meta) => break,
-            Ok(_) => return Err(denied("ancestor is not a regular directory")),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                missing.push(cur.to_path_buf());
-                let Some(p) = cur.parent().filter(|p| !p.as_os_str().is_empty()) else {
-                    return Err(err);
+
+fn map_dir_as_denied(err: io::Error) -> io::Error {
+    if err.kind() == io::ErrorKind::IsADirectory {
+        denied("path is a directory")
+    } else {
+        err
+    }
+}
+
+fn open_private_existing(path: &Path, access: u32, share: u32) -> io::Result<File> {
+    let abs = resolve_walk_path(path)?;
+    let (parent, leaf) = win_fs::open_parent_and_leaf_no_follow(&abs)?;
+    let file = win_fs::retry_sharing_with(
+        || {
+            win_fs::open_child_no_follow(
+                parent.dir(),
+                &leaf,
+                access,
+                share,
+                win_fs::ChildDisposition::OpenExisting,
+                win_fs::ChildKind::Any,
+            )
+        },
+        |_| {},
+    )
+    .map_err(map_dir_as_denied)?;
+    verify_private_handle(&file, false)?;
+    drop(parent);
+    Ok(file)
+}
+
+/// Atomically creates a new file with an owner-only protected DACL (`O:{sid}D:P(A;;FA;;;{sid})`).
+pub fn create_private_file_new(path: &Path) -> io::Result<File> {
+    let abs = resolve_walk_path(path)?;
+    let (parent, leaf) = win_fs::open_parent_and_leaf_no_follow(&abs)?;
+    let sd = OwnerOnlySd::for_user_ace("A;;FA")?;
+    // SAFETY: `sd.raw_descriptor()` is a valid self-relative SD alive for the call.
+    let file = unsafe {
+        win_fs::open_child_no_follow_sd(
+            parent.dir(),
+            &leaf,
+            PRIVATE_CREATE_ACCESS | win_fs::DELETE,
+            0,
+            win_fs::ChildDisposition::CreateNew,
+            win_fs::ChildKind::File,
+            sd.raw_descriptor(),
+        )
+    }?;
+    if let Err(err) = verify_private_handle(&file, false) {
+        return Err(win_fs::delete_handle_on_error(&file, err));
+    }
+    drop(parent);
+    Ok(file)
+}
+
+/// Opens (or creates when `create` is true) a non-reparse owner-only file without delete sharing.
+pub fn open_private_file(path: &Path, create: bool) -> io::Result<File> {
+    let abs = resolve_walk_path(path)?;
+    let (parent, leaf) = win_fs::open_parent_and_leaf_no_follow(&abs)?;
+    if create {
+        let sd = OwnerOnlySd::for_user_ace("A;;FA")?;
+        // SAFETY: `sd.raw_descriptor()` is a valid self-relative SD alive for the call.
+        match unsafe {
+            win_fs::open_child_no_follow_sd(
+                parent.dir(),
+                &leaf,
+                PRIVATE_RW_ACCESS | win_fs::DELETE,
+                0,
+                win_fs::ChildDisposition::CreateNew,
+                win_fs::ChildKind::File,
+                sd.raw_descriptor(),
+            )
+        } {
+            Ok(created) => {
+                let initial = match win_fs::file_identity(&created)
+                    .and_then(|id| id.stable_id())
+                    .and_then(|id| verify_private_handle(&created, false).map(|()| id))
+                {
+                    Ok(id) => id,
+                    Err(err) => return Err(win_fs::delete_handle_on_error(&created, err)),
                 };
-                cur = p;
+                // SAFETY: `created` is a valid open handle (`0x0020_0000` = `FILE_FLAG_OPEN_REPARSE_POINT`).
+                let meta_raw = unsafe {
+                    ReOpenFile(
+                        created.as_raw_handle(),
+                        win_fs::FILE_READ_ATTRIBUTES | win_fs::SYNCHRONIZE,
+                        win_fs::SHARE_ALL,
+                        0x0020_0000,
+                    )
+                };
+                if meta_raw == ptr::without_provenance_mut(usize::MAX) || meta_raw.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: `ReOpenFile` succeeded and returned an owned handle.
+                let meta = unsafe { File::from_raw_handle(meta_raw) };
+                if win_fs::file_identity(&meta)?.stable_id()? != initial {
+                    return Err(denied("file id changed"));
+                }
+                drop(created);
+                let file = win_fs::retry_sharing_with(
+                    || {
+                        win_fs::open_child_no_follow(
+                            parent.dir(),
+                            &leaf,
+                            PRIVATE_RW_ACCESS,
+                            win_fs::SHARE_NO_DELETE,
+                            win_fs::ChildDisposition::OpenExisting,
+                            win_fs::ChildKind::Any,
+                        )
+                    },
+                    |_| {},
+                )
+                .map_err(map_dir_as_denied)?;
+                if win_fs::file_identity(&file)?.stable_id()? != initial {
+                    return Err(denied("file changed after creation"));
+                }
+                verify_private_handle(&file, false)?;
+                drop(meta);
+                drop(parent);
+                return Ok(file);
             }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::IsADirectory
+                ) => {}
             Err(err) => return Err(err),
         }
     }
-    verify_ancestors_no_reparse(cur)?;
-    let sa = OwnerOnlySd::for_user_ace("A;OICI;FA")?;
-    let attr = sa.sa();
-    for comp in missing.into_iter().rev() {
-        let wide = encode_wide_nul(comp.as_os_str())?;
-        // SAFETY: `wide` is NUL-terminated UTF-16 and `attr` stays valid for the call.
-        if unsafe { CreateDirectoryW(wide.as_ptr(), &raw const attr) } == 0 {
-            // SAFETY: Reads thread-local Win32 error (`ERROR_ALREADY_EXISTS` = 183).
-            let err = unsafe { GetLastError() };
-            if err != 183 {
-                return Err(os_err(err));
-            }
-        }
-        verify_private_handle(&opts.open(&comp)?, true)?;
-    }
-    Ok(())
-}
-fn open_raw(path: &Path, acc: u32, sh: u32, disp: u32, sd_on: bool, rm: bool) -> io::Result<File> {
-    let (wide, z) = (encode_wide_nul(path.as_os_str())?, ptr::null_mut());
-    let sd = sd_on
-        .then(|| OwnerOnlySd::for_user_ace("A;;FA"))
-        .transpose()?;
-    let sa_buf = sd.as_ref().map(OwnerOnlySd::sa);
-    let sa = sa_buf.as_ref().map_or(ptr::null(), |s| &raw const *s);
-    // SAFETY: `wide` is NUL-terminated UTF-16 (`OPEN_REPARSE_POINT | NORMAL` = 0x0020_0080).
-    let raw = unsafe { CreateFileW(wide.as_ptr(), acc, sh, sa, disp, 0x0020_0080, z) };
-    if raw == ptr::without_provenance_mut(usize::MAX) {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `CreateFileW` succeeded and returned an owned handle.
-    let file = unsafe { File::from_raw_handle(raw) };
-    if let Err(err) = verify_private_handle(&file, false) {
-        drop(file);
-        let _ = rm.then(|| std::fs::remove_file(path));
-        return Err(err);
-    }
+    let file = win_fs::retry_sharing_with(
+        || {
+            win_fs::open_child_no_follow(
+                parent.dir(),
+                &leaf,
+                PRIVATE_RW_ACCESS,
+                win_fs::SHARE_NO_DELETE,
+                win_fs::ChildDisposition::OpenExisting,
+                win_fs::ChildKind::Any,
+            )
+        },
+        |_| {},
+    )
+    .map_err(map_dir_as_denied)?;
+    verify_private_handle(&file, false)?;
+    drop(parent);
     Ok(file)
 }
-/// Atomically creates a new file with an owner-only protected DACL (`O:{sid}D:P(A;;FA;;;{sid})`).
-pub fn create_private_file_new(path: &Path) -> io::Result<File> {
-    open_raw(path, 0x4002_0080, 0, 1, true, true)
+
+/// Opens an existing non-reparse owner-only file for reading without following ancestor reparse
+/// points.
+pub fn open_private_read(path: &Path) -> io::Result<File> {
+    open_private_existing(
+        path,
+        win_fs::FILE_GENERIC_READ | win_fs::READ_CONTROL,
+        win_fs::SHARE_ALL,
+    )
 }
-/// Opens (or creates when `create` is true) a non-reparse owner-only file.
-pub fn open_private_file(path: &Path, create: bool) -> io::Result<File> {
-    let d = if create { 4 } else { 3 };
-    open_raw(path, 0xC002_0000, 7, d, create, false)
+
+/// Opens an existing non-reparse owner-only file for append-only writes without following
+/// ancestor reparse points or allowing delete sharing.
+pub fn open_private_append(path: &Path) -> io::Result<File> {
+    open_private_existing(path, PRIVATE_APPEND_ACCESS, win_fs::SHARE_NO_DELETE)
 }
 
 #[cfg(test)]
 mod tests {
-    use io::ErrorKind as K;
+    use std::fs::OpenOptions;
+    use std::io::{ErrorKind as K, Read as _, Write as _};
+    use std::os::windows::fs::OpenOptionsExt as _;
 
     use super::*;
 
@@ -372,6 +714,26 @@ mod tests {
         // SAFETY: `rh` is an open empty dir handle and `bp` holds `IO_REPARSE_TAG_MOUNT_POINT`.
         nz(unsafe { DeviceIoControl(rh, 0x0009_00A4, bp, len, z, 0, &raw mut ret, z) } != 0)
     }
+
+    fn create_dir_with_sddl(dir: &Path, sddl: &str) -> File {
+        let abs = resolve_walk_path(dir).unwrap();
+        let (parent, leaf) = win_fs::open_parent_and_leaf_no_follow(&abs).unwrap();
+        let sd = OwnerOnlySd::from_sddl(sddl).unwrap();
+        // SAFETY: `sd.raw_descriptor()` is a valid Win32 security descriptor alive for the call.
+        unsafe {
+            win_fs::open_child_no_follow_sd(
+                parent.dir(),
+                &leaf,
+                win_fs::DIR_READ_ACCESS | win_fs::DELETE,
+                win_fs::SHARE_ALL,
+                win_fs::ChildDisposition::CreateNew,
+                win_fs::ChildKind::Directory,
+                sd.raw_descriptor(),
+            )
+        }
+        .unwrap()
+    }
+
     #[test]
     fn owner_only_sd_and_private_dir_enforce_strict_owner_dacl() {
         let sid = current_user_sid_string().unwrap();
@@ -385,25 +747,51 @@ mod tests {
         let got = unsafe { decode_wide_nul(po) };
         assert_eq!(got, format!("O:{sid}D:P(A;;GA;;;{sid})"));
         let (me, pd) = (std::process::id(), K::PermissionDenied);
-        let base = std::env::temp_dir().join(format!("fleet-core-win-acl-{me}"));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
+        let base_dir = tempfile::tempdir().unwrap();
+        let base = base_dir.path();
         let nested = base.join("fresh-home").join("run");
         ensure_private_dir(&nested).unwrap();
         ensure_private_dir(&nested).unwrap();
-        let tok = create_private_file_new(&nested.join("token")).unwrap();
+        let tok_path = nested.join("token");
+        let mut tok = create_private_file_new(&tok_path).unwrap();
+        tok.write_all(b"tok").unwrap();
         verify_private_handle(&tok, false).unwrap();
-        let lk = open_private_file(&nested.join("fleetd.lock"), true).unwrap();
+        let lock_path = nested.join("fleetd.lock");
+        let lk = open_private_file(&lock_path, true).unwrap();
         lk.try_lock().unwrap();
+        // Held lock rejects rename and unlink while another private open can still probe it.
+        assert_eq!(
+            std::fs::rename(&lock_path, nested.join("moved.lock"))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(32)
+        );
+        assert_eq!(
+            std::fs::remove_file(&lock_path).unwrap_err().raw_os_error(),
+            Some(32)
+        );
+        let probe = open_private_file(&lock_path, false).unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(probe);
         let hl = nested.join("token.hl");
-        std::fs::hard_link(nested.join("token"), &hl).unwrap();
+        std::fs::hard_link(&tok_path, &hl).unwrap();
         drop((tok, lk));
         let lk_err = |p: &Path, c| open_private_file(p, c).unwrap_err().kind();
         let sp_err = |pid, exp| verify_server_pid_and_sid(pid, exp).unwrap_err().kind();
         let (ab, mp) = (K::ConnectionAborted, |e| map_server_sid_err(&e).kind());
         let (no, nx) = (nested.join("no"), me.wrapping_add(4));
         assert_eq!((lk_err(&hl, false), lk_err(&no, false)), (pd, K::NotFound));
+        assert_eq!(open_private_read(&hl).unwrap_err().kind(), pd);
+        assert_eq!(open_private_append(&hl).unwrap_err().kind(), pd);
         std::fs::remove_file(&hl).unwrap();
+        let mut rd = open_private_read(&tok_path).unwrap();
+        let mut buf = Vec::new();
+        rd.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"tok");
+        drop(rd);
         assert_eq!(
             (sp_err(0x7fff_fff0, None), sp_err(me, Some(0))),
             (ab, K::InvalidData)
@@ -414,6 +802,8 @@ mod tests {
         let bad_lk = base.join("unsafe.lock");
         std::fs::write(&bad_lk, b"").unwrap();
         assert_eq!((lk_err(&bad_lk, true), lk_err(&bad_lk, false)), (pd, pd));
+        assert_eq!(open_private_read(&bad_lk).unwrap_err().kind(), pd);
+        assert_eq!(open_private_append(&bad_lk).unwrap_err().kind(), pd);
         if Path::new("../../target").is_dir() {
             let rr = Path::new("../../target").join(format!("fleet-acl-{me}"));
             let _ = std::fs::remove_dir_all(&rr);
@@ -427,26 +817,79 @@ mod tests {
         let (target, junc, inh) = (base.join("jt"), base.join("junc"), base.join("inh"));
         std::fs::create_dir_all(target.join("sub")).unwrap();
         ensure_private_dir(&target.join("priv")).unwrap();
+        drop(create_private_file_new(&target.join("priv").join("f")).unwrap());
         create_junction(&junc, &target).unwrap();
         for s in ["", "c", r"sub\c", "priv"] {
             deny(&junc.join(s));
         }
+        let jfile = junc.join("priv").join("f");
         assert_eq!(lk_err(&junc, false), pd);
+        assert_eq!(lk_err(&jfile, false), pd);
+        assert_eq!(lk_err(&jfile, true), pd);
+        assert_eq!(open_private_read(&jfile).unwrap_err().kind(), pd);
+        assert_eq!(open_private_append(&jfile).unwrap_err().kind(), pd);
+        assert_eq!(
+            create_private_file_new(&junc.join("priv").join("new"))
+                .unwrap_err()
+                .kind(),
+            pd
+        );
         let _ = std::fs::remove_dir(&junc);
+
+        // Plain user-created directory is tightened to a protected owner-only DACL.
         std::fs::create_dir(&inh).unwrap();
-        deny(&inh);
+        assert_eq!(
+            verify_private_handle(&win_fs::open_dir_walk_no_follow(&inh).unwrap(), true)
+                .unwrap_err()
+                .kind(),
+            pd
+        );
+        ensure_private_dir(&inh).unwrap();
+        verify_private_handle(&win_fs::open_dir_walk_no_follow(&inh).unwrap(), true).unwrap();
+
+        // Strict handle check rejects deny, no-propagate, and admin ACEs.
         for (nm, ac) in [
             ("deny", format!("(D;;FR;;;WD)(A;OICI;FA;;;{sid})")),
             ("np", format!("(A;OICINP;FA;;;{sid})")),
             ("ba", format!("(A;OICI;FA;;;{sid})(A;OICI;FA;;;BA)")),
         ] {
+            let dir_h = create_dir_with_sddl(&base.join(nm), &format!("O:{sid}D:P{ac}"));
+            assert_eq!(verify_private_handle(&dir_h, true).unwrap_err().kind(), pd);
+        }
+
+        // Directories with untrusted write/permission ACEs or a null DACL are refused.
+        for (nm, sddl) in [
+            (
+                "wd_write",
+                format!("O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FW;;;WD)"),
+            ),
+            (
+                "bu_write",
+                format!("O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FW;;;BU)"),
+            ),
+            (
+                "wd_wdac",
+                format!("O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;WD;;;WD)"),
+            ),
+            ("null_dacl", format!("O:{sid}D:NO_ACCESS_CONTROL")),
+        ] {
             let dir = base.join(nm);
-            let bad = OwnerOnlySd::from_sddl(&format!("O:{sid}D:P{ac}")).unwrap();
-            let (wide, sa) = (encode_wide_nul(dir.as_os_str()).unwrap(), bad.sa());
-            // SAFETY: `wide` is NUL-terminated UTF-16 and `sa` stays valid for the call.
-            assert_ne!(unsafe { CreateDirectoryW(wide.as_ptr(), &raw const sa) }, 0);
+            let dir_h = create_dir_with_sddl(&dir, &sddl);
+            drop(dir_h);
             deny(&dir);
         }
-        let _ = std::fs::remove_dir_all(&base);
+
+        // Append-only handle writes at offset 0 after external truncation with zero NULs.
+        let app_path = nested.join("append.log");
+        drop(open_private_file(&app_path, true).unwrap());
+        let mut app = open_private_append(&app_path).unwrap();
+        app.write_all(b"before\n").unwrap();
+        open_private_file(&app_path, false)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        app.write_all(b"after\n").unwrap();
+        drop(app);
+        assert_eq!(std::fs::read(&app_path).unwrap(), b"after\n");
     }
 }
