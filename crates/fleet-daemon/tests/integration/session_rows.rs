@@ -107,6 +107,7 @@ async fn rows_follow_turns_and_hidden_tabs_without_session_events() {
                 &RequestCtx::internal(),
                 CreateSession {
                     labels: fleet_core::session_labels::SessionLabels::default(),
+                    select: None,
                     harness: HarnessRef::new(HarnessKind::Fake),
                     worktree: None,
                     cwd: Some(cwd.path().to_owned()),

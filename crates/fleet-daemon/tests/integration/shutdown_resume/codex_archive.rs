@@ -538,6 +538,7 @@ async fn create(rig: &Rig) -> Session {
 async fn create_in(rig: &Rig, permission_mode: Option<PermissionMode>) -> Session {
     let req = CreateSession {
         labels: fleet_core::session_labels::SessionLabels::default(),
+        select: None,
         harness: HarnessRef {
             kind: HarnessKind::Codex,
             agent: None,

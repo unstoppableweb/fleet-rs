@@ -273,6 +273,8 @@ pub struct AcpAgentConfig {
     #[cfg(any(test, feature = "test-support"))]
     test_request_window: Option<(usize, usize)>,
     #[cfg(feature = "test-support")]
+    pub select_deadline: Option<tokio::time::Instant>,
+    #[cfg(feature = "test-support")]
     pub mode_report_gate: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(feature = "test-support")]
     pub config_values_gate: Option<Arc<dyn Fn(bool) + Send + Sync>>,
@@ -384,6 +386,8 @@ impl AcpAgentConfig {
             peer_request_window_configured: false,
             #[cfg(any(test, feature = "test-support"))]
             test_request_window: None,
+            #[cfg(feature = "test-support")]
+            select_deadline: None,
             #[cfg(feature = "test-support")]
             mode_report_gate: None,
             #[cfg(feature = "test-support")]

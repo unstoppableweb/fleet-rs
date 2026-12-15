@@ -213,6 +213,13 @@ Read-only (safe to call freely):
   Each option lists its choices and can include a default.
   Fleet omits `select_options` when the list is empty.
   Fleet can omit learned route rows or select options near the wire frame limit.
+  For one extra ACP option, pass `select: {id, value}` to `fleet_session_create`.
+  MCP does not take select together with an initial prompt.
+  Use the exact option ID and value ID from the selected route, not the names.
+  If the list is empty, create a session on that route without `select` first.
+  Agents with a model guard do not accept this choice.
+  Fleet checks the value before the first prompt. After resume, Fleet cannot promise the value.
+  To change or clear the choice, create a new session.
   The built-in Antigravity preset reports `reasoning_effort: true` before Fleet learns
   the model levels. The model rows list levels only after Fleet learns them.
   Call it before choosing `model` / `effort`. Note: by default fleet-run Claude agents

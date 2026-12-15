@@ -155,6 +155,8 @@ pub enum ClientError {
         "this daemon cannot limit a force to the tasks you name; restart fleetd after upgrading"
     )]
     NamedForceUnsupported,
+    #[error("This daemon cannot set an ACP select option. Upgrade and restart fleetd.")]
+    SelectUnsupported,
     /// The daemon answered with a response variant the method never returns.
     #[error("unexpected response to `{method}`: {got}")]
     UnexpectedResponse {

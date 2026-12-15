@@ -173,6 +173,12 @@ project   a repository fleet knows (it keeps its own bare mirror)
   Each option lists its choices and can include a default.
   Fleet omits `select_options` when the list is empty.
   Fleet can omit learned route rows or select options near the wire frame limit.
+  Use `fleet session new --select ID=VALUE` for one extra ACP option.
+  Use the exact option ID and value ID from the selected route, not the names.
+  If the list is empty, open a session on that route without `--select` first.
+  Agents with a model guard do not accept this choice.
+  Fleet checks the value before the first prompt. After resume, Fleet cannot promise the value.
+  To change or clear the choice, create a new session.
   **Native Antigravity terms.** Section 6 of Google's
   [Antigravity terms](https://antigravity.google/terms) permits running
   unmodified `agy` through ACP. `agy` signs in directly; Fleet never handles

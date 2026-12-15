@@ -7901,6 +7901,20 @@ A process-free daemon config test checks that omitting `telemetry` adds
   below).
   The preset enables both prompt switches above. Each active session uses
   its own process. An idle process can be reused when its route is clear.
+- **Extra ACP select option.** All three create requests accept one optional
+  `select: {id, value}`. Old clients omit it. Old daemons ignore it. The client
+  refuses the entire request if it includes `select` and the daemon does not
+  advertise `session.select`. The daemon requires an exact match in the agent
+  and endpoint catalog. An unknown or empty catalog does not permit a choice.
+  Fleet refuses the choice if the agent requires a model guard.
+  Fleet stores the request in the session row. A fork does not copy the extra
+  select choice. A handoff clears it.
+  A select open admits peer work before Fleet sets the permission mode.
+  At creation, Fleet checks the offer again after it sets the permission
+  mode, primary model and effort. Then it sets the extra option.
+  The set reply must show that ID once, as a select with the requested
+  current value. Otherwise the open fails. Fleet does not set the option
+  on resume or load. After resume, Fleet cannot promise the value.
 - **Resume and model guard (phase 03).** A resume or load resets `agy` to
   its default model and effort (`gemini-4-neon`, `high`). The preset sets
   `AcpAgentConfig::require_model` on both the native and CLIProxyAPI-routed

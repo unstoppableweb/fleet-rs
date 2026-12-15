@@ -645,6 +645,7 @@ impl Env {
         }
         let mut target = row.clone();
         target.harness = harness;
+        target.select = None;
         target.model.clone_from(&pending.model);
         target
             .reasoning_effort

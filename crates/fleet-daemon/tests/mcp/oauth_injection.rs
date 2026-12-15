@@ -434,6 +434,7 @@ impl Rig {
                 &RequestCtx::internal(),
                 CreateSession {
                     labels: fleet_core::session_labels::SessionLabels::default(),
+                    select: None,
                     speed: None,
                     mcp_servers: Some(vec![name.as_str().into()]),
                     harness: HarnessRef {

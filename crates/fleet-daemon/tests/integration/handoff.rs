@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use AcpFixtureResume::{Expire, Guarded, Resume, ResumeWithFork};
 use async_trait::async_trait;
 use fleet_core::event::{ContentBlock, EventKind, Item, ItemBody, Role, TurnInput};
 use fleet_core::handoff::{HandoffFailure, TransitionOutcome};
@@ -40,6 +41,8 @@ use parking_lot::Mutex;
 use tempfile::TempDir;
 
 const WAIT: Duration = Duration::from_secs(20);
+const SELECT_ERROR: &str = "The agent did not confirm the select choice. Set the choice again.";
+const ROUTE_ERROR: &str = "This route does not offer the requested select choice.";
 
 #[tokio::test]
 async fn hidden_interrupted_handoff_keeps_reopen_tab_guidance() {
@@ -343,6 +346,8 @@ struct Rig {
 #[derive(Clone, Copy)]
 enum AcpFixtureResume {
     Resume,
+    Guarded,
+    Expire,
     ResumeWithFork,
     Steer,
     LoadOnly,
@@ -377,6 +382,16 @@ async fn open_acp_lifecycle_kernel(
     use fleet_harness_acp::{AcpAgentConfig, AcpDriver, AcpDriverConfig, KnownAgentCaps};
 
     let script = r#"
+        model=fast; effort=low; other=large
+        if [ -f "$2/select" ]; then scenario=$(cat "$2/select"); fi
+        case "$scenario" in notified) model=slow ;; cold|learned|guard) printf N >> "$2/order" ;; esac
+        options() {
+            [ -n "$scenario" ] && [ ! -f "$2/resume-was-sent" ] || return 0
+            if [ "$effort" = high ] && [ "$scenario" = gone ]; then printf ',"configOptions":[]'; return; fi
+            if [ "$scenario" = notified ]; then printf ',"modes":{"currentModeId":"plan","availableModes":[{"id":"plan","name":"Plan"},{"id":"ask","name":"Ask"}]}'; fi
+            if [ "$scenario" = dup ] && [ "$effort" = high ]; then extra='{"id":"other","type":"select","name":"Copy","currentValue":"a","options":[{"value":"a","name":"A"}]},'; fi
+            printf ',"configOptions":[%s{"id":"model","name":"Model","type":"select","category":"model","currentValue":"%s","options":[{"value":"fast","name":"Fast"}]},{"id":"effort","name":"Effort","type":"select","category":"thought_level","currentValue":"%s","options":[{"value":"high","name":"High"}]},{"id":"other","name":"Other","type":"select","category":"model","currentValue":"%s","options":[{"value":"tiny","name":"Tiny"}]}]' "$extra" "$model" "$effort" "$other"
+        }
         while IFS= read -r line; do
             id=$(printf '%s\n' "$line" | /usr/bin/sed -En 's/.*"id":[ ]*([0-9]+|"[^"]+").*/\1/p')
             case "$line" in
@@ -384,13 +399,22 @@ async fn open_acp_lifecycle_kernel(
                     printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":%s}}\n' "$id" "$1" ;;
                 *'"session/new"'*)
                     while [ -f "$2/block-new" ] && [ ! -f "$2/release-new" ]; do /bin/sleep 0.01; done
-                    printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"synthetic-acp-%s"}}\n' "$id" "$$" ;;
+                    printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"synthetic-acp-%s"%s}}\n' "$id" "$$" "$(options "$@")" ;;
+                *'"session/set_mode"'*) printf M >> "$2/order"
+                    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"synthetic-acp-%s","update":{"sessionUpdate":"config_option_update","configOptions":[]}}}\n{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$$" "$id" ;;
+                *'"session/set_config_option"'*)
+                    case "$line" in
+                        *'"configId":"model"'*'"value":"fast"'*) model=fast; printf B >> "$2/order" ;;
+                        *'"configId":"effort"'*'"value":"high"'*) effort=high; printf E >> "$2/order" ;;
+                        *'"configId":"other"'*'"value":"tiny"'*) [ "$scenario" = mismatch ] || other=tiny; printf S >> "$2/order" ;;
+                    esac
+                    printf '{"jsonrpc":"2.0","id":%s,"result":{"_meta":{}%s}}\n' "$id" "$(options "$@")" ;;
                 *'"session/resume"'*)
                     : > "$2/resume-was-sent"
                     if [ -f "$2/refuse-restore" ]; then
                         printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"synthetic provider detail"}}\n' "$id"
                     else
-                        printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+                        printf '{"jsonrpc":"2.0","id":%s,"result":{"_meta":{}%s}}\n' "$id" "$(options "$@")"
                     fi ;;
                 *'"session/fork"'*)
                     : > "$2/fork-was-sent"
@@ -414,6 +438,7 @@ async fn open_acp_lifecycle_kernel(
                         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","_meta":{"fleet":{"steerAccepted":true}}}}\n' "$id"
                     fi ;;
                 *'"session/prompt"'*)
+                    if [ -f "$2/select" ]; then printf P >> "$2/order"; fi
                     printf '%s\n' "$line" >> "$2/prompt-requests"
                     : > "$2/prompt-was-sent"
                     while [ -f "$2/block-prompt" ] && [ ! -f "$2/release-prompt" ]; do /bin/sleep 0.01; done
@@ -423,7 +448,7 @@ async fn open_acp_lifecycle_kernel(
     "#;
     let caps = match resume {
         AcpFixtureResume::Resume => r#"{"sessionCapabilities":{"resume":{},"close":{}}}"#,
-        AcpFixtureResume::ResumeWithFork => {
+        ResumeWithFork | Guarded | Expire => {
             r#"{"sessionCapabilities":{"resume":{},"close":{},"fork":{}}}"#
         }
         AcpFixtureResume::Steer => {
@@ -443,8 +468,11 @@ async fn open_acp_lifecycle_kernel(
             caps,
             cwd.to_str().unwrap(),
         ])
+        .endpoint_mapping(fleet_harness_acp::EndpointEnvMapping::Claude)
         .known(known);
     agent.steer_input_gate = Arc::clone(&log.steer_input_gate);
+    agent.require_model = matches!(resume, Guarded);
+    agent.select_deadline = matches!(resume, Expire).then(tokio::time::Instant::now);
     agent.compact_by_command = matches!(resume, AcpFixtureResume::Steer);
     let mut config = AcpDriverConfig::new().agent(agent);
     config.supervisor = Some(supervisor.clone());
@@ -470,6 +498,85 @@ async fn open_acp_lifecycle_kernel(
     )
     .await
     .unwrap()
+}
+
+async fn select_case(mode: AcpFixtureResume, case: &str, order: &str, error: &str) {
+    let rig = acp_lifecycle_rig(mode).await;
+    std::fs::write(rig.cwd.path().join("select"), case).unwrap();
+    let mut req = create_req(rig.cwd.path());
+    req.harness = acp_fixture_harness();
+    let sessions = &rig.kernel.sessions;
+    let ctx = RequestCtx::internal();
+    req.model = (case == "notified").then(|| "fast".into());
+    if case != "cold" {
+        sessions.create(&ctx, req.clone()).await.unwrap();
+    }
+    req.model = None;
+    sessions.force_reopen(case == "missing");
+    req.reasoning_effort = matches!(case, "prompt" | "gone" | "dup").then(|| "high".into());
+    req.initial_prompt = (case != "resume").then(|| TurnInput::text("hello"));
+    let value = if case == "learned" { "Tiny" } else { "tiny" };
+    req.select = serde_json::from_value(serde_json::json!({"id":"other","value":value})).unwrap();
+    let result = sessions.create(&ctx, req).await;
+    if let Ok(row) = &result {
+        rig.wait(row.id, case, |row| !row.state.is_busy()).await;
+        if case == "fork" {
+            rig.wait(row.id, case, |row| row.last_turn.is_some()).await;
+            sessions.park(row.id).await.unwrap();
+            let child = sessions.fork(&ctx, row.id).await;
+            assert!(child.is_ok_and(|child| child.select.is_none()));
+            for want in [Some(row.select.as_deref().unwrap()), None] {
+                rig.claude_fails.store(want.is_some(), Ordering::Relaxed);
+                rig.queue(row.id, CLAUDE, None, false).await.unwrap();
+                assert_eq!(rig.turn(row.id, "go").await.is_err(), want.is_some());
+                assert_eq!(rig.get(row.id).await.select.as_deref(), want);
+            }
+        }
+        if case == "resume" {
+            let scope = fleet_protocol::StopScope::Session;
+            sessions.park(row.id).await.unwrap();
+            let id = fleet_core::EndpointId::new();
+            let profile = serde_json::from_value(serde_json::json!({"id":id,"api":"anthropic","name":"test","base_url":"http://127.0.0.1:9","via":"direct"})).unwrap();
+            rig.kernel.deps.endpoints.put(profile).await.unwrap();
+            assert!(sessions.update_endpoint(row.id, Some(id)).await.is_ok());
+            assert_eq!(rig.get(row.id).await.endpoint, Some(id));
+            assert!(sessions.resume(&ctx, row.id, scope).await.is_ok());
+        }
+    }
+    rig.kernel.shutdown().await;
+    let sent = std::fs::read_to_string(rig.cwd.path().join("order")).unwrap_or_default();
+    assert_eq!(sent, order);
+    assert!(case != "missing" || rig.cwd.path().join("resume-was-sent").exists());
+    let failed = result.err().map(|err| (err.message, err.not_sent));
+    assert_eq!(failed, (!error.is_empty()).then(|| (error.into(), true)));
+}
+
+#[tokio::test]
+async fn acp_select_route_mismatch() {
+    select_case(Resume, "cold", "", ROUTE_ERROR).await;
+    select_case(Resume, "learned", "N", ROUTE_ERROR).await;
+}
+
+#[tokio::test]
+async fn acp_select_initial_prompt() {
+    select_case(Resume, "prompt", "ESP", "").await;
+    select_case(Resume, "gone", "E", SELECT_ERROR).await;
+    select_case(Resume, "notified", "MBM", SELECT_ERROR).await;
+    select_case(Resume, "dup", "E", SELECT_ERROR).await;
+}
+
+#[tokio::test]
+async fn acp_select_reply_mismatch() {
+    select_case(Guarded, "guard", "N", ROUTE_ERROR).await;
+    select_case(Expire, "expire", "", "finish ACP provisional handoff").await;
+    select_case(Resume, "mismatch", "S", SELECT_ERROR).await;
+}
+
+#[tokio::test]
+async fn acp_select_resume() {
+    select_case(Resume, "resume", "S", "").await;
+    select_case(ResumeWithFork, "fork", "SP", "").await;
+    select_case(Resume, "missing", "SP", "").await;
 }
 
 fn acp_fixture_harness() -> HarnessRef {
@@ -2175,6 +2282,7 @@ async fn open_kernel(
 fn create_req(cwd: &Path) -> CreateSession {
     CreateSession {
         labels: fleet_core::session_labels::SessionLabels::default(),
+        select: None,
         speed: None,
         mcp_servers: None,
         harness: FAKE,
