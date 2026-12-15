@@ -526,7 +526,7 @@ fn valid_proxy_mapping(mapping: &EndpointEnvMapping, windows: bool, env_key: Opt
             };
             [bearer, api_key].into_iter().flatten().all(|name| {
                 valid(name) && url != name.as_str() && (!windows || !url.eq_ignore_ascii_case(name))
-            }) && env_key.is_none_or(valid)
+            }) && env_key.is_none_or(|key| key == "PATH" || valid(key))
         }
         _ => true,
     }

@@ -1108,6 +1108,9 @@ mod tests {
     #[test]
     fn custom_agent_rejects_invalid_launch_settings() {
         assert!(parse(CUSTOM).is_ok(), "valid launch settings parse");
+        let path = parse(&format!("{CUSTOM}env={{PATH='sample'}}"));
+        let keeps_path = path.is_ok_and(|cfg| cfg.acp.custom[0].env["PATH"] == "sample");
+        assert!(keeps_path, "literal PATH");
         let mut mismatches = Vec::new();
         for (field, value, reason) in [
             ("'full_access'", "", "permission_modes"),
@@ -1123,7 +1126,6 @@ mod tests {
             ("}\n", "}\nenv={FLEET_HOME='sample'}", "literal env"),
             ("}\n", "}\nenv={FlEeT_HoMe='sample'}", "literal env"),
             ("}\n", "}\nenv={' FLEET_HOME '='sample'}", "literal env"),
-            ("}\n", "}\nenv={PATH='sample'}", "literal env"),
             ("}\n", "}\nenv={ROUTE_TOKEN='sample'}", "literal env"),
         ] {
             let result = parse(&CUSTOM.replace(field, value));
