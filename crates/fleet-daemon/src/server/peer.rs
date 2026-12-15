@@ -142,9 +142,9 @@ pub(crate) struct Sessions {
     /// shell job) whose leader still lives: agents of those daemons may have
     /// outlived them there, so their members are Uncertain.
     pub(crate) shared_before: Vec<u32>,
-    /// The record of those sessions exists but could not be read: which
-    /// terminals they were is unknown, so no peer outside fleetd's tree and
-    /// session passes for the person until it is repaired.
+    /// True if the record is unreadable, is damaged, or contains an
+    /// `unknown leader` line. Also true if the marker exists or fleetd
+    /// cannot check for it.
     pub(crate) shared_unknown: bool,
     #[cfg(windows)]
     pub(crate) me_start: u64,
@@ -160,16 +160,14 @@ pub(crate) struct Sessions {
 /// one `<sid> <leader start time>` per line.
 const SHARED_SESSION_FILE: &str = "shared-session";
 
-/// Works out [`Sessions`] at start, failing closed: every recorded terminal
-/// session whose leader may still be the recorded process stays Uncertain,
-/// and the session this daemon shares (if it does) is added for the next one.
-/// An entry is dropped only when its leader is provably gone or replaced; a
-/// line that cannot be parsed is kept as it is, and a record that cannot be
-/// read is left alone and makes every would-be person Uncertain
-/// ([`Sessions::shared_unknown`]) rather than counting as empty. The record
-/// is bounded by the terminals still open, since every start drops the
-/// entries whose leader is proven gone ([`shared_record_stays`]); an
-/// unreadable state keeps an entry.
+/// Loads [`Sessions`] at start. It keeps entries until [`shared_record_stays`]
+/// proves that a leader has exited or that its PID identifies a different
+/// process. It keeps lines it cannot parse and leaves an unreadable record
+/// intact. On Unix, fleetd records the session it shares. It adds
+/// `unknown leader` when the leader start time is unavailable. If it cannot
+/// read the record for a shared session, it writes the marker.
+/// Either form keeps [`Sessions::shared_unknown`] set across starts. A peer
+/// that qualifies as Outside becomes Uncertain.
 pub(crate) fn sessions_at_start(
     run_dir: &std::path::Path,
     #[cfg(unix)] daemon: DaemonSession,

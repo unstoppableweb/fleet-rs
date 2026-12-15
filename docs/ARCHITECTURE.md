@@ -3132,9 +3132,10 @@ that harness is gone or at its usage limit and costs no model call.
       or remove either file only after you confirm that no process from
       an earlier shared session is running.
       A shared daemon stops startup when the record write fails.
-      An older fleetd does not read the marker. Before you start it,
-      repair the record to include each earlier shared session with live
-      processes, or remove the marker if no such process is running.
+      Before you start an older fleetd, copy the `unknown leader` line
+      from the marker into the record if the marker exists. Keep the
+      existing entries. An older fleetd keeps lines it cannot parse and
+      treats the record as damaged. This keeps the restriction in effect.
     - **Outside:** the walk reached init, the peer's session leader is alive,
       and the peer's start time did not change during the walk.
     - **Uncertain:** anything else. A failed lookup, a peer that exited, a
@@ -3187,7 +3188,10 @@ that harness is gone or at its usage limit and costs no model call.
       what the daemon takes this connection for;
     - `shared_sessions {leads_own_session, recorded, unknown}`: whether fleetd
       leads its own Unix session, how many terminal sessions it keeps
-      unverified, and whether that record is damaged.
+      unverified, and whether the shared-session state is unknown.
+      `unknown` is true if the record is unreadable or damaged, if it
+      contains an `unknown leader` line, or if the marker exists.
+      It is also true if fleetd cannot check for the marker.
 
     `fleet status` prints both, so the person can see why they would be
     refused before anything is. The harness process is bound to its session
