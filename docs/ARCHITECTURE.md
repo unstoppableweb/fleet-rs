@@ -4163,9 +4163,10 @@ that harness is gone or at its usage limit and costs no model call.
   `1` (`ERROR_INVALID_FUNCTION`), `50` (`ERROR_NOT_SUPPORTED`), or `87`
   (`ERROR_INVALID_PARAMETER`) on filesystem or filter drivers (such as SMB or
   non-NTFS volumes) that do not implement `FileNormalizedNameInfo`;
-  `FileNameInfo` returns the opened name spelling (which can be an 8.3 alias)
-  and is validated as a single path component inside `src_parent`. On
-  incomplete move rollback, the entry stays at
+  `FileNameInfo` returns the opened name spelling (which can be an 8.3 alias);
+  `handle_leaf_name` checks single-component syntax (non-empty, not `.` or
+  `..`, and no NUL, `/`, or `:`), and rollback renames `src` handle-relative
+  to `src_parent`. On incomplete move rollback, the entry stays at
   `.fleet-move-*`, the destination name, or its original name with the
   owner-read descriptor; the error reports the leaf name and `StableFileId`
   when available, or `id=unavailable` when identity lookup fails or has not

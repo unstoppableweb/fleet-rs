@@ -4097,25 +4097,47 @@ mod tests {
                 && !pdir.join("stg_swp.bin").exists()
                 && rd("swap_after.bin") == b"swapped"
         );
-        // Target handle stays open through post-restore verification and closes before rename.
+        // Target handle stays open through post-restore verification and closes before rename;
+        // marking delete-pending before the recheck fails closed at recheck with OS error 5.
+        let mark_del_pending = |name: &OsStr| -> io::Result<()> {
+            let del_h = open_child_no_follow(
+                &dh,
+                name,
+                DELETE | SYNCHRONIZE,
+                SHARE_ALL,
+                oe,
+                ChildKind::File,
+            )?;
+            let pb = std::ptr::from_ref(&1u8).cast();
+            // SAFETY: `del_h` has `DELETE`; `pb` is a 1-byte `FILE_DISPOSITION_INFO`.
+            let del_ok =
+                unsafe { wfs::SetFileInformationByHandle(del_h.as_raw_handle(), 4, pb, 1) };
+            assert_ne!(del_ok, 0);
+            drop(del_h);
+            Ok(())
+        };
+        wr_d("pin_del.bin", b"orig-del").unwrap();
+        let pin_del_e = mk_s("stg_pin_del.bin", b"new-del")
+            .publish_into_with(
+                &dh,
+                os("pin_del.bin"),
+                true,
+                || mark_del_pending(os("pin_del.bin")),
+                ok2,
+            )
+            .unwrap_err();
+        assert!(
+            pin_del_e.kind() == K::PermissionDenied
+                && pin_del_e.to_string().contains("recheck existing target")
+                && src_os(&pin_del_e) == Some(5)
+                && !pdir.join("stg_pin_del.bin").exists()
+                && !dst_p.join("pin_del.bin").exists()
+        );
         wr_d("pin_keep.bin", b"orig-pin").unwrap();
         let mut saw_pin_pending = false;
         mk_s("stg_pin.bin", b"new-pin")
             .publish_into_with(&dh, os("pin_keep.bin"), true, ok, |_, _| {
-                let del_h = open_child_no_follow(
-                    &dh,
-                    os("pin_keep.bin"),
-                    DELETE | SYNCHRONIZE,
-                    SHARE_ALL,
-                    oe,
-                    ChildKind::File,
-                )?;
-                let pb = std::ptr::from_ref(&1u8).cast();
-                // SAFETY: `del_h` has `DELETE`; `pb` is a 1-byte `FILE_DISPOSITION_INFO`.
-                let del_ok =
-                    unsafe { wfs::SetFileInformationByHandle(del_h.as_raw_handle(), 4, pb, 1) };
-                assert_ne!(del_ok, 0);
-                drop(del_h);
+                mark_del_pending(os("pin_keep.bin"))?;
                 assert_eq!(
                     open_child_attrs_allow_reparse(&dh, os("pin_keep.bin"))
                         .unwrap_err()
