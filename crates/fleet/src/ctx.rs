@@ -90,17 +90,14 @@ impl Ctx {
         );
         #[cfg_attr(
             not(windows),
-            expect(clippy::never_loop, reason = "Windows retries stale discovery")
+            expect(clippy::never_loop, reason = "Windows retries outdated discovery")
         )]
         loop {
             match Client::connect_with(&self.paths, &Self::options()).await {
                 Ok(client) => return Ok(Some(client)),
                 Err(ClientError::NotRunning(_)) => return Ok(None),
                 #[cfg(windows)]
-                Err(ClientError::Io { source, .. })
-                    if source.kind() == std::io::ErrorKind::ConnectionAborted
-                        && tokio::time::Instant::now() < dl =>
-                {
+                Err(error) if error.is_outdated_discovery() && tokio::time::Instant::now() < dl => {
                     tokio::time::sleep(delay).await;
                     delay = (delay * 2).min(std::time::Duration::from_millis(100));
                 }

@@ -234,7 +234,7 @@ mod tests {
         });
         let mut cli = ClientOptions::new().open(&pipe).unwrap();
         let z_err = verify_pipe_server_same_user(cli.as_handle(), Some(0)).unwrap_err();
-        assert_eq!(z_err.kind(), K::InvalidData);
+        assert_eq!(z_err.kind(), K::PermissionDenied);
         cli.write_all(b"ping").await.unwrap();
         let mut resp = [0u8; 4];
         cli.read_exact(&mut resp).await.unwrap();

@@ -314,6 +314,77 @@ fn reap(mut child: Child) {
         });
 }
 
+/// Allows at most one retry after `Rejected(Unauthorized)` during startup wait loops
+/// for a concurrent token file replacement, then fails fast on persistent rejections.
+const MAX_UNAUTHORIZED_RETRIES: u8 = 1;
+
+fn should_retry_connect(error: &ClientError, unauthorized_retries: &mut u8) -> bool {
+    if error.is_retryable_connect() {
+        return true;
+    }
+    if matches!(
+        error,
+        ClientError::Rejected(fleet_protocol::GoodbyeReason::Unauthorized)
+    ) && *unauthorized_retries < MAX_UNAUTHORIZED_RETRIES
+    {
+        *unauthorized_retries += 1;
+        return true;
+    }
+    false
+}
+
+fn poll_child_exit(
+    paths: &Paths,
+    child: &mut Child,
+    exited: &mut Option<(ExitStatus, Instant)>,
+    other_daemon_holds_lock: &mut bool,
+) -> Result<()> {
+    if exited.is_none()
+        && let Ok(Some(status)) = child.try_wait()
+    {
+        // After AlreadyRunning, wait while another daemon holds the lock,
+        // including during a long pre-migration backup.
+        *other_daemon_holds_lock = paths.daemon_is_locked()?
+            || read_tail(&stderr_path(paths)).contains("another fleetd is already running");
+        *exited = Some((status, Instant::now()));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpawnedPidCheck {
+    Accept,
+    WaitingForChildExit,
+}
+
+#[cfg(windows)]
+fn check_spawned_server_pid(
+    paths: &Paths,
+    client_pid: u32,
+    child: &mut Option<Child>,
+    exited: &mut Option<(ExitStatus, Instant)>,
+    other_daemon_holds_lock: &mut bool,
+) -> Result<SpawnedPidCheck> {
+    let Some(spawned) = child.as_mut() else {
+        return Ok(SpawnedPidCheck::Accept);
+    };
+    let spawned_pid = spawned.id();
+    if client_pid == spawned_pid {
+        return Ok(SpawnedPidCheck::Accept);
+    }
+    poll_child_exit(paths, spawned, exited, other_daemon_holds_lock)?;
+    if *other_daemon_holds_lock {
+        return Ok(SpawnedPidCheck::Accept);
+    }
+    if exited.is_none() && paths.daemon_is_locked()? {
+        return Ok(SpawnedPidCheck::WaitingForChildExit);
+    }
+    Err(ClientError::ServerIdentity(format!(
+        "connected daemon pid {client_pid} does not match spawned fleetd pid {spawned_pid}"
+    )))
+}
+
 pub(crate) async fn connect_or_spawn(
     connector: &Connector,
     spawn: &SpawnOptions,
@@ -330,7 +401,7 @@ pub(crate) async fn connect_or_spawn(
     let mut retry_delay = POLL_START;
     #[cfg_attr(
         not(windows),
-        expect(clippy::never_loop, reason = "Windows retries stale discovery")
+        expect(clippy::never_loop, reason = "Windows retries outdated discovery")
     )]
     loop {
         match tokio::time::timeout_at(deadline, connector.connect()).await {
@@ -341,9 +412,7 @@ pub(crate) async fn connect_or_spawn(
             }
             Ok(Err(error)) if error.is_not_running() => break,
             #[cfg(windows)]
-            Ok(Err(ClientError::Io { source, .. }))
-                if source.kind() == io::ErrorKind::ConnectionAborted =>
-            {
+            Ok(Err(error)) if error.is_outdated_discovery() => {
                 if Instant::now() >= deadline {
                     return Err(timeout_error());
                 }
@@ -356,6 +425,7 @@ pub(crate) async fn connect_or_spawn(
 
     // Serialize spawners; whoever waits keeps an eye out for the daemon.
     let mut delay = POLL_START;
+    let mut unauthorized_retries = 0u8;
     let lock = loop {
         if let Some(lock) = SpawnLock::try_acquire(paths)? {
             break lock;
@@ -363,7 +433,7 @@ pub(crate) async fn connect_or_spawn(
         match tokio::time::timeout_at(deadline, connector.connect()).await {
             Err(_) => return Err(timeout_error()),
             Ok(Ok(client)) => return Ok(client),
-            Ok(Err(error)) if error.is_retryable_connect() => {}
+            Ok(Err(error)) if should_retry_connect(&error, &mut unauthorized_retries) => {}
             Ok(Err(error)) => return Err(error),
         }
         if Instant::now() >= deadline {
@@ -377,7 +447,7 @@ pub(crate) async fn connect_or_spawn(
     match tokio::time::timeout_at(deadline, connector.connect()).await {
         Err(_) => return Err(timeout_error()),
         Ok(Ok(client)) => return Ok(client),
-        Ok(Err(error)) if error.is_retryable_connect() => {}
+        Ok(Err(error)) if should_retry_connect(&error, &mut unauthorized_retries) => {}
         Ok(Err(error)) => return Err(error),
     }
     if Instant::now() >= deadline {
@@ -387,7 +457,15 @@ pub(crate) async fn connect_or_spawn(
     // Keep ownership of any launched child until the attempt ends. None
     // means we still have our one launch available when the old owner exits.
     let mut child = None;
-    let result = wait_for_daemon(connector, &mut child, spawn, deadline, timeout_error).await;
+    let result = wait_for_daemon(
+        connector,
+        &mut child,
+        spawn,
+        deadline,
+        &mut unauthorized_retries,
+        timeout_error,
+    )
+    .await;
     drop(lock);
     if result.is_ok() {
         // Startup chatter is not interesting once we are up.
@@ -404,16 +482,33 @@ async fn wait_for_daemon(
     child: &mut Option<Child>,
     spawn: &SpawnOptions,
     deadline: Instant,
+    unauthorized_retries: &mut u8,
     timeout_error: impl Fn() -> ClientError,
 ) -> Result<Client> {
     let mut delay = POLL_START;
     let mut exited: Option<(ExitStatus, Instant)> = None;
-    let mut lost_start_race = false;
+    let mut other_daemon_holds_lock = false;
     loop {
         match tokio::time::timeout_at(deadline, connector.connect()).await {
             Err(_) => return Err(timeout_error()),
-            Ok(Ok(client)) => return Ok(client),
-            Ok(Err(error)) if error.is_retryable_connect() => {}
+            Ok(Ok(client)) => {
+                #[cfg(windows)]
+                if check_spawned_server_pid(
+                    connector.paths(),
+                    client.daemon().pid,
+                    child,
+                    &mut exited,
+                    &mut other_daemon_holds_lock,
+                )? == SpawnedPidCheck::WaitingForChildExit
+                {
+                    drop(client);
+                } else {
+                    return Ok(client);
+                }
+                #[cfg(not(windows))]
+                return Ok(client);
+            }
+            Ok(Err(error)) if should_retry_connect(&error, unauthorized_retries) => {}
             Ok(Err(error)) => return Err(error),
         }
         if Instant::now() >= deadline {
@@ -428,19 +523,15 @@ async fn wait_for_daemon(
             let detach = crate::client::detach_spawned_daemon(connector.options());
             *child = Some(launch(&bin, connector.paths(), &spawn.args, detach)?);
         }
-        if exited.is_none()
-            && let Some(child) = child.as_mut()
-            && let Ok(Some(status)) = child.try_wait()
-        {
-            // Backstop for a direct fleetd racing our lock probe. Once it
-            // reported AlreadyRunning, wait while the winner owns the lock,
-            // including during a long pre-migration backup.
-            lost_start_race = connector.paths().daemon_is_locked()?
-                || read_tail(&stderr_path(connector.paths()))
-                    .contains("another fleetd is already running");
-            exited = Some((status, Instant::now()));
+        if let Some(spawned) = child.as_mut() {
+            poll_child_exit(
+                connector.paths(),
+                spawned,
+                &mut exited,
+                &mut other_daemon_holds_lock,
+            )?;
         }
-        if lost_start_race && !connector.paths().daemon_is_locked()? {
+        if other_daemon_holds_lock && !connector.paths().daemon_is_locked()? {
             // Our single launch is spent and the winner is gone. Release
             // spawn.lock via the caller so another attempt can recover.
             return Err(ClientError::NotRunning(connector.paths().socket.clone()));
@@ -448,7 +539,7 @@ async fn wait_for_daemon(
         // Our daemon died, but a rival may be coming up: allow it a moment,
         // then report what ours said.
         if let Some((status, at)) = exited
-            && !lost_start_race
+            && !other_daemon_holds_lock
             && at.elapsed() >= EXIT_GRACE
         {
             return Err(ClientError::Spawn(SpawnError::Exited {
@@ -604,5 +695,148 @@ mod tests {
             chk(&bad);
             assert_eq!(std::fs::read(&bsp).unwrap(), b"keep");
         }
+    }
+
+    #[test]
+    fn retry_connect_bounds_unauthorized_and_rejects_generic_aborted() {
+        use fleet_protocol::GoodbyeReason::Unauthorized;
+
+        let mut retries = 0u8;
+        let not_running = ClientError::NotRunning(PathBuf::from("pipe"));
+        assert!(should_retry_connect(&not_running, &mut retries));
+        assert_eq!(retries, 0);
+
+        let unauth = ClientError::Rejected(Unauthorized);
+        assert!(should_retry_connect(&unauth, &mut retries));
+        assert_eq!(retries, 1);
+        assert!(!should_retry_connect(&unauth, &mut retries));
+
+        let mut cred_retries = 0u8;
+        let session_only = ClientError::SessionCredentialOnlyRejected(Unauthorized);
+        assert!(!should_retry_connect(&session_only, &mut cred_retries));
+        assert_eq!(cred_retries, 0);
+
+        #[cfg(windows)]
+        {
+            let plain_aborted = ClientError::io(
+                "verify",
+                io::Error::new(io::ErrorKind::ConnectionAborted, "plain abort"),
+            );
+            assert!(!plain_aborted.is_outdated_discovery());
+            assert!(!plain_aborted.is_retryable_connect());
+            assert!(!should_retry_connect(&plain_aborted, &mut cred_retries));
+
+            let id_err = ClientError::ServerIdentity("mismatch".into());
+            assert!(!id_err.is_outdated_discovery());
+            assert!(!should_retry_connect(&id_err, &mut cred_retries));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn check_spawned_server_pid_enforces_match_unless_another_daemon_holds_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().join("home"));
+        fleet_core::win_ipc_acl::ensure_private_dir(&paths.home).unwrap();
+        fleet_core::win_ipc_acl::ensure_private_dir(&paths.run_dir).unwrap();
+
+        let mut no_child = None;
+        let mut exited = None;
+        let mut lost = false;
+        assert_eq!(
+            check_spawned_server_pid(&paths, 1234, &mut no_child, &mut exited, &mut lost).unwrap(),
+            SpawnedPidCheck::Accept
+        );
+
+        let exe = std::env::current_exe().unwrap();
+        let spawn_dummy = || {
+            use std::os::windows::process::CommandExt as _;
+            Command::new(&exe)
+                .arg("--help")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000)
+                .spawn()
+                .unwrap()
+        };
+        let spawn_live = || {
+            use std::os::windows::process::CommandExt as _;
+            Command::new("sort.exe")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000)
+                .spawn()
+                .unwrap()
+        };
+
+        // Matching PID succeeds.
+        let mut c1 = Some(spawn_dummy());
+        let pid1 = c1.as_ref().unwrap().id();
+        let (mut e1, mut l1) = (None, false);
+        assert_eq!(
+            check_spawned_server_pid(&paths, pid1, &mut c1, &mut e1, &mut l1).unwrap(),
+            SpawnedPidCheck::Accept
+        );
+        let _ = c1.unwrap().wait();
+
+        // Non-matching PID after child exit, with no other daemon holding the lock, returns ServerIdentity.
+        let mut c2 = Some(spawn_dummy());
+        let pid2 = c2.as_ref().unwrap().id();
+        let _ = c2.as_mut().unwrap().wait();
+        let (mut e2, mut l2) = (None, false);
+        let err = check_spawned_server_pid(&paths, pid2.wrapping_add(4), &mut c2, &mut e2, &mut l2)
+            .unwrap_err();
+        assert!(matches!(err, ClientError::ServerIdentity(_)), "{err:?}");
+
+        // Live child with non-matching PID fails fast when fleetd.lock is not held,
+        // waits while fleetd.lock is held, and accepts once the child exits.
+        let mut live = Some(spawn_live());
+        let live_pid = live.as_ref().unwrap().id();
+        let (mut el, mut ll) = (None, false);
+        let err = check_spawned_server_pid(
+            &paths,
+            live_pid.wrapping_add(4),
+            &mut live,
+            &mut el,
+            &mut ll,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ClientError::ServerIdentity(_)), "{err:?}");
+        assert!(el.is_none() && !ll);
+
+        let lock =
+            fleet_core::win_ipc_acl::open_private_file(&paths.run_dir.join("fleetd.lock"), true)
+                .unwrap();
+        lock.try_lock().unwrap();
+        assert_eq!(
+            check_spawned_server_pid(
+                &paths,
+                live_pid.wrapping_add(4),
+                &mut live,
+                &mut el,
+                &mut ll
+            )
+            .unwrap(),
+            SpawnedPidCheck::WaitingForChildExit
+        );
+        assert!(el.is_none() && !ll);
+
+        drop(live.as_mut().unwrap().stdin.take());
+        let _ = live.as_mut().unwrap().wait();
+        assert_eq!(
+            check_spawned_server_pid(
+                &paths,
+                live_pid.wrapping_add(4),
+                &mut live,
+                &mut el,
+                &mut ll
+            )
+            .unwrap(),
+            SpawnedPidCheck::Accept
+        );
+        assert!(el.is_some() && ll);
+        drop(lock);
     }
 }
