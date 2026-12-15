@@ -1544,8 +1544,17 @@ impl Inner {
             let inner = Arc::clone(&inner);
             let authority = authority.clone();
             Box::pin(async move {
-                if let Some(check) = authority {
-                    check().await?;
+                if let Some(check) = authority
+                    && let Err(error) = check().await
+                {
+                    let denied = error.code == ErrorCode::Unauthorized;
+                    MailClaimHandle {
+                        inner,
+                        session,
+                        token,
+                    }
+                    .settle(MailEnd::GuardRefused { denied });
+                    return Err(error);
                 }
                 if !inner.state.lock().mail_claim_is_current(session, token) {
                     return Err(ServiceError::conflict("mail claim expired").not_sent());
@@ -1613,6 +1622,10 @@ impl MailClaimHandle {
         attempt
             .observe(super::MailEvidence::Bind)
             .then_some(attempt)
+    }
+
+    pub(crate) fn prepare_reopen(&self, actor: &crate::sessions::MailActor) {
+        self.settle(MailEnd::Reopen(actor));
     }
 
     fn settle(&self, end: MailEnd<'_>) {
@@ -1744,6 +1757,10 @@ impl Inner {
         session: SessionId,
         generation: Option<&crate::sessions::MailActor>,
     ) {
+        self.finish_mail_life(session, MailEnd::Life(generation));
+    }
+
+    pub(super) fn finish_mail_life(self: &Arc<Self>, session: SessionId, end: MailEnd<'_>) {
         let token = self.state.lock().mail_token(session);
         if let Some(token) = token {
             MailClaimHandle {
@@ -1751,7 +1768,7 @@ impl Inner {
                 session,
                 token,
             }
-            .settle(MailEnd::Life(generation));
+            .settle(end);
         }
     }
 }

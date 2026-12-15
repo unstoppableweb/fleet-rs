@@ -1114,6 +1114,8 @@ struct MailClaim {
     denied: Vec<usize>,
     owner: Option<MailOwner>,
     release_pending: bool,
+    discard: bool,
+    reopening: bool,
 }
 
 enum MailPhase {
@@ -1148,8 +1150,11 @@ pub(super) enum MailEffect {
 #[derive(Clone, Copy)]
 pub(super) enum MailEnd<'a> {
     Unbound { sent: bool },
+    GuardRefused { denied: bool },
     Attempt(Uuid),
     Released,
+    Reopen(&'a crate::sessions::MailActor),
+    Park(Option<&'a crate::sessions::MailActor>),
     Life(Option<&'a crate::sessions::MailActor>),
 }
 
@@ -2052,6 +2057,8 @@ impl State {
                 denied: Vec::new(),
                 owner: None,
                 release_pending: false,
+                discard: false,
+                reopening: false,
             },
         );
         Some(token)
@@ -2193,11 +2200,34 @@ impl State {
         else {
             return MailEffect::Hold;
         };
-        let lifecycle = matches!(end, MailEnd::Life(_));
+        let lifecycle = matches!(end, MailEnd::Life(_) | MailEnd::Park(_));
         let sent = match end {
             MailEnd::Unbound { sent } if claim.attempt.is_none() => sent,
+            MailEnd::GuardRefused { denied } if claim.worker && claim.attempt.is_none() => {
+                claim.omitted.push(0);
+                if denied {
+                    claim.denied.push(0);
+                }
+                false
+            }
             MailEnd::Attempt(attempt) if claim.attempt == Some(attempt) => false,
-            MailEnd::Life(actor) if claim.actor.as_ref() == actor => false,
+            MailEnd::Reopen(actor)
+                if claim.worker
+                    && claim.attempt.is_none()
+                    && claim.actor.as_ref() == Some(actor) =>
+            {
+                claim.reopening = true;
+                return MailEffect::Hold;
+            }
+            MailEnd::Park(actor) | MailEnd::Life(actor) if claim.actor.as_ref() == actor => {
+                if matches!(end, MailEnd::Park(_)) && claim.reopening && claim.attempt.is_none() {
+                    claim.actor = None;
+                    claim.reopening = false;
+                    claim.idle_pending = false;
+                    return MailEffect::Hold;
+                }
+                false
+            }
             MailEnd::Released if claim.release_pending => {
                 claim.owner = None;
                 false
@@ -2228,7 +2258,8 @@ impl State {
         };
         if let Some(queue) = self.mail.get_mut(&to) {
             for index in (0..claim.count).rev() {
-                let remove = claim.denied.contains(&index)
+                let remove = claim.discard
+                    || claim.denied.contains(&index)
                     || (verdict != MailVerdict::Refused && !claim.omitted.contains(&index));
                 if remove && let Some(mail) = queue.remove(index) {
                     self.queued_bytes -= mail.text.len();
@@ -2242,7 +2273,9 @@ impl State {
             wake: !lifecycle
                 && verdict != MailVerdict::Unknown
                 && claim.omitted.len() == claim.denied.len()
-                && (claim.idle_pending || (claim.worker && verdict == MailVerdict::Sent)),
+                && (claim.idle_pending
+                    || (claim.worker
+                        && (verdict == MailVerdict::Sent || claim.denied.contains(&0)))),
             warn: verdict == MailVerdict::Unknown && claim.omitted.len() < claim.count,
         }
     }
@@ -2255,6 +2288,24 @@ impl State {
         self.mail_claims
             .get(&to)
             .is_some_and(|claim| claim.token == token && claim.ended)
+    }
+
+    pub(super) fn discard_mail(&mut self, session: SessionId) {
+        let Some(queue) = self.mail.get_mut(&session) else {
+            return;
+        };
+        let keep = self.mail_claims.get_mut(&session).map_or(0, |claim| {
+            claim.discard = true;
+            claim.idle_pending = false;
+            claim.count
+        });
+        self.queued_bytes -= queue
+            .drain(keep..)
+            .map(|mail| mail.text.len())
+            .sum::<usize>();
+        if queue.is_empty() {
+            self.mail.remove(&session);
+        }
     }
 
     /// Queues `mail` for `to`.

@@ -2126,6 +2126,11 @@ async fn persist_failed_open(
             &env.turn_signal_tap,
         )
         .await?;
+    if matches!(session.state, SessionState::Failed { .. })
+        && let Some(hooks) = env.hooks()
+    {
+        hooks.discard_mail(session.id);
+    }
     env.bus().publish(EventBody::SessionUpserted(session));
     Ok(())
 }

@@ -751,9 +751,19 @@ impl SessionHooks for Hooks {
         }
     }
 
+    fn discard_mail(&self, session: SessionId) {
+        if let Some(inner) = self.0.upgrade() {
+            let mut st = inner.state.lock();
+            st.discard_mail(session);
+            inner.interest_changed(&st, session);
+        }
+    }
+
     fn session_hidden(&self, session: SessionId) {
         if let Some(inner) = self.0.upgrade() {
             let mut st = inner.state.lock();
+            st.discard_mail(session);
+            inner.interest_changed(&st, session);
             if st.kids_of(session) > 0 {
                 inner.cancel_child_retries(&mut st, session);
             }
@@ -767,7 +777,14 @@ impl SessionHooks for Hooks {
             // and what it can no longer take is cleared before a reopen can
             // load anything for it.
             inner.routes.revoke(event.session);
-            inner.end_mail(event.session, event.mail_actor.as_ref());
+            if event.state == fleet_core::model::SessionState::Parked {
+                inner.finish_mail_life(
+                    event.session,
+                    state::MailEnd::Park(event.mail_actor.as_ref()),
+                );
+            } else {
+                inner.end_mail(event.session, event.mail_actor.as_ref());
+            }
             let shutting_down = inner.closing();
             let scope = inner.left(&event, shutting_down);
             let _ = inner.events.send(HookEvent::End {

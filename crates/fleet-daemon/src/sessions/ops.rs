@@ -601,6 +601,11 @@ impl Env {
                                 return Err(CallError::Reopen.into_service(id).not_sent());
                             }
                             self.check_harness_launch(&live.row.lock().harness, request.origin)?;
+                            if let Some(mail) = &plan.mail
+                                && live.row.lock().parent.is_some()
+                            {
+                                mail.prepare_reopen(&live.generation);
+                            }
                             // A turn that applies a pending harness handoff
                             // parks the old harness also with background work
                             // or no resume; any other reopen (a plugin or
@@ -1283,13 +1288,18 @@ impl Env {
             .is_some()
         {
             drop(first.delivery.take());
-            let prepared = self.prepare_turn(
-                id,
-                (*first.preflight_input).clone(),
-                &first.provenance,
-                (session.parent.is_none(), false),
-                session.permission_mode,
-            );
+            let input = (*first.preflight_input).clone();
+            let prepared = if first.scheduled && matches!(first.provenance, Provenance::System) {
+                self.prepare_restart_turn(id, input, session.permission_mode)
+            } else {
+                self.prepare_turn(
+                    id,
+                    input,
+                    &first.provenance,
+                    (session.parent.is_none(), false),
+                    session.permission_mode,
+                )
+            };
             first.input = prepared.input;
             first.riders = prepared.riders;
             first.delivery = prepared

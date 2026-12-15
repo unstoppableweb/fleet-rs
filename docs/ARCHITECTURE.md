@@ -8902,9 +8902,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   ends the attempt. For a delegate with a session row, Fleet records
   `Failed` and gives the parent the reason. The first-turn permission check
   still applies.
-  Mail merged into another turn first passes a cheap synchronous filter
-  (recorded process floors only, with no OS probe under the broker lock),
-  then travels as separate text blocks with independent queued guards. The
+  Each queued message has its own text block and guard. The
   actor runs the turn's own guard and every rider's guard together, after
   preparation and any restart-claim write. Running them together does not
   make them simultaneous: a verdict reached early can age while another

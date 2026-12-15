@@ -431,6 +431,8 @@ pub trait SessionHooks: Send + Sync + 'static {
 
     fn session_hidden(&self, _session: SessionId) {}
 
+    fn discard_mail(&self, _session: SessionId) {}
+
     /// A session ended.
     fn session_ended(&self, event: SessionEnd);
 

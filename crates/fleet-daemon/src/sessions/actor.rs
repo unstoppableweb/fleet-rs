@@ -11393,6 +11393,9 @@ impl Actor {
             if let Some(hooks) = self.env.hooks() {
                 hooks.report_wait_exit_unconfirmed(self.id);
                 hooks.mail_actor_ended(self.id, &self.live.generation);
+                if matches!(terminal, SessionState::Failed { .. }) {
+                    hooks.discard_mail(self.id);
+                }
             }
         } else if let Some(hooks) = self.env.hooks() {
             let parent = self.live.row.lock().parent;

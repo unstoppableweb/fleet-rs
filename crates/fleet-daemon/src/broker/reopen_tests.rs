@@ -780,26 +780,58 @@ async fn a_positive_receipt_consumes_mail_after_timeout() {
 /// Owner release ends the exact stored input.
 #[tokio::test]
 async fn a_negative_receipt_restores_mail_after_owner_release() {
-    let (rig, root, mut attempts) = Box::pin(claim_dispatch_rig(true)).await;
-    queue_peer_mail(&rig, root, "mail payload");
-    let mut notices = claim_notices(&rig);
-    let verdict = Err(HarnessError::Protocol("adapter reply".into()));
-    Box::pin(claim_worker_with_result(
-        &rig,
-        root,
-        &mut attempts,
-        Some(false),
-        verdict,
-    ))
-    .await;
-    let queue = mail_queue(&rig, root);
-    assert_eq!(
-        queue,
-        ["mail payload"],
-        "the queue contains the refused input"
-    );
-    assert_eq!(claim_warning_count(&mut notices, root).await, 0);
-    Box::pin(rig.kernel.shutdown()).await;
+    use fleet_store::broker_delivery::{OwnerPhase, owner_snapshot};
+
+    for write_fails in [false, true] {
+        let (rig, root, mut attempts) = Box::pin(claim_dispatch_rig(true)).await;
+        queue_peer_mail(&rig, root, "mail payload");
+        let mut notices = claim_notices(&rig);
+        if write_fails {
+            rig.kernel
+                .sessions
+                .mail_claim_checks()
+                .verdict_write
+                .arm(root);
+        }
+        let verdict = Err(HarnessError::Protocol("adapter reply".into()));
+        Box::pin(claim_worker_with_result(
+            &rig,
+            root,
+            &mut attempts,
+            Some(false),
+            verdict,
+        ))
+        .await;
+        Box::pin(wait_for("the worker releases the claim", || async {
+            rig.inner()
+                .state
+                .lock()
+                .mail_token(root)
+                .is_none()
+                .then_some(())
+        }))
+        .await;
+        let owner = rig
+            .inner()
+            .deps
+            .store
+            .read(move |db| owner_snapshot(db, root))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            owner.phase == OwnerPhase::Idle && owner.turn.is_none(),
+            "the stored input is released"
+        );
+        let queue = mail_queue(&rig, root);
+        assert_eq!(
+            queue,
+            ["mail payload"],
+            "the queue contains the refused input"
+        );
+        assert_eq!(claim_warning_count(&mut notices, root).await, 0);
+        Box::pin(rig.kernel.shutdown()).await;
+    }
 }
 
 #[tokio::test]
@@ -1076,8 +1108,13 @@ async fn a_lookup_failure_preserves_eligible_mail() {
         inner.interest_changed(&st, root);
     }
     inner.gates.mail_lookup.arm(root);
+    let (taken, send) = inner.gates.mail_taken.arm(root);
     let (finished, _signal) = inner.gates.mail_finished.arm(root);
     inner.spawn_mail(root, false);
+    mail_step("the head is claimed", taken).await.unwrap();
+    inner.after_idle(root);
+    let (mut next, _signal) = inner.gates.mail_spawned.arm(root);
+    send.send(()).unwrap();
     let submitted = tokio::select! {
         result = finished => { result.unwrap(); false }
         attempt = attempts.recv() => {
@@ -1085,6 +1122,7 @@ async fn a_lookup_failure_preserves_eligible_mail() {
             true
         }
     };
+    assert!(next.try_recv().is_err(), "the mail waits for a new wake");
     assert!(!submitted);
     let queue = mail_queue(&rig, root);
     assert_eq!(queue, ["mail payload"], "the queue contains eligible mail");
@@ -1122,37 +1160,104 @@ async fn a_cold_claim_binds_to_the_opening_generation() {
         assert!(!fenced, "the opening turn contains no released rider");
         assert_eq!(mail_queue(&rig, root), ["mail payload"]);
     }
+    let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    *rig.probe.dispatch.lock() = Some(dispatch);
+    let scheduled = Box::pin(rig.root_with("fake:dispatch_gate=1")).await;
+    Box::pin(sessions.park(scheduled)).await.unwrap();
+    let child = SessionId::new();
+    rig.report(scheduled, child);
+    queue_peer_mail(&rig, scheduled, "mail payload");
+    sessions.reopen_first_turn().arm(scheduled);
+    let options = fleet_protocol::request::SendOptions::default();
+    let send = sessions.send_turn_scheduled(
+        &ctx,
+        scheduled,
+        TurnInput::text("scheduled input"),
+        &options,
+        fleet_core::event::Provenance::System,
+        TurnId::new(),
+        None,
+    );
+    let (result, input) = tokio::join!(Box::pin(send), async {
+        let attempt = retry_dispatch(&mut attempts).await;
+        attempt.reply.send(Ok(())).unwrap();
+        attempt.input
+    });
+    result.unwrap();
+    assert!(
+        matches!(
+            input.content.as_slice(),
+            [ContentBlock::Text { text: report }, ContentBlock::Text { text: mail }, ContentBlock::Text { text }]
+                if report.contains(&child.to_string())
+                    && mail.contains("mail payload")
+                    && text == "scheduled input"
+        ),
+        "the scheduled turn carries the report and mail in order"
+    );
+    assert_eq!(mail_queue(&rig, scheduled), [] as [String; 0]);
     Box::pin(rig.kernel.shutdown()).await;
 }
 
 #[tokio::test]
 async fn a_stopped_or_failed_session_retains_unsent_mail() {
     let rig = Box::pin(Rig::new()).await;
-    for failed in [false, true] {
-        let root = Box::pin(rig.root()).await;
+    let sessions = &rig.kernel.sessions;
+    let stopped = Box::pin(rig.root()).await;
+    let failed = Box::pin(rig.root_with("fake:resume=0")).await;
+    let hidden = Box::pin(rig.root()).await;
+    for root in [stopped, failed, hidden] {
         queue_peer_mail(&rig, root, "tail");
         queue_peer_mail(&rig, root, "head");
         let prepared = prepare_mail_carrier(&rig, root);
-        if failed {
+        if root == failed {
             let event = HarnessEvent::Exited {
                 error: Some("adapter unavailable".into()),
             };
             rig.probe.sink(root).send(event).await.unwrap();
             Box::pin(wait_for("the actor releases the session", || async {
-                (!rig.kernel.sessions.is_live(root)).then_some(())
+                (!sessions.is_live(root)).then_some(())
             }))
             .await;
+            assert!(matches!(
+                Box::pin(rig.state(root)).await,
+                SessionState::Failed { .. }
+            ));
+        } else if root == hidden {
+            let row = Box::pin(sessions.update(root, None, Some(true), None))
+                .await
+                .unwrap();
+            assert!(row.hidden && row.state == SessionState::Stopped);
         } else {
-            Box::pin(rig.kernel.sessions.stop(root)).await.unwrap();
+            Box::pin(sessions.stop(root)).await.unwrap();
         }
-        let queue = mail_queue(&rig, root);
-        assert_eq!(
-            queue,
-            ["head", "tail"],
-            "session end preserves queued order"
-        );
         assert!(rig.inner().state.lock().mail_token(root).is_none());
         drop(prepared);
+    }
+    assert_eq!(mail_queue(&rig, stopped), ["head", "tail"]);
+    assert_eq!(
+        mail_queue(&rig, failed),
+        [] as [String; 0],
+        "the failed session releases its mail"
+    );
+    assert_eq!(
+        mail_queue(&rig, hidden),
+        [] as [String; 0],
+        "the hidden tab releases its mail"
+    );
+    let peer = Box::pin(rig.root()).await;
+    let caps = super::state::Caps {
+        budget: 9,
+        ..super::state::Caps::UNBOUNDED
+    };
+    let mail = super::state::Mail {
+        from: stopped,
+        text: "x".into(),
+        authority: None,
+    };
+    {
+        let mut state = rig.inner().state.lock();
+        assert_eq!(state.queued_bytes, "headtail".len());
+        state.push_mail(peer, mail, caps).unwrap();
     }
     Box::pin(rig.kernel.shutdown()).await;
 }
@@ -4230,6 +4335,10 @@ async fn chosen_model_peer_wake_retry_rechecks_authority_before_driver_open() {
 
 async fn park_for_handoff(rig: &Rig, recipient: SessionId) {
     rig.kernel.sessions.park(recipient).await.unwrap();
+    queue_codex_handoff(rig, recipient).await;
+}
+
+async fn queue_codex_handoff(rig: &Rig, recipient: SessionId) {
     let queued = rig
         .kernel
         .sessions
@@ -4249,6 +4358,54 @@ async fn park_for_handoff(rig: &Rig, recipient: SessionId) {
     assert_eq!(
         queued.handoff.unwrap().pending.unwrap().harness.kind,
         HarnessKind::Codex
+    );
+}
+
+async fn check_delegate_mail_reopen(rig: &Rig, parent: SessionId, handoff: bool) {
+    let sessions = &rig.kernel.sessions;
+    let agent = format!("{LONG},restart_settings=1");
+    let recipient = rig.delegate(parent, &agent, &"x".repeat(400)).await;
+    rig.finish(parent, recipient).await;
+    rig.wait_state(recipient, &SessionState::Idle).await;
+    let generation = sessions.mail_actor(recipient).unwrap();
+    if handoff {
+        queue_codex_handoff(rig, recipient).await;
+    } else {
+        sessions
+            .update_settings(
+                recipient,
+                fleet_core::Change::Set("fake-deep".into()),
+                fleet_core::Change::Keep,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    queue_peer_mail(rig, recipient, "mail payload");
+    let (finished, _signal) = rig.inner().gates.mail_finished.arm(recipient);
+    rig.inner().after_idle(recipient);
+    finished.await.unwrap();
+    assert_eq!(
+        mail_queue(rig, recipient),
+        [] as [String; 0],
+        "the reopened delegate takes the queued message"
+    );
+    assert_ne!(sessions.mail_actor(recipient).unwrap(), generation);
+    let texts = wait_for("the delegate receives the message", || async {
+        let texts = rig.user_texts(recipient).await;
+        texts
+            .iter()
+            .any(|text| text.contains("mail payload"))
+            .then_some(texts)
+    })
+    .await;
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|text| text.contains("mail payload"))
+            .count(),
+        1
     );
 }
 
@@ -4326,6 +4483,9 @@ async fn guarded_delegate_handoff_rechecks_authority_before_driver_open() {
                 Some(PermissionMode::FullAccess),
             )
             .await;
+        for handoff in [false, true] {
+            Box::pin(check_delegate_mail_reopen(&rig, parent, handoff)).await;
+        }
         let recipient = rig.long_delegate(parent).await;
         rig.finish(parent, recipient).await;
         rig.wait_state(recipient, &SessionState::Idle).await;
