@@ -2541,6 +2541,43 @@ mod tests {
         }
 
         #[test]
+        fn manifest_nesting_is_bounded() {
+            let (_tmp, dir, _store) = fixture();
+            std::fs::write(dir.join("extension.wasm"), COMPONENT).unwrap();
+            let header = "api = '0.1'\n[[tools]]\nname = 'item'\ndescription = 'Item'\n";
+            let schema = "[tools.input_schema]\ntype = 'object'\n";
+            for depth in [2, 28] {
+                let keys = "item.".repeat(depth);
+                let inline = "{item = ".repeat(depth);
+                for body in [
+                    format!("{schema}[tools.input_schema.{keys}leaf]\nvalue = true"),
+                    format!("{schema}[[tools.input_schema.{keys}leaf]]\nvalue = true"),
+                    format!("{schema}{keys}leaf = true"),
+                    format!(
+                        "input_schema = {{type = 'object', item = {inline}true{}}}",
+                        "}".repeat(depth)
+                    ),
+                    format!(
+                        "{schema}item = {}true{}",
+                        "[".repeat(depth),
+                        "]".repeat(depth)
+                    ),
+                ] {
+                    let contents = format!("{header}{body}\n");
+                    assert!(contents.len() < 1024 * 1024);
+                    manifest(&dir, &contents);
+                    let (inspected, root) = preview_blocking(&dir, "checklist").unwrap();
+                    let entry = entry_of(&inspected, source(&dir), &root);
+                    if depth == 2 {
+                        assert!(entry.inventory.extension.is_some(), "{body}");
+                    } else {
+                        assert_refused(&entry, "invalid_manifest");
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn schema_table_checks_use_its_fields() {
             let (_tmp, dir, _store) = fixture();
             std::fs::write(dir.join("extension.wasm"), COMPONENT).unwrap();

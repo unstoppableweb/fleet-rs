@@ -389,6 +389,23 @@ fn harness_projection_excludes_root_extension_entries() {
 }
 
 #[test]
+fn codex_root_skill_projection_omits_extension_files() {
+    let authored = files(&[
+        (".claude-plugin/plugin.json", r#"{"name":"p","skills":"."}"#),
+        ("SKILL.md", "---\nname: p\ndescription: Sample skill\n---\n"),
+        ("fleet-extension.toml", "api = '0.1'"),
+        ("extension.wasm", "component fixture"),
+    ]);
+    let codex = project(&authored, Layout::Claude, Layout::Codex, &opts()).unwrap();
+    assert!(codex.contains_key("skills/p/SKILL.md"));
+    let source = project(&authored, Layout::Source, Layout::Source, &opts()).unwrap();
+    for name in ["fleet-extension.toml", "extension.wasm"] {
+        assert_eq!(source[name], authored[name]);
+        assert!(!codex.keys().any(|path| path.file_name() == name), "{name}");
+    }
+}
+
+#[test]
 fn codex_to_claude_round_trips_policy() {
     let codex = project(&source(), Layout::Source, Layout::Codex, &opts()).unwrap();
     let claude = project(&codex, Layout::Codex, Layout::Claude, &opts()).unwrap();

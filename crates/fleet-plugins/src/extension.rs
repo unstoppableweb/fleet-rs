@@ -133,10 +133,33 @@ pub fn validate_extension(files: &FileMap, plugin_name: &str) -> Result<bool, Ex
         return Err(ExtensionError::InvalidComponent);
     }
     let manifest = std::str::from_utf8(manifest).map_err(|_| ExtensionError::InvalidManifest)?;
+    if !manifest_nesting_is_bounded(manifest) {
+        return Err(ExtensionError::InvalidManifest);
+    }
     let manifest: Manifest =
         toml::from_str(manifest).map_err(|_| ExtensionError::InvalidManifest)?;
     manifest.validate()?;
     Ok(true)
+}
+
+fn manifest_nesting_is_bounded(text: &str) -> bool {
+    use toml_parser::parser::{EventKind, RecursionGuard, parse_document};
+    let tokens = toml_parser::Source::new(text).lex().into_vec();
+    let (mut events, mut error) = (Vec::new(), None);
+    let mut guard = RecursionGuard::new(&mut events, 12);
+    parse_document(&tokens, &mut guard, &mut error);
+    let (mut depth, mut dots) = (0, 0);
+    error.is_none()
+        && events.into_iter().all(|event| {
+            match event.kind() {
+                EventKind::InlineTableOpen | EventKind::ArrayOpen => depth += 1,
+                EventKind::InlineTableClose | EventKind::ArrayClose => depth -= 1,
+                EventKind::KeySep => dots += 1,
+                EventKind::Newline if depth == 0 => dots = 0,
+                _ => {}
+            }
+            depth + dots <= 12
+        })
 }
 
 impl Manifest {
