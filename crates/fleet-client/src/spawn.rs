@@ -342,7 +342,8 @@ pub(crate) async fn connect_or_spawn(
             Ok(Err(error)) if error.is_not_running() => break,
             #[cfg(windows)]
             Ok(Err(ClientError::Io { source, .. }))
-                if source.kind() == io::ErrorKind::ConnectionAborted =>
+                if source.kind() == io::ErrorKind::ConnectionAborted
+                    || source.raw_os_error() == Some(32) =>
             {
                 if Instant::now() >= deadline {
                     return Err(timeout_error());

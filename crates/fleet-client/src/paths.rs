@@ -213,7 +213,7 @@ impl Paths {
 
     /// Reads the discovery descriptor; `None` when the file does not exist.
     pub(crate) fn read_discovery(&self) -> Result<Option<Discovery>> {
-        match std::fs::read(&self.discovery) {
+        match read_runtime_file(&self.discovery) {
             Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| {
                 ClientError::Protocol(format!(
                     "bad discovery file {}: {e}",
@@ -231,12 +231,36 @@ impl Paths {
     /// Reads the auth token (the file's text, trimmed, as raw bytes — the
     /// HMAC key); `None` when the file does not exist.
     pub(crate) fn read_token(&self) -> Result<Option<Vec<u8>>> {
-        match std::fs::read(&self.token) {
+        match read_runtime_file(&self.token) {
             Ok(bytes) => Ok(Some(bytes.trim_ascii().to_vec())),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(ClientError::io(format!("read {}", self.token.display()), e)),
         }
     }
+}
+
+#[cfg(windows)]
+fn read_runtime_file(path: &Path) -> io::Result<Vec<u8>> {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut delay = std::time::Duration::from_millis(2);
+    loop {
+        match std::fs::read(path) {
+            Err(e)
+                if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(std::time::Duration::from_millis(25));
+            }
+            other => return other,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn read_runtime_file(path: &Path) -> io::Result<Vec<u8>> {
+    std::fs::read(path)
 }
 
 /// Contents of the discovery file (`run/daemon.json`), as `fleetd` writes it.

@@ -173,6 +173,7 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), S
 
 #[cfg(windows)]
 pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ServerError> {
+    use std::os::windows::ffi::OsStrExt as _;
     use std::path::{Component, Prefix};
     let err = |source| ServerError::io("write file", path, source);
     let inv = |msg| err(io::Error::new(io::ErrorKind::InvalidInput, msg));
@@ -200,9 +201,17 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), S
             _ => {}
         }
     }
-    let bad_prefix = raw.get(..4).is_some_and(|p| p == br"\\?\" || p == br"\\.\")
-        || bad_component
-        || (has_prefix && !has_root);
+    let is_sep = |u: u16| u == u16::from(b'\\') || u == u16::from(b'/');
+    let mut head = path.as_os_str().encode_wide();
+    let ns_prefix = matches!(
+        (head.next(), head.next(), head.next(), head.next()),
+        (Some(a), Some(b), Some(c), Some(d))
+            if is_sep(a)
+                && is_sep(b)
+                && (c == u16::from(b'?') || c == u16::from(b'.'))
+                && is_sep(d)
+    );
+    let bad_prefix = ns_prefix || bad_component || (has_prefix && !has_root);
     // Reject trailing separators, dots, or spaces BEFORE `std::path::absolute` (Win32
     // `GetFullPathNameW` silently strips trailing `.` and `' '` from non-verbatim paths).
     let bad_tail = raw.ends_with(b"\\")
@@ -322,6 +331,12 @@ mod tests {
                 missing.join(".fleet-stage-reserved"),
                 PathBuf::from(format!(r"\\?\{}", path.display())),
                 PathBuf::from(format!(r"\\.\{}", path.display())),
+                PathBuf::from(r"\\?\C:\foo"),
+                PathBuf::from("//?/C:/foo"),
+                PathBuf::from(r"\\.\C:\foo"),
+                PathBuf::from("//./C:/foo"),
+                PathBuf::from(r"/\?/C:/foo"),
+                PathBuf::from(r"\/.\C:\foo"),
                 PathBuf::from("bare-file.tmp"),
                 PathBuf::from("C:bare-file.tmp"),
                 PathBuf::from(r"C:sub\file.tmp"),

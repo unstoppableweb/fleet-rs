@@ -95,3 +95,67 @@ fn windows_daemon_lock_and_starting_pid_contract() {
     drop(lock);
     assert!(!paths.daemon_is_locked().unwrap());
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_discovery_and_token_reads_retry_sharing_violation_only() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths::new(home.path());
+    std::fs::create_dir_all(&paths.run_dir).unwrap();
+    let sample = crate::Discovery {
+        pid: std::process::id(),
+        started_at: fleet_core::Timestamp::now(),
+        version: "0.1.0".into(),
+        protocol: fleet_protocol::ProtocolRange::CURRENT,
+        socket: std::path::PathBuf::from(r"\\.\pipe\fleet-test"),
+        mcp_http: None,
+    };
+    std::fs::write(&paths.discovery, serde_json::to_vec(&sample).unwrap()).unwrap();
+    std::fs::write(&paths.token, b"tok123\n").unwrap();
+
+    let hold_exclusive = |path: std::path::PathBuf| {
+        let (tx, rx) = mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&path)
+                .unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(35));
+            drop(f);
+        });
+        rx.recv().unwrap();
+        t
+    };
+
+    let t = hold_exclusive(paths.discovery.clone());
+    assert_eq!(paths.read_discovery().unwrap(), Some(sample));
+    t.join().unwrap();
+
+    let t = hold_exclusive(paths.token.clone());
+    assert_eq!(paths.read_token().unwrap(), Some(b"tok123".to_vec()));
+    t.join().unwrap();
+
+    // Non-sharing I/O errors fail without entering the retry loop.
+    std::fs::remove_file(&paths.discovery).unwrap();
+    std::fs::create_dir(&paths.discovery).unwrap();
+    let started = Instant::now();
+    let err = paths.read_discovery().unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "non-sharing error retried: {:?}",
+        started.elapsed()
+    );
+    assert!(matches!(err, crate::ClientError::Io { .. }), "{err}");
+    assert!(!err.is_retryable_connect());
+    assert!(
+        crate::ClientError::io("read", std::io::Error::from_raw_os_error(32))
+            .is_retryable_connect()
+    );
+}

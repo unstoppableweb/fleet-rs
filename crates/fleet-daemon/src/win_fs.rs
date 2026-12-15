@@ -1969,6 +1969,16 @@ fn recover_empty_dacl_leftover(parent: &File, name: &OsStr, is_dir: bool) -> io:
 }
 
 fn sweep_entry_recursive(parent: &File, name: &OsStr, attrs: u32, depth: usize) -> io::Result<()> {
+    sweep_entry_recursive_with(parent, name, attrs, depth, recover_empty_dacl_leftover)
+}
+
+fn sweep_entry_recursive_with(
+    parent: &File,
+    name: &OsStr,
+    attrs: u32,
+    depth: usize,
+    recover: fn(&File, &OsStr, bool) -> io::Result<()>,
+) -> io::Result<()> {
     if depth > 32 {
         return Err(denied("staging leftover nesting exceeds limit"));
     }
@@ -1996,23 +2006,28 @@ fn sweep_entry_recursive(parent: &File, name: &OsStr, attrs: u32, depth: usize) 
     let h = match open() {
         Ok(h) => h,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-            match recover_empty_dacl_leftover(parent, name, is_dir) {
-                Ok(()) => match open() {
-                    Ok(h) => h,
-                    Err(e2) if e2.kind() == ErrorKind::NotFound => return Ok(()),
-                    Err(e2) => return Err(e2),
-                },
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => match recover(parent, name, is_dir) {
+            Ok(()) => match open() {
+                Ok(h) => h,
                 Err(e2) if e2.kind() == ErrorKind::NotFound => return Ok(()),
-                Err(e2) if e2.kind() == ErrorKind::PermissionDenied => return Err(e2),
-                Err(_) => return Err(e),
+                Err(e2) => return Err(e2),
+            },
+            Err(e2) if e2.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e2) if e2.kind() == ErrorKind::PermissionDenied => return Err(e2),
+            Err(e2) => {
+                return Err(chain_err(
+                    e.kind(),
+                    "empty-DACL leftover recovery failed".to_owned(),
+                    e,
+                    Some(e2),
+                ));
             }
-        }
+        },
         Err(e) => return Err(e),
     };
     if is_dir {
         for (child, child_attrs) in enumerate_dir_children(&h)? {
-            sweep_entry_recursive(&h, &child, child_attrs, depth + 1)?;
+            sweep_entry_recursive_with(&h, &child, child_attrs, depth + 1, recover)?;
         }
     } else if file_identity(&h)?.links != 1 {
         return Err(denied("hard-linked staging leftover"));
@@ -4629,6 +4644,38 @@ mod tests {
         std::fs::remove_file(&hl_empty_peer).unwrap();
         sweep_private_staging_leftovers(&pdir).unwrap();
         assert!(!hl_empty.exists());
+
+        // Empty-DACL recovery failures with other I/O errors return a chained error.
+        let rec_file = pdir.join(".fleet-stage-rec-err");
+        std::fs::write(&rec_file, b"empty").unwrap();
+        let rf_w = open_child_no_follow(
+            &ph,
+            OsStr::new(".fleet-stage-rec-err"),
+            READ_CONTROL | wfs::WRITE_DAC | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            SHARE_ALL,
+            ChildDisposition::OpenExisting,
+            ChildKind::File,
+        )
+        .unwrap();
+        apply_protected_dacl(rf_w.as_handle(), empty_sd.raw_descriptor()).unwrap();
+        drop(rf_w);
+        let rec_err =
+            sweep_entry_recursive_with(&ph, OsStr::new(".fleet-stage-rec-err"), 0, 0, |_, _, _| {
+                Err(io::Error::from_raw_os_error(32))
+            })
+            .unwrap_err();
+        assert_eq!(rec_err.kind(), ErrorKind::PermissionDenied);
+        let chained = rec_err
+            .get_ref()
+            .and_then(|r| r.downcast_ref::<ChainedError>())
+            .expect("chained recovery error");
+        assert_eq!(
+            chained.cleanup().and_then(io::Error::raw_os_error),
+            Some(32),
+            "{rec_err}"
+        );
+        sweep_private_staging_leftovers(&pdir).unwrap();
+        assert!(!rec_file.exists());
 
         let make_junction = |junc: &Path, target: &Path| {
             std::fs::create_dir(junc).unwrap();

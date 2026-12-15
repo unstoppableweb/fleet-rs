@@ -73,8 +73,9 @@ fn unavailable() -> SecretError {
 
 impl FileVault {
     /// Creates and checks a private vault. Existing permissions are checked,
-    /// never silently tightened. Temporaries a crash left behind are removed.
-    /// Blocking; call off the async executor.
+    /// never silently tightened. On Unix, temporary files are removed during
+    /// `open`; on Windows, temporary-file cleanup runs under `InstanceLock`
+    /// during the daemon startup sweep. Blocking; call off the async executor.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, SecretError> {
         let this = Self { dir: dir.into() };
         #[cfg(unix)]
@@ -492,7 +493,8 @@ impl Vault for FileVault {
             .collect()
     }
     fn unsealed_entries(&self) -> Result<usize, SecretError> {
-        let (dir, pfx, mut n) = (
+        let (_shared, dir, pfx, mut n) = (
+            LOCK.read(),
             self.directory()?,
             super::sealed::SEALED_PREFIX.as_bytes(),
             0,
@@ -503,13 +505,17 @@ impl Vault for FileVault {
                 && !super::sealed::is_header_id(s)
         };
         for name in Self::windows_files(&dir, keep)? {
-            if let Ok(mut f) =
-                open_win_child(&dir, name.as_ref(), fleet_core::win_fs::FILE_GENERIC_READ)
-            {
-                let mut head = vec![0; pfx.len()];
-                let r = f.read(&mut head).unwrap_or(0);
-                n += usize::from(head.get(..r) != Some(pfx));
-            }
+            let Some(mut f) = opt_not_found(open_win_child(
+                &dir,
+                name.as_ref(),
+                fleet_core::win_fs::FILE_GENERIC_READ,
+            ))?
+            else {
+                continue;
+            };
+            let mut head = vec![0; pfx.len()];
+            let r = f.read(&mut head).map_err(|_| unavailable())?;
+            n += usize::from(head.get(..r) != Some(pfx));
         }
         Ok(n)
     }
@@ -879,6 +885,27 @@ mod tests {
         }
         done.store(true, Ordering::Release);
         reader.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unsealed_entries_returns_unavailable_on_unreadable_entry() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let vault_dir = root.path().join("secrets");
+        let vault = FileVault::open(&vault_dir).unwrap();
+        vault.put("entry", &Secret::new("plain")).unwrap();
+        assert_eq!(vault.unsealed_entries().unwrap(), 1);
+        let entry_path = vault_dir.join(FileVault::filename("entry"));
+        let exclusive = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&entry_path)
+            .unwrap();
+        assert_eq!(vault.unsealed_entries().unwrap_err(), unavailable());
+        drop(exclusive);
+        assert_eq!(vault.unsealed_entries().unwrap(), 1);
     }
 
     #[cfg(unix)]
