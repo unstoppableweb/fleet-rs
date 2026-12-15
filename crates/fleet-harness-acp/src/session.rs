@@ -1050,6 +1050,16 @@ struct PromptReceipt {
     wake: oneshot::Sender<()>,
 }
 
+struct ConfigWait<Cancel: FnOnce(HarnessError)>(Option<Cancel>);
+
+impl<Cancel: FnOnce(HarnessError)> Drop for ConfigWait<Cancel> {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.0.take() {
+            cancel(HarnessError::Closed);
+        }
+    }
+}
+
 struct PromptWait<'a> {
     check: CheckedPrompt,
     verdict: PromptVerdict,
@@ -3193,9 +3203,9 @@ pub(crate) async fn open(
         options.select.clone_from(&spec.select);
         options.select_offered = isolate(&mut options.values, choice);
     }
+    let deadline = ownership.open_deadline;
     let mut _early = None;
     if let Some(guard) = ingress.take_if(|_| spec.select.is_some()) {
-        let deadline = ownership.open_deadline;
         #[cfg(feature = "test-support")]
         let deadline = session.shared.agent.select_deadline.unwrap_or(deadline);
         match guard.finish(deadline).await {
@@ -3203,7 +3213,8 @@ pub(crate) async fn open(
             Err(error) => return Err(reject_open(error.not_dispatched()).await),
         }
     }
-    if let Err(error) = session.enforce_initial_mode(&spec, &mut events).await {
+    let mode = session.enforce_initial_mode(&spec, deadline, &mut events);
+    if let Err(error) = mode.await {
         return Err(reject_open(error).await);
     }
     // A named model and effort: an agent with `require_model` applies and
@@ -3226,7 +3237,8 @@ pub(crate) async fn open(
             *session.shared.options.lock().want(what) = Some(wanted.to_owned());
         } else {
             let select = spec.select.as_deref();
-            if let Err(error) = session.apply_named(what, wanted, select, &mut events).await {
+            let setting = session.apply_named(what, wanted, select, deadline, &mut events);
+            if let Err(error) = setting.await {
                 return Err(reject_open(error).await);
             }
         }
@@ -4808,6 +4820,7 @@ impl AcpSession {
     async fn enforce_initial_mode(
         &self,
         spec: &SessionSpec,
+        deadline: Instant,
         events: &mut Vec<HarnessEvent>,
     ) -> Result<(), HarnessError> {
         let shared = &self.shared;
@@ -4829,7 +4842,7 @@ impl AcpSession {
             ModePlan::Set(target) => {
                 let result = match (spec.select.as_deref(), &surface.kind) {
                     (Some(select), ModeKind::ConfigOption(id)) => self
-                        .select_config(select, None, id, &target)
+                        .select_config(select, None, id, &target, deadline)
                         .await?
                         .map(drop),
                     _ => mode_request(shared, &surface.kind, &target).await,
@@ -4931,6 +4944,7 @@ impl AcpSession {
         what: Option<Named>,
         id: &str,
         target: &str,
+        open_deadline: Instant,
     ) -> Result<Result<Vec<SessionConfigOption>, HarnessError>, HarnessError> {
         let shared = &self.shared;
         let method = "session/set_config_option";
@@ -4944,7 +4958,7 @@ impl AcpSession {
         let slot = Arc::new(Mutex::new(Some(state)));
         let complete = move |result: Result<Vec<SessionConfigOption>, HarnessError>| {
             let Some((permit, done, select, id, target)) = slot.lock().take() else {
-                return;
+                return false;
             };
             if let Some(what) = what {
                 let setting = Setting::Named {
@@ -4963,6 +4977,7 @@ impl AcpSession {
                 });
                 let _ = done.send(result);
             }
+            true
         };
         let callback = complete.clone();
         let caps = shared.caps.clone();
@@ -4979,16 +4994,29 @@ impl AcpSession {
                 Ok(())
             })
         };
-        match registered {
-            Err(error) => complete(Err(map_rpc_error(&error, method, &shared.caps))),
-            Ok(()) => match tokio::time::timeout(shared.tuning.new_session_timeout, wait).await {
-                Ok(Ok(())) => (),
-                Ok(Err(_)) => complete(Err(HarnessError::Closed)),
-                Err(_) => {
-                    complete(Err(HarnessError::Timeout(method)));
+        if let Err(error) = registered {
+            complete(Err(map_rpc_error(&error, method, &shared.caps)));
+        } else {
+            let finish = complete.clone();
+            let mut guard = ConfigWait(Some(move |error| {
+                if finish(Err(error)) {
                     let _ = cancel.cancel();
                 }
-            },
+            }));
+            let deadline = open_deadline.min(Instant::now() + shared.tuning.new_session_timeout);
+            if let Ok(result) = tokio::time::timeout_at(deadline, wait).await {
+                guard.0 = None;
+                if result.is_err() {
+                    complete(Err(HarnessError::Closed));
+                }
+            } else {
+                if let Some(cancel) = guard.0.take() {
+                    cancel(HarnessError::Timeout(method));
+                }
+                if deadline == open_deadline {
+                    return Err(HarnessError::Timeout("open ACP session"));
+                }
+            }
         }
         let received = tokio::select! {
             result = reply => result.ok(),
@@ -5010,6 +5038,7 @@ impl AcpSession {
         what: Named,
         wanted: &str,
         select: Option<&SelectChoice>,
+        deadline: Instant,
         events: &mut Vec<HarnessEvent>,
     ) -> Result<(), HarnessError> {
         let mut warn = |code: &str, message: String| {
@@ -5034,7 +5063,8 @@ impl AcpSession {
         }
         let reply = match select {
             Some(select) => {
-                self.select_config(select, Some(what), &choice.config_id, &choice.value)
+                let id = &choice.config_id;
+                self.select_config(select, Some(what), id, &choice.value, deadline)
                     .await?
             }
             None => self.request(what, &choice).await,

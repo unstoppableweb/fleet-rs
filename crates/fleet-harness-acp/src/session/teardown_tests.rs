@@ -92,6 +92,46 @@ async fn an_open_that_the_caller_cancels_logs_one_cancelled_step() {
         .collect();
     assert_eq!(events.len(), 1, "one started New step is logged");
     assert_eq!(events[0]["fields"]["outcome"], "cancelled");
+
+    for (outer, cancel_ms) in [(2, 2500), (6, 4500)] {
+        let (conn, mut peer) = connect_prompt_peer(Connection::in_memory(STALL)).await;
+        let mut spec = SessionSpec::new(SessionId::new(), HarnessKind::Acp, std::env::temp_dir());
+        spec.select = Some(Box::new(SelectChoice {
+            id: "other".into(),
+            value: "tiny".into(),
+        }));
+        spec.reasoning_effort = Some("high".into());
+        let (sink, _events) = fleet_harness::sink::channel(8);
+        let slot = Slot::in_memory(Arc::clone(&conn));
+        let open = open_test_session(slot, spec, sink, tuning, None);
+        let deadline = Instant::now() + Duration::from_millis(cancel_ms);
+        let reply = async {
+            let new = peer.recv().await;
+            assert_eq!(new["method"], "session/new");
+            tokio::time::sleep(STALL).await;
+            peer.send(json!({"jsonrpc":"2.0", "id":new["id"], "result":{
+                "sessionId":"synthetic-session", "configOptions":[
+                    {"id":"other", "name":"Other", "type":"select", "category":"model",
+                     "currentValue":"large", "options":[{"value":"tiny", "name":"Tiny"}]},
+                    {"id":"effort", "name":"Effort", "type":"select", "category":"thought_level",
+                     "currentValue":"low", "options":[{"value":"high", "name":"High"}]}
+                ]
+            }}))
+            .await;
+            let request = peer.recv().await;
+            assert_eq!(request["method"], "session/set_config_option");
+            assert_eq!(request["params"]["configId"], "effort");
+            let Ok(line) = tokio::time::timeout_at(deadline, peer.input.next_line()).await else {
+                panic!("missing config cancel");
+            };
+            let cancel: Value = serde_json::from_str(&line.unwrap().unwrap()).unwrap();
+            assert_eq!(cancel["method"], "$/cancel_request");
+            assert_eq!(cancel["params"]["requestId"], request["id"]);
+        };
+        let bounded = tokio::time::timeout(STALL * outer, open);
+        let (result, ()) = Box::pin(async { tokio::join!(bounded, reply) }).await;
+        assert_eq!(result.is_err(), outer == 2);
+    }
 }
 
 async fn test_slot(
