@@ -7495,6 +7495,9 @@ restart, ordered idle-neighbor updates, all three staging caps at cutover,
 and one-session process isolation. Check visible recovery guidance, binding
 repair and that dispatch-block repair cannot clear the native fence.
 
+**Custom ACP agents.** An agent with `permission_modes = ["full_access"]` opens, and retries a cold close, only in Full Access.
+Other modes are refused before launch. The agent must advertise steering to use `fleet session steer`.
+
 **ri preset (`ri`).** Setting `[ri].binary` registers the built-in ri
 preset unless a custom agent already uses the `ri` ID. When an ACP request
 omits the agent, Fleet uses `[acp].default_agent`. If `[acp].default_agent`
@@ -8238,8 +8241,12 @@ Changing the global default does not migrate existing sessions. CLI:
 `fleet endpoint list|add|rm|test`, `fleet session new --endpoint <profile>`,
 `fleet session route <id>`, and `fleet proxy` for the connection.
 
-An ACP preset can require a compatible account-proxy profile or named default at launch.
-Fleet refuses native opt-out, endpoint edits on these presets and handoffs to them.
+For `[[acp.custom]]`, `required_account_proxy` accepts only `api = "anthropic"`. The explicit
+profile or `default_profile` must use the gateway and an account proxy.
+`base_url_env` and `bearer_env` name distinct, nonreserved variables outside
+literal `env`. Only the child environment gets the route URL and bearer.
+Fleet refuses native opt-out and all endpoint edits. It refuses handoffs to these
+agents at queue time and on saved handoffs, without launching the target.
 
 **Switching an existing session's authentication.** `UpdateSessionEndpoint`
 (`session.endpoint` feature) takes an explicit profile id or `null` for native

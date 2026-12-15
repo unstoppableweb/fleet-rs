@@ -309,7 +309,10 @@ Create and change things:
   A keyed create requires a verified caller. Only the original caller and request
   can replay a stored result. A session credential alone does not verify the caller.
 
-  The enabled ri preset (`harness: "acp", agent: "ri"`) supports only
+  Custom ACP agents with `required_account_proxy` need an Anthropic proxy
+  `default_profile` for this tool. It has no `endpoint` argument.
+  The ri preset (`harness: "acp", agent: "ri"`) and custom agents with
+  `permission_modes = ["full_access"]` support only
   `permission_mode: "full_access"`. Fleet uses that mode when the field is
   omitted, subject to the caller's permission floor.
 
@@ -708,7 +711,8 @@ task's text) and the new harness reads how much of each kind. The result shows `
 or `{session, cancel_handoff: true}` (alone) drops it. Not with `speed` or
 `permission_mode`. If the new harness does not open, the message is refused and the
 session stays on its harness; the transcript records each handoff (`harness_transition`).
-A handoff into an ACP preset that requires an account proxy is refused with `Unsupported`,
+Fleet refuses handoffs to ACP agents that require an account proxy at queue time
+and on saved handoffs. It does not launch the target. Queue requests return `Unsupported`,
 also with `force`; a `force` from a caller that may not force gets `Unauthorized` first.
 An unresolved source checkpoint can postpone the handoff. The send uses the
 current harness and the session posts a `handoff_checkpoint_pending` notice,
@@ -778,7 +782,7 @@ restart the harness. Explicit `null` records the opt-out even if the route is
 already native. Only the person, as verified by the daemon, can change to an
 endpoint or clear a native choice. An agent within reach can select native sign-in.
 A successful live switch resets usage warnings from the previous endpoint.
-A preset that requires an account proxy refuses every selection, also a stopped session.
+An ACP agent that requires an account proxy refuses every selection, even when stopped.
 Unsupported harnesses, incompatible APIs, missing profiles and unreadable credentials
 are refused without changing the selection. Requires daemon feature `session.endpoint`.
 Gateway and account-proxy profiles cannot use `env:` with these reserved Codex
