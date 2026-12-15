@@ -53,6 +53,7 @@
 //! `authenticate`), `MOCK_MODES=1`, `MOCK_MODELS=1`, `MOCK_EFFORTS=1`, `MOCK_LOG=<file>`
 //! (append `close`/`cancel`/`set_*`/`resume`/`fork` calls), `MOCK_NO_RESUME=1`
 //! (no `session/load`), `MOCK_RESUME=1` (advertise `session/resume`),
+//! `MOCK_AUTH_MESSAGE=<text>` (`session/new` returns auth-required with this text),
 //! `MOCK_FORK=1` (advertise `session/fork`), `MOCK_SYSTEM_PROMPT=1`
 //! (advertise `_meta.antigravity.systemPrompt.append`; `MOCK_SYSTEM_PROMPT_KEY`
 //! replaces the key), `MOCK_ADDITIONAL_DIRS=1` (advertise
@@ -462,6 +463,12 @@ async fn main() -> Result<()> {
         )
         .on_receive_request(
             async move |req: NewSessionRequest, responder, cx| {
+                if let Ok(message) = std::env::var("MOCK_AUTH_MESSAGE") {
+                    return responder.respond_with_error(agent_client_protocol::Error::new(
+                        agent_client_protocol::ErrorCode::AUTH_REQUIRED,
+                        message,
+                    ));
+                }
                 if flag("MOCK_AUTH") {
                     log("session/new");
                     if !s_new.authed.load(Ordering::SeqCst) {

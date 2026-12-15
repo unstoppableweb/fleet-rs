@@ -2714,6 +2714,27 @@ async fn authentication_required_is_surfaced_with_the_listed_methods() {
     assert!(message.contains("key (API key)"), "{message}");
     driver.shutdown().await;
 
+    for (listed, methods) in [(true, "key (API key)"), (false, "none listed")] {
+        let mut agent = routed_mock("mock").env("MOCK_AUTH_MESSAGE", "auth-marker");
+        if listed {
+            agent = agent.env("MOCK_AUTH", "1");
+        }
+        agent.login_hint = Some("run mock login".into());
+        let (driver, _) = new_driver(vec![agent]);
+        let error = open_spec(&driver, routed_spec("mock")).await.unwrap_err();
+        driver.shutdown().await;
+        let HarnessError::Auth(message) = error else {
+            panic!("expected Auth");
+        };
+        assert!(
+            message.contains(&format!("available methods: {methods}")),
+            "missing auth methods"
+        );
+        assert!(message.contains("run mock login"));
+        assert!(message.contains("session/new") && message.contains("-32000"));
+        assert!(!message.contains("auth-marker"));
+    }
+
     // With an automatic method configured, the driver authenticates itself.
     let (driver, _sup) = driver_with(
         vec![mock("mock").env("MOCK_AUTH", "1").auth_method("key")],
@@ -4370,7 +4391,7 @@ async fn capabilities_reflect_config_and_what_the_agent_advertised() {
 async fn learning_new_capabilities_is_reported_once() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let (driver, _sup) = driver(vec![mock("mock")]);
+    let (driver, _sup) = driver(vec![routed_mock("mock")]);
     let reported = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&reported);
     driver.on_list_changed(Arc::new(move || {
@@ -4387,6 +4408,12 @@ async fn learning_new_capabilities_is_reported_once() {
         reported.load(Ordering::SeqCst),
         1,
         "the same agent again teaches nothing"
+    );
+    let (_routed, _stream) = open_spec(&driver, routed_spec("mock")).await.unwrap();
+    assert_eq!(
+        reported.load(Ordering::SeqCst),
+        1,
+        "a route change is not a catalog change"
     );
     driver.shutdown().await;
 }
@@ -4534,21 +4561,28 @@ async fn routed_rpc_errors_report_the_failed_operation() {
 #[tokio::test]
 async fn acp_routed_error_text_is_fixed_for_mode_changes() {
     const MARKER: &str = "http://127.0.0.1:1/v1/mode-marker";
-    let (mut trace, writer) = std::os::unix::net::UnixStream::pair().unwrap();
-    let subscriber = tracing_subscriber::fmt().with_writer(Arc::new(writer));
-    let _trace = tracing::subscriber::set_default(subscriber.finish());
+    let fixed = "protocol error: session/set_mode failed (code -32603)";
+    let trace = tempfile::NamedTempFile::new().unwrap();
+    // Fleet trace capture is a weak check because of callsite interest.
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("fleet=trace")
+        .with_writer(trace.reopen().unwrap())
+        .finish();
+    let _trace = tracing::subscriber::set_default(subscriber);
     let agent = routed_mock("mode").env("MOCK_MODES", "1");
     let (driver, _) = driver(vec![agent.env("MOCK_SET_MODE_ERROR", MARKER)]);
+    let mut request = routed_spec("mode");
+    request.permission_mode = PermissionMode::FullAccess;
+    let (_session, mut stream) = open_spec(&driver, request).await.unwrap();
+    let notice = first_notice(&mut stream).await;
+    assert_eq!(notice.code, "permission_mode_unmapped");
+    assert!(notice.message == fixed, "unexpected mode notice text");
     let mut request = routed_spec("mode");
     request.permission_mode = PermissionMode::Plan;
     let reply = open_spec(&driver, request).await.unwrap_err().to_string();
     driver.shutdown().await;
-    trace.set_nonblocking(true).unwrap();
-    let mut log = String::new();
-    let end = std::io::Read::read_to_string(&mut trace, &mut log).unwrap_err();
-    assert_eq!(end.kind(), std::io::ErrorKind::WouldBlock);
-    assert!(!log.contains(MARKER));
-    assert!(!reply.contains(MARKER), "unexpected mode RPC text");
+    assert!(!log_text(&trace).contains(MARKER));
+    assert!(reply == fixed, "unexpected mode RPC reply");
 }
 
 fn routed_mock(id: &str) -> AcpAgentConfig {

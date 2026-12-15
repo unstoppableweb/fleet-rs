@@ -2070,13 +2070,11 @@ fn map_rpc_error(
     {
         return HarnessError::Closed;
     }
-    if caps.routed {
-        let message = crate::connection::routed_rpc_error(method, error.code.into());
-        return if error.code == ErrorCode::AUTH_REQUIRED {
-            HarnessError::Auth(message)
-        } else {
-            HarnessError::Protocol(message)
-        };
+    if caps.routed && error.code != ErrorCode::AUTH_REQUIRED {
+        return HarnessError::Protocol(crate::connection::routed_rpc_error(
+            method,
+            error.code.into(),
+        ));
     }
     if error.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED {
         let methods = if caps.auth_methods.is_empty() {
@@ -2095,7 +2093,11 @@ fn map_rpc_error(
             .unwrap_or_default();
         return HarnessError::Auth(format!(
             "the agent requires authentication ({}); available methods: {methods}{hint}",
-            fleet_core::private_paths::hide(&error.message)
+            if caps.routed {
+                crate::connection::routed_rpc_error(method, error.code.into())
+            } else {
+                fleet_core::private_paths::hide(&error.message)
+            }
         ));
     }
     // The agent's text reaches session events: no private path.
