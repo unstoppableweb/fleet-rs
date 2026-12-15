@@ -101,7 +101,7 @@ struct Recorder {
     applied_model: Option<&'static str>,
     default_antigravity: Arc<AtomicBool>,
     register_antigravity: bool,
-    antigravity_preset: Option<AcpAgentConfig>,
+    antigravity_preset: Option<Box<AcpAgentConfig>>,
     lineage_open_gate: Option<Arc<OpenGate>>,
     lineage_model_gate: Option<Arc<OpenGate>>,
     complete_on_interrupt: bool,
@@ -4233,13 +4233,13 @@ async fn antigravity_delegate_uses_proxy_only_without_a_root_opt_out() {
         agy_lineage_routes(&stub),
         Recorder {
             kind: Some(HarnessKind::Acp),
-            antigravity_preset: Some(AcpAgentConfig::antigravity(
+            antigravity_preset: Some(Box::new(AcpAgentConfig::antigravity(
                 "unused-test-binary",
                 Path::new("."),
                 "native",
                 Some("routed"),
                 false,
-            )),
+            ))),
             ..Recorder::default()
         },
     )
