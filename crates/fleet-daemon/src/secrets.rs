@@ -418,10 +418,14 @@ impl SecretStore {
     not(windows),
     expect(
         clippy::unnecessary_wraps,
-        reason = "Windows checks tilde path segments"
+        reason = "Windows checks tilde path segments and home lookup"
     )
 )]
-fn expand_in(path: &str, home_dir: Option<&std::path::Path>) -> Result<PathBuf, SecretError> {
+fn expand_in_with(
+    path: &str,
+    home_dir: Option<&std::path::Path>,
+    lookup_home: impl FnOnce() -> Option<PathBuf>,
+) -> Result<PathBuf, SecretError> {
     #[cfg(windows)]
     let home_tail = path.strip_prefix("~/").or_else(|| path.strip_prefix(r"~\"));
     #[cfg(not(windows))]
@@ -447,12 +451,24 @@ fn expand_in(path: &str, home_dir: Option<&std::path::Path>) -> Result<PathBuf, 
                 "`file:` tilde path must stay inside the home directory".to_owned(),
             ));
         }
+        let base = home_dir
+            .map(std::path::Path::to_path_buf)
+            .or_else(lookup_home)
+            .ok_or_else(|| SecretError::Unavailable("home directory is unavailable".to_owned()))?;
+        Ok(base.join(rest))
     }
+    #[cfg(not(windows))]
     Ok(home_dir
         .map(std::path::Path::to_path_buf)
-        .or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()))
+        .or_else(lookup_home)
         .unwrap_or_else(|| PathBuf::from("."))
         .join(rest))
+}
+
+fn expand_in(path: &str, home_dir: Option<&std::path::Path>) -> Result<PathBuf, SecretError> {
+    expand_in_with(path, home_dir, || {
+        directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf())
+    })
 }
 
 #[cfg(test)]
@@ -563,20 +579,21 @@ fn read_secret_file(
 
     let unavailable = |why: String| SecretError::Unavailable(format!("{what}: {why}"));
     let abs = std::path::absolute(path).map_err(|e| unavailable(io_kind(&e)))?;
-    let local_drive = matches!(
-        abs.components().next(),
-        Some(std::path::Component::Prefix(prefix))
-            if matches!(
-                prefix.kind(),
-                std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
-            )
-    );
-    if !local_drive {
+    let drive = match abs.components().next() {
+        Some(std::path::Component::Prefix(prefix)) => match prefix.kind() {
+            std::path::Prefix::Disk(d) | std::path::Prefix::VerbatimDisk(d) => Some(d),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(drive) = drive else {
         return Err(unavailable("path must use a local drive".to_owned()));
-    }
+    };
+    w::ensure_local_drive_letter(drive).map_err(|e| unavailable(io_kind(&e)))?;
     let mut file =
         w::open_file_walk_no_follow(&abs, w::FILE_GENERIC_READ | w::READ_CONTROL, w::SHARE_ALL)
             .map_err(|e| unavailable(io_kind(&e)))?;
+    w::ensure_handle_on_local_disk(&file).map_err(|e| unavailable(io_kind(&e)))?;
     let id = w::file_identity(&file).map_err(|e| unavailable(io_kind(&e)))?;
     if id.is_reparse_point() || id.is_dir() {
         return Err(SecretError::Unavailable(format!("{what} is not a file")));
@@ -842,6 +859,12 @@ mod tests {
             r"~\..\x",
         ] {
             assert!(expand(bad_tilde).is_err(), "{bad_tilde}");
+        }
+        for tilde in [r"~\sub\tok", "~/sub/tok"] {
+            assert!(matches!(
+                expand_in_with(tilde, None, || None),
+                Err(SecretError::Unavailable(_))
+            ));
         }
     }
 

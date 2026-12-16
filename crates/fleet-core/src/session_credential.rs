@@ -54,23 +54,24 @@ fn windows_dir_id(path: &std::path::Path) -> std::io::Result<crate::win_fs::Stab
 }
 
 #[cfg(windows)]
-fn same_windows_fallback_path(a: &std::path::Path, b: &std::path::Path) -> bool {
-    let abs_eq = || {
-        matches!(
-            (std::path::absolute(a), std::path::absolute(b)),
-            (Ok(aa), Ok(ab)) if crate::win_fs::path_eq_ci(&aa, &ab)
-        )
-    };
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => crate::win_fs::path_eq_ci(&ca, &cb),
-        (Ok(ca), Err(_)) => {
-            std::path::absolute(b).is_ok_and(|ab| crate::win_fs::path_eq_ci(&ca, &ab)) || abs_eq()
-        }
-        (Err(_), Ok(cb)) => {
-            std::path::absolute(a).is_ok_and(|aa| crate::win_fs::path_eq_ci(&aa, &cb)) || abs_eq()
-        }
-        (Err(_), Err(_)) => abs_eq(),
-    }
+fn same_windows_canonical_paths(ca: &std::path::Path, cb: &std::path::Path) -> bool {
+    ca == cb
+}
+
+#[cfg(windows)]
+fn same_windows_canonical_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    matches!(
+        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+        (Ok(ca), Ok(cb)) if same_windows_canonical_paths(&ca, &cb)
+    )
+}
+
+#[cfg(windows)]
+fn same_windows_missing_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    matches!(
+        (std::path::absolute(a), std::path::absolute(b)),
+        (Ok(aa), Ok(ab)) if crate::win_fs::path_eq_ci(&aa, &ab)
+    )
 }
 
 #[cfg(windows)]
@@ -81,7 +82,7 @@ fn same_windows_existing_with(
 ) -> bool {
     match (id_fn(a), id_fn(b)) {
         (Ok(fa), Ok(fb)) => fa == fb,
-        _ => same_windows_fallback_path(a, b),
+        _ => same_windows_canonical_path(a, b),
     }
 }
 
@@ -102,11 +103,18 @@ pub fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
         #[cfg(not(any(unix, windows)))]
         (Ok(_), Ok(_)) => std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok(),
         #[cfg(windows)]
-        (Err(_), Err(_)) => same_windows_fallback_path(a, b),
+        (Err(ea), Err(eb))
+            if ea.kind() == std::io::ErrorKind::NotFound
+                && eb.kind() == std::io::ErrorKind::NotFound =>
+        {
+            same_windows_missing_path(a, b)
+        }
         #[cfg(windows)]
         (Ok(_), Err(e)) | (Err(e), Ok(_)) if e.kind() != std::io::ErrorKind::NotFound => {
-            same_windows_fallback_path(a, b)
+            same_windows_canonical_path(a, b)
         }
+        #[cfg(windows)]
+        (Err(_), Err(_)) => same_windows_canonical_path(a, b),
         #[cfg(not(windows))]
         (Err(_), Err(_)) => std::path::absolute(a).ok() == std::path::absolute(b).ok(),
         _ => false,
@@ -348,6 +356,18 @@ mod tests {
                 fail
             ));
         }
+
+        assert!(same_windows_canonical_paths(
+            std::path::Path::new(r"\\?\C:\Root\Foo"),
+            std::path::Path::new(r"\\?\C:\Root\Foo")
+        ));
+        assert!(!same_windows_canonical_paths(
+            std::path::Path::new(r"\\?\C:\Root\Foo"),
+            std::path::Path::new(r"\\?\C:\Root\foo")
+        ));
+        let miss_a = dir_a.path().join("MissingCase");
+        let miss_b = dir_a.path().join("missingcase");
+        assert!(same_windows_missing_path(&miss_a, &miss_b));
 
         std::fs::remove_dir(&junc).unwrap();
     }

@@ -417,6 +417,19 @@ impl McpServerConfig {
     ///
     /// The first rule the config breaks.
     pub fn validate_for_write(&self) -> Result<(), McpConfigError> {
+        self.validate_write_rules(None)
+    }
+
+    /// Checks write rules against `previous`, allowing unchanged stored `file:` slots.
+    ///
+    /// # Errors
+    ///
+    /// The first rule the config breaks.
+    pub fn validate_for_update(&self, previous: &Self) -> Result<(), McpConfigError> {
+        self.validate_write_rules(Some(previous))
+    }
+
+    fn validate_write_rules(&self, previous: Option<&Self>) -> Result<(), McpConfigError> {
         self.validate()?;
         if let McpServerTransport::Http { url, .. } = &self.transport
             && url
@@ -442,9 +455,18 @@ impl McpServerConfig {
         {
             return Err(McpConfigError("OAuth client secret requires a client id"));
         }
-        for (_, slot) in self.slots() {
+        let previous_slots: std::collections::HashMap<_, _> = previous
+            .map(|prev| {
+                prev.slots()
+                    .into_iter()
+                    .map(|(id, slot)| (id.key(), slot))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (id, slot) in self.slots() {
             if let SecretSlot::Ref(reference) = slot
                 && let Some(path) = reference.0.strip_prefix("file:")
+                && previous_slots.get(&id.key()).copied() != Some(slot)
                 && !crate::file_uri::is_host_secret_file_path(path)
             {
                 return Err(McpConfigError("invalid secret reference"));
@@ -644,7 +666,9 @@ fn validate_slot(slot: &SecretSlot) -> Result<(), McpConfigError> {
         && if let Some(key) = s.strip_prefix("env:") {
             env_key(key)
         } else if let Some(path) = s.strip_prefix("file:") {
-            crate::file_uri::is_stored_secret_file_path(path)
+            crate::file_uri::is_host_secret_file_path(path)
+                || path.starts_with('/')
+                || path.starts_with("~/")
         } else if let Some(rest) = s.strip_prefix("keychain:") {
             rest.split_once('/')
                 .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !rest.contains('\n'))
@@ -1093,11 +1117,9 @@ mod tests {
                 assert!(with_ref(ok).validate().is_ok(), "{ok}");
                 assert!(with_ref(ok).validate_for_write().is_ok(), "{ok}");
             }
-            for stored in ["file:/etc/tok", "file://?/C:/tokens/tok"] {
-                assert!(with_ref(stored).validate().is_ok(), "{stored}");
-                assert!(with_ref(stored).validate_for_write().is_err(), "{stored}");
-            }
-            for bad in [
+            for stored in [
+                "file:/etc/tok",
+                "file://?/C:/tokens/tok",
                 "file:~/",
                 "file:~/../shared/token",
                 r"file:~/C:\x",
@@ -1105,11 +1127,14 @@ mod tests {
                 "file://127.0.0.1/share/tok",
                 "file://?/UNC/127.0.0.1/share/tok",
                 "file://./pipe/x",
-                r"file:C:\CON",
             ] {
-                assert!(with_ref(bad).validate().is_err(), "{bad}");
-                assert!(with_ref(bad).validate_for_write().is_err(), "{bad}");
+                let row = with_ref(stored);
+                assert!(row.validate().is_ok(), "{stored}");
+                assert!(row.validate_for_write().is_err(), "{stored}");
+                assert!(row.validate_for_update(&row).is_ok(), "{stored}");
             }
+            assert!(with_ref(r"file:C:\CON").validate().is_err());
+            assert!(with_ref(r"file:C:\CON").validate_for_write().is_err());
         }
         #[cfg(not(windows))]
         {
