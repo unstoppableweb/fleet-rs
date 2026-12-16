@@ -42,7 +42,7 @@ use tracing::Instrument as _;
 use super::handshake::{self, HandshakeError};
 use super::peer::DaemonSession;
 use super::sub::{Forwarder, SubSlot, SubTable, Understands, snapshot_required};
-use super::writer::{CloseMode, Outbound, run_writer};
+use super::writer::{CloseMode, Outbound, RunToolReply, run_writer};
 use super::{ConnGuard, Shared, Stream};
 use crate::bus::SnapshotRequired;
 use crate::ctx::RequestCtx;
@@ -244,6 +244,7 @@ async fn serve_inner(shared: Arc<Shared>, stream: Stream, id: u64, _guard: ConnG
         requests: 0,
         caller: accepted.caller.clone(),
         lifecycle_caller: accepted.lifecycle_caller,
+        tool_credential_generation: accepted.tool_credential_generation,
         local_repair: matches!(accepted.caller, crate::ctx::Caller::Person)
             .then(|| Arc::new(crate::ctx::LocalRepair::new(uid))),
         earlier_run_hint,
@@ -347,6 +348,7 @@ struct Conn {
     /// Who the peer is, fixed at accept (never promoted later).
     caller: crate::ctx::Caller,
     lifecycle_caller: crate::ctx::Caller,
+    tool_credential_generation: Option<u64>,
     local_repair: Option<Arc<crate::ctx::LocalRepair>>,
     /// Set when the earlier-run limit made this peer unverified (it would
     /// otherwise have been a would-be person): what its refusals add, the
@@ -524,6 +526,7 @@ impl Conn {
             cancel: self.cancel.child_token(),
             queue: None,
             caller: self.caller.clone(),
+            tool_credential_generation: self.tool_credential_generation,
             local_repair: self.local_repair.clone(),
         };
         let task = run_request(
@@ -960,11 +963,19 @@ async fn run_request(
         }
         (_, other) => (other, None),
     };
+    let reply = Response { id, result };
+    let message = if matches!(&reply.result, Ok(ResponseBody::ToolResult { .. })) {
+        Outbound::RunTool(Box::new(RunToolReply {
+            reply,
+            caller: ctx.caller.clone(),
+            generation: ctx.tool_credential_generation,
+            sessions: Arc::clone(&kernel.sessions),
+        }))
+    } else {
+        Outbound::response(reply)
+    };
     // The queue closing means the connection is gone; nothing to do.
-    if out
-        .send(Outbound::response(Response { id, result }))
-        .await
-        .is_ok()
+    if out.send(message).await.is_ok()
         && let Some(cancel) = keep_subscription
     {
         let _ = cancel.disarm();
@@ -1021,6 +1032,128 @@ fn downgrade_lifecycle(items: &mut [fleet_core::event::Item]) {
             *item = older;
         }
     }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) async fn queued_run_tool_response_for_test(
+    kernel: Arc<Kernel>,
+    ctx: RequestCtx,
+    revoke: bool,
+    goodbye: bool,
+) -> Result<Response, Box<dyn std::error::Error>> {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use fleet_core::event::ApprovalShapes;
+    use fleet_protocol::ClientCodec;
+    use tokio::sync::oneshot;
+
+    use super::writer::RUN_TOOL_POLL;
+
+    const WAIT: Duration = Duration::from_secs(30);
+    let caller = ctx.caller.clone();
+    let (out, pending) = mpsc::channel(1);
+    let permits = || Arc::new(Semaphore::new(1)).try_acquire_owned();
+    Box::pin(tokio::time::timeout(
+        WAIT,
+        run_request(
+            Arc::clone(&kernel),
+            ctx,
+            caller.clone(),
+            42,
+            RequestBody::RunTool {
+                name: "fleet_sessions".into(),
+                args: serde_json::json!({"scope":"tree"}),
+            },
+            out,
+            (permits()?, permits()?),
+            Understands {
+                shapes: ApprovalShapes::default(),
+                queued_turn_replies: false,
+                held_turn_replies: false,
+                compact_thread_reply: false,
+                turn_outcomes: false,
+                lifecycle: false,
+                pull_requests: false,
+                scheduled_sends: false,
+                worktree_groups: false,
+                endpoint_api_extensions: true,
+            },
+            None,
+            None,
+        ),
+    ))
+    .await?;
+    assert_eq!(pending.len(), 1);
+    let session = *caller.session().ok_or("missing caller session")?;
+    let credentials = Arc::clone(&kernel.deps.credentials);
+    let (attempt, attempted) = oneshot::channel();
+    let (release, mut released) = oneshot::channel();
+    let mut attempt = Some(attempt);
+    let poll = move |cx: &mut Context<'_>| {
+        if !revoke {
+            return Poll::Ready(());
+        }
+        if let Some(attempt) = attempt.take() {
+            let _ = attempt.send(credentials.try_revoke_for_test(session));
+        }
+        Pin::new(&mut released).poll(cx).map(drop)
+    };
+    let park = async {
+        if revoke {
+            assert!(
+                attempted.await?.is_none(),
+                "revocation must wait for the first write poll"
+            );
+            kernel.sessions.park(session).await?;
+        }
+        let _ = release.send(());
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+
+    let (sender, receiver) = tokio::net::UnixStream::pair()?;
+    let (_, write_half) = sender.into_split();
+    let (close, mode) = watch::channel(None);
+    if goodbye {
+        close.send(Some(CloseMode::Goodbye(GoodbyeReason::Shutdown)))?;
+    }
+    let codec = fleet_protocol::Codec::MessagePack;
+    let writer = RUN_TOOL_POLL.scope(
+        std::cell::RefCell::new(Box::new(poll)),
+        run_writer(
+            write_half,
+            pending,
+            mode,
+            codec,
+            WAIT,
+            super::writer::AccountOutput {
+                understands: false,
+                labels: None,
+                handoff: false,
+                focused: false,
+                session_labels: false,
+            },
+        ),
+    );
+    Box::pin(tokio::time::timeout(WAIT, async {
+        tokio::try_join!(park, async { Ok(writer.await?) })
+    }))
+    .await??;
+    let mut wire = FramedRead::new(receiver, ClientCodec::new(codec));
+    let frame = wire.next().await.ok_or("missing RunTool response")?;
+    let ServerMessage::Response(reply) = frame?? else {
+        return Err("expected a RunTool response".into());
+    };
+    if goodbye {
+        let frame = wire.next().await.ok_or("missing Goodbye")?;
+        assert!(matches!(
+            frame??,
+            ServerMessage::Goodbye {
+                reason: GoodbyeReason::Shutdown
+            },
+        ));
+    }
+    Ok(reply)
 }
 
 #[cfg(test)]

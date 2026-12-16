@@ -1689,6 +1689,14 @@ impl Kernel {
                 sweep_attachments(&self.attachments, &self.deps.store);
                 Ok(S::Ok)
             }
+            R::RunTool { name, args } => {
+                let result = self.broker.run_read_tool(ctx, &name, args).await;
+                let result = result.ok_or_else(ServiceError::run_tool_unauthorized)?;
+                Ok(S::ToolResult {
+                    text: result.text,
+                    is_error: result.is_error,
+                })
+            }
             R::ListSessions { filter, page } => {
                 self.sessions.list(filter, page).await.map(S::Sessions)
             }
