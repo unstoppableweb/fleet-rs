@@ -8,7 +8,7 @@
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::File;
 use std::io::{self, ErrorKind};
-use std::mem::{MaybeUninit, offset_of, size_of};
+use std::mem::{MaybeUninit, align_of, offset_of, size_of};
 use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::windows::fs::FileExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
@@ -93,6 +93,21 @@ struct FileRenameInfoHead {
     file_name_length: u32,
     file_name: [u16; 1],
 }
+#[repr(C)]
+struct FileFullDirInfo {
+    next_entry_offset: u32,
+    file_index: u32,
+    creation_time: i64,
+    last_access_time: i64,
+    last_write_time: i64,
+    change_time: i64,
+    end_of_file: i64,
+    allocation_size: i64,
+    file_attributes: u32,
+    file_name_length: u32,
+    ea_size: u32,
+    file_name: [u16; 1],
+}
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -132,12 +147,6 @@ unsafe extern "system" {
     ) -> i32;
     fn NtSetInformationFile(h: H, io: *mut Iosb, info: H, len: u32, cls: u32) -> i32;
     fn RtlNtStatusToDosError(status: i32) -> u32;
-}
-#[link(name = "bcrypt")]
-unsafe extern "system" {
-    fn BCryptOpenAlgorithmProvider(a: *mut H, id: *const u16, i: *const u16, f: u32) -> i32;
-    fn BCryptHash(a: H, s: *mut u8, sl: u32, i: *const u8, il: u32, o: *mut u8, ol: u32) -> i32;
-    fn BCryptCloseAlgorithmProvider(a: H, f: u32) -> i32;
 }
 
 fn err_k(kind: ErrorKind, msg: &'static str) -> io::Error {
@@ -1257,40 +1266,71 @@ pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
     abs
 }
 
-/// Normalizes a home path for deterministic Windows named-pipe derivation.
-#[must_use]
-pub fn normalize_pipe_home(home: &Path) -> String {
-    let resolved = canonicalize_best_effort(home);
-    strip_verbatim(&resolved.to_string_lossy()).to_ascii_lowercase()
-}
-
-/// Computes the deterministic daemon named-pipe path for `home` under the current user SID.
-#[must_use]
-pub fn home_pipe_path(home: &Path) -> Option<PathBuf> {
-    let sid = crate::win_ipc_acl::current_user_sid_string().ok()?;
-    let norm = normalize_pipe_home(home);
-    let data = [sid.as_bytes(), &[0], norm.as_bytes()].concat();
-    let (mut alg, sha, mut out) = (null_mut(), [83u16, 72, 65, 50, 53, 54, 0], [0u8; 32]);
-    // SAFETY: `sha` is NUL-terminated `"SHA256"`; `BCryptOpen/Hash/Close` use valid buffers.
-    let st = unsafe {
-        if BCryptOpenAlgorithmProvider(&raw mut alg, sha.as_ptr(), null_mut(), 0) != 0 {
-            return None;
+/// Reports whether open directory handle `dir` contains zero child entries (excluding `.` and `..`).
+///
+/// # Errors
+/// Fails if reopening the scan handle or querying directory entries fails.
+pub fn dir_is_empty(dir: &File) -> io::Result<bool> {
+    let scan = reopen_dir_handle_no_follow(
+        dir,
+        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        SHARE_ALL,
+    )?;
+    let (head, entry_min, align) = (
+        offset_of!(FileFullDirInfo, file_name),
+        size_of::<FileFullDirInfo>(),
+        align_of::<FileFullDirInfo>().max(8),
+    );
+    let (h, mut buf, mut class) = (scan.as_raw_handle(), vec![0u64; 512], 15i32);
+    loop {
+        let bytes = buf.len() * size_of::<u64>();
+        let cap = u32::try_from(bytes).unwrap_or(u32::MAX);
+        // SAFETY: `scan` is valid; `buf` is 8-byte aligned and writable for `cap` bytes.
+        if unsafe { GetFileInformationByHandleEx(h, class, buf.as_mut_ptr().cast(), cap) } == 0 {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error().map(i32::cast_unsigned) {
+                Some(2 | 18) => return Ok(true),
+                Some(122 | 234) if buf.len() < 65_536 => {
+                    buf.resize(buf.len().saturating_mul(2), 0);
+                    continue;
+                }
+                _ => return Err(err),
+            }
         }
-        let op = out.as_mut_ptr();
-        let r = u32::try_from(data.len()).map_or(-1, |l| {
-            BCryptHash(alg, null_mut(), 0, data.as_ptr(), l, op, 32)
-        });
-        BCryptCloseAlgorithmProvider(alg, 0);
-        r
-    };
-    let p: [u8; 8] = out[..8].try_into().ok()?;
-    (st == 0).then(|| PathBuf::from(format!(r"\\.\pipe\fleetd-{:016x}", u64::from_be_bytes(p))))
-}
-
-/// Probes the server PID of the deterministic daemon named pipe for `home`.
-#[must_use]
-pub fn home_pipe_server_pid(home: &Path) -> Option<u32> {
-    home_pipe_path(home).and_then(|pipe| named_pipe_server_pid(&pipe))
+        class = 14;
+        let mut off = 0usize;
+        loop {
+            if off.saturating_add(entry_min) > bytes || !off.is_multiple_of(align) {
+                return Err(io::Error::other("invalid directory entry alignment"));
+            }
+            // SAFETY: `off` is 8-byte aligned and `off + size_of::<FileFullDirInfo>() <= bytes`.
+            let (next, nlen) = unsafe {
+                let e = &*buf.as_ptr().add(off / 8).cast::<FileFullDirInfo>();
+                (
+                    usize::try_from(e.next_entry_offset).unwrap_or(usize::MAX),
+                    usize::try_from(e.file_name_length).unwrap_or(usize::MAX),
+                )
+            };
+            let start = off.saturating_add(head);
+            if nlen == 0 || ((nlen | start) & 1) != 0 || start.saturating_add(nlen) > bytes {
+                return Err(io::Error::other("invalid directory entry name"));
+            }
+            // SAFETY: `start` is 2-byte aligned and `start + nlen <= bytes`.
+            let wide = unsafe {
+                std::slice::from_raw_parts(buf.as_ptr().cast::<u16>().add(start / 2), nlen / 2)
+            };
+            if wide != [u16::from(b'.')] && wide != [u16::from(b'.'), u16::from(b'.')] {
+                return Ok(false);
+            }
+            if next == 0 {
+                break;
+            }
+            off = off
+                .checked_add(next)
+                .filter(|&n| n > off && n < bytes)
+                .ok_or_else(|| io::Error::other("invalid directory entry offset"))?;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1434,10 +1474,14 @@ mod tests {
             ]
         );
         assert!(!dir.path().join("a").exists());
-        assert_eq!(
-            home_pipe_path(&junc.join("missing-leaf")),
-            home_pipe_path(&outside.path().join("missing-leaf"))
-        );
+        assert!(!dir_is_empty(&dir_h).unwrap());
+        let empty_dir = dir.path().join("empty-check");
+        std::fs::create_dir(&empty_dir).unwrap();
+        let empty_h = open_dir_walk_no_follow(&empty_dir).unwrap();
+        assert!(dir_is_empty(&empty_h).unwrap());
+        std::fs::write(empty_dir.join("child"), b"x").unwrap();
+        assert!(!dir_is_empty(&empty_h).unwrap());
+        drop(empty_h);
         std::fs::remove_dir(&junc).unwrap();
         assert!(secret.exists());
     }

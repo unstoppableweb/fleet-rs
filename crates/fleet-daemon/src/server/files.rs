@@ -113,16 +113,6 @@ pub(super) async fn socket_is_live(path: &Path) -> bool {
     }
 }
 
-/// Whether a same-user server is accepting connections on the Windows named pipe at `path`.
-#[cfg(windows)]
-pub(super) async fn socket_is_live(path: &Path) -> Result<bool, ServerError> {
-    let p = path.to_owned();
-    tokio::task::spawn_blocking(move || super::win_pipe::probe_pipe_is_live(&p))
-        .await
-        .unwrap_or_else(|e| Err(io::Error::other(e)))
-        .map_err(|e| ServerError::io("probe named pipe", path, e))
-}
-
 /// Removes a leftover socket file (refuses to delete anything that is not a
 /// socket).
 #[cfg(unix)]
@@ -230,6 +220,7 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), S
             || b.iter().any(|&c| matches!(c, 0 | b'/' | b'\\' | b':'))
             || fleet_core::win_fs::is_reserved_device_name(&leaf.to_string_lossy())
             || crate::win_fs::is_reserved_prefix(leaf)
+            || crate::win_fs::is_8dot3_short_alias(leaf)
     };
     if path.file_name().is_none_or(bad_leaf) {
         return Err(inv("invalid leaf file name"));
@@ -242,6 +233,7 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), S
         return Err(inv("invalid leaf file name"));
     }
     let parent_dir = crate::win_fs::open_existing_private_dir(parent).map_err(err)?;
+    crate::win_fs::reject_existing_reserved_alias(&parent_dir, leaf).map_err(err)?;
     let mut staged = crate::win_fs::StagedPrivateFile::create_temp_in(&parent_dir).map_err(err)?;
     staged.write_all(bytes).map_err(err)?;
     staged.sync_all().map_err(err)?;
@@ -329,6 +321,10 @@ mod tests {
                 missing.join("CON"),
                 missing.join("ads:stream"),
                 missing.join(".fleet-stage-reserved"),
+                missing.join("FLEETS~1"),
+                missing.join("FLEETM~1"),
+                missing.join("FLEET-~1"),
+                missing.join("FL1A2B~1.TMP"),
                 PathBuf::from(format!(r"\\?\{}", path.display())),
                 PathBuf::from(format!(r"\\.\{}", path.display())),
                 PathBuf::from(r"\\?\C:\foo"),
@@ -413,18 +409,25 @@ mod tests {
             .expect_err("lock stays held while blocking sweep runs");
         assert!(matches!(blocked, ServerError::AlreadyRunning { .. }));
         let _ = release_tx.send(());
-        let mut acquired = None;
-        for _ in 0..40 {
-            if let Ok(lock) = InstanceLock::acquire(&paths).await {
-                acquired = Some(lock);
+        // The cancelled `acquire` drops `InstanceLock` inside `spawn_blocking`, removing
+        // `starting.json` before releasing `fleetd.lock`.
+        let lock_path = paths.run_dir.join(LOCK_FILE);
+        let marker = paths.run_dir.join("starting.json");
+        let mut observed_free = false;
+        for _ in 0..80 {
+            let probe = fleet_core::win_ipc_acl::open_private_file(&lock_path, false).unwrap();
+            if probe.try_lock().is_ok() {
+                assert!(
+                    !marker.exists(),
+                    "starting.json must be removed before fleetd.lock is released"
+                );
+                observed_free = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(
-            acquired.is_some(),
-            "lock releases after blocking sweep ends"
-        );
+        assert!(observed_free, "lock releases after blocking sweep ends");
+        let acquired = InstanceLock::acquire(&paths).await.unwrap();
         drop(acquired);
 
         // Mismatched `home` and `run_dir` must fail closed before locking or sweeping.
@@ -438,5 +441,91 @@ mod tests {
             matches!(mismatch_err, ServerError::Io { ref source, .. } if source.kind() == io::ErrorKind::PermissionDenied),
             "{mismatch_err}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_atomic_refuses_ancestor_junction_and_short_alias_reserved_entry() {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStringExt as _;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetShortPathNameW(long: *const u16, short: *mut u16, len: u32) -> u32;
+        }
+
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let target = base.path().join("target");
+        let target_sub = target.join("sub");
+        let _ = crate::win_fs::create_private_dir(&target).unwrap();
+        let _ = crate::win_fs::create_private_dir(&target_sub).unwrap();
+
+        let junc = base.path().join("junc");
+        crate::win_fs::create_test_junction(&junc, &target);
+
+        // `write_atomic` refuses direct and nested paths under an NTFS ancestor junction.
+        for bad in [
+            junc.join("daemon.json"),
+            junc.join("sub").join("daemon.json"),
+        ] {
+            let err = write_atomic(&bad, b"payload", 0o600).unwrap_err();
+            assert!(
+                matches!(err, ServerError::Io { ref source, .. } if source.kind() == io::ErrorKind::PermissionDenied),
+                "{}: {err}",
+                bad.display()
+            );
+        }
+        assert!(!target.join("daemon.json").exists());
+        assert!(!target_sub.join("daemon.json").exists());
+        fs::remove_dir(&junc).unwrap();
+
+        // Reserved staging entry long-name check and 8.3 short alias refusal.
+        let stage_path = target.join(".fleet-stage-short-alias-test");
+        fs::write(&stage_path, b"in-flight-data").unwrap();
+        let target_h = crate::win_fs::open_existing_private_dir(&target).unwrap();
+        assert_eq!(
+            crate::win_fs::reject_existing_reserved_alias(
+                &target_h,
+                OsStr::new(".fleet-stage-short-alias-test"),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        // If this volume generates NTFS 8.3 short names, verify the actual short alias is refused
+        // by both `write_atomic` and `StagedPrivateFile::publish_into`.
+        let long_w = fleet_core::win_ipc_acl::encode_wide_nul(stage_path.as_os_str()).unwrap();
+        let mut short_buf = vec![0u16; 512];
+        // SAFETY: `long_w` is NUL-terminated UTF-16 and `short_buf` is writable.
+        let n = unsafe {
+            GetShortPathNameW(
+                long_w.as_ptr(),
+                short_buf.as_mut_ptr(),
+                u32::try_from(short_buf.len()).unwrap(),
+            )
+        };
+        if n > 0 && (n as usize) < short_buf.len() {
+            let short_path = PathBuf::from(std::ffi::OsString::from_wide(&short_buf[..n as usize]));
+            if let Some(short_leaf) = short_path.file_name()
+                && short_leaf != OsStr::new(".fleet-stage-short-alias-test")
+            {
+                let err = write_atomic(&target.join(short_leaf), b"overwrite", 0o600).unwrap_err();
+                assert!(
+                    matches!(err, ServerError::Io { ref source, .. } if source.kind() == io::ErrorKind::InvalidInput),
+                    "{}: {err}",
+                    short_leaf.to_string_lossy()
+                );
+                let mut stg = crate::win_fs::StagedPrivateFile::create_temp_in(&target_h).unwrap();
+                stg.write_all(b"overwrite").unwrap();
+                assert_eq!(
+                    stg.publish_into(&target_h, short_leaf, true)
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::InvalidInput
+                );
+                assert_eq!(fs::read(&stage_path).unwrap(), b"in-flight-data");
+            }
+        }
+        fs::remove_file(&stage_path).unwrap();
     }
 }
