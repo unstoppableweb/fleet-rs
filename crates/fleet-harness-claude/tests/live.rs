@@ -121,6 +121,7 @@ async fn run_turn(
             | HarnessEvent::AutomaticWithdrawn { .. }
             | HarnessEvent::ModelFault { .. }
             | HarnessEvent::RetryHint { .. }
+            | HarnessEvent::CapacityHint { .. }
             | HarnessEvent::SteerEcho { .. }
             | HarnessEvent::HistoryTurnClosed(_)
             | HarnessEvent::InputSettled { .. } => {}

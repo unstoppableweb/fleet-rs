@@ -395,6 +395,15 @@ pub trait SessionHooks: Send + Sync + 'static {
     /// A turn ended.
     fn turn_ended(&self, event: TurnEnd);
 
+    fn capacity_turn_ended(
+        &self,
+        event: TurnEnd,
+        _model: Option<compact_str::CompactString>,
+        _effort: Option<compact_str::CompactString>,
+    ) {
+        self.turn_ended(event);
+    }
+
     fn cancel_delegate_retry(&self, _session: SessionId, _turn: TurnId) {}
 
     fn session_hidden(&self, _session: SessionId) {}

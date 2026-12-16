@@ -204,7 +204,14 @@ pub(crate) struct ResumeJob {
 }
 
 #[derive(Clone)]
+pub(super) struct CapacitySettings {
+    pub(super) model: Option<CompactString>,
+    pub(super) effort: Option<CompactString>,
+}
+
+#[derive(Clone)]
 pub(super) struct RetryWait {
+    pub(super) capacity: Option<CapacitySettings>,
     pub(super) id: Uuid,
     pub(super) cancel: CancellationToken,
     pub(super) reopening: bool,
@@ -327,7 +334,7 @@ pub(crate) struct Run {
     pub(super) reopen_revision: u64,
     pub(super) turn: Option<TurnStamp>,
     pub(super) retries: u8,
-    pub(super) pending_retry: Option<TurnStamp>,
+    pub(super) pending_retry: Option<(TurnStamp, Option<CapacitySettings>)>,
     pub(super) retry_wait: Option<RetryWait>,
     pub(super) submitting: Option<TurnStamp>,
     pub(super) wait_completion: Option<(TurnStamp, super::settle::Outcome)>,

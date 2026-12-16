@@ -1509,6 +1509,11 @@ impl Actor {
                     self.delivery
                         .push_back(HarnessEvent::SteerEcho { turn, steer });
                 }
+                if let EventKind::TurnEnded { turn, .. } = event
+                    && self.core.take_capacity_end(turn)
+                {
+                    self.delivery.push_back(HarnessEvent::CapacityHint { turn });
+                }
                 let event = match event {
                     EventKind::TurnEnded {
                         turn,
@@ -3087,4 +3092,4 @@ async fn sleep_until_opt(deadline: Option<Instant>) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

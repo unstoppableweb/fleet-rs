@@ -189,7 +189,12 @@ next run on, checked like `fleet_delegate`'s (a bad level is `invalid_request` a
 is sent or changed). Omitted means unchanged; the delegate keeps the new values for later
 runs. The result echoes the effective `model` / `reasoning_effort` when you passed either.
 
-Automatic delegate retries are off by default. To enable them, set `[daemon].delegate_retries` to `true`. Fleet tracks the known limits of automatic delegate retries as follow-up work.
+By default, Fleet retries a failed Codex delegate turn if the provider message is exactly:
+`Selected model is at capacity. Please try a different model.` This does not apply to Claude or ACP.
+Fleet keeps the session, model and effort. It waits 60, 120, 300, 600 and 600 s, plus less than 30 s each time.
+The transcript shows `Capacity: retry n/5 in N s`. After six refusals the parent gets one failure with `5 retries; 6 tries`.
+Set `[daemon].delegate_capacity_retries` to `false` to disable these retries.
+The separate HTTP switch, `[daemon].delegate_retries`, defaults to `false`.
 
 While a delegate waits to retry, Fleet refuses new parent follow-ups with the retryable error `delegate_retry_wait`. Fleet leaves the follow-up unsent. You can send it again after the wait ends.
 

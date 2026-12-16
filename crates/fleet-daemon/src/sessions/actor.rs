@@ -1578,6 +1578,7 @@ pub(super) struct Actor {
     /// notice): when it resets (Unix seconds), if the harness said.
     limit_hit: Option<LimitHit>,
     retry_hint: Option<u16>,
+    capacity_hint: Option<TurnId>,
     last_usage_stop_at: Option<Timestamp>,
     usage_turn_started: Option<(TurnId, std::time::Instant)>,
     /// `final_message` is a proposed plan: a later message does not replace
@@ -1785,6 +1786,7 @@ impl Actor {
             final_message: None,
             limit_hit: None,
             retry_hint: None,
+            capacity_hint: None,
             last_usage_stop_at,
             usage_turn_started: None,
             final_is_plan: false,
@@ -2629,7 +2631,7 @@ impl Actor {
                 let _ = reply.send(stored);
             }
             Command::Notice { notice, reply } => {
-                let result = if notice.code == crate::scheduled::RETRY_EXHAUSTED_CODE {
+                let result = if crate::scheduled::retain_retry_notice(&notice) {
                     self.flush_items().await;
                     self.emitter.retain_notice(self.env.store(), *notice).await
                 } else {
@@ -7706,6 +7708,7 @@ impl Actor {
                 self.on_background(tasks, truncated);
             }
             HarnessEvent::RetryHint { status } => self.retry_hint = Some(status),
+            HarnessEvent::CapacityHint { turn } => self.capacity_hint = Some(turn),
             HarnessEvent::AutomaticWithdrawn { at_open } => self.on_automatic_withdrawn(at_open),
             HarnessEvent::ModelFault {
                 origin,
@@ -7826,6 +7829,7 @@ impl Actor {
         self.usage_turn_started = Some((turn, started_at));
         self.limit_hit = None;
         self.retry_hint = None;
+        self.capacity_hint = None;
     }
 
     /// The session's harness for its quota: a session that named no agent
@@ -9790,6 +9794,20 @@ impl Actor {
             None
         };
         let interrupted = known && self.accepted_interrupt.take() == Some(turn);
+        let capacity_hint = self.capacity_hint.take() == Some(turn);
+        let capacity = self
+            .turn
+            .as_ref()
+            .filter(|active| {
+                capacity_hint
+                    && active.id == turn
+                    && delegate
+                    && !interrupted
+                    && source == TurnEndSource::Provider
+                    && matches!(outcome, TurnOutcome::Failed { .. })
+                    && self.live.row.lock().harness.kind == HarnessKind::Codex
+            })
+            .map(|active| (active.model.clone(), active.effort.clone()));
         let (shutting_down, hit) = if let Some((resets_at, limit_kind, short_retry_after)) =
             stop_evidence.filter(|(reset, _, short)| !(interrupted && reset.is_none() && *short))
         {
@@ -9938,20 +9956,25 @@ impl Actor {
             let parent = self.live.row.lock().parent;
             let closing = self.closing.is_some();
             self.cut_turn |= closing;
-            hooks.turn_ended(TurnEnd {
+            let event = TurnEnd {
                 session: self.id,
                 endpoint,
                 parent,
                 turn,
                 outcome,
-                retry: retry_hinted && !interrupted,
+                retry: (retry_hinted || capacity.is_some()) && !interrupted,
                 source,
                 owned,
                 final_message,
                 closing,
                 report_wait_close: self.closing_report_wait(),
                 background,
-            });
+            };
+            if let Some((model, effort)) = capacity {
+                hooks.capacity_turn_ended(event, model, effort);
+            } else {
+                hooks.turn_ended(event);
+            }
             if uncharged_released {
                 hooks.uncharged_turn_released(self.id, turn, true);
             }

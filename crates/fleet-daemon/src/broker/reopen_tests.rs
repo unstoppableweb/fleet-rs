@@ -2667,6 +2667,11 @@ impl HarnessDriver for ControlledFake {
                 })
             })
             .unwrap_or_default();
+        let capacity = spec
+            .harness
+            .agent
+            .as_deref()
+            .is_some_and(|agent| agent.contains("capacity=1"));
         let close_without_exit = spec
             .harness
             .agent
@@ -2699,6 +2704,7 @@ impl HarnessDriver for ControlledFake {
                 report_steer,
                 interrupt: Arc::clone(&self.interrupt),
                 retry_failures: AtomicUsize::new(retry_failures),
+                capacity,
                 close_without_exit,
                 session,
                 close_refusal,
@@ -2739,6 +2745,7 @@ struct GatedHarness {
     report_steer: Option<tokio::sync::mpsc::UnboundedSender<ReportSteerAttempt>>,
     interrupt: InterruptProbe,
     retry_failures: AtomicUsize,
+    capacity: bool,
     close_without_exit: Option<(SessionId, Arc<crate::test_gate::Gate>)>,
     session: SessionId,
     close_refusal: Option<Arc<Mutex<Option<SessionId>>>>,
@@ -2794,7 +2801,9 @@ impl HarnessSession for GatedHarness {
                 .map_err(|_| HarnessError::Closed)?;
             verdict.await.map_err(|_| HarnessError::Closed)??;
         }
-        if let Some(ContentBlock::Text { text }) = input.content.last_mut()
+        if self.capacity {
+            input.content = TurnInput::text(format!("!wait\n!fail-retry {CAPACITY}")).content;
+        } else if let Some(ContentBlock::Text { text }) = input.content.last_mut()
             && text == DELEGATE_RETRY_INPUT
             && self
                 .retry_failures
@@ -17137,6 +17146,84 @@ async fn stop_during_delegate_retry_wait_reports_stopped_once() {
     .await;
     advance_retry_step(1, child).await;
     assert!(attempts.try_recv().is_err());
+    rig.kernel.shutdown().await;
+}
+
+const CAPACITY: &str = "Selected model is at capacity. Please try a different model.";
+
+async fn refuse_capacity(rig: &Rig, attempt: DispatchAttempt) -> SessionId {
+    let child = attempt.session;
+    let turn = attempt.turn;
+    attempt.reply.send(Ok(())).unwrap();
+    wait_for("the fake waits before refusal", || async {
+        rig.kernel.sessions.in_native_wait(child).then_some(())
+    })
+    .await;
+    rig.probe
+        .sink(child)
+        .send(HarnessEvent::CapacityHint { turn })
+        .await
+        .unwrap();
+    rig.end_person_send_turn(child, turn).await;
+    child
+}
+
+#[tokio::test]
+async fn codex_capacity_retries_five_times_by_default() {
+    let (rig, mut attempts) =
+        retry_rig_with_option(1, DaemonConfig::default().delegate_retries).await;
+    let parent = rig
+        .root_with_harness(HarnessKind::Codex, "fake:chunks=1")
+        .await;
+    let agent = "fake:chunks=1,steer=1,dispatch_gate=1,capacity=1";
+    let (out, child) = tokio::join!(
+        rig.tool(
+            parent,
+            "fleet_delegate",
+            json!({"agent": agent, "prompt": "work"})
+        ),
+        async { refuse_capacity(&rig, retry_dispatch(&mut attempts).await).await },
+    );
+    assert_eq!(out["delegate"], child.to_string());
+    let mut expected = Vec::new();
+    for (number, base) in (1..=5).zip([60, 120, 300, 600, 600]) {
+        assert_retry_wait(&rig, parent, child).await;
+        let delay = crate::scheduled::short_retry_delay(number, child);
+        assert!((base..base + 30).contains(&(delay / 1000)));
+        expected.push(format!("Capacity: retry {number}/5 in {} s", delay / 1000));
+        advance_retry_step(number, child).await;
+        let retry = retry_dispatch(&mut attempts).await;
+        assert_eq!(retry.session, child);
+        assert_retry_input(&retry);
+        refuse_capacity(&rig, retry).await;
+    }
+    let record = retry_record(&rig, parent, child).await;
+    assert_eq!(record.status, DelegationStatus::Failed);
+    let reason = record.results[0].reason.as_deref().unwrap();
+    assert!(reason.contains(CAPACITY));
+    assert!(reason.contains("5 retries; 6 tries"));
+    let label = format!("failed ({reason})");
+    assert_retry_report(&rig, parent, child, DelegationStatus::Failed, &label).await;
+    let page = rig
+        .kernel
+        .sessions
+        .transcript(child, PageRequest::default())
+        .await
+        .unwrap();
+    let notices: Vec<_> = page
+        .items
+        .into_iter()
+        .filter_map(|item| match item.body {
+            ItemBody::Notice(notice) => Some(notice.message),
+            _ => None,
+        })
+        .collect();
+    let (last, waits) = notices.split_last().unwrap();
+    assert_eq!(waits, expected);
+    assert!(
+        last.contains("The provider kept refusing the turn; there are no more automatic tries.")
+    );
+    assert!(last.contains("5 retries; 6 tries"));
     rig.kernel.shutdown().await;
 }
 

@@ -733,6 +733,19 @@ impl SessionHooks for Hooks {
         }
     }
 
+    fn capacity_turn_ended(
+        &self,
+        event: TurnEnd,
+        model: Option<compact_str::CompactString>,
+        effort: Option<compact_str::CompactString>,
+    ) {
+        if let Some(inner) = self.0.upgrade() {
+            let settings = state::CapacitySettings { model, effort };
+            let stamp = inner.stamp_retry(&event, Some(settings));
+            let _ = inner.events.send(HookEvent::Turn(event, stamp));
+        }
+    }
+
     fn cancel_delegate_retry(&self, session: SessionId, turn: TurnId) {
         let Some(inner) = self.0.upgrade() else {
             return;

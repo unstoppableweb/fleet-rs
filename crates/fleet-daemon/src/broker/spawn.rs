@@ -1561,9 +1561,11 @@ impl Inner {
                     Arc::from(authority.followups.as_slice())
                 }),
             }));
+            let capacity = retry.as_ref().and_then(|wait| wait.capacity.clone());
             let guard: SendGuard = Arc::new(move || {
                 let owner = owner.clone();
                 let guard = guard.clone();
+                let capacity = capacity.clone();
                 Box::pin(async move {
                     let inner = owner.upgrade().ok_or_else(|| {
                         ServiceError::unavailable("the delegation broker is closing")
@@ -1571,6 +1573,12 @@ impl Inner {
                     inner.check_resume_owner(attempt)?;
                     if let Some(guard) = guard {
                         guard().await?;
+                    }
+                    if let Some(expected) = capacity {
+                        let row = inner.sessions.get(child).await?;
+                        if row.model != expected.model || row.reasoning_effort != expected.effort {
+                            return Err(ServiceError::conflict("capacity retry settings changed"));
+                        }
                     }
                     inner.check_resume_owner(attempt)
                 })

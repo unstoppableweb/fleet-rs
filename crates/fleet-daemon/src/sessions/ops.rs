@@ -1319,7 +1319,7 @@ impl Env {
                             floor,
                             Timestamp::now(),
                         );
-                        if notice.code == crate::scheduled::RETRY_EXHAUSTED_CODE {
+                        if crate::scheduled::retain_retry_notice(&notice) {
                             return emitter.retain_notice(self.store(), notice).await;
                         }
                         emitter.emit(EventKind::Notice { notice });

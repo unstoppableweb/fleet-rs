@@ -399,7 +399,8 @@ impl UnassignedTurn {
     }
 }
 
-type TurnCompletion = (TurnInfo, &'static str, Option<u64>, bool, bool);
+const CAPACITY_TEXT: &str = "Selected model is at capacity. Please try a different model.";
+type TurnCompletion = (TurnInfo, &'static str, Option<u64>, bool, bool, bool);
 
 fn turn_completion(mut info: TurnInfo, buffered: bool) -> TurnCompletion {
     let buffered_error = info.error.take_if(|_| buffered);
@@ -422,10 +423,12 @@ fn turn_completion(mut info: TurnInfo, buffered: bool) -> TurnCompletion {
             || message.strip_prefix(prefix).unwrap_or(message) == reason
     });
     let retryable = error.is_some_and(crate::protocol::requests::TurnError::retryable);
-    (info, name, status, stream_closed, retryable)
+    let capacity = info.status == TurnStatus::Failed
+        && error.is_some_and(|error| error.message == CAPACITY_TEXT);
+    (info, name, status, stream_closed, retryable, capacity)
 }
 
-fn warn_failed_completion((info, code, status, stream_closed, _): &TurnCompletion) {
+fn warn_failed_completion((info, code, status, stream_closed, ..): &TurnCompletion) {
     if info.status == TurnStatus::Failed {
         tracing::warn!(
             codex_error_info = code,
@@ -448,6 +451,7 @@ pub(crate) struct Engine {
     item_owners: HashSet<String>,
     steer_echoes: HashMap<ItemId, (TurnId, RequestId)>,
     local_ends: Vec<TurnId>,
+    capacity_ends: HashSet<TurnId>,
     reply_ids: HashMap<TurnId, String>,
     echo_owners: HashSet<TurnId>,
     provisional_ends: VecDeque<(TurnId, String)>,
@@ -493,6 +497,7 @@ impl Engine {
             item_owners: HashSet::new(),
             steer_echoes: HashMap::new(),
             local_ends: Vec::new(),
+            capacity_ends: HashSet::new(),
             reply_ids: HashMap::new(),
             echo_owners: HashSet::new(),
             provisional_ends: VecDeque::new(),
@@ -1492,6 +1497,10 @@ impl Engine {
             })
     }
 
+    pub(crate) fn take_capacity_end(&mut self, turn: TurnId) -> bool {
+        self.capacity_ends.remove(&turn)
+    }
+
     /// Whether a locally ended turn may still be running during unload.
     /// This is not proof that any specific dispatch ended.
     pub(crate) fn turn_end_unconfirmed(&self) -> bool {
@@ -1563,7 +1572,7 @@ impl Engine {
     }
 
     fn finish_native_turn(&mut self, completion: &TurnCompletion, out: &mut Vec<EventKind>) {
-        let (ref info, _, _, _, retryable) = *completion;
+        let (ref info, .., retryable, capacity) = *completion;
         // Offered before `TurnEnded`, so the daemon knows of the plan by the
         // time anyone hears the turn ended (a waiting client reads it then);
         // the daemon publishes it after the turn's end, for older clients.
@@ -1578,6 +1587,7 @@ impl Engine {
                 warn_failed_completion(completion);
                 let message = match &info.error {
                     Some(error) => error.display(),
+                    None if capacity => CAPACITY_TEXT.to_owned(),
                     None => "turn failed".to_owned(),
                 };
                 // A usage or rate limit says so the way Claude's rejected
@@ -1635,6 +1645,9 @@ impl Engine {
             .filter(|turn| turn.provenance != Provenance::System)
             .map(|turn| turn.fleet);
         if let Some(fleet) = owner {
+            if capacity {
+                self.capacity_ends.insert(fleet);
+            }
             if self.take_history_identity(fleet, &info.id) {
                 let mut state = self.shared.lock();
                 state.history_started_turn = Some(fleet);
