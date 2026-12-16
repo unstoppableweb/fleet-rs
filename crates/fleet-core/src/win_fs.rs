@@ -720,6 +720,25 @@ pub fn walk_existing_prefix_pinned_no_follow(
 /// Like [`walk_existing_prefix_pinned_no_follow`], calling `on_retry` on sharing retries.
 pub fn walk_existing_prefix_pinned_no_follow_with(
     path: &Path,
+    on_retry: impl FnMut(usize),
+) -> io::Result<(Vec<File>, Vec<OsString>)> {
+    walk_existing_prefix_pinned_inner(path, true, on_retry)
+}
+
+/// Like [`walk_existing_prefix_pinned_no_follow`], with one attempt per component.
+///
+/// # Errors
+/// Fails on root-only/relative/device paths, any reparse point (`PermissionDenied`),
+/// non-directory ancestors (`NotADirectory`), sharing violations, or OS errors.
+pub fn walk_existing_prefix_pinned_no_follow_no_retry(
+    path: &Path,
+) -> io::Result<(Vec<File>, Vec<OsString>)> {
+    walk_existing_prefix_pinned_inner(path, false, |_| {})
+}
+
+fn walk_existing_prefix_pinned_inner(
+    path: &Path,
+    retry: bool,
     mut on_retry: impl FnMut(usize),
 ) -> io::Result<(Vec<File>, Vec<OsString>)> {
     let (root_w, mut parts) = parse_walk_path(path)?;
@@ -736,11 +755,14 @@ pub fn walk_existing_prefix_pinned_no_follow_with(
     for i in 0..parent_count {
         let spec = (mid, SHARE_NO_DELETE, oe, dk, OBJ_CASE_INSENSITIVE);
         let cur = pinned.last().ok_or_else(|| io::Error::other("no root"))?;
-        match retry_sharing_with(
-            // SAFETY: Null security descriptor is always valid for `open_child_raw`.
-            || unsafe { open_child_raw(cur, &parts[i], spec, null_mut()) },
-            &mut on_retry,
-        ) {
+        // SAFETY: Null security descriptor is always valid for `open_child_raw`.
+        let open = || unsafe { open_child_raw(cur, &parts[i], spec, null_mut()) };
+        let res = if retry {
+            retry_sharing_with(open, &mut on_retry)
+        } else {
+            open()
+        };
+        match res {
             Ok(next) => pinned.push(next),
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 let tail = parts.split_off(i);

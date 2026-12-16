@@ -177,13 +177,18 @@ impl Paths {
     /// Best-effort PID of a daemon in startup, including backup/migration.
     #[cfg(windows)]
     pub fn starting_pid(&self) -> Option<u32> {
+        let pid = Self::read_starting_marker(&self.run_dir.join("starting.json"))?;
+        (crate::process::is_alive(pid) && self.daemon_is_locked().ok()?).then_some(pid)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn read_starting_marker(path: &Path) -> Option<u32> {
         #[derive(Deserialize)]
         struct Starting {
             pid: u32,
             state: String,
         }
-        let path = self.run_dir.join("starting.json");
-        let file = fleet_core::win_ipc_acl::open_private_read(&path).ok()?;
+        let file = fleet_core::win_ipc_acl::open_private_read(path).ok()?;
         let meta = file.metadata().ok()?;
         if !meta.is_file() || meta.len() > 4096 {
             return None;
@@ -193,10 +198,10 @@ impl Paths {
         if buf.len() > 4096 {
             return None;
         }
-        let st = serde_json::from_slice::<Starting>(&buf)
+        serde_json::from_slice::<Starting>(&buf)
             .ok()
-            .filter(|s| s.state == "starting")?;
-        (crate::process::is_alive(st.pid) && self.daemon_is_locked().ok()?).then_some(st.pid)
+            .filter(|s| s.state == "starting")
+            .map(|s| s.pid)
     }
 
     /// Best-effort PID of a daemon in startup, including backup/migration.

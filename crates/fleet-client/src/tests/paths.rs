@@ -164,23 +164,30 @@ fn windows_daemon_lock_and_starting_pid_contract() {
         Some(32)
     );
     assert!(paths.daemon_is_locked().unwrap() && paths.starting_pid() == Some(pid));
+    assert_eq!(Paths::read_starting_marker(&marker), Some(pid));
 
-    // Hard-linked marker is rejected while the lock is held.
+    // Hard-linked marker is rejected directly and while the lock is held.
     let hl = paths.run_dir.join("starting.hl");
     std::fs::hard_link(&marker, &hl).unwrap();
+    assert_eq!(Paths::read_starting_marker(&marker), None);
     assert_eq!(paths.starting_pid(), None);
     std::fs::remove_file(&hl).unwrap();
+    assert_eq!(Paths::read_starting_marker(&marker), Some(pid));
     assert_eq!(paths.starting_pid(), Some(pid));
 
-    // Ancestor-junction marker path is rejected while the lock is held.
+    // Ancestor-junction marker path is rejected in isolation from lock probing.
     let junc = base.path().join("home-junc");
     create_junction(&junc, &home);
+    let junc_marker = junc.join("run").join("starting.json");
+    assert!(std::fs::read(&junc_marker).is_ok());
+    assert_eq!(Paths::read_starting_marker(&junc_marker), None);
     assert_eq!(Paths::new(&junc).starting_pid(), None);
     let _ = std::fs::remove_dir(&junc);
 
-    // Weak-DACL marker is rejected while the lock is held.
+    // Weak-DACL marker is rejected directly and while the lock is held.
     std::fs::remove_file(&marker).unwrap();
     std::fs::write(&marker, format!(r#"{{"pid":{pid},"state":"starting"}}"#)).unwrap();
+    assert_eq!(Paths::read_starting_marker(&marker), None);
     assert_eq!(paths.starting_pid(), None);
     std::fs::remove_file(&marker).unwrap();
 

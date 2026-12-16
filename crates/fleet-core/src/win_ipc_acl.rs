@@ -188,7 +188,11 @@ impl OwnerOnlySd {
 const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
 const WRITE_DAC: u32 = 0x0004_0000;
 const WRITE_OWNER: u32 = 0x0008_0000;
+const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
+const FILE_GENERIC_EXECUTE: u32 = 0x0012_00A0;
 const GENERIC_ALL: u32 = 0x1000_0000;
+const GENERIC_EXECUTE: u32 = 0x2000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const GENERIC_READ: u32 = 0x8000_0000;
 const FILE_WRITE_DATA: u32 = 0x0000_0002;
@@ -296,7 +300,24 @@ fn is_system_or_admin_sid(sid: Raw) -> bool {
     }
 }
 
-fn verify_safe_to_tighten(dacl: Raw, usid: Raw) -> io::Result<()> {
+fn expand_file_access(mask: u32) -> u32 {
+    let mut out = mask & FILE_ALL_ACCESS;
+    if (mask & GENERIC_ALL) != 0 {
+        out |= FILE_ALL_ACCESS;
+    }
+    if (mask & GENERIC_READ) != 0 {
+        out |= win_fs::FILE_GENERIC_READ;
+    }
+    if (mask & GENERIC_WRITE) != 0 {
+        out |= FILE_GENERIC_WRITE;
+    }
+    if (mask & GENERIC_EXECUTE) != 0 {
+        out |= FILE_GENERIC_EXECUTE;
+    }
+    out
+}
+
+fn verify_no_untrusted_write(dacl: Raw, usid: Raw) -> io::Result<()> {
     if dacl.is_null() {
         return Err(denied("null DACL grants untrusted access"));
     }
@@ -309,6 +330,41 @@ fn verify_safe_to_tighten(dacl: Raw, usid: Raw) -> io::Result<()> {
                 "existing directory grants untrusted write or permission rights",
             ));
         }
+    }
+    Ok(())
+}
+
+fn verify_safe_to_tighten(dacl: Raw, usid: Raw) -> io::Result<()> {
+    if dacl.is_null() {
+        return Err(denied("null DACL grants untrusted access"));
+    }
+    let (mut dir_mask, mut oi_mask, mut ci_mask) = (0u32, 0u32, 0u32);
+    for idx in 0..acl_ace_count(dacl)? {
+        let (flags, mask, sid) = read_allowed_ace(dacl, idx)?;
+        // SAFETY: `sid` is validated within ACE bounds and `usid` is valid.
+        if unsafe { EqualSid(sid, usid) != 0 } {
+            let eff = expand_file_access(mask);
+            if (flags & 0x08) == 0 {
+                dir_mask |= eff;
+            }
+            if (flags & 0x04) == 0 {
+                if (flags & 0x01) != 0 {
+                    oi_mask |= eff;
+                }
+                if (flags & 0x02) != 0 {
+                    ci_mask |= eff;
+                }
+            }
+        } else if !is_system_or_admin_sid(sid) && (mask & UNTRUSTED_WRITE_MASK) != 0 {
+            return Err(denied(
+                "existing directory grants untrusted write or permission rights",
+            ));
+        }
+    }
+    if dir_mask != FILE_ALL_ACCESS || oi_mask != FILE_ALL_ACCESS || ci_mask != FILE_ALL_ACCESS {
+        return Err(denied(
+            "existing directory lacks full inheritable owner access",
+        ));
     }
     Ok(())
 }
@@ -377,24 +433,33 @@ fn resolve_walk_path(path: &Path) -> io::Result<Cow<'_, Path>> {
 
 const SHARING_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
 
-fn retry_sharing_bounded<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    let deadline = std::time::Instant::now() + SHARING_RETRY_BUDGET;
+fn retry_sharing_until<T>(
+    deadline: std::time::Instant,
+    mut op: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
     let mut delay_ms = 0u64;
     loop {
         match op() {
             Err(err) if err.raw_os_error() == Some(32) => {
-                let now = std::time::Instant::now();
-                if now >= deadline {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    return Err(err);
+                };
+                if rem.is_zero() {
                     return Err(err);
                 }
                 if delay_ms == 0 {
                     std::thread::yield_now();
                     delay_ms = 1;
                 } else {
-                    let sleep = std::time::Duration::from_millis(delay_ms)
-                        .min(deadline.saturating_duration_since(now));
+                    let sleep = std::time::Duration::from_millis(delay_ms);
+                    if sleep >= rem {
+                        return Err(err);
+                    }
                     std::thread::sleep(sleep);
                     delay_ms = (delay_ms * 2).min(25);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(err);
                 }
             }
             res => return res,
@@ -416,7 +481,7 @@ fn verify_trusted_parent_dir(parent_dir: &File) -> io::Result<()> {
     let (_ub, usid) = current_user_sid()?;
     let (_, owner, dacl, _guard) = query_owner_and_dacl(&dir)?;
     verify_strict_owner(owner, usid)?;
-    verify_safe_to_tighten(dacl, usid)
+    verify_no_untrusted_write(dacl, usid)
 }
 
 #[cfg(test)]
@@ -425,7 +490,12 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-fn create_private_child_dir(parent: &File, name: &OsStr, allow_tighten: bool) -> io::Result<File> {
+fn create_private_child_dir(
+    parent: &File,
+    name: &OsStr,
+    allow_tighten: bool,
+    deadline: std::time::Instant,
+) -> io::Result<File> {
     let (sd, acc, all) = (
         OwnerOnlySd::for_user_ace("A;OICI;FA")?,
         win_fs::DIR_READ_ACCESS,
@@ -470,7 +540,7 @@ fn create_private_child_dir(parent: &File, name: &OsStr, allow_tighten: bool) ->
             } else {
                 win_fs::SHARE_NO_DELETE
             };
-            let ro = retry_sharing_bounded(|| {
+            let ro = retry_sharing_until(deadline, || {
                 win_fs::open_child_no_follow(parent, name, acc, share, oe, dir_kind)
             })?;
             if win_fs::file_identity(&ro)?.stable_id()? != initial {
@@ -484,13 +554,13 @@ fn create_private_child_dir(parent: &File, name: &OsStr, allow_tighten: bool) ->
         Err(err) => return Err(err),
     }
     if !allow_tighten {
-        let ro = retry_sharing_bounded(|| {
+        let ro = retry_sharing_until(deadline, || {
             win_fs::open_child_no_follow(parent, name, acc, win_fs::SHARE_NO_DELETE, oe, dir_kind)
         })?;
         verify_private_handle(&ro, true)?;
         return Ok(ro);
     }
-    let ro = retry_sharing_bounded(|| {
+    let ro = retry_sharing_until(deadline, || {
         win_fs::open_child_no_follow(parent, name, acc, all, oe, dir_kind)
     })?;
     let initial = win_fs::file_identity(&ro)?.stable_id()?;
@@ -502,7 +572,7 @@ fn create_private_child_dir(parent: &File, name: &OsStr, allow_tighten: bool) ->
     verify_strict_owner(ro_owner, usid)?;
     verify_safe_to_tighten(ro_dacl, usid)?;
 
-    let rw = retry_sharing_bounded(|| {
+    let rw = retry_sharing_until(deadline, || {
         win_fs::open_child_no_follow(
             parent,
             name,
@@ -533,11 +603,14 @@ fn create_private_child_dir(parent: &File, name: &OsStr, allow_tighten: bool) ->
 ///
 /// Walks existing ancestors without following reparse points, creates missing components with
 /// a protected owner-only DACL, and tightens an existing user-owned leaf directory whose DACL
-/// contains no deny ACEs and grants no untrusted write or permission rights.
+/// contains no deny ACEs, grants full inheritable owner access, and grants no untrusted write
+/// or permission rights.
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + SHARING_RETRY_BUDGET;
     let abs = resolve_walk_path(dir)?;
-    let (mut pinned, tail) =
-        retry_sharing_bounded(|| win_fs::walk_existing_prefix_pinned_no_follow(&abs))?;
+    let (mut pinned, tail) = retry_sharing_until(deadline, || {
+        win_fs::walk_existing_prefix_pinned_no_follow_no_retry(&abs)
+    })?;
     let Some((leaf, intermediates)) = tail.split_last() else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -546,10 +619,10 @@ pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     };
     for comp in intermediates {
         let parent = pinned.last().ok_or_else(|| io::Error::other("no parent"))?;
-        pinned.push(create_private_child_dir(parent, comp, false)?);
+        pinned.push(create_private_child_dir(parent, comp, false, deadline)?);
     }
     let parent = pinned.last().ok_or_else(|| io::Error::other("no parent"))?;
-    let _leaf = create_private_child_dir(parent, leaf, true)?;
+    let _leaf = create_private_child_dir(parent, leaf, true, deadline)?;
     drop(pinned);
     Ok(())
 }
@@ -562,11 +635,17 @@ fn map_dir_as_denied(err: io::Error) -> io::Error {
     }
 }
 
-fn open_private_existing(path: &Path, access: u32, share: u32) -> io::Result<File> {
+fn open_private_existing_until(
+    path: &Path,
+    access: u32,
+    share: u32,
+    deadline: std::time::Instant,
+) -> io::Result<File> {
     let abs = resolve_walk_path(path)?;
-    let (parent, leaf) = retry_sharing_bounded(|| win_fs::open_parent_and_leaf_no_follow(&abs))?;
+    let (parent, leaf) =
+        retry_sharing_until(deadline, || win_fs::open_parent_and_leaf_no_follow(&abs))?;
     verify_trusted_parent_dir(parent.dir())?;
-    let file = retry_sharing_bounded(|| {
+    let file = retry_sharing_until(deadline, || {
         win_fs::open_child_no_follow(
             parent.dir(),
             &leaf,
@@ -584,8 +663,10 @@ fn open_private_existing(path: &Path, access: u32, share: u32) -> io::Result<Fil
 
 /// Atomically creates a new file with an owner-only protected DACL (`O:{sid}D:P(A;;FA;;;{sid})`).
 pub fn create_private_file_new(path: &Path) -> io::Result<File> {
+    let deadline = std::time::Instant::now() + SHARING_RETRY_BUDGET;
     let abs = resolve_walk_path(path)?;
-    let (parent, leaf) = retry_sharing_bounded(|| win_fs::open_parent_and_leaf_no_follow(&abs))?;
+    let (parent, leaf) =
+        retry_sharing_until(deadline, || win_fs::open_parent_and_leaf_no_follow(&abs))?;
     verify_trusted_parent_dir(parent.dir())?;
     let sd = OwnerOnlySd::for_user_ace("A;;FA")?;
     // SAFETY: `sd.raw_descriptor()` is a valid self-relative SD alive for the call.
@@ -609,8 +690,10 @@ pub fn create_private_file_new(path: &Path) -> io::Result<File> {
 
 /// Opens (or creates when `create` is true) a non-reparse owner-only file without delete sharing.
 pub fn open_private_file(path: &Path, create: bool) -> io::Result<File> {
+    let deadline = std::time::Instant::now() + SHARING_RETRY_BUDGET;
     let abs = resolve_walk_path(path)?;
-    let (parent, leaf) = retry_sharing_bounded(|| win_fs::open_parent_and_leaf_no_follow(&abs))?;
+    let (parent, leaf) =
+        retry_sharing_until(deadline, || win_fs::open_parent_and_leaf_no_follow(&abs))?;
     verify_trusted_parent_dir(parent.dir())?;
     if create {
         let sd = OwnerOnlySd::for_user_ace("A;;FA")?;
@@ -659,7 +742,7 @@ pub fn open_private_file(path: &Path, create: bool) -> io::Result<File> {
                     }
                 }
                 drop(created);
-                let file = retry_sharing_bounded(|| {
+                let file = retry_sharing_until(deadline, || {
                     win_fs::open_child_no_follow(
                         parent.dir(),
                         &leaf,
@@ -686,7 +769,7 @@ pub fn open_private_file(path: &Path, create: bool) -> io::Result<File> {
             Err(err) => return Err(err),
         }
     }
-    let file = retry_sharing_bounded(|| {
+    let file = retry_sharing_until(deadline, || {
         win_fs::open_child_no_follow(
             parent.dir(),
             &leaf,
@@ -705,17 +788,34 @@ pub fn open_private_file(path: &Path, create: bool) -> io::Result<File> {
 /// Opens an existing non-reparse owner-only file for reading without following ancestor reparse
 /// points.
 pub fn open_private_read(path: &Path) -> io::Result<File> {
-    open_private_existing(
+    open_private_existing_until(
         path,
         win_fs::FILE_GENERIC_READ | win_fs::READ_CONTROL,
         win_fs::SHARE_ALL,
+        std::time::Instant::now() + SHARING_RETRY_BUDGET,
+    )
+}
+
+/// Opens an existing non-reparse owner-only file for reading with a single attempt and zero
+/// sharing retries.
+pub fn open_private_read_no_retry(path: &Path) -> io::Result<File> {
+    open_private_existing_until(
+        path,
+        win_fs::FILE_GENERIC_READ | win_fs::READ_CONTROL,
+        win_fs::SHARE_ALL,
+        std::time::Instant::now(),
     )
 }
 
 /// Opens an existing non-reparse owner-only file for append-only writes without following
 /// ancestor reparse points or allowing delete sharing.
 pub fn open_private_append(path: &Path) -> io::Result<File> {
-    open_private_existing(path, PRIVATE_APPEND_ACCESS, win_fs::SHARE_NO_DELETE)
+    open_private_existing_until(
+        path,
+        PRIVATE_APPEND_ACCESS,
+        win_fs::SHARE_NO_DELETE,
+        std::time::Instant::now() + SHARING_RETRY_BUDGET,
+    )
 }
 
 #[cfg(test)]
@@ -1063,6 +1163,12 @@ mod tests {
 
     #[test]
     fn parallel_first_time_lock_creation_retries_sharing_contention() {
+        struct BarrierGuard<'a>(&'a Barrier);
+        impl Drop for BarrierGuard<'_> {
+            fn drop(&mut self) {
+                self.0.wait();
+            }
+        }
         use std::sync::{Arc, Barrier, mpsc};
         use std::time::Duration;
 
@@ -1102,22 +1208,110 @@ mod tests {
             let b = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
                 b.wait();
-                let f = open_private_file(&p, true).unwrap();
-                let acquired = match f.try_lock() {
-                    Ok(()) => true,
-                    Err(std::fs::TryLockError::WouldBlock) => false,
-                    Err(std::fs::TryLockError::Error(err)) => panic!("lock error: {err}"),
+                let mut held: Option<File> = None;
+                let release = BarrierGuard(&b);
+                let res: Result<bool, String> = match open_private_file(&p, true) {
+                    Ok(f) => match f.try_lock() {
+                        Ok(()) => {
+                            held = Some(f);
+                            Ok(true)
+                        }
+                        Err(std::fs::TryLockError::WouldBlock) => {
+                            held = Some(f);
+                            Ok(false)
+                        }
+                        Err(std::fs::TryLockError::Error(err)) => Err(format!("lock error: {err}")),
+                    },
+                    Err(err) => Err(format!("open error: {err}")),
                 };
-                b.wait();
-                drop(f);
-                acquired
+                drop(release);
+                drop(held);
+                res
             }));
         }
-        let locked_count = handles
+        let outcomes: Vec<Result<bool, String>> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for outcome in &outcomes {
+            assert!(outcome.is_ok(), "worker failed: {outcome:?}");
+        }
+        let locked_count = outcomes
             .into_iter()
-            .map(|h| h.join().unwrap())
-            .filter(|&acquired| acquired)
+            .filter(|outcome| matches!(outcome, Ok(true)))
             .count();
         assert_eq!(locked_count, 1);
+    }
+
+    #[test]
+    fn ensure_private_dir_refuses_restricted_owner_dacl_without_widening() {
+        let sid = current_user_sid_string().unwrap();
+        let base_dir = tempfile::tempdir().unwrap();
+        let base = base_dir.path();
+        for (nm, sddl) in [
+            ("ro_owner", format!("O:{sid}D:P(A;OICI;FR;;;{sid})")),
+            ("empty_dacl", format!("O:{sid}D:P")),
+            ("no_inherit", format!("O:{sid}D:P(A;;FA;;;{sid})")),
+            ("no_prop", format!("O:{sid}D:P(A;OICINP;FA;;;{sid})")),
+            ("oi_only", format!("O:{sid}D:P(A;OI;FA;;;{sid})")),
+        ] {
+            let dir = base.join(nm);
+            let dir_h = create_dir_with_sddl(&dir, &sddl);
+            let before = handle_sddl(&dir_h);
+            assert_eq!(
+                ensure_private_dir(&dir).unwrap_err().kind(),
+                K::PermissionDenied,
+                "case {nm} should be refused"
+            );
+            assert_eq!(handle_sddl(&dir_h), before, "case {nm} DACL mutated");
+            win_fs::delete_handle(&dir_h).unwrap();
+        }
+    }
+
+    #[test]
+    fn retry_sharing_until_respects_deadline_and_no_retry_read_fails_immediately() {
+        use std::time::{Duration, Instant};
+
+        // Expired deadline runs one attempt and zero retries.
+        let mut attempts = 0usize;
+        let err = retry_sharing_until(Instant::now(), || {
+            attempts += 1;
+            Err::<(), _>(io::Error::from_raw_os_error(32))
+        })
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(32));
+        assert_eq!(attempts, 1);
+
+        // Attempt crossing the deadline starts zero further retries.
+        let mut crossed_attempts = 0usize;
+        let err = retry_sharing_until(Instant::now() + Duration::from_millis(10), || {
+            crossed_attempts += 1;
+            std::thread::sleep(Duration::from_millis(20));
+            Err::<(), _>(io::Error::from_raw_os_error(32))
+        })
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(32));
+        assert_eq!(crossed_attempts, 1);
+
+        // Short budget bounds total retries and finishes well below the default 250ms budget.
+        let budget_start = Instant::now();
+        let mut short_attempts = 0usize;
+        let err = retry_sharing_until(budget_start + Duration::from_millis(25), || {
+            short_attempts += 1;
+            Err::<(), _>(io::Error::from_raw_os_error(32))
+        })
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(32));
+        assert!((1..=7).contains(&short_attempts));
+        assert!(budget_start.elapsed() < Duration::from_millis(150));
+
+        // Single-attempt private read fails on an exclusive handle without sleeping.
+        let base_dir = tempfile::tempdir().unwrap();
+        let run_dir = base_dir.path().join("run");
+        ensure_private_dir(&run_dir).unwrap();
+        let excl_path = run_dir.join("excl.stderr");
+        let _excl = create_private_file_new(&excl_path).unwrap();
+        let start = Instant::now();
+        let err = open_private_read_no_retry(&excl_path).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(32));
+        assert!(start.elapsed() < Duration::from_millis(100));
     }
 }
