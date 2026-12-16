@@ -3014,7 +3014,11 @@ that harness is gone or at its usage limit and costs no model call.
 - Discovery: `$FLEET_HOME/run/daemon.json` `{pid, started_at, protocol:
   {min,max}, build, socket, mcp_http?}`; auth token in `$FLEET_HOME/run/token`
   (0600 on Unix; owner-only protected DACL on Windows for the run dir and
-  private files, plus file-based startup/instance locks).
+  private files, plus file-based startup/instance locks). On Windows, async
+  client discovery and token reads retry `ERROR_SHARING_VIOLATION` (OS error
+  32) through `spawn_blocking` and `tokio::time::sleep` within the remaining
+  connection deadline, and `fleet` `Ctx::running_client` retries OS error 32
+  alongside `ConnectionAborted` within its 3-second budget.
 - Handshake: client `Hello{protocol range, codec, client_kind}` → server
   `Challenge{nonce}` → client `Auth{proof: hmac_sha256(token, nonce),
   session?: {session, proof: hmac_sha256(session secret, nonce)}}` → server
@@ -4136,7 +4140,10 @@ that harness is gone or at its usage limit and costs no model call.
   replacement target identity before setting `O:{sid}D:P(A;;FA;;;{sid})`
   under an `RWH` oplock while holding `SHARE_NONE`, re-verifying the staged
   handle, dropping the target handle, and renaming into `dst`. Flushing runs
-  before the target probe.
+  before the target probe. On Win32 errors `5` (`ERROR_ACCESS_DENIED`) and `32`
+  (`ERROR_SHARING_VIOLATION`), the publish rename retries up to 10 attempts at
+  5 ms spacing, re-verifying `dst` and any replacement target's `StableFileId`
+  before each retry.
   Starting when `O:{sid}D:P(A;;FA;;;{sid})` is set (for attribute-only opens
   that do not break an oplock) and between oplock release and rename, only the
   same user or a principal with backup/restore or take-ownership privilege can
@@ -4173,11 +4180,20 @@ that harness is gone or at its usage limit and costs no model call.
   or has not run.
   Callers reopen without following links and verify again after a move. On
   Windows, `server/files.rs` and `secrets/vault.rs` write through
-  `StagedPrivateFile`; `server.rs` (`InstanceLock::acquire`) sweeps `run_dir`
-  `.fleet-stage-*` and `.fleet-move-*` leftovers after lock acquisition, and
-  `secrets/vault.rs` (`sweep_startup_leftovers`) sweeps vault leftovers under
-  an owned `InstanceLock` for the same data root. Private move helpers remain
-  unwired for the attachments follow-up.
+  `StagedPrivateFile`; `server/files.rs::write_atomic` checks the original path
+  before `std::path::absolute`, rejecting missing, empty, or prefix-only
+  parents, drive-relative paths, verbatim or device namespace prefixes across
+  slash and backslash spellings, `..`, trailing `.`, spaces, or separators,
+  colons, reserved device names, and `.fleet-stage-`/`.fleet-move-` prefixes.
+  `server.rs` (`InstanceLock::acquire`) sweeps `run_dir` `.fleet-stage-*` and
+  `.fleet-move-*` leftovers after lock acquisition, and `secrets/vault.rs`
+  (`sweep_startup_leftovers`) sweeps vault leftovers under an owned
+  `InstanceLock` for the same data root. On Windows, `FileVault::open` requires
+  a protected owner-only DACL on `$FLEET_HOME/secrets` without tightening an
+  existing directory; developers upgrading from an earlier Windows build that
+  created an unprotected `secrets` directory must remove that directory before
+  starting `fleetd`. Private move helpers remain unwired for the attachments
+  follow-up.
 
 ## 5. Persistence (`fleet-store`)
 

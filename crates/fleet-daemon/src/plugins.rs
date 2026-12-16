@@ -2079,7 +2079,7 @@ fn marketplace_candidates(dir: &Path) -> Vec<PathBuf> {
                             if source.is_empty() || source.contains(['\\', ':']) {
                                 return None;
                             }
-                            if matches!(source, "." | "./") {
+                            if source == "./" {
                                 ""
                             } else {
                                 let r = source.trim_start_matches("./");
@@ -2123,15 +2123,6 @@ fn marketplace_candidates(dir: &Path) -> Vec<PathBuf> {
     found.extend(children("plugins", Layout::Source.marker_paths()));
     if let Some(listed) = listed {
         if found.is_empty() {
-            #[cfg(windows)]
-            if listed.is_empty()
-                && Layout::ALL
-                    .into_iter()
-                    .flat_map(Layout::marker_paths)
-                    .any(|marker| real_file(dir, marker))
-            {
-                return vec![dir.to_path_buf()];
-            }
             return listed.into_iter().collect();
         }
         let native = listed.into_iter().filter(|candidate| {
@@ -2707,35 +2698,45 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn marketplace_root_sources_and_fallback_work_while_escape_paths_fail() {
+    fn windows_marketplace_sources_match_unix_rules_and_refuse_escape_paths() {
         let tmp = tempfile::tempdir().unwrap();
         let outside = tmp.path().join("escape");
         std::fs::create_dir(&outside).unwrap();
 
-        // Explicit `"./"` and `"."` root sources resolve to the marketplace root.
-        for (label, src) in [("dot-slash", "./"), ("dot", ".")] {
-            let m = tmp.path().join(label);
-            std::fs::create_dir_all(m.join(".claude-plugin")).unwrap();
-            std::fs::write(
-                m.join(".claude-plugin/marketplace.json"),
-                format!(r#"{{"plugins":[{{"source":"{src}"}}]}}"#),
-            )
-            .unwrap();
-            assert_eq!(marketplace_candidates(&m), vec![m.clone()], "{label}");
-        }
-
-        // Root-level plugin marker fallback runs when filtered marketplace entries leave no child candidates.
-        let fallback = tmp.path().join("root-fallback");
-        std::fs::create_dir_all(fallback.join(".claude-plugin")).unwrap();
-        std::fs::write(fallback.join("plugin.yaml"), "name: root-plug\n").unwrap();
+        // Explicit `"./"` resolves to the marketplace root; `"."` is refused matching Unix.
+        let dot_slash = tmp.path().join("dot-slash");
+        std::fs::create_dir_all(dot_slash.join(".claude-plugin")).unwrap();
         std::fs::write(
-            fallback.join(".claude-plugin/marketplace.json"),
-            r#"{"plugins":[{"source":"C:escape"},{"source":"..\\escape"},{"source":"../escape"}]}"#,
+            dot_slash.join(".claude-plugin/marketplace.json"),
+            r#"{"plugins":[{"source":"./"}]}"#,
         )
         .unwrap();
-        assert_eq!(marketplace_candidates(&fallback), vec![fallback.clone()]);
+        assert_eq!(marketplace_candidates(&dot_slash), vec![dot_slash.clone()]);
 
-        // Unsafe drive, root, backslash, colon, and parent paths are refused while `./good` resolves.
+        let dot = tmp.path().join("dot");
+        std::fs::create_dir_all(dot.join(".claude-plugin")).unwrap();
+        std::fs::write(dot.join("plugin.yaml"), "name: root-plug\n").unwrap();
+        std::fs::write(
+            dot.join(".claude-plugin/marketplace.json"),
+            r#"{"plugins":[{"source":"."}]}"#,
+        )
+        .unwrap();
+        assert_eq!(marketplace_candidates(&dot), Vec::<PathBuf>::new());
+
+        // Empty or filtered manifests with a root marker return no candidates matching Unix.
+        let empty = tmp.path().join("empty-manifest");
+        std::fs::create_dir_all(empty.join(".claude-plugin")).unwrap();
+        std::fs::write(empty.join("plugin.yaml"), "name: root-plug\n").unwrap();
+        for manifest in [
+            r#"{"plugins":[]}"#,
+            r#"{"plugins":[{"source":"./missing"}]}"#,
+            r#"{"plugins":[{"source":"C:escape"},{"source":"..\\escape"},{"source":"../escape"}]}"#,
+        ] {
+            std::fs::write(empty.join(".claude-plugin/marketplace.json"), manifest).unwrap();
+            assert_eq!(marketplace_candidates(&empty), Vec::<PathBuf>::new());
+        }
+
+        // Drive, root, backslash, colon, and parent paths are refused while `./good` resolves.
         let market = tmp.path().join("market");
         let meta = market.join(".claude-plugin");
         std::fs::create_dir_all(&meta).unwrap();

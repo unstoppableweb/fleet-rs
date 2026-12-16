@@ -2507,3 +2507,91 @@ async fn pins_and_pinned_listings_require_the_pins_feature() {
     .await;
     call.await.unwrap().unwrap();
 }
+
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread")]
+async fn windows_connect_until_recovers_exhausts_and_cancels_on_sharing_violation() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::sync::mpsc;
+
+    let home = tempfile::tempdir().unwrap();
+    let paths = crate::Paths::new(home.path());
+    std::fs::create_dir_all(&paths.run_dir).unwrap();
+    let pipe = format!(
+        r"\\.\pipe\fleet-absent-connect-until-{}",
+        std::process::id()
+    );
+    let discovery = crate::Discovery {
+        pid: std::process::id(),
+        started_at: fleet_core::Timestamp::now(),
+        version: "0.1.0".into(),
+        protocol: fleet_protocol::ProtocolRange::CURRENT,
+        socket: std::path::PathBuf::from(&pipe),
+        mcp_http: None,
+    };
+    std::fs::write(&paths.discovery, serde_json::to_vec(&discovery).unwrap()).unwrap();
+    std::fs::write(&paths.token, b"tok-connect-until\n").unwrap();
+
+    let hold_exclusive = |path: std::path::PathBuf, hold: Duration| {
+        let (tx, rx) = mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&path)
+                .unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(hold);
+            drop(f);
+        });
+        rx.recv().unwrap();
+        t
+    };
+
+    let connector = crate::Connector::new(paths.clone(), ConnectOptions::default());
+
+    // Multi-tick recovery through connect_until advances to the pipe connect (NotRunning).
+    let holder = hold_exclusive(paths.discovery.clone(), Duration::from_millis(90));
+    let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+    let err = connector.connect_until(dl).await.unwrap_err();
+    holder.join().unwrap();
+    assert!(matches!(err, ClientError::NotRunning(_)), "{err:?}");
+
+    // Persistent contention exhausts the short deadline and returns OS error 32.
+    let holder = hold_exclusive(paths.discovery.clone(), Duration::from_millis(300));
+    let started = tokio::time::Instant::now();
+    let err = connector
+        .connect_until(started + Duration::from_millis(70))
+        .await
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    holder.join().unwrap();
+    assert!(
+        elapsed >= Duration::from_millis(55) && elapsed < Duration::from_millis(240),
+        "unexpected exhaustion duration: {elapsed:?}"
+    );
+    assert!(
+        matches!(
+            err,
+            ClientError::Io { ref source, .. } if source.raw_os_error() == Some(32)
+        ),
+        "{err:?}"
+    );
+
+    // Cancelling connect_until mid-contention drops promptly without hanging the runtime.
+    let holder = hold_exclusive(paths.discovery.clone(), Duration::from_millis(350));
+    let started = tokio::time::Instant::now();
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(45),
+        connector.connect_until(started + Duration::from_secs(5)),
+    )
+    .await;
+    let cancel_elapsed = started.elapsed();
+    holder.join().unwrap();
+    assert!(timed_out.is_err());
+    assert!(
+        cancel_elapsed < Duration::from_millis(200),
+        "cancellation stalled: {cancel_elapsed:?}"
+    );
+}

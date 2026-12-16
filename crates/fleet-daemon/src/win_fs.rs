@@ -506,7 +506,18 @@ thread_local! {
     static FAIL_RESTORE_DACL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static POST_RENAME_BACK: std::cell::RefCell<Option<PostRenameBackHook>> =
         const { std::cell::RefCell::new(None) };
+    static AFTER_PUBLISH_RENAME: std::cell::RefCell<Option<PostRenameBackHook>> =
+        const { std::cell::RefCell::new(None) };
+    static LAST_PUBLISH_RENAME_ATTEMPTS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
     static MOVE_ORIG_OWNER: std::cell::Cell<ws::PSID> = const { std::cell::Cell::new(null_mut()) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_after_publish_rename_hook(hook: Option<PostRenameBackHook>) {
+    AFTER_PUBLISH_RENAME.with(|h| {
+        *h.borrow_mut() = hook;
+    });
 }
 
 fn notify_retry(attempt: usize) {
@@ -1323,10 +1334,14 @@ impl StagedPrivateFile {
                 .map_err(|e| with_step("pre-rename staged verify", e))?;
             verify_private_handle(dst, true, true)
                 .map_err(|e| with_step("pre-rename dst verify", e))?;
-            let (do_replace, pinned_target) = if let Some((existing, expected_sid)) = pinned_target
-            {
-                let cur = open_child_attrs_allow_reparse(dst, name)
-                    .map_err(|e| with_step("recheck existing target", e))?;
+            let recheck_target = |expected_sid: StableFileId| -> io::Result<()> {
+                let cur = open_child_attrs_allow_reparse(dst, name).map_err(|e| {
+                    if e.kind() == ErrorKind::NotFound {
+                        denied("replace target changed before publish")
+                    } else {
+                        with_step("recheck existing target", e)
+                    }
+                })?;
                 let cur_id = file_identity(&cur)
                     .map_err(|e| with_step("recheck existing target identity", e))?;
                 let cur_sid = cur_id
@@ -1336,10 +1351,15 @@ impl StagedPrivateFile {
                     return Err(denied("replace target changed before publish"));
                 }
                 drop(cur);
-                (true, Some(existing))
-            } else {
-                (false, None)
+                Ok(())
             };
+            let (do_replace, expected_sid, pinned_target) =
+                if let Some((existing, expected_sid)) = pinned_target {
+                    recheck_target(expected_sid)?;
+                    (true, Some(expected_sid), Some(existing))
+                } else {
+                    (false, None, None)
+                };
             let final_sd = owner_only_sd(false)?;
             let op = Oplock::arm(&self.file)?;
             let restored = apply_protected_dacl(self.file.as_handle(), final_sd.raw_descriptor())
@@ -1354,12 +1374,32 @@ impl StagedPrivateFile {
             }
             op.release()?;
             drop(pinned_target);
-            rename_handle_to(&self.file, dst, name, do_replace)
-                .map_err(|e| with_step("publish rename", e))
+            for attempt in 0..10usize {
+                #[cfg(test)]
+                LAST_PUBLISH_RENAME_ATTEMPTS.with(|c| c.set(attempt + 1));
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    verify_private_handle(dst, true, true)
+                        .map_err(|e| with_step("retry dst verify", e))?;
+                    if let Some(sid) = expected_sid {
+                        recheck_target(sid)?;
+                    }
+                }
+                match rename_handle_to(&self.file, dst, name, do_replace) {
+                    Ok(()) => break,
+                    Err(e) if attempt < 9 && matches!(e.raw_os_error(), Some(5 | 32)) => {}
+                    Err(e) => return Err(with_step("publish rename", e)),
+                }
+            }
+            Ok(())
         })();
         self.published = true;
         if let Err(err) = res {
             return Err(delete_handle_on_error(&self.file, err));
+        }
+        #[cfg(test)]
+        if let Some(hook) = AFTER_PUBLISH_RENAME.with(|h| h.borrow_mut().take()) {
+            hook();
         }
         Ok(())
     }
@@ -4767,5 +4807,77 @@ mod tests {
             ErrorKind::PermissionDenied
         );
         assert_eq!(sd_snapshot(&bad_h), before_sd);
+    }
+
+    #[test]
+    fn publish_rename_retries_transient_delete_block_and_exhausts_persistent_hold() {
+        use std::io::Write as _;
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = crate::test_tempdir::tempdir().unwrap();
+        let pdir = root.path().join("priv");
+        let ph = create_private_dir(&pdir).unwrap();
+        let target_name = OsStr::new("target.json");
+        let target_path = pdir.join(target_name);
+        let mut init = StagedPrivateFile::create_temp_in(&ph).unwrap();
+        init.write_all(b"initial").unwrap();
+        init.sync_all().unwrap();
+        init.publish_into(&ph, target_name, true).unwrap();
+
+        // Brief hold without FILE_SHARE_DELETE started in before_rename triggers at least one retry.
+        let mut s1 = StagedPrivateFile::create_temp_in(&ph).unwrap();
+        s1.write_all(b"updated").unwrap();
+        s1.sync_all().unwrap();
+        let mut holder = None;
+        let path_bg = target_path.clone();
+        let res = s1.publish_into_with(
+            &ph,
+            target_name,
+            true,
+            || {
+                let (tx, rx) = mpsc::channel();
+                holder = Some(std::thread::spawn(move || {
+                    let f = std::fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(wfs::FILE_SHARE_READ | wfs::FILE_SHARE_WRITE)
+                        .open(&path_bg)
+                        .unwrap();
+                    tx.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(18));
+                    drop(f);
+                }));
+                rx.recv().unwrap();
+                Ok(())
+            },
+            |_, _| Ok(()),
+        );
+        if let Some(h) = holder {
+            h.join().unwrap();
+        }
+        res.unwrap();
+        let retry_attempts = LAST_PUBLISH_RENAME_ATTEMPTS.with(std::cell::Cell::get);
+        assert!(retry_attempts >= 2, "expected retry, got {retry_attempts}");
+        assert_eq!(std::fs::read(&target_path).unwrap(), b"updated");
+
+        // Persistent hold without FILE_SHARE_DELETE exhausts the retry bound and leaves target intact.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(wfs::FILE_SHARE_READ | wfs::FILE_SHARE_WRITE)
+            .open(&target_path)
+            .unwrap();
+        let mut s2 = StagedPrivateFile::create_temp_in(&ph).unwrap();
+        s2.write_all(b"never-published").unwrap();
+        s2.sync_all().unwrap();
+        let err = s2.publish_into(&ph, target_name, true).unwrap_err();
+        drop(held);
+        assert_eq!(LAST_PUBLISH_RENAME_ATTEMPTS.with(std::cell::Cell::get), 10);
+        assert!(err.to_string().contains("publish rename"), "{err}");
+        let raw = std::error::Error::source(&err)
+            .and_then(|s| s.downcast_ref::<io::Error>())
+            .and_then(io::Error::raw_os_error);
+        assert!(matches!(raw, Some(5 | 32)), "{err} (raw={raw:?})");
+        assert_eq!(std::fs::read(&target_path).unwrap(), b"updated");
     }
 }
