@@ -548,7 +548,7 @@ reports it; Codex and ACP sessions never list background work. If the agent proc
 with tasks listed, they are cleared and the transcript gets a `background_work_ended` notice.
 For delegates, a completed turn with background work keeps the same generation
 running and delays the finished notice until a follow-up turn ends with no work left.
-The deadline for the wait is one hour. Stop can end the wait sooner. An owned follow-up
+Each hour, a running direct child renews the wait. A queued child does not. Stop can end it sooner. An owned follow-up
 cancels the timer. A native turn can delay expiry. The periodic idle scan protects up to
 eight timed waits across the daemon.
 Capacity eviction and explicit Park can still close the session. A confirmed timeout

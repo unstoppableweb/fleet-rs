@@ -53,7 +53,7 @@ const REPORT_READ_RETRY_MIN: Duration = Duration::from_millis(100);
 const REPORT_READ_RETRY_MAX: Duration = Duration::from_secs(2);
 const STARTUP_WAKE_BUDGET: Duration = Duration::from_secs(30);
 const REOPEN_SETTLEMENT_BUDGET: Duration = Duration::from_secs(60);
-/// A harness must start its background-task follow-up within this wait.
+/// Time for a background follow-up before expiry or renewal for a started direct child.
 pub(super) const BACKGROUND_WAIT_LIMIT: Duration = Duration::from_hours(1);
 const RETRY_TEXT: &str = "The provider refused your last turn. Continue where you left off.";
 
@@ -814,6 +814,38 @@ impl Inner {
         });
     }
 
+    fn restart_wait(self: &Arc<Self>, st: &mut State, child: SessionId) {
+        let Some(run) = st.runs.get_mut(&child) else {
+            return;
+        };
+        if let Some((proof, epoch)) = st.idle_wait_grants.get_mut(&child)
+            && Some(*proof) == run.owned_wait
+            && *epoch == run.background_epoch
+        {
+            *epoch += 1;
+        }
+        let undo = run
+            .background_wait
+            .as_mut()
+            .and_then(|wait| wait.wake_undo.take());
+        self.wait_for_background(child, run);
+        if let Some(wait) = &mut run.background_wait {
+            wait.wake_undo = undo;
+        }
+    }
+
+    fn renew_for_child(self: &Arc<Self>, st: &mut State, child: SessionId) -> bool {
+        let started = st.runs.values().any(|run| {
+            run.rec.parent == child
+                && run.rec.status == DelegationStatus::Running
+                && run.rec.phase != DelegationPhase::Queued
+        });
+        if started {
+            self.restart_wait(st, child);
+        }
+        started
+    }
+
     pub(super) fn background_expired(
         self: &Arc<Self>,
         child: SessionId,
@@ -849,7 +881,12 @@ impl Inner {
                     waiting.proof = proof;
                     waiting.phase = ExpiryPhase::Checking;
                 }
+            } else if self.renew_for_child(&mut st, child) {
+                return;
             } else {
+                let Some(run) = st.runs.get_mut(&child) else {
+                    return;
+                };
                 // Reserve settlement before stopping: its session-end hook must
                 // not replace the timeout reason or start a later generation.
                 run.settling = true;
@@ -937,6 +974,20 @@ impl Inner {
                         #[cfg(test)]
                         self.gates.background_expiring.pause(child).await;
                         let weak = Arc::downgrade(self);
+                        let renew_weak = weak.clone();
+                        let renew = move || {
+                            renew_weak.upgrade().is_some_and(|inner| {
+                                let mut state = inner.state.lock();
+                                state.runs.get(&child).is_some_and(|run| {
+                                    !run.settling
+                                        && run.owned_wait == Some(proof)
+                                        && run
+                                            .background_wait
+                                            .as_ref()
+                                            .is_some_and(|wait| wait.epoch == epoch)
+                                }) && inner.renew_for_child(&mut state, child)
+                            })
+                        };
                         let projection = move || {
                             if let Some(inner) = weak.upgrade() {
                                 let mut state = inner.state.lock();
@@ -950,9 +1001,14 @@ impl Inner {
                         };
                         if let Err(error) = self
                             .sessions
-                            .close_expired_wait(child, proof, operation, expiring, projection)
+                            .close_expired_wait(
+                                child, proof, operation, expiring, renew, projection,
+                            )
                             .await
                         {
+                            if error.message == "background_wait_renewed" {
+                                return;
+                            }
                             let active = error.message == "background_wait_blocked";
                             if active || error.message == "background_wait_stale" {
                                 #[cfg(all(test, feature = "test-support"))]
@@ -1924,8 +1980,17 @@ impl Inner {
         } else {
             st.runs.remove(&child);
             st.settlement_epoch += 1;
-            if st.remove_kid(parent) == 0 && away == Some(Away::Stopped) {
+            let last = st.remove_kid(parent) == 0;
+            if last && away == Some(Away::Stopped) {
                 st.away.remove(&parent);
+            }
+            if last
+                && let Some(run) = st.runs.get(&parent)
+                && !run.settling
+                && let Some(wait) = &run.background_wait
+                && wait.phase == ExpiryPhase::Armed
+            {
+                self.restart_wait(st, parent);
             }
         }
         if matches!(durability, SettlementState::Quarantined)

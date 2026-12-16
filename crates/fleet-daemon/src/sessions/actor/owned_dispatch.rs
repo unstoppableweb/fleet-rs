@@ -79,6 +79,7 @@ impl Actor {
             mut proof,
             operation,
             confirming,
+            renew,
             committed,
             reply,
         } = command;
@@ -99,6 +100,10 @@ impl Actor {
             let _ = reply.send(Err(ServiceError::conflict("owner_epoch_exhausted").into()));
             return;
         };
+        if !confirming && renew() {
+            let _ = reply.send(Err(ServiceError::conflict("background_wait_renewed").into()));
+            return;
+        }
         let expire = Write::EndOwner(Box::new(EndOwner {
             operation,
             session: self.id,
