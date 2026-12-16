@@ -3537,7 +3537,8 @@ impl Actor {
                         Some((Arc::clone(&self.env.worktrees), scope)),
                         true,
                     )
-                    .await?;
+                    .await
+                    .map_err(|failure| failure.error)?;
                 let command = match blocks.first() {
                     Some((_, ContentBlock::Text { text })) => {
                         checked_files = true;
@@ -4345,6 +4346,7 @@ impl Actor {
         // The input as it was before any refused rider was taken out: each
         // pass below starts from it.
         let given = input;
+        let mut invalid_blocks = Vec::new();
         let mut legacy_claim = None;
         let mut committed_input: Option<TurnInput> = None;
         let mut reports_committed = false;
@@ -4357,6 +4359,7 @@ impl Actor {
         loop {
             let mut input = given.clone();
             let mut epoch = None;
+            let mut refused = invalid_blocks.clone();
             if guard.is_some() || !riders.is_empty() {
                 let (own, verdicts) = loop {
                     let generation = self.env.deps.credentials.authority_generation();
@@ -4383,7 +4386,6 @@ impl Actor {
                     }
                     rechecks += 1;
                 };
-                let mut refused = Vec::new();
                 let mut omitted = Vec::new();
                 let mut denied = Vec::new();
                 for (rider, verdict) in riders.iter().zip(verdicts) {
@@ -4443,17 +4445,46 @@ impl Actor {
                     return Err(CallError::Rejected(refused).into());
                 }
                 refused.sort_unstable();
+                refused.dedup();
                 for &block in refused.iter().rev() {
                     input.content.remove(block);
                     input.meta.remove_origin(block);
                 }
             }
-            if let Err(refused) = self.check_input_references(&mut input).await {
+            while let Err(failure) = self.check_input_references(&mut input).await {
                 if committed_input.is_some() {
-                    self.end_refused_input(turn, refused).await;
+                    self.end_refused_input(turn, failure.error).await;
                     return Ok(());
                 }
-                return Err(refused.not_sent().into());
+                if let (Some(index), Some(mail)) = (failure.terminal, &mail)
+                    && input.meta.origins().get(index) == Some(&InputOrigin::Mail)
+                {
+                    let mut original = index;
+                    for &removed in &refused {
+                        if removed > original {
+                            break;
+                        }
+                        original += 1;
+                    }
+                    if mail_from_worker {
+                        mail.observe(crate::broker::MailEvidence::InvalidReference(0));
+                    } else if let Some(position) = riders
+                        .iter()
+                        .find(|rider| rider.block == original)
+                        .and_then(|rider| rider.mail_position)
+                    {
+                        if !mail.observe(crate::broker::MailEvidence::InvalidReference(position)) {
+                            return Err(Self::mail_released().into());
+                        }
+                        invalid_blocks.push(original);
+                        refused
+                            .insert(refused.partition_point(|&block| block < original), original);
+                        input.content.remove(index);
+                        input.meta.remove_origin(index);
+                        continue;
+                    }
+                }
+                return Err(failure.error.not_sent().into());
             }
             if committed_input
                 .as_ref()
@@ -6075,7 +6106,7 @@ impl Actor {
         self.check_steer_available()?;
         self.check_input_references(&mut input)
             .await
-            .map_err(ServiceError::not_sent)?;
+            .map_err(|failure| failure.error.not_sent())?;
         if !self.caps.steer_mid_turn {
             return Err(
                 ServiceError::unsupported("harness cannot steer a running turn")
@@ -7054,7 +7085,10 @@ impl Actor {
         self.env.bus().publish(EventBody::SessionUpserted(snapshot));
     }
 
-    async fn check_input_references(&self, input: &mut TurnInput) -> ServiceResult<()> {
+    async fn check_input_references(
+        &self,
+        input: &mut TurnInput,
+    ) -> Result<(), crate::attachments::ReferenceError> {
         if !input
             .content
             .iter()

@@ -1628,6 +1628,10 @@ impl MailClaimHandle {
         self.settle(MailEnd::Reopen(actor));
     }
 
+    pub(crate) fn invalid_worker_reference(&self) {
+        self.settle(MailEnd::GuardRefused { denied: true });
+    }
+
     fn settle(&self, end: MailEnd<'_>) {
         self.settle_with_warning(end, false);
     }

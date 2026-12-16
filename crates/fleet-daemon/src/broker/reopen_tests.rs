@@ -1148,6 +1148,51 @@ async fn a_lookup_failure_preserves_eligible_mail() {
     assert!(!submitted);
     let queue = mail_queue(&rig, root);
     assert_eq!(queue, ["mail payload"], "the queue contains eligible mail");
+    assert_eq!(inner.state.lock().queued_bytes, "mail payload".len());
+
+    let peer = Box::pin(rig.root_with_harness(HarnessKind::Claude, "fake:dispatch_gate=1")).await;
+    let note = rig.home.join("mail-note");
+    std::fs::write(&note, b"fixture").unwrap();
+    let bytes = inner.state.lock().queued_bytes;
+    queue_peer_mail(&rig, peer, "eligible tail");
+    queue_peer_mail(&rig, peer, &format!("file://{}", note.display()));
+    let (taken, send) = inner.gates.mail_taken.arm(peer);
+    let (exiting, finish) = inner.gates.mail_exiting.arm(peer);
+    let (finished, _signal) = inner.gates.mail_finished.arm(peer);
+    inner.spawn_mail(peer, false);
+    mail_step("the worker takes the head", taken).await.unwrap();
+    let head = inner.state.lock().mail_token(peer).unwrap();
+    let (tail, release) = inner.gates.mail_taken.arm(peer);
+    send.send(()).unwrap();
+    let error = mail_step("the head has a result", exiting).await.unwrap();
+    assert_eq!(
+        error,
+        Some(fleet_protocol::error::ErrorCode::InvalidRequest)
+    );
+    finish.send(()).unwrap();
+    mail_step("the head worker exits", finished).await.unwrap();
+    assert!(
+        inner.state.lock().queued_bytes == bytes + "eligible tail".len(),
+        "the invalid head is not counted"
+    );
+    assert_eq!(mail_queue(&rig, peer), ["eligible tail"]);
+    mail_step("the worker takes the tail", tail).await.unwrap();
+    assert!(!inner.state.lock().mail_claim_is_current(peer, head));
+    let (finished, _signal) = inner.gates.mail_finished.arm(peer);
+    release.send(()).unwrap();
+    let attempt = retry_dispatch(&mut attempts).await;
+    assert!(
+        matches!(attempt.input.content.as_slice(), [ContentBlock::Text { text }] if text.ends_with("\neligible tail")),
+        "only the tail reaches the adapter"
+    );
+    attempt.reply.send(Ok(())).unwrap();
+    mail_step("the tail worker exits", finished).await.unwrap();
+    assert_eq!(inner.state.lock().queued_bytes, bytes);
+    assert!(
+        mail_queue(&rig, peer).is_empty(),
+        "the tail leaves the queue"
+    );
+    assert!(inner.state.lock().mail_token(peer).is_none());
     Box::pin(rig.kernel.shutdown()).await;
 }
 
@@ -3440,6 +3485,10 @@ async fn open_kernel_with_policy(
             HarnessKind::Acp,
         )))
     };
+    let drivers = drivers.with(Arc::new(ControlledKind(
+        Arc::clone(&probe),
+        HarnessKind::Claude,
+    )));
     let drivers = drivers.with(probe);
     let paths = Paths::new(home);
     let supervisor = Supervisor::new();

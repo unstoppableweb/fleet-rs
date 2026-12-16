@@ -951,7 +951,15 @@ impl Env {
                 self.attachments
                     .reference_blocks(&input, Some(receiver), false)
                     .await
-                    .map_err(ServiceError::not_sent)?;
+                    .map_err(|failure| {
+                        if failure.terminal == Some(0)
+                            && input.meta.origins() == [fleet_core::handoff::InputOrigin::Mail]
+                            && let Some(mail) = &plan.mail
+                        {
+                            mail.invalid_worker_reference();
+                        }
+                        failure.error.not_sent()
+                    })?;
             }
             (input, None)
         };

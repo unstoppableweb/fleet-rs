@@ -1112,6 +1112,7 @@ struct MailClaim {
     ended: bool,
     omitted: Vec<usize>,
     denied: Vec<usize>,
+    terminal: Vec<usize>,
     owner: Option<MailOwner>,
     release_pending: bool,
     discard: bool,
@@ -1169,6 +1170,7 @@ pub(crate) enum MailEvidence {
     Submit(Uuid),
     Adapter(Uuid, MailVerdict),
     Receipt(Uuid, Option<fleet_core::ItemId>),
+    InvalidReference(usize),
     Select {
         omitted: Vec<usize>,
         denied: Vec<usize>,
@@ -2055,6 +2057,7 @@ impl State {
                 ended: false,
                 omitted: Vec::new(),
                 denied: Vec::new(),
+                terminal: Vec::new(),
                 owner: None,
                 release_pending: false,
                 discard: false,
@@ -2154,6 +2157,17 @@ impl State {
             (MailPhase::Held, MailEvidence::Select { omitted, denied }) if !claim.ended => {
                 claim.omitted = omitted;
                 claim.denied = denied;
+                for &position in &claim.terminal {
+                    if !claim.omitted.contains(&position) {
+                        claim.omitted.push(position);
+                    }
+                }
+            }
+            (MailPhase::Held, MailEvidence::InvalidReference(position))
+                if !claim.ended && position < claim.count && !claim.omitted.contains(&position) =>
+            {
+                claim.terminal.push(position);
+                claim.omitted.push(position);
             }
             (_, MailEvidence::AuthorityDeferred) => {
                 claim.denied.clear();
@@ -2259,6 +2273,7 @@ impl State {
         if let Some(queue) = self.mail.get_mut(&to) {
             for index in (0..claim.count).rev() {
                 let remove = claim.discard
+                    || claim.terminal.contains(&index)
                     || claim.denied.contains(&index)
                     || (verdict != MailVerdict::Refused && !claim.omitted.contains(&index));
                 if remove && let Some(mail) = queue.remove(index) {
@@ -2272,10 +2287,12 @@ impl State {
         MailEffect::Settled {
             wake: !lifecycle
                 && verdict != MailVerdict::Unknown
-                && claim.omitted.len() == claim.denied.len()
+                && claim.omitted.iter().all(|position| {
+                    claim.denied.contains(position) || claim.terminal.contains(position)
+                })
                 && (claim.idle_pending
                     || (claim.worker
-                        && (verdict == MailVerdict::Sent || claim.denied.contains(&0)))),
+                        && (verdict == MailVerdict::Sent || claim.omitted.contains(&0)))),
             warn: verdict == MailVerdict::Unknown && claim.omitted.len() < claim.count,
         }
     }

@@ -6556,19 +6556,55 @@ async fn first_claude_rider(report: bool) {
                 .then_some(())
         })
         .await;
+        rig.run(parent, "first plain turn").await;
     } else {
+        use crate::send_records::{parts, read_sent};
+        use fleet_core::handoff::InputOrigin::{Mail, Person};
+
         let sender = rig.root_with_mode(PermissionMode::FullAccess).await;
-        let (out, failed) = rig
-            .host_call(
-                sender.id,
-                "fleet_send_message",
-                json!({"to":parent,"message":quotation,"wake":false}),
-            )
-            .await;
-        assert!(!failed, "{out}");
-        assert_eq!(out["delivery"], "held_until_next_turn");
+        let note = rig.home.join("mail-note");
+        std::fs::write(&note, b"fixture").unwrap();
+        let reference = format!("file://{}", note.display());
+        let messages = [quotation, reference.as_str(), "last message"];
+        for message in messages {
+            let args = json!({"to":parent,"message":message,"wake":false});
+            let (out, failed) = rig.host_call(sender.id, "fleet_send_message", args).await;
+            assert!(!failed, "{out}");
+            assert_eq!(out["delivery"], "held_until_next_turn");
+        }
+        let broker = &rig.kernel.broker;
+        let (reached, release) = broker.mail_lookup_pause().arm(sender.id);
+        let ctx = RequestCtx::internal();
+        let input = TurnInput::text("first plain turn");
+        let send = rig.kernel.sessions.send_turn(&ctx, parent, input);
+        let (result, ()) = tokio::join!(Box::pin(send), async {
+            tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+            assert!(
+                broker.queued_mail_for_test(parent) == messages,
+                "the turn holds all three messages"
+            );
+            release.send(()).unwrap();
+        });
+        assert!(
+            result.is_ok(),
+            "an invalid rider does not block the carrier"
+        );
+        wait::turn_ended(&rig.kernel, parent, result.unwrap()).await;
+        rig.wait_idle(parent).await;
+        let sent = read_sent(&rig.kernel.deps.store, parent).await;
+        assert_eq!(
+            parts(&sent),
+            [
+                (Mail, None),
+                (Mail, None),
+                (Person, Some("first plain turn"))
+            ]
+        );
+        assert!(
+            broker.queued_mail_for_test(parent).is_empty(),
+            "the turn settles all three messages"
+        );
     }
-    rig.run(parent, "first plain turn").await;
     let texts = rig.user_texts(parent).await;
     assert!(
         texts
@@ -6578,6 +6614,17 @@ async fn first_claude_rider(report: bool) {
     );
     if let Some(child) = child {
         rig.reported(parent, child).await;
+    } else {
+        let text = texts.last().unwrap();
+        let (_, tail) = text.split_once(quotation).unwrap();
+        assert!(
+            tail.contains("last message"),
+            "the tail follows the first message"
+        );
+        assert!(
+            !text.contains("mail-note"),
+            "the turn omits the invalid rider"
+        );
     }
     rig.run(parent, "one more turn").await;
     let texts = rig.user_texts(parent).await;
