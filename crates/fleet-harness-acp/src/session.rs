@@ -3280,12 +3280,17 @@ pub(crate) async fn open(
             let barrier = Inbound::Cmd(Cmd::SelectBarrier(done));
             session.tx.send(barrier).await.ok()?;
             reply.await.ok()?;
-            let setting = ModelChoice {
-                config_id: choice.id.clone(),
-                value: choice.value.clone(),
-                is_current: false,
-            };
-            let reply = session.request(Named::Model, &setting).await.ok()?;
+            let reply = session
+                .select_config(
+                    choice,
+                    Some(Named::Model),
+                    &choice.id,
+                    &choice.value,
+                    deadline,
+                )
+                .await
+                .ok()?
+                .ok()?;
             confirmed_select(&reply, choice).then_some(())
         };
         if !matches!(tokio::time::timeout_at(deadline, apply).await, Ok(Some(()))) {
@@ -4950,6 +4955,7 @@ impl AcpSession {
         let method = "session/set_config_option";
         let permit = reserve_dispatch(&self.tx).await?;
         let (done, reply) = oneshot::channel();
+        let final_select = matches!(what, Some(Named::Model)) && id == select.id;
         let id = acp::SessionConfigId::new(id);
         let request = SetSessionConfigOptionRequest::new(shared.acp_id.clone(), id.clone(), target);
         let prepared = shared.cx.prepare_request(request);
@@ -4986,6 +4992,9 @@ impl AcpSession {
             let _turns = shared.turns.lock();
             shared.check_open().map_err(HarnessError::not_dispatched)?;
             let mut options = shared.options.lock();
+            if final_select && !options.select_offered {
+                return Err(select_error().not_dispatched());
+            }
             options.pending += usize::from(what.is_some());
             prepared.on_receiving_result(move |result| async move {
                 let result = result.map_err(|error| map_rpc_error(&error, method, &caps));
