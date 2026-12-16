@@ -25,10 +25,37 @@ pub fn is_windows_drive_path(path: &str) -> bool {
         && matches!(bytes[2], b'\\' | b'/')
 }
 
-/// Returns whether `path` is a valid host-native `file:` secret reference path.
+/// Returns whether `path` is a valid host-native `file:` reference path.
 #[must_use]
 pub fn is_host_secret_file_path(path: &str) -> bool {
     is_secret_file_path_for(path, cfg!(windows))
+}
+
+/// Returns whether `path` is valid for a stored or resolved `file:` reference on this host.
+#[must_use]
+pub fn is_stored_secret_file_path(path: &str) -> bool {
+    is_stored_secret_file_path_for(path, cfg!(windows))
+}
+
+fn is_stored_secret_file_path_for(path: &str, windows: bool) -> bool {
+    if !windows {
+        return is_secret_file_path_for(path, false);
+    }
+    if is_secret_file_path_for(path, true) {
+        return true;
+    }
+    if path.is_empty() || has_control_byte(path) {
+        return false;
+    }
+    if let Some(rest) = path.strip_prefix("//?/") {
+        return is_windows_drive_path(rest)
+            && !has_dotdot(&rest[3..], true)
+            && !has_reserved_windows_segment(&rest[3..]);
+    }
+    path.starts_with('/')
+        && !path.starts_with("//")
+        && !path[1..].starts_with('\\')
+        && !has_reserved_windows_segment(&path[1..])
 }
 
 fn has_control_byte(s: &str) -> bool {
@@ -364,39 +391,50 @@ mod tests {
             );
         }
 
-        for (path, unix_ok, win_ok) in [
-            ("/etc/k", true, false),
-            ("~/sub/tok", true, true),
-            (r"~\sub\tok", false, true),
-            (r"C:\a\k", false, true),
-            ("C:/a/k", false, true),
-            (r"\\?\C:\a\k", false, true),
-            ("~/", true, false),
-            (r"~\", false, false),
-            ("~/../x", true, false),
-            ("~/../shared/token", true, false),
-            ("~/C:token", true, false),
-            (r"~\..\x", false, false),
-            (r"~/C:\x", true, false),
-            ("~//x", true, false),
-            (r"~\a\..\b", false, false),
-            (r"C:\a\..\b", false, true),
-            ("/a/../b", true, false),
-            ("/a\tb", true, false),
-            ("/a\0b", false, false),
-            ("~/a\0b", false, false),
-            ("C:rel", false, false),
-            ("rel/k", false, false),
-            (r"C:\CON", false, false),
-            (r"C:\a:stream", false, false),
-            ("C:\\a\nb", false, false),
+        for (path, unix_ok, win_ok, win_stored_ok) in [
+            ("/etc/k", true, false, true),
+            ("//?/C:/a/k", true, false, true),
+            ("//127.0.0.1/share/tok", true, false, false),
+            ("//?/UNC/127.0.0.1/share/tok", true, false, false),
+            ("//localhost/share/tok", true, false, false),
+            ("//./pipe/x", true, false, false),
+            (r"/\127.0.0.1\share\tok", true, false, false),
+            ("/CON", true, false, false),
+            ("~/sub/tok", true, true, true),
+            (r"~\sub\tok", false, true, true),
+            (r"C:\a\k", false, true, true),
+            ("C:/a/k", false, true, true),
+            (r"\\?\C:\a\k", false, true, true),
+            ("~/", true, false, false),
+            (r"~\", false, false, false),
+            ("~/../x", true, false, false),
+            ("~/../shared/token", true, false, false),
+            ("~/C:token", true, false, false),
+            (r"~\..\x", false, false, false),
+            (r"~/C:\x", true, false, false),
+            ("~//x", true, false, false),
+            ("~///127.0.0.1/share/tok", true, false, false),
+            (r"~/\\127.0.0.1\share\tok", true, false, false),
+            (r"~\a\..\b", false, false, false),
+            (r"C:\a\..\b", false, true, true),
+            ("/a/../b", true, false, true),
+            ("/a\tb", true, false, false),
+            ("/a\0b", false, false, false),
+            ("~/a\0b", false, false, false),
+            ("C:rel", false, false, false),
+            ("rel/k", false, false, false),
+            (r"C:\CON", false, false, false),
+            (r"C:\a:stream", false, false, false),
+            ("C:\\a\nb", false, false, false),
         ] {
             assert_eq!(
                 (
                     is_secret_file_path_for(path, false),
                     is_secret_file_path_for(path, true),
+                    is_stored_secret_file_path_for(path, false),
+                    is_stored_secret_file_path_for(path, true),
                 ),
-                (unix_ok, win_ok),
+                (unix_ok, win_ok, unix_ok, win_stored_ok),
                 "{path}"
             );
         }
@@ -434,9 +472,11 @@ mod tests {
             "/tmp/a\tb",
         ] {
             assert!(is_host_secret_file_path(ok), "{ok}");
+            assert!(is_stored_secret_file_path(ok), "{ok}");
         }
         for bad in ["", "rel/tok", r"C:\a\k", r"~\sub\tok", "/a\0b", "~/a\0b"] {
             assert!(!is_host_secret_file_path(bad), "{bad}");
+            assert!(!is_stored_secret_file_path(bad), "{bad}");
         }
 
         assert_eq!(

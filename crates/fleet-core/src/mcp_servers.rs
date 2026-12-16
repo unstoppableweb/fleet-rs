@@ -644,9 +644,7 @@ fn validate_slot(slot: &SecretSlot) -> Result<(), McpConfigError> {
         && if let Some(key) = s.strip_prefix("env:") {
             env_key(key)
         } else if let Some(path) = s.strip_prefix("file:") {
-            crate::file_uri::is_host_secret_file_path(path)
-                || path.starts_with('/')
-                || path.starts_with("~/")
+            crate::file_uri::is_stored_secret_file_path(path)
         } else if let Some(rest) = s.strip_prefix("keychain:") {
             rest.split_once('/')
                 .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !rest.contains('\n'))
@@ -1095,12 +1093,23 @@ mod tests {
                 assert!(with_ref(ok).validate().is_ok(), "{ok}");
                 assert!(with_ref(ok).validate_for_write().is_ok(), "{ok}");
             }
-            for stored in ["file:/etc/tok", "file:~/../shared/token", "file:~/"] {
+            for stored in ["file:/etc/tok", "file://?/C:/tokens/tok"] {
                 assert!(with_ref(stored).validate().is_ok(), "{stored}");
                 assert!(with_ref(stored).validate_for_write().is_err(), "{stored}");
             }
-            assert!(with_ref(r"file:C:\CON").validate().is_err());
-            assert!(with_ref(r"file:C:\CON").validate_for_write().is_err());
+            for bad in [
+                "file:~/",
+                "file:~/../shared/token",
+                r"file:~/C:\x",
+                "file:~///127.0.0.1/share/tok",
+                "file://127.0.0.1/share/tok",
+                "file://?/UNC/127.0.0.1/share/tok",
+                "file://./pipe/x",
+                r"file:C:\CON",
+            ] {
+                assert!(with_ref(bad).validate().is_err(), "{bad}");
+                assert!(with_ref(bad).validate_for_write().is_err(), "{bad}");
+            }
         }
         #[cfg(not(windows))]
         {

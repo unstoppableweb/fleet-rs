@@ -94,6 +94,20 @@ impl SecretSource {
     /// [`SecretError::Invalid`] for an unknown scheme or an empty/malformed
     /// body.
     pub fn parse(reference: &SecretRef) -> Result<Self, SecretError> {
+        Self::parse_with(reference, false)
+    }
+
+    /// Parses `reference` using host-native write rules.
+    ///
+    /// # Errors
+    ///
+    /// [`SecretError::Invalid`] for an unknown scheme or an empty/malformed
+    /// body.
+    pub fn parse_for_write(reference: &SecretRef) -> Result<Self, SecretError> {
+        Self::parse_with(reference, true)
+    }
+
+    fn parse_with(reference: &SecretRef, write: bool) -> Result<Self, SecretError> {
         let text = reference.0.as_str();
         let bad = |why: &str| {
             SecretError::Invalid(format!(
@@ -114,11 +128,18 @@ impl SecretSource {
         }
         if let Some(path) = text.strip_prefix("file:") {
             #[cfg(windows)]
-            let ok = fleet_core::file_uri::is_host_secret_file_path(path);
+            let ok = if write {
+                fleet_core::file_uri::is_host_secret_file_path(path)
+            } else {
+                fleet_core::file_uri::is_stored_secret_file_path(path)
+            };
             #[cfg(not(windows))]
-            let ok = !path.is_empty()
-                && (path.starts_with('/') || path.starts_with("~/"))
-                && !path.contains('\0');
+            let ok = {
+                let _ = write;
+                !path.is_empty()
+                    && (path.starts_with('/') || path.starts_with("~/"))
+                    && !path.contains('\0')
+            };
             return if ok {
                 Ok(Self::File(path.to_owned()))
             } else {
@@ -207,6 +228,7 @@ pub struct SecretStore {
     ttl: Duration,
     read_timeout: Duration,
     vault_dir: PathBuf,
+    home_dir: Option<PathBuf>,
     /// The program that reads `keychain:` references (macOS `security`).
     security: PathBuf,
 }
@@ -238,6 +260,7 @@ impl SecretStore {
             ttl,
             read_timeout: READ_TIMEOUT,
             vault_dir: crate::config::Paths::resolve(None).home.join("secrets"),
+            home_dir: None,
             security: PathBuf::from("/usr/bin/security"),
         }
     }
@@ -246,6 +269,13 @@ impl SecretStore {
     #[must_use]
     pub fn with_vault_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.vault_dir = dir.into();
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_home_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.home_dir = Some(dir.into());
         self
     }
 
@@ -288,7 +318,7 @@ impl SecretStore {
             },
             SecretSource::File(path) => {
                 self.cached(&reference.0, &source, || {
-                    read_file(&source, path, &self.vault_dir)
+                    read_file(&source, path, &self.vault_dir, self.home_dir.as_deref())
                 })
                 .await
             }
@@ -314,7 +344,9 @@ impl SecretStore {
             match &source {
                 // `env:` is never cached.
                 SecretSource::Env(_) => self.resolve(reference).await,
-                SecretSource::File(path) => read_file(&source, path, &self.vault_dir).await,
+                SecretSource::File(path) => {
+                    read_file(&source, path, &self.vault_dir, self.home_dir.as_deref()).await
+                }
                 SecretSource::Keychain { service, account } => {
                     read_keychain(&self.security, &source, service, account).await
                 }
@@ -382,25 +414,59 @@ impl SecretStore {
     }
 }
 
-fn expand(path: &str) -> PathBuf {
+#[cfg_attr(
+    not(windows),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "Windows checks tilde path segments"
+    )
+)]
+fn expand_in(path: &str, home_dir: Option<&std::path::Path>) -> Result<PathBuf, SecretError> {
     #[cfg(windows)]
     let home_tail = path.strip_prefix("~/").or_else(|| path.strip_prefix(r"~\"));
     #[cfg(not(windows))]
     let home_tail = path.strip_prefix("~/");
-    match home_tail {
-        Some(rest) => directories::BaseDirs::new()
-            .map_or_else(|| PathBuf::from("."), |d| d.home_dir().to_path_buf())
-            .join(rest),
-        None => PathBuf::from(path),
+    let Some(rest) = home_tail else {
+        return Ok(PathBuf::from(path));
+    };
+    #[cfg(windows)]
+    {
+        let tail_path = std::path::Path::new(rest);
+        let bad_tail = rest.is_empty()
+            || rest.starts_with(['/', '\\'])
+            || tail_path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::Prefix(_)
+                        | std::path::Component::RootDir
+                        | std::path::Component::ParentDir
+                )
+            });
+        if bad_tail {
+            return Err(SecretError::Invalid(
+                "`file:` tilde path must stay inside the home directory".to_owned(),
+            ));
+        }
     }
+    Ok(home_dir
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(rest))
+}
+
+#[cfg(test)]
+fn expand(path: &str) -> Result<PathBuf, SecretError> {
+    expand_in(path, None)
 }
 
 async fn read_file(
     source: &SecretSource,
     path: &str,
     vault_dir: &std::path::Path,
+    home_dir: Option<&std::path::Path>,
 ) -> Result<Secret, SecretError> {
-    let path = expand(path);
+    let path = expand_in(path, home_dir)?;
     let what = source.describe();
     let vault_dir = vault_dir.to_owned();
     // Blocking `open`/`read`; the caller's timeout abandons a hung mount.
@@ -497,6 +563,17 @@ fn read_secret_file(
 
     let unavailable = |why: String| SecretError::Unavailable(format!("{what}: {why}"));
     let abs = std::path::absolute(path).map_err(|e| unavailable(io_kind(&e)))?;
+    let local_drive = matches!(
+        abs.components().next(),
+        Some(std::path::Component::Prefix(prefix))
+            if matches!(
+                prefix.kind(),
+                std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+            )
+    );
+    if !local_drive {
+        return Err(unavailable("path must use a local drive".to_owned()));
+    }
     let mut file =
         w::open_file_walk_no_follow(&abs, w::FILE_GENERIC_READ | w::READ_CONTROL, w::SHARE_ALL)
             .map_err(|e| unavailable(io_kind(&e)))?;
@@ -709,28 +786,63 @@ mod tests {
             "file:~/sub/tok",
             r"file:~\sub\tok",
         ] {
+            let expected = SecretSource::File(raw.strip_prefix("file:").unwrap().to_owned());
+            assert_eq!(SecretSource::parse(&r(raw)).unwrap(), expected, "{raw}");
             assert_eq!(
-                SecretSource::parse(&r(raw)).unwrap(),
-                SecretSource::File(raw.strip_prefix("file:").unwrap().to_owned()),
+                SecretSource::parse_for_write(&r(raw)).unwrap(),
+                expected,
                 "{raw}"
             );
         }
+        for stored in ["file:/etc/tok", "file://?/C:/tokens/tok"] {
+            assert_eq!(
+                SecretSource::parse(&r(stored)).unwrap(),
+                SecretSource::File(stored.strip_prefix("file:").unwrap().to_owned()),
+                "{stored}"
+            );
+            assert!(
+                SecretSource::parse_for_write(&r(stored)).is_err(),
+                "{stored}"
+            );
+        }
         for bad in [
-            "file:/etc/tok",
             "file:~/",
             r"file:~\",
             "file:~/../x",
             r"file:~\..\x",
+            r"file:~/C:\x",
+            "file:~///127.0.0.1/share/tok",
+            "file://127.0.0.1/share/tok",
+            "file://?/UNC/127.0.0.1/share/tok",
+            "file://./pipe/x",
             r"file:C:\CON",
             "file:C:rel",
+            "file:relative/path",
+            "file:",
+            "file:/a\0b",
         ] {
             assert!(SecretSource::parse(&r(bad)).is_err(), "{bad}");
+            assert!(SecretSource::parse_for_write(&r(bad)).is_err(), "{bad}");
         }
         let home = directories::BaseDirs::new()
             .map_or_else(|| PathBuf::from("."), |d| d.home_dir().to_path_buf());
-        assert_eq!(expand("~/sub/tok"), home.join("sub/tok"));
-        assert_eq!(expand(r"~\sub\tok"), home.join(r"sub\tok"));
-        assert_eq!(expand(r"C:\tokens\tok"), PathBuf::from(r"C:\tokens\tok"));
+        assert_eq!(expand("~/sub/tok").unwrap(), home.join("sub/tok"));
+        assert_eq!(expand(r"~\sub\tok").unwrap(), home.join(r"sub\tok"));
+        assert_eq!(
+            expand(r"C:\tokens\tok").unwrap(),
+            PathBuf::from(r"C:\tokens\tok")
+        );
+        for bad_tilde in [
+            "~/",
+            r"~\",
+            "~///127.0.0.1/share/tok",
+            r"~/\\127.0.0.1\share\tok",
+            r"~/C:\x",
+            "~/../x",
+            r"~\..\x",
+        ] {
+            assert!(expand(bad_tilde).is_err(), "{bad_tilde}");
+        }
     }
 
     #[cfg(not(windows))]
@@ -743,9 +855,11 @@ mod tests {
             "file:~/C:token",
             "file:~/",
         ] {
+            let expected = SecretSource::File(raw.strip_prefix("file:").unwrap().to_owned());
+            assert_eq!(SecretSource::parse(&r(raw)).unwrap(), expected, "{raw}");
             assert_eq!(
-                SecretSource::parse(&r(raw)).unwrap(),
-                SecretSource::File(raw.strip_prefix("file:").unwrap().to_owned()),
+                SecretSource::parse_for_write(&r(raw)).unwrap(),
+                expected,
                 "{raw}"
             );
         }
@@ -756,11 +870,15 @@ mod tests {
             "file:/a\0b",
         ] {
             assert!(SecretSource::parse(&r(bad)).is_err(), "{bad}");
+            assert!(SecretSource::parse_for_write(&r(bad)).is_err(), "{bad}");
         }
         let home = directories::BaseDirs::new()
             .map_or_else(|| PathBuf::from("."), |d| d.home_dir().to_path_buf());
-        assert_eq!(expand("~/sub/tok"), home.join("sub/tok"));
-        assert_eq!(expand(r"~\sub\tok"), PathBuf::from(r"~\sub\tok"));
+        assert_eq!(expand("~/sub/tok").unwrap(), home.join("sub/tok"));
+        assert_eq!(expand(r"~\sub\tok").unwrap(), PathBuf::from(r"~\sub\tok"));
+        let custom = PathBuf::from("/tmp/fleet-home-override");
+        let store = SecretStore::with_ttl(Duration::ZERO).with_home_dir(custom.as_path());
+        assert_eq!(store.home_dir.as_deref(), Some(custom.as_path()));
     }
 
     #[tokio::test]
@@ -1185,6 +1303,182 @@ mod tests {
             // Non-private file (Everyone readable) is refused.
             vault::grant_everyone_for_test(&good, false).unwrap();
             assert!(read_secret_file(&good, "the secret file", &vault_dir).is_err());
+        }
+
+        fn mcp_bearer_config(reference: &str) -> fleet_core::mcp_servers::McpServerConfig {
+            fleet_core::mcp_servers::McpServerConfig {
+                name: "srv-1".parse().unwrap(),
+                description: None,
+                transport: fleet_core::mcp_servers::McpServerTransport::Http {
+                    url: "https://example.com/mcp".into(),
+                    headers: vec![],
+                },
+                auth: fleet_core::mcp_servers::McpAuth::Bearer {
+                    secret: fleet_core::mcp_servers::SecretSlot::Ref(r(reference)),
+                },
+                source: fleet_core::mcp_servers::McpServerSource::User,
+            }
+        }
+
+        fn create_junction(link: &std::path::Path, target: &std::path::Path) {
+            let status = std::os::windows::process::CommandExt::creation_flags(
+                std::process::Command::new("cmd.exe")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null()),
+                0x0800_0000,
+            )
+            .status()
+            .unwrap();
+            assert!(status.success());
+        }
+
+        #[tokio::test]
+        async fn persisted_slash_rooted_mcp_file_reference_validates_and_resolves() {
+            let root = tempfile::tempdir().unwrap();
+            let vault_dir = root.path().join("vault");
+            let priv_dir = root.path().join("priv");
+            let pd_h = crate::win_fs::create_private_dir(&priv_dir).unwrap();
+            let good = priv_dir.join("stored.txt");
+            let mut f = crate::win_fs::create_private_file_new_in(
+                &pd_h,
+                std::ffi::OsStr::new("stored.txt"),
+            )
+            .unwrap();
+            f.write_all(b"stored-tok\n").unwrap();
+            drop(f);
+
+            let stripped = fleet_core::file_uri::strip_verbatim(&good.to_string_lossy());
+            let verbatim_slash = format!("file://?/{}", stripped.replace('\\', "/"));
+            let mut cases = vec![verbatim_slash];
+            if let Ok(cwd) = std::env::current_dir() {
+                let cwd_s = fleet_core::file_uri::strip_verbatim(&cwd.to_string_lossy());
+                if cwd_s.len() >= 2
+                    && stripped.len() >= 3
+                    && cwd_s.as_bytes()[..2].eq_ignore_ascii_case(&stripped.as_bytes()[..2])
+                {
+                    cases.push(format!("file:{}", stripped[2..].replace('\\', "/")));
+                }
+            }
+
+            let store = SecretStore::with_ttl(Duration::ZERO)
+                .with_vault_dir(vault_dir)
+                .with_home_dir(root.path());
+            for reference in cases {
+                let cfg = mcp_bearer_config(&reference);
+                assert!(cfg.validate().is_ok(), "{reference}");
+                assert!(cfg.validate_for_write().is_err(), "{reference}");
+                assert!(SecretSource::parse(&r(&reference)).is_ok(), "{reference}");
+                assert!(
+                    SecretSource::parse_for_write(&r(&reference)).is_err(),
+                    "{reference}"
+                );
+                let val = store.resolve(&r(&reference)).await.unwrap();
+                assert_eq!(val.expose(), "stored-tok", "{reference}");
+            }
+
+            for native in [format!("file:{stripped}"), r"file:~\priv\stored.txt".into()] {
+                let cfg = mcp_bearer_config(&native);
+                assert!(cfg.validate().is_ok(), "{native}");
+                assert!(cfg.validate_for_write().is_ok(), "{native}");
+                assert!(SecretSource::parse(&r(&native)).is_ok(), "{native}");
+                assert!(
+                    SecretSource::parse_for_write(&r(&native)).is_ok(),
+                    "{native}"
+                );
+                let val = store.resolve(&r(&native)).await.unwrap();
+                assert_eq!(val.expose(), "stored-tok", "{native}");
+            }
+        }
+
+        #[tokio::test]
+        async fn windows_drive_and_tilde_file_references_enforce_handle_guards() {
+            let root = tempfile::tempdir().unwrap();
+            let vault_dir = root.path().join("vault");
+            let v = FileVault::open(&vault_dir).unwrap();
+            v.put("mcp/srv/env/TOK", &Secret::new("vault-val")).unwrap();
+            let vault_name = FileVault::filename("mcp/srv/env/TOK");
+
+            let priv_dir = root.path().join("priv");
+            let pd_h = crate::win_fs::create_private_dir(&priv_dir).unwrap();
+            let good = priv_dir.join("good.txt");
+            let mut f =
+                crate::win_fs::create_private_file_new_in(&pd_h, std::ffi::OsStr::new("good.txt"))
+                    .unwrap();
+            f.write_all(b"plain-tok\n").unwrap();
+            drop(f);
+
+            let store = SecretStore::with_ttl(Duration::ZERO)
+                .with_vault_dir(vault_dir.clone())
+                .with_home_dir(root.path());
+            let drive_ref = format!(
+                "file:{}",
+                fleet_core::file_uri::strip_verbatim(&good.to_string_lossy())
+            );
+            for ok_ref in [
+                drive_ref.as_str(),
+                r"file:~\priv\good.txt",
+                "file:~/priv/good.txt",
+            ] {
+                assert_eq!(
+                    store.resolve(&r(ok_ref)).await.unwrap().expose(),
+                    "plain-tok",
+                    "{ok_ref}"
+                );
+            }
+
+            for blocked in [
+                "file://127.0.0.1/share/tok",
+                "file://?/UNC/127.0.0.1/share/tok",
+                "file:~///127.0.0.1/share/tok",
+                "file://./pipe/x",
+                r"file:~/C:\x",
+                "file:~/../x",
+                r"file:~\priv",
+            ] {
+                assert!(store.resolve(&r(blocked)).await.is_err(), "{blocked}");
+            }
+            for direct_blocked in [
+                r"\\127.0.0.1\share\tok",
+                r"\\?\UNC\127.0.0.1\share\tok",
+                r"\\.\pipe\x",
+            ] {
+                let err =
+                    read_secret_file(std::path::Path::new(direct_blocked), "the file", &vault_dir)
+                        .unwrap_err();
+                assert!(
+                    matches!(err, SecretError::Unavailable(ref m) if m.contains("local drive")),
+                    "{direct_blocked}: {err}"
+                );
+            }
+
+            let junc = root.path().join("junc");
+            create_junction(&junc, &priv_dir);
+            let junc_drive = format!(
+                "file:{}",
+                fleet_core::file_uri::strip_verbatim(&junc.join("good.txt").to_string_lossy())
+            );
+            assert!(store.resolve(&r(&junc_drive)).await.is_err());
+            assert!(store.resolve(&r(r"file:~\junc\good.txt")).await.is_err());
+            std::fs::remove_dir(&junc).unwrap();
+
+            let vault_tilde = format!(r"file:~\vault\{vault_name}");
+            let vault_err = store.resolve(&r(&vault_tilde)).await.unwrap_err();
+            assert!(
+                matches!(vault_err, SecretError::Invalid(ref m) if m.contains("vault")),
+                "{vault_err}"
+            );
+
+            let link = priv_dir.join("hard.txt");
+            std::fs::hard_link(&good, &link).unwrap();
+            assert!(store.resolve(&r(r"file:~\priv\hard.txt")).await.is_err());
+            std::fs::remove_file(&link).unwrap();
+
+            vault::grant_everyone_for_test(&good, false).unwrap();
+            assert!(store.resolve(&r(&drive_ref)).await.is_err());
+            assert!(store.resolve(&r(r"file:~\priv\good.txt")).await.is_err());
         }
     }
 

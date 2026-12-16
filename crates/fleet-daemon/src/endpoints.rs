@@ -1592,7 +1592,7 @@ impl EndpointService {
         self: &Arc<Self>,
         mut profile: EndpointProfile,
     ) -> ServiceResult<EndpointInfo> {
-        validate_profile(&profile)?;
+        validate_profile_for_write(&profile)?;
         // A connect in progress checked its names before its slow probe; a
         // profile saved meanwhile could take one, so wait for it to finish.
         let proxy_writing = Arc::clone(&self.proxy_writing).lock_owned().await;
@@ -3186,6 +3186,19 @@ fn plain_http_off_box(base_url: &str) -> bool {
 ///
 /// `InvalidRequest` with the first problem found.
 pub fn validate_profile(profile: &EndpointProfile) -> ServiceResult<()> {
+    validate_profile_with(profile, false)
+}
+
+/// Checks `profile` using host-native write rules for `file:` references.
+///
+/// # Errors
+///
+/// `InvalidRequest` with the first problem found.
+pub fn validate_profile_for_write(profile: &EndpointProfile) -> ServiceResult<()> {
+    validate_profile_with(profile, true)
+}
+
+fn validate_profile_with(profile: &EndpointProfile, write: bool) -> ServiceResult<()> {
     check_known_api(profile)?;
     let name = profile.name.as_str();
     let name_ok = (1..=64).contains(&name.len())
@@ -3202,7 +3215,12 @@ pub fn validate_profile(profile: &EndpointProfile) -> ServiceResult<()> {
     match &profile.auth {
         EndpointAuth::None => {}
         EndpointAuth::Bearer { secret } | EndpointAuth::ApiKey { secret } => {
-            SecretSource::parse(secret).map_err(|e| ServiceError::invalid(e.to_string()))?;
+            let parsed = if write {
+                SecretSource::parse_for_write(secret)
+            } else {
+                SecretSource::parse(secret)
+            };
+            parsed.map_err(|e| ServiceError::invalid(e.to_string()))?;
         }
     }
     validate_gateway_env_name(gateway_credential_env(profile))?;
@@ -4045,6 +4063,49 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
         p.headers.clear();
         p.headers.insert("X-Ok".into(), "line\nbreak".into());
         assert!(validate_profile(&p).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_profile_file_reference_write_and_load_rules() {
+        let with_file = |raw: &str| {
+            let mut p = profile("http://127.0.0.1:1", EndpointVia::Direct);
+            p.auth = EndpointAuth::Bearer {
+                secret: SecretRef(raw.into()),
+            };
+            p
+        };
+        for ok in [
+            r"file:C:\tokens\tok",
+            "file:C:/tokens/tok",
+            r"file:~\sub\tok",
+            "file:~/sub/tok",
+        ] {
+            assert!(validate_profile(&with_file(ok)).is_ok(), "{ok}");
+            assert!(validate_profile_for_write(&with_file(ok)).is_ok(), "{ok}");
+        }
+        for stored in ["file:/etc/tok", "file://?/C:/tokens/tok"] {
+            assert!(validate_profile(&with_file(stored)).is_ok(), "{stored}");
+            assert!(
+                validate_profile_for_write(&with_file(stored)).is_err(),
+                "{stored}"
+            );
+        }
+        for bad in [
+            "file://127.0.0.1/share/tok",
+            "file://?/UNC/127.0.0.1/share/tok",
+            "file:~///127.0.0.1/share/tok",
+            "file://./pipe/x",
+            r"file:~/C:\x",
+            "file:~/../x",
+            "file:~/",
+        ] {
+            assert!(validate_profile(&with_file(bad)).is_err(), "{bad}");
+            assert!(
+                validate_profile_for_write(&with_file(bad)).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[cfg(unix)]
