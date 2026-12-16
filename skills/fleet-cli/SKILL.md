@@ -268,8 +268,9 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 ## Ground rules
 
 - Every command starts the daemon if it is not running, except
-  `fleet daemon status` (exit 3 when down) and `fleet daemon stop`. `fleet daemon start`
-  starts it explicitly (`--foreground` keeps it in your terminal; on Windows,
+  `fleet run tool`, `fleet daemon status` (exit 3 when down) and `fleet daemon stop`.
+  `fleet daemon start` starts it explicitly (`--foreground` keeps it in your
+  terminal; on Windows,
   `fleet` wires the foreground launcher with scoped Ctrl+C handling and `u8`
   exit-code forwarding—codes `0`–`255` pass through and other non-zero exit
   codes map to `1`—while full `fleetd.exe` startup remains blocked until
@@ -367,8 +368,9 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   starts, or restarts, the daemon of any root in that chain. If it is down,
   commands fail with "the person must start fleet", and `fleet daemon start
   --foreground` and `fleet daemon restart` refuse before stopping anything.
-  Ask the person; do not start it yourself. A daemon in another root
-  (`FLEET_HOME=$(mktemp -d)` for experiments) still starts as usual, and it
+  Ask the person; do not start it yourself. `fleet run tool` never starts a daemon,
+  even in another root. Other commands keep their usual startup behavior in
+  another root (`FLEET_HOME=$(mktemp -d)` for experiments). That daemon
   stays in your session: it takes you for its person and its agents for
   agents. fleetd knows which session a command comes from (its process tree,
   plus the credential), whatever `--home` or the token file say.
@@ -419,6 +421,9 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   first-turn permission check still applies.
 - Data root: `--home DIR` or `$FLEET_HOME` (default `~/.fleet`). The daemon and its
   socket are per data root. A different root is a different, independent fleet.
+  `fleet run tool` selects one root in this order: `--home`, `$FLEET_HOME`,
+  the first nonempty path in `$FLEET_SESSION_HOME`, then `~/.fleet`.
+  The marker `?` means the session path list is unavailable.
   Unix socket paths have a length limit: keep the root short (`/tmp/fl-x`).
 - `--json` works on every command: one JSON value on stdout, or JSON lines for
   streams (`fleet watch`, `--wait`, `session attach`). Prefer it when you parse.

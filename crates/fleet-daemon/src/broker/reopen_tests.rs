@@ -334,6 +334,56 @@ async fn run_tool_requires_the_broker_grant_on_an_older_codex_thread() {
 }
 
 #[tokio::test]
+async fn run_tool_dispatches_every_allowed_read_tool() {
+    use crate::ctx::{Caller, Evidence, ProcessIdentity, SessionCaller};
+    use fleet_core::model::PermissionMode::Ask;
+
+    let rig = Rig::new().await;
+    let session = rig.root().await;
+    let pid = std::process::id();
+    let start_time = fleet_proc::process_start_time(pid).unwrap();
+    let _binding = rig
+        .kernel
+        .deps
+        .credentials
+        .bind_process(pid, start_time, session, Ask);
+    let ctx = RequestCtx {
+        caller: Caller::Session(SessionCaller {
+            evidence: Evidence::Both,
+            session: Some(session),
+            harness: Some(ProcessIdentity { pid, start_time }),
+        }),
+        tool_credential_generation: rig.kernel.sessions.run_tool_generation(session),
+        ..RequestCtx::internal()
+    };
+    let child = rig.delegate(session, "fake:chunks=1", "!wait").await;
+    for (name, args, field) in [
+        ("fleet_sessions", json!({"scope": "tree"}), "sessions"),
+        ("fleet_delegates", json!({}), "delegates"),
+        (
+            "fleet_delegate_output",
+            json!({"delegate": child}),
+            "delegate",
+        ),
+        ("fleet_session_usage", json!({}), "recorded_turns"),
+        ("fleet_get_base_branch", json!({}), "worktree"),
+    ] {
+        let request = RequestBody::RunTool {
+            name: name.into(),
+            args,
+        };
+        let result = Box::pin(rig.kernel.handle(&ctx, request)).await.unwrap();
+        let ResponseBody::ToolResult { is_error, text } = result else {
+            panic!("expected a tool result for {name}");
+        };
+        assert!(!is_error, "{name}: {text}");
+        let output: Value = serde_json::from_str(&text).unwrap();
+        assert!(output.get(field).is_some(), "{name} did not return {field}");
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn cutover_provider_start_is_fenced_until_its_exact_end() {
     use fleet_core::event::{EventKind, Provenance, TurnOutcome};
     use fleet_store::broker_delivery::owner_snapshot;

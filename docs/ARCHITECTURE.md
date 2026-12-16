@@ -3162,6 +3162,9 @@ that harness is gone or at its usage limit and costs no model call.
     an unknown or revoked one, make the caller `Unverified`. A valid
     credential from Outside is a credential-only `Session` (floor `plan`).
   - `fleet run tool` uses one socket request for the read-only Fleet tools.
+    The CLI selects one root in this order: `--home`, `$FLEET_HOME`, the first
+    nonempty path in `$FLEET_SESSION_HOME` (unless the list is `?`), then `~/.fleet`.
+    It connects only to the daemon for that root. It never starts a daemon or falls back to MCP.
     The daemon requires a live local session with Fleet tools enabled.
     The peer's process tree and session credential must identify the same session.
     The daemon checks the process binding and the credential generation again when the broker admits the call.

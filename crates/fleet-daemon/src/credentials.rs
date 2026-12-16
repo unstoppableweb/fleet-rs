@@ -1234,6 +1234,32 @@ mod tests {
     }
 
     #[test]
+    fn run_tool_refuses_unknown_process_liveness() {
+        use crate::ctx::{Caller, Evidence, SessionCaller};
+
+        let session = SessionId::new();
+        let identity = current_process();
+        let caller = Caller::Session(SessionCaller {
+            evidence: Evidence::Both,
+            session: Some(session),
+            harness: Some(identity),
+        });
+        let authorize = |probe| {
+            let registry = Credentials::with_probe(probe);
+            let (_, guard) = registry.issue(session);
+            let _binding = registry.bind_process(
+                identity.pid,
+                identity.start_time,
+                session,
+                PermissionMode::Ask,
+            );
+            registry.with_run_tool_authority(&caller, guard.generation, || ())
+        };
+        assert_eq!(authorize(|_| Liveness::Current), Some(()));
+        assert_eq!(authorize(|_| Liveness::Unknown), None);
+    }
+
+    #[test]
     fn an_inherited_credential_is_the_person_only_for_another_home() {
         let nonce = Nonce::random();
         let inherited = SessionCredential::generate(SessionId::new());
