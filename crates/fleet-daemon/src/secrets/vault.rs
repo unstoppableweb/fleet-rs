@@ -5,9 +5,9 @@
 //! the directory path cannot redirect a write after the check.
 
 use std::fs::File;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::io::{Read as _, Write as _};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -62,7 +62,7 @@ pub(super) static LOCK: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
 // size. OAuth entries contain access/refresh JWTs and validated discovery
 // metadata; each upstream response is capped at 256 KiB, and their aggregate
 // stays bounded.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn entry_limit(id: &str) -> usize {
     super::sealed::sealed_len(super::sealed::plaintext_limit(id))
 }
@@ -73,8 +73,9 @@ fn unavailable() -> SecretError {
 
 impl FileVault {
     /// Creates and checks a private vault. Existing permissions are checked,
-    /// never silently tightened. Temporaries a crash left behind are removed.
-    /// Blocking; call off the async executor.
+    /// never silently tightened. On Unix, temporary files are removed during
+    /// `open`; on Windows, temporary-file cleanup runs under `InstanceLock`
+    /// during the daemon startup sweep. Blocking; call off the async executor.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, SecretError> {
         let this = Self { dir: dir.into() };
         #[cfg(unix)]
@@ -86,7 +87,13 @@ impl FileVault {
                 Err(_) => return Err(unavailable()),
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let abs = std::path::absolute(&this.dir).map_err(|_| unavailable())?;
+            let _ =
+                crate::win_fs::create_private_dir_no_tighten(&abs).map_err(|_| unavailable())?;
+        }
+        #[cfg(not(any(unix, windows)))]
         std::fs::create_dir(&this.dir)
             .or_else(|e| {
                 if e.kind() == std::io::ErrorKind::AlreadyExists {
@@ -100,6 +107,31 @@ impl FileVault {
         #[cfg(unix)]
         this.remove_temporaries()?;
         Ok(this)
+    }
+
+    /// Sweeps `.fleet-stage-*`, `.fleet-move-*`, and `.tmp-*` leftovers in the vault
+    /// directory under proof that this process holds the daemon [`crate::server::InstanceLock`]
+    /// for the matching data root.
+    #[cfg(windows)]
+    pub fn sweep_startup_leftovers(
+        &self,
+        lock: &crate::server::InstanceLock,
+    ) -> Result<(), SecretError> {
+        self.sweep_with_guard(&lock.vault_sweep_guard())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn sweep_with_guard(
+        &self,
+        guard: &crate::server::VaultSweepGuard,
+    ) -> Result<(), SecretError> {
+        let vault_abs = std::path::absolute(&self.dir).map_err(|_| unavailable())?;
+        let expected =
+            std::path::absolute(guard.home_dir().join("secrets")).map_err(|_| unavailable())?;
+        if !fleet_core::win_fs::path_eq_ci(&vault_abs, &expected) {
+            return Err(unavailable());
+        }
+        self.remove_temporaries()
     }
 
     /// Removes the `.tmp-*` files a crash left between a write and its rename.
@@ -173,7 +205,49 @@ impl FileVault {
         Ok(file)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    fn remove_temporaries(&self) -> Result<(), SecretError> {
+        use fleet_core::win_fs::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
+        let (_exclusive, dir) = (LOCK.write(), self.directory()?);
+        crate::win_fs::sweep_private_staging_leftovers_in(&dir).map_err(|_| unavailable())?;
+        for (name, attrs) in
+            crate::win_fs::enumerate_dir_children(&dir).map_err(|_| unavailable())?
+        {
+            if !has_tmp_prefix(&name) {
+                continue;
+            }
+            if (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 {
+                return Err(unavailable());
+            }
+            unlink_win_child(&dir, &name, true)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn windows_files(dir: &File, keep: impl Fn(&str) -> bool) -> Result<Vec<String>, SecretError> {
+        let skip = fleet_core::win_fs::FILE_ATTRIBUTE_DIRECTORY
+            | fleet_core::win_fs::FILE_ATTRIBUTE_REPARSE_POINT;
+        let entries = crate::win_fs::enumerate_dir_children(dir).map_err(|_| unavailable())?;
+        Ok(entries
+            .into_iter()
+            .filter_map(|(name, a)| {
+                ((a & skip) == 0)
+                    .then(|| name.into_string().ok())
+                    .flatten()
+                    .filter(|n| keep(n))
+            })
+            .collect())
+    }
+
+    #[cfg(windows)]
+    fn directory(&self) -> Result<File, SecretError> {
+        std::path::absolute(&self.dir)
+            .and_then(|abs| crate::win_fs::open_existing_private_dir(&abs))
+            .map_err(|_| unavailable())
+    }
+
+    #[cfg(not(any(unix, windows)))]
     #[expect(
         clippy::unused_self,
         reason = "matches the Unix signature while non-Unix vault directory checks are unimplemented"
@@ -181,7 +255,7 @@ impl FileVault {
     fn directory(&self) -> Result<File, SecretError> {
         // Refuse to weaken descriptor-relative privacy on unsupported platforms.
         Err(SecretError::Unsupported(
-            "fleet file vault requires Unix file permissions".into(),
+            "fleet file vault requires Unix or Windows private permissions".into(),
         ))
     }
 }
@@ -303,7 +377,151 @@ impl Vault for FileVault {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn has_tmp_prefix(name: &std::ffi::OsStr) -> bool {
+    use std::os::windows::ffi::OsStrExt as _;
+    let mut it = name.encode_wide();
+    b".tmp-".iter().all(|&want| {
+        it.next()
+            .is_some_and(|u| u8::try_from(u).is_ok_and(|c| c.eq_ignore_ascii_case(&want)))
+    })
+}
+
+#[cfg(windows)]
+fn open_win_child(dir: &File, name: &std::ffi::OsStr, acc: u32) -> std::io::Result<File> {
+    use fleet_core::win_fs::{ChildDisposition, ChildKind, SHARE_ALL, open_child_no_follow};
+    open_child_no_follow(
+        dir,
+        name,
+        acc,
+        SHARE_ALL,
+        ChildDisposition::OpenExisting,
+        ChildKind::File,
+    )
+}
+#[cfg(windows)]
+fn opt_not_found<T>(res: std::io::Result<T>) -> Result<Option<T>, SecretError> {
+    match res {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(unavailable()),
+    }
+}
+#[cfg(windows)]
+fn unlink_win_child(
+    dir: &File,
+    name: &std::ffi::OsStr,
+    require_single_link: bool,
+) -> Result<(), SecretError> {
+    use fleet_core::win_fs as w;
+    let acc = w::DELETE | w::FILE_READ_ATTRIBUTES | w::SYNCHRONIZE;
+    let share = if require_single_link {
+        w::SHARE_NO_DELETE
+    } else {
+        w::SHARE_ALL
+    };
+    let open = w::open_child_no_follow(
+        dir,
+        name,
+        acc,
+        share,
+        w::ChildDisposition::OpenExisting,
+        w::ChildKind::File,
+    );
+    if let Some(f) = opt_not_found(open)? {
+        if require_single_link {
+            let id = w::file_identity(&f).map_err(|_| unavailable())?;
+            if id.is_reparse_point() || id.is_dir() || id.links != 1 {
+                return Err(unavailable());
+            }
+        }
+        w::delete_handle(&f).map_err(|_| unavailable())?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+impl Vault for FileVault {
+    fn put(&self, id: &str, value: &Secret) -> Result<(), SecretError> {
+        let (lim, raw) = (entry_limit(id), value.expose());
+        if raw.is_empty() || raw.len() > lim {
+            return Err(SecretError::Invalid(format!(
+                "vault value must contain 1 to {lim} bytes"
+            )));
+        }
+        let (_exclusive, dir, dst) = (LOCK.write(), self.directory()?, Self::filename(id));
+        let mut s =
+            crate::win_fs::StagedPrivateFile::create_temp_in(&dir).map_err(|_| unavailable())?;
+        s.write_all(raw.as_bytes())
+            .and_then(|()| s.sync_all())
+            .and_then(|()| s.publish_into(&dir, dst.as_ref(), true))
+            .map_err(|_| unavailable())
+    }
+    fn get(&self, id: &str) -> Result<Option<Secret>, SecretError> {
+        use fleet_core::win_fs as w;
+        let (_shared, lim, dir, u) = (LOCK.read(), entry_limit(id), self.directory()?, |_| {
+            unavailable()
+        });
+        let acc = w::FILE_GENERIC_READ | w::READ_CONTROL;
+        let Some(f) = opt_not_found(open_win_child(&dir, Self::filename(id).as_ref(), acc))? else {
+            return Ok(None);
+        };
+        crate::win_fs::verify_private_handle(&f, false, true).map_err(u)?;
+        if w::file_identity(&f).map_err(u)?.size > lim as u64 {
+            return Err(unavailable());
+        }
+        let mut bytes = Vec::new();
+        f.take(lim as u64 + 1).read_to_end(&mut bytes).map_err(u)?;
+        if bytes.is_empty() || bytes.len() > lim {
+            return Err(unavailable());
+        }
+        Ok(Some(Secret::new(
+            String::from_utf8(bytes).map_err(|_| unavailable())?,
+        )))
+    }
+    fn delete(&self, id: &str) -> Result<(), SecretError> {
+        let (_exclusive, dir) = (LOCK.write(), self.directory()?);
+        unlink_win_child(&dir, Self::filename(id).as_ref(), false)
+    }
+    fn lost_headers(&self) -> Result<Vec<Secret>, SecretError> {
+        let is_lost = |n: &str| {
+            n.starts_with(super::sealed::LOST_HEADER_PREFIX) && super::sealed::is_header_id(n)
+        };
+        Self::windows_files(&self.directory()?, is_lost)?
+            .iter()
+            .filter_map(|n| self.get(n).transpose())
+            .collect()
+    }
+    fn unsealed_entries(&self) -> Result<usize, SecretError> {
+        let (_shared, dir, pfx, mut n) = (
+            LOCK.read(),
+            self.directory()?,
+            super::sealed::SEALED_PREFIX.as_bytes(),
+            0,
+        );
+        let keep = |s: &str| {
+            !s.starts_with(".tmp-")
+                && !crate::win_fs::is_reserved_prefix(s.as_ref())
+                && !super::sealed::is_header_id(s)
+        };
+        for name in Self::windows_files(&dir, keep)? {
+            let Some(mut f) = opt_not_found(open_win_child(
+                &dir,
+                name.as_ref(),
+                fleet_core::win_fs::FILE_GENERIC_READ,
+            ))?
+            else {
+                continue;
+            };
+            let mut head = vec![0; pfx.len()];
+            let r = f.read(&mut head).map_err(|_| unavailable())?;
+            n += usize::from(head.get(..r) != Some(pfx));
+        }
+        Ok(n)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 impl Vault for FileVault {
     fn put(&self, _id: &str, _value: &Secret) -> Result<(), SecretError> {
         Err(unavailable())
@@ -344,9 +562,112 @@ pub(super) fn refuse_opened(dev: u64, ino: u64, vault: &Path) -> Result<(), Secr
     Ok(())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(windows)]
+pub(super) fn refuse_opened(
+    expected: fleet_core::win_fs::StableFileId,
+    vault: &Path,
+) -> Result<(), SecretError> {
+    use fleet_core::win_fs as w;
+    use std::io::ErrorKind::{IsADirectory, NotFound};
+    let abs = std::path::absolute(vault).map_err(|_| unavailable())?;
+    let dir = match w::open_dir_walk_no_follow(&abs) {
+        Ok(d) => d,
+        Err(e) if e.kind() == NotFound => return Ok(()),
+        Err(_) => return Err(unavailable()),
+    };
+    let entries = crate::win_fs::enumerate_dir_children(&dir).map_err(|_| unavailable())?;
+    for (name, attrs) in entries {
+        if (attrs & w::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(unavailable());
+        }
+        if (attrs & w::FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            continue;
+        }
+        let f = match open_win_child(&dir, &name, w::FILE_READ_ATTRIBUTES) {
+            Ok(f) => f,
+            Err(err) if matches!(err.kind(), NotFound | IsADirectory) => continue,
+            Err(_) => return Err(unavailable()),
+        };
+        if w::file_identity(&f)
+            .and_then(|i| i.stable_id())
+            .map_err(|_| unavailable())?
+            == expected
+        {
+            return Err(SecretError::Invalid(
+                "file references cannot read fleet's secret vault".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+pub(super) fn grant_everyone_for_test(path: &Path, is_dir: bool) -> std::io::Result<()> {
+    use fleet_core::win_fs as w;
+    use fleet_core::win_ipc_acl::{current_user_sid_string, encode_wide_nul};
+    use std::os::windows::io::AsRawHandle as _;
+    use std::ptr::null_mut as n0;
+    use windows_sys::Win32::{
+        Foundation as wf, Security as ws, Security::Authorization as wsa, Storage::FileSystem as fs,
+    };
+    let (p, l) = w::open_parent_and_leaf_no_follow(&std::path::absolute(path)?)?;
+    let kind = if is_dir {
+        w::ChildKind::Directory
+    } else {
+        w::ChildKind::File
+    };
+    let acc = fs::WRITE_DAC | w::READ_CONTROL | w::FILE_READ_ATTRIBUTES | w::SYNCHRONIZE;
+    let h = w::open_child_no_follow(
+        p.dir(),
+        &l,
+        acc,
+        w::SHARE_ALL,
+        w::ChildDisposition::OpenExisting,
+        kind,
+    )?;
+    let (sid, ace) = (current_user_sid_string()?, if is_dir { "OICI" } else { "" });
+    let sddl = format!("O:{sid}D:P(A;{ace};FA;;;{sid})(A;{ace};FR;;;WD)");
+    let wide = encode_wide_nul(std::ffi::OsStr::new(&sddl))?;
+    let (mut sd, mut pr, mut df, mut acl) = (n0(), 0i32, 0i32, n0::<ws::ACL>());
+    let info = ws::DACL_SECURITY_INFORMATION | ws::PROTECTED_DACL_SECURITY_INFORMATION;
+    // SAFETY: `wide` is NUL-terminated UTF-16; `sd` is freed via `LocalFree` before return; `h` has `WRITE_DAC`.
+    let st = unsafe {
+        let c = wsa::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide.as_ptr(),
+            wsa::SDDL_REVISION_1,
+            &raw mut sd,
+            n0(),
+        );
+        if c == 0 || sd.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let ok = ws::GetSecurityDescriptorDacl(sd, &raw mut pr, &raw mut acl, &raw mut df);
+        let st = if ok == 0 || pr == 0 || acl.is_null() {
+            wf::LocalFree(sd);
+            return Err(std::io::Error::other("missing test DACL"));
+        } else {
+            wsa::SetSecurityInfo(
+                h.as_raw_handle().cast(),
+                wsa::SE_FILE_OBJECT,
+                info,
+                n0(),
+                n0(),
+                acl,
+                n0(),
+            )
+        };
+        wf::LocalFree(sd);
+        st
+    };
+    (st == 0)
+        .then_some(())
+        .ok_or_else(|| std::io::Error::from_raw_os_error(st.cast_signed()))
+}
+
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     #[test]
@@ -363,6 +684,7 @@ mod tests {
             let name = FileVault::filename(id);
             assert_eq!(name.len(), 64);
             assert!(name.bytes().all(|b| b.is_ascii_hexdigit()));
+            #[cfg(unix)]
             assert_eq!(
                 std::fs::metadata(dir.join(name))
                     .unwrap()
@@ -374,10 +696,139 @@ mod tests {
             vault.delete(id).unwrap();
             assert!(vault.get(id).unwrap().is_none());
         }
+        #[cfg(unix)]
         assert_eq!(
             std::fs::metadata(dir).unwrap().permissions().mode() & 0o777,
             0o700
         );
+        #[cfg(windows)]
+        {
+            let tmp = dir.join(".tmp-deadbeef");
+            let stg = dir.join(".fleet-stage-deadbeef");
+            let mv = dir.join(".fleet-move-deadbeef");
+            std::fs::write(&tmp, b"leftover").unwrap();
+            std::fs::write(&stg, b"leftover-stage").unwrap();
+            std::fs::create_dir(&mv).unwrap();
+            std::fs::write(mv.join("child"), b"leftover-move").unwrap();
+            // `FileVault::open` alone must NOT sweep leftovers without an owned `InstanceLock`.
+            let v = FileVault::open(&dir).unwrap();
+            assert!(tmp.exists() && stg.exists() && mv.exists());
+            v.put("one", &Secret::new("value")).unwrap();
+            assert_eq!(v.unsealed_entries().unwrap(), 1);
+            let lost_id = format!("{}01", super::super::sealed::LOST_HEADER_PREFIX);
+            v.put(&lost_id, &Secret::new("header-body")).unwrap();
+            let lost = v.lost_headers().unwrap();
+            assert_eq!(lost.len(), 1);
+            assert_eq!(lost[0].expose(), "header-body");
+            let p = dir.join(FileVault::filename("one"));
+            grant_everyone_for_test(&p, false).unwrap();
+            assert!(v.get("one").is_err());
+            grant_everyone_for_test(&dir, true).unwrap();
+            assert!(v.put("two", &Secret::new("value")).is_err());
+            assert!(v.get("one").is_err() && v.delete("one").is_err());
+            // Existing insecure vault directory is refused WITHOUT mutating its DACL.
+            let insecure = root.path().join("insecure-vault");
+            std::fs::create_dir(&insecure).unwrap();
+            assert!(FileVault::open(&insecure).is_err());
+            assert!(crate::win_fs::open_existing_private_dir(&insecure).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_vault_sweep_requires_matching_instance_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::new(root.path());
+        let other_paths = crate::config::Paths::new(other.path());
+        let v = FileVault::open(&paths.secrets).unwrap();
+        v.put("keep", &Secret::new("secret-val")).unwrap();
+        let tmp = paths.secrets.join(".tmp-1");
+        let stg = paths.secrets.join(".fleet-stage-1");
+        let mv = paths.secrets.join(".fleet-move-1");
+        std::fs::write(&tmp, b"leftover").unwrap();
+        std::fs::write(&stg, b"leftover-stage").unwrap();
+        std::fs::create_dir(&mv).unwrap();
+        std::fs::write(mv.join("child"), b"leftover-move").unwrap();
+
+        // Reopening without lock proof leaves staged files untouched.
+        let v2 = FileVault::open(&paths.secrets).unwrap();
+        assert!(tmp.exists() && stg.exists() && mv.exists());
+
+        // An `InstanceLock` for a different data root is rejected.
+        let other_lock = crate::server::InstanceLock::acquire(&other_paths)
+            .await
+            .unwrap();
+        assert!(v2.sweep_startup_leftovers(&other_lock).is_err());
+        assert!(tmp.exists() && stg.exists() && mv.exists());
+        drop(other_lock);
+
+        // An `InstanceLock` for the matching data root sweeps leftovers and leaves live entries intact.
+        let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
+        v2.sweep_startup_leftovers(&lock).unwrap();
+        assert!(!tmp.exists() && !stg.exists() && !mv.exists());
+        assert_eq!(v2.get("keep").unwrap().unwrap().expose(), "secret-val");
+
+        // Hard-linked `.tmp-*` leftover is refused without unlinking either link.
+        let tmp_hl = paths.secrets.join(".tmp-hardlink");
+        let tmp_peer = root.path().join("tmp-hardlink-peer");
+        std::fs::write(&tmp_hl, b"shared-tmp").unwrap();
+        std::fs::hard_link(&tmp_hl, &tmp_peer).unwrap();
+        assert!(v2.sweep_startup_leftovers(&lock).is_err());
+        assert_eq!(std::fs::read(&tmp_hl).unwrap(), b"shared-tmp");
+        assert_eq!(std::fs::read(&tmp_peer).unwrap(), b"shared-tmp");
+        std::fs::remove_file(&tmp_peer).unwrap();
+        v2.sweep_startup_leftovers(&lock).unwrap();
+        assert!(!tmp_hl.exists());
+
+        // Non-Unicode UTF-16 tail after `.tmp-` is matched and removed.
+        let bad_utf16 = <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[
+            u16::from(b'.'),
+            u16::from(b't'),
+            u16::from(b'm'),
+            u16::from(b'p'),
+            u16::from(b'-'),
+            0xD800,
+        ]);
+        let bad_utf16_path = paths.secrets.join(&bad_utf16);
+        std::fs::write(&bad_utf16_path, b"non-unicode-tail").unwrap();
+        v2.sweep_startup_leftovers(&lock).unwrap();
+        assert!(!bad_utf16_path.exists());
+
+        // `.tmp-*` subdirectory fails the sweep with the generic vault error.
+        let tmp_dir = paths.secrets.join(".tmp-subdir");
+        std::fs::create_dir(&tmp_dir).unwrap();
+        assert_eq!(
+            v2.sweep_startup_leftovers(&lock).unwrap_err(),
+            unavailable()
+        );
+        assert!(tmp_dir.is_dir());
+        std::fs::remove_dir(&tmp_dir).unwrap();
+
+        // `.tmp-*` NTFS junction fails the sweep without touching its target.
+        let outside = tempfile::tempdir().unwrap();
+        let outside_keep = outside.path().join("keep.txt");
+        std::fs::write(&outside_keep, b"intact").unwrap();
+        let tmp_junc = paths.secrets.join(".tmp-junc");
+        let status = std::os::windows::process::CommandExt::creation_flags(
+            std::process::Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(&tmp_junc)
+                .arg(outside.path())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+            0x0800_0000,
+        )
+        .status()
+        .unwrap();
+        assert!(status.success());
+        assert_eq!(
+            v2.sweep_startup_leftovers(&lock).unwrap_err(),
+            unavailable()
+        );
+        assert_eq!(std::fs::read(&outside_keep).unwrap(), b"intact");
+        std::fs::remove_dir(&tmp_junc).unwrap();
+        drop(lock);
     }
 
     #[test]
@@ -407,6 +858,57 @@ mod tests {
         assert_eq!(vault.get("entry").unwrap().unwrap().expose(), "value");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_put_and_get_on_same_key_never_fail() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let vault = Arc::new(FileVault::open(root.path().join("secrets")).unwrap());
+        vault.put("entry", &Secret::new("v-init")).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let (vault, done) = (Arc::clone(&vault), Arc::clone(&done));
+            std::thread::spawn(move || {
+                let mut reads = 0usize;
+                while !done.load(Ordering::Acquire) || reads < 64 {
+                    let val = vault.get("entry").unwrap().unwrap();
+                    assert!(val.expose().starts_with("v-"), "{}", val.expose());
+                    reads += 1;
+                }
+            })
+        };
+        for i in 0..64 {
+            vault.put("entry", &Secret::new(format!("v-{i}"))).unwrap();
+        }
+        done.store(true, Ordering::Release);
+        reader.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unsealed_entries_returns_unavailable_on_unreadable_entry() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let vault_dir = root.path().join("secrets");
+        let vault = FileVault::open(&vault_dir).unwrap();
+        vault.put("entry", &Secret::new("plain")).unwrap();
+        assert_eq!(vault.unsealed_entries().unwrap(), 1);
+        let entry_path = vault_dir.join(FileVault::filename("entry"));
+        let exclusive = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&entry_path)
+            .unwrap();
+        assert_eq!(vault.unsealed_entries().unwrap_err(), unavailable());
+        drop(exclusive);
+        assert_eq!(vault.unsealed_entries().unwrap(), 1);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn vault_refuses_symlinked_directories_and_insecure_entries_on_every_use() {
         let root = tempfile::tempdir().unwrap();

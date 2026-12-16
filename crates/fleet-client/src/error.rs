@@ -304,8 +304,13 @@ impl ClientError {
             | Self::Disconnected(_) => true,
             Self::Io { source, .. } => {
                 #[cfg(windows)]
-                if source.kind() == io::ErrorKind::ConnectionAborted {
-                    return fleet_core::win_ipc_acl::is_outdated_pipe_server(source);
+                {
+                    if source.raw_os_error() == Some(32) {
+                        return true;
+                    }
+                    if source.kind() == io::ErrorKind::ConnectionAborted {
+                        return fleet_core::win_ipc_acl::is_outdated_pipe_server(source);
+                    }
                 }
                 matches!(
                     source.kind(),

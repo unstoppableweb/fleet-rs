@@ -1,8 +1,10 @@
-//! Windows named-pipe listener, peer/job verification, console membership, and atomic replace.
+//! Windows named-pipe listener, peer/job verification, and console membership.
 
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::{io, mem::size_of, ptr, sync::OnceLock, time::Duration};
+#[cfg(test)]
+use std::time::Duration;
+use std::{io, mem::size_of, ptr, sync::OnceLock};
 
 use fleet_core::win_ipc_acl::{
     OwnerOnlySd, current_user_sid_string, encode_wide_nul, verify_pipe_server_same_user,
@@ -14,7 +16,7 @@ use tokio::net::windows::named_pipe::ClientOptions;
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::Foundation::{GetLastError, INVALID_HANDLE_VALUE, SetLastError};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-use windows_sys::Win32::Storage::FileSystem::{CreateFileW, MoveFileExW};
+use windows_sys::Win32::Storage::FileSystem::CreateFileW;
 use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
 use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, WaitNamedPipeW};
@@ -149,24 +151,6 @@ pub(super) fn probe_pipe_is_live(path: &Path) -> io::Result<bool> {
         }
     }
     Err(busy())
-}
-/// Atomically replaces `dst` with `src` using `MoveFileExW` with bounded retry.
-pub(super) fn atomic_replace_file(src: &Path, dst: &Path) -> io::Result<()> {
-    let enc = |p: &Path| encode_wide_nul(p.as_os_str());
-    let (sw, dw) = (enc(src)?, enc(dst)?);
-    for attempt in 0..10 {
-        // SAFETY: Both path buffers are valid NUL-terminated UTF-16 (`REPLACE_EXISTING | WRITE_THROUGH` = 9).
-        if unsafe { MoveFileExW(sw.as_ptr(), dw.as_ptr(), 9) } != 0 {
-            return Ok(());
-        }
-        let err = io::Error::last_os_error();
-        if attempt < 9 && matches!(err.raw_os_error(), Some(5 | 32)) {
-            std::thread::sleep(Duration::from_millis(5));
-            continue;
-        }
-        return Err(err);
-    }
-    Err(io::Error::other("atomic replace retries exhausted"))
 }
 
 #[cfg(test)]

@@ -385,6 +385,19 @@ fn check_spawned_server_pid(
     )))
 }
 
+async fn connect_before(connector: &Connector, deadline: Instant) -> Result<Client> {
+    #[cfg(windows)]
+    {
+        let limit = deadline.min(Instant::now() + connector.options().handshake_timeout);
+        connector.connect_until(limit).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = deadline;
+        connector.connect().await
+    }
+}
+
 pub(crate) async fn connect_or_spawn(
     connector: &Connector,
     spawn: &SpawnOptions,
@@ -404,7 +417,7 @@ pub(crate) async fn connect_or_spawn(
         expect(clippy::never_loop, reason = "Windows retries outdated discovery")
     )]
     loop {
-        match tokio::time::timeout_at(deadline, connector.connect()).await {
+        match tokio::time::timeout_at(deadline, connect_before(connector, deadline)).await {
             Err(_) => return Err(timeout_error()),
             Ok(Ok(client)) => return Ok(client),
             Ok(Err(ClientError::NotRunning(path))) if connector.is_session_home() => {
@@ -412,7 +425,13 @@ pub(crate) async fn connect_or_spawn(
             }
             Ok(Err(error)) if error.is_not_running() => break,
             #[cfg(windows)]
-            Ok(Err(error)) if error.is_outdated_discovery() => {
+            Ok(Err(error))
+                if error.is_outdated_discovery()
+                    || matches!(
+                        &error,
+                        ClientError::Io { source, .. } if source.raw_os_error() == Some(32)
+                    ) =>
+            {
                 if Instant::now() >= deadline {
                     return Err(timeout_error());
                 }
@@ -430,7 +449,7 @@ pub(crate) async fn connect_or_spawn(
         if let Some(lock) = SpawnLock::try_acquire(paths)? {
             break lock;
         }
-        match tokio::time::timeout_at(deadline, connector.connect()).await {
+        match tokio::time::timeout_at(deadline, connect_before(connector, deadline)).await {
             Err(_) => return Err(timeout_error()),
             Ok(Ok(client)) => return Ok(client),
             Ok(Err(error)) if should_retry_connect(&error, &mut unauthorized_retries) => {}
@@ -444,7 +463,7 @@ pub(crate) async fn connect_or_spawn(
     };
 
     // The previous holder may have finished the job.
-    match tokio::time::timeout_at(deadline, connector.connect()).await {
+    match tokio::time::timeout_at(deadline, connect_before(connector, deadline)).await {
         Err(_) => return Err(timeout_error()),
         Ok(Ok(client)) => return Ok(client),
         Ok(Err(error)) if should_retry_connect(&error, &mut unauthorized_retries) => {}
@@ -489,7 +508,7 @@ async fn wait_for_daemon(
     let mut exited: Option<(ExitStatus, Instant)> = None;
     let mut other_daemon_holds_lock = false;
     loop {
-        match tokio::time::timeout_at(deadline, connector.connect()).await {
+        match tokio::time::timeout_at(deadline, connect_before(connector, deadline)).await {
             Err(_) => return Err(timeout_error()),
             Ok(Ok(client)) => {
                 #[cfg(windows)]

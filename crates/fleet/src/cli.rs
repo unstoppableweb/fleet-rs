@@ -74,6 +74,11 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: SessionCommand,
     },
+    /// Run a Fleet operation from a live local session.
+    Run {
+        #[command(subcommand)]
+        command: RunCommand,
+    },
     /// List and arrange the tabs (top-level agents) of a worktree.
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Tabs {
@@ -500,7 +505,7 @@ pub(crate) enum PluginCommand {
         /// Plugin name.
         name: String,
     },
-    /// Show what a plugin provides: skills, commands, agents, MCP servers.
+    /// Show a plugin's skills, commands, agents, MCP servers and extension.
     Skills {
         /// Plugin name.
         plugin: String,
@@ -856,6 +861,18 @@ pub(crate) struct PluginToggles {
         conflicts_with_all = ["enable", "disable", "enable_mcp", "disable_mcp", "enable_skill", "disable_skill", "none"]
     )]
     pub(crate) only: Vec<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum RunCommand {
+    /// Call a read-only Fleet tool.
+    Tool {
+        /// Fleet tool name.
+        name: String,
+        /// JSON object, or `-` to read it from stdin.
+        #[arg(default_value = "{}")]
+        arguments: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]

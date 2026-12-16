@@ -389,6 +389,7 @@ mod tests {
                     transport: "stdio".into(),
                 }],
                 hooks: 0,
+                extension: None,
             },
             warnings: Vec::new(),
             added_at: Timestamp(0),

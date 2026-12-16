@@ -370,6 +370,70 @@ fn identity_projection_copies_and_can_strip_mcp() {
 }
 
 #[test]
+fn harness_projection_excludes_root_extension_entries() {
+    let authored = files(&[
+        (".claude-plugin/plugin.json", r#"{"name":"p"}"#),
+        ("fleet-extension.toml", "api = '0.1'"),
+        ("extension.wasm", "component fixture"),
+        ("assets/extension.wasm", "ordinary asset"),
+    ]);
+    let projected = project(&authored, Layout::Claude, Layout::Claude, &opts()).unwrap();
+    assert!(!projected.contains_key("fleet-extension.toml"));
+    assert!(!projected.contains_key("extension.wasm"));
+    assert_eq!(
+        projected["assets/extension.wasm"],
+        authored["assets/extension.wasm"]
+    );
+    let source = project(&authored, Layout::Source, Layout::Source, &opts()).unwrap();
+    assert_eq!(source, authored);
+}
+
+#[test]
+fn codex_root_skill_projection_omits_extension_files() {
+    let authored = files(&[
+        (".claude-plugin/plugin.json", r#"{"name":"p","skills":"."}"#),
+        ("SKILL.md", "---\nname: p\ndescription: Sample skill\n---\n"),
+        ("fleet-extension.toml", "api = '0.1'"),
+        ("extension.wasm", "component fixture"),
+        ("assets/extension.wasm", "ordinary asset"),
+    ]);
+    let codex = project(&authored, Layout::Claude, Layout::Codex, &opts()).unwrap();
+    assert!(codex.contains_key("skills/p/SKILL.md"));
+    let source = project(&authored, Layout::Source, Layout::Source, &opts()).unwrap();
+    for name in ["fleet-extension.toml", "extension.wasm"] {
+        assert_eq!(source[name], authored[name]);
+        assert!(!codex.contains_key(name), "{name}");
+        assert!(
+            !codex.contains_key(format!("skills/p/{name}").as_str()),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        codex["skills/p/assets/extension.wasm"],
+        authored["assets/extension.wasm"]
+    );
+}
+
+#[test]
+fn codex_root_skill_projection_keeps_assets_without_exact_manifest() {
+    let authored = files(&[
+        (".claude-plugin/plugin.json", r#"{"name":"p","skills":"."}"#),
+        ("SKILL.md", "---\nname: p\ndescription: Sample skill\n---\n"),
+        ("Fleet-Extension.toml", "metadata"),
+        ("extension.wasm", "ordinary asset"),
+    ]);
+    let codex = project(&authored, Layout::Claude, Layout::Codex, &opts()).unwrap();
+    assert!(codex.contains_key("skills/p/SKILL.md"));
+    for name in ["Fleet-Extension.toml", "extension.wasm"] {
+        assert_eq!(
+            codex.get(format!("skills/p/{name}").as_str()),
+            authored.get(name),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn codex_to_claude_round_trips_policy() {
     let codex = project(&source(), Layout::Source, Layout::Codex, &opts()).unwrap();
     let claude = project(&codex, Layout::Codex, Layout::Claude, &opts()).unwrap();

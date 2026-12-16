@@ -49,6 +49,124 @@ use fleet::{Fleet, bench, fleetd_bin, metric};
 use steer_agent::install_steering_fixture;
 
 #[test]
+fn run_tool_does_not_start_daemon() {
+    let fleet = Fleet::new();
+    let output = fleet.output(&["run", "tool", "fleet_sessions"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("daemon is not running"));
+    assert!(fleet.daemon_pid().is_none());
+}
+
+#[tokio::test]
+async fn run_tool_rejects_oversized_stdin_before_eof() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let fleet = Fleet::new();
+    let arguments = ["run", "tool", "fleet_sessions", "-"];
+    let mut input = vec![b' '; fleet_protocol::MAX_FRAME_LEN];
+    input[..2].copy_from_slice(b"{}");
+    let output = fleet.output_with_stdin(&arguments, &input);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("daemon is not running"));
+    input.push(b' ');
+
+    let mut child = tokio::process::Command::from(fleet.cmd(&arguments))
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(10), async {
+        stdin.write_all(&input).await.unwrap();
+        child.wait_with_output().await.unwrap()
+    })
+    .await
+    .expect("oversized stdin must be refused before EOF");
+    drop(stdin);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("stdin exceeds the limit"));
+}
+
+#[tokio::test]
+async fn run_tool_on_old_daemon_does_not_fall_back() {
+    let mut manifest = fleet_protocol::Manifest::current();
+    manifest.methods.retain(|method| method != "run_tool");
+    let output = run_with_contract_daemon(
+        &["run", "tool", "fleet_sessions"],
+        manifest,
+        [],
+        async |mut command| command.output().await.unwrap(),
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("run_tool"));
+}
+
+#[tokio::test]
+async fn run_tool_json_parity() {
+    use fleet_protocol::RequestBody;
+    use serde_json::json;
+    let cases = json!({
+        "fleet_sessions": [{"scope":"tree"}, {"ok":true,"sessions":[],"next_cursor":null}],
+        "fleet_delegates": [{}, {"ok":true,"delegates":[],"next_cursor":null}],
+        "fleet_delegate_output": [{"delegate":"example"}, {"ok":true,"answer":{"text":"é"}}],
+        "fleet_session_usage": [{"limit":2}, {"total":{},"turns":{"items":[]}}],
+        "fleet_get_base_branch": [{}, {"worktree":"example","base_branch":null,"effective_base":"refs/heads/main"}],
+        "fleet_delegate_stop": [{}, {"ok":false,"error":{"code":"invalid_request","message":"this tool is not available through run tool yet","retryable":false}}]
+    });
+    for (name, case) in cases.as_object().unwrap() {
+        let payload = &case[1];
+        let is_error = payload["ok"] == false;
+        let request = RequestBody::RunTool {
+            name: name.clone(),
+            args: case[0].clone(),
+        };
+        let reply = json!({"ok":{"type":"tool_result","data":{"text":payload.to_string(),"is_error":is_error}}});
+        let args = &["run", "tool", name, &case[0].to_string(), "--json"];
+        let output = run_scripted_cli(args, [(request, reply)]).await;
+        assert_eq!(output.status.code(), Some(i32::from(is_error)), "{name}");
+        assert_eq!(
+            &serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            payload,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn run_tool_uses_the_first_session_home_after_explicit_homes() {
+    let fleet = Fleet::new_as_person();
+    let issuer = fleet.home.path();
+    let missing = issuer.join("no-daemon-home");
+    let refused = "Unauthorized: run tool requires";
+    let offline = "fleet daemon is not running";
+    for (args, configured, first, expected) in [
+        (&[][..], None, issuer, refused),
+        (&[], Some(missing.as_path()), issuer, offline),
+        (
+            &["--home", issuer.to_str().unwrap()],
+            Some(missing.as_path()),
+            &missing,
+            refused,
+        ),
+    ] {
+        let mut command = fleet.cmd(&["run", "tool", "fleet_sessions"]);
+        command.env("HOME", &missing).env_remove("FLEET_HOME").env(
+            "FLEET_SESSION_HOME",
+            std::env::join_paths([first, missing.as_path()]).unwrap(),
+        );
+        if let Some(home) = configured {
+            command.env("FLEET_HOME", home);
+        }
+        let output = command.args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+}
+
+#[test]
 fn dispatch_repair_cli_has_no_confirmation_bypass() {
     let help = Command::new(env!("CARGO_BIN_EXE_fleet"))
         .args(["session", "repair-dispatch-blocked", "--help"])

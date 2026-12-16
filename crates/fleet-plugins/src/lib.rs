@@ -82,6 +82,7 @@
 mod agents_dir;
 mod effective;
 mod error;
+mod extension;
 mod filemap;
 mod frontmatter;
 mod inject;
@@ -103,7 +104,8 @@ pub use effective::{
     declared_mcp_servers, stub_root,
 };
 pub use error::{FileMapError, PathError, PlanError, PluginError, ProjectionError, StoreError};
-pub use filemap::{FileMap, FileMapExt, FileMapLimits, ReadDirOptions, read_dir};
+pub use extension::{ExtensionError, strip_extension_files, validate_extension};
+pub use filemap::{FileMap, FileMapExt, FileMapLimits, ReadDirOptions, read_catalog_dir, read_dir};
 pub use frontmatter::{Frontmatter, parse as parse_frontmatter, split as split_frontmatter};
 pub use inject::{AcpFlavor, CapabilityRoot, CodexPathStyle, Harness, InjectionPlan};
 pub use layout::{Layout, LayoutSet, detect_layouts};
