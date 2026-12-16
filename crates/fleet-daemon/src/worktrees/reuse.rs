@@ -339,6 +339,7 @@ impl Inner {
         key: Option<String>,
         mut origin: WorktreeCreation,
         req: ReuseRequest,
+        cleanup: super::OnRemoval,
     ) -> ServiceResult<WorktreeEntry> {
         self.ready().await?;
         let _key = match &key {
@@ -530,6 +531,9 @@ impl Inner {
                 entry.busy = true;
                 entry.draining = true;
             }
+        }
+        if let Some(cleanup) = cleanup {
+            cleanup(old.id);
         }
         if let Some(change) = &group_change {
             self.apply_group_change(change);

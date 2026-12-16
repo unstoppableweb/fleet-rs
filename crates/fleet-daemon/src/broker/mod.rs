@@ -328,6 +328,7 @@ pub(crate) struct Gates {
     /// delegate's session row.
     pub(crate) message: crate::test_gate::Gate,
     pub(crate) peer_sending: crate::test_gate::Gate,
+    pub(crate) mail_append: crate::test_gate::Gate,
     pub(crate) person_wake_claimed: crate::test_gate::Gate,
     pub(crate) peer_conflict_read: crate::test_gate::Gate,
     /// A follow-up that observed a reopen, while it waits for that reopen.

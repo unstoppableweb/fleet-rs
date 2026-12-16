@@ -551,7 +551,12 @@ impl Inner {
     // ---- detach ---------------------------------------------------------
 
     /// Untracks an attached worktree: deletes fleet's row, nothing else.
-    pub(super) async fn detach(self: &Arc<Self>, id: WorktreeId, force: bool) -> ServiceResult<()> {
+    pub(super) async fn detach(
+        self: &Arc<Self>,
+        id: WorktreeId,
+        force: bool,
+        cleanup: super::OnRemoval,
+    ) -> ServiceResult<()> {
         self.ready().await?;
         let _guard = self.attach_lock.lock().await;
         let (row, common) = {
@@ -599,6 +604,9 @@ impl Inner {
             return Err(e.into());
         }
         self.state.write().remove(id);
+        if let Some(cleanup) = cleanup {
+            cleanup(id);
+        }
         if let Some(change) = &group_change {
             self.apply_group_change(change);
         }

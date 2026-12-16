@@ -85,9 +85,9 @@ impl Env {
     pub(super) async fn stop_in_worktree(
         self: &Arc<Self>,
         worktree: fleet_core::WorktreeId,
-    ) -> ServiceResult<usize> {
+    ) -> ServiceResult<(usize, Vec<fleet_core::SessionId>)> {
         let give_up = tokio::time::Instant::now() + STOP_IN_WORKTREE_BUDGET;
-        let mut stopped = std::collections::HashSet::new();
+        let mut stopped = std::collections::HashMap::new();
         loop {
             // Register for release pulses before looking, so none is missed.
             let released = self.index.released().notified();
@@ -121,12 +121,24 @@ impl Env {
                     }
                 })
                 .await;
-            stopped.extend(targets.iter().map(|l| l.id));
+            for live in targets {
+                stopped.insert(live.id, live);
+            }
 
             // The lease count is the authority (it also covers a lease whose
             // hold is not registered yet).
             if !self.live_in_worktree(worktree) {
-                return Ok(stopped.len());
+                let count = stopped.len();
+                let recipients = stopped
+                    .into_values()
+                    .filter_map(|live| {
+                        let row = live.row.lock();
+                        (row.worktree_id == Some(worktree)
+                            && row.state == fleet_core::model::SessionState::Stopped)
+                            .then_some(live.id)
+                    })
+                    .collect();
+                return Ok((count, recipients));
             }
             if tokio::time::Instant::now() >= give_up {
                 return Err(ServiceError::unavailable(format!(

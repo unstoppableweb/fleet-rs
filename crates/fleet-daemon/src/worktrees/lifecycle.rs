@@ -724,7 +724,12 @@ impl Inner {
         ))
     }
 
-    pub(super) async fn remove(self: &Arc<Self>, id: WorktreeId, force: bool) -> ServiceResult<()> {
+    pub(super) async fn remove(
+        self: &Arc<Self>,
+        id: WorktreeId,
+        force: bool,
+        cleanup: super::OnRemoval,
+    ) -> ServiceResult<()> {
         self.ready().await?;
         if let Some(e) = self.state.read().get(id)
             && e.row.origin.is_attached()
@@ -773,7 +778,7 @@ impl Inner {
             .bus
             .publish(EventBody::WorktreeUpserted(removing.clone()));
         drop(order);
-        self.finish_removal(&project, &removing).await
+        self.finish_removal(&project, &removing, cleanup).await
     }
 
     /// Fresh `git status` (the cache may be stale): uncommitted work is
@@ -800,6 +805,7 @@ impl Inner {
         self: &Arc<Self>,
         project: &Project,
         row: &Worktree,
+        cleanup: super::OnRemoval,
     ) -> ServiceResult<()> {
         // An attached checkout is the user's: nothing here may ever trash it,
         // whatever state its row claims to be in.
@@ -865,6 +871,9 @@ impl Inner {
         cmds.push(WriteCmd::DeleteWorktree(row.id));
         self.deps.store.write(WriteCmd::Batch(cmds)).await?;
         let empty = self.state.write().remove(row.id).is_some_and(|(_, e)| e);
+        if let Some(cleanup) = cleanup {
+            cleanup(row.id);
+        }
         if let Some(change) = &group_change {
             self.apply_group_change(change);
         }
@@ -1046,7 +1055,7 @@ impl Inner {
                 }
             }
             WorktreeState::Removing { .. } => {
-                if let Err(e) = self.finish_removal(project, &row).await {
+                if let Err(e) = self.finish_removal(project, &row, None).await {
                     tracing::warn!(worktree = %row.id, error = %e.message, "could not finish interrupted removal");
                 }
             }

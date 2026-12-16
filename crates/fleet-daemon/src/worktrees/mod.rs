@@ -133,6 +133,7 @@ pub(crate) fn creation_origin(ctx: &RequestCtx, kind: CreationKind) -> WorktreeC
 type TrackingBases = HashMap<std::path::PathBuf, HashMap<CompactString, Option<CompactString>>>;
 type PackedRefCaches = HashMap<std::path::PathBuf, Arc<Mutex<fleet_git::attach::PackedRefsCache>>>;
 type DiffInputProvider = Arc<dyn Fn(&WorktreeId) -> Option<DiffInputs> + Send + Sync>;
+pub(crate) type OnRemoval = Option<Box<dyn FnOnce(WorktreeId) + Send>>;
 
 /// Aborts the wrapped task when dropped.
 #[derive(Debug)]
@@ -464,6 +465,10 @@ impl WorktreeService {
             .collect())
     }
 
+    pub(crate) fn contains(&self, id: WorktreeId) -> bool {
+        self.inner.state.read().get(id).is_some()
+    }
+
     /// Fetches one worktree row.
     pub async fn get(&self, id: WorktreeId) -> ServiceResult<Worktree> {
         if let Some(entry) = self.inner.state.read().get(id) {
@@ -680,9 +685,19 @@ impl WorktreeService {
         origin: WorktreeCreation,
         req: ReuseRequest,
     ) -> ServiceResult<WorktreeEntry> {
+        self.reuse_with_cleanup(ctx, origin, req, None).await
+    }
+
+    pub(crate) async fn reuse_with_cleanup(
+        &self,
+        ctx: &RequestCtx,
+        origin: WorktreeCreation,
+        req: ReuseRequest,
+        cleanup: OnRemoval,
+    ) -> ServiceResult<WorktreeEntry> {
         let inner = Arc::clone(&self.inner);
         let key = ledger::ledger_key(reuse::KIND, ctx);
-        ledger::detached(async move { inner.reuse(key, origin, req).await }).await
+        ledger::detached(async move { inner.reuse(key, origin, req, cleanup).await }).await
     }
 
     /// What every fleet-owned worktree (of `project`) is doing, from the
@@ -861,8 +876,17 @@ impl WorktreeService {
     /// [`WorktreeService::set_draining`]. With `force`, held leases do not
     /// block: the caller is expected to have drained and stopped the sessions.
     pub async fn remove(&self, id: WorktreeId, force: bool) -> ServiceResult<()> {
+        self.remove_with_cleanup(id, force, None).await
+    }
+
+    pub(crate) async fn remove_with_cleanup(
+        &self,
+        id: WorktreeId,
+        force: bool,
+        cleanup: OnRemoval,
+    ) -> ServiceResult<()> {
         let inner = Arc::clone(&self.inner);
-        ledger::detached(async move { inner.remove(id, force).await }).await
+        ledger::detached(async move { inner.remove(id, force, cleanup).await }).await
     }
 
     /// Lists the worktrees of the project's local repository that could be
@@ -949,8 +973,17 @@ impl WorktreeService {
     /// any session holds a lease; with `force` the caller (the kernel) has
     /// already drained and stopped the sessions. Never touches the checkout.
     pub async fn detach(&self, id: WorktreeId, force: bool) -> ServiceResult<()> {
+        self.detach_with_cleanup(id, force, None).await
+    }
+
+    pub(crate) async fn detach_with_cleanup(
+        &self,
+        id: WorktreeId,
+        force: bool,
+        cleanup: OnRemoval,
+    ) -> ServiceResult<()> {
         let inner = Arc::clone(&self.inner);
-        ledger::detached(async move { inner.detach(id, force).await }).await
+        ledger::detached(async move { inner.detach(id, force, cleanup).await }).await
     }
 
     /// Sets, clears or leaves the display label of a worktree (owned or

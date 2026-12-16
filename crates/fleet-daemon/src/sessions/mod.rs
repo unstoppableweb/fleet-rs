@@ -2269,7 +2269,24 @@ impl SessionManager {
     /// `Unavailable` if sessions still hold the checkout after the budget
     /// (150 s, a little more than the open timeout).
     pub async fn stop_in_worktree(&self, worktree: WorktreeId) -> ServiceResult<usize> {
-        self.env.stop_in_worktree(worktree).await
+        Ok(self.env.stop_in_worktree(worktree).await?.0)
+    }
+
+    pub(crate) async fn drain_for_removal(
+        &self,
+        worktree: WorktreeId,
+    ) -> ServiceResult<crate::worktrees::OnRemoval> {
+        let (_, recipients) = self.env.stop_in_worktree(worktree).await?;
+        let Some(hooks) = self.env.hooks().cloned() else {
+            return Ok(None);
+        };
+        Ok(Some(Box::new(move |removed| {
+            if removed == worktree {
+                for session in recipients {
+                    hooks.discard_mail(session);
+                }
+            }
+        })))
     }
 
     pub(crate) async fn clear_removed_worktree_usage(

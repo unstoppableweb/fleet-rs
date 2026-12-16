@@ -1282,6 +1282,64 @@ async fn a_stopped_or_failed_session_retains_unsent_mail() {
         state.push_mail(peer, mail, caps).unwrap();
     }
     Box::pin(rig.kernel.shutdown()).await;
+
+    for action in [
+        WorktreeMailAction::Remove,
+        WorktreeMailAction::Detach,
+        WorktreeMailAction::Reuse,
+    ] {
+        Box::pin(assert_forced_worktree_mail_is_discarded(action)).await;
+    }
+}
+
+enum WorktreeMailAction {
+    Remove,
+    Detach,
+    Reuse,
+}
+
+async fn assert_forced_worktree_mail_is_discarded(action: WorktreeMailAction) {
+    let mut rig = Box::pin(Rig::new()).await;
+    let ctx = RequestCtx::internal();
+    let worktrees = &rig.kernel.worktrees;
+    let project = worktrees.get(rig.worktree).await.unwrap().project_id;
+    let request = match action {
+        WorktreeMailAction::Remove => RequestBody::RemoveWorktree {
+            id: rig.worktree,
+            force: true,
+        },
+        WorktreeMailAction::Detach => {
+            let source = rig.home.parent().unwrap().join("src");
+            let entry = worktrees.attach(&ctx, project, source, None).await.unwrap();
+            rig.worktree = entry.worktree.id;
+            RequestBody::DetachWorktree {
+                id: rig.worktree,
+                force: true,
+            }
+        }
+        WorktreeMailAction::Reuse => RequestBody::ReuseWorktree {
+            project,
+            worktree: Some(rig.worktree),
+            base_ref: None,
+            branch: None,
+            label: None,
+            create_if_none: false,
+            force: true,
+        },
+    };
+    let recipient = Box::pin(rig.root()).await;
+    queue_peer_mail(&rig, recipient, "tail");
+    queue_peer_mail(&rig, recipient, "head");
+    let prepared = prepare_mail_carrier(&rig, recipient);
+    rig.kernel.handle(&ctx, request).await.unwrap();
+    drop(prepared);
+    assert!(
+        mail_queue(&rig, recipient).is_empty(),
+        "removed worktree kept mail"
+    );
+    assert_eq!(rig.inner().state.lock().queued_bytes, 0);
+    assert!(rig.inner().state.lock().mail_token(recipient).is_none());
+    Box::pin(rig.kernel.shutdown()).await;
 }
 
 #[tokio::test]
@@ -4065,6 +4123,40 @@ async fn an_agent_message_that_does_not_wake_a_parked_tab_is_held() {
         last.find("back again").expect("person"),
     );
     assert!(held < unwoken && unwoken < person, "{last}");
+
+    rig.kernel.sessions.park(root).await.unwrap();
+    let inner = rig.inner();
+    let (read, release) = inner.gates.mail_append.arm(root);
+    let host = rig.kernel.broker.tool_host(peer);
+    let send = host.call(
+        ToolCallCtx::default(),
+        "fleet_send_message",
+        json!({"to": root, "message": "late note", "wake": false}),
+    );
+    let remove = async {
+        read.await.unwrap();
+        Box::pin(rig.resume(root)).await;
+        let request = RequestBody::RemoveWorktree {
+            id: rig.worktree,
+            force: true,
+        };
+        rig.kernel
+            .handle(&RequestCtx::internal(), request)
+            .await
+            .unwrap();
+        let bytes = inner.state.lock().queued_bytes;
+        let (wake, _signal) = inner.gates.mail_wake.arm(root);
+        let (spawned, _signal) = inner.gates.mail_spawned.arm(root);
+        release.send(()).unwrap();
+        (bytes, wake, spawned)
+    };
+    let (reply, (bytes, mut wake, mut spawned)) =
+        mail_step("mail after removal", async { tokio::join!(send, remove) }).await;
+    assert!(reply.is_error, "late mail was charged");
+    assert_eq!(inner.state.lock().queued_bytes, bytes);
+    assert!(mail_queue(&rig, root).is_empty(), "the queue stays empty");
+    assert!(wake.try_recv().is_err());
+    assert!(spawned.try_recv().is_err());
     rig.kernel.shutdown().await;
 }
 

@@ -2632,8 +2632,11 @@ impl Kernel {
                 worktrees: Arc::clone(&self.worktrees),
                 id,
             };
-            self.sessions.stop_in_worktree(id).await?;
-            let entry = self.worktrees.reuse(ctx, origin, req).await?;
+            let cleanup = self.sessions.drain_for_removal(id).await?;
+            let entry = self
+                .worktrees
+                .reuse_with_cleanup(ctx, origin, req, cleanup)
+                .await?;
             self.sessions.acp_binding_released();
             return Ok(entry);
         }
@@ -2667,7 +2670,8 @@ impl Kernel {
         }
         let result = async {
             if force {
-                self.sessions.stop_in_worktree(id).await?;
+                let cleanup = self.sessions.drain_for_removal(id).await?;
+                return self.worktrees.remove_with_cleanup(id, force, cleanup).await;
             }
             self.worktrees.remove(id, force).await
         }
@@ -2706,8 +2710,8 @@ impl Kernel {
         }
         self.worktrees.begin_draining(id)?;
         let result = async {
-            self.sessions.stop_in_worktree(id).await?;
-            self.worktrees.detach(id, true).await
+            let cleanup = self.sessions.drain_for_removal(id).await?;
+            self.worktrees.detach_with_cleanup(id, true, cleanup).await
         }
         .await;
         if result.is_err() {

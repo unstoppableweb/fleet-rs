@@ -1079,6 +1079,8 @@ impl Inner {
         let guard = self.peer_guard(caller, processes, to);
         let wake = args.wake.unwrap_or(true) && target.parent.is_none();
         let mut note = None;
+        #[cfg(test)]
+        self.gates.mail_append.pause(to).await;
         let delivery = match target.state {
             // A parked top-level session is resumed as an explicit send resumes
             // it (same guard) unless `wake: false`; a parked delegate is held.
@@ -1176,17 +1178,7 @@ impl Inner {
         text: &str,
         authority: &crate::reach::QueuedAuthority,
     ) -> Result<&'static str, ToolError> {
-        let mut st = self.state.lock();
-        st.push_mail(
-            target.id,
-            Mail {
-                from,
-                text: text.to_owned(),
-                authority: Some(authority.clone()),
-            },
-            Caps::of(&self.limits()),
-        )?;
-        self.interest_changed(&st, target.id);
+        self.append_mail(target, from, text, authority)?;
         Ok("held_until_next_turn")
     }
 
@@ -1223,22 +1215,39 @@ impl Inner {
                 Err(_) => return Err(unknown_peer_outcome()),
             }
         }
-        {
-            let mut st = self.state.lock();
-            st.push_mail(
-                target.id,
-                Mail {
-                    from,
-                    text: text.to_owned(),
-                    authority: Some(authority.clone()),
-                },
-                Caps::of(&self.limits()),
-            )?;
-            self.interest_changed(&st, target.id);
-        }
+        self.append_mail(target, from, text, authority)?;
         // It may have gone idle while we queued.
         self.after_idle(target.id);
         Ok("queued")
+    }
+
+    fn append_mail(
+        &self,
+        target: &fleet_core::model::Session,
+        from: SessionId,
+        text: &str,
+        authority: &crate::reach::QueuedAuthority,
+    ) -> Result<(), ToolError> {
+        let mut st = self.state.lock();
+        if target
+            .worktree_id
+            .is_some_and(|id| !self.worktrees.contains(id))
+        {
+            return Err(ToolError::conflict(
+                "that session's worktree is not available",
+            ));
+        }
+        st.push_mail(
+            target.id,
+            Mail {
+                from,
+                text: text.to_owned(),
+                authority: Some(authority.clone()),
+            },
+            Caps::of(&self.limits()),
+        )?;
+        self.interest_changed(&st, target.id);
+        Ok(())
     }
 }
 
