@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use AcpFixtureResume::{Expire, Guarded, Resume, ResumeWithFork};
+use AcpFixtureResume::{AfterReply, Expire, Guarded, Resume, ResumeWithFork};
 use async_trait::async_trait;
 use fleet_core::event::{ContentBlock, EventKind, Item, ItemBody, Role, TurnInput};
 use fleet_core::handoff::{HandoffFailure, TransitionOutcome};
@@ -116,6 +116,7 @@ struct Log {
     confirmed_history_exit: AtomicBool,
     history_exit_gate: Mutex<Option<HistoryExitGate>>,
     steer_input_gate: fleet_harness_acp::agents::SteerInputGate,
+    select_update: tokio_util::sync::CancellationToken,
     report_history_pid: AtomicBool,
     /// A slow close is in progress.
     closing: AtomicBool,
@@ -346,6 +347,7 @@ struct Rig {
 #[derive(Clone, Copy)]
 enum AcpFixtureResume {
     Resume,
+    AfterReply,
     Guarded,
     Expire,
     ResumeWithFork,
@@ -408,7 +410,13 @@ async fn open_acp_lifecycle_kernel(
                         *'"configId":"effort"'*'"value":"high"'*) effort=high; printf E >> "$2/order" ;;
                         *'"configId":"other"'*'"value":"tiny"'*) [ "$scenario" = mismatch ] || other=tiny; printf S >> "$2/order" ;;
                     esac
-                    printf '{"jsonrpc":"2.0","id":%s,"result":{"_meta":{}%s}}\n' "$id" "$(options "$@")" ;;
+                    update=
+                    case "$scenario:$effort:$other" in
+                        after-*:high:large)
+                            values=$(scenario=${scenario#after-} options "$@")
+                            update=$(printf '\n{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"synthetic-acp-%s","update":{"sessionUpdate":"config_option_update"%s}}}' "$$" "$values") ;;
+                    esac
+                    printf '{"jsonrpc":"2.0","id":%s,"result":{"_meta":{}%s}}%s\n' "$id" "$(options "$@")" "$update" ;;
                 *'"session/resume"'*)
                     : > "$2/resume-was-sent"
                     if [ -f "$2/refuse-restore" ]; then
@@ -447,7 +455,7 @@ async fn open_acp_lifecycle_kernel(
         done
     "#;
     let caps = match resume {
-        AcpFixtureResume::Resume => r#"{"sessionCapabilities":{"resume":{},"close":{}}}"#,
+        Resume | AfterReply => r#"{"sessionCapabilities":{"resume":{},"close":{}}}"#,
         ResumeWithFork | Guarded | Expire => {
             r#"{"sessionCapabilities":{"resume":{},"close":{},"fork":{}}}"#
         }
@@ -473,6 +481,11 @@ async fn open_acp_lifecycle_kernel(
     agent.steer_input_gate = Arc::clone(&log.steer_input_gate);
     agent.require_model = matches!(resume, Guarded);
     agent.select_deadline = matches!(resume, Expire).then(tokio::time::Instant::now);
+    if matches!(resume, AfterReply) {
+        let update = log.select_update.clone();
+        agent.select_update = Some(update.clone());
+        agent.config_values_gate = Some(Arc::new(move |_| update.cancel()));
+    }
     agent.compact_by_command = matches!(resume, AcpFixtureResume::Steer);
     let mut config = AcpDriverConfig::new().agent(agent);
     config.supervisor = Some(supervisor.clone());
@@ -513,7 +526,8 @@ async fn select_case(mode: AcpFixtureResume, case: &str, order: &str, error: &st
     }
     req.model = None;
     sessions.force_reopen(case == "missing");
-    req.reasoning_effort = matches!(case, "prompt" | "gone" | "dup").then(|| "high".into());
+    let effort = matches!(case, "prompt" | "gone" | "dup") || matches!(mode, AfterReply);
+    req.reasoning_effort = effort.then(|| "high".into());
     req.initial_prompt = (case != "resume").then(|| TurnInput::text("hello"));
     let value = if case == "learned" { "Tiny" } else { "tiny" };
     req.select = serde_json::from_value(serde_json::json!({"id":"other","value":value})).unwrap();
@@ -545,6 +559,7 @@ async fn select_case(mode: AcpFixtureResume, case: &str, order: &str, error: &st
     }
     rig.kernel.shutdown().await;
     let sent = std::fs::read_to_string(rig.cwd.path().join("order")).unwrap_or_default();
+    assert!(!matches!(mode, AfterReply) || rig.log.select_update.is_cancelled());
     assert_eq!(sent, order);
     assert!(case != "missing" || rig.cwd.path().join("resume-was-sent").exists());
     let failed = result.err().map(|err| (err.message, err.not_sent));
@@ -563,6 +578,8 @@ async fn acp_select_initial_prompt() {
     select_case(Resume, "gone", "E", SELECT_ERROR).await;
     select_case(Resume, "notified", "MBM", SELECT_ERROR).await;
     select_case(Resume, "dup", "E", SELECT_ERROR).await;
+    select_case(AfterReply, "after-gone", "E", SELECT_ERROR).await;
+    select_case(AfterReply, "after-dup", "E", SELECT_ERROR).await;
 }
 
 #[tokio::test]

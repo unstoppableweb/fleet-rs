@@ -53,6 +53,336 @@ use crate::{DaemonConfig, DriverRegistry, Kernel, Paths};
 const LONG: &str = "fake:chunks=200,interval_ms=100";
 const WAIT: Duration = Duration::from_secs(30);
 
+async fn run_tool_refusal(case: &str) {
+    use crate::ctx::{Caller, Evidence, ProcessIdentity, SessionCaller};
+    use fleet_core::model::PermissionMode::Ask;
+    use fleet_protocol::ErrorCode;
+
+    let rig = Rig::new().await;
+    let session = rig.root().await;
+    let credentials = &rig.kernel.deps.credentials;
+    let mut root = (case == "root_exit").then(|| {
+        #[cfg(not(windows))]
+        let mut child = tokio::process::Command::new("sh");
+        #[cfg(not(windows))]
+        child.args(["-c", "read -r ignored"]);
+        #[cfg(windows)]
+        let mut child = tokio::process::Command::new("cmd.exe");
+        #[cfg(windows)]
+        child
+            .args(["/D", "/C", "set /P fleet_test_root="])
+            .creation_flags(0x0800_0000);
+        child
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    });
+    let pid = root
+        .as_ref()
+        .map_or_else(std::process::id, |child| child.id().unwrap());
+    let start_time = fleet_proc::process_start_time(pid).unwrap();
+    let identity = ProcessIdentity { pid, start_time };
+    let binding = credentials.bind_process(pid, start_time, session, Ask);
+    let generation = rig.kernel.sessions.run_tool_generation(session).unwrap();
+    let ctx = |evidence, session| RequestCtx {
+        tool_credential_generation: (evidence != Evidence::Tree).then_some(generation),
+        caller: Caller::Session(SessionCaller {
+            evidence,
+            session,
+            harness: (evidence != Evidence::Credential).then_some(identity),
+        }),
+        ..RequestCtx::internal()
+    };
+    let both = ctx(Evidence::Both, Some(session));
+    let call = async |ctx: &RequestCtx, name: &str| {
+        let request = RequestBody::RunTool {
+            name: name.into(),
+            args: json!({"scope":"tree"}),
+        };
+        rig.kernel.handle(ctx, request).await
+    };
+    let accepted = call(&both, "fleet_sessions").await.unwrap();
+    assert!(matches!(
+        accepted,
+        ResponseBody::ToolResult {
+            is_error: false,
+            ..
+        }
+    ));
+    let refuse = async |ctx: &RequestCtx| {
+        let error = call(ctx, "fleet_sessions").await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unauthorized);
+    };
+    match case {
+        "cross" | "ambiguous" => {
+            let other = rig.root().await;
+            let _other = credentials.bind_process(pid, start_time, other, Ask);
+            if case == "cross" {
+                drop(binding);
+                refuse(&both).await;
+            } else {
+                refuse(&ctx(Evidence::Tree, None)).await;
+            }
+        }
+        "stale" => {
+            let _reopened = credentials.issue(session);
+            refuse(&both).await;
+        }
+        "reopen_at_dispatch" | "reopen_after_dispatch" | "unbind" | "root_exit" => {
+            let gates = &rig.inner().gates;
+            let gate = match case {
+                "reopen_after_dispatch" => &gates.run_tool_response,
+                _ => &gates.run_tool_dispatch,
+            };
+            let (reached, release) = gate.arm(session);
+            let entries = gates.run_tool_entries.load(Ordering::Relaxed);
+            let (result, ()) = tokio::join!(call(&both, "fleet_sessions"), async {
+                tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+                match case {
+                    "unbind" => drop(binding),
+                    "root_exit" => {
+                        let root = root.as_mut().unwrap();
+                        drop(root.stdin.take());
+                        tokio::time::timeout(WAIT, async {
+                            while fleet_proc::process_is_zombie(pid) != Some(true) {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                        })
+                        .await
+                        .expect("root must exit before dispatch");
+                        assert_eq!(fleet_proc::process_start_time(pid), Some(start_time));
+                    }
+                    _ => {
+                        rig.kernel.sessions.park(session).await.unwrap();
+                        rig.resume(session).await;
+                    }
+                }
+                assert_eq!(rig.kernel.sessions.fleet_tools(session), Some(true));
+                release.send(()).unwrap();
+            });
+            if let Some(root) = root.as_mut() {
+                tokio::time::timeout(WAIT, root.wait())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            assert_eq!(
+                gates.run_tool_entries.load(Ordering::Relaxed) - entries,
+                usize::from(case == "reopen_after_dispatch"),
+                "read tool entries for {case}",
+            );
+            assert_eq!(result.unwrap_err().code, ErrorCode::Unauthorized);
+        }
+        "single" => {
+            for evidence in [Evidence::Tree, Evidence::Credential] {
+                refuse(&ctx(evidence, Some(session))).await;
+            }
+        }
+        #[cfg(unix)]
+        "queued" | "goodbye" | "queued_valid" => {
+            let revoke = case != "queued_valid";
+            let reply = Box::pin(crate::server::queued_run_tool_response_for_test(
+                Arc::clone(&rig.kernel),
+                both,
+                revoke,
+                case == "goodbye",
+            ))
+            .await
+            .expect("receive the queued RunTool reply");
+            assert_eq!(reply.id, 42);
+            if revoke {
+                assert_eq!(reply.result.unwrap_err().code, ErrorCode::Unauthorized);
+            } else {
+                assert_eq!(reply.result.unwrap(), accepted);
+            }
+        }
+        "approval" => {
+            let reply = call(&both, "respond_approval").await.unwrap();
+            assert!(
+                matches!(reply, ResponseBody::ToolResult { is_error: true, text } if text.contains("not available through run tool yet"))
+            );
+            let request = RequestBody::RespondApproval {
+                session,
+                request: fleet_core::RequestId::new(),
+                decision: fleet_core::event::Decision::Cancelled,
+            };
+            assert_eq!(
+                rig.kernel.handle(&both, request).await.unwrap_err().code,
+                ErrorCode::Unauthorized
+            );
+        }
+        _ => unreachable!(),
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_tool_refuses_cross_session_evidence() {
+    run_tool_refusal("cross").await;
+}
+
+#[tokio::test]
+async fn run_tool_refuses_ambiguous_caller() {
+    run_tool_refusal("ambiguous").await;
+}
+
+#[tokio::test]
+async fn run_tool_refuses_tree_only_and_credential_only() {
+    run_tool_refusal("single").await;
+}
+
+#[tokio::test]
+async fn run_tool_refuses_stale_authority_after_reopen() {
+    run_tool_refusal("stale").await;
+}
+
+#[tokio::test]
+async fn run_tool_refuses_reopen_at_dispatch() {
+    run_tool_refusal("reopen_at_dispatch").await;
+}
+
+#[tokio::test]
+async fn run_tool_refuses_lost_process_at_dispatch() {
+    run_tool_refusal("unbind").await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[tokio::test]
+async fn run_tool_refuses_exited_root_at_dispatch() {
+    run_tool_refusal("root_exit").await;
+}
+
+#[tokio::test]
+async fn run_tool_refuses_reopen_before_response() {
+    run_tool_refusal("reopen_after_dispatch").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_tool_refuses_revoked_queued_reply() {
+    run_tool_refusal("queued").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_tool_refuses_revoked_goodbye_reply() {
+    run_tool_refusal("goodbye").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_tool_delivers_valid_queued_reply() {
+    run_tool_refusal("queued_valid").await;
+}
+
+#[tokio::test]
+async fn run_tool_caller_cannot_approve_its_own_session() {
+    run_tool_refusal("approval").await;
+}
+
+#[tokio::test]
+async fn run_tool_requires_the_broker_grant_on_an_older_codex_thread() {
+    use crate::ctx::{Caller, Evidence, ProcessIdentity, SessionCaller};
+    use fleet_protocol::ErrorCode;
+
+    let rig = Rig::new().await;
+    let kernel = &rig.kernel;
+    let store = &kernel.deps.store;
+    let session = rig
+        .root_with_harness(HarnessKind::Codex, "fake:chunks=1")
+        .await;
+    let pid = std::process::id();
+    let start_time = fleet_proc::process_start_time(pid).unwrap();
+    for granted in [true, false] {
+        kernel.sessions.park(session).await.unwrap();
+        let mut row = kernel.sessions.get(session).await.unwrap();
+        row.native.extra = json!({"dynamic_tools": ["fleet_delegate"]});
+        store
+            .write(fleet_store::WriteCmd::UpsertSession(row))
+            .await
+            .unwrap();
+        *rig.probe.without_tool_grant.lock() = !granted;
+        rig.resume(session).await;
+        assert_eq!(kernel.sessions.fleet_tools(session), Some(false));
+        let credentials = &kernel.deps.credentials;
+        let _binding = credentials.bind_process(pid, start_time, session, PermissionMode::Ask);
+        let ctx = RequestCtx {
+            caller: Caller::Session(SessionCaller {
+                session: Some(session),
+                evidence: Evidence::Both,
+                harness: Some(ProcessIdentity { pid, start_time }),
+            }),
+            tool_credential_generation: kernel.sessions.run_tool_generation(session),
+            ..RequestCtx::internal()
+        };
+        let request = RequestBody::RunTool {
+            name: "fleet_sessions".into(),
+            args: json!({"scope": "tree"}),
+        };
+        let result = Box::pin(kernel.handle(&ctx, request)).await;
+        if granted {
+            match result.expect("admit the granted Codex thread") {
+                ResponseBody::ToolResult { is_error, .. } => assert!(!is_error),
+                other => panic!("expected tool result, got {other:?}"),
+            }
+        } else {
+            assert_eq!(result.unwrap_err().code, ErrorCode::Unauthorized);
+        }
+    }
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_tool_dispatches_every_allowed_read_tool() {
+    use crate::ctx::{Caller, Evidence, ProcessIdentity, SessionCaller};
+    use fleet_core::model::PermissionMode::Ask;
+
+    let rig = Rig::new().await;
+    let session = rig.root().await;
+    let pid = std::process::id();
+    let start_time = fleet_proc::process_start_time(pid).unwrap();
+    let _binding = rig
+        .kernel
+        .deps
+        .credentials
+        .bind_process(pid, start_time, session, Ask);
+    let ctx = RequestCtx {
+        caller: Caller::Session(SessionCaller {
+            evidence: Evidence::Both,
+            session: Some(session),
+            harness: Some(ProcessIdentity { pid, start_time }),
+        }),
+        tool_credential_generation: rig.kernel.sessions.run_tool_generation(session),
+        ..RequestCtx::internal()
+    };
+    let child = rig.delegate(session, "fake:chunks=1", "!wait").await;
+    for (name, args, field) in [
+        ("fleet_sessions", json!({"scope": "tree"}), "sessions"),
+        ("fleet_delegates", json!({}), "delegates"),
+        (
+            "fleet_delegate_output",
+            json!({"delegate": child}),
+            "delegate",
+        ),
+        ("fleet_session_usage", json!({}), "recorded_turns"),
+        ("fleet_get_base_branch", json!({}), "worktree"),
+    ] {
+        let request = RequestBody::RunTool {
+            name: name.into(),
+            args,
+        };
+        let result = Box::pin(rig.kernel.handle(&ctx, request)).await.unwrap();
+        let ResponseBody::ToolResult { is_error, text } = result else {
+            panic!("expected a tool result for {name}");
+        };
+        assert!(!is_error, "{name}: {text}");
+        let output: Value = serde_json::from_str(&text).unwrap();
+        assert!(output.get(field).is_some(), "{name} did not return {field}");
+    }
+    rig.kernel.shutdown().await;
+}
+
 #[tokio::test]
 async fn cutover_provider_start_is_fenced_until_its_exact_end() {
     use fleet_core::event::{EventKind, Provenance, TurnOutcome};
@@ -2214,6 +2544,7 @@ struct ControlledFake {
     refuse_open_auth: Mutex<Option<SessionId>>,
     refuse_restore_auth: Mutex<Option<SessionId>>,
     advertise_speed: Mutex<bool>,
+    without_tool_grant: Mutex<bool>,
     fail_peer_steer: Arc<Mutex<Option<SessionId>>>,
     dispatch: Mutex<Option<tokio::sync::mpsc::UnboundedSender<DispatchAttempt>>>,
     report_steer: Mutex<Option<tokio::sync::mpsc::UnboundedSender<ReportSteerAttempt>>>,
@@ -2231,6 +2562,7 @@ impl HarnessDriver for ControlledFake {
     fn capabilities(&self, agent: Option<&str>) -> fleet_core::Capabilities {
         let mut caps = self.driver.capabilities(agent);
         caps.speed |= *self.advertise_speed.lock();
+        caps.in_band_tools &= !*self.without_tool_grant.lock();
         caps
     }
     async fn models(&self, agent: Option<&str>) -> Vec<fleet_core::capabilities::ModelInfo> {
@@ -3172,6 +3504,7 @@ async fn a_transcript_gap_is_visible_in_progress_and_saved_answers() {
                 offset: None,
                 limit: None,
             },
+            None,
         )
     };
     let progress = read().await.unwrap();
@@ -10047,6 +10380,7 @@ async fn cutover_inspects_exact_overflow_generations_across_split_batches() {
                             "status": "delivery", "limit": 7, "cursor": cursor,
                         }))
                         .unwrap(),
+                        None,
                     )
                     .await
                     .unwrap()
@@ -10100,6 +10434,7 @@ async fn cutover_inspects_exact_overflow_generations_across_split_batches() {
                         offset: None,
                         limit: None,
                     },
+                    None,
                 )
                 .await
                 .unwrap();

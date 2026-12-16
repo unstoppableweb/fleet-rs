@@ -13,6 +13,7 @@ use super::common::{
 };
 use super::{McpPolicy, ProjectOptions};
 use crate::error::ProjectionError;
+use crate::extension::{MANIFEST, is_extension_file};
 use crate::filemap::{FileMap, FileMapExt, below};
 use crate::frontmatter;
 use crate::layout::Layout;
@@ -70,14 +71,22 @@ impl Ctx<'_> {
         dest_dir: &str,
         out: &mut FileMap,
     ) -> Result<(), ProjectionError> {
+        let strip_root_extension_entries = dir.is_empty() && files.contains_key(MANIFEST);
         for (path, rest, bytes) in below(files, dir) {
             let dest = if dest_dir.is_empty() {
                 rest.to_owned()
             } else {
                 format!("{dest_dir}/{rest}")
             };
-            let data = self.file(path, &dest, bytes);
-            out.insert(RelPath::new(dest)?, data);
+            let dest = RelPath::new(dest)?;
+            if strip_root_extension_entries
+                && rest == dest.file_name()
+                && is_extension_file(dest.file_name())
+            {
+                continue;
+            }
+            let data = self.file(path, dest.as_str(), bytes);
+            out.insert(dest, data);
         }
         Ok(())
     }

@@ -239,8 +239,11 @@ pub(super) struct Live {
     pub(super) generation: Generation,
     pub(super) writer_life: Option<(i64, i64)>,
     pub(super) worktree: Option<WorktreeId>,
-    /// Its harness was given the fleet tools at the open (`OpenGrant::tools`).
+    /// Its harness can send focused responses.
     pub(super) fleet_tools: bool,
+    /// The broker granted Fleet tools for this open.
+    pub(super) tool_grant: bool,
+    pub(super) credential_generation: Option<u64>,
     tx: mpsc::Sender<Command>,
     pub(super) handle: Arc<dyn HarnessSession>,
     /// Process identities served by this open and the current floor callbacks
@@ -480,6 +483,8 @@ impl Live {
             writer_life: None,
             worktree: session.worktree_id,
             fleet_tools: false,
+            tool_grant: false,
+            credential_generation: None,
             tx,
             handle,
             process_bindings,
@@ -521,11 +526,14 @@ impl Live {
     /// The row a read shows: the stored one while a handoff's target is not
     /// committed yet, else the live one.
     pub(super) fn shown_row(&self) -> Session {
-        self.provisional
-            .lock()
-            .as_deref()
-            .cloned()
-            .unwrap_or_else(|| self.row.lock().clone())
+        self.with_shown_row(Session::clone)
+    }
+
+    pub(super) fn with_shown_row<T>(&self, use_row: impl FnOnce(&Session) -> T) -> T {
+        match self.provisional.lock().as_deref() {
+            Some(row) => use_row(row),
+            None => use_row(&self.row.lock()),
+        }
     }
 
     /// Whether this session may be parked right now without losing work (the
@@ -739,6 +747,17 @@ impl Index {
     pub(super) fn live(&self, id: SessionId) -> Option<Arc<Live>> {
         match self.map.read().get(&id) {
             Some(Slot::Live(live)) => Some(Arc::clone(live)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn with_live<T>(
+        &self,
+        id: SessionId,
+        use_live: impl FnOnce(&Live) -> Option<T>,
+    ) -> Option<T> {
+        match self.map.read().get(&id) {
+            Some(Slot::Live(live)) => use_live(live),
             _ => None,
         }
     }

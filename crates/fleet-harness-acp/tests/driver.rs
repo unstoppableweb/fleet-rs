@@ -2860,8 +2860,12 @@ fn resuming_smart(agent: &str) -> SessionSpec {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_prompt_goes_only_on_a_model_the_agent_confirms_and_a_plain_agent_warns() {
+    let log = tempfile::NamedTempFile::new().unwrap();
     let required = |id: &str, switch: &str| {
-        let mut agent = mock(id).env("MOCK_MODELS", "1").env(switch, "1");
+        let mut agent = mock(id)
+            .env("MOCK_MODELS", "1")
+            .env(switch, "1")
+            .env("MOCK_LOG", log.path().display().to_string());
         agent.require_model = true;
         agent
     };
@@ -2910,6 +2914,8 @@ async fn a_prompt_goes_only_on_a_model_the_agent_confirms_and_a_plain_agent_warn
     let events = run_turn(&session, &mut stream, "model").await;
     assert_eq!(assistant_texts(&events).pop().unwrap(), "fast");
     driver.shutdown().await;
+    assert_eq!(sets(&log, "model"), 2);
+    assert!(!log_text(&log).contains("prompt "));
 }
 
 /// A guarded session that names `fast`, the model the agent starts on.

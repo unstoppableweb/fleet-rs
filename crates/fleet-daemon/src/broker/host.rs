@@ -1,5 +1,6 @@
 //! The per-session [`ToolHost`]: validates the call and dispatches it.
 
+use std::borrow::Cow;
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
@@ -14,6 +15,7 @@ use super::args::{
 };
 use super::catalog;
 use super::error::ToolError;
+use crate::ctx::RequestCtx;
 
 /// Serves the fleet tools for exactly one session. Identity is the instance:
 /// there is no argument a model could set to act as someone else.
@@ -36,10 +38,49 @@ impl ToolHost for FleetToolHost {
         let Some(inner) = self.broker.upgrade() else {
             return ToolError::shutting_down().into_output();
         };
-        match inner.call_tool(self.session, ctx, name, args).await {
-            Ok(value) => ToolOutput::ok(value.to_string()),
-            Err(e) => e.into_output(),
+        tool_output(inner.call_tool(self.session, ctx, name, args, None).await)
+    }
+}
+
+fn tool_output(result: Result<Value, ToolError>) -> ToolOutput {
+    match result {
+        Ok(value) => ToolOutput::ok(value.to_string()),
+        Err(error) => error.into_output(),
+    }
+}
+
+impl super::Broker {
+    pub(crate) async fn run_read_tool(
+        &self,
+        ctx: &RequestCtx,
+        name: &str,
+        args: Value,
+    ) -> Option<ToolOutput> {
+        use catalog::{DELEGATE_OUTPUT, DELEGATES, GET_BASE_BRANCH, SESSION_USAGE, SESSIONS};
+        #[cfg(test)]
+        if let Some(&caller) = ctx.caller.session() {
+            self.inner.gates.run_tool_dispatch.pause(caller).await;
         }
+        let sessions = &self.inner.sessions;
+        let generation = ctx.tool_credential_generation;
+        let caller = sessions.tool_caller(&ctx.caller, generation)?;
+        let name = catalog::normalize_name(name);
+        if !matches!(
+            name,
+            SESSIONS | DELEGATES | DELEGATE_OUTPUT | SESSION_USAGE | GET_BASE_BRANCH
+        ) {
+            return Some(
+                ToolError::invalid("this tool is not available through run tool yet").into_output(),
+            );
+        }
+        let result = self
+            .inner
+            .call_tool(caller.id, ToolCallCtx::default(), name, args, Some(&caller))
+            .await;
+        #[cfg(test)]
+        self.inner.gates.run_tool_response.pause(caller.id).await;
+        sessions.tool_caller(&ctx.caller, generation)?;
+        Some(tool_output(result))
     }
 }
 
@@ -51,7 +92,12 @@ impl Inner {
         cx: ToolCallCtx,
         name: &str,
         raw: Value,
+        admitted: Option<&Session>,
     ) -> Result<Value, ToolError> {
+        #[cfg(test)]
+        self.gates
+            .run_tool_entries
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self.closing() {
             return Err(ToolError::shutting_down());
         }
@@ -60,14 +106,14 @@ impl Inner {
         // session (a stop racing a running turn), and must then do nothing.
         match name {
             catalog::DELEGATE => self.tool_delegate(caller, cx, parse(raw)?).await,
-            catalog::DELEGATE_OUTPUT => self.tool_output(caller, parse(raw)?).await,
-            catalog::DELEGATES => self.tool_delegates(caller, parse(raw)?).await,
+            catalog::DELEGATE_OUTPUT => self.tool_output(caller, parse(raw)?, admitted).await,
+            catalog::DELEGATES => self.tool_delegates(caller, parse(raw)?, admitted).await,
             catalog::DELEGATE_MESSAGE => self.tool_message(caller, parse(raw)?).await,
             catalog::DELEGATE_STOP => self.tool_stop(caller, parse(raw)?).await,
             catalog::SEND_MESSAGE => self.tool_send(caller, parse(raw)?).await,
-            catalog::SESSION_USAGE => self.tool_session_usage(caller, parse(raw)?).await,
-            catalog::SESSIONS => self.tool_sessions(caller, parse(raw)?).await,
-            catalog::GET_BASE_BRANCH => self.tool_get_base(caller, parse(raw)?).await,
+            catalog::SESSION_USAGE => self.tool_session_usage(caller, parse(raw)?, admitted).await,
+            catalog::SESSIONS => self.tool_sessions(caller, parse(raw)?, admitted).await,
+            catalog::GET_BASE_BRANCH => self.tool_get_base(caller, parse(raw)?, admitted).await,
             catalog::SET_BASE_BRANCH => self.tool_set_base(caller, parse(raw)?).await,
             catalog::SEND_FOCUSED_RESPONSE => self.tool_focused_response(caller, parse(raw)?).await,
             other => Err(ToolError::invalid(format!(
@@ -110,8 +156,9 @@ impl Inner {
         &self,
         caller: SessionId,
         _args: GetBaseArgs,
+        admitted: Option<&Session>,
     ) -> Result<Value, ToolError> {
-        let session = self.caller(caller).await?;
+        let session = self.read_caller(caller, admitted).await?;
         let id = session
             .worktree_id
             .ok_or_else(|| ToolError::invalid("your session has no worktree"))?;
@@ -130,6 +177,17 @@ impl Inner {
             .ok_or_else(|| ToolError::invalid("your session has no worktree"))?;
         let base = self.worktrees.set_base(id, args.branch()?).await?;
         serde_json::to_value(base).map_err(|e| ToolError::new("runtime_error", e.to_string()))
+    }
+
+    pub(super) async fn read_caller<'open>(
+        &self,
+        id: SessionId,
+        admitted: Option<&'open Session>,
+    ) -> Result<Cow<'open, Session>, ToolError> {
+        match admitted {
+            Some(session) => Ok(Cow::Borrowed(session)),
+            None => self.caller(id).await.map(Cow::Owned),
+        }
     }
 
     /// The caller's session row, if it is a live session that may act: a

@@ -2193,7 +2193,7 @@ async fn check_parked_antigravity_recovery(case: AntigravityRecoveryCase<'_>, re
             .create(&RequestCtx::internal(), req)
             .await
             .unwrap();
-        rig.run(row.id, FAST).await;
+        let mut last_turn = rig.run(row.id, FAST).await;
         let mut descendants = Vec::new();
         for hidden in [false, true] {
             let args = if hidden {
@@ -2203,6 +2203,12 @@ async fn check_parked_antigravity_recovery(case: AntigravityRecoveryCase<'_>, re
             };
             let (_, child) = rig.delegate_row(row.id, args).await;
             rig.reported(row.id, child.id).await;
+            last_turn = wait_for("root notice turn ended", || async {
+                let root = rig.session(row.id).await;
+                let turn = root.last_turn?.turn;
+                (root.state == SessionState::Idle && turn != last_turn).then_some(turn)
+            })
+            .await;
             rig.kernel.sessions.stop(child.id).await.unwrap();
             let mut stopped = rig.session(child.id).await;
             assert_eq!(stopped.state, SessionState::Stopped);
@@ -2217,7 +2223,6 @@ async fn check_parked_antigravity_recovery(case: AntigravityRecoveryCase<'_>, re
             }
             descendants.push(child.id);
         }
-        rig.wait_idle(row.id).await;
         (row.id, Some([descendants[0], descendants[1]]))
     } else {
         let root = rig.root(FAST).await;

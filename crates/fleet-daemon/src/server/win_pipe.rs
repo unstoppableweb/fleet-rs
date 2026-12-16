@@ -1,9 +1,11 @@
-//! Windows named-pipe listener, peer/job verification, console membership, and atomic replace.
+//! Windows named-pipe listener, peer/job verification, and console membership.
 
 use std::mem::{MaybeUninit, size_of};
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::{io, ptr, sync::OnceLock, time::Duration};
+#[cfg(test)]
+use std::time::Duration;
+use std::{io, ptr, sync::OnceLock};
 
 #[cfg(test)]
 use fleet_core::win_ipc_acl::verify_process_same_user_access;
@@ -22,7 +24,7 @@ use windows_sys::Win32::Security::{
     GetLengthSid, GetTokenInformation, IsValidSid, RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_QUERY,
     TOKEN_STATISTICS, TOKEN_USER, TokenStatistics, TokenUser,
 };
-use windows_sys::Win32::Storage::FileSystem::{CreateFileW, MoveFileExW, SYNCHRONIZE};
+use windows_sys::Win32::Storage::FileSystem::{CreateFileW, SYNCHRONIZE};
 use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
 use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 use windows_sys::Win32::System::Pipes::{
@@ -525,24 +527,6 @@ pub(super) fn probe_pipe_is_live(path: &Path) -> io::Result<bool> {
         }
     }
     Err(busy())
-}
-/// Atomically replaces `dst` with `src` using `MoveFileExW` with bounded retry.
-pub(super) fn atomic_replace_file(src: &Path, dst: &Path) -> io::Result<()> {
-    let enc = |p: &Path| encode_wide_nul(p.as_os_str());
-    let (sw, dw) = (enc(src)?, enc(dst)?);
-    for attempt in 0..10 {
-        // SAFETY: Both path buffers are valid NUL-terminated UTF-16 (`REPLACE_EXISTING | WRITE_THROUGH` = 9).
-        if unsafe { MoveFileExW(sw.as_ptr(), dw.as_ptr(), 9) } != 0 {
-            return Ok(());
-        }
-        let err = io::Error::last_os_error();
-        if attempt < 9 && matches!(err.raw_os_error(), Some(5 | 32)) {
-            std::thread::sleep(Duration::from_millis(5));
-            continue;
-        }
-        return Err(err);
-    }
-    Err(io::Error::other("atomic replace retries exhausted"))
 }
 
 #[cfg(test)]

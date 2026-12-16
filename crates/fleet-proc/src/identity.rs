@@ -33,6 +33,14 @@ pub fn process_start_time(pid: u32) -> Option<StartTime> {
     imp::start_time(pid)
 }
 
+/// Start time and exit state from the same process observation.
+/// The boolean is true if the process exited.
+#[cfg(any(target_os = "macos", windows))]
+#[must_use]
+pub fn process_start_time_and_exit(pid: u32) -> Option<(StartTime, bool)> {
+    imp::start_time_and_exit(pid)
+}
+
 /// The wall-clock second that `start` names, in seconds since the Unix
 /// epoch and cut to the whole second, as `ps -o lstart=` shows it. `None`
 /// when it cannot be worked out. Reads only.
@@ -540,15 +548,22 @@ mod imp {
 
     pub(super) fn start_time(pid: u32) -> Option<u64> {
         bsd_info(pid)
-            .and_then(|info| {
-                info.pbi_start_tvsec
-                    .checked_mul(1_000_000)?
-                    .checked_add(info.pbi_start_tvusec)
-            })
+            .and_then(|info| bsd_start_time(&info))
             .or_else(|| {
                 let pid = libc::pid_t::try_from(pid).ok()?;
                 start_time_from_kinfo(&kinfo_proc_bytes(pid)?)
             })
+    }
+
+    fn bsd_start_time(info: &libc::proc_bsdinfo) -> Option<u64> {
+        info.pbi_start_tvsec
+            .checked_mul(1_000_000)?
+            .checked_add(info.pbi_start_tvusec)
+    }
+
+    pub(super) fn start_time_and_exit(pid: u32) -> Option<(u64, bool)> {
+        let info = bsd_info_with(pid, ZOMBIES_TOO)?;
+        Some((bsd_start_time(&info)?, info.pbi_status == libc::SZOMB))
     }
 
     /// One pid-hash lookup, zombies included, for any user's process. XNU
@@ -715,6 +730,12 @@ mod imp {
     pub(super) fn start_time(pid: u32) -> Option<u64> {
         let handle = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
         crate::win_job::process_creation_time(handle.as_handle()).ok()
+    }
+
+    pub(super) fn start_time_and_exit(pid: u32) -> Option<(u64, bool)> {
+        let handle = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE).ok()?;
+        let start = crate::win_job::process_creation_time(handle.as_handle()).ok()?;
+        Some((start, !wait_alive(handle.as_handle())?))
     }
 
     pub(super) fn start_unix_secs(start: u64) -> Option<i64> {

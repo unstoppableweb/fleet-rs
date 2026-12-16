@@ -1028,12 +1028,14 @@ mod win_tests {
         let (in_job, ph) = jh.await.unwrap().unwrap();
         assert!(in_job);
         let tmp = tempfile::tempdir().unwrap();
+        let run_dir = tmp.path().join("run");
+        crate::server::files::ensure_run_dir(&run_dir).unwrap();
         let wk = || Some((ost, vec![(me, me_st)]));
         let ls = |p| (p == cpid).then_some(cst);
         let st_run = resolve_windows_startup(other, false, false, Some(&[other, me, cpid]), wk, ls);
-        let persisted = sessions_at_start(tmp.path(), st_run).unwrap();
+        let persisted = sessions_at_start(&run_dir, st_run).unwrap();
         assert_eq!(persisted.shared_console_members, [(me, me_st), (cpid, cst)]);
-        let rec = std::fs::read_to_string(tmp.path().join(super::SHARED_SESSION_FILE)).unwrap();
+        let rec = std::fs::read_to_string(run_dir.join(super::SHARED_SESSION_FILE)).unwrap();
         assert!(rec.contains(&format!("{me} {me_st}")) && rec.contains(&format!("{cpid} {cst}")));
         let olead = mk(D::Leads(other), ost, vec![], vec![], false);
         let oshar = mk(

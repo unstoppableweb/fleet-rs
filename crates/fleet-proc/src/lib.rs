@@ -108,6 +108,8 @@ pub fn create_agents_job() -> std::io::Result<std::sync::Arc<std::os::windows::i
 
 pub use error::{ProcError, Result};
 pub use exit::ExitKind;
+#[cfg(any(target_os = "macos", windows))]
+pub use identity::process_start_time_and_exit;
 #[cfg(windows)]
 pub use identity::{
     ParentChain, ParentChainStop, handle_is_alive, live_process_start_time,

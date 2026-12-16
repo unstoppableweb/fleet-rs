@@ -3161,6 +3161,15 @@ that harness is gone or at its usage limit and costs no model call.
     disagrees with (a session the peer's harness process does not serve), and
     an unknown or revoked one, make the caller `Unverified`. A valid
     credential from Outside is a credential-only `Session` (floor `plan`).
+  - `fleet run tool` uses one socket request for the read-only Fleet tools.
+    The CLI selects one root in this order: `--home`, `$FLEET_HOME`, the first
+    nonempty path in `$FLEET_SESSION_HOME` (unless the list is `?`), then `~/.fleet`.
+    It connects only to the daemon for that root. It never starts a daemon or falls back to MCP.
+    The daemon requires a live local session with Fleet tools enabled.
+    The peer's process tree and session credential must identify the same session.
+    The daemon checks the process binding and the credential generation again when the broker admits the call.
+    Fleet binds a tool call to the calling process. For a pooled root, Fleet does not bind the call to the session of the credential.
+    The request cannot select a caller. Native MCP delivery does not change.
   - *Daemons started inside a session* (an agent's test daemon in another
     `FLEET_HOME`) keep the credential they inherited. `FLEET_SESSION_HOME` is
     an OS path list: the issuing daemon's root, then every root above it. A
@@ -4158,22 +4167,26 @@ that harness is gone or at its usage limit and costs no model call.
   `SHARE_NO_DELETE` for dirs), verify staging and `dst` handles and re-verify
   `dst` after publish rename, and on post-stage failure verify `src_parent`,
   rename `src` back under its original name, re-verify `src_parent`, and
-  restore the original DACL. Move rollback queries the source leaf name via
-  `FileNormalizedNameInfo` and falls back to `FileNameInfo` on Win32 errors
-  `1` (`ERROR_INVALID_FUNCTION`), `50` (`ERROR_NOT_SUPPORTED`), or `87`
-  (`ERROR_INVALID_PARAMETER`) on filesystem or filter drivers (such as SMB or
-  non-NTFS volumes) that do not implement `FileNormalizedNameInfo`;
-  `FileNameInfo` returns the opened name spelling (which can be an 8.3 alias);
-  `handle_leaf_name` checks single-component syntax (non-empty, not `.` or
-  `..`, and no NUL, `/`, or `:`), and rollback renames `src` handle-relative
-  to `src_parent`. On incomplete move rollback, the entry stays at
-  `.fleet-move-*`, the destination name, or its original name with the
-  owner-read descriptor; the error reports the leaf name and `StableFileId`
-  when available, or `id=unavailable` when identity lookup fails or has not
-  run.
-  Callers reopen without following links and verify again after a move. No
-  daemon code calls `StagedPrivateFile` or private move helpers: the daemon
-  private writer and the token write do not use them.
+  restore the original DACL. Before staging, a private move queries the source
+  leaf name for rollback via `FileNormalizedNameInfo` and falls back to
+  `FileNameInfo` on Win32 errors `1` (`ERROR_INVALID_FUNCTION`), `50`
+  (`ERROR_NOT_SUPPORTED`), or `87` (`ERROR_INVALID_PARAMETER`) on filesystem or
+  filter drivers (such as SMB or non-NTFS volumes) that do not implement
+  `FileNormalizedNameInfo`; `FileNameInfo` may return a non-normalized
+  spelling, including an 8.3 alias; `handle_leaf_name` checks single-component
+  syntax (non-empty, not `.` or `..`, and no NUL, `/`, or `:`), and rollback
+  renames `src` handle-relative to `src_parent`. On incomplete move rollback,
+  the entry stays at `.fleet-move-*`, the destination name, or its original
+  name with the owner-read descriptor; the error reports the leaf name and
+  `StableFileId` when available, or `id=unavailable` when identity lookup fails
+  or has not run.
+  Callers reopen without following links and verify again after a move. On
+  Windows, `server/files.rs` and `secrets/vault.rs` write through
+  `StagedPrivateFile`; `server.rs` (`InstanceLock::acquire`) sweeps `run_dir`
+  `.fleet-stage-*` and `.fleet-move-*` leftovers after lock acquisition, and
+  `secrets/vault.rs` (`sweep_startup_leftovers`) sweeps vault leftovers under
+  an owned `InstanceLock` for the same data root. Private move helpers remain
+  unwired for the attachments follow-up.
 
 ## 5. Persistence (`fleet-store`)
 
@@ -7536,6 +7549,9 @@ repair and that dispatch-block repair cannot clear the native fence.
 
 **Custom ACP agents.** An agent with `permission_modes = ["full_access"]` opens, and retries a cold close, only in Full Access.
 Other modes are refused before launch. The agent must advertise steering to use `fleet session steer`.
+Set `require_model = true` in `[[acp.custom]]` to check the model for each
+prompt. The key defaults to false. Fleet refuses the prompt if the setter
+fails or the agent reports a different model.
 
 **ri preset (`ri`).** Setting `[ri].binary` registers the built-in ri
 preset unless a custom agent already uses the `ri` ID. When an ACP request
@@ -8129,9 +8145,9 @@ A process-free daemon config test checks that omitting `telemetry` adds
     `session` and a `candidate` with the exact saved pair and revision.
     A refused send has no started-turn payload. Both skills describe the
     fields and when to retry.
-  Every other ACP agent (`require_model` false, the default) gets its model
-  and effort at open and a warning when they do not take, as before. A
-  session that names none keeps the agent's default.
+  An unguarded ACP agent gets its model and effort at open. Fleet warns if
+  a setting fails to apply. A session that names neither keeps the agent's
+  defaults.
   `session/load` of an unknown id succeeds with an empty session, so a
   restored session is first looked up in `session/list` (no `cwd` filter,
   `nextCursor` followed up to 64 pages; past that it is restored unchecked
@@ -10287,6 +10303,24 @@ manifest name; re-adding replaces the entry and marks sessions that enabled it
 pending. A new spelling of an existing name is rejected when only the letter
 case differs. The stored root is pinned `catalog:<name>`.
 
+**Extension manifest.** A plugin can provide one executable member. Its ID is
+the plugin name. Add, update, and marketplace inspection validate the root files
+`fleet-extension.toml` and `extension.wasm` before publishing the stored root.
+A root file named exactly `fleet-extension.toml` opts in to extension handling.
+Preview applies the same checks. The manifest accepts `api = "0.1"`, tool names,
+descriptions and object input schemas, tab IDs and titles, and the grants `tools`
+and `ui.session_panel`. Extension and tab IDs take up to 20 ASCII bytes. Tool names
+take up to 24. A manifest can declare up to 32 tools and four tabs. Each input
+schema can use up to 16 KiB of compact JSON. The component cap is 16 MiB.
+The manifest cap is 1048576 bytes.
+
+If the member fails validation, Fleet adds one fixed warning to the catalog
+entry and leaves the rest of the plugin usable. The rejected files are excluded
+from the stored root. Valid files stay in the stored root and are excluded from
+harness projections. A valid member appears as `inventory.extension` with its ID
+and `executable: true`. The catalog checks the component header. It does not run
+the component. `wit/fleet-extension.wit` defines the guest interface.
+
 The catalog uses the existing Claude, Codex or source layout when a plugin
 also has an Antigravity manifest. Native-only Antigravity plugins list skills
 that pass the copy projection, including a sole case-variant `SKILL.md`, but do not offer
@@ -10407,8 +10441,8 @@ harness config file: the daemon hands them to the harness as
 `SessionSpec.mcp_servers` (`plugin-<plugin>--<server>` keys; `${CLAUDE_PLUGIN_ROOT}`
 is the plugin as authored, i.e. the stored root, so a skill toggle does not look
 like a change of the MCP set; secrets only in memory/env as for every other MCP
-server). The stored (catalog) root is a verbatim copy of the source, MCP files
-included, inside the 0700 data root; harnesses are only ever pointed at
+server). The stored (catalog) root includes MCP files and omits rejected
+extension files. It lives in the 0700 data root. Harnesses load
 effective roots.
 
 Codex's `features.plugins` follows the effective plugin roots, not the applied
@@ -12042,8 +12076,9 @@ assignment, the suspended child stays suspended and runs no user code.
 Windows does not recover named jobs after a supervisor restart. Daemon IPC
 uses local named pipes with owner-only protected DACLs, mutual `TokenUser`
 SID checks, file-based startup and instance locks, and fail-closed caller
-classification. Windows `FileVault`, attachment storage, git worktrees,
-harness adapters, and the GUI follow in later changes.
+classification. Windows `FileVault` and daemon runtime file writes use
+`StagedPrivateFile` and handle-relative no-reparse checks; attachment storage,
+git worktrees, harness adapters, and the GUI follow in later changes.
 
 **Secure storage needs an OS keychain** (owner decision, 2026-11-10).
 - The vault's key-encryption key lives in the macOS login Keychain or the
