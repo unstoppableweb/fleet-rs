@@ -10204,6 +10204,7 @@ case differs. The stored root is pinned `catalog:<name>`.
 **Extension manifest.** A plugin can provide one executable member. Its ID is
 the plugin name. Add, update, and marketplace inspection validate the root files
 `fleet-extension.toml` and `extension.wasm` before publishing the stored root.
+A root file named exactly `fleet-extension.toml` opts in to extension handling.
 Preview applies the same checks. The manifest accepts `api = "0.1"`, tool names,
 descriptions and object input schemas, tab IDs and titles, and the grants `tools`
 and `ui.session_panel`. Extension and tab IDs take up to 20 ASCII bytes. Tool names

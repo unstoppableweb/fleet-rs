@@ -8,7 +8,8 @@ use bytes::Bytes;
 
 use crate::error::{FileMapError, PathError};
 use crate::extension::{
-    COMPONENT, ExtensionError, MANIFEST, MAX_MANIFEST, is_extension_file, strip_extension_files,
+    COMPONENT, ExtensionError, MANIFEST, MAX_MANIFEST, is_extension_file,
+    strip_reserved_extension_paths,
 };
 use crate::path::RelPath;
 
@@ -124,7 +125,7 @@ pub fn read_catalog_dir(root: &Path) -> Result<(FileMap, Option<ExtensionError>)
         Some(&mut problem),
     )?;
     if problem.is_some() {
-        strip_extension_files(&mut files);
+        strip_reserved_extension_paths(&mut files);
     }
     Ok((files, problem))
 }
@@ -146,6 +147,11 @@ fn walk(
         .map_err(io_err("read directory", dir))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(io_err("read directory", dir))?;
+    extension_problem = extension_problem.filter(|_| {
+        entries.iter().any(|entry| {
+            entry.file_name() == MANIFEST && !entry.file_type().is_ok_and(|kind| kind.is_dir())
+        })
+    });
     // Give the ordinary plugin first use of the shared byte and file limits.
     entries.sort_by_key(|entry| {
         let name = entry.file_name();

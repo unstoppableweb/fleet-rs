@@ -10,14 +10,14 @@ mod common;
 mod from_source;
 
 use crate::error::ProjectionError;
-use crate::extension::strip_extension_files;
+use crate::extension::{MANIFEST, strip_reserved_extension_paths};
 use crate::filemap::FileMap;
 use crate::layout::Layout;
 use crate::mcp::strip_mcp;
 use crate::source::SourceDefaults;
 
 /// Bump when any projection rule changes output; part of [`projection_key`].
-pub const PROJECTION_VERSION: u32 = 3;
+pub const PROJECTION_VERSION: u32 = 4;
 
 /// What to do with MCP declarations while projecting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -100,8 +100,8 @@ pub fn project(
             });
         }
     };
-    if to != Layout::Source {
-        strip_extension_files(&mut out);
+    if to != Layout::Source && plugin.contains_key(MANIFEST) {
+        strip_reserved_extension_paths(&mut out);
     }
     // The generators already omit MCP when asked; this also covers identity
     // and Codex -> Claude, and is a no-op otherwise.

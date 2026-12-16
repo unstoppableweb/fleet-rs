@@ -97,8 +97,14 @@ pub(crate) fn is_extension_file(name: &str) -> bool {
     name.eq_ignore_ascii_case(MANIFEST) || name.eq_ignore_ascii_case(COMPONENT)
 }
 
-/// Removes reserved files or subtrees at the plugin root.
+/// Removes extension entries if the plugin root contains the exact manifest.
 pub fn strip_extension_files(files: &mut FileMap) {
+    if files.contains_key(MANIFEST) {
+        strip_reserved_extension_paths(files);
+    }
+}
+
+pub(crate) fn strip_reserved_extension_paths(files: &mut FileMap) {
     files.retain(|path, _| {
         let root = path.as_str().split('/').next().unwrap_or_default();
         !is_extension_file(root)
@@ -108,11 +114,7 @@ pub fn strip_extension_files(files: &mut FileMap) {
 /// Checks the extension in a bounded catalog file map. Returns false if absent.
 pub fn validate_extension(files: &FileMap, plugin_name: &str) -> Result<bool, ExtensionError> {
     let Some(manifest) = files.get(MANIFEST) else {
-        return if files.contains_key(COMPONENT) {
-            Err(ExtensionError::InvalidManifest)
-        } else {
-            Ok(false)
-        };
+        return Ok(false);
     };
     if manifest.len() > MAX_MANIFEST {
         return Err(ExtensionError::ManifestTooLarge);

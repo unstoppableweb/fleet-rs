@@ -51,6 +51,7 @@ fleet plugin rm ud-rust                                # also removes it from ev
 - `fleet plugin skills` marks a valid extension as `executable`. In JSON,
   `inventory.extension` gives its ID and executable mark. Fleet reports a warning
   if it refuses an extension. The rest of the plugin stays available.
+- A root file named exactly `fleet-extension.toml` opts in to extension handling.
 - A native Antigravity plugin has `plugin.json` or `.antigravity-plugin/plugin.json`.
   A native-only plugin supplies only its selected skills to Antigravity sessions.
   Other harnesses skip it. Fleet does not run MCP servers or hooks declared in a

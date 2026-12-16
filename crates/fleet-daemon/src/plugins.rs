@@ -2445,6 +2445,57 @@ mod tests {
         }
 
         #[test]
+        fn ingest_keeps_component_name_without_exact_manifest() {
+            let (_tmp, dir, store) = fixture();
+            let assets = [
+                ("extension.wasm", "asset"),
+                ("Fleet-Extension.toml", "metadata"),
+            ];
+            for (path, contents) in assets {
+                std::fs::write(dir.join(path), contents).unwrap();
+            }
+            let entry = ingest_blocking(&store, &dir, "checklist", source(&dir)).unwrap();
+            assert!(entry.warnings.is_empty(), "{:?}", entry.warnings);
+            assert!(entry.inventory.extension.is_none());
+            let stored = store.read_root(&plugin_ref(&entry).unwrap()).unwrap();
+            for (path, contents) in assets {
+                assert_eq!(&stored[path][..], contents.as_bytes());
+            }
+        }
+
+        #[test]
+        fn ingest_keeps_component_directory_without_manifest() {
+            let (_tmp, dir, store) = fixture();
+            let asset = "Extension.wasm/assets/data.txt";
+            std::fs::create_dir_all(dir.join("Extension.wasm/assets")).unwrap();
+            std::fs::write(dir.join(asset), "asset").unwrap();
+            let entry = ingest_blocking(&store, &dir, "checklist", source(&dir)).unwrap();
+            assert!(entry.warnings.is_empty(), "{:?}", entry.warnings);
+            assert!(entry.inventory.extension.is_none());
+            let stored = store.read_root(&plugin_ref(&entry).unwrap()).unwrap();
+            assert_eq!(&stored[asset][..], b"asset");
+        }
+
+        #[test]
+        fn effective_root_keeps_stored_assets_without_manifest() {
+            for path in ["extension.wasm", "Extension.wasm/assets/data.txt"] {
+                let (_tmp, dir, store) = fixture();
+                let asset = dir.join(path);
+                std::fs::create_dir_all(asset.parent().unwrap()).unwrap();
+                std::fs::write(asset, "asset").unwrap();
+                let root = store.ingest_dir(&dir).unwrap();
+                let built =
+                    build_effective(&store, &root, Layout::Claude, &BTreeSet::new()).unwrap();
+                let effective = store.read_root(&built.plugin).unwrap();
+                assert_eq!(
+                    effective.get(path).map(bytes::Bytes::as_ref),
+                    Some(b"asset".as_slice())
+                );
+                assert!(built.warnings.is_empty(), "{:?}", built.warnings);
+            }
+        }
+
+        #[test]
         fn a_mixed_plugin_keeps_its_extension_out_of_harness_roots() {
             let (_tmp, dir, store) = fixture();
             manifest(
