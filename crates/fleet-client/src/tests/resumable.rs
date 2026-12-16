@@ -469,17 +469,23 @@ async fn connector_rejects_remote_unc_pipe_paths() {
 #[cfg(windows)]
 #[tokio::test]
 async fn resumable_reconnect_stops_on_discovery_pid_zero_with_zero_pipe_opens() {
+    use tokio::net::windows::named_pipe::ClientOptions;
+
     let daemon = FakeDaemon::start();
     let (mut subscription, first) = start(&daemon, 10).await;
 
     let pipe_opens = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&pipe_opens);
     let next_server = daemon.pipe.1.lock().await.take().unwrap();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let probe = tokio::spawn(async move {
+        let _ = ready_tx.send(());
         if next_server.connect().await.is_ok() {
             counter.fetch_add(1, Ordering::SeqCst);
         }
     });
+    ready_rx.await.unwrap();
+    tokio::task::yield_now().await;
 
     // Write discovery.pid == 0 before disconnecting the established subscription.
     std::fs::write(&daemon.paths.discovery, mk_disc(0, daemon.pipe.0.clone())).unwrap();
@@ -496,8 +502,20 @@ async fn resumable_reconnect_stops_on_discovery_pid_zero_with_zero_pipe_opens() 
     );
     assert_eq!(subscription.reconnects(), 0);
     assert_eq!(subscription.clients(), 0);
+
+    // Drain pending tasks and open a sentinel client on the single listening pipe instance.
+    // A prior client open consumes that instance and fails this open or completes probe early.
+    tokio::task::yield_now().await;
     assert_eq!(pipe_opens.load(Ordering::SeqCst), 0);
-    probe.abort();
+    let sentinel = ClientOptions::new()
+        .open(&daemon.pipe.0)
+        .expect("single listening pipe instance must remain unconsumed after pid 0");
+    tokio::time::timeout(Duration::from_secs(2), probe)
+        .await
+        .expect("sentinel connect must complete probe")
+        .unwrap();
+    drop(sentinel);
+    assert_eq!(pipe_opens.load(Ordering::SeqCst), 1);
 }
 
 #[cfg(windows)]
@@ -549,21 +567,36 @@ async fn connect_or_spawn_wait_loop_fails_fast_on_persistent_unauthorized() {
 
     let daemon = FakeDaemon::start_private();
     std::fs::write(&daemon.paths.token, "wrong-token\n").unwrap();
-    // Remove discovery; the initial connect returns NotRunning and enters the spawn.lock wait loop.
+    // Remove discovery; the initial connect returns NotRunning and acquires spawn.lock.
     std::fs::remove_file(&daemon.paths.discovery).unwrap();
 
-    // Hold spawn.lock as a simulated concurrent spawner.
-    let spawn_lock =
-        fleet_core::win_ipc_acl::open_private_file(&daemon.paths.spawn_lock, true).unwrap();
-    spawn_lock.try_lock().unwrap();
+    // Hold fleetd.lock; wait_for_daemon polls connect_before without launching a binary.
+    let daemon_lock =
+        fleet_core::win_ipc_acl::open_private_file(&daemon.paths.run_dir.join("fleetd.lock"), true)
+            .unwrap();
+    daemon_lock.try_lock().unwrap();
 
     let attempts = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&attempts);
     let pipe_path = daemon.pipe.0.clone();
     let disc_path = daemon.paths.discovery.clone();
+    let spawn_lock_path = daemon.paths.spawn_lock.clone();
     let first_pending = daemon.pipe.1.lock().await.take().unwrap();
     let server_task = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        // Publish discovery only after connect_or_spawn holds spawn.lock.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(file) = fleet_core::win_ipc_acl::open_private_file(&spawn_lock_path, false)
+                && matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "connect_or_spawn did not acquire spawn.lock"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
         std::fs::write(&disc_path, mk_disc(std::process::id(), pipe_path.clone())).unwrap();
         let mut srv = first_pending;
         for _ in 0..5 {
@@ -585,7 +618,7 @@ async fn connect_or_spawn_wait_loop_fails_fast_on_persistent_unauthorized() {
     let res = tokio::time::timeout(Duration::from_secs(2), conn.connect_or_spawn(&opts))
         .await
         .expect("persistent Unauthorized must not spin until spawn deadline");
-    drop(spawn_lock);
+    drop(daemon_lock);
     server_task.abort();
 
     let err = res.unwrap_err();
@@ -593,11 +626,7 @@ async fn connect_or_spawn_wait_loop_fails_fast_on_persistent_unauthorized() {
         matches!(err, ClientError::Rejected(Unauthorized)),
         "{err:?}"
     );
-    let got_attempts = attempts.load(Ordering::SeqCst);
-    assert!(
-        (1..=2).contains(&got_attempts),
-        "expected at most 2 unauthorized attempts, got {got_attempts}"
-    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
 }
 
 #[cfg(windows)]
@@ -630,4 +659,67 @@ async fn connect_or_spawn_rejects_unexpected_server_pid_after_launching_child() 
 
     let err = res.expect("connect_or_spawn timed out").unwrap_err();
     assert!(matches!(err, ClientError::ServerIdentity(_)), "{err:?}");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn connector_rejects_discovery_pid_zero_without_token_or_session_credential() {
+    let daemon = FakeDaemon::start_private();
+    std::fs::remove_file(&daemon.paths.token).unwrap();
+    std::fs::write(&daemon.paths.discovery, mk_disc(0, daemon.pipe.0.clone())).unwrap();
+
+    let conn = daemon.connector();
+    assert!(conn.options().session_credential.is_none());
+
+    let connect_err = conn.connect().await.unwrap_err();
+    assert!(
+        matches!(connect_err, ClientError::ServerIdentity(_)),
+        "expected ServerIdentity from connect, got {connect_err:?}"
+    );
+
+    let spawn_opts = crate::SpawnOptions::with_bin(daemon.paths.home.join("missing-fleetd"))
+        .timeout(Duration::from_secs(2));
+    let spawn_err = conn.connect_or_spawn(&spawn_opts).await.unwrap_err();
+    assert!(
+        matches!(spawn_err, ClientError::ServerIdentity(_)),
+        "expected ServerIdentity from connect_or_spawn, got {spawn_err:?}"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn connect_or_spawn_accepts_locked_daemon_published_during_exit_grace() {
+    let daemon = FakeDaemon::start_private();
+    std::fs::remove_file(&daemon.paths.discovery).unwrap();
+
+    let stderr_file = daemon.paths.run_dir.join("fleetd.stderr");
+    let lock_path = daemon.paths.run_dir.join("fleetd.lock");
+    let disc_path = daemon.paths.discovery.clone();
+    let pipe_path = daemon.pipe.0.clone();
+    let opts = crate::SpawnOptions::with_bin(std::env::current_exe().unwrap())
+        .timeout(Duration::from_secs(5));
+    let conn = daemon.connector();
+
+    let (res, (_lock, _fake)) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(3), conn.connect_or_spawn(&opts)),
+        async {
+            // Wait until the launched test binary writes stderr and exits while fleetd.lock is free.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !stderr_file.exists()
+                || std::fs::metadata(&stderr_file).map_or(0, |m| m.len()) == 0
+            {
+                assert!(tokio::time::Instant::now() < deadline, "launch did not run");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let lock = fleet_core::win_ipc_acl::open_private_file(&lock_path, true).unwrap();
+            lock.try_lock().unwrap();
+            std::fs::write(&disc_path, mk_disc(std::process::id(), pipe_path)).unwrap();
+            let fake = daemon.accept().await;
+            (lock, fake)
+        }
+    );
+
+    let client = res.expect("connect_or_spawn timed out").unwrap();
+    assert_eq!(client.daemon().pid, std::process::id());
 }

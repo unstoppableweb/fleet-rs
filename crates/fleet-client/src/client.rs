@@ -156,13 +156,13 @@ impl Connector {
         let Some(discovery) = paths.read_discovery_until(deadline).await? else {
             return Err(ClientError::NotRunning(paths.socket.clone()));
         };
-        let token = self.resolve_token(paths.read_token_until(deadline).await)?;
         if discovery.pid == 0 {
             return Err(ClientError::ServerIdentity(format!(
                 "{}: invalid discovery daemon pid 0",
                 discovery.socket.display()
             )));
         }
+        let token = self.resolve_token(paths.read_token_until(deadline).await)?;
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let (stream, server_pid, server_handle) =
             connect_named_pipe(&discovery.socket, remaining, Some(discovery.pid)).await?;

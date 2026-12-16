@@ -377,7 +377,11 @@ fn check_spawned_server_pid(
     if *other_daemon_holds_lock {
         return Ok(SpawnedPidCheck::Accept);
     }
-    if exited.is_none() && paths.daemon_is_locked()? {
+    if paths.daemon_is_locked()? {
+        if exited.is_some() {
+            *other_daemon_holds_lock = true;
+            return Ok(SpawnedPidCheck::Accept);
+        }
         return Ok(SpawnedPidCheck::WaitingForChildExit);
     }
     Err(ClientError::ServerIdentity(format!(
@@ -856,6 +860,62 @@ mod tests {
             SpawnedPidCheck::Accept
         );
         assert!(el.is_some() && ll);
+        drop(lock);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn check_spawned_server_pid_rechecks_live_lock_after_child_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().join("home"));
+        fleet_core::win_ipc_acl::ensure_private_dir(&paths.home).unwrap();
+        fleet_core::win_ipc_acl::ensure_private_dir(&paths.run_dir).unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let mut child = {
+            use std::os::windows::process::CommandExt as _;
+            Some(
+                Command::new(&exe)
+                    .arg("--help")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(0x0800_0000)
+                    .spawn()
+                    .unwrap(),
+            )
+        };
+        let child_pid = child.as_ref().unwrap().id();
+        let _ = child.as_mut().unwrap().wait();
+
+        // Poll exit while fleetd.lock is free.
+        let (mut exited, mut other_holds_lock) = (None, false);
+        poll_child_exit(
+            &paths,
+            child.as_mut().unwrap(),
+            &mut exited,
+            &mut other_holds_lock,
+        )
+        .unwrap();
+        assert!(exited.is_some() && !other_holds_lock);
+
+        // Another same-user daemon acquires fleetd.lock afterward.
+        let lock =
+            fleet_core::win_ipc_acl::open_private_file(&paths.run_dir.join("fleetd.lock"), true)
+                .unwrap();
+        lock.try_lock().unwrap();
+        assert_eq!(
+            check_spawned_server_pid(
+                &paths,
+                child_pid.wrapping_add(4),
+                &mut child,
+                &mut exited,
+                &mut other_holds_lock,
+            )
+            .unwrap(),
+            SpawnedPidCheck::Accept
+        );
+        assert!(other_holds_lock);
         drop(lock);
     }
 }
