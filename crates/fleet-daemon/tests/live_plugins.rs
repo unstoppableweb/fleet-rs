@@ -143,6 +143,7 @@ async fn start(
             &RequestCtx::internal(),
             CreateSession {
                 labels: fleet_core::session_labels::SessionLabels::default(),
+                select: None,
                 speed: None,
                 mcp_servers: Some(Vec::new()),
                 harness,

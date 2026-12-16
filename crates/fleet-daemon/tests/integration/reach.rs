@@ -85,6 +85,7 @@ impl Rig {
     fn request(&self, mode: PermissionMode) -> CreateSession {
         CreateSession {
             labels: fleet_core::session_labels::SessionLabels::default(),
+            select: None,
             harness: HarnessRef {
                 kind: HarnessKind::Fake,
                 agent: None,
@@ -1167,6 +1168,7 @@ mod request_contracts {
     ) -> CreateSession {
         CreateSession {
             labels: fleet_core::session_labels::SessionLabels::default(),
+            select: None,
             harness: HarnessRef {
                 kind: HarnessKind::Fake,
                 agent: None,
@@ -2513,6 +2515,7 @@ done
                     &RequestCtx::internal(),
                     CreateSession {
                         labels: fleet_core::session_labels::SessionLabels::default(),
+                        select: None,
                         harness: HarnessRef {
                             kind: HarnessKind::Codex,
                             agent: None,
@@ -2858,6 +2861,7 @@ done
                         &RequestCtx::internal(),
                         CreateSession {
                             labels: fleet_core::session_labels::SessionLabels::default(),
+                            select: None,
                             harness: HarnessRef {
                                 kind: HarnessKind::Codex,
                                 agent: None,
@@ -2943,6 +2947,7 @@ done
                         &RequestCtx::internal(),
                         CreateSession {
                             labels: fleet_core::session_labels::SessionLabels::default(),
+                            select: None,
                             harness: HarnessRef {
                                 kind: HarnessKind::Codex,
                                 agent: None,

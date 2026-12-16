@@ -293,6 +293,8 @@ pub struct CreateSession {
     /// `Unsupported`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<CompactString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub select: Option<Box<fleet_core::capabilities::SelectChoice>>,
     /// Inference speed; absent = normal. Requires `session.speed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<fleet_core::SessionSpeed>,

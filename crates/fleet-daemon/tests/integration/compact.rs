@@ -77,6 +77,7 @@ pub(super) async fn codex_fixture_session(kernel: &Kernel, root: &std::path::Pat
             &RequestCtx::internal(),
             CreateSession {
                 labels: fleet_core::session_labels::SessionLabels::default(),
+                select: None,
                 harness: HarnessRef {
                     kind: HarnessKind::Codex,
                     agent: None,
@@ -1493,6 +1494,7 @@ impl Rig {
     fn request(&self, agent: Option<&str>) -> CreateSession {
         CreateSession {
             labels: fleet_core::session_labels::SessionLabels::default(),
+            select: None,
             harness: HarnessRef {
                 kind: HarnessKind::Fake,
                 agent: agent.map(Into::into),

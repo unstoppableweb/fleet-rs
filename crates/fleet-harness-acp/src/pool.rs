@@ -942,6 +942,26 @@ mod tests {
     async fn the_spawn_step_event_is_logged_outside_the_placement_lock() {
         use tracing_subscriber::{Layer as _, layer::SubscriberExt as _};
 
+        const CHILD: &str = "FLEET_ACP_SPAWN_STEP_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "pool::tests::the_spawn_step_event_is_logged_outside_the_placement_lock",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .await
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         let pool = test_pool(Supervisor::new());
         let unlocked = Arc::new(Mutex::new(Vec::new()));
         let writer = {
@@ -957,7 +977,8 @@ mod tests {
             .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
                 meta.name() == "acp_open_step"
             }));
-        let _trace = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+        tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer))
+            .unwrap();
         let dir = tempfile::tempdir().unwrap();
         for (command, ok) in [("true".into(), true), (dir.path().join("absent"), false)] {
             let agent = Arc::new(AcpAgentConfig::new("synthetic", command));
@@ -968,12 +989,12 @@ mod tests {
             ))
             .await;
             assert_eq!(result.is_ok(), ok);
+            assert_eq!(
+                std::mem::take(&mut *unlocked.lock()),
+                [true],
+                "each spawn event runs outside the placement lock"
+            );
         }
-        assert_eq!(
-            *unlocked.lock(),
-            [true, true],
-            "each spawn event runs outside the placement lock"
-        );
         pool.shutdown().await;
     }
 

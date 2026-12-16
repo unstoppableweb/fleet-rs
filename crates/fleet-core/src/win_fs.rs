@@ -263,12 +263,67 @@ fn validate_opened_identity(id: FileIdentity, kind: ChildKind) -> io::Result<Sta
     }
 }
 
-/// Deletes an open handle after an error, preserving `err.kind()` and reporting cleanup errors.
+/// Error payload holding a primary `io::Error` and an optional secondary `io::Error`.
+#[derive(Debug)]
+pub struct ChainedError {
+    message: String,
+    primary: io::Error,
+    cleanup: Option<io::Error>,
+}
+
+impl ChainedError {
+    /// Wraps `primary` and an optional `cleanup` error in an `io::Error` with `kind` and `message`.
+    #[must_use]
+    pub fn into_io_error(
+        kind: ErrorKind,
+        message: String,
+        primary: io::Error,
+        cleanup: Option<io::Error>,
+    ) -> io::Error {
+        io::Error::new(
+            kind,
+            Self {
+                message,
+                primary,
+                cleanup,
+            },
+        )
+    }
+
+    /// Returns the primary `io::Error`.
+    #[must_use]
+    pub const fn primary(&self) -> &io::Error {
+        &self.primary
+    }
+
+    /// Returns the secondary or cleanup `io::Error`, if present.
+    #[must_use]
+    pub const fn cleanup(&self) -> Option<&io::Error> {
+        self.cleanup.as_ref()
+    }
+}
+
+impl std::fmt::Display for ChainedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ChainedError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.primary)
+    }
+}
+
+/// Deletes an open handle after an error, retaining `err` and any cleanup error.
 #[must_use]
 pub fn delete_handle_on_error(file: &File, err: io::Error) -> io::Error {
     match delete_handle(file) {
         Ok(()) => err,
-        Err(e) => io::Error::new(err.kind(), format!("{err} (rollback delete failed: {e})")),
+        Err(e) => {
+            let msg = format!("{err} (rollback delete failed: {e})");
+            ChainedError::into_io_error(err.kind(), msg, err, Some(e))
+        }
     }
 }
 
@@ -2059,9 +2114,19 @@ pub(crate) mod tests {
         nad(try_raw("keep.txt", r | DELETE, oe).unwrap_err());
         assert_eq!(std::fs::read(&kp).unwrap(), b"stay");
         let rok = open_file_walk_no_follow(&kp, r, s).unwrap();
-        let rbe = delete_handle_on_error(&rok, err_k(ErrorKind::PermissionDenied, "verify"));
+        let rbe = delete_handle_on_error(&rok, io::Error::from_raw_os_error(112));
         assert!(rbe.to_string().contains("rollback delete failed"));
-        assert_eq!(rbe.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(rbe.kind(), io::Error::from_raw_os_error(112).kind());
+        let src_os = std::error::Error::source(&rbe)
+            .and_then(|e| e.downcast_ref::<io::Error>())
+            .and_then(io::Error::raw_os_error);
+        let chained = rbe
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<ChainedError>())
+            .unwrap();
+        assert_eq!(src_os, Some(112));
+        assert_eq!(chained.primary().raw_os_error(), Some(112));
+        assert_eq!(chained.cleanup().and_then(io::Error::raw_os_error), Some(5));
         drop(rok);
         let vw: Vec<u16> = os(&format!(r"\\?\{}\trail.", root.path().display()))
             .encode_wide()

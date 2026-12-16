@@ -155,6 +155,8 @@ pub enum ClientError {
         "this daemon cannot limit a force to the tasks you name; restart fleetd after upgrading"
     )]
     NamedForceUnsupported,
+    #[error("This daemon cannot set an ACP select option. Upgrade and restart fleetd.")]
+    SelectUnsupported,
     /// The daemon answered with a response variant the method never returns.
     #[error("unexpected response to `{method}`: {got}")]
     UnexpectedResponse {
@@ -292,15 +294,21 @@ impl ClientError {
             Self::Rejected(reason) | Self::SessionCredentialOnlyRejected(reason) => {
                 *reason == GoodbyeReason::Unauthorized
             }
-            Self::Io { source, .. } => matches!(
-                source.kind(),
-                io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::ConnectionAborted
-                    | io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::UnexpectedEof
-                    | io::ErrorKind::NotFound
-                    | io::ErrorKind::ConnectionRefused
-            ),
+            Self::Io { source, .. } => {
+                #[cfg(windows)]
+                if source.raw_os_error() == Some(32) {
+                    return true;
+                }
+                matches!(
+                    source.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::NotFound
+                        | io::ErrorKind::ConnectionRefused
+                )
+            }
             _ => false,
         }
     }

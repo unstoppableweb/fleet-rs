@@ -2790,6 +2790,12 @@ async fn a_failed_turn_is_visible_after_the_fact_in_transcript_sessions_and_wait
     let env = Env::new();
     let cwd = tempfile::tempdir().unwrap();
     let mcp = Mcp::connect(env.options()).await;
+    let args = json!({"cwd":cwd.path(),"harness":"fake","prompt":"hi","select":{"id":"other","value":"tiny"}});
+    let out = mcp.call("fleet_session_create", args).await;
+    assert_eq!(out.text, "invalid arguments: Use select without a prompt.");
+    assert!(out.is_error);
+    let all = mcp.call("fleet_sessions", json!({})).await.ok();
+    assert_eq!(all["items"], json!([]));
     let created = mcp
         .call(
             "fleet_session_create",

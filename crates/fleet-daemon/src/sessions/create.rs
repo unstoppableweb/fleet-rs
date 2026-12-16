@@ -666,6 +666,7 @@ impl Env {
             cwd,
             mut model,
             reasoning_effort,
+            select,
             speed,
             permission_mode,
             mut endpoint,
@@ -774,6 +775,15 @@ impl Env {
                                    speed| {
             let endpoint = endpoint::prepare(self, endpoint, no_endpoint, harness, model).await?;
             let endpoint_id = endpoint.as_ref().map(crate::endpoints::Prepared::id);
+            if let Some(choice) = &select
+                && (harness.kind != HarnessKind::Acp
+                    || driver.confirms_settings(harness.agent.as_deref())
+                    || !choice.offered_by(
+                        &driver.select_options_for_route(harness.agent.as_deref(), endpoint_id),
+                    ))
+            {
+                return Err(ServiceError::invalid(endpoint::NO_SELECT).not_sent());
+            }
             if let Some(effort) = effort {
                 let caps = driver.capabilities_for_route(harness.agent.as_deref(), endpoint_id);
                 let supports_effort = caps.reasoning_effort || confirm_startup_effort;
@@ -1115,6 +1125,7 @@ impl Env {
                 harness,
                 model,
                 reasoning_effort,
+                select: select.clone(),
                 speed: speed.unwrap_or_default(),
                 permission_mode: permission_mode.unwrap_or(PermissionMode::Ask),
                 endpoint: endpoint_id,

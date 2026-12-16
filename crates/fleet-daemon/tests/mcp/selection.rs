@@ -227,6 +227,7 @@ impl Rig {
     ) -> CreateSession {
         CreateSession {
             labels: fleet_core::session_labels::SessionLabels::default(),
+            select: None,
             speed: None,
             mcp_servers: mcp_servers.map(|names| names.into_iter().map(Into::into).collect()),
             harness: HarnessRef {

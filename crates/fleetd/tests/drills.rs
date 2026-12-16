@@ -163,6 +163,7 @@ fn fake_session(
 ) -> CreateSession {
     CreateSession {
         labels: fleet_core::session_labels::SessionLabels::default(),
+        select: None,
         speed: None,
         harness: HarnessRef {
             kind: HarnessKind::Fake,

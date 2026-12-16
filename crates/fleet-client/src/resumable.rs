@@ -227,6 +227,7 @@ pub(crate) fn is_fatal(error: &ClientError) -> bool {
         ClientError::VersionMismatch { .. }
         | ClientError::Unsupported { .. }
         | ClientError::NamedForceUnsupported
+        | ClientError::SelectUnsupported
         | ClientError::ServerIdentity(_)
         | ClientError::Spawn(SpawnError::NotFound { .. } | SpawnError::Launch { .. }) => true,
         ClientError::Rejected(reason) | ClientError::SessionCredentialOnlyRejected(reason) => {

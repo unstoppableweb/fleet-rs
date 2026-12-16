@@ -3117,8 +3117,25 @@ that harness is gone or at its usage limit and costs no model call.
       them there. An entry goes only when its leader is provably gone or
       replaced, so the record is bounded by the terminals still open. An
       unparsable line is kept. A record that exists but cannot be read is
-      left alone, and until it can be read again no peer outside fleetd's
-      tree passes for the person (logged as an error).
+      left alone and limits outside authority. A Unix daemon that shares a
+      session adds an unknown-leader line when the start time is unavailable.
+      If the record is unreadable, it writes `run/shared-session.unknown`.
+      An unknown state makes every caller that would qualify as Outside
+      Uncertain. Recovery steps are for the person. Run
+      `fleet --home <home> daemon status` for the selected home. It
+      shows the daemon PID and does not start fleetd. On Unix, send
+      `kill -TERM <pid>` once to that PID and wait until `ps -p <pid>`
+      shows no process. Confirm that no daemon is running or starting.
+      Do not run commands that start fleetd during repair. Keep valid
+      entries. Fleetd writes `unknown leader` to keep the restriction
+      across starts. Change or remove that line, drop a malformed entry,
+      or remove either file only after you confirm that no process from
+      an earlier shared session is running.
+      A shared daemon stops startup when the record write fails.
+      Before you start an older fleetd, copy the `unknown leader` line
+      from the marker into the record if the marker exists. Keep the
+      existing entries. An older fleetd keeps lines it cannot parse and
+      treats the record as damaged. This keeps the restriction in effect.
     - **Outside:** the walk reached init, the peer's session leader is alive,
       and the peer's start time did not change during the walk.
     - **Uncertain:** anything else. A failed lookup, a peer that exited, a
@@ -3171,7 +3188,10 @@ that harness is gone or at its usage limit and costs no model call.
       what the daemon takes this connection for;
     - `shared_sessions {leads_own_session, recorded, unknown}`: whether fleetd
       leads its own Unix session, how many terminal sessions it keeps
-      unverified, and whether that record is damaged.
+      unverified, and whether the shared-session state is unknown.
+      `unknown` is true if the record is unreadable or damaged, if it
+      contains an `unknown leader` line, or if the marker exists.
+      It is also true if fleetd cannot check for the marker.
 
     `fleet status` prints both, so the person can see why they would be
     refused before anything is. The harness process is bound to its session
@@ -4108,18 +4128,56 @@ that harness is gone or at its usage limit and costs no model call.
   callers verify any pre-existing child before trusting it. New private
   directories keep a metadata-only handle open across the handoff to the
   shared reopen and recheck `StableFileId` by parent and name. Atomic file
-  publication uses `StagedPrivateFile`: it verifies strict private `dir` and
-  `dst`, creates an async `SHARE_NONE` handle, holds an `RWH` oplock across
-  the `O:{sid}D:P(A;;FR;;;OW)` DACL transition, renames into `dst`, and
-  restores `O:{sid}D:P(A;;FA;;;{sid})`. Private moves
+  publication uses `StagedPrivateFile`. Creation verifies strict private
+  `dir`, opens an async `SHARE_NONE` handle, and holds an `RWH` oplock across
+  the `O:{sid}D:P(A;;FR;;;OW)` DACL transition. Publication verifies the
+  staged file and strict private `dst`, flushes unsynced data, probes and
+  pins any replacement target, then rechecks the staged file, `dst`, and
+  replacement target identity before setting `O:{sid}D:P(A;;FA;;;{sid})`
+  under an `RWH` oplock while holding `SHARE_NONE`, re-verifying the staged
+  handle, dropping the target handle, and renaming into `dst`. Flushing runs
+  before the target probe.
+  Starting when `O:{sid}D:P(A;;FA;;;{sid})` is set (for attribute-only opens
+  that do not break an oplock) and between oplock release and rename, only the
+  same user or a principal with backup/restore or take-ownership privilege can
+  open the owner-only staged file for `WRITE_DAC`, `WRITE_OWNER`,
+  `FILE_WRITE_EA`, or `FILE_WRITE_ATTRIBUTES`, matching their published-file
+  access with no access to other principals. NTFS has no
+  handle-bound replace-by-name call and a delete-blocking target hold rejects
+  a replacing rename; between `StableFileId` recheck and replacing rename in
+  `dst`, only the same user or a privileged principal can swap the target,
+  matching their access on `dst`. On an oplock reap timeout or wait error, one
+  `OplockState` stays allocated; pending kernel I/O can still write to its
+  `OVERLAPPED` buffer on later completion. The private create and publish
+  helpers reject caller names starting with `.fleet-stage-` or `.fleet-move-`
+  case-insensitively, and private moves reject those prefixes on destination
+  names. Private moves
   (`move_private_dir_into`, `move_private_file_into`) verify strict private
   `src_parent` and `dst`, verify `src` owner before locking `src` with
-  `O:{sid}D:P(A;;FR;;;OW)` (using async `SHARE_NONE` and an `RWH` oplock for
-  files, `SHARE_NO_DELETE` for directories), verify staging and destination
-  handles, and on post-stage failure rename `src` back first and restore the
-  owner-only DACL only after rename-back succeeds. No daemon code calls
-  `StagedPrivateFile` or the private move helpers: the daemon private writer
-  and the token write do not use them.
+  `O:{sid}D:P(A;;FR;;;OW)` (async `SHARE_NONE` + `RWH` oplock for files,
+  `SHARE_NO_DELETE` for dirs), verify staging and `dst` handles and re-verify
+  `dst` after publish rename, and on post-stage failure verify `src_parent`,
+  rename `src` back under its original name, re-verify `src_parent`, and
+  restore the original DACL. Before staging, a private move queries the source
+  leaf name for rollback via `FileNormalizedNameInfo` and falls back to
+  `FileNameInfo` on Win32 errors `1` (`ERROR_INVALID_FUNCTION`), `50`
+  (`ERROR_NOT_SUPPORTED`), or `87` (`ERROR_INVALID_PARAMETER`) on filesystem or
+  filter drivers (such as SMB or non-NTFS volumes) that do not implement
+  `FileNormalizedNameInfo`; `FileNameInfo` may return a non-normalized
+  spelling, including an 8.3 alias; `handle_leaf_name` checks single-component
+  syntax (non-empty, not `.` or `..`, and no NUL, `/`, or `:`), and rollback
+  renames `src` handle-relative to `src_parent`. On incomplete move rollback,
+  the entry stays at `.fleet-move-*`, the destination name, or its original
+  name with the owner-read descriptor; the error reports the leaf name and
+  `StableFileId` when available, or `id=unavailable` when identity lookup fails
+  or has not run.
+  Callers reopen without following links and verify again after a move. On
+  Windows, `server/files.rs` and `secrets/vault.rs` write through
+  `StagedPrivateFile`; `server.rs` (`InstanceLock::acquire`) sweeps `run_dir`
+  `.fleet-stage-*` and `.fleet-move-*` leftovers after lock acquisition, and
+  `secrets/vault.rs` (`sweep_startup_leftovers`) sweeps vault leftovers under
+  an owned `InstanceLock` for the same data root. Private move helpers remain
+  unwired for the attachments follow-up.
 
 ## 5. Persistence (`fleet-store`)
 
@@ -7480,6 +7538,9 @@ restart, ordered idle-neighbor updates, all three staging caps at cutover,
 and one-session process isolation. Check visible recovery guidance, binding
 repair and that dispatch-block repair cannot clear the native fence.
 
+**Custom ACP agents.** An agent with `permission_modes = ["full_access"]` opens, and retries a cold close, only in Full Access.
+Other modes are refused before launch. The agent must advertise steering to use `fleet session steer`.
+
 **ri preset (`ri`).** Setting `[ri].binary` registers the built-in ri
 preset unless a custom agent already uses the `ri` ID. When an ACP request
 omits the agent, Fleet uses `[acp].default_agent`. If `[acp].default_agent`
@@ -7855,6 +7916,20 @@ A process-free daemon config test checks that omitting `telemetry` adds
   below).
   The preset enables both prompt switches above. Each active session uses
   its own process. An idle process can be reused when its route is clear.
+- **Extra ACP select option.** All three create requests accept one optional
+  `select: {id, value}`. Old clients omit it. Old daemons ignore it. The client
+  refuses the entire request if it includes `select` and the daemon does not
+  advertise `session.select`. The daemon requires an exact match in the agent
+  and endpoint catalog. An unknown or empty catalog does not permit a choice.
+  Fleet refuses the choice if the agent requires a model guard.
+  Fleet stores the request in the session row. A fork does not copy the extra
+  select choice. A handoff clears it.
+  A select open admits peer work before Fleet sets the permission mode.
+  At creation, Fleet checks the offer again after it sets the permission
+  mode, primary model and effort. Then it sets the extra option.
+  The set reply must show that ID once, as a select with the requested
+  current value. Otherwise the open fails. Fleet does not set the option
+  on resume or load. After resume, Fleet cannot promise the value.
 - **Resume and model guard (phase 03).** A resume or load resets `agy` to
   its default model and effort (`gemini-4-neon`, `high`). The preset sets
   `AcpAgentConfig::require_model` on both the native and CLIProxyAPI-routed
@@ -8223,8 +8298,12 @@ Changing the global default does not migrate existing sessions. CLI:
 `fleet endpoint list|add|rm|test`, `fleet session new --endpoint <profile>`,
 `fleet session route <id>`, and `fleet proxy` for the connection.
 
-An ACP preset can require a compatible account-proxy profile or named default at launch.
-Fleet refuses native opt-out, endpoint edits on these presets and handoffs to them.
+For `[[acp.custom]]`, `required_account_proxy` accepts only `api = "anthropic"`. The explicit
+profile or `default_profile` must use the gateway and an account proxy.
+`base_url_env` and `bearer_env` name distinct, nonreserved variables outside
+literal `env`. Only the child environment gets the route URL and bearer.
+Fleet refuses native opt-out and all endpoint edits. It refuses handoffs to these
+agents at queue time and on saved handoffs, without launching the target.
 
 **Switching an existing session's authentication.** `UpdateSessionEndpoint`
 (`session.endpoint` feature) takes an explicit profile id or `null` for native
@@ -11967,8 +12046,9 @@ assignment, the suspended child stays suspended and runs no user code.
 Windows does not recover named jobs after a supervisor restart. Daemon IPC
 uses local named pipes with owner-only protected DACLs, mutual `TokenUser`
 SID checks, file-based startup and instance locks, and fail-closed caller
-classification. Windows `FileVault`, attachment storage, git worktrees,
-harness adapters, and the GUI follow in later changes.
+classification. Windows `FileVault` and daemon runtime file writes use
+`StagedPrivateFile` and handle-relative no-reparse checks; attachment storage,
+git worktrees, harness adapters, and the GUI follow in later changes.
 
 **Secure storage needs an OS keychain** (owner decision, 2026-11-10).
 - The vault's key-encryption key lives in the macOS login Keychain or the
