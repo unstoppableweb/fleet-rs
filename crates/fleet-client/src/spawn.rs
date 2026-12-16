@@ -306,17 +306,18 @@ fn launch(bin: &Path, paths: &Paths, args: &[OsString], detach: bool) -> Result<
         .stdout(Stdio::null())
         .stderr(stderr);
     cmd.creation_flags(flags).spawn().map_err(|source| {
-        let source = if detach && source.raw_os_error() == Some(5) && current_process_in_job() {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "detached launch with CREATE_BREAKAWAY_FROM_JOB failed \
-                     (the current job object may forbid breakaway): {source}"
+        if detach && source.raw_os_error() == Some(5) && current_process_in_job() {
+            return SpawnError::Launch {
+                bin: PathBuf::from(FLEETD_BIN_NAME),
+                source: io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "detached launch with CREATE_BREAKAWAY_FROM_JOB failed \
+                         (the current job object may forbid breakaway): {source}"
+                    ),
                 ),
-            )
-        } else {
-            source
-        };
+            };
+        }
         SpawnError::Launch {
             bin: bin.to_owned(),
             source,
@@ -636,6 +637,37 @@ mod tests {
             )
             .unwrap();
 
+            // Configured homes with `.` and `..` segments acquire the spawn lock cleanly.
+            let dotted = Paths::new(dir.path().join(".").join("sub").join("..").join("dot-home"));
+            drop(
+                SpawnLock::try_acquire(&dotted)
+                    .unwrap()
+                    .expect("dotted home lock"),
+            );
+
+            // Parallel first-time spawn lock acquisition produces one holder and zero errors.
+            let parallel_paths = std::sync::Arc::new(Paths::new(dir.path().join("parallel-home")));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let mut workers = Vec::new();
+            for _ in 0..8 {
+                let p = std::sync::Arc::clone(&parallel_paths);
+                let b = std::sync::Arc::clone(&barrier);
+                workers.push(std::thread::spawn(move || {
+                    b.wait();
+                    let held = SpawnLock::try_acquire(&p).unwrap();
+                    let got = held.is_some();
+                    b.wait();
+                    drop(held);
+                    got
+                }));
+            }
+            let acquired = workers
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .filter(|&got| got)
+                .count();
+            assert_eq!(acquired, 1);
+
             // A home with an untrusted write ACE is refused without creating run_dir or lock.
             let bad = Paths::new(dir.path().join("unsafe-home"));
             let sid = fleet_core::win_ipc_acl::current_user_sid_string().unwrap();
@@ -795,8 +827,22 @@ mod tests {
                 let mut hold = [0u8; 1];
                 let _ = io::stdin().read(&mut hold);
             }
-            Err(SpawnError::Launch { source, .. }) => {
+            Err(err @ SpawnError::Launch { .. }) => {
                 assert_eq!(expect, "deny");
+                let rendered = err.to_string();
+                let bin_dir = bin.parent().unwrap().to_string_lossy();
+                assert!(
+                    !rendered.contains(bin_dir.as_ref()),
+                    "breakaway error included binary path: {rendered}"
+                );
+                let SpawnError::Launch {
+                    bin: err_bin,
+                    source,
+                } = err
+                else {
+                    unreachable!();
+                };
+                assert_eq!(err_bin, Path::new(FLEETD_BIN_NAME));
                 assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
                 assert!(
                     source.to_string().contains("breakaway"),
