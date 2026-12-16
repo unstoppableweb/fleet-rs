@@ -98,10 +98,12 @@ impl Ctx {
                 Err(ClientError::NotRunning(_)) => return Ok(None),
                 #[cfg(windows)]
                 Err(ClientError::Io { source, .. })
-                    if source.kind() == std::io::ErrorKind::ConnectionAborted
+                    if (source.kind() == std::io::ErrorKind::ConnectionAborted
+                        || source.raw_os_error() == Some(32))
                         && tokio::time::Instant::now() < dl =>
                 {
-                    tokio::time::sleep(delay).await;
+                    let remaining = dl.saturating_duration_since(tokio::time::Instant::now());
+                    tokio::time::sleep(delay.min(remaining)).await;
                     delay = (delay * 2).min(std::time::Duration::from_millis(100));
                 }
                 Err(error) => return Err(error).context("could not connect to the fleet daemon"),

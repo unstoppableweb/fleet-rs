@@ -294,15 +294,21 @@ impl ClientError {
             Self::Rejected(reason) | Self::SessionCredentialOnlyRejected(reason) => {
                 *reason == GoodbyeReason::Unauthorized
             }
-            Self::Io { source, .. } => matches!(
-                source.kind(),
-                io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::ConnectionAborted
-                    | io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::UnexpectedEof
-                    | io::ErrorKind::NotFound
-                    | io::ErrorKind::ConnectionRefused
-            ),
+            Self::Io { source, .. } => {
+                #[cfg(windows)]
+                if source.raw_os_error() == Some(32) {
+                    return true;
+                }
+                matches!(
+                    source.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::NotFound
+                        | io::ErrorKind::ConnectionRefused
+                )
+            }
             _ => false,
         }
     }

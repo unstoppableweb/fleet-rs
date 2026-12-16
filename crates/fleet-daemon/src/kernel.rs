@@ -174,6 +174,8 @@ struct Seams {
     github: Option<Github>,
     clock: Arc<dyn crate::scheduled::Clock>,
     previous_children_gone: Option<bool>,
+    #[cfg(windows)]
+    vault_sweep_lock: Option<crate::server::VaultSweepGuard>,
     #[cfg(feature = "test-support")]
     worktree_wait_observer: Option<Arc<tokio::sync::Notify>>,
 }
@@ -541,8 +543,17 @@ impl Kernel {
         routing: RoutingConfig,
         sweep: Option<&fleet_proc::SweepReport>,
     ) -> ServiceResult<Arc<Self>> {
-        Self::open_with_startup_evidence(paths, config, drivers, supervisor, routing, (sweep, None))
-            .await
+        Self::open_with_startup_evidence(
+            paths,
+            config,
+            drivers,
+            supervisor,
+            routing,
+            (sweep, None),
+            #[cfg(windows)]
+            None,
+        )
+        .await
     }
 
     /// Open under the daemon instance fence after its read-only orphan sweep.
@@ -556,12 +567,14 @@ impl Kernel {
         supervisor: Supervisor,
         routing: RoutingConfig,
         sweep: &fleet_proc::SweepReport,
-        _instance: &crate::server::InstanceLock,
+        instance: &crate::server::InstanceLock,
     ) -> ServiceResult<Arc<Self>> {
         let gone = sweep
             .gone
             .iter()
             .map(|&(pid, start_time)| TransportProcess { pid, start_time });
+        #[cfg(not(windows))]
+        let _ = instance;
         Self::open_with_startup_evidence(
             paths,
             config,
@@ -569,6 +582,8 @@ impl Kernel {
             supervisor,
             routing,
             (Some(sweep), Some(gone.collect())),
+            #[cfg(windows)]
+            Some(instance.vault_sweep_guard()),
         )
         .await
     }
@@ -583,6 +598,7 @@ impl Kernel {
             Option<&fleet_proc::SweepReport>,
             Option<HashSet<TransportProcess>>,
         ),
+        #[cfg(windows)] vault_sweep_lock: Option<crate::server::VaultSweepGuard>,
     ) -> ServiceResult<Arc<Self>> {
         Self::open_inner(
             paths,
@@ -596,6 +612,8 @@ impl Kernel {
                 github: None,
                 clock: Arc::new(crate::scheduled::SystemClock),
                 previous_children_gone: sweep.map(|report| !report.may_be_alive()),
+                #[cfg(windows)]
+                vault_sweep_lock,
                 #[cfg(feature = "test-support")]
                 worktree_wait_observer: None,
             },
@@ -630,6 +648,8 @@ impl Kernel {
                 github: None,
                 clock: Arc::new(crate::scheduled::SystemClock),
                 previous_children_gone: None,
+                #[cfg(windows)]
+                vault_sweep_lock: None,
                 worktree_wait_observer: None,
             },
         )
@@ -663,6 +683,8 @@ impl Kernel {
                 clock: Arc::new(crate::scheduled::SystemClock),
                 worktree_wait_observer: Some(wait_entered),
                 previous_children_gone: None,
+                #[cfg(windows)]
+                vault_sweep_lock: None,
             },
         )
         .await
@@ -696,6 +718,8 @@ impl Kernel {
                 github: Some(Github::new(github_config, token_source)),
                 clock: Arc::new(crate::scheduled::SystemClock),
                 previous_children_gone: None,
+                #[cfg(windows)]
+                vault_sweep_lock: None,
                 worktree_wait_observer: None,
             },
         )
@@ -750,6 +774,8 @@ impl Kernel {
                 github: None,
                 clock,
                 previous_children_gone: None,
+                #[cfg(windows)]
+                vault_sweep_lock: None,
                 worktree_wait_observer: None,
             },
         )
@@ -783,6 +809,8 @@ impl Kernel {
             github,
             clock,
             previous_children_gone,
+            #[cfg(windows)]
+            vault_sweep_lock,
             #[cfg(feature = "test-support")]
             worktree_wait_observer,
         } = seams;
@@ -844,10 +872,17 @@ impl Kernel {
             .with_clock(Arc::clone(&clock)),
         );
         let vault_dir = paths.secrets.clone();
-        let vault = tokio::task::spawn_blocking(move || FileVault::open(vault_dir))
-            .await
-            .map_err(|_| ServiceError::internal("MCP vault open interrupted"))?
-            .map_err(|_| ServiceError::internal("MCP vault is unavailable or not private"))?;
+        let vault = tokio::task::spawn_blocking(move || {
+            let vault = FileVault::open(vault_dir)?;
+            #[cfg(windows)]
+            if let Some(guard) = vault_sweep_lock {
+                vault.sweep_with_guard(&guard)?;
+            }
+            Ok::<_, crate::secrets::SecretError>(vault)
+        })
+        .await
+        .map_err(|_| ServiceError::internal("MCP vault open interrupted"))?
+        .map_err(|_| ServiceError::internal("MCP vault is unavailable or not private"))?;
         // OAuth records are sealed with a key from the OS keychain, read on
         // first use (never at boot unless a stored sign-in exists).
         // After the open: the account is derived from the created, canonical path.

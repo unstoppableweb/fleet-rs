@@ -479,7 +479,46 @@ fn read_secret_file(
     first_line(&bytes, what)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn read_secret_file(
+    path: &std::path::Path,
+    what: &str,
+    vault_dir: &std::path::Path,
+) -> Result<Secret, SecretError> {
+    use fleet_core::win_fs as w;
+    use std::io::Read as _;
+
+    let unavailable = |why: String| SecretError::Unavailable(format!("{what}: {why}"));
+    let abs = std::path::absolute(path).map_err(|e| unavailable(io_kind(&e)))?;
+    let mut file =
+        w::open_file_walk_no_follow(&abs, w::FILE_GENERIC_READ | w::READ_CONTROL, w::SHARE_ALL)
+            .map_err(|e| unavailable(io_kind(&e)))?;
+    let id = w::file_identity(&file).map_err(|e| unavailable(io_kind(&e)))?;
+    if id.is_reparse_point() || id.is_dir() {
+        return Err(SecretError::Unavailable(format!("{what} is not a file")));
+    }
+    if id.size > MAX_SECRET_BYTES as u64 {
+        return Err(SecretError::Unavailable(format!("{what} is too large")));
+    }
+    let stable = id.stable_id().map_err(|e| unavailable(io_kind(&e)))?;
+    // Check vault file identity before returning any bytes (covers direct paths and hard links).
+    vault::refuse_opened(stable, vault_dir)?;
+    crate::win_fs::verify_private_handle(&file, false, false)
+        .map_err(|e| unavailable(io_kind(&e)))?;
+    if id.links != 1 {
+        return Err(SecretError::Unavailable(format!(
+            "{what} must not have multiple hard links"
+        )));
+    }
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(MAX_SECRET_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| unavailable(io_kind(&e)))?;
+    first_line(&bytes, what)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn read_secret_file(
     path: &std::path::Path,
     what: &str,
@@ -984,6 +1023,97 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
             let err = resolve(&path).await.unwrap_err().to_string();
             assert!(err.contains("chmod 600"), "{err}");
+        }
+    }
+
+    #[cfg(windows)]
+    mod win_files {
+        use std::io::Write as _;
+
+        use super::vault::{FileVault, Vault as _};
+        use super::*;
+
+        #[tokio::test]
+        async fn file_references_cannot_read_vault_entries_or_hard_links() {
+            let root = tempfile::tempdir().unwrap();
+            let vault_dir = root.path().join("secrets");
+            let v = FileVault::open(&vault_dir).unwrap();
+            v.put("mcp/srv/env/TOK", &Secret::new("vault-secret-val"))
+                .unwrap();
+            let entry_path = vault_dir.join(FileVault::filename("mcp/srv/env/TOK"));
+
+            let priv_dir = root.path().join("priv");
+            let pd_h = crate::win_fs::create_private_dir(&priv_dir).unwrap();
+            let good = priv_dir.join("good.txt");
+            let mut f =
+                crate::win_fs::create_private_file_new_in(&pd_h, std::ffi::OsStr::new("good.txt"))
+                    .unwrap();
+            f.write_all(b"plain-tok\n").unwrap();
+            drop(f);
+
+            let good_val = read_secret_file(&good, "the secret file", &vault_dir).unwrap();
+            assert_eq!(good_val.expose(), "plain-tok");
+
+            // Direct path to a vault entry is refused.
+            let direct_err =
+                read_secret_file(&entry_path, "the secret file", &vault_dir).unwrap_err();
+            assert!(
+                matches!(direct_err, SecretError::Invalid(ref m) if m.contains("secret vault")),
+                "{direct_err}"
+            );
+
+            // Hard link to a vault entry is also refused by StableFileId.
+            let hard = priv_dir.join("linked-vault.txt");
+            std::fs::hard_link(&entry_path, &hard).unwrap();
+            let link_err = read_secret_file(&hard, "the secret file", &vault_dir).unwrap_err();
+            assert!(
+                matches!(link_err, SecretError::Invalid(ref m) if m.contains("secret vault")),
+                "{link_err}"
+            );
+
+            // End-to-end `SecretStore::resolve` via `//?/<drive>:/...` keeps the drive letter.
+            let to_rooted = |p: &std::path::Path| -> String {
+                let s = p.to_str().expect("utf-8 path");
+                if let Some(rest) = s.strip_prefix(r"\\?\") {
+                    format!("//?/{}", rest.replace('\\', "/"))
+                } else if let Some(rest) = s.strip_prefix(r"\\") {
+                    format!("//{}", rest.replace('\\', "/"))
+                } else {
+                    format!("//?/{}", s.replace('\\', "/"))
+                }
+            };
+            let store = SecretStore::with_ttl(Duration::ZERO).with_vault_dir(vault_dir.clone());
+            let got = store
+                .resolve(&r(&format!("file:{}", to_rooted(&good))))
+                .await
+                .unwrap();
+            assert_eq!(got.expose(), "plain-tok");
+            let err = store
+                .resolve(&r(&format!("file:{}", to_rooted(&entry_path))))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, SecretError::Invalid(ref m) if m.contains("secret vault")),
+                "{err}"
+            );
+            let err = store
+                .resolve(&r(&format!("file:{}", to_rooted(&hard))))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, SecretError::Invalid(ref m) if m.contains("secret vault")),
+                "{err}"
+            );
+
+            // Hard-linked non-vault file is refused.
+            let good_link = priv_dir.join("good-link.txt");
+            std::fs::hard_link(&good, &good_link).unwrap();
+            assert!(read_secret_file(&good_link, "the secret file", &vault_dir).is_err());
+            std::fs::remove_file(&good_link).unwrap();
+
+            // Non-private file (Everyone readable) is refused.
+            vault::grant_everyone_for_test(&good, false).unwrap();
+            assert!(read_secret_file(&good, "the secret file", &vault_dir).is_err());
         }
     }
 
