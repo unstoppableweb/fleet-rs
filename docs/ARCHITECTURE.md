@@ -11292,12 +11292,25 @@ are person-only methods.
 Each change emits `catalog_changed{remote_control}` so clients can read the state again.
 There is no MCP tool for these methods.
 
-**Served channels and limits.** The host answers protocol version 1022 (O21).
-It advertises `controllerProfiles`, `pairingProof`, `hostedDelegation` and `pairRevoke`.
+**Served channels and limits.** The host answers protocol version 29, the web
+controller floor for UUID worktree identities. Raise this number only when the
+matching feature is served. A browser or hosted controller at a different
+version is served when the host has the features that its kind needs and the
+controller's minimum version is at or below both its own version and the host's.
+The host advertises `controllerProfiles`, `pairingProof`, `hostedDelegation` and `pairRevoke`.
 It serves `session.hello`, pairing and `pair.revoke`.
 The `remote-control:install-id` channel returns `{installId}`.
 Tier 0 serves `desktop:session-snapshot`, snapshot invalidation and the stale push.
-The snapshot lists projects and worktrees. Each worktree row has `setupPhase`:
+The snapshot lists projects and worktrees. The only worktree ID on output is
+the stored lowercase UUID: `localId` on the worktree and `worktreeLocalId` on
+its chat summaries. The slug is `displayName`; `label` is separate. The
+`worktreeLocalId` filter accepts UUIDs only in canonical lowercase form. It
+refuses uppercase spellings. It also accepts Fleet's
+`wt_` form as input. It never resolves a name. An unknown ID and an ID in
+another project give the same empty worktree and summary lists. A malformed
+ID gets `remote_channel_unavailable`.
+
+Each worktree row has `setupPhase`:
 `git-pending` while fleet creates the checkout, `running-teardown` while it
 removes it, and `idle` in every other state (Canopy's `PortalWorktreeSetupPhase`).
 The host reads fleet through `fleet-client` with a per-run proof in `Auth.remote`.

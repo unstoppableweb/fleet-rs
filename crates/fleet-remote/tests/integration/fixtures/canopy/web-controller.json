@@ -1,0 +1,5 @@
+{
+  "source": "Canopy remote-control session constants",
+  "REMOTE_PROTOCOL_VERSION": 34,
+  "WEB_CONTROLLER_MIN_PROTOCOL_VERSION": 29
+}

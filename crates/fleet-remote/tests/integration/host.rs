@@ -29,7 +29,9 @@ use fleet_relay::{
     },
     testing::{controller::Controller, stub_relay::StubRelay},
 };
-use fleet_remote::{Host, HostEnv, HostHandle, Lease, MintedToken, RelayTrust, RevokeFailed};
+use fleet_remote::{
+    HOST_PROTOCOL_VERSION, Host, HostEnv, HostHandle, Lease, MintedToken, RelayTrust, RevokeFailed,
+};
 use tokio::sync::{mpsc, watch};
 
 struct Env {
@@ -372,37 +374,30 @@ fn rpc_session(incoming: IncomingSession) -> (RpcHandle, mpsc::Receiver<Value>) 
         receiver,
     )
 }
-fn hello(version: u32) -> Value {
-    Value::object([
-        (
-            "version",
-            Value::object([
-                ("protocolVersion", Value::Number(f64::from(version))),
-                ("appVersion", Value::String("test".to_owned())),
-            ]),
-        ),
-        (
-            "controller",
-            Value::object([
-                ("kind", Value::String("browser".to_owned())),
-                ("minVersion", Value::Number(19.0)),
-            ]),
-        ),
-    ])
+fn canopy_version(key: &str) -> u32 {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/canopy/web-controller.json")).unwrap();
+    u32::try_from(fixture[key].as_u64().unwrap()).unwrap()
 }
-fn hello_kind(version: u32, kind: DeviceKind) -> Value {
-    let Value::Object(mut fields) = hello(version) else {
-        unreachable!()
-    };
-    fields.retain(|(key, _)| key != "controller");
-    fields.push((
-        "controller".to_owned(),
-        Value::object([
-            ("kind", Value::String(kind.as_str().to_owned())),
-            ("minVersion", Value::Number(19.0)),
-        ]),
-    ));
-    Value::Object(fields)
+
+fn web_version() -> u32 {
+    canopy_version("REMOTE_PROTOCOL_VERSION")
+}
+
+fn web_floor() -> u32 {
+    canopy_version("WEB_CONTROLLER_MIN_PROTOCOL_VERSION")
+}
+
+fn hello(version: u32, minimum: u32, kind: DeviceKind) -> Value {
+    serde_json::json!({
+        "version": {"protocolVersion": version, "appVersion": "test"},
+        "controller": {"kind": kind.as_str(), "minVersion": minimum}
+    })
+    .into()
+}
+
+fn web_hello(kind: DeviceKind) -> Value {
+    hello(web_version(), web_floor(), kind)
 }
 fn pair_params(proof: bool) -> Value {
     let mut values = vec![
@@ -447,13 +442,18 @@ async fn control(
     let answer = ask(
         &rpc,
         "session.hello",
-        hello_kind(version, controller.kind()),
+        hello(version, web_floor(), controller.kind()),
     )
     .await
     .expect("negotiate control session hello");
+    check_answer(&answer);
+    (rpc, events)
+}
+
+fn check_answer(answer: &Value) {
     assert_eq!(
         answer.get("version").unwrap().get("protocolVersion"),
-        Some(&Value::Number(1022.0))
+        Some(&Value::Number(f64::from(HOST_PROTOCOL_VERSION)))
     );
     for feature in [
         "controllerProfiles",
@@ -467,7 +467,6 @@ async fn control(
             "{feature}"
         );
     }
-    (rpc, events)
 }
 async fn finish(host: HostHandle, controller: Controller) {
     host.stop().await;
@@ -536,7 +535,7 @@ async fn proof_is_refused_without_asking_and_second_request_is_refused() {
         .await
         .expect("establish pairing session");
     let (rpc, _) = rpc_session(incoming);
-    ask(&rpc, "session.hello", hello(22))
+    ask(&rpc, "session.hello", hello(22, 19, DeviceKind::Browser))
         .await
         .expect("answer pairing session hello");
     let answer = ask(&rpc, "pair.request", pair_params(true))
@@ -662,7 +661,11 @@ async fn removal_after_authorization_is_rechecked_at_admission() {
         .await
         .expect("finish handshake before admission refusal");
     let (rpc, _) = rpc_session(incoming);
-    assert!(ask(&rpc, "session.hello", hello(1022)).await.is_err());
+    assert!(
+        ask(&rpc, "session.hello", web_hello(DeviceKind::Browser))
+            .await
+            .is_err()
+    );
     assert!(env.pin_reads.load(Ordering::SeqCst) >= 2);
     finish(host, controller).await;
 }
@@ -673,7 +676,7 @@ async fn matching_version_serves_tier0_and_refuses_other_channels() {
     let (env, host, controller) = setup().await;
     let _daemon = tier0::Daemon::start(&env, tier0::fixture());
     pair(&env, &controller).await;
-    let (rpc, _) = control(&env, &controller, 1022).await;
+    let (rpc, _) = control(&env, &controller, HOST_PROTOCOL_VERSION).await;
     // The snapshot is served, and only Tier 0 channels are.
     let shell = tier0::snapshot(&rpc, serde_json::json!({})).await;
     assert_eq!(shell["workspaces"].as_array().unwrap().len(), 1);
@@ -709,7 +712,7 @@ async fn matching_version_serves_tier0_and_refuses_other_channels() {
 async fn version_below_profile_floor_answers_hello_but_serves_nothing() {
     let (env, host, controller) = setup().await;
     pair(&env, &controller).await;
-    let (rpc, _) = control(&env, &controller, 18).await;
+    let (rpc, _) = control(&env, &controller, web_floor() - 1).await;
     for method in ["ipc.invoke", "pair.revoke", "unknown"] {
         error_code(
             ask(&rpc, method, channel("desktop:session-snapshot-invalidate")).await,
@@ -724,7 +727,7 @@ async fn version_below_profile_floor_answers_hello_but_serves_nothing() {
 async fn revoke_response_arrives_before_close() {
     let (env, host, controller) = setup().await;
     pair(&env, &controller).await;
-    let (rpc, _) = control(&env, &controller, 1022).await;
+    let (rpc, _) = control(&env, &controller, web_version()).await;
     assert_eq!(
         ask(&rpc, "pair.revoke", Value::object([] as [(&str, Value); 0]))
             .await
@@ -805,7 +808,7 @@ async fn a_duplicate_pairing_request_during_a_host_stop_keeps_the_original_reply
 async fn a_refusal_during_a_revoke_does_not_lose_the_revoke_reply() {
     let (env, host, controller) = setup().await;
     pair(&env, &controller).await;
-    let (rpc, _events) = control(&env, &controller, 1022).await;
+    let (rpc, _events) = control(&env, &controller, web_version()).await;
     env.revoke_hold.send_replace(true);
     let revoking = rpc.clone();
     let revoke = tokio::spawn(async move {
@@ -819,7 +822,7 @@ async fn a_refusal_during_a_revoke_does_not_lose_the_revoke_reply() {
     // The daemon has removed the pin and is still saving the removal.
     wait(|| env.pins.lock().unwrap().is_empty()).await;
     error_code(
-        ask(&rpc, "session.hello", hello(1022)).await,
+        ask(&rpc, "session.hello", web_hello(DeviceKind::Browser)).await,
         rpc::codes::CONTROLLER_REFUSED,
     );
     env.revoke_hold.send_replace(false);
@@ -842,7 +845,7 @@ async fn failed_revoke_keeps_device_refused() {
     let (env, host, controller) = setup().await;
     pair(&env, &controller).await;
     env.revoke_failed.store(true, Ordering::SeqCst);
-    let (rpc, _) = control(&env, &controller, 1022).await;
+    let (rpc, _) = control(&env, &controller, web_version()).await;
     error_code(
         ask(&rpc, "pair.revoke", Value::object([] as [(&str, Value); 0])).await,
         "remote_revoke_failed",
@@ -875,7 +878,7 @@ async fn lease_revocation_and_host_stop_send_ended_before_close() {
     ] {
         let (env, host, controller) = setup().await;
         pair(&env, &controller).await;
-        let (rpc, mut events) = control(&env, &controller, 1022).await;
+        let (rpc, mut events) = control(&env, &controller, web_version()).await;
         if let Some(reason) = reason {
             env.end.send_replace(Some(reason));
             tokio::time::timeout(Duration::from_secs(5), rpc.closed())
@@ -936,9 +939,10 @@ async fn delegated_control(
         .await
         .expect("delegated handshake");
     let (rpc, events) = rpc_session(incoming);
-    ask(&rpc, "session.hello", hello_kind(1022, child.kind()))
+    let answer = ask(&rpc, "session.hello", web_hello(child.kind()))
         .await
         .expect("delegated hello");
+    check_answer(&answer);
     (rpc, events)
 }
 
@@ -950,7 +954,7 @@ async fn hosted_code_pairing_pins_hosted_and_root_has_only_install_id() {
         env.pinned(root.device_id().as_str()).unwrap().kind,
         RemoteKind::Hosted
     );
-    let (rpc, _) = control(&env, &root, 1022).await;
+    let (rpc, _) = control(&env, &root, web_version()).await;
     assert_eq!(
         ask(&rpc, "ipc.invoke", channel("remote-control:install-id"))
             .await
@@ -1012,6 +1016,34 @@ async fn malformed_delegations_never_fall_back_to_a_pinned_controller() {
 }
 
 #[tokio::test]
+async fn v2_shaped_delegation_is_refused_as_malformed() {
+    let (env, host, root) = setup_kind(DeviceKind::Hosted).await;
+    pair(&env, &root).await;
+    let child = Controller::new(&env.stub, DeviceKind::Hosted)
+        .await
+        .unwrap();
+    let mut claim =
+        serde_json::to_value(root.delegate(*child.public_key(), now_ms() + 60_000)).unwrap();
+    claim["firstPartyClient"] = serde_json::json!("slack");
+    assert!(
+        matches!(
+            serde_json::from_value(claim.clone()),
+            Ok(fleet_relay::delegation::DelegationClaim::Invalid)
+        ),
+        "v2-shaped delegation must be malformed"
+    );
+    let result = child
+        .connect_raw_with_delegation(env.identity.device_id(), Purpose::Control, None, claim)
+        .await;
+    let error = result.expect_err("v2-shaped delegation must be refused");
+    assert_eq!(
+        error.abort_message(),
+        Some("This computer has not allowed that device.")
+    );
+    finish(host, root).await;
+}
+
+#[tokio::test]
 async fn delegated_admission_refuses_each_invalid_authority() {
     let (env, host, root) = setup_kind(DeviceKind::Hosted).await;
     pair(&env, &root).await;
@@ -1037,7 +1069,7 @@ async fn delegated_admission_refuses_each_invalid_authority() {
             root.delegate(*browser.public_key(), now + 60_000),
         ),
         (
-            "session key mismatch",
+            "session_key_mismatch",
             &child,
             Purpose::Control,
             root.delegate(*root.public_key(), now + 60_000),
@@ -1049,14 +1081,14 @@ async fn delegated_admission_refuses_each_invalid_authority() {
             root.delegate(*child.public_key(), now - 1),
         ),
         (
-            "too long",
+            "expiry_too_far",
             &child,
             Purpose::Control,
             root.delegate(*child.public_key(), now + 660_000),
         ),
-        ("signature", &child, Purpose::Control, bad_signature),
+        ("bad_signature", &child, Purpose::Control, bad_signature),
         (
-            "unknown root",
+            "root_not_trusted",
             &child,
             Purpose::Control,
             stranger.delegate(*child.public_key(), now + 60_000),
@@ -1128,7 +1160,7 @@ async fn delegated_admission_refuses_each_invalid_authority() {
         .unwrap();
     let (rpc, _) = rpc_session(incoming);
     assert!(
-        ask(&rpc, "session.hello", hello_kind(1022, DeviceKind::Hosted))
+        ask(&rpc, "session.hello", web_hello(DeviceKind::Hosted))
             .await
             .is_err()
     );
@@ -1177,7 +1209,7 @@ async fn removal_refuses_the_next_request_before_the_lease_end_notification() {
         let (rpc, mut events) = if delegated {
             delegated_control(&env, &root, &child, now_ms() + 60_000).await
         } else {
-            control(&env, &root, 1022).await
+            control(&env, &root, web_version()).await
         };
         // Keep both lease notifications pending while removing the root pin.
         env.pins.lock().unwrap().remove(root.device_id().as_str());
@@ -1208,7 +1240,7 @@ async fn an_ended_lease_refuses_the_next_request_before_its_notification() {
     ] {
         let (env, host, root) = setup_kind(DeviceKind::Hosted).await;
         pair(&env, &root).await;
-        let (rpc, mut events) = control(&env, &root, 1022).await;
+        let (rpc, mut events) = control(&env, &root, web_version()).await;
         env.quiet_end.send_replace(Some(end));
         error_code(
             ask(&rpc, "ipc.invoke", channel("remote-control:install-id")).await,
@@ -1250,10 +1282,12 @@ async fn pending_code_pairings_do_not_hold_the_answer_slots() {
     // Enough waiting requests to hold every answer slot if they took one.
     wait(|| env.pending.load(Ordering::SeqCst) >= 4).await;
     // A paired controller still gets its answers while the person decides.
-    let (rpc, _events) =
-        tokio::time::timeout(Duration::from_secs(5), control(&env, &controller, 1022))
-            .await
-            .expect("pending pairings blocked another controller's answers");
+    let (rpc, _events) = tokio::time::timeout(
+        Duration::from_secs(5),
+        control(&env, &controller, web_version()),
+    )
+    .await
+    .expect("pending pairings blocked another controller's answers");
     drop(rpc);
     env.outcome.send_replace(Some(PairingOutcome::Declined));
     for task in waiting {
@@ -1273,7 +1307,7 @@ async fn delegated_revoke_removes_root_and_ends_root_and_children() {
     let sibling = Controller::new(&env.stub, DeviceKind::Hosted)
         .await
         .unwrap();
-    let (root_rpc, mut root_events) = control(&env, &root, 1022).await;
+    let (root_rpc, mut root_events) = control(&env, &root, web_version()).await;
     let (sibling_rpc, mut sibling_events) =
         delegated_control(&env, &root, &sibling, now_ms() + 60_000).await;
     let (rpc, _) = delegated_control(&env, &root, &child, now_ms() + 60_000).await;
@@ -1315,6 +1349,34 @@ async fn delegated_revoke_removes_root_and_ends_root_and_children() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn production_version_29_negotiates_with_web_floor() {
+    assert_eq!(
+        HOST_PROTOCOL_VERSION,
+        web_floor(),
+        "host must answer at the pinned web floor"
+    );
+    for kind in [DeviceKind::Browser, DeviceKind::Hosted] {
+        let (env, host, controller) = setup_kind(kind).await;
+        let _daemon = tier0::Daemon::start(&env, tier0::fixture());
+        pair(&env, &controller).await;
+        let child = if kind == DeviceKind::Hosted {
+            Some(Controller::new(&env.stub, kind).await.unwrap())
+        } else {
+            None
+        };
+        let (rpc, _events) = if let Some(child) = &child {
+            delegated_control(&env, &controller, child, now_ms() + 60_000).await
+        } else {
+            control(&env, &controller, web_version()).await
+        };
+        let shell = tier0::snapshot(&rpc, serde_json::json!({})).await;
+        assert_eq!(shell["worktrees"].as_array().unwrap().len(), 1);
+        finish(host, controller).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn production_version_22_negotiates_with_all_security_features() {
     let (env, host, controller) = setup().await;
     let _daemon = tier0::Daemon::start(&env, tier0::fixture());
@@ -1328,20 +1390,10 @@ async fn production_version_22_negotiates_with_all_security_features() {
         .await
         .unwrap();
     let (rpc, _events) = rpc_session(incoming);
-    let answer = ask(&rpc, "session.hello", hello(22)).await.unwrap();
-    assert_eq!(
-        answer.get("version").unwrap().get("protocolVersion"),
-        Some(&Value::Number(1022.0))
-    );
-    let features = answer.get("features").unwrap();
-    for feature in [
-        "controllerProfiles",
-        "pairingProof",
-        "hostedDelegation",
-        "pairRevoke",
-    ] {
-        assert_eq!(features.get(feature), Some(&Value::Bool(true)), "{feature}");
-    }
+    let answer = ask(&rpc, "session.hello", hello(22, 19, DeviceKind::Browser))
+        .await
+        .unwrap();
+    check_answer(&answer);
     let shell = tier0::snapshot(&rpc, serde_json::json!({})).await;
     assert_eq!(shell["worktrees"].as_array().unwrap().len(), 1);
     // A controller floor above the host's version gets the hello, nothing more.
@@ -1354,22 +1406,7 @@ async fn production_version_22_negotiates_with_all_security_features() {
         .await
         .unwrap();
     let (rpc, _events) = rpc_session(incoming);
-    let floor = Value::object([
-        (
-            "version",
-            Value::object([
-                ("protocolVersion", Value::Number(22.0)),
-                ("appVersion", Value::String("test".to_owned())),
-            ]),
-        ),
-        (
-            "controller",
-            Value::object([
-                ("kind", Value::String("browser".to_owned())),
-                ("minVersion", Value::Number(1023.0)),
-            ]),
-        ),
-    ]);
+    let floor = hello(web_version(), web_floor() + 1, DeviceKind::Browser);
     assert!(ask(&rpc, "session.hello", floor).await.is_ok());
     for method in ["ipc.invoke", "pair.revoke"] {
         error_code(

@@ -1,4 +1,4 @@
-//! Canopy aa555b11's shell and hosted scope contracts, with fleet row facts.
+//! Canopy's shell and hosted scope contracts, with fleet row facts.
 
 use super::*;
 use fleet_client::{ConnectOptions, Connector, Discovery, Paths};
@@ -27,6 +27,9 @@ use tokio::{
 use tokio_util::codec::Framed;
 
 const TOKEN: &[u8] = b"tier-zero-fake-daemon-token";
+const FIRST_UUID: &str = "0192d3e4-5f67-7000-8000-000000000001";
+const SECOND_UUID: &str = "0192d3e4-5f67-7000-8000-000000000002";
+const FIRST_WT_FORM: &str = "wt_069d7p2vcto010000000000004";
 
 #[derive(Default)]
 pub(super) struct Data {
@@ -416,7 +419,7 @@ pub(super) fn fixture() -> Data {
     };
     let worktree = Worktree {
         pinned: false,
-        id: "wt_00000000000000000000000000".parse().unwrap(),
+        id: FIRST_WT_FORM.parse().unwrap(),
         project_id: project.id,
         slug: Slug::parse("task-test").unwrap(),
         branch: "main".into(),
@@ -516,7 +519,7 @@ fn chats() -> Data {
     project.id = id("prj", 1);
     project.name = "Other".into();
     let mut tree = data.trees[0].clone();
-    tree.worktree.id = id("wt", 1);
+    tree.worktree.id = WorktreeId::from_uuid(SECOND_UUID.parse().unwrap());
     tree.worktree.project_id = project.id;
     data.projects.push(project);
     data.trees.push(tree);
@@ -660,7 +663,7 @@ async fn chat_summary_goldens_cover_every_scope() {
     let (env, host, controller) = setup().await;
     let daemon = Daemon::start(&env, chats());
     pair(&env, &controller).await;
-    let (rpc, _) = control(&env, &controller, 1022).await;
+    let (rpc, _) = control(&env, &controller, web_version()).await;
     let golden: Vec<serde_json::Value> =
         serde_json::from_str(include_str!("fixtures/tier0-summaries.json")).unwrap();
     let all = json!({"includeChatSummaries": true});
@@ -673,9 +676,9 @@ async fn chat_summary_goldens_cover_every_scope() {
     };
     let (p0, w0, p1, w1) = (
         "prj_00000000000000000000000000",
-        "wt_00000000000000000000000000",
+        FIRST_UUID,
         "prj_00000000000000000000000010",
-        "wt_00000000000000000000000010",
+        SECOND_UUID,
     );
     // The first read waits for the view; the detail reads land after it.
     let settled = tokio::time::timeout(Duration::from_secs(10), async {
@@ -752,7 +755,7 @@ async fn a_read_woken_by_a_stale_push_sees_the_change() {
     let daemon = Daemon::start(&env, data);
     pair(&env, &controller).await;
     let (rpc, mut events) = browser(&env, &controller).await;
-    let args = json!({"includeChatSummaries": true, "worktreeLocalId": tree.id.to_string()});
+    let args = json!({"includeChatSummaries": true, "worktreeLocalId": tree.id.as_uuid()});
     snapshot(&rpc, args.clone()).await;
     stale(&mut events).await;
     let mut woken = async || {
@@ -840,8 +843,8 @@ async fn a_question_key_is_listed_only_while_its_question_is_open() {
         .insert(row.id, vec![ask_question(1, "Old prompt?")]);
     let daemon = Daemon::start(&env, data);
     pair(&env, &controller).await;
-    let (rpc, _events) = control(&env, &controller, 1022).await;
-    let args = json!({"includeChatSummaries": true, "worktreeLocalId": tree.id.to_string()});
+    let (rpc, _events) = control(&env, &controller, web_version()).await;
+    let args = json!({"includeChatSummaries": true, "worktreeLocalId": tree.id.as_uuid()});
     let first = Some(id("req", 1));
     let second = id("req", 2);
     let summary = poll(&rpc, &args, Some(second), |summary| {
@@ -934,7 +937,7 @@ async fn many_turn_starts_keep_the_read_limits() {
     data.sessions.clone_from(&rows);
     let daemon = Daemon::start(&env, data);
     pair(&env, &controller).await;
-    let (rpc, _events) = control(&env, &controller, 1022).await;
+    let (rpc, _events) = control(&env, &controller, web_version()).await;
     let all = json!({"includeChatSummaries": true});
     snapshot(&rpc, all.clone()).await;
     // Held reads fill every place before the first one answers.
@@ -1050,7 +1053,7 @@ async fn a_long_title_is_cut_to_60_whole_characters() {
     finish(host, controller).await;
 }
 
-pub(super) async fn snapshot(rpc: &RpcHandle, args: serde_json::Value) -> serde_json::Value {
+async fn request_snapshot(rpc: &RpcHandle, args: serde_json::Value) -> Result<Value, RpcError> {
     ask(
         rpc,
         "ipc.invoke",
@@ -1060,8 +1063,126 @@ pub(super) async fn snapshot(rpc: &RpcHandle, args: serde_json::Value) -> serde_
         ]),
     )
     .await
-    .unwrap()
-    .to_json()
+}
+
+pub(super) async fn snapshot(rpc: &RpcHandle, args: serde_json::Value) -> serde_json::Value {
+    request_snapshot(rpc, args).await.unwrap().to_json()
+}
+
+async fn scoped(data: Data, worktree: &str) -> Result<Value, RpcError> {
+    let (env, host, controller) = setup().await;
+    let workspace = data.projects[0].id;
+    let _daemon = Daemon::start(&env, data);
+    pair(&env, &controller).await;
+    let (rpc, _events) = browser(&env, &controller).await;
+    let result = request_snapshot(
+        &rpc,
+        json!({"includeChatSummaries": true, "workspaceLocalId": workspace, "worktreeLocalId": worktree}),
+    )
+    .await;
+    finish(host, controller).await;
+    result
+}
+
+#[tokio::test]
+async fn uuid_scope_returns_the_stored_identity_and_separate_name_and_label() {
+    let (mut data, _) = one_chat();
+    data.trees[0].worktree.label = fleet_core::WorktreeLabel::parse("My title").unwrap();
+    let shell = scoped(data, FIRST_UUID)
+        .await
+        .expect("UUID input")
+        .to_json();
+    let row = &shell["worktrees"][0];
+    assert_eq!(row["localId"], FIRST_UUID, "shell UUID");
+    assert_eq!(row["displayName"], "task-test", "slug as displayName");
+    assert_eq!(row["label"], "My title");
+    assert_eq!(
+        shell["chatSummaries"][0]["worktreeLocalId"], FIRST_UUID,
+        "summary UUID"
+    );
+}
+
+#[tokio::test]
+async fn wt_form_input_selects_the_same_uuid() {
+    let wt_form = scoped(chats(), FIRST_WT_FORM)
+        .await
+        .expect("wt_ input")
+        .to_json();
+    assert_eq!(wt_form["worktrees"].as_array().unwrap().len(), 1);
+    assert_eq!(wt_form["worktrees"][0]["localId"], FIRST_UUID);
+    assert_eq!(wt_form["chatSummaries"].as_array().unwrap().len(), 3);
+    for summary in wt_form["chatSummaries"].as_array().unwrap() {
+        assert_eq!(summary["worktreeLocalId"], FIRST_UUID);
+    }
+}
+
+#[tokio::test]
+async fn unknown_uuid_matches_nothing() {
+    let shell = scoped(one_chat().0, SECOND_UUID).await.unwrap().to_json();
+    assert_eq!(shell["worktrees"], json!([]), "unknown UUID rows");
+    assert_eq!(shell["chatSummaries"], json!([]), "unknown UUID summaries");
+}
+
+#[tokio::test]
+async fn another_projects_uuid_matches_nothing() {
+    let shell = scoped(chats(), SECOND_UUID).await.unwrap().to_json();
+    assert_eq!(shell["worktrees"], json!([]), "other project rows");
+    assert_eq!(shell["chatSummaries"], json!([]), "other project summaries");
+}
+
+#[tokio::test]
+async fn unknown_and_other_project_replies_are_identical() {
+    let mut data = chats();
+    data.trees.pop();
+    let missing = scoped(data, SECOND_UUID).await.unwrap();
+    let elsewhere = scoped(chats(), SECOND_UUID).await.unwrap();
+    assert_eq!(missing.to_json()["worktrees"], json!([]));
+    assert_eq!(missing.to_json()["chatSummaries"], json!([]));
+    assert_eq!(
+        fleet_relay::codec::write(&missing).unwrap(),
+        fleet_relay::codec::write(&elsewhere).unwrap(),
+        "worktree existence must not change the reply"
+    );
+}
+
+#[tokio::test]
+async fn malformed_worktree_ids_and_names_are_refused() {
+    for invalid in [
+        "",
+        "wt_bad",
+        "task-test",
+        "main",
+        "0192d3e45f6770008000000000000001",
+        "0192d3e4-5f67-0000-8000-000000000001",
+        "0192d3e4-5f67-7000-0000-000000000001",
+    ] {
+        error_code(
+            scoped(fixture(), invalid).await,
+            rpc::codes::CHANNEL_UNAVAILABLE,
+        );
+    }
+}
+
+#[tokio::test]
+async fn uppercase_worktree_uuid_is_refused() {
+    error_code(
+        scoped(fixture(), &FIRST_UUID.to_uppercase()).await,
+        rpc::codes::CHANNEL_UNAVAILABLE,
+    );
+}
+
+#[tokio::test]
+async fn worktree_prefix_never_leaves_the_host() {
+    let shell = scoped(one_chat().0, FIRST_WT_FORM).await.unwrap().to_json();
+    assert_eq!(shell["worktrees"].as_array().unwrap().len(), 1);
+    assert_eq!(shell["chatSummaries"].as_array().unwrap().len(), 1);
+    for output in [
+        include_str!("fixtures/tier0-shell.json"),
+        include_str!("fixtures/tier0-summaries.json"),
+        &shell.to_string(),
+    ] {
+        assert!(!output.contains("wt_"), "wt_ worktree ID in output");
+    }
 }
 
 struct Pushes(mpsc::Sender<(String, Value)>);
@@ -1104,7 +1225,7 @@ async fn browser(
         .await
         .unwrap();
     let (rpc, events) = capture(incoming);
-    ask(&rpc, "session.hello", hello_kind(1022, controller.kind()))
+    ask(&rpc, "session.hello", web_hello(controller.kind()))
         .await
         .unwrap();
     (rpc, events)
@@ -1141,7 +1262,7 @@ async fn golden_for_kind(kind: DeviceKind) {
     let (rpc, _) = if let Some(child) = &child {
         delegated_control(&env, &controller, child, now_ms() + 60_000).await
     } else {
-        control(&env, &controller, 1022).await
+        control(&env, &controller, web_version()).await
     };
     let golden: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/tier0-shell.json")).unwrap();
@@ -1149,9 +1270,9 @@ async fn golden_for_kind(kind: DeviceKind) {
         json!({}),
         json!({"includeChatSummaries": true}),
         json!({"workspaceLocalId": "prj_00000000000000000000000000"}),
-        json!({"worktreeLocalId": "wt_00000000000000000000000000"}),
+        json!({"worktreeLocalId": FIRST_UUID}),
         json!({"standaloneChatLocalId": "unused-chat"}),
-        json!({"includeChatSummaries": true, "workspaceLocalId": "prj_00000000000000000000000000", "worktreeLocalId": "wt_00000000000000000000000000"}),
+        json!({"includeChatSummaries": true, "workspaceLocalId": "prj_00000000000000000000000000", "worktreeLocalId": FIRST_UUID}),
     ] {
         assert_eq!(snapshot(&rpc, args.clone()).await, golden, "args: {args}");
     }
@@ -1211,7 +1332,7 @@ async fn pages_every_row_reconciles_removal_during_loading_and_reloads() {
     data.during_load = vec![EventBody::ProjectRemoved { id: removed }];
     let daemon = Daemon::start(&env, data);
     pair(&env, &controller).await;
-    let (rpc, _) = control(&env, &controller, 1022).await;
+    let (rpc, _) = control(&env, &controller, web_version()).await;
     let shell = snapshot(&rpc, json!({})).await;
     assert_eq!(shell["workspaces"].as_array().unwrap().len(), 501);
     assert_eq!(shell["worktrees"].as_array().unwrap().len(), 501);
@@ -1574,26 +1695,18 @@ async fn only_eligible_sessions_open_the_mirror_and_receive_pushes() {
         .await
         .unwrap();
     let (pair_rpc, mut pair_events) = capture(pairing);
-    ask(
-        &pair_rpc,
-        "session.hello",
-        hello_kind(1022, DeviceKind::Hosted),
-    )
-    .await
-    .unwrap();
+    ask(&pair_rpc, "session.hello", web_hello(DeviceKind::Hosted))
+        .await
+        .unwrap();
     pair(&env, &root).await;
     let raw = root
         .connect_raw(env.identity.device_id(), Purpose::Control, None)
         .await
         .unwrap();
     let (root_rpc, mut root_events) = capture(raw);
-    ask(
-        &root_rpc,
-        "session.hello",
-        hello_kind(1022, DeviceKind::Hosted),
-    )
-    .await
-    .unwrap();
+    ask(&root_rpc, "session.hello", web_hello(DeviceKind::Hosted))
+        .await
+        .unwrap();
     error_code(
         ask(&root_rpc, "ipc.invoke", channel("desktop:session-snapshot")).await,
         rpc::codes::CHANNEL_UNAVAILABLE,
@@ -1622,7 +1735,7 @@ async fn only_eligible_sessions_open_the_mirror_and_receive_pushes() {
     ask(
         &browser_rpc,
         "session.hello",
-        hello_kind(1022, DeviceKind::Browser),
+        web_hello(DeviceKind::Browser),
     )
     .await
     .unwrap();
@@ -1700,7 +1813,7 @@ async fn scale_snapshot_and_outbound_budget() {
     let daemon = Daemon::start(&env, data);
     pair(&env, &controller).await;
     // Keep the event receivers: the host ends each session at stop.
-    let (rpc, events) = control(&env, &controller, 1022).await;
+    let (rpc, events) = control(&env, &controller, web_version()).await;
     let mut receivers = vec![events];
     let all = json!({"includeChatSummaries": true});
     let started = std::time::Instant::now();
@@ -1720,7 +1833,7 @@ async fn scale_snapshot_and_outbound_budget() {
             .await
             .unwrap();
         pair(&env, &other).await;
-        let (session, events) = control(&env, &other, 1022).await;
+        let (session, events) = control(&env, &other, web_version()).await;
         sessions.push(session);
         receivers.push(events);
         controllers.push(other);
@@ -1933,7 +2046,7 @@ async fn diff_pr_and_visible_session_activity_survive_incremental_updates() {
 async fn an_unready_mirror_answers_unavailable_within_five_seconds() {
     let (env, host, controller) = setup().await;
     pair(&env, &controller).await;
-    let (rpc, _) = control(&env, &controller, 1022).await;
+    let (rpc, _) = control(&env, &controller, web_version()).await;
     let result = rpc
         .request(
             "ipc.invoke",
@@ -1960,13 +2073,13 @@ async fn an_invalidate_flood_neither_starves_readers_nor_floods_the_daemon() {
     let (env, host, flooder) = setup().await;
     let daemon = Daemon::start(&env, big());
     pair(&env, &flooder).await;
-    let (flood_rpc, _) = control(&env, &flooder, 1022).await;
+    let (flood_rpc, _) = control(&env, &flooder, web_version()).await;
     snapshot(&flood_rpc, json!({})).await;
     let reader = Controller::new(&env.stub, DeviceKind::Browser)
         .await
         .unwrap();
     pair(&env, &reader).await;
-    let (rpc, _) = control(&env, &reader, 1022).await;
+    let (rpc, _) = control(&env, &reader, web_version()).await;
     snapshot(&rpc, json!({})).await;
     let before = daemon.loads.load(Ordering::SeqCst);
     let flood_for = Duration::from_secs(3);
@@ -2028,7 +2141,7 @@ async fn a_snapshot_flood_gets_answers_or_queue_full_and_keeps_its_session() {
     let (env, host, controller) = setup().await;
     let _daemon = Daemon::start(&env, big());
     pair(&env, &controller).await;
-    let (rpc, _) = control(&env, &controller, 1022).await;
+    let (rpc, _) = control(&env, &controller, web_version()).await;
     let golden = snapshot(&rpc, json!({})).await;
     // One cached answer alone on this machine: the median of three reads.
     let mut alone = Vec::new();
@@ -2043,7 +2156,7 @@ async fn a_snapshot_flood_gets_answers_or_queue_full_and_keeps_its_session() {
         .await
         .unwrap();
     pair(&env, &watcher).await;
-    let (watcher_rpc, _) = control(&env, &watcher, 1022).await;
+    let (watcher_rpc, _) = control(&env, &watcher, web_version()).await;
     // More concurrent requests than the RPC peer serves at once (64).
     let mut flood = JoinSet::new();
     for _ in 0..96 {

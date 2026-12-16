@@ -1,4 +1,4 @@
-//! Tier 0 is a strict subset of both Canopy controller profiles (aa555b11).
+//! Tier 0 is a strict subset of both Canopy controller profiles.
 
 use fleet_core::{ProjectId, WorktreeId};
 use fleet_relay::{
@@ -75,6 +75,23 @@ impl<T: PartialEq> Filter<T> {
     }
 }
 
+// Unknown and other-project IDs get the same empty result.
+fn worktree_id(id: &str) -> Result<WorktreeId, RemoteError> {
+    // The wt_ form is accepted as input only.
+    if id.starts_with("wt_") {
+        return id.parse().map_err(|_| unavailable());
+    }
+    let tree = WorktreeId::from_uuid(id.parse().map_err(|_| unavailable())?);
+    let uuid = tree.as_uuid();
+    if uuid.hyphenated().encode_lower(&mut [0; 36]) != id
+        || !matches!(uuid.get_version_num(), 1..=8)
+        || !matches!(id.as_bytes()[19], b'8' | b'9' | b'a' | b'b')
+    {
+        return Err(unavailable());
+    }
+    Ok(tree)
+}
+
 /// A snapshot request's scope, also the key of its shared answer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Scope {
@@ -101,7 +118,9 @@ impl Scope {
         for (key, value) in fields {
             match (key.as_str(), value) {
                 ("workspaceLocalId", Value::String(id)) => scope.workspace = Filter::parse(id),
-                ("worktreeLocalId", Value::String(id)) => scope.worktree = Filter::parse(id),
+                ("worktreeLocalId", Value::String(id)) => {
+                    scope.worktree = Filter::Only(worktree_id(id)?);
+                }
                 ("includeChatSummaries", Value::Bool(summaries)) => scope.summaries = *summaries,
                 ("standaloneChatLocalId", Value::String(_)) => standalone = true,
                 (
