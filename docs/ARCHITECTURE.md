@@ -7549,6 +7549,9 @@ repair and that dispatch-block repair cannot clear the native fence.
 
 **Custom ACP agents.** An agent with `permission_modes = ["full_access"]` opens, and retries a cold close, only in Full Access.
 Other modes are refused before launch. The agent must advertise steering to use `fleet session steer`.
+Set `require_model = true` in `[[acp.custom]]` to check the model for each
+prompt. The key defaults to false. Fleet refuses the prompt if the setter
+fails or the agent reports a different model.
 
 **ri preset (`ri`).** Setting `[ri].binary` registers the built-in ri
 preset unless a custom agent already uses the `ri` ID. When an ACP request
@@ -8142,9 +8145,9 @@ A process-free daemon config test checks that omitting `telemetry` adds
     `session` and a `candidate` with the exact saved pair and revision.
     A refused send has no started-turn payload. Both skills describe the
     fields and when to retry.
-  Every other ACP agent (`require_model` false, the default) gets its model
-  and effort at open and a warning when they do not take, as before. A
-  session that names none keeps the agent's default.
+  An unguarded ACP agent gets its model and effort at open. Fleet warns if
+  a setting fails to apply. A session that names neither keeps the agent's
+  defaults.
   `session/load` of an unknown id succeeds with an empty session, so a
   restored session is first looked up in `session/list` (no `cwd` filter,
   `nextCursor` followed up to 64 pages; past that it is restored unchecked

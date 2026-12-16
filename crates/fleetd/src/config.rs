@@ -418,6 +418,8 @@ pub(crate) struct CustomAgent {
     #[serde(default)]
     pub(crate) display_name: Option<String>,
     permission_modes: Option<Vec<PermissionMode>>,
+    #[serde(default)]
+    require_model: bool,
     required_account_proxy: Option<RequiredAccountProxy>,
 }
 
@@ -842,6 +844,7 @@ fn build_acp(
         if let Some(modes) = &custom.permission_modes {
             agent.permission_modes.clone_from(modes);
         }
+        agent.require_model = custom.require_model;
         if let Some(proxy) = &custom.required_account_proxy {
             agent.required_account_proxy = Some((proxy.api, proxy.default_profile.clone()));
             agent = agent.endpoint_mapping(proxy.mapping());
@@ -1087,6 +1090,27 @@ mod tests {
 
     fn parse(text: &str) -> anyhow::Result<FileConfig> {
         FileConfig::parse(text, Path::new("test.toml"))
+    }
+
+    #[test]
+    fn custom_agent_uses_configured_model_guard() {
+        let home = tempfile::tempdir().unwrap();
+        let custom = "[acp]\nagents = []\n[[acp.custom]]\nid = 'custom'\ncommand = 'bridge'\n";
+        for (setting, required) in [
+            ("require_model = true", true),
+            ("require_model = false", false),
+            ("", false),
+        ] {
+            let cfg = parse(&format!("{custom}{setting}")).expect("custom model guard parses");
+            let driver = build_acp(&cfg, home.path(), &Supervisor::new())
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                driver.confirms_settings(Some("custom")),
+                required,
+                "{setting}"
+            );
+        }
     }
 
     const CUSTOM: &str = "[[account_proxy]]\nname='cpa'\nurl='http://127.0.0.1:1'\n\
