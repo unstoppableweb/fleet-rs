@@ -1432,7 +1432,7 @@ async fn person_only_methods_refuse_agents_and_unverified_callers_but_not_the_pe
                 &client,
                 method,
                 authority(&body),
-                fleet_daemon::policy::AgentGrants::default(),
+                &fleet_daemon::policy::AgentGrants::default(),
             )
             .is_ok(),
             "{method} refused the person"
@@ -1464,7 +1464,10 @@ async fn agent_mcp_sign_in_grant_admits_only_local_agents_to_the_sign_in_methods
     let d = start_configured(
         ServerOptions::default(),
         DaemonConfig {
-            agent_grants: AgentGrants { mcp_sign_in: true },
+            agent_grants: AgentGrants {
+                mcp_sign_in: true,
+                ..AgentGrants::default()
+            },
             ..DaemonConfig::default()
         },
     )
@@ -1732,6 +1735,7 @@ async fn subscription_filters_are_capped_and_order_independent() {
 fn create_request(cwd: &Path, agent: &str, prompt: Option<&str>) -> RequestBody {
     RequestBody::CreateSession(fleet_protocol::request::CreateSession {
         labels: fleet_core::session_labels::SessionLabels::default(),
+        select: None,
         speed: None,
         mcp_servers: None,
         harness: fleet_core::model::HarnessRef {
@@ -2103,6 +2107,7 @@ async fn focused_responses_are_negotiated_per_client() {
             &fleet_daemon::ctx::RequestCtx::internal(),
             fleet_protocol::request::CreateSession {
                 labels: fleet_core::session_labels::SessionLabels::default(),
+                select: None,
                 speed: None,
                 mcp_servers: None,
                 harness: HarnessRef::new(HarnessKind::Fake),
@@ -2203,6 +2208,7 @@ async fn harness_transitions_are_negotiated_per_client() {
             &fleet_daemon::ctx::RequestCtx::internal(),
             fleet_protocol::request::CreateSession {
                 labels: fleet_core::session_labels::SessionLabels::default(),
+                select: None,
                 speed: None,
                 mcp_servers: None,
                 harness: HarnessRef::new(HarnessKind::Fake),
@@ -2336,6 +2342,7 @@ async fn turn_end_rows_are_downgraded_for_a_client_without_the_feature() {
             &fleet_daemon::ctx::RequestCtx::internal(),
             CreateSession {
                 labels: fleet_core::session_labels::SessionLabels::default(),
+                select: None,
                 speed: None,
                 mcp_servers: None,
                 harness: HarnessRef::new(HarnessKind::Fake),

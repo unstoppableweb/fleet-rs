@@ -28,6 +28,7 @@ use super::index::{Live, Slot};
 use crate::endpoints::{Prepared, is_antigravity};
 use crate::error::{ServiceError, ServiceResult};
 
+pub(super) const NO_SELECT: &str = "This route does not offer the requested select choice.";
 const ROUTE_OPEN_PERMITS: u32 = 65_536;
 pub(super) const REQUIRED_PROXY_UNSUPPORTED: &str = "not supported for this agent yet";
 

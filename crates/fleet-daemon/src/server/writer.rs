@@ -11,9 +11,9 @@
 //! - Every socket write is bounded by a timeout: a peer that stops reading is
 //!   disconnected instead of pinning a queue and a task forever.
 
-use std::io;
 use std::sync::Arc;
 use std::time::Duration;
+use std::{future::poll_fn, io, pin::Pin};
 
 use bytes::BytesMut;
 use fleet_protocol::{
@@ -21,10 +21,11 @@ use fleet_protocol::{
     Response, ServerMessage, SnapshotReason, SubscriptionId, encode_message_into,
 };
 use serde::Serialize;
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncWrite as _, AsyncWriteExt as _};
 use tokio::sync::{mpsc, watch};
 
 use super::StreamWriteHalf;
+use crate::{ctx::Caller, error::ServiceError, sessions::SessionManager};
 
 /// Most messages encoded into the buffer before it is written out.
 const BATCH_MESSAGES: usize = 64;
@@ -35,17 +36,35 @@ const INITIAL_BUF: usize = 16 * 1024;
 /// A buffer that grew past this (one huge message) is replaced after use.
 const MAX_RETAINED_BUF: usize = 1024 * 1024;
 
+#[cfg(all(test, unix))]
+type WriteProbe = Box<dyn FnMut(&mut std::task::Context<'_>) -> std::task::Poll<()>>;
+
+#[cfg(all(test, unix))]
+tokio::task_local! {
+    pub(super) static RUN_TOOL_POLL: std::cell::RefCell<WriteProbe>;
+}
+
 /// A message queued for a connection's writer.
 #[derive(Debug)]
 pub(super) enum Outbound {
     /// Anything that is not a durable event (responses, deltas, goodbye).
     Message(Box<ServerMessage>),
+    RunTool(Box<RunToolReply>),
     /// A durable event, serialized from the shared body without cloning it.
     Event {
         sub: SubscriptionId,
         cursor: Cursor,
         body: Arc<EventBody>,
     },
+}
+
+#[derive(Debug)]
+pub(super) struct RunToolReply {
+    pub(super) list: Option<crate::kernel::McpListGuard>,
+    pub(super) reply: Response,
+    pub(super) caller: Caller,
+    pub(super) generation: Option<u64>,
+    pub(super) sessions: Arc<SessionManager>,
 }
 
 impl Outbound {
@@ -150,6 +169,7 @@ impl AccountOutput {
                     }
                 }
             }
+            Outbound::RunTool(_) => {}
         }
         msg
     }
@@ -169,6 +189,7 @@ pub(super) enum CloseMode {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 enum ServerMessageRef<'a> {
     Event(EventRef<'a>),
+    Response(&'a Response),
 }
 
 /// Borrowed mirror of `EventEnvelope`.
@@ -180,8 +201,10 @@ struct EventRef<'a> {
 }
 
 fn encode(buf: &mut BytesMut, codec: Codec, msg: &Outbound) -> Result<(), CodecError> {
+    use ServerMessageRef::Response as Reply;
     match msg {
         Outbound::Message(m) => encode_message_into(buf, codec, m.as_ref(), MAX_FRAME_LEN),
+        Outbound::RunTool(r) => encode_message_into(buf, codec, &Reply(&r.reply), MAX_FRAME_LEN),
         Outbound::Event { sub, cursor, body } => encode_message_into(
             buf,
             codec,
@@ -203,12 +226,12 @@ fn encode_or_substitute(buf: &mut BytesMut, codec: Codec, msg: &Outbound) {
     };
     let too_large = matches!(error, CodecError::Frame(FrameError::TooLarge { .. }));
     tracing::warn!(%error, too_large, "dropping unencodable outbound message");
+    let error = ProtoError::internal("response could not be encoded (too large)");
+    let oversize_reply = |id| Outbound::response(Response::err(id, error.clone()));
     let substitute = match msg {
+        Outbound::RunTool(reply) => Some(oversize_reply(reply.reply.id)),
         Outbound::Message(m) => match m.as_ref() {
-            ServerMessage::Response(r) => Some(Outbound::response(Response::err(
-                r.id,
-                ProtoError::internal("response could not be encoded (too large)"),
-            ))),
+            ServerMessage::Response(r) => Some(oversize_reply(r.id)),
             // Deltas are lossy by contract; anything else is not data-bearing.
             _ => None,
         },
@@ -228,22 +251,90 @@ fn encode_or_substitute(buf: &mut BytesMut, codec: Codec, msg: &Outbound) {
     }
 }
 
-async fn flush(sock: &mut StreamWriteHalf, buf: &mut BytesMut, limit: Duration) -> io::Result<()> {
+async fn flush(
+    sock: &mut StreamWriteHalf,
+    buf: &mut BytesMut,
+    limit: Duration,
+    check: Option<(&RunToolReply, Codec)>,
+) -> io::Result<()> {
     if buf.is_empty() {
         return Ok(());
     }
-    tokio::time::timeout(limit, sock.write_all(buf))
-        .await
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "peer is not reading (write timeout)",
-            )
-        })??;
+    let write = async {
+        let mut count = 0;
+        if let Some((reply, codec)) = check {
+            let mut refused = false;
+            let mut stop = reply.list.as_ref().map(|list| Box::pin(list.stopped()));
+            // The socket may wait before it accepts the first byte.
+            count = poll_fn(|cx| {
+                let wake = stop.as_mut().map(|wait| wait.as_mut().poll(cx));
+                let mut write = |bytes: &[u8]| {
+                    #[cfg(all(test, unix))]
+                    std::task::ready!(
+                        RUN_TOOL_POLL
+                            .try_with(|probe| probe.borrow_mut()(cx))
+                            .unwrap_or(std::task::Poll::Ready(()))
+                    );
+                    Pin::new(&mut *sock).poll_write(cx, bytes)
+                };
+                if !refused {
+                    let result = match (&reply.list, wake) {
+                        (_, Some(std::task::Poll::Ready(error))) => Err(error),
+                        (Some(list), _) => {
+                            list.release(&reply.sessions, &reply.caller, reply.generation, || {
+                                write(buf)
+                            })
+                        }
+                        (None, _) => reply
+                            .sessions
+                            .with_tool_caller(&reply.caller, reply.generation, |_| write(buf))
+                            .ok_or_else(ServiceError::run_tool_unauthorized),
+                    };
+                    let error = match result {
+                        Ok(result) => return result,
+                        Err(error) => Response::err(reply.reply.id, error.into()),
+                    };
+                    refused = true;
+                    stop = None;
+                    buf.clear();
+                    encode_or_substitute(buf, codec, &Outbound::response(error));
+                }
+                write(buf)
+            })
+            .await?;
+            if count == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+        }
+        sock.write_all(&buf[count..]).await
+    };
+    tokio::time::timeout(limit, write).await.map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "peer is not reading (write timeout)",
+        )
+    })??;
     buf.clear();
     if buf.capacity() > MAX_RETAINED_BUF {
         *buf = BytesMut::with_capacity(INITIAL_BUF);
     }
+    Ok(())
+}
+
+async fn append(
+    sock: &mut StreamWriteHalf,
+    buf: &mut BytesMut,
+    limit: Duration,
+    codec: Codec,
+    accounts: &AccountOutput,
+    msg: Outbound,
+) -> io::Result<()> {
+    if let Outbound::RunTool(reply) = &msg {
+        flush(sock, buf, limit, None).await?;
+        encode_or_substitute(buf, codec, &msg);
+        return flush(sock, buf, limit, Some((reply, codec))).await;
+    }
+    encode_or_substitute(buf, codec, &accounts.project(msg));
     Ok(())
 }
 
@@ -258,7 +349,7 @@ pub(super) async fn write_message(
     let mut buf = BytesMut::with_capacity(512);
     encode_message_into(&mut buf, codec, msg, MAX_FRAME_LEN)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    flush(sock, &mut buf, limit).await
+    flush(sock, &mut buf, limit, None).await
 }
 
 /// Runs until the queue is closed, `close` fires, or a write fails.
@@ -289,10 +380,9 @@ pub(super) async fn run_writer(
                 // (e.g. the `Ok` for a `Shutdown` request) before Goodbye.
                 rx.close();
                 while let Ok(msg) = rx.try_recv() {
-                    let msg = accounts.project(msg);
-                    encode_or_substitute(&mut buf, codec, &msg);
+                    append(&mut sock, &mut buf, write_timeout, codec, &accounts, msg).await?;
                     if buf.len() >= BATCH_BYTES {
-                        flush(&mut sock, &mut buf, write_timeout).await?;
+                        flush(&mut sock, &mut buf, write_timeout, None).await?;
                     }
                 }
                 encode_or_substitute(
@@ -300,28 +390,26 @@ pub(super) async fn run_writer(
                     codec,
                     &Outbound::Message(Box::new(ServerMessage::Goodbye { reason })),
                 );
-                flush(&mut sock, &mut buf, write_timeout).await?;
+                flush(&mut sock, &mut buf, write_timeout, None).await?;
                 return sock.shutdown().await;
             }
             msg = rx.recv() => {
                 let Some(first) = msg else {
                     return Ok(());
                 };
-                let first = accounts.project(first);
-                encode_or_substitute(&mut buf, codec, &first);
+                append(&mut sock, &mut buf, write_timeout, codec, &accounts, first).await?;
                 for _ in 1..BATCH_MESSAGES {
                     if buf.len() >= BATCH_BYTES {
                         break;
                     }
                     match rx.try_recv() {
                         Ok(next) => {
-                            let next = accounts.project(next);
-                            encode_or_substitute(&mut buf, codec, &next);
+                            append(&mut sock, &mut buf, write_timeout, codec, &accounts, next).await?;
                         }
                         Err(_) => break,
                     }
                 }
-                flush(&mut sock, &mut buf, write_timeout).await?;
+                flush(&mut sock, &mut buf, write_timeout, None).await?;
             }
         }
     }

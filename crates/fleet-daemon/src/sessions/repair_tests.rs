@@ -229,6 +229,7 @@ impl Rig {
     async fn live_session(&self) -> SessionId {
         let request = CreateSession {
             labels: fleet_core::session_labels::SessionLabels::default(),
+            select: None,
             mcp_servers: None,
             harness: HarnessRef::new(HarnessKind::Fake),
             worktree: None,
@@ -314,6 +315,7 @@ impl Rig {
             model_choice: None,
             handoff: None,
             labels: fleet_core::session_labels::SessionLabels::default(),
+            select: None,
             native_sign_in: None,
         };
         let mut writes = vec![

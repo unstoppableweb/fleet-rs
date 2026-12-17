@@ -866,6 +866,7 @@ mod tests {
             model_choice: None,
             handoff: None,
             labels: fleet_core::session_labels::SessionLabels::default(),
+            select: None,
             native_sign_in: None,
             id,
             parent: None,

@@ -17,12 +17,22 @@ use fleet_core::event::{Notice, Severity};
 use fleet_core::handoff::{HandoffFailure, PendingHandoff};
 use fleet_core::model::{HarnessKind, PermissionMode, Session, SessionState};
 use fleet_core::{Change, ItemId, SessionId, Timestamp};
+use fleet_harness::HarnessDriver;
 use fleet_protocol::HandoffChange;
 
 use super::env::Env;
 use super::tabs::RowPatch;
 use crate::ctx::OpenOrigin;
 use crate::error::{ServiceError, ServiceResult};
+
+fn check_handoff_proxy(driver: &dyn HarnessDriver, agent: Option<&str>) -> ServiceResult<()> {
+    if driver.required_account_proxy(agent).is_some() {
+        return Err(ServiceError::unsupported(
+            super::endpoint::REQUIRED_PROXY_UNSUPPORTED,
+        ));
+    }
+    Ok(())
+}
 
 pub(super) fn checkpoint_pending_notice() -> Notice {
     Notice {
@@ -344,14 +354,7 @@ impl Env {
                 if harness == row.harness {
                     HandoffEdit::Cancel
                 } else {
-                    if driver
-                        .required_account_proxy(harness.agent.as_deref())
-                        .is_some()
-                    {
-                        return Err(ServiceError::unsupported(
-                            super::endpoint::REQUIRED_PROXY_UNSUPPORTED,
-                        ));
-                    }
+                    check_handoff_proxy(&*driver, harness.agent.as_deref())?;
                     self.check_harness_launch(&harness, origin)?;
                     if let SessionState::Failed { reason } = &row.state {
                         return Err(ServiceError::conflict(format!(
@@ -621,6 +624,8 @@ impl Env {
             .driver_for(harness.kind)
             .map_err(|e| (e, HandoffFailure::Unavailable))?;
         super::endpoint::resolve_agent(&mut harness, &*driver);
+        check_handoff_proxy(&*driver, harness.agent.as_deref())
+            .map_err(|error| (error, HandoffFailure::Unavailable))?;
         let caps = driver.capabilities(harness.agent.as_deref());
         if row.endpoint.is_some()
             && harness.kind == HarnessKind::Acp
@@ -640,6 +645,7 @@ impl Env {
         }
         let mut target = row.clone();
         target.harness = harness;
+        target.select = None;
         target.model.clone_from(&pending.model);
         target
             .reasoning_effort

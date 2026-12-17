@@ -106,6 +106,7 @@ impl Rig {
     fn create_request(&self, agent: Option<&str>) -> CreateSession {
         CreateSession {
             labels: fleet_core::session_labels::SessionLabels::default(),
+            select: None,
             speed: None,
             mcp_servers: None,
             harness: HarnessRef {
@@ -886,6 +887,7 @@ fn dead_in(cwd: &Path, turn: TurnId, last_turn: Option<LastTurn>) -> Session {
         model_choice: None,
         handoff: None,
         labels: fleet_core::session_labels::SessionLabels::default(),
+        select: None,
         native_sign_in: None,
         interrupted: None,
         checkout: None,

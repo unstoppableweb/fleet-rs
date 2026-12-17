@@ -1526,11 +1526,24 @@ mod tests {
         };
         assert_eq!(drive_uri, "file:///C:/tmp/shot.png");
 
-        let unc = ContentBlock::attached(r"\\?\UNC\srv\share\shot.png", meta);
+        let unc = ContentBlock::attached(r"\\?\UNC\srv\share\shot.png", meta.clone());
         let ContentBlock::Resource { uri: unc_uri, .. } = &unc else {
             panic!("expected resource");
         };
         assert_eq!(unc_uri, "file://srv/share/shot.png");
+
+        let localhost_unc = ContentBlock::attached(r"\\localhost\share\shot.png", meta.clone());
+        assert_eq!(localhost_unc.as_attachment(), None);
+
+        let rel = ContentBlock::attached("host/share/shot.png", meta.clone());
+        assert!(rel.as_attachment().is_none());
+        let dotdot = ContentBlock::attached("/a/../b/shot.png", meta.clone());
+        #[cfg(windows)]
+        for raw in [r"C:\tmp\a#1%23.png", r"\\srv\share\a#1%20.png"] {
+            let blk = ContentBlock::attached(raw, meta.clone());
+            assert_eq!(blk.as_attachment().map(|(p, _)| p).as_deref(), Some(raw));
+        }
+        let tab_posix = ContentBlock::attached("/tmp/a\tb/shot.png", meta);
 
         #[cfg(windows)]
         {
@@ -1542,6 +1555,7 @@ mod tests {
                 unc.as_attachment().map(|(p, _)| p.into_owned()),
                 Some(r"\\srv\share\shot.png".to_owned())
             );
+            assert!(dotdot.as_attachment().is_none() && tab_posix.as_attachment().is_none());
         }
         #[cfg(not(windows))]
         {
@@ -1550,6 +1564,16 @@ mod tests {
                 Some("/C:/tmp/shot.png".to_owned())
             );
             assert_eq!(unc.as_attachment(), None);
+            assert_eq!(
+                dotdot.as_attachment().map(|(p, _)| p).as_deref(),
+                Some("/a/../b/shot.png")
+            );
+            assert_eq!(
+                tab_posix
+                    .as_attachment()
+                    .map(|(p, m)| (p.into_owned(), m.size)),
+                Some(("/tmp/a\tb/shot.png".to_owned(), 42))
+            );
         }
     }
 }

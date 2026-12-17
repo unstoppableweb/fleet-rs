@@ -43,6 +43,20 @@ fn json<T: Serialize>(value: &T) -> String {
 }
 
 #[test]
+fn acp_select_present() {
+    let raw = serde_json::json!({"harness":{"kind":"acp"},"select":{"id":"other","value":"tiny"}});
+    let params: request::CreateSession = serde_json::from_value(raw.clone()).unwrap();
+    for wire in across::<_, serde_json::Value>(&params) {
+        assert_eq!(wire["select"], raw["select"]);
+    }
+    let old = serde_json::to_value(session()).unwrap();
+    let mut row: fleet_core::model::Session = serde_json::from_value(old).unwrap();
+    assert!(row.select.is_none());
+    row.select = params.select;
+    round_trip(&ResponseBody::Session(row));
+}
+
+#[test]
 fn session_labels_round_trip_and_default() {
     #[derive(Deserialize)]
     struct OldSession {
@@ -2065,7 +2079,7 @@ fn golden_json_requests() {
     // The Remote Control methods are appended at the end and also get fresh
     // ids so the earlier method ids stay stable.
     let mut canopy_id = u64::try_from(
-        reqs.len() - 10 - fresh_canopy_count - group_count - remote_count - repair_count,
+        reqs.len() - 12 - fresh_canopy_count - group_count - remote_count - repair_count,
     )
     .unwrap();
     let refresh_canopy_id = canopy_id + u64::try_from(existing_canopy_count).unwrap();
@@ -2081,7 +2095,11 @@ fn golden_json_requests() {
     let lines: Vec<String> = reqs
         .into_iter()
         .map(|body| {
-            let id = if matches!(&body, RequestBody::GetSessionUsage { .. }) {
+            let id = if matches!(&body, RequestBody::RunTool { .. }) {
+                acp_binding_id + 5
+            } else if matches!(&body, RequestBody::ListSessionMcpServers) {
+                acp_binding_id + 6
+            } else if matches!(&body, RequestBody::GetSessionUsage { .. }) {
                 token_usage_id
             } else if matches!(&body, RequestBody::RefreshCanopyAccount) {
                 refresh_canopy_id

@@ -48,6 +48,7 @@ pub(super) fn effective_chunks(prompt_bytes: usize, chunks: u32) -> u32 {
 pub(super) fn create_req(agent: &str, cwd: &Path) -> CreateSession {
     CreateSession {
         labels: fleet_core::session_labels::SessionLabels::default(),
+        select: None,
         harness: HarnessRef {
             kind: HarnessKind::Fake,
             agent: Some(CompactString::from(agent)),

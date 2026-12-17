@@ -9,8 +9,8 @@ use anyhow::{Context as _, Result, bail};
 use compact_str::CompactString;
 use fleet_client::Client;
 use fleet_core::plugins::{
-    CatalogEffect, MarketplacePreview, PluginEntry, PluginLayoutKind, PluginPatch, PluginSelection,
-    PluginSource, PluginUsage, SessionPluginsInfo,
+    CatalogEffect, EXTENSION_WARNING_PREFIX, MarketplacePreview, PluginEntry, PluginLayoutKind,
+    PluginPatch, PluginSelection, PluginSource, PluginUsage, SessionPluginsInfo,
 };
 use fleet_core::{ProjectId, SessionId};
 use serde::Serialize;
@@ -99,6 +99,7 @@ async fn add_marketplace(ctx: &Ctx, client: &Client, args: MarketplaceArgs) -> R
         line(&format!("added {} plugin(s):", entries.len()))?;
         for entry in &entries {
             line(&format!("  {}", summary(entry)))?;
+            extension_warnings(&entry.name, &entry.warnings)?;
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -151,6 +152,9 @@ async fn update(ctx: &Ctx, client: &Client, args: PluginUpdateArgs) -> Result<Ex
     } else {
         for result in &results {
             line(&update_line(result))?;
+            if let Some(entry) = &result.plugin {
+                extension_warnings(&entry.name, &entry.warnings)?;
+            }
         }
     }
     Ok(if results.iter().any(|r| r.status == "failed") {
@@ -293,6 +297,9 @@ fn print_preview(preview: &MarketplacePreview) -> std::io::Result<()> {
         ]);
     }
     table.print("no readable plugins")?;
+    for plugin in &preview.plugins {
+        extension_warnings(&plugin.name, &plugin.warnings)?;
+    }
     for skipped in &preview.skipped {
         line(&format!("skipped {}: {}", skipped.path, skipped.reason))?;
     }
@@ -450,6 +457,15 @@ fn summary(entry: &PluginEntry) -> String {
     )
 }
 
+fn extension_warnings(name: &str, warnings: &[String]) -> std::io::Result<()> {
+    for warning in warnings {
+        if warning.starts_with(EXTENSION_WARNING_PREFIX) {
+            line(&format!("  {name}: {warning}"))?;
+        }
+    }
+    Ok(())
+}
+
 fn layouts(layouts: &[PluginLayoutKind], agy_layout: bool) -> String {
     layouts
         .iter()
@@ -518,7 +534,19 @@ fn inventory(entry: &PluginEntry) -> std::io::Result<()> {
             server.transport.to_string(),
         ]);
     }
-    table.print("provides no skills, commands, agents or MCP servers")?;
+    if let Some(extension) = &inv.extension {
+        let description = if extension.executable {
+            "executable"
+        } else {
+            ""
+        };
+        table.row(vec![
+            "extension".to_owned(),
+            extension.id.to_string(),
+            description.to_owned(),
+        ]);
+    }
+    table.print("provides no skills, commands, agents, MCP servers or extension")?;
     if inv.hooks > 0 {
         line(&format!(
             "{} hook(s) (carried as files; hooks are not translated between layouts)",

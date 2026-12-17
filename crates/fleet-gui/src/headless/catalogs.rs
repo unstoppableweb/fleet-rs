@@ -99,6 +99,7 @@ pub(super) fn session_of(row: &SessionRow) -> Session {
         model_choice: None,
         handoff: None,
         labels: fleet_core::session_labels::SessionLabels::default(),
+        select: None,
         native_sign_in: None,
         last_turn: None,
         interrupted: None,

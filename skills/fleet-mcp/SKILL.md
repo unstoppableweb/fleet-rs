@@ -166,6 +166,10 @@ server. Sign-out and every other person-only action stay the person's, and the H
 endpoint and Remote Control are still refused. Never turn the setting on yourself.
 Claude loads updated managed stdio MCP configuration at its next open. Until then, it keeps the running servers after catalog removal, credential clearing, or a per-session disable.
 Claude skips managed HTTP MCP servers at every open, including after an OAuth token refresh.
+The separate CLI command `fleet run mcp` lists permitted managed stdio names and static readiness only.
+It requires an identified, dedicated local Claude session on macOS or Linux with Fleet tools and full access.
+The session selection and revision at open must match an operator rule and the current catalog revision.
+No rule means an empty list. Server hints do not grant access. The list starts no server and adds no MCP tool.
 
 Autonomy limits apply to these tools too. An agent may send to, steer, schedule a send for,
 or change the settings or endpoint of another session (`fleet_session_send`,
@@ -213,6 +217,13 @@ Read-only (safe to call freely):
   Each option lists its choices and can include a default.
   Fleet omits `select_options` when the list is empty.
   Fleet can omit learned route rows or select options near the wire frame limit.
+  For one extra ACP option, pass `select: {id, value}` to `fleet_session_create`.
+  MCP does not take select together with an initial prompt.
+  Use the exact option ID and value ID from the selected route, not the names.
+  If the list is empty, create a session on that route without `select` first.
+  Agents with a model guard do not accept this choice.
+  Fleet checks the value before the first prompt. After resume, Fleet cannot promise the value.
+  To change or clear the choice, create a new session.
   The built-in Antigravity preset reports `reasoning_effort: true` before Fleet learns
   the model levels. The model rows list levels only after Fleet learns them.
   Call it before choosing `model` / `effort`. Note: by default fleet-run Claude agents
@@ -309,7 +320,10 @@ Create and change things:
   A keyed create requires a verified caller. Only the original caller and request
   can replay a stored result. A session credential alone does not verify the caller.
 
-  The enabled ri preset (`harness: "acp", agent: "ri"`) supports only
+  Custom ACP agents with `required_account_proxy` need an Anthropic proxy
+  `default_profile` for this tool. It has no `endpoint` argument.
+  The ri preset (`harness: "acp", agent: "ri"`) and custom agents with
+  `permission_modes = ["full_access"]` support only
   `permission_mode: "full_access"`. Fleet uses that mode when the field is
   omitted, subject to the caller's permission floor.
 
@@ -708,7 +722,8 @@ task's text) and the new harness reads how much of each kind. The result shows `
 or `{session, cancel_handoff: true}` (alone) drops it. Not with `speed` or
 `permission_mode`. If the new harness does not open, the message is refused and the
 session stays on its harness; the transcript records each handoff (`harness_transition`).
-A handoff into an ACP preset that requires an account proxy is refused with `Unsupported`,
+Fleet refuses handoffs to ACP agents that require an account proxy at queue time
+and on saved handoffs. It does not launch the target. Queue requests return `Unsupported`,
 also with `force`; a `force` from a caller that may not force gets `Unauthorized` first.
 An unresolved source checkpoint can postpone the handoff. The send uses the
 current harness and the session posts a `handoff_checkpoint_pending` notice,
@@ -778,7 +793,7 @@ restart the harness. Explicit `null` records the opt-out even if the route is
 already native. Only the person, as verified by the daemon, can change to an
 endpoint or clear a native choice. An agent within reach can select native sign-in.
 A successful live switch resets usage warnings from the previous endpoint.
-A preset that requires an account proxy refuses every selection, also a stopped session.
+An ACP agent that requires an account proxy refuses every selection, even when stopped.
 Unsupported harnesses, incompatible APIs, missing profiles and unreadable credentials
 are refused without changing the selection. Requires daemon feature `session.endpoint`.
 Gateway and account-proxy profiles cannot use `env:` with these reserved Codex
@@ -845,6 +860,9 @@ Every result is bounded; nothing is unbounded text.
   (default 2000, at most 20000) with a note. A page also has a total size budget, so a
   full page of long items shrinks the text of each. Codex todo updates can include the
   provider's explanation; these are not proposed plans.
+  Attached file blocks render as `[attachment NAME (KIND, SIZE) PATH]`: literal `file://` URIs
+  decode to Unix, Windows drive, or UNC host paths, and unparsed URIs fall back to the raw URI
+  text.
 - Waiting tools: `timeout_s` defaults to 60 and is capped at 600. Replies are cut at
   8000 characters; approval input previews at 600.
 - Read-only views also exist as resources: `fleet://status`, `fleet://projects`,

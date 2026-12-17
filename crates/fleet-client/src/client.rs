@@ -83,14 +83,59 @@ impl Connector {
         )
     )]
     pub async fn connect(&self) -> Result<Client> {
-        let paths = &self.inner.paths;
-        let Some(discovery) = paths.read_discovery()? else {
-            return Err(ClientError::NotRunning(paths.socket.clone()));
-        };
-        let token = match paths.read_token() {
-            Ok(Some(token)) => Some(token),
-            Ok(None) if self.inner.options.session_credential.is_some() => None,
-            Ok(None) => return Err(ClientError::NotRunning(paths.socket.clone())),
+        #[cfg(windows)]
+        {
+            let deadline = tokio::time::Instant::now() + self.inner.options.handshake_timeout;
+            self.connect_until(deadline).await
+        }
+        #[cfg(not(windows))]
+        {
+            let paths = &self.inner.paths;
+            let Some(discovery) = paths.read_discovery()? else {
+                return Err(ClientError::NotRunning(paths.socket.clone()));
+            };
+            let token = self.resolve_token(paths.read_token())?;
+            #[cfg(unix)]
+            {
+                let stream = match UnixStream::connect(&discovery.socket).await {
+                    Ok(stream) => stream,
+                    Err(e) if is_absent(&e) => {
+                        return Err(ClientError::NotRunning(discovery.socket));
+                    }
+                    Err(e) => {
+                        return Err(ClientError::io(
+                            format!("connect {}", discovery.socket.display()),
+                            e,
+                        ));
+                    }
+                };
+                Client::start(
+                    stream,
+                    token.as_deref(),
+                    &self.inner.options,
+                    Some(self.clone()),
+                )
+                .await
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = token;
+                Err(ClientError::io(
+                    format!("connect {}", discovery.socket.display()),
+                    std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "daemon transport is not implemented on this platform",
+                    ),
+                ))
+            }
+        }
+    }
+
+    fn resolve_token(&self, read: Result<Option<Vec<u8>>>) -> Result<Option<Vec<u8>>> {
+        match read {
+            Ok(Some(token)) => Ok(Some(token)),
+            Ok(None) if self.inner.options.session_credential.is_some() => Ok(None),
+            Ok(None) => Err(ClientError::NotRunning(self.inner.paths.socket.clone())),
             Err(error)
                 if self.inner.options.session_credential.is_some()
                     && matches!(
@@ -99,60 +144,30 @@ impl Connector {
                             if source.kind() == std::io::ErrorKind::PermissionDenied
                     ) =>
             {
-                None
+                Ok(None)
             }
-            Err(error) => return Err(error),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn connect_until(&self, deadline: tokio::time::Instant) -> Result<Client> {
+        let paths = &self.inner.paths;
+        let Some(discovery) = paths.read_discovery_until(deadline).await? else {
+            return Err(ClientError::NotRunning(paths.socket.clone()));
         };
-        #[cfg(unix)]
-        {
-            let stream = match UnixStream::connect(&discovery.socket).await {
-                Ok(stream) => stream,
-                Err(e) if is_absent(&e) => {
-                    return Err(ClientError::NotRunning(discovery.socket));
-                }
-                Err(e) => {
-                    return Err(ClientError::io(
-                        format!("connect {}", discovery.socket.display()),
-                        e,
-                    ));
-                }
-            };
-            Client::start(
-                stream,
-                token.as_deref(),
-                &self.inner.options,
-                Some(self.clone()),
-            )
-            .await
-        }
-        #[cfg(windows)]
-        {
-            let (stream, server_pid, server_handle) = connect_named_pipe(
-                &discovery.socket,
-                self.inner.options.handshake_timeout,
-                Some(discovery.pid),
-            )
-            .await?;
-            Client::start(
-                stream,
-                token.as_deref(),
-                &self.inner.options,
-                Some(self.clone()),
-                Some((server_pid, server_handle)),
-            )
-            .await
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = token;
-            Err(ClientError::io(
-                format!("connect {}", discovery.socket.display()),
-                std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "daemon transport is not implemented on this platform",
-                ),
-            ))
-        }
+        let token = self.resolve_token(paths.read_token_until(deadline).await)?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let (stream, server_pid, server_handle) =
+            connect_named_pipe(&discovery.socket, remaining, Some(discovery.pid)).await?;
+        Client::start(
+            stream,
+            token.as_deref(),
+            &self.inner.options,
+            Some(self.clone()),
+            Some((server_pid, server_handle)),
+        )
+        .await
     }
 
     /// Connects, starting `fleetd` first when none is running. See
@@ -550,6 +565,14 @@ impl Client {
 
     fn check_request(&self, body: &RequestBody) -> Result<()> {
         let method = body.method();
+        if matches!(body,
+            RequestBody::CreateSession(params)
+            | RequestBody::CreateSessionWithTurn(params)
+            | RequestBody::CreateSessionWithTurnAndSubscribe(params) if params.select.is_some())
+            && !self.manifest().has_feature(feature::SESSION_SELECT)
+        {
+            return Err(ClientError::SelectUnsupported);
+        }
         if matches!(body,
             RequestBody::CreateSession(params)
             | RequestBody::CreateSessionWithTurn(params)

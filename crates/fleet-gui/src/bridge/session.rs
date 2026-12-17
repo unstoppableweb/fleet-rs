@@ -317,6 +317,7 @@ impl From<NewSession> for CreateSession {
         Self {
             mcp_servers: None,
             labels: fleet_core::session_labels::SessionLabels::default(),
+            select: None,
             harness: new.harness,
             worktree: Some(new.worktree),
             cwd: None,

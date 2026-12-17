@@ -133,7 +133,7 @@ async function main(): Promise<void> {
 
   function hello(hello: any, profile: any, required: any): void {
     remote.assertHostSupportsController(hello, profile, required);
-    assert.equal(hello.version.protocolVersion, 1022);
+    assert.equal(hello.version.protocolVersion, 29);
   }
 
   async function snapshot(control: any, args: any): Promise<void> {
@@ -179,7 +179,7 @@ async function main(): Promise<void> {
     assert.equal(paired.hostPublicKey, config.host.publicKey);
     pass(scenario);
 
-    scenario = 'browser-hello-1022-and-decoded-snapshot';
+    scenario = 'browser-hello-29-and-decoded-snapshot';
     const browserControl = connection(browser, browserProfile);
     hello(await browserControl.connect(), browserProfile, { pairingProof: true });
     await snapshot(browserControl, {});
@@ -216,7 +216,7 @@ async function main(): Promise<void> {
     rootControl.close();
     pass(scenario);
 
-    scenario = 'delegated-hosted-hello-1022-and-decoded-snapshots';
+    scenario = 'delegated-hosted-hello-29-and-decoded-snapshots';
     const delegated = await open(config.session, 'hosted');
     // The web runtime signs an ephemeral session with its paired hosted root.
     const delegation = await remote.signHostedDelegation(root.identity,
