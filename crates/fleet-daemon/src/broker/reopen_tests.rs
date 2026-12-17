@@ -823,13 +823,36 @@ async fn the_mail_timer_exits_when_its_actor_parks_during_a_read() {
         .await
         .unwrap();
     assert!(has_mail_timer(&rig, root), "the mail timer is active");
+    let sessions = &rig.kernel.sessions;
+    let actor = sessions.mail_actor(root).unwrap();
+    let wakes = Arc::new(TimerWakes(AtomicUsize::new(0)));
+    let waker = std::task::Waker::from(Arc::clone(&wakes));
+    let mut ended = std::pin::pin!(sessions.mail_actor_ended(root, &actor));
+    let status = ended
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(&waker));
+    assert!(status.is_pending(), "the timer waits for its actor");
+    let other = Box::pin(mail_step("another actor opens", rig.root())).await;
+    assert!(sessions.is_live(other), "the other actor is live");
+    let count = wakes.0.load(Ordering::Relaxed);
+    assert_eq!(count, 0, "another actor does not wake the mail timer");
     let park = rig.kernel.sessions.park(root);
     Box::pin(mail_step("the actor parks", park)).await.unwrap();
     let exit = tokio::time::timeout(Duration::from_secs(5), exited).await;
     assert!(matches!(exit, Ok(Ok(()))), "the mail timer exits on park");
     assert!(!has_mail_timer(&rig, root), "park clears the mail wait");
     assert_eq!(mail_queue(&rig, root), ["next head"]);
+    let count = wakes.0.load(Ordering::Relaxed);
+    assert_eq!(count, 1, "the actor park wakes its mail timer once");
     Box::pin(mail_step("the mail rig shuts down", rig.kernel.shutdown())).await;
+}
+
+struct TimerWakes(AtomicUsize);
+
+impl std::task::Wake for TimerWakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 fn has_mail_timer(rig: &Rig, root: SessionId) -> bool {

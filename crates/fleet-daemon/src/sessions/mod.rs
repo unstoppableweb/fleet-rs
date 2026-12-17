@@ -2086,7 +2086,7 @@ impl SessionManager {
 
     pub(crate) async fn mail_actor_ended(&self, id: SessionId, actor: &ActorLife) {
         loop {
-            let changed = self.env.index.slot_changed();
+            let changed = actor.0.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             if self.mail_actor(id).as_ref() != Some(actor) {
