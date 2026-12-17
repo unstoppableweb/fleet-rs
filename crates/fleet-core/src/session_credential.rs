@@ -59,10 +59,10 @@ fn same_windows_canonical_paths(ca: &std::path::Path, cb: &std::path::Path) -> b
 }
 
 #[cfg(windows)]
-fn same_windows_exact_absolute_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+fn same_windows_normalized_absolute_path(a: &std::path::Path, b: &std::path::Path) -> bool {
     matches!(
         (std::path::absolute(a), std::path::absolute(b)),
-        (Ok(aa), Ok(ab)) if aa == ab
+        (Ok(aa), Ok(ab)) if crate::win_fs::path_eq_ci(&aa, &ab)
     )
 }
 
@@ -74,21 +74,13 @@ fn same_windows_lookup_fallback_with(
 ) -> bool {
     match (canon_fn(a), canon_fn(b)) {
         (Ok(ca), Ok(cb)) => same_windows_canonical_paths(&ca, &cb),
-        _ => same_windows_exact_absolute_path(a, b),
+        _ => same_windows_normalized_absolute_path(a, b),
     }
 }
 
 #[cfg(windows)]
 fn same_windows_lookup_fallback(a: &std::path::Path, b: &std::path::Path) -> bool {
     same_windows_lookup_fallback_with(a, b, |p| std::fs::canonicalize(p))
-}
-
-#[cfg(windows)]
-fn same_windows_missing_path(a: &std::path::Path, b: &std::path::Path) -> bool {
-    matches!(
-        (std::path::absolute(a), std::path::absolute(b)),
-        (Ok(aa), Ok(ab)) if crate::win_fs::path_eq_ci(&aa, &ab)
-    )
 }
 
 #[cfg(windows)]
@@ -124,7 +116,7 @@ pub fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
             if ea.kind() == std::io::ErrorKind::NotFound
                 && eb.kind() == std::io::ErrorKind::NotFound =>
         {
-            same_windows_missing_path(a, b)
+            same_windows_normalized_absolute_path(a, b)
         }
         #[cfg(windows)]
         (Ok(_), Err(e)) | (Err(e), Ok(_)) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -384,7 +376,7 @@ mod tests {
         ));
         let miss_a = dir_a.path().join("MissingCase");
         let miss_b = dir_a.path().join("missingcase");
-        assert!(same_windows_missing_path(&miss_a, &miss_b));
+        assert!(same_windows_normalized_absolute_path(&miss_a, &miss_b));
 
         std::fs::remove_dir(&junc).unwrap();
     }
@@ -406,9 +398,14 @@ mod tests {
             dir_b.path(),
             denied
         ));
-        assert!(!same_windows_lookup_fallback_with(
-            std::path::Path::new(r"C:\Root\Foo"),
-            std::path::Path::new(r"C:\Root\foo"),
+        assert!(same_windows_lookup_fallback_with(
+            std::path::Path::new(r"C:\Temp\Dir"),
+            std::path::Path::new(r"c:\temp\dir"),
+            denied
+        ));
+        assert!(same_windows_lookup_fallback_with(
+            std::path::Path::new(r"\\?\C:\Temp\Dir\"),
+            std::path::Path::new("c:/temp/dir/"),
             denied
         ));
     }
