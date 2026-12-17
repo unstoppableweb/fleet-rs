@@ -17632,21 +17632,32 @@ async fn cutover_idle_control_plain_session_parks() {
 
 #[tokio::test]
 async fn owned_background_wait_keeps_a_delegate_with_a_live_child_running() {
-    check_background_wait(true, false, false).await;
+    check_background_wait(true, false, false, Settling::No).await;
 }
 
 #[tokio::test]
 async fn unowned_background_wait_keeps_a_delegate_with_a_live_child_running() {
-    check_background_wait(false, false, false).await;
+    check_background_wait(false, false, false, Settling::No).await;
 }
 
 #[tokio::test]
 async fn background_wait_ignores_queued_children_and_siblings() {
-    check_background_wait(false, false, true).await;
-    check_background_wait(false, true, false).await;
+    check_background_wait(false, false, true, Settling::No).await;
+    check_background_wait(false, true, false, Settling::No).await;
 }
 
-async fn check_background_wait(owned: bool, sibling: bool, queued: bool) {
+#[tokio::test]
+async fn background_wait_expires_while_child_settles() {
+    check_background_wait(true, false, false, Settling::Yes).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Settling {
+    No,
+    Yes,
+}
+
+async fn check_background_wait(owned: bool, sibling: bool, queued: bool, settling: Settling) {
     use DelegationStatus::{Completed, Failed, Running};
 
     let (rig, root) = if queued {
@@ -17677,6 +17688,14 @@ async fn check_background_wait(owned: bool, sibling: bool, queued: bool) {
     rig.kernel.sessions.steer(parent, input).await.unwrap();
     background_idle(&rig, root, parent).await;
     rig.actor_idle(parent).await;
+    let release = if settling == Settling::Yes {
+        let (reached, release) = inner.gates.settlement_receipt_ready.arm(child);
+        rig.kernel.sessions.interrupt(child).await.unwrap();
+        tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+        Some(release)
+    } else {
+        None
+    };
     let timer = |run: &super::state::Run| run.background_wait.as_ref().map(|wait| wait.epoch);
     for _ in 0..2 {
         let previous = timer(&inner.state.lock().runs[&parent]).unwrap();
@@ -17685,7 +17704,7 @@ async fn check_background_wait(owned: bool, sibling: bool, queued: bool) {
                 inner.state.lock().runs[&child].rec.phase,
                 DelegationPhase::Queued
             );
-        } else {
+        } else if settling == Settling::No {
             assert!(matches!(
                 rig.state(child).await,
                 SessionState::Running { .. }
@@ -17708,6 +17727,15 @@ async fn check_background_wait(owned: bool, sibling: bool, queued: bool) {
         .await;
         let rec = record(&rig, root, parent).await;
         let result = (rec.status, rec.reason.as_deref());
+        if settling == Settling::Yes {
+            assert_eq!(
+                result,
+                (Failed, Some("background_wait_timeout")),
+                "a delegate wait expires while its child settles"
+            );
+            release.unwrap().send(()).unwrap();
+            break;
+        }
         if sibling || queued {
             assert_eq!(result, (Failed, Some("background_wait_timeout")));
             break;
@@ -17716,7 +17744,7 @@ async fn check_background_wait(owned: bool, sibling: bool, queued: bool) {
         assert!(rec.results.is_empty() && rig.queued(root).is_empty());
         assert_eq!(rig.state(parent).await, SessionState::Idle);
     }
-    if !sibling && !queued {
+    if !sibling && !queued && settling == Settling::No {
         let previous = timer(&inner.state.lock().runs[&parent]).unwrap();
         clear_background(&rig, parent).await;
         rig.finish(parent, child).await;
@@ -17727,6 +17755,12 @@ async fn check_background_wait(owned: bool, sibling: bool, queued: bool) {
         .await;
         wait_for("child notice", || inner.deliver_now(parent)).await;
         assert_retry_report(&rig, root, parent, Completed, "completed").await;
+    }
+    if settling == Settling::Yes {
+        wait_for("child settlement", || async {
+            rig.delegation_settled(parent, child).await.then_some(())
+        })
+        .await;
     }
     rig.kernel.shutdown().await;
 }

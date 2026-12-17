@@ -839,6 +839,9 @@ impl Inner {
             run.rec.parent == child
                 && run.rec.status == DelegationStatus::Running
                 && run.rec.phase != DelegationPhase::Queued
+                && !run.settling
+                && !run.settlement_pending
+                && run.pending_end.is_none()
         });
         if started {
             self.restart_wait(st, child);
