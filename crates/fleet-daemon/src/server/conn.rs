@@ -414,7 +414,7 @@ impl Conn {
             &self.client,
             method,
             authority,
-            self.shared.kernel.deps.config.agent_grants,
+            &self.shared.kernel.deps.config.agent_grants,
         ) {
             return self.reply(id, Err(refused.into())).await;
         }
@@ -531,6 +531,7 @@ impl Conn {
         };
         let task = run_request(
             Arc::clone(&self.shared.kernel),
+            self.shared.kernel.mcp_list_guard(&ctx, &body),
             ctx,
             self.lifecycle_caller.clone(),
             id,
@@ -879,6 +880,7 @@ impl CreateSubscription {
 )]
 async fn run_request(
     kernel: Arc<Kernel>,
+    mut list: Option<crate::kernel::McpListGuard>,
     ctx: RequestCtx,
     lifecycle_caller: crate::ctx::Caller,
     id: u64,
@@ -901,33 +903,36 @@ async fn run_request(
         None => None,
     };
     let create_id = subscribed_create.as_ref().map(|(ready, _)| ready.session);
-    let work = AssertUnwindSafe(kernel.handle_with_create_id(
-        &ctx,
-        body,
-        create_id,
-        Some(&lifecycle_caller),
-    ))
-    .catch_unwind();
-    tokio::pin!(work);
+    let outcome = {
+        let work = AssertUnwindSafe(kernel.handle_with_create_id(
+            &ctx,
+            body,
+            create_id,
+            Some(&lifecycle_caller),
+            list.as_mut(),
+        ))
+        .catch_unwind();
+        tokio::pin!(work);
 
-    let outcome = match deadline {
-        None => work.await,
-        Some(limit) => {
-            tokio::select! {
-                outcome = &mut work => outcome,
-                () = tokio::time::sleep(limit) => {
-                    drop(subscribed_create);
-                    if observing {
-                        ctx.cancel.cancel();
+        match deadline {
+            None => work.await,
+            Some(limit) => {
+                tokio::select! {
+                    outcome = &mut work => outcome,
+                    () = tokio::time::sleep(limit) => {
+                        drop(subscribed_create);
+                        if observing {
+                            ctx.cancel.cancel();
+                        }
+                        let error = ProtoError::new(
+                            fleet_protocol::ErrorCode::Timeout,
+                            format!("deadline of {} ms exceeded", limit.as_millis()),
+                        );
+                        let _ = out.send(Outbound::response(Response::err(id, error))).await;
+                        // Let the work finish (see above); nobody is waiting.
+                        let _ = work.await;
+                        return;
                     }
-                    let error = ProtoError::new(
-                        fleet_protocol::ErrorCode::Timeout,
-                        format!("deadline of {} ms exceeded", limit.as_millis()),
-                    );
-                    let _ = out.send(Outbound::response(Response::err(id, error))).await;
-                    // Let the work finish (see above); nobody is waiting.
-                    let _ = work.await;
-                    return;
                 }
             }
         }
@@ -964,8 +969,12 @@ async fn run_request(
         (_, other) => (other, None),
     };
     let reply = Response { id, result };
-    let message = if matches!(&reply.result, Ok(ResponseBody::ToolResult { .. })) {
+    let message = if matches!(
+        &reply.result,
+        Ok(ResponseBody::ToolResult { .. } | ResponseBody::SessionMcpServers(_))
+    ) {
         Outbound::RunTool(Box::new(RunToolReply {
+            list,
             reply,
             caller: ctx.caller.clone(),
             generation: ctx.tool_credential_generation,
@@ -1041,6 +1050,29 @@ pub(crate) async fn queued_run_tool_response_for_test(
     revoke: bool,
     goodbye: bool,
 ) -> Result<Response, Box<dyn std::error::Error>> {
+    let session = *ctx.caller.session().ok_or("missing caller session")?;
+    let park = Arc::clone(&kernel.sessions);
+    Box::pin(queued_reply(
+        kernel,
+        ctx,
+        RequestBody::RunTool {
+            name: "fleet_sessions".into(),
+            args: serde_json::json!({"scope":"tree"}),
+        },
+        goodbye,
+        revoke.then_some(async move { park.park(session).await.map(drop) }),
+    ))
+    .await
+}
+
+#[cfg(all(test, unix))]
+async fn queued_reply(
+    kernel: Arc<Kernel>,
+    ctx: RequestCtx,
+    body: RequestBody,
+    goodbye: bool,
+    change: Option<impl Future<Output = ServiceResult<()>>>,
+) -> Result<Response, Box<dyn std::error::Error>> {
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
@@ -1058,13 +1090,11 @@ pub(crate) async fn queued_run_tool_response_for_test(
         WAIT,
         run_request(
             Arc::clone(&kernel),
+            kernel.mcp_list_guard(&ctx, &body),
             ctx,
             caller.clone(),
             42,
-            RequestBody::RunTool {
-                name: "fleet_sessions".into(),
-                args: serde_json::json!({"scope":"tree"}),
-            },
+            body,
             out,
             (permits()?, permits()?),
             Understands {
@@ -1090,6 +1120,7 @@ pub(crate) async fn queued_run_tool_response_for_test(
     let (attempt, attempted) = oneshot::channel();
     let (release, mut released) = oneshot::channel();
     let mut attempt = Some(attempt);
+    let revoke = change.is_some();
     let poll = move |cx: &mut Context<'_>| {
         if !revoke {
             return Poll::Ready(());
@@ -1100,12 +1131,12 @@ pub(crate) async fn queued_run_tool_response_for_test(
         Pin::new(&mut released).poll(cx).map(drop)
     };
     let park = async {
-        if revoke {
+        if let Some(change) = change {
             assert!(
                 attempted.await?.is_none(),
                 "revocation must wait for the first write poll"
             );
-            kernel.sessions.park(session).await?;
+            change.await?;
         }
         let _ = release.send(());
         Ok::<_, Box<dyn std::error::Error>>(())
@@ -1154,6 +1185,403 @@ pub(crate) async fn queued_run_tool_response_for_test(
         ));
     }
     Ok(reply)
+}
+
+#[cfg(test)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod run_mcp {
+    use super::*;
+    use crate::ctx::{Caller, Evidence, ProcessIdentity, RemoteCaller, SessionCaller};
+    use crate::plugins::SelectionChange;
+    use crate::policy::McpCliReadGrant;
+    use crate::{DaemonConfig, DriverRegistry, Paths};
+    use fleet_core::endpoint::SecretRef;
+    use fleet_core::mcp_servers::{
+        McpAuth, McpServerConfig, McpServerSource, McpServerTransport, SecretSlot,
+    };
+    use fleet_core::model::{HarnessKind, HarnessRef, PermissionMode};
+    use fleet_core::plugins::PluginSelection;
+    use fleet_core::session_labels::SessionLabels;
+    use fleet_harness::fake::{FakeConfig, FakeDriver};
+    use fleet_harness::{EventSink, HarnessDriver, HarnessError, HarnessSession, SessionSpec};
+    use fleet_protocol::{CreateSession, ErrorCode};
+    use serde_json::json;
+
+    struct LocalDriver(HarnessKind, FakeDriver);
+
+    #[async_trait::async_trait]
+    impl HarnessDriver for LocalDriver {
+        fn kind(&self) -> HarnessKind {
+            self.0
+        }
+
+        fn capabilities(&self, agent: Option<&str>) -> fleet_core::Capabilities {
+            self.1.capabilities(agent)
+        }
+
+        async fn open(
+            &self,
+            spec: SessionSpec,
+            sink: EventSink,
+        ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
+            spec.on_process.as_ref().unwrap()(std::process::id());
+            self.1.open(spec, sink).await
+        }
+    }
+
+    struct Fixture {
+        kernel: Arc<Kernel>,
+        ctx: RequestCtx,
+        id: SessionId,
+        root: ProcessIdentity,
+        _dir: crate::test_tempdir::TempDir,
+    }
+
+    impl Fixture {
+        async fn open(kind: HarnessKind, mode: PermissionMode, grant: bool) -> Self {
+            let dir = crate::test_tempdir::tempdir().unwrap();
+            let mut config = DaemonConfig::default();
+            let names = [
+                "unset", "docs", "hidden", "relative", "import", "http", "old", "other",
+            ];
+            if grant {
+                for name in names.into_iter().filter(|name| *name != "hidden") {
+                    config.agent_grants.mcp_cli_read.push(McpCliReadGrant {
+                        server: name.parse().unwrap(),
+                        revision: if name == "old" { 2 } else { 1 }.try_into().unwrap(),
+                        tool: "search".into(),
+                    });
+                }
+            }
+            let kernel = crate::test_support::open(
+                Paths::new(dir.path().join("home")),
+                config,
+                DriverRegistry::new().with(Arc::new(LocalDriver(
+                    kind,
+                    FakeDriver::new(FakeConfig::default()),
+                ))),
+                fleet_proc::Supervisor::new(),
+            )
+            .await
+            .unwrap();
+            let missing = dir.path().join("absent");
+            for name in names {
+                let slot = if name == "docs" {
+                    SecretSlot::Ref(SecretRef(format!("file:{}", missing.display()).into()))
+                } else {
+                    SecretSlot::Unset
+                };
+                let transport = if name == "http" {
+                    McpServerTransport::Http {
+                        url: "https://example.invalid/".into(),
+                        headers: vec![],
+                    }
+                } else {
+                    McpServerTransport::Stdio {
+                        command: if name == "relative" {
+                            "relative".into()
+                        } else {
+                            missing.display().to_string()
+                        },
+                        args: vec![],
+                        env: vec![("FIXTURE_SLOT".into(), slot)],
+                    }
+                };
+                let source = if name == "import" {
+                    McpServerSource::Import {
+                        tool: "fixture".into(),
+                        item: "test".into(),
+                    }
+                } else {
+                    McpServerSource::User
+                };
+                kernel
+                    .deps
+                    .mcp_servers
+                    .put(
+                        McpServerConfig {
+                            name: name.parse().unwrap(),
+                            description: Some("fixture-detail".into()),
+                            transport,
+                            auth: McpAuth::None,
+                            source,
+                        },
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
+            let session = kernel
+                .sessions
+                .create(
+                    &RequestCtx::internal(),
+                    CreateSession {
+                        labels: SessionLabels::default(),
+                        select: None,
+                        harness: HarnessRef { kind, agent: None },
+                        worktree: None,
+                        cwd: Some(dir.path().to_owned()),
+                        model: None,
+                        reasoning_effort: None,
+                        permission_mode: Some(mode),
+                        endpoint: None,
+                        title: None,
+                        no_endpoint: true,
+                        plugins: None,
+                        disabled_skills: vec![],
+                        initial_prompt: None,
+                        speed: None,
+                        mcp_servers: Some(
+                            names
+                                .into_iter()
+                                .filter(|name| *name != "other")
+                                .map(Into::into)
+                                .collect(),
+                        ),
+                    },
+                )
+                .await
+                .unwrap();
+            let id = session.id;
+            let pid = std::process::id();
+            let root = ProcessIdentity {
+                pid,
+                start_time: fleet_proc::process_start_time(pid).unwrap(),
+            };
+            let ctx = RequestCtx {
+                caller: Caller::Session(SessionCaller {
+                    session: Some(id),
+                    harness: Some(root),
+                    evidence: Evidence::Both,
+                }),
+                tool_credential_generation: kernel.sessions.run_tool_generation(id),
+                ..RequestCtx::internal()
+            };
+            Self {
+                kernel,
+                ctx,
+                id,
+                root,
+                _dir: dir,
+            }
+        }
+
+        async fn list(&self, ctx: &RequestCtx) -> ServiceResult<serde_json::Value> {
+            let ResponseBody::SessionMcpServers(list) = self
+                .kernel
+                .handle(ctx, RequestBody::ListSessionMcpServers)
+                .await?
+            else {
+                panic!("expected list")
+            };
+            Ok(serde_json::to_value(list).unwrap())
+        }
+
+        async fn select(&self, names: &[&str]) -> ServiceResult<()> {
+            let selection = PluginSelection {
+                mcp_servers: names.iter().copied().map(Into::into).collect(),
+                ..Default::default()
+            };
+            self.kernel
+                .sessions
+                .change_plugins(self.id, SelectionChange::Replace(selection))
+                .await
+                .map(drop)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn selected_metadata() {
+        let rig = Fixture::open(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
+        let spawned = rig.kernel.deps.supervisor.spawned_total();
+        let service = &rig.kernel.deps.mcp_servers;
+        let (_, vault) = service.read_counts();
+        let expected = json!({"servers":[
+            {"name":"docs","readiness":"configured"}, {"name":"unset","readiness":"needs_value"}
+        ]});
+        let reply = Box::pin(queued_reply(
+            Arc::clone(&rig.kernel),
+            rig.ctx.clone(),
+            RequestBody::ListSessionMcpServers,
+            false,
+            None::<std::future::Ready<ServiceResult<()>>>,
+        ))
+        .await
+        .unwrap();
+        let ResponseBody::SessionMcpServers(list) = reply.result.unwrap() else {
+            panic!("expected managed server metadata")
+        };
+        assert_eq!(serde_json::to_value(list).unwrap(), expected);
+        assert_eq!(rig.list(&rig.ctx).await.unwrap(), expected);
+        assert_eq!(service.read_counts().1, vault);
+        assert_eq!(rig.kernel.deps.supervisor.spawned_total(), spawned);
+        rig.select(&[]).await.unwrap();
+        let before = service.read_counts();
+        assert_eq!(rig.list(&rig.ctx).await.unwrap(), json!({"servers":[]}));
+        assert_eq!(service.read_counts(), before);
+        rig.select(&["other", "docs"]).await.unwrap();
+        let entry = service.get(&"docs".parse().unwrap()).await.unwrap();
+        service
+            .put(entry.config, Some(entry.revision))
+            .await
+            .unwrap();
+        assert_eq!(rig.list(&rig.ctx).await.unwrap(), json!({"servers":[]}));
+        rig.kernel.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn caller_and_policy() {
+        let rig = Fixture::open(HarnessKind::Claude, PermissionMode::FullAccess, false).await;
+        let before = rig.kernel.deps.mcp_servers.read_counts();
+        assert_eq!(rig.list(&rig.ctx).await.unwrap(), json!({"servers":[]}));
+        assert_eq!(rig.kernel.deps.mcp_servers.read_counts(), before);
+        let session = |evidence, session| {
+            Caller::Session(SessionCaller {
+                session,
+                harness: Some(rig.root),
+                evidence,
+            })
+        };
+        for caller in [
+            Caller::Internal,
+            Caller::Person,
+            Caller::Remote(RemoteCaller { controller: None }),
+            Caller::Unverified {
+                conflicting_session_evidence: true,
+            },
+            session(Evidence::Tree, Some(rig.id)),
+            session(Evidence::Credential, Some(rig.id)),
+            session(Evidence::Both, None),
+        ] {
+            let ctx = RequestCtx {
+                caller,
+                ..rig.ctx.clone()
+            };
+            assert_eq!(
+                rig.list(&ctx).await.unwrap_err().code,
+                ErrorCode::Unauthorized
+            );
+        }
+        let mut ctx = rig.ctx.clone();
+        ctx.tool_credential_generation = None;
+        assert_eq!(
+            rig.list(&ctx).await.unwrap_err().code,
+            ErrorCode::Unauthorized
+        );
+        ctx.tool_credential_generation = rig
+            .ctx
+            .tool_credential_generation
+            .map(|generation| generation + 1);
+        assert_eq!(
+            rig.list(&ctx).await.unwrap_err().code,
+            ErrorCode::Unauthorized
+        );
+        rig.kernel
+            .deps
+            .credentials
+            .lower_floor(rig.root, PermissionMode::Ask);
+        assert_eq!(
+            rig.list(&rig.ctx).await.unwrap_err().code,
+            ErrorCode::Unauthorized
+        );
+        rig.kernel.shutdown().await;
+        for (kind, mode) in [
+            (HarnessKind::Fake, PermissionMode::FullAccess),
+            (HarnessKind::Claude, PermissionMode::Ask),
+        ] {
+            let denied = Fixture::open(kind, mode, true).await;
+            assert_eq!(
+                denied.list(&denied.ctx).await.unwrap_err().code,
+                ErrorCode::Unauthorized
+            );
+            denied.kernel.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dedicated_caller() {
+        let rig = Fixture::open(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
+        let other = rig.kernel.deps.credentials.bind_process(
+            rig.root.pid,
+            rig.root.start_time,
+            SessionId::new(),
+            PermissionMode::FullAccess,
+        );
+        assert_eq!(
+            rig.list(&rig.ctx).await.unwrap_err().code,
+            ErrorCode::Unauthorized
+        );
+        drop(other);
+        assert_eq!(
+            rig.list(&rig.ctx).await.unwrap_err().code,
+            ErrorCode::Unauthorized
+        );
+        rig.kernel.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn revocation() {
+        let rig = Fixture::open(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
+        for case in ["cancel", "disable", "edit", "park"] {
+            let ctx = RequestCtx {
+                cancel: rig.ctx.cancel.child_token(),
+                ..rig.ctx.clone()
+            };
+            let change = async {
+                match case {
+                    "cancel" => {
+                        ctx.cancel.cancel();
+                        Ok(())
+                    }
+                    "disable" => rig.select(&["unset"]).await,
+                    "edit" => {
+                        let service = &rig.kernel.deps.mcp_servers;
+                        let entry = service.get(&"unset".parse().unwrap()).await?;
+                        service
+                            .put(entry.config, Some(entry.revision))
+                            .await
+                            .map(drop)
+                    }
+                    _ => rig.kernel.sessions.park(rig.id).await.map(drop),
+                }
+            };
+            let reply = Box::pin(queued_reply(
+                Arc::clone(&rig.kernel),
+                ctx.clone(),
+                RequestBody::ListSessionMcpServers,
+                case == "park",
+                Some(change),
+            ))
+            .await
+            .unwrap();
+            let expected = if case == "cancel" {
+                ErrorCode::Unavailable
+            } else {
+                ErrorCode::Unauthorized
+            };
+            assert_eq!(reply.result.unwrap_err().code, expected);
+        }
+        assert_eq!(
+            rig.list(&rig.ctx).await.unwrap_err().code,
+            ErrorCode::Unauthorized
+        );
+        rig.kernel.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deadlines() {
+        let rig = Fixture::open(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
+        let lock = rig.kernel.deps.plugins.selection_lock();
+        let held = lock.lock().await;
+        let mut ctx = rig.ctx.clone();
+        ctx.meta.deadline_ms = Some(1);
+        assert_eq!(rig.list(&ctx).await.unwrap_err().code, ErrorCode::Timeout);
+        ctx.meta.deadline_ms = None;
+        ctx.cancel.cancel();
+        assert!(rig.list(&ctx).await.is_err());
+        drop(held);
+        rig.kernel.shutdown().await;
+    }
 }
 
 #[cfg(test)]

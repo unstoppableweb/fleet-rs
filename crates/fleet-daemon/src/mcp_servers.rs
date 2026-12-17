@@ -222,6 +222,79 @@ impl McpServerService {
         Ok(entries)
     }
 
+    pub(crate) async fn permitted_metadata(
+        &self,
+        session: SessionId,
+        opened: Vec<(CompactString, u64)>,
+        config: Arc<crate::DaemonConfig>,
+    ) -> ServiceResult<Vec<fleet_protocol::SessionMcpServer>> {
+        use fleet_core::mcp_servers::{McpServerSource, McpServerStatus};
+        use fleet_protocol::{McpReadiness, SessionMcpServer};
+
+        if opened.is_empty() || config.agent_grants.mcp_cli_read.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[cfg(test)]
+        let reads = Arc::clone(&self.catalog_reads);
+        self.db
+            .read(move |conn| {
+                let mut selected =
+                    fleet_store::plugins::selection(conn, SelectionScope::Session(session))?
+                        .unwrap_or_default()
+                        .selection;
+                selected.validate().map_err(|_| {
+                    fleet_store::StoreError::Corrupt("invalid session selection".into())
+                })?;
+                selected.normalize();
+                let mut servers = Vec::new();
+                for name in selected.mcp_servers {
+                    let Some((_, revision)) = opened.iter().find(|(server, _)| *server == name)
+                    else {
+                        continue;
+                    };
+                    let Some(grant) = config.agent_grants.mcp_cli_read.iter().find(|grant| {
+                        grant.server.as_str() == name.as_str() && grant.revision.get() == *revision
+                    }) else {
+                        continue;
+                    };
+                    #[cfg(test)]
+                    reads.fetch_add(1, Ordering::Relaxed);
+                    let Some(entry) = fleet_store::mcp_servers::get(conn, &grant.server)? else {
+                        continue;
+                    };
+                    let McpServerTransport::Stdio { command, .. } = entry.config.transport else {
+                        continue;
+                    };
+                    if entry.revision != *revision
+                        || entry.config.source != McpServerSource::User
+                        || !std::path::Path::new(&command).is_absolute()
+                    {
+                        continue;
+                    }
+                    let readiness = match entry.status {
+                        McpServerStatus::Ready => McpReadiness::Configured,
+                        McpServerStatus::NeedsValue { .. } => McpReadiness::NeedsValue,
+                        McpServerStatus::NeedsSignIn => continue,
+                    };
+                    servers.push(SessionMcpServer {
+                        name: entry.config.name,
+                        readiness,
+                    });
+                }
+                Ok(servers)
+            })
+            .await
+            .map_err(|_| ServiceError::unavailable("managed MCP catalog unavailable"))
+    }
+
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    pub(crate) fn read_counts(&self) -> (usize, usize) {
+        (
+            self.catalog_reads.load(Ordering::Relaxed),
+            self.vault_reads.load(Ordering::Relaxed),
+        )
+    }
+
     /// Reads every stored value and OAuth grant once, so each is sealed now
     /// rather than at its next use, then reports how many vault files are
     /// still not sealed records: a count, never names. Client registrations
@@ -1016,6 +1089,9 @@ impl McpServerService {
             let scope = match scope.as_str() {
                 "session" => {
                     let session = fleet_core::SessionId::from_uuid(uuid);
+                    if let Some(manager) = self.sessions.get().and_then(Weak::upgrade) {
+                        manager.invalidate_mcp_list(session);
+                    }
                     sessions.push(session);
                     SelectionScope::Session(session)
                 }

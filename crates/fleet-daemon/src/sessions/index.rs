@@ -422,6 +422,15 @@ impl Live {
         self.process_bindings.identities()
     }
 
+    pub(super) fn dedicated_root(&self, root: crate::ctx::ProcessIdentity) -> bool {
+        let state = self.process_bindings.state.lock();
+        state.active
+            && !state.pooled
+            && !state.unresolved
+            && state.identities.len() == 1
+            && state.identities.contains_key(&root)
+    }
+
     pub(super) fn bound_harness_process(&self, pid: u32) -> Option<crate::ctx::ProcessIdentity> {
         let bindings = self.process_bindings.state.lock();
         let mut matching = bindings

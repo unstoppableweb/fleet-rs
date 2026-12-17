@@ -60,6 +60,7 @@ pub(super) enum Outbound {
 
 #[derive(Debug)]
 pub(super) struct RunToolReply {
+    pub(super) list: Option<crate::kernel::McpListGuard>,
     pub(super) reply: Response,
     pub(super) caller: Caller,
     pub(super) generation: Option<u64>,
@@ -275,17 +276,23 @@ async fn flush(
                     Pin::new(&mut *sock).poll_write(cx, bytes)
                 };
                 if !refused {
-                    if let Some(result) =
-                        reply
+                    let result = match &reply.list {
+                        Some(list) => {
+                            list.release(&reply.sessions, &reply.caller, reply.generation, || {
+                                write(buf)
+                            })
+                        }
+                        None => reply
                             .sessions
                             .with_tool_caller(&reply.caller, reply.generation, |_| write(buf))
-                    {
-                        return result;
-                    }
+                            .ok_or_else(ServiceError::run_tool_unauthorized),
+                    };
+                    let error = match result {
+                        Ok(result) => return result,
+                        Err(error) => Response::err(reply.reply.id, error.into()),
+                    };
                     refused = true;
                     buf.clear();
-                    let error =
-                        Response::err(reply.reply.id, ServiceError::run_tool_unauthorized().into());
                     encode_or_substitute(buf, codec, &Outbound::response(error));
                 }
                 write(buf)
