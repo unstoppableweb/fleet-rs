@@ -649,6 +649,9 @@ async fn check_spawned_server_pid(
         }
         return Ok(SpawnedPidCheck::WaitingForChildExit);
     }
+    if exited.is_some() && *other_daemon_holds_lock {
+        return Err(ClientError::NotRunning(paths.socket.clone()));
+    }
     Err(ClientError::ServerIdentity(format!(
         "connected daemon pid {client_pid} does not match spawned fleetd pid {spawned_pid}"
     )))
@@ -1180,6 +1183,10 @@ mod tests {
         assert!(!should_retry_connect(&session_only, &mut cred_retries));
         assert_eq!(cred_retries, 0);
 
+        let id_err = ClientError::ServerIdentity("mismatch".into());
+        assert!(!should_retry_connect(&id_err, &mut cred_retries));
+        assert!(id_err.to_string().contains("mismatch"));
+
         #[cfg(windows)]
         {
             let plain_aborted = ClientError::io(
@@ -1189,10 +1196,7 @@ mod tests {
             assert!(!plain_aborted.is_outdated_discovery());
             assert!(!plain_aborted.is_retryable_connect());
             assert!(!should_retry_connect(&plain_aborted, &mut cred_retries));
-
-            let id_err = ClientError::ServerIdentity("mismatch".into());
             assert!(!id_err.is_outdated_discovery());
-            assert!(!should_retry_connect(&id_err, &mut cred_retries));
         }
     }
 
@@ -1395,6 +1399,23 @@ mod tests {
         .unwrap();
         assert!(exited.is_some() && !other_holds_lock);
 
+        // With fleetd.lock free and other_holds_lock false, a mismatched PID returns ServerIdentity.
+        let id_err = check_spawned_server_pid(
+            &paths,
+            child_pid.wrapping_add(4),
+            &mut child,
+            &mut exited,
+            &mut other_holds_lock,
+            deadline,
+            &timeout_error,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(id_err, ClientError::ServerIdentity(_)),
+            "{id_err:?}"
+        );
+
         // Another same-user daemon acquires fleetd.lock afterward.
         let lock =
             fleet_core::win_ipc_acl::open_private_file(&paths.run_dir.join("fleetd.lock"), true)
@@ -1417,7 +1438,7 @@ mod tests {
         assert!(other_holds_lock);
         drop(lock);
 
-        // Once fleetd.lock is released, a cached other_holds_lock flag does not accept a mismatched PID.
+        // Once fleetd.lock is released while other_holds_lock is true, a mismatched PID returns NotRunning.
         let err = check_spawned_server_pid(
             &paths,
             child_pid.wrapping_add(4),
@@ -1429,7 +1450,10 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err, ClientError::ServerIdentity(_)), "{err:?}");
+        assert!(
+            matches!(err, ClientError::NotRunning(ref p) if p == &paths.socket),
+            "{err:?}"
+        );
     }
 
     #[cfg(windows)]
