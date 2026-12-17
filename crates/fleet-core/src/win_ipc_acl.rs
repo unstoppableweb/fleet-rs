@@ -355,9 +355,9 @@ fn verify_safe_to_tighten(dacl: Raw, usid: Raw) -> io::Result<()> {
                     ci_mask |= eff;
                 }
             }
-        } else if !is_system_or_admin_sid(sid) && (mask & UNTRUSTED_WRITE_MASK) != 0 {
+        } else if !is_system_or_admin_sid(sid) {
             return Err(denied(
-                "existing directory grants untrusted write or permission rights",
+                "existing directory grants access to an unexpected principal",
             ));
         }
     }
@@ -431,7 +431,8 @@ fn resolve_walk_path(path: &Path) -> io::Result<Cow<'_, Path>> {
     }
 }
 
-const SHARING_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
+/// Default retry budget for transient Windows sharing violations.
+pub const SHARING_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
 
 fn retry_sharing_until<T>(
     deadline: std::time::Instant,
@@ -603,10 +604,14 @@ fn create_private_child_dir(
 ///
 /// Walks existing ancestors without following reparse points, creates missing components with
 /// a protected owner-only DACL, and tightens an existing user-owned leaf directory whose DACL
-/// contains no deny ACEs, grants full inheritable owner access, and grants no untrusted write
-/// or permission rights.
+/// contains no deny ACEs, grants full inheritable owner access, and lists only the current
+/// user, `SYSTEM`, or `BUILTIN\Administrators`.
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    let deadline = std::time::Instant::now() + SHARING_RETRY_BUDGET;
+    ensure_private_dir_until(dir, std::time::Instant::now() + SHARING_RETRY_BUDGET)
+}
+
+/// Like [`ensure_private_dir`], sharing `deadline` across all internal sharing retries.
+pub fn ensure_private_dir_until(dir: &Path, deadline: std::time::Instant) -> io::Result<()> {
     let abs = resolve_walk_path(dir)?;
     let (mut pinned, tail) = retry_sharing_until(deadline, || {
         win_fs::walk_existing_prefix_pinned_no_follow_no_retry(&abs)
@@ -690,7 +695,19 @@ pub fn create_private_file_new(path: &Path) -> io::Result<File> {
 
 /// Opens (or creates when `create` is true) a non-reparse owner-only file without delete sharing.
 pub fn open_private_file(path: &Path, create: bool) -> io::Result<File> {
-    let deadline = std::time::Instant::now() + SHARING_RETRY_BUDGET;
+    open_private_file_until(
+        path,
+        create,
+        std::time::Instant::now() + SHARING_RETRY_BUDGET,
+    )
+}
+
+/// Like [`open_private_file`], sharing `deadline` across all internal sharing retries.
+pub fn open_private_file_until(
+    path: &Path,
+    create: bool,
+    deadline: std::time::Instant,
+) -> io::Result<File> {
     let abs = resolve_walk_path(path)?;
     let (parent, leaf) =
         retry_sharing_until(deadline, || win_fs::open_parent_and_leaf_no_follow(&abs))?;
@@ -810,11 +827,16 @@ pub fn open_private_read_no_retry(path: &Path) -> io::Result<File> {
 /// Opens an existing non-reparse owner-only file for append-only writes without following
 /// ancestor reparse points or allowing delete sharing.
 pub fn open_private_append(path: &Path) -> io::Result<File> {
+    open_private_append_until(path, std::time::Instant::now() + SHARING_RETRY_BUDGET)
+}
+
+/// Like [`open_private_append`], sharing `deadline` across all internal sharing retries.
+pub fn open_private_append_until(path: &Path, deadline: std::time::Instant) -> io::Result<File> {
     open_private_existing_until(
         path,
         PRIVATE_APPEND_ACCESS,
         win_fs::SHARE_NO_DELETE,
-        std::time::Instant::now() + SHARING_RETRY_BUDGET,
+        deadline,
     )
 }
 
@@ -1264,6 +1286,21 @@ mod tests {
             assert_eq!(handle_sddl(&dir_h), before, "case {nm} DACL mutated");
             win_fs::delete_handle(&dir_h).unwrap();
         }
+        // Unexpected principal with read-only ACE (e.g. OWNER RIGHTS `OW`) must not be stripped.
+        let ow_dir = base.join("owner_rights");
+        let ow_h = create_dir_with_sddl(
+            &ow_dir,
+            &format!("O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FR;;;OW)"),
+        );
+        let ow_before = handle_sddl(&ow_h);
+        drop(ow_h);
+        assert_eq!(
+            ensure_private_dir(&ow_dir).unwrap_err().kind(),
+            K::PermissionDenied,
+            "case owner_rights should be refused"
+        );
+        let ow_after = handle_sddl(&win_fs::open_dir_walk_no_follow(&ow_dir).unwrap());
+        assert_eq!(ow_after, ow_before, "case owner_rights DACL mutated");
     }
 
     #[test]

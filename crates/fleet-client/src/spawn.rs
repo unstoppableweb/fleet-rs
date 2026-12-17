@@ -161,16 +161,28 @@ impl SpawnLock {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(all(test, windows))]
     fn try_acquire(paths: &Paths) -> Result<Option<Self>, SpawnError> {
+        Self::try_acquire_until(
+            paths,
+            std::time::Instant::now() + fleet_core::win_ipc_acl::SHARING_RETRY_BUDGET,
+        )
+    }
+
+    #[cfg(windows)]
+    fn try_acquire_until(
+        paths: &Paths,
+        deadline: std::time::Instant,
+    ) -> Result<Option<Self>, SpawnError> {
         use fleet_core::win_ipc_acl as acl;
         let lock_err = |source| SpawnError::Lock {
             path: paths.spawn_lock.clone(),
             source,
         };
-        acl::ensure_private_dir(&paths.home).map_err(lock_err)?;
-        acl::ensure_private_dir(&paths.run_dir).map_err(lock_err)?;
-        let file = acl::open_private_file(&paths.spawn_lock, true).map_err(lock_err)?;
+        acl::ensure_private_dir_until(&paths.home, deadline).map_err(lock_err)?;
+        acl::ensure_private_dir_until(&paths.run_dir, deadline).map_err(lock_err)?;
+        let file =
+            acl::open_private_file_until(&paths.spawn_lock, true, deadline).map_err(lock_err)?;
         match file.try_lock() {
             Ok(()) => Ok(Some(Self { _file: file })),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
@@ -196,7 +208,12 @@ fn stderr_path(paths: &Paths) -> PathBuf {
 
 fn truncate_stderr(paths: &Paths) -> io::Result<()> {
     #[cfg(windows)]
-    return fleet_core::win_ipc_acl::open_private_file(&stderr_path(paths), false)?.set_len(0);
+    return fleet_core::win_ipc_acl::open_private_file_until(
+        &stderr_path(paths),
+        false,
+        std::time::Instant::now(),
+    )?
+    .set_len(0);
     #[cfg(not(windows))]
     OpenOptions::new()
         .append(true)
@@ -218,12 +235,12 @@ fn open_stderr(paths: &Paths) -> io::Result<File> {
 }
 
 #[cfg(windows)]
-fn open_stderr(paths: &Paths) -> io::Result<File> {
+fn open_stderr_until(paths: &Paths, deadline: std::time::Instant) -> io::Result<File> {
     let path = stderr_path(paths);
-    let file = fleet_core::win_ipc_acl::open_private_file(&path, true)?;
+    let file = fleet_core::win_ipc_acl::open_private_file_until(&path, true, deadline)?;
     file.set_len(0)?;
     let id = fleet_core::win_fs::file_identity(&file)?.stable_id()?;
-    let append = fleet_core::win_ipc_acl::open_private_append(&path)?;
+    let append = fleet_core::win_ipc_acl::open_private_append_until(&path, deadline)?;
     if fleet_core::win_fs::file_identity(&append)?.stable_id()? != id {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -232,6 +249,14 @@ fn open_stderr(paths: &Paths) -> io::Result<File> {
     }
     drop(file);
     Ok(append)
+}
+
+#[cfg(all(test, windows))]
+fn open_stderr(paths: &Paths) -> io::Result<File> {
+    open_stderr_until(
+        paths,
+        std::time::Instant::now() + fleet_core::win_ipc_acl::SHARING_RETRY_BUDGET,
+    )
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -264,569 +289,184 @@ fn read_tail(path: &Path) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-async fn read_tail_async(path: PathBuf) -> String {
-    tokio::task::spawn_blocking(move || read_tail(&path))
-        .await
-        .unwrap_or_default()
+#[cfg(windows)]
+async fn read_tail_bounded(path: PathBuf) -> String {
+    const TAIL_BUDGET: Duration = Duration::from_millis(50);
+    tokio::time::timeout(
+        TAIL_BUDGET,
+        tokio::task::spawn_blocking(move || read_tail(&path)),
+    )
+    .await
+    .ok()
+    .and_then(std::result::Result::ok)
+    .unwrap_or_default()
 }
 
 #[cfg(windows)]
-#[derive(Debug)]
-enum SpawnedChild {
-    Std(Child),
-    Detached {
-        process: std::os::windows::io::OwnedHandle,
-        #[cfg(test)]
-        pid: u32,
-    },
+fn capped_win_deadline(deadline: Instant) -> Option<std::time::Instant> {
+    let rem = deadline.checked_duration_since(Instant::now())?;
+    if rem.is_zero() {
+        return None;
+    }
+    Some(std::time::Instant::now() + fleet_core::win_ipc_acl::SHARING_RETRY_BUDGET.min(rem))
 }
 
-#[cfg(not(windows))]
-#[derive(Debug)]
-struct SpawnedChild(Child);
-
-impl SpawnedChild {
-    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        #[cfg(not(windows))]
-        {
-            self.0.try_wait()
+#[cfg(windows)]
+async fn try_acquire_lock_until(
+    paths: &Paths,
+    deadline: Instant,
+    timeout_error: &impl Fn() -> ClientError,
+) -> Result<Option<SpawnLock>> {
+    let Some(op_deadline) = capped_win_deadline(deadline) else {
+        return Err(timeout_error());
+    };
+    let paths = paths.clone();
+    let handle = tokio::task::spawn_blocking(move || {
+        if std::time::Instant::now() >= op_deadline {
+            return None;
         }
-
-        #[cfg(windows)]
-        match self {
-            Self::Std(child) => child.try_wait(),
-            Self::Detached { process, .. } => {
-                use std::os::windows::io::AsRawHandle as _;
-                use std::os::windows::process::ExitStatusExt as _;
-                use windows_sys::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
-                use windows_sys::Win32::System::Threading::{
-                    GetExitCodeProcess, WaitForSingleObject,
-                };
-                let raw = process.as_raw_handle().cast();
-                // SAFETY: `process` owns a valid Win32 process handle.
-                match unsafe { WaitForSingleObject(raw, 0) } {
-                    WAIT_TIMEOUT => Ok(None),
-                    WAIT_OBJECT_0 => {
-                        let mut code = 0u32;
-                        // SAFETY: `raw` is a valid process handle and `code` is writable.
-                        if unsafe { GetExitCodeProcess(raw, &raw mut code) } == 0 {
-                            return Err(io::Error::last_os_error());
-                        }
-                        Ok(Some(ExitStatus::from_raw(code)))
-                    }
-                    WAIT_FAILED => Err(io::Error::last_os_error()),
-                    status => Err(io::Error::other(format!("unexpected wait status {status}"))),
-                }
-            }
-        }
-    }
-
-    fn wait(self) {
-        #[cfg(not(windows))]
-        {
-            let mut child = self.0;
-            let _ = child.wait();
-        }
-        #[cfg(windows)]
-        match self {
-            Self::Std(mut child) => {
-                let _ = child.wait();
-            }
-            Self::Detached { process, .. } => {
-                use std::os::windows::io::AsRawHandle as _;
-                use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
-                // SAFETY: `process` owns a valid Win32 process handle.
-                let _ = unsafe { WaitForSingleObject(process.as_raw_handle().cast(), INFINITE) };
-            }
-        }
-    }
-
-    #[cfg(all(test, windows))]
-    fn id(&self) -> u32 {
-        match self {
-            Self::Std(child) => child.id(),
-            Self::Detached { pid, .. } => *pid,
-        }
+        Some(SpawnLock::try_acquire_until(&paths, op_deadline))
+    });
+    match tokio::time::timeout_at(deadline, handle).await {
+        Ok(Ok(Some(res))) => res.map_err(ClientError::from),
+        Ok(Ok(None)) | Err(_) => Err(timeout_error()),
+        Ok(Err(error)) => Err(ClientError::io("spawn lock task", io::Error::other(error))),
     }
 }
 
 #[cfg(windows)]
-mod win_launch {
-    use std::ffi::{OsStr, OsString, c_void};
-    use std::io;
-    use std::mem::size_of;
-    use std::os::windows::ffi::OsStrExt as _;
-    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
-    use std::path::{Path, PathBuf};
-    use std::ptr::{self, null, null_mut};
-
-    use super::{FLEETD_BIN_NAME, Paths, SpawnError, SpawnedChild, open_stderr};
-
-    const GENERIC_READ: u32 = 0x8000_0000;
-    const GENERIC_WRITE: u32 = 0x4000_0000;
-    const FILE_SHARE_READ: u32 = 0x0000_0001;
-    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
-    const OPEN_EXISTING: u32 = 3;
-    const DUPLICATE_SAME_ACCESS: u32 = 2;
-    const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
-    const CREATE_SUSPENDED: u32 = 0x0000_0004;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
-    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
-    const INFINITE: u32 = 0xFFFF_FFFF;
-
-    #[repr(C)]
-    struct SecurityAttributes {
-        n_length: u32,
-        lp_security_descriptor: *mut c_void,
-        b_inherit_handle: i32,
+async fn daemon_is_locked_until(
+    paths: &Paths,
+    deadline: Instant,
+    timeout_error: &impl Fn() -> ClientError,
+) -> Result<bool> {
+    let Some(op_deadline) = capped_win_deadline(deadline) else {
+        return Err(timeout_error());
+    };
+    let paths = paths.clone();
+    let handle = tokio::task::spawn_blocking(move || {
+        if std::time::Instant::now() >= op_deadline {
+            return None;
+        }
+        Some(paths.daemon_is_locked_until(op_deadline))
+    });
+    match tokio::time::timeout_at(deadline, handle).await {
+        Ok(Ok(Some(res))) => res,
+        Ok(Ok(None)) | Err(_) => Err(timeout_error()),
+        Ok(Err(error)) => Err(ClientError::io(
+            "probe daemon lock task",
+            io::Error::other(error),
+        )),
     }
+}
 
-    #[repr(C)]
-    pub(super) struct StartupInfoW {
-        cb: u32,
-        lp_reserved: *mut u16,
-        lp_desktop: *mut u16,
-        lp_title: *mut u16,
-        dw_x: u32,
-        dw_y: u32,
-        dw_x_size: u32,
-        dw_y_size: u32,
-        dw_x_count_chars: u32,
-        dw_y_count_chars: u32,
-        dw_fill_attribute: u32,
-        dw_flags: u32,
-        w_show_window: u16,
-        cb_reserved2: u16,
-        lp_reserved2: *mut u8,
-        h_std_input: *mut c_void,
-        h_std_output: *mut c_void,
-        h_std_error: *mut c_void,
+#[cfg(windows)]
+async fn open_stderr_bounded(
+    paths: &Paths,
+    deadline: Instant,
+    timeout_error: &impl Fn() -> ClientError,
+) -> Result<Stdio> {
+    let Some(op_deadline) = capped_win_deadline(deadline) else {
+        return Err(timeout_error());
+    };
+    let paths = paths.clone();
+    let handle = tokio::task::spawn_blocking(move || {
+        if std::time::Instant::now() >= op_deadline {
+            return None;
+        }
+        Some(open_stderr_until(&paths, op_deadline))
+    });
+    match tokio::time::timeout_at(deadline, handle).await {
+        Ok(Ok(Some(Ok(file)))) => Ok(Stdio::from(file)),
+        Ok(Ok(Some(Err(_))) | Err(_)) => Ok(Stdio::null()),
+        Ok(Ok(None)) | Err(_) => Err(timeout_error()),
     }
+}
 
-    #[repr(C)]
-    pub(super) struct StartupInfoExW {
-        startup_info: StartupInfoW,
-        lp_attribute_list: *mut c_void,
-    }
-
-    #[repr(C)]
-    struct ProcessInformation {
-        h_process: *mut c_void,
-        h_thread: *mut c_void,
-        dw_process_id: u32,
-        dw_thread_id: u32,
-    }
-
+#[cfg(windows)]
+fn current_process_in_job() -> bool {
+    use std::ffi::c_void;
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentProcess() -> *mut c_void;
         fn IsProcessInJob(proc_h: *mut c_void, job: *mut c_void, res: *mut i32) -> i32;
-        fn CreateFileW(
-            name: *const u16,
-            access: u32,
-            share: u32,
-            sa: *const SecurityAttributes,
-            disp: u32,
-            flags: u32,
-            template: *mut c_void,
-        ) -> *mut c_void;
-        fn DuplicateHandle(
-            src_proc: *mut c_void,
-            src_h: *mut c_void,
-            dst_proc: *mut c_void,
-            dst_h: *mut *mut c_void,
-            access: u32,
-            inherit: i32,
-            options: u32,
-        ) -> i32;
-        fn InitializeProcThreadAttributeList(
-            list: *mut c_void,
-            attr_count: u32,
-            flags: u32,
-            size: *mut usize,
-        ) -> i32;
-        fn UpdateProcThreadAttribute(
-            list: *mut c_void,
-            flags: u32,
-            attr: usize,
-            val: *const c_void,
-            size: usize,
-            prev: *mut c_void,
-            ret_size: *mut usize,
-        ) -> i32;
-        fn DeleteProcThreadAttributeList(list: *mut c_void);
-        fn CreateProcessW(
-            app: *const u16,
-            cmd: *mut u16,
-            proc_sa: *const SecurityAttributes,
-            thread_sa: *const SecurityAttributes,
-            inherit: i32,
-            flags: u32,
-            env: *const c_void,
-            cwd: *const u16,
-            si: *const StartupInfoExW,
-            pi: *mut ProcessInformation,
-        ) -> i32;
-        fn ResumeThread(thread_h: *mut c_void) -> u32;
-        fn TerminateProcess(proc_h: *mut c_void, exit_code: u32) -> i32;
-        fn WaitForSingleObject(h: *mut c_void, ms: u32) -> u32;
     }
+    let mut in_job = 0i32;
+    // SAFETY: `GetCurrentProcess` returns the current process pseudo-handle; null job checks any job.
+    let ok = unsafe { IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &raw mut in_job) };
+    ok != 0 && in_job != 0
+}
 
-    struct AttrList {
-        buf: Vec<usize>,
+#[cfg(windows)]
+fn process_is_in_job(proc_h: *mut std::ffi::c_void) -> io::Result<bool> {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn IsProcessInJob(proc_h: *mut c_void, job: *mut c_void, res: *mut i32) -> i32;
     }
-
-    impl AttrList {
-        fn with_handles(handles: &[*mut c_void]) -> io::Result<Self> {
-            let mut size = 0usize;
-            // SAFETY: Querying required byte length for a 1-entry attribute list.
-            unsafe {
-                let _ = InitializeProcThreadAttributeList(null_mut(), 1, 0, &raw mut size);
-            }
-            if size == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut buf = vec![0usize; size.div_ceil(size_of::<usize>())];
-            // SAFETY: `buf` is aligned and holds at least `size` bytes.
-            if unsafe {
-                InitializeProcThreadAttributeList(buf.as_mut_ptr().cast(), 1, 0, &raw mut size)
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            let mut list = Self { buf };
-            let byte_len = handles.len().saturating_mul(size_of::<*mut c_void>());
-            // SAFETY: `list.as_mut_ptr()` is initialized and `handles` stays valid during `CreateProcessW`.
-            if unsafe {
-                UpdateProcThreadAttribute(
-                    list.as_mut_ptr(),
-                    0,
-                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                    handles.as_ptr().cast(),
-                    byte_len,
-                    null_mut(),
-                    null_mut(),
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(list)
-        }
-
-        fn as_mut_ptr(&mut self) -> *mut c_void {
-            self.buf.as_mut_ptr().cast()
-        }
+    let mut in_job = 0i32;
+    // SAFETY: `proc_h` is a valid Win32 process handle; null job checks any job.
+    if unsafe { IsProcessInJob(proc_h, std::ptr::null_mut(), &raw mut in_job) } == 0 {
+        return Err(io::Error::last_os_error());
     }
+    Ok(in_job != 0)
+}
 
-    impl Drop for AttrList {
-        fn drop(&mut self) {
-            // SAFETY: `self.buf` holds an initialized Win32 proc-thread attribute list.
-            unsafe { DeleteProcThreadAttributeList(self.as_mut_ptr()) };
+#[cfg(windows)]
+fn spawn_with_job_check(mut cmd: Command, bin: &Path, detach: bool) -> Result<Child, SpawnError> {
+    use std::os::windows::io::AsRawHandle as _;
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    let path_free_err = |source| SpawnError::Launch {
+        bin: PathBuf::from(FLEETD_BIN_NAME),
+        source,
+    };
+    let flags = if detach {
+        CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB
+    } else {
+        CREATE_NO_WINDOW
+    };
+    let mut child = match cmd.creation_flags(flags).spawn() {
+        Ok(child) => child,
+        Err(source) if detach && source.raw_os_error() == Some(5) && current_process_in_job() => {
+            return Err(path_free_err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "detached launch with CREATE_BREAKAWAY_FROM_JOB failed \
+                     (the current job object may forbid breakaway): {source}"
+                ),
+            )));
         }
-    }
-
-    pub(super) fn current_process_in_job() -> bool {
-        let mut in_job = 0i32;
-        // SAFETY: `GetCurrentProcess` returns the current process pseudo-handle; null job checks any job.
-        let ok = unsafe { IsProcessInJob(GetCurrentProcess(), null_mut(), &raw mut in_job) };
-        ok != 0 && in_job != 0
-    }
-
-    fn process_in_any_job(proc_h: &OwnedHandle) -> io::Result<bool> {
-        let mut in_job = 0i32;
-        // SAFETY: `proc_h` owns a valid Win32 process handle; null job checks any job.
-        let ok = unsafe { IsProcessInJob(proc_h.as_raw_handle(), null_mut(), &raw mut in_job) };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
+        Err(source) => {
+            return Err(SpawnError::Launch {
+                bin: bin.to_owned(),
+                source,
+            });
         }
-        Ok(in_job != 0)
-    }
-
-    fn terminate_and_reap(proc_h: &OwnedHandle) {
-        let raw = proc_h.as_raw_handle();
-        // SAFETY: `proc_h` owns a valid Win32 process handle with terminate and wait rights.
-        unsafe {
-            if TerminateProcess(raw, 1) != 0 {
-                let _ = WaitForSingleObject(raw, INFINITE);
-            }
-        }
-    }
-
-    fn open_inheritable_nul() -> io::Result<OwnedHandle> {
-        let nul: [u16; 8] = [
-            u16::from(b'\\'),
-            u16::from(b'\\'),
-            u16::from(b'.'),
-            u16::from(b'\\'),
-            u16::from(b'N'),
-            u16::from(b'U'),
-            u16::from(b'L'),
-            0,
-        ];
-        let sa = SecurityAttributes {
-            n_length: u32::try_from(size_of::<SecurityAttributes>()).unwrap_or(0),
-            lp_security_descriptor: null_mut(),
-            b_inherit_handle: 1,
-        };
-        // SAFETY: `nul` is NUL-terminated UTF-16 and `sa` stays valid for the call.
-        let raw = unsafe {
-            CreateFileW(
-                nul.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                &raw const sa,
-                OPEN_EXISTING,
-                0,
-                null_mut(),
-            )
-        };
-        if raw == ptr::without_provenance_mut(usize::MAX) || raw.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `CreateFileW` returned a fresh owned handle.
-        Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
-    }
-
-    fn dup_inheritable(file: &std::fs::File) -> io::Result<OwnedHandle> {
-        let mut out = null_mut();
-        // SAFETY: `file` owns a valid handle and `GetCurrentProcess` returns the pseudo-handle.
-        let ok = unsafe {
-            let cur = GetCurrentProcess();
-            DuplicateHandle(
-                cur,
-                file.as_raw_handle(),
-                cur,
-                &raw mut out,
-                0,
-                1,
-                DUPLICATE_SAME_ACCESS,
-            )
-        };
-        if ok == 0 || out.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `DuplicateHandle` returned a fresh owned handle.
-        Ok(unsafe { OwnedHandle::from_raw_handle(out) })
-    }
-
-    pub(super) fn append_win_arg(
-        cmd: &mut Vec<u16>,
-        arg: &OsStr,
-        force_quote: bool,
-    ) -> io::Result<()> {
-        let units: Vec<u16> = arg.encode_wide().collect();
-        if units.contains(&0) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "embedded NUL in command argument",
-            ));
-        }
-        let quote = force_quote
-            || units.is_empty()
-            || units
-                .iter()
-                .any(|&u| u == u16::from(b' ') || u == u16::from(b'\t') || u == u16::from(b'"'));
-        if quote {
-            cmd.push(u16::from(b'"'));
-        }
-        let mut backslashes = 0usize;
-        for &u in &units {
-            if u == u16::from(b'\\') {
-                backslashes += 1;
-            } else if u == u16::from(b'"') {
-                cmd.extend(std::iter::repeat_n(u16::from(b'\\'), backslashes * 2 + 1));
-                backslashes = 0;
-                cmd.push(u);
-            } else {
-                cmd.extend(std::iter::repeat_n(u16::from(b'\\'), backslashes));
-                backslashes = 0;
-                cmd.push(u);
-            }
-        }
-        if quote {
-            cmd.extend(std::iter::repeat_n(u16::from(b'\\'), backslashes * 2));
-            cmd.push(u16::from(b'"'));
-        } else {
-            cmd.extend(std::iter::repeat_n(u16::from(b'\\'), backslashes));
-        }
-        Ok(())
-    }
-
-    fn build_command_line(bin: &Path, argv: &[OsString]) -> io::Result<Vec<u16>> {
-        let mut cmd = Vec::new();
-        append_win_arg(&mut cmd, bin.as_os_str(), true)?;
-        for arg in argv {
-            cmd.push(u16::from(b' '));
-            append_win_arg(&mut cmd, arg.as_os_str(), false)?;
-        }
-        cmd.push(0);
-        Ok(cmd)
-    }
-
-    pub(super) fn app_name_wide(bin: &Path) -> io::Result<Option<Vec<u16>>> {
-        let raw: Vec<u16> = bin.as_os_str().encode_wide().collect();
-        if raw.contains(&0) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "embedded NUL in executable path",
-            ));
-        }
-        let has_path_syntax = raw
-            .iter()
-            .any(|&u| u == u16::from(b'\\') || u == u16::from(b'/') || u == u16::from(b':'));
-        if !has_path_syntax {
-            if raw.contains(&u16::from(b'"')) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "embedded quote in executable name",
-                ));
-            }
-            return Ok(None);
-        }
-        if bin.is_file() {
-            let mut out = raw;
-            out.push(0);
-            return Ok(Some(out));
-        }
-        let mut exe_os = bin.as_os_str().to_os_string();
-        exe_os.push(".exe");
-        if Path::new(&exe_os).is_file() {
-            let mut out: Vec<u16> = exe_os.encode_wide().collect();
-            out.push(0);
-            return Ok(Some(out));
-        }
-        if bin.extension().is_some() {
-            let mut out = raw;
-            out.push(0);
-            return Ok(Some(out));
-        }
-        if raw.contains(&u16::from(b'"')) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "embedded quote in executable path",
-            ));
-        }
-        Ok(None)
-    }
-
-    pub(super) fn launch_detached_suspended(
-        bin: &Path,
-        argv: &[OsString],
-        paths: &Paths,
-    ) -> Result<SpawnedChild, SpawnError> {
-        let err_with_bin = |source| SpawnError::Launch {
-            bin: bin.to_owned(),
-            source,
-        };
-        let path_free_err = |source| SpawnError::Launch {
-            bin: PathBuf::from(FLEETD_BIN_NAME),
-            source,
-        };
-        let app_w = app_name_wide(bin).map_err(err_with_bin)?;
-        let mut cmd_w = build_command_line(bin, argv).map_err(err_with_bin)?;
-        let nul = open_inheritable_nul().map_err(err_with_bin)?;
-        let stderr_dup = open_stderr(paths)
-            .ok()
-            .and_then(|file| dup_inheritable(&file).ok());
-        let mut handles = vec![nul.as_raw_handle()];
-        let h_err = if let Some(ref err_h) = stderr_dup {
-            handles.push(err_h.as_raw_handle());
-            err_h.as_raw_handle()
-        } else {
-            nul.as_raw_handle()
-        };
-        let mut attr_list = AttrList::with_handles(&handles).map_err(err_with_bin)?;
-        // SAFETY: Zero-initializing `STARTUPINFOEXW` and `PROCESS_INFORMATION` POD structs.
-        let (mut si, mut pi): (StartupInfoExW, ProcessInformation) =
-            unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
-        si.startup_info.cb = u32::try_from(size_of::<StartupInfoExW>()).unwrap_or(0);
-        si.startup_info.dw_flags = STARTF_USESTDHANDLES;
-        si.startup_info.h_std_input = nul.as_raw_handle();
-        si.startup_info.h_std_output = nul.as_raw_handle();
-        si.startup_info.h_std_error = h_err;
-        si.lp_attribute_list = attr_list.as_mut_ptr();
-
-        let flags = CREATE_NO_WINDOW
-            | CREATE_NEW_PROCESS_GROUP
-            | CREATE_BREAKAWAY_FROM_JOB
-            | CREATE_SUSPENDED
-            | EXTENDED_STARTUPINFO_PRESENT;
-        let app_ptr = app_w.as_ref().map_or(null(), Vec::as_ptr);
-        // SAFETY: `app_ptr`, `cmd_w`, `si`, `attr_list`, and `handles` remain valid across the call.
-        let created = unsafe {
-            CreateProcessW(
-                app_ptr,
-                cmd_w.as_mut_ptr(),
-                null(),
-                null(),
-                1,
-                flags,
-                null(),
-                null(),
-                &raw const si,
-                &raw mut pi,
-            )
-        };
-        drop(attr_list);
-        drop(stderr_dup);
-        drop(nul);
-        if created == 0 {
-            let source = io::Error::last_os_error();
-            if source.raw_os_error() == Some(5) && current_process_in_job() {
-                return Err(path_free_err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "detached launch with CREATE_BREAKAWAY_FROM_JOB failed \
-                         (the current job object may forbid breakaway): {source}"
-                    ),
-                )));
-            }
-            return Err(err_with_bin(source));
-        }
-        // SAFETY: `CreateProcessW` succeeded and returned owned process and thread handles.
-        let (proc_h, thread_h) = unsafe {
-            (
-                OwnedHandle::from_raw_handle(pi.h_process),
-                OwnedHandle::from_raw_handle(pi.h_thread),
-            )
-        };
-        match process_in_any_job(&proc_h) {
+    };
+    if detach {
+        match process_is_in_job(child.as_raw_handle()) {
             Ok(false) => {}
             Ok(true) => {
-                terminate_and_reap(&proc_h);
-                drop(thread_h);
-                drop(proc_h);
+                if child.kill().is_ok() {
+                    let _ = child.wait();
+                }
                 return Err(path_free_err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "detached process remained inside a Windows job object",
                 )));
             }
             Err(source) => {
-                terminate_and_reap(&proc_h);
-                drop(thread_h);
-                drop(proc_h);
+                if child.kill().is_ok() {
+                    let _ = child.wait();
+                }
                 return Err(path_free_err(source));
             }
         }
-        // SAFETY: `thread_h` owns the suspended primary thread of the newly created process.
-        if unsafe { ResumeThread(thread_h.as_raw_handle()) } == u32::MAX {
-            let source = io::Error::last_os_error();
-            terminate_and_reap(&proc_h);
-            drop(thread_h);
-            drop(proc_h);
-            return Err(path_free_err(source));
-        }
-        drop(thread_h);
-        Ok(SpawnedChild::Detached {
-            process: proc_h,
-            #[cfg(test)]
-            pid: pi.dw_process_id,
-        })
     }
+    Ok(child)
 }
 
 #[cfg(windows)]
@@ -835,39 +475,21 @@ fn launch(
     paths: &Paths,
     args: &[OsString],
     detach: bool,
-) -> Result<SpawnedChild, SpawnError> {
-    use std::os::windows::process::CommandExt as _;
-    const BASE: u32 = 0x0800_0200; // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
-    if detach {
-        let mut argv = Vec::with_capacity(args.len() + 3);
-        argv.push(OsString::from("--home"));
-        argv.push(paths.home.as_os_str().to_os_string());
-        argv.extend(args.iter().cloned());
-        argv.push(OsString::from("--detach"));
-        return win_launch::launch_detached_suspended(bin, &argv, paths);
-    }
-    let stderr = open_stderr(paths).map_or_else(|_| Stdio::null(), Stdio::from);
+    stderr: Stdio,
+) -> Result<Child, SpawnError> {
     let mut cmd = Command::new(bin);
     cmd.arg("--home").arg(&paths.home).args(args);
+    if detach {
+        cmd.arg("--detach");
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr);
-    cmd.creation_flags(BASE)
-        .spawn()
-        .map(SpawnedChild::Std)
-        .map_err(|source| SpawnError::Launch {
-            bin: bin.to_owned(),
-            source,
-        })
+    spawn_with_job_check(cmd, bin, detach)
 }
 
 #[cfg(not(windows))]
-fn launch(
-    bin: &Path,
-    paths: &Paths,
-    args: &[OsString],
-    detach: bool,
-) -> Result<SpawnedChild, SpawnError> {
+fn launch(bin: &Path, paths: &Paths, args: &[OsString], detach: bool) -> Result<Child, SpawnError> {
     let launch_err = |source| SpawnError::Launch {
         bin: bin.to_owned(),
         source,
@@ -889,17 +511,16 @@ fn launch(
         // ARCHITECTURE §4 "Callers"). Without it (a daemon an agent starts), it
         // stays in the caller's session on purpose.
         .spawn()
-        .map(SpawnedChild)
         .map_err(launch_err)
 }
 
 /// Waits for the child on a helper thread so that a daemon exiting while
 /// this (long-lived) process still runs does not linger as a zombie.
-fn reap(child: SpawnedChild) {
+fn reap(mut child: Child) {
     let _ = std::thread::Builder::new()
         .name("fleetd-reaper".into())
         .spawn(move || {
-            child.wait();
+            let _ = child.wait();
         });
 }
 
@@ -907,24 +528,27 @@ pub(crate) async fn connect_or_spawn(
     connector: &Connector,
     spawn: &SpawnOptions,
 ) -> Result<Client> {
-    let mut tail_loaded = false;
-    let mut result = connect_or_spawn_inner(connector, spawn, &mut tail_loaded).await;
-    if !tail_loaded && let Err(ClientError::Spawn(SpawnError::Timeout { log, .. })) = &mut result {
-        *log = read_tail_async(stderr_path(connector.paths())).await;
+    #[cfg(windows)]
+    {
+        let mut result = connect_or_spawn_inner(connector, spawn).await;
+        if let Err(ClientError::Spawn(SpawnError::Timeout { log, .. })) = &mut result {
+            *log = read_tail_bounded(stderr_path(connector.paths())).await;
+        }
+        result
     }
-    result
+    #[cfg(not(windows))]
+    connect_or_spawn_inner(connector, spawn).await
 }
 
-async fn connect_or_spawn_inner(
-    connector: &Connector,
-    spawn: &SpawnOptions,
-    tail_loaded: &mut bool,
-) -> Result<Client> {
+async fn connect_or_spawn_inner(connector: &Connector, spawn: &SpawnOptions) -> Result<Client> {
     let paths = connector.paths();
     let deadline = Instant::now() + spawn.timeout;
     let timeout_error = || {
         ClientError::Spawn(SpawnError::Timeout {
             after: spawn.timeout,
+            #[cfg(not(windows))]
+            log: read_tail(&stderr_path(paths)),
+            #[cfg(windows)]
             log: String::new(),
         })
     };
@@ -959,7 +583,15 @@ async fn connect_or_spawn_inner(
     // Serialize spawners; whoever waits keeps an eye out for the daemon.
     let mut delay = POLL_START;
     let lock = loop {
-        if let Some(lock) = SpawnLock::try_acquire(paths)? {
+        #[cfg(windows)]
+        if Instant::now() >= deadline {
+            return Err(timeout_error());
+        }
+        #[cfg(windows)]
+        let acquired = try_acquire_lock_until(paths, deadline, &timeout_error).await?;
+        #[cfg(not(windows))]
+        let acquired = SpawnLock::try_acquire(paths)?;
+        if let Some(lock) = acquired {
             break lock;
         }
         match tokio::time::timeout_at(deadline, connector.connect()).await {
@@ -989,11 +621,7 @@ async fn connect_or_spawn_inner(
     // Keep ownership of any launched child until the attempt ends. None
     // means we still have our one launch available when the old owner exits.
     let mut child = None;
-    let mut result = wait_for_daemon(connector, &mut child, spawn, deadline).await;
-    if let Err(ClientError::Spawn(SpawnError::Timeout { log, .. })) = &mut result {
-        *log = read_tail_async(stderr_path(paths)).await;
-        *tail_loaded = true;
-    }
+    let result = wait_for_daemon(connector, &mut child, spawn, deadline, timeout_error).await;
     drop(lock);
     if result.is_ok() {
         // Startup chatter is not interesting once we are up.
@@ -1007,16 +635,11 @@ async fn connect_or_spawn_inner(
 
 async fn wait_for_daemon(
     connector: &Connector,
-    child: &mut Option<SpawnedChild>,
+    child: &mut Option<Child>,
     spawn: &SpawnOptions,
     deadline: Instant,
+    timeout_error: impl Fn() -> ClientError,
 ) -> Result<Client> {
-    let timeout_error = || {
-        ClientError::Spawn(SpawnError::Timeout {
-            after: spawn.timeout,
-            log: String::new(),
-        })
-    };
     let mut delay = POLL_START;
     let mut exited: Option<(ExitStatus, Instant)> = None;
     let mut lost_start_race = false;
@@ -1033,11 +656,33 @@ async fn wait_for_daemon(
         // A shutdown, failed migration or crash can release the lock without
         // ever publishing a socket. We hold spawn.lock and may launch once;
         // retaining Some even after exit prevents any second launch.
-        if child.is_none() && !connector.paths().daemon_is_locked()? {
-            let bin = resolve_fleetd(spawn.fleetd_bin.as_deref())?;
-            tracing::info!(bin = %bin.display(), home = %connector.paths().home.display(), "starting fleetd");
-            let detach = crate::client::detach_spawned_daemon(connector.options());
-            *child = Some(launch(&bin, connector.paths(), &spawn.args, detach)?);
+        if child.is_none() {
+            #[cfg(windows)]
+            let locked =
+                daemon_is_locked_until(connector.paths(), deadline, &timeout_error).await?;
+            #[cfg(not(windows))]
+            let locked = connector.paths().daemon_is_locked()?;
+            if !locked {
+                let bin = resolve_fleetd(spawn.fleetd_bin.as_deref())?;
+                tracing::info!(bin = %bin.display(), home = %connector.paths().home.display(), "starting fleetd");
+                let detach = crate::client::detach_spawned_daemon(connector.options());
+                #[cfg(windows)]
+                {
+                    let stderr =
+                        open_stderr_bounded(connector.paths(), deadline, &timeout_error).await?;
+                    *child = Some(launch(
+                        &bin,
+                        connector.paths(),
+                        &spawn.args,
+                        detach,
+                        stderr,
+                    )?);
+                }
+                #[cfg(not(windows))]
+                {
+                    *child = Some(launch(&bin, connector.paths(), &spawn.args, detach)?);
+                }
+            }
         }
         if exited.is_none()
             && let Some(child) = child.as_mut()
@@ -1046,16 +691,34 @@ async fn wait_for_daemon(
             // Backstop for a direct fleetd racing our lock probe. Once it
             // reported AlreadyRunning, wait while the winner owns the lock,
             // including during a long pre-migration backup.
-            lost_start_race = connector.paths().daemon_is_locked()?
-                || read_tail_async(stderr_path(connector.paths()))
-                    .await
-                    .contains("another fleetd is already running");
+            #[cfg(windows)]
+            {
+                let locked =
+                    daemon_is_locked_until(connector.paths(), deadline, &timeout_error).await?;
+                lost_start_race = locked
+                    || read_tail_bounded(stderr_path(connector.paths()))
+                        .await
+                        .contains("another fleetd is already running");
+            }
+            #[cfg(not(windows))]
+            {
+                lost_start_race = connector.paths().daemon_is_locked()?
+                    || read_tail(&stderr_path(connector.paths()))
+                        .contains("another fleetd is already running");
+            }
             exited = Some((status, Instant::now()));
         }
-        if lost_start_race && !connector.paths().daemon_is_locked()? {
-            // Our single launch is spent and the winner is gone. Release
-            // spawn.lock via the caller so another attempt can recover.
-            return Err(ClientError::NotRunning(connector.paths().socket.clone()));
+        if lost_start_race {
+            #[cfg(windows)]
+            let locked =
+                daemon_is_locked_until(connector.paths(), deadline, &timeout_error).await?;
+            #[cfg(not(windows))]
+            let locked = connector.paths().daemon_is_locked()?;
+            if !locked {
+                // Our single launch is spent and the winner is gone. Release
+                // spawn.lock via the caller so another attempt can recover.
+                return Err(ClientError::NotRunning(connector.paths().socket.clone()));
+            }
         }
         // Our daemon died, but a rival may be coming up: allow it a moment,
         // then report what ours said.
@@ -1063,10 +726,11 @@ async fn wait_for_daemon(
             && !lost_start_race
             && at.elapsed() >= EXIT_GRACE
         {
-            return Err(ClientError::Spawn(SpawnError::Exited {
-                status,
-                log: read_tail_async(stderr_path(connector.paths())).await,
-            }));
+            #[cfg(windows)]
+            let log = read_tail_bounded(stderr_path(connector.paths())).await;
+            #[cfg(not(windows))]
+            let log = read_tail(&stderr_path(connector.paths()));
+            return Err(ClientError::Spawn(SpawnError::Exited { status, log }));
         }
         if Instant::now() >= deadline {
             return Err(timeout_error());
@@ -1490,18 +1154,45 @@ mod tests {
     #[test]
     #[ignore = "helper subprocess invoked by windows_detached_launch_enforces_job_breakaway"]
     fn windows_detached_launch_job_helper() {
-        use std::io::{Read as _, Write as _};
+        use std::io::Read as _;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-        if std::env::var_os("FLEET_TEST_JOB_ROLE").as_deref()
-            != Some(std::ffi::OsStr::new("launcher"))
-        {
+        let Some(role) = std::env::var_os("FLEET_TEST_JOB_ROLE") else {
+            return;
+        };
+        let home = PathBuf::from(std::env::var_os("FLEET_TEST_JOB_HOME").unwrap());
+        let paths = Paths::new(home);
+        let result_file = PathBuf::from(std::env::var_os("FLEET_TEST_RESULT_FILE").unwrap());
+        let write_result = |body: &str| {
+            let tmp = result_file.with_extension("tmp");
+            std::fs::write(&tmp, body.as_bytes()).unwrap();
+            std::fs::rename(&tmp, &result_file).unwrap();
+        };
+
+        if role == std::ffi::OsStr::new("cwd") {
+            let op_deadline =
+                std::time::Instant::now() + fleet_core::win_ipc_acl::SHARING_RETRY_BUDGET;
+            let stderr =
+                open_stderr_until(&paths, op_deadline).map_or_else(|_| Stdio::null(), Stdio::from);
+            let err =
+                launch(Path::new("fleet_cwd_probe.exe"), &paths, &[], true, stderr).unwrap_err();
+            let SpawnError::Launch { source, .. } = err else {
+                panic!("unexpected error variant: {err}");
+            };
+            assert_eq!(
+                source.kind(),
+                io::ErrorKind::NotFound,
+                "unexpected error for bare name with CWD decoy: {source}"
+            );
+            write_result("CWD_IGNORED");
             return;
         }
-        let home = PathBuf::from(std::env::var_os("FLEET_TEST_JOB_HOME").unwrap());
+        if role != std::ffi::OsStr::new("launcher") {
+            return;
+        }
+
         let bin = PathBuf::from(std::env::var_os("FLEET_TEST_JOB_BIN").unwrap());
         let expect = std::env::var("FLEET_TEST_JOB_EXPECT").unwrap();
-        let paths = Paths::new(home);
         let child_argv: Vec<OsString> = [
             "--exact",
             "spawn::tests::windows_detached_launch_child_marker",
@@ -1547,41 +1238,69 @@ mod tests {
             );
         };
 
-        let mut out = io::stdout().lock();
+        let op_deadline = std::time::Instant::now() + fleet_core::win_ipc_acl::SHARING_RETRY_BUDGET;
         match expect.as_str() {
             "ok" => {
-                let child = win_launch::launch_detached_suspended(&bin, &child_argv, &paths)
+                let mut cmd = Command::new(&bin);
+                cmd.args(&child_argv)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(
+                        open_stderr_until(&paths, op_deadline)
+                            .map_or_else(|_| Stdio::null(), Stdio::from),
+                    );
+                let mut child = spawn_with_job_check(cmd, &bin, true)
                     .expect("detached launch in breakaway-ok job");
-                writeln!(out, "FLEET_JOB_RESULT:OK:{}", child.id()).unwrap();
-                out.flush().unwrap();
+                write_result(&format!("OK:{}", child.id()));
                 // Stay alive inside the job until the parent closes the job handle.
                 let mut hold = [0u8; 1];
                 let _ = io::stdin().read(&mut hold);
+                let _ = child.wait();
             }
             "deny" => {
-                let err = launch(&bin, &paths, &[], true).unwrap_err();
+                let stderr = open_stderr_until(&paths, op_deadline)
+                    .map_or_else(|_| Stdio::null(), Stdio::from);
+                let err = launch(&bin, &paths, &[], true, stderr).unwrap_err();
                 assert_path_free(err, "breakaway");
-                writeln!(out, "FLEET_JOB_RESULT:DENY").unwrap();
-                out.flush().unwrap();
+                write_result("DENY");
             }
             "nested" => {
-                let err1 =
-                    win_launch::launch_detached_suspended(&bin, &child_argv, &paths).unwrap_err();
-                assert_path_free(err1, "job object");
-                let err2 = launch(&bin, &paths, &[], true).unwrap_err();
-                assert_path_free(err2, "job object");
-                writeln!(out, "FLEET_JOB_RESULT:NESTED_DENY").unwrap();
-                out.flush().unwrap();
+                let stderr = open_stderr_until(&paths, op_deadline)
+                    .map_or_else(|_| Stdio::null(), Stdio::from);
+                let err = launch(&bin, &paths, &[], true, stderr).unwrap_err();
+                assert_path_free(err, "job object");
+                write_result("NESTED_DENY");
             }
             other => panic!("unknown expect mode: {other}"),
         }
     }
 
     #[cfg(windows)]
+    fn wait_for_result_file(launcher: &mut Child, result_file: &Path) -> String {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(content) = std::fs::read_to_string(result_file) {
+                return content.trim().to_owned();
+            }
+            if let Some(status) = launcher.try_wait().unwrap() {
+                if let Ok(content) = std::fs::read_to_string(result_file) {
+                    return content.trim().to_owned();
+                }
+                panic!("helper exited ({status}) before writing result file");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for helper result file"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(windows)]
     #[test]
     fn windows_detached_launch_enforces_job_breakaway() {
-        use std::ffi::{OsStr, c_void};
-        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::ffi::c_void;
+        use std::io::Write as _;
         use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
         use std::os::windows::process::CommandExt as _;
         use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -1606,90 +1325,42 @@ mod tests {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const PROC_ACCESS: u32 = 0x0010_1001; // SYNCHRONIZE | QUERY_LIMITED | TERMINATE
 
-        // Verify ABI struct sizes and command-line quoting rules.
-        assert_eq!(std::mem::size_of::<win_launch::StartupInfoW>(), 104);
-        assert_eq!(std::mem::size_of::<win_launch::StartupInfoExW>(), 112);
-        let mut quoted = Vec::new();
-        win_launch::append_win_arg(&mut quoted, OsStr::new(r#"a "b"\c\"#), false).unwrap();
-        assert_eq!(String::from_utf16(&quoted).unwrap(), r#""a \"b\"\c\\""#);
-        let mut nul_arg = Vec::new();
-        assert_eq!(
-            win_launch::append_win_arg(&mut nul_arg, OsStr::new("a\0b"), false)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-
         let dir = tempfile::tempdir().unwrap();
         let exe = std::env::current_exe().unwrap();
 
-        // Verify `app_name_wide` resolution for bare names, `.exe` paths, and extensionless paths.
-        let decode_wide = |w: Vec<u16>| {
-            assert_eq!(w.last(), Some(&0));
-            String::from_utf16(&w[..w.len() - 1]).unwrap()
-        };
-        assert!(
-            win_launch::app_name_wide(Path::new("fleetd"))
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            win_launch::app_name_wide(Path::new("fleetd.exe"))
-                .unwrap()
-                .is_none()
-        );
-        let with_exe = dir.path().join("fleetd.exe");
-        std::fs::write(&with_exe, b"").unwrap();
-        let no_exe = dir.path().join("fleetd");
+        // Bare executable names resolve via PATH and ignore a decoy in the working directory.
+        let cwd_dir = dir.path().join("cwd");
+        let empty_path = dir.path().join("empty_path");
+        std::fs::create_dir_all(&cwd_dir).unwrap();
+        std::fs::create_dir_all(&empty_path).unwrap();
+        std::fs::write(cwd_dir.join("fleet_cwd_probe.exe"), b"").unwrap();
+        let cwd_paths = Paths::new(dir.path().join("home-cwd"));
+        fleet_core::win_ipc_acl::ensure_private_dir(&cwd_paths.home).unwrap();
+        fleet_core::win_ipc_acl::ensure_private_dir(&cwd_paths.run_dir).unwrap();
+        let cwd_result = dir.path().join("result-cwd.txt");
+        let mut cwd_helper = Command::new(&exe)
+            .args([
+                "--exact",
+                "spawn::tests::windows_detached_launch_job_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .current_dir(&cwd_dir)
+            .env("PATH", &empty_path)
+            .env("FLEET_TEST_JOB_ROLE", "cwd")
+            .env("FLEET_TEST_JOB_HOME", &cwd_paths.home)
+            .env("FLEET_TEST_RESULT_FILE", &cwd_result)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
         assert_eq!(
-            decode_wide(win_launch::app_name_wide(&with_exe).unwrap().unwrap()),
-            with_exe.to_string_lossy()
+            wait_for_result_file(&mut cwd_helper, &cwd_result),
+            "CWD_IGNORED"
         );
-        assert_eq!(
-            decode_wide(win_launch::app_name_wide(&no_exe).unwrap().unwrap()),
-            with_exe.to_string_lossy()
-        );
-        let dotted_exe = dir.path().join("fleetd.v2.exe");
-        std::fs::write(&dotted_exe, b"").unwrap();
-        let dotted_stem = dir.path().join("fleetd.v2");
-        assert_eq!(
-            decode_wide(win_launch::app_name_wide(&dotted_stem).unwrap().unwrap()),
-            dotted_exe.to_string_lossy()
-        );
-        let raw_bin = dir.path().join("rawbin");
-        std::fs::write(&raw_bin, b"").unwrap();
-        assert_eq!(
-            decode_wide(win_launch::app_name_wide(&raw_bin).unwrap().unwrap()),
-            raw_bin.to_string_lossy()
-        );
-        let missing_exe = dir.path().join("missing.exe");
-        assert_eq!(
-            decode_wide(win_launch::app_name_wide(&missing_exe).unwrap().unwrap()),
-            missing_exe.to_string_lossy()
-        );
-        assert!(
-            win_launch::app_name_wide(&dir.path().join("missing"))
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(
-            win_launch::app_name_wide(Path::new(r#"C:\bad"name"#))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            win_launch::app_name_wide(Path::new("bad\"name"))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            win_launch::app_name_wide(Path::new("a\0b"))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
+        assert!(cwd_helper.wait().unwrap().success());
 
         let run_case = |mode: &str, outer_breakaway: bool| {
             let paths = Paths::new(dir.path().join(format!("home-{mode}")));
@@ -1697,6 +1368,7 @@ mod tests {
             fleet_core::win_ipc_acl::ensure_private_dir(&paths.run_dir).unwrap();
             let ran = dir.path().join(format!("ran-{mode}.txt"));
             let stop = dir.path().join(format!("stop-{mode}.txt"));
+            let result_file = dir.path().join(format!("result-{mode}.txt"));
 
             let mut launcher = Command::new(&exe)
                 .args([
@@ -1709,10 +1381,11 @@ mod tests {
                 .env("FLEET_TEST_JOB_HOME", &paths.home)
                 .env("FLEET_TEST_JOB_BIN", &exe)
                 .env("FLEET_TEST_JOB_EXPECT", mode)
+                .env("FLEET_TEST_RESULT_FILE", &result_file)
                 .env("FLEET_TEST_RAN", &ran)
                 .env("FLEET_TEST_STOP", &stop)
                 .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
+                .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
@@ -1725,15 +1398,7 @@ mod tests {
             stdin.write_all(b"g").unwrap();
             stdin.flush().unwrap();
 
-            let mut reader = BufReader::new(launcher.stdout.take().unwrap());
-            let result_line = loop {
-                let mut line = String::new();
-                let n = reader.read_line(&mut line).unwrap();
-                assert!(n > 0, "helper exited before reporting result");
-                if let Some(rest) = line.strip_prefix("FLEET_JOB_RESULT:") {
-                    break rest.trim().to_owned();
-                }
-            };
+            let result_line = wait_for_result_file(&mut launcher, &result_file);
 
             match mode {
                 "ok" => {
@@ -1742,7 +1407,7 @@ mod tests {
                         .unwrap_or_else(|| panic!("expected OK:<pid>, got {result_line}"))
                         .parse()
                         .unwrap();
-                    // SAFETY: `pid` is the live child process returned by `launch_detached_suspended`.
+                    // SAFETY: `pid` is the live child process returned by `spawn_with_job_check`.
                     let child_raw = unsafe { OpenProcess(PROC_ACCESS, 0, pid) };
                     assert!(!child_raw.is_null(), "OpenProcess({pid}) failed");
                     // SAFETY: `OpenProcess` succeeded and returned an owned process handle.
@@ -1792,10 +1457,6 @@ mod tests {
                     let status = launcher.wait().unwrap();
                     assert!(status.success(), "helper failed: {status}");
                     drop(job);
-                    assert!(
-                        !ran.exists(),
-                        "suspended child executed before nested job check terminated it"
-                    );
                 }
                 other => panic!("unexpected mode: {other}"),
             }
@@ -1805,8 +1466,155 @@ mod tests {
         run_case("deny", false);
         run_case("nested", false);
         // Single-level breakaway survival runs when the test runner has no enclosing job.
-        if !win_launch::current_process_in_job() {
+        if !current_process_in_job() {
             run_case("ok", true);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_timeout_releases_lock_and_bounds_startup_deadline() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::options::ConnectOptions;
+        use fleet_protocol::ClientKind;
+
+        let no_detach_opts = |other: PathBuf| {
+            let mut opts = ConnectOptions::new(ClientKind::Cli, "test");
+            opts.session_homes = vec![other];
+            opts
+        };
+
+        // Expired startup deadline returns immediately without a 250 ms sharing retry.
+        let rt_zero = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt_zero.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = Paths::new(dir.path().join("home"));
+            fleet_core::win_ipc_acl::ensure_private_dir(&paths.home).unwrap();
+            fleet_core::win_ipc_acl::ensure_private_dir(&paths.run_dir).unwrap();
+            let _excl =
+                fleet_core::win_ipc_acl::create_private_file_new(&paths.spawn_lock).unwrap();
+            let connector = Connector::new(paths.clone(), no_detach_opts(dir.path().join("other")));
+            let opts = SpawnOptions {
+                timeout: Duration::ZERO,
+                ..SpawnOptions::default()
+            };
+            let start = std::time::Instant::now();
+            let res = connect_or_spawn(&connector, &opts).await;
+            let elapsed = start.elapsed();
+            assert!(
+                matches!(res, Err(ClientError::Spawn(SpawnError::Timeout { .. }))),
+                "expected Timeout, got {res:?}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(100),
+                "expired deadline elapsed {elapsed:?}"
+            );
+        });
+
+        // Pre-saturated blocking pool honors the startup deadline in try_acquire_lock_until.
+        let rt_presat = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        rt_presat.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = Paths::new(dir.path().join("home"));
+            fleet_core::win_ipc_acl::ensure_private_dir(&paths.home).unwrap();
+            fleet_core::win_ipc_acl::ensure_private_dir(&paths.run_dir).unwrap();
+            let connector = Connector::new(paths.clone(), no_detach_opts(dir.path().join("other")));
+            let opts = SpawnOptions {
+                timeout: Duration::from_millis(60),
+                ..SpawnOptions::default()
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = tx.send(());
+                std::thread::sleep(Duration::from_millis(400));
+            });
+            rx.await.unwrap();
+            let start = std::time::Instant::now();
+            let res = connect_or_spawn(&connector, &opts).await;
+            let elapsed = start.elapsed();
+            assert!(
+                matches!(res, Err(ClientError::Spawn(SpawnError::Timeout { .. }))),
+                "expected Timeout, got {res:?} after {elapsed:?}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(250),
+                "pre-saturated blocking pool delayed timeout: {elapsed:?}"
+            );
+            let _ = blocker.await;
+        });
+
+        // Timeout releases spawn.lock before the bounded tail read under a saturated blocking pool.
+        let rt_sat = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        rt_sat.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = Paths::new(dir.path().join("home"));
+            fleet_core::win_ipc_acl::ensure_private_dir(&paths.home).unwrap();
+            fleet_core::win_ipc_acl::ensure_private_dir(&paths.run_dir).unwrap();
+            let connector = Connector::new(paths.clone(), no_detach_opts(dir.path().join("other")));
+            let opts = SpawnOptions {
+                fleetd_bin: Some(std::env::current_exe().unwrap()),
+                timeout: Duration::from_millis(120),
+                ..SpawnOptions::default()
+            };
+            let paths_watch = paths.clone();
+            let lock_free = Arc::new(AtomicBool::new(false));
+            let lock_free_bg = Arc::clone(&lock_free);
+            let watcher = tokio::spawn(async move {
+                let stderr = stderr_path(&paths_watch);
+                for _ in 0..40 {
+                    if stderr.exists()
+                        && SpawnLock::try_acquire(&paths_watch)
+                            .ok()
+                            .flatten()
+                            .is_none()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    std::thread::sleep(Duration::from_millis(200));
+                    if SpawnLock::try_acquire(&paths_watch)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        lock_free_bg.store(true, Ordering::SeqCst);
+                    }
+                    std::thread::sleep(Duration::from_millis(300));
+                })
+                .await;
+            });
+            let start = std::time::Instant::now();
+            let res = connect_or_spawn(&connector, &opts).await;
+            let elapsed = start.elapsed();
+            assert!(
+                matches!(res, Err(ClientError::Spawn(SpawnError::Timeout { .. }))),
+                "expected Timeout, got {res:?} after {elapsed:?}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(350),
+                "timeout waited on saturated blocking pool: {elapsed:?}"
+            );
+            let _ = watcher.await;
+            assert!(
+                lock_free.load(Ordering::SeqCst),
+                "spawn.lock remained held during blocking pool saturation"
+            );
+        });
     }
 }

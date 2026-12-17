@@ -95,19 +95,9 @@ impl Paths {
         }
         #[cfg(windows)]
         {
-            let path = self.run_dir.join("fleetd.lock");
-            let file = match fleet_core::win_ipc_acl::open_private_file(&path, false) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-                Err(error) => return Err(ClientError::io("open daemon lock", error)),
-            };
-            match file.try_lock() {
-                Ok(()) => Ok(false), // released by dropping this handle
-                Err(std::fs::TryLockError::WouldBlock) => Ok(true),
-                Err(std::fs::TryLockError::Error(error)) => {
-                    Err(ClientError::io("probe daemon lock", error))
-                }
-            }
+            self.daemon_is_locked_until(
+                std::time::Instant::now() + fleet_core::win_ipc_acl::SHARING_RETRY_BUDGET,
+            )
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -118,6 +108,23 @@ impl Paths {
                     "daemon lock probing is not implemented on this platform",
                 ),
             ))
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn daemon_is_locked_until(&self, deadline: std::time::Instant) -> Result<bool> {
+        let path = self.run_dir.join("fleetd.lock");
+        let file = match fleet_core::win_ipc_acl::open_private_file_until(&path, false, deadline) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(ClientError::io("open daemon lock", error)),
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(false), // released by dropping this handle
+            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+            Err(std::fs::TryLockError::Error(error)) => {
+                Err(ClientError::io("probe daemon lock", error))
+            }
         }
     }
 
