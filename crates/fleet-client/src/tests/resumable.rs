@@ -181,6 +181,15 @@ impl FakeDaemon {
     fn connector(&self) -> Connector {
         Connector::new(self.paths.clone(), ConnectOptions::default())
     }
+
+    #[cfg(windows)]
+    fn connector_no_detach(&self) -> Connector {
+        let opts = ConnectOptions {
+            session_homes: vec![self.paths.home.with_file_name("other-session-home")],
+            ..ConnectOptions::default()
+        };
+        Connector::new(self.paths.clone(), opts)
+    }
 }
 
 fn quick() -> ResumeOptions {
@@ -663,7 +672,7 @@ async fn connect_or_spawn_rejects_unexpected_server_pid_after_launching_child() 
     let pipe_path = daemon.pipe.0.clone();
     let opts = crate::SpawnOptions::with_bin(std::env::current_exe().unwrap())
         .timeout(Duration::from_secs(5));
-    let conn = daemon.connector();
+    let conn = daemon.connector_no_detach();
 
     let (res, _fake) = tokio::join!(
         tokio::time::timeout(Duration::from_secs(3), conn.connect_or_spawn(&opts)),
@@ -743,7 +752,7 @@ async fn connect_or_spawn_accepts_locked_daemon_published_during_exit_grace() {
     let pipe_path = daemon.pipe.0.clone();
     let opts = crate::SpawnOptions::with_bin(std::env::current_exe().unwrap())
         .timeout(Duration::from_secs(5));
-    let conn = daemon.connector();
+    let conn = daemon.connector_no_detach();
 
     let (res, (_lock, _fake)) = tokio::join!(
         tokio::time::timeout(Duration::from_secs(3), conn.connect_or_spawn(&opts)),
