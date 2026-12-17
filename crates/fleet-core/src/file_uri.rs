@@ -168,9 +168,47 @@ fn parse_unc(rest: &str, allow_backslash: bool) -> Option<(&str, &str, &str)> {
         && !matches!(host, "." | ".." | "?")
         && !host.eq_ignore_ascii_case("localhost")
         && !host.contains(':')
+        && !host.contains(['%', '?', '#'])
         && !host.chars().any(char::is_whitespace);
     (host_ok && !share.is_empty() && !matches!(share, "." | "..") && !has_dotdot(tail, true))
         .then_some((host, share, tail))
+}
+
+fn escape_windows_literal(s: &str, out: &mut String) {
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push('/'),
+            '%' => out.push_str("%25"),
+            '#' => out.push_str("%23"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn decode_windows_literal_uri_path(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes.get(i..i + 3) {
+            Some(b"%23") => {
+                out.push('#');
+                i += 3;
+            }
+            Some(b"%25") => {
+                out.push('%');
+                i += 3;
+            }
+            _ => {
+                let Some(ch) = s[i..].chars().next() else {
+                    break;
+                };
+                out.push(if ch == '/' { '\\' } else { ch });
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
 }
 
 fn unc_to_windows_path(rest: &str) -> Option<Cow<'_, str>> {
@@ -178,8 +216,13 @@ fn unc_to_windows_path(rest: &str) -> Option<Cow<'_, str>> {
         return None;
     }
     let (host, share, tail) = parse_unc(rest, false)?;
-    (!has_reserved_windows_segment(tail))
-        .then(|| Cow::Owned(format!(r"\\{host}\{share}{}", tail.replace('/', r"\"))))
+    (!has_reserved_windows_segment(tail)).then(|| {
+        Cow::Owned(format!(
+            r"\\{host}\{}{}",
+            decode_windows_literal_uri_path(share),
+            decode_windows_literal_uri_path(tail)
+        ))
+    })
 }
 
 fn format_uri(path: &str, encode: bool) -> Option<String> {
@@ -208,7 +251,10 @@ fn format_uri(path: &str, encode: bool) -> Option<String> {
     };
     if !encode {
         if convert_bs {
-            url.push_str(&rest.replace('\\', "/"));
+            if rest.contains('?') {
+                return None;
+            }
+            escape_windows_literal(&rest, &mut url);
         } else {
             url.push_str(&rest);
         }
@@ -232,10 +278,16 @@ pub fn try_path_to_literal_uri(path: &str) -> Option<String> {
     format_uri(path, false)
 }
 
-/// Formats `path` as an unencoded `file://` URI, falling back to verbatim-stripped `file://` text.
+/// Formats `path` as a literal `file://` URI, keeping unsupported non-POSIX paths unprefixed.
 #[must_use]
 pub fn path_to_literal_uri(path: &str) -> String {
-    format_uri(path, false).unwrap_or_else(|| format!("file://{}", strip_verbatim(path)))
+    format_uri(path, false).unwrap_or_else(|| {
+        if path.starts_with('/') {
+            format!("file://{path}")
+        } else {
+            strip_verbatim(path)
+        }
+    })
 }
 
 /// Converts a UTF-8 POSIX, Windows drive, or UNC path into a percent-encoded `file://` URI.
@@ -278,13 +330,13 @@ fn parse_uri(uri: &str, flags: u8) -> Option<Cow<'_, str>> {
             && let Some(after_slash) = rest.strip_prefix('/')
             && is_windows_drive_path(after_slash)
         {
-            return (!after_slash.contains(['?', '#'])
+            return (!after_slash.contains(['\\', '?', '#'])
                 && !has_dotdot(&after_slash[3..], true)
                 && !has_reserved_windows_segment(&after_slash[3..]))
-            .then(|| Cow::Owned(after_slash.replace('/', r"\")));
+            .then(|| Cow::Owned(decode_windows_literal_uri_path(after_slash)));
         }
         return (!win || allow_unix)
-            .then(|| (!has_dotdot(rest, win)).then_some(Cow::Borrowed(rest)))?;
+            .then(|| (!(win && has_dotdot(rest, true))).then_some(Cow::Borrowed(rest)))?;
     }
     if win {
         unc_to_windows_path(rest)
@@ -581,5 +633,60 @@ mod tests {
         );
         assert_eq!(parse_unencoded_local_file_url("file:///tmp/a?b"), None);
         assert_eq!(parse_unencoded_local_file_url("file:///tmp/a#b"), None);
+    }
+
+    #[test]
+    fn relative_path_literal_stays_a_path() {
+        for raw in ["host/share/file.txt", "src/lib.rs"] {
+            let uri = path_to_literal_uri(raw);
+            assert!(uri == raw && parse_uri(&uri, 1 | ALLOW_UNIX | ALLOW_PERCENT).is_none());
+        }
+    }
+
+    #[test]
+    fn windows_literal_uri_round_trips_hash_and_percent() {
+        let wl = 1 | ALLOW_UNIX | ALLOW_PERCENT;
+        for (src, uri) in [
+            (r"C:\a\c#1.txt", "file:///C:/a/c%231.txt"),
+            (r"C:\a\100%23#1.txt", "file:///C:/a/100%2523%231.txt"),
+            (r"\\s\sh\c#1%23.txt", "file://s/sh/c%231%2523.txt"),
+        ] {
+            assert_eq!(try_path_to_literal_uri(src).as_deref(), Some(uri));
+            assert_eq!(parse_uri(uri, wl).as_deref(), Some(src));
+        }
+        assert_eq!(
+            parse_uri("file:///C:/a%20b", wl).as_deref(),
+            Some(r"C:\a%20b")
+        );
+        for bad in ["file://s%25/sh/a", "file://s%20/sh/a", "file:///C:/a?q"] {
+            assert_eq!(parse_uri(bad, wl), None, "{bad}");
+        }
+        assert!(parse_uri("file:///C:/a%23b", 1).is_none());
+        assert!(try_path_to_literal_uri(r"C:\a\b?c").is_none());
+    }
+
+    #[test]
+    fn windows_drive_uri_refuses_backslashes() {
+        let wl = 1 | ALLOW_UNIX | ALLOW_PERCENT;
+        for b in [r"file:///C:\a", r"file:///C:/a\b", r"file://localhost/C:\a"] {
+            assert!(parse_uri(b, wl).is_none() && parse_uri(b, 1).is_none());
+        }
+    }
+
+    #[test]
+    fn unix_literal_uri_allows_parent_segments() {
+        let (p, u) = ("/a/../b/f", "file:///a/../b/f");
+        assert_eq!(parse_uri(u, ALLOW_UNIX | ALLOW_PERCENT).as_deref(), Some(p));
+        assert_eq!(parse_uri(u, 1 | ALLOW_UNIX | ALLOW_PERCENT), None);
+        #[cfg(not(windows))]
+        assert_eq!(strip_literal_uri(u).as_deref(), Some(p));
+    }
+
+    #[test]
+    fn unc_formatter_refuses_percent_query_and_hash_in_host() {
+        for raw in [r"\\s%20\sh\a", r"\\s?q\sh\a", r"\\s#f\sh\a"] {
+            assert!(try_path_to_literal_uri(raw).is_none());
+            assert!(path_to_encoded_uri(Path::new(raw)).is_none());
+        }
     }
 }

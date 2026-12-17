@@ -738,7 +738,7 @@ impl McpForm {
                 .slots()
                 .into_iter()
                 .find(|(slot_id, _)| slot_id.key() == id.key())
-            && slot.reference.trim() == orig.0.as_str()
+            && slot.reference == orig.0.as_str()
             && orig
                 .0
                 .strip_prefix("file:")
@@ -1259,5 +1259,22 @@ mod tests {
             assert!(!copied.can_save());
             assert!(copied.errors().slot(SlotKey::Header(2)).is_some());
         }
+    }
+
+    #[test]
+    fn edit_keeps_unchanged_stored_file_ref_with_trailing_space() {
+        let mut entry = stored_entry();
+        let want = SecretSlot::Ref(SecretRef("file:~/../shared/token ".into()));
+        if let McpServerTransport::Http { headers, .. } = &mut entry.config.transport {
+            headers[0].1 = want.clone();
+        }
+        let mut form = McpForm::edit(&entry, vec![]);
+        assert!(!form.dirty() && form.errors().is_clear());
+        form.description = "Updated".into();
+        let save = form.submit().unwrap();
+        assert!(matches!(
+            &save.config.transport,
+            McpServerTransport::Http { headers, .. } if headers[0].1 == want
+        ));
     }
 }

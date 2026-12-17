@@ -59,11 +59,28 @@ fn same_windows_canonical_paths(ca: &std::path::Path, cb: &std::path::Path) -> b
 }
 
 #[cfg(windows)]
-fn same_windows_canonical_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+fn same_windows_exact_absolute_path(a: &std::path::Path, b: &std::path::Path) -> bool {
     matches!(
-        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
-        (Ok(ca), Ok(cb)) if same_windows_canonical_paths(&ca, &cb)
+        (std::path::absolute(a), std::path::absolute(b)),
+        (Ok(aa), Ok(ab)) if aa == ab
     )
+}
+
+#[cfg(windows)]
+fn same_windows_lookup_fallback_with(
+    a: &std::path::Path,
+    b: &std::path::Path,
+    canon_fn: impl Fn(&std::path::Path) -> std::io::Result<std::path::PathBuf>,
+) -> bool {
+    match (canon_fn(a), canon_fn(b)) {
+        (Ok(ca), Ok(cb)) => same_windows_canonical_paths(&ca, &cb),
+        _ => same_windows_exact_absolute_path(a, b),
+    }
+}
+
+#[cfg(windows)]
+fn same_windows_lookup_fallback(a: &std::path::Path, b: &std::path::Path) -> bool {
+    same_windows_lookup_fallback_with(a, b, |p| std::fs::canonicalize(p))
 }
 
 #[cfg(windows)]
@@ -82,7 +99,7 @@ fn same_windows_existing_with(
 ) -> bool {
     match (id_fn(a), id_fn(b)) {
         (Ok(fa), Ok(fb)) => fa == fb,
-        _ => same_windows_canonical_path(a, b),
+        _ => same_windows_lookup_fallback(a, b),
     }
 }
 
@@ -111,10 +128,10 @@ pub fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
         }
         #[cfg(windows)]
         (Ok(_), Err(e)) | (Err(e), Ok(_)) if e.kind() != std::io::ErrorKind::NotFound => {
-            same_windows_canonical_path(a, b)
+            same_windows_lookup_fallback(a, b)
         }
         #[cfg(windows)]
-        (Err(_), Err(_)) => same_windows_canonical_path(a, b),
+        (Err(_), Err(_)) => same_windows_lookup_fallback(a, b),
         #[cfg(not(windows))]
         (Err(_), Err(_)) => std::path::absolute(a).ok() == std::path::absolute(b).ok(),
         _ => false,
@@ -370,5 +387,29 @@ mod tests {
         assert!(same_windows_missing_path(&miss_a, &miss_b));
 
         std::fs::remove_dir(&junc).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_windows_lookup_fallback_matches_equal_absolute_paths() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let denied =
+            |_: &std::path::Path| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert!(same_windows_lookup_fallback_with(
+            dir_a.path(),
+            dir_a.path(),
+            denied
+        ));
+        assert!(!same_windows_lookup_fallback_with(
+            dir_a.path(),
+            dir_b.path(),
+            denied
+        ));
+        assert!(!same_windows_lookup_fallback_with(
+            std::path::Path::new(r"C:\Root\Foo"),
+            std::path::Path::new(r"C:\Root\foo"),
+            denied
+        ));
     }
 }

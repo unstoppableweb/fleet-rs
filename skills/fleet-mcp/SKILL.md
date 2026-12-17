@@ -856,6 +856,9 @@ Every result is bounded; nothing is unbounded text.
   (default 2000, at most 20000) with a note. A page also has a total size budget, so a
   full page of long items shrinks the text of each. Codex todo updates can include the
   provider's explanation; these are not proposed plans.
+  Attached file blocks render as `[attachment NAME (KIND, SIZE) PATH]`: literal `file://` URIs
+  decode to Unix, Windows drive, or UNC host paths, and unparsed URIs fall back to the raw URI
+  text.
 - Waiting tools: `timeout_s` defaults to 60 and is capped at 600. Replies are cut at
   8000 characters; approval input previews at 600.
 - Read-only views also exist as resources: `fleet://status`, `fleet://projects`,
