@@ -2084,6 +2084,18 @@ impl SessionManager {
         Some(self.env.index.live(id)?.generation.clone())
     }
 
+    pub(crate) async fn mail_actor_ended(&self, id: SessionId, actor: &ActorLife) {
+        loop {
+            let changed = self.env.index.slot_changed();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.mail_actor(id).as_ref() != Some(actor) {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     pub(crate) fn mail_timer_ready(&self, id: SessionId, actor: &ActorLife) -> bool {
         self.env.index.live(id).is_some_and(|live| {
             if &live.generation != actor || !live.idle_without_input() {

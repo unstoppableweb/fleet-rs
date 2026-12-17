@@ -803,6 +803,35 @@ async fn the_mail_timer_keeps_its_actor_during_a_refused_close() {
     Box::pin(rig.kernel.shutdown()).await;
 }
 
+#[tokio::test]
+async fn the_mail_timer_exits_when_its_actor_parks_during_a_read() {
+    let (rig, root, mut attempts) = Box::pin(mail_timer_rig()).await;
+    let inner = rig.inner();
+    let (reading, _hold) = inner.gates.mail_timer_read.arm(root);
+    let (exited, _signal) = inner.gates.mail_timer_exited.arm(root);
+    let (finished, _signal) = inner.gates.mail_finished.arm(root);
+    queue_peer_mail(&rig, root, "!wait");
+    inner.spawn_mail(root, false);
+    let first = retry_dispatch(&mut attempts).await;
+    queue_peer_mail(&rig, root, "next head");
+    first.reply.send(Ok(())).unwrap();
+    mail_step("the worker exits", finished).await.unwrap();
+    inner.gates.skip_mail_turn_end.arm(root);
+    let end = rig.end_person_send_turn(root, first.turn);
+    Box::pin(mail_step("the sent turn ends", end)).await;
+    mail_step("the timer checks the fence", reading)
+        .await
+        .unwrap();
+    assert!(has_mail_timer(&rig, root), "the mail timer is active");
+    let park = rig.kernel.sessions.park(root);
+    Box::pin(mail_step("the actor parks", park)).await.unwrap();
+    let exit = tokio::time::timeout(Duration::from_secs(5), exited).await;
+    assert!(matches!(exit, Ok(Ok(()))), "the mail timer exits on park");
+    assert!(!has_mail_timer(&rig, root), "park clears the mail wait");
+    assert_eq!(mail_queue(&rig, root), ["next head"]);
+    Box::pin(mail_step("the mail rig shuts down", rig.kernel.shutdown())).await;
+}
+
 fn has_mail_timer(rig: &Rig, root: SessionId) -> bool {
     rig.inner().state.lock().mail_waits.contains_key(&root)
 }

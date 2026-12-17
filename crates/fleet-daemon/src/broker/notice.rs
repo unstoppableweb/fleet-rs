@@ -1569,23 +1569,25 @@ impl Inner {
                 loop {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     if inner.sessions.mail_actor(session).as_ref() != Some(&actor) {
-                        let mut st = inner.state.lock();
-                        if !cancel.is_cancelled() {
-                            st.mail_waits.remove(&session);
-                        }
-                        return;
+                        break;
                     }
                     if !ready() {
                         continue;
                     }
-                    let clear = inner
-                        .deps
-                        .store
-                        .read(move |conn| {
-                            Ok(owner_snapshot(conn, session)?
-                                .is_none_or(|owner| !owner.has_execution_fence()))
-                        })
-                        .await;
+                    let read = inner.deps.store.read(move |conn| {
+                        Ok(owner_snapshot(conn, session)?
+                            .is_none_or(|owner| !owner.has_execution_fence()))
+                    });
+                    #[cfg(test)]
+                    let read = async {
+                        inner.gates.mail_timer_read.pause(session).await;
+                        read.await
+                    };
+                    let clear = tokio::select! {
+                        biased;
+                        () = inner.sessions.mail_actor_ended(session, &actor) => break,
+                        result = read => result,
+                    };
                     if !matches!(clear, Ok(true)) {
                         continue;
                     }
@@ -1606,6 +1608,15 @@ impl Inner {
                     drop(st);
                     inner.launch_mail(session, mail.zip(token));
                     return;
+                }
+                let mut st = inner.state.lock();
+                if !cancel.is_cancelled()
+                    && st
+                        .mail_waits
+                        .get(&session)
+                        .is_some_and(|(life, _)| life == &actor)
+                {
+                    st.mail_waits.remove(&session);
                 }
             };
             let _ = cancel.run_until_cancelled(poll).await;
