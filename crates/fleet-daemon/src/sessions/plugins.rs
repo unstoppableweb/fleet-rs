@@ -58,6 +58,7 @@ pub(super) struct PluginState {
     pub(super) applied: AtomicU64,
     pub(super) evaluated: AtomicU64,
     managed_at_open: Vec<(compact_str::CompactString, u64)>,
+    list_epoch: Mutex<u64>,
     managed_pending: AtomicBool,
     /// Fingerprint of the set the harness runs (plugins and managed MCP).
     pub(super) fingerprint: Mutex<Option<String>>,
@@ -73,6 +74,71 @@ pub(super) struct PluginState {
     pub(super) lease: Arc<PluginLease>,
 }
 
+impl super::SessionManager {
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    pub(crate) fn change_list_kind(&self, id: SessionId) {
+        let Some(live) = self.env.index.live(id) else {
+            return;
+        };
+        live.row.lock().harness.kind = HarnessKind::Fake;
+    }
+
+    pub(crate) fn invalidate_mcp_list(&self, id: SessionId) {
+        if let Some(live) = self.env.index.live(id) {
+            *live.plugins.list_epoch.lock() += 1;
+        }
+    }
+
+    pub(crate) fn with_mcp_caller<T>(
+        &self,
+        caller: &crate::ctx::Caller,
+        generation: Option<u64>,
+        epoch: u64,
+        use_caller: impl FnOnce(u64, &[(compact_str::CompactString, u64)]) -> T,
+    ) -> Option<T> {
+        use crate::ctx::{Caller, Evidence, SessionCaller};
+        use fleet_core::model::PermissionMode::FullAccess;
+
+        let Caller::Session(SessionCaller {
+            session: Some(id),
+            harness: Some(root),
+            evidence: Evidence::Both,
+        }) = caller
+        else {
+            return None;
+        };
+        let generation = generation?;
+        self.env.index.with_live(*id, |live| {
+            if !cfg!(any(target_os = "macos", target_os = "linux"))
+                || !live.tool_grant
+                || !live.fleet_tools
+                || live.credential_generation != Some(generation)
+                || live.mode_edits_pending()
+                || live.autonomy().floor != FullAccess
+                || !live.dedicated_root(*root)
+            {
+                return None;
+            }
+            let selection = live.plugins.list_epoch.lock();
+            live.with_shown_row(|session| {
+                if !session.state.is_live()
+                    || session.harness.kind != HarnessKind::Claude
+                    || session.permission_mode != FullAccess
+                    || live.mode_edits_pending()
+                {
+                    return None;
+                }
+                self.env.deps.credentials.with_tool_authority(
+                    caller,
+                    generation,
+                    Some(epoch),
+                    || use_caller(*selection, &live.plugins.managed_at_open),
+                )
+            })
+        })
+    }
+}
+
 impl PluginState {
     /// A state with nothing selected (tests).
     #[cfg(test)]
@@ -82,6 +148,7 @@ impl PluginState {
             applied: AtomicU64::new(0),
             evaluated: AtomicU64::new(0),
             managed_at_open: Vec::new(),
+            list_epoch: Mutex::new(0),
             managed_pending: AtomicBool::new(false),
             fingerprint: Mutex::new(None),
             auth_sign_in_ids: Mutex::new(None),
@@ -262,6 +329,7 @@ impl Env {
                 applied: AtomicU64::new(generation),
                 evaluated: AtomicU64::new(generation),
                 managed_at_open: Vec::new(),
+                list_epoch: Mutex::new(0),
                 managed_pending: AtomicBool::new(false),
                 fingerprint: Mutex::new(None),
                 auth_sign_in_ids: Mutex::new(None),

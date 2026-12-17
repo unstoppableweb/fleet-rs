@@ -676,6 +676,16 @@ impl Credentials {
         generation: u64,
         use_authority: impl FnOnce() -> T,
     ) -> Option<T> {
+        self.with_tool_authority(caller, generation, None, use_authority)
+    }
+
+    pub(crate) fn with_tool_authority<T>(
+        &self,
+        caller: &Caller,
+        generation: u64,
+        mcp_epoch: Option<u64>,
+        use_authority: impl FnOnce() -> T,
+    ) -> Option<T> {
         let Caller::Session(SessionCaller {
             session: Some(session),
             harness: Some(root),
@@ -687,6 +697,14 @@ impl Credentials {
         let inner = self.inner.lock();
         let issued = inner.issued.get(session)?;
         let bound = inner.processes.get(root)?;
+        if let Some(epoch) = mcp_epoch
+            && (bound.len() != 1
+                || inner.served_ever.get(root)?.len() != 1
+                || inner.process_floors.get(root) != Some(&PermissionMode::FullAccess)
+                || !self.authority_settled(epoch))
+        {
+            return None;
+        }
         (issued.generation == generation
             && bound.iter().any(|(id, _)| id == session)
             && (self.probe)(*root) == Liveness::Current)

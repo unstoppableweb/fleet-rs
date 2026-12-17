@@ -246,6 +246,21 @@ A successful result is printed to stdout as JSON.
 A tool error without `--json` is printed to stderr as the error message, with exit `1`. With `--json`, the tool error result is printed to stdout as JSON, with exit `1`.
 Invalid CLI syntax returns exit `2`. A failure before the call (for example the daemon is not running, or the input is larger than the limit) prints a message to stderr and returns exit `1`.
 
+## List permitted managed MCP servers
+
+Run `fleet run mcp` without arguments in a live local Claude session on macOS or Linux.
+It needs Fleet tools, a dedicated process, matching session evidence and an effective `full-access` mode.
+Fleet lists only selected user-defined stdio servers with absolute commands and an exact operator rule in `[[mcp_servers.cli_read]]`.
+The rule, current server and session open must agree on the revision. No rule means an empty list.
+Do not change the rules yourself. Selection and server hints do not grant permission.
+
+Success returns exit `0` and JSON on stdout, with or without `--json`:
+`{"servers":[{"name":"docs","readiness":"configured"}]}`.
+`needs_value` means an unset slot. `configured` does not guarantee that the server runs.
+Fleet starts no server and calls no tool. Native MCP delivery stays the same.
+`refused` means the caller lacks permission. `unavailable` includes an absent or older daemon and a timeout.
+Both errors use stderr and exit `1`. Extra arguments return exit `2`.
+
 ## Tracked worktree base
 
 `fleet wt base <wt>` reads `{worktree, base_branch, effective_base}` (`--json`):
@@ -268,7 +283,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 ## Ground rules
 
 - Every command starts the daemon if it is not running, except
-  `fleet run tool`, `fleet daemon status` (exit 3 when down) and `fleet daemon stop`.
+  `fleet run tool`, `fleet run mcp`, `fleet daemon status` (exit 3 when down) and `fleet daemon stop`.
   `fleet daemon start` starts it explicitly (`--foreground` keeps it in your
   terminal; on Windows,
   `fleet` wires the foreground launcher with scoped Ctrl+C handling and `u8`
@@ -368,7 +383,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   starts, or restarts, the daemon of any root in that chain. If it is down,
   commands fail with "the person must start fleet", and `fleet daemon start
   --foreground` and `fleet daemon restart` refuse before stopping anything.
-  Ask the person; do not start it yourself. `fleet run tool` never starts a daemon,
+  Ask the person; do not start it yourself. Neither `fleet run tool` nor `fleet run mcp` starts a daemon,
   even in another root. Other commands keep their usual startup behavior in
   another root (`FLEET_HOME=$(mktemp -d)` for experiments). That daemon
   stays in your session: it takes you for its person and its agents for
@@ -421,7 +436,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   first-turn permission check still applies.
 - Data root: `--home DIR` or `$FLEET_HOME` (default `~/.fleet`). The daemon and its
   socket are per data root. A different root is a different, independent fleet.
-  `fleet run tool` selects one root in this order: `--home`, `$FLEET_HOME`,
+  `fleet run tool` and `fleet run mcp` select one root in this order: `--home`, `$FLEET_HOME`,
   the first nonempty path in `$FLEET_SESSION_HOME`, then `~/.fleet`.
   The marker `?` means the session path list is unavailable.
   Unix socket paths have a length limit: keep the root short (`/tmp/fl-x`).

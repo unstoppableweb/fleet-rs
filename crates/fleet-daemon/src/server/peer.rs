@@ -23,6 +23,11 @@ use fleet_proc::{parent_pid, session_id};
 
 use crate::ctx::ProcessIdentity;
 
+#[cfg(all(test, unix))]
+tokio::task_local! {
+    pub(super) static OBSERVED: (ProcessIdentity, std::cell::Cell<Option<u64>>);
+}
+
 /// Most parent links followed before giving up (and calling the peer
 /// [`PeerClass::Uncertain`]). Real process trees are a dozen deep at most.
 const MAX_WALK: usize = 64;
@@ -133,7 +138,7 @@ fn resolve_windows_startup(
     WinStartup(D::Shares(anc), me_st, shared, false)
 }
 
-/// Where the daemon stands among Unix sessions, for [`classify`].
+/// Where the daemon stands among Unix sessions, for [`classify_with_peer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Sessions {
     /// The session this daemon is in.
@@ -342,10 +347,54 @@ fn write_atomically(path: &std::path::Path, lines: &[String]) -> std::io::Result
     }
 }
 
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ListPeer(pub(super) ProcessIdentity, pub(super) u32);
+
+#[cfg(unix)]
+impl ListPeer {
+    pub(crate) fn matches(self, caller: &crate::ctx::Caller) -> bool {
+        let crate::ctx::Caller::Session(session) = caller else {
+            return false;
+        };
+        let Self(ProcessIdentity { pid, start_time }, daemon) = self;
+        let current = || peer_start(pid) == Some(start_time);
+        #[cfg(test)]
+        let alive = |pid| pid == u32::MAX || alive(pid);
+        current()
+            && alive(pid)
+            && matches!(
+                walk(pid, daemon),
+                Walk::Reached { root } if Some(root) == session.harness
+            )
+            && current()
+    }
+}
+
+#[cfg(unix)]
+fn peer_start(pid: u32) -> Option<u64> {
+    #[cfg(test)]
+    if pid == u32::MAX {
+        return OBSERVED.try_with(|(_, start)| start.get()).ok().flatten();
+    }
+    process_start_time(pid)
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn classify(peer: Option<u32>, me: u32, sessions: &Sessions) -> PeerClass {
+    classify_with_peer(peer, me, sessions, &mut None)
+}
+
 /// Classifies the process with pid `peer` (from `LOCAL_PEERPID` /
 /// `SO_PEERCRED`), relative to this daemon's pid `me` and its Unix session.
 #[cfg(unix)]
-pub(crate) fn classify(peer: Option<u32>, me: u32, sessions: &Sessions) -> PeerClass {
+pub(super) fn classify_with_peer(
+    peer: Option<u32>,
+    me: u32,
+    sessions: &Sessions,
+    accepted: &mut Option<ListPeer>,
+) -> PeerClass {
+    *accepted = None;
     let daemon = sessions.daemon;
     let Some(peer) = peer.filter(|&pid| pid != 0) else {
         return PeerClass::Uncertain;
@@ -353,16 +402,21 @@ pub(crate) fn classify(peer: Option<u32>, me: u32, sessions: &Sessions) -> PeerC
     if peer == me {
         return PeerClass::InProcess;
     }
-    let Some(started) = process_start_time(peer) else {
+    let Some(started) = peer_start(peer) else {
         return PeerClass::Uncertain;
     };
     match walk(peer, me) {
         Walk::Reached { root } => {
-            if process_start_time(peer) != Some(started)
+            if peer_start(peer) != Some(started)
                 || process_start_time(root.pid) != Some(root.start_time)
             {
                 return PeerClass::Uncertain;
             }
+            let identity = ProcessIdentity {
+                pid: peer,
+                start_time: started,
+            };
+            *accepted = Some(ListPeer(identity, me));
             return PeerClass::Agent { root: Some(root) };
         }
         Walk::Init => {}
@@ -551,6 +605,13 @@ enum Walk {
 
 #[cfg(unix)]
 fn walk(peer: u32, me: u32) -> Walk {
+    #[cfg(test)]
+    let parent_pid = |pid| match OBSERVED.try_with(|(root, _)| root.pid) {
+        Ok(root) if pid == u32::MAX => Some(root),
+        Ok(root) if pid == root => Some(me),
+        _ if me == u32::MAX - 1 && pid == std::process::id() => Some(me),
+        _ => parent_pid(pid),
+    };
     let mut current = peer;
     for _ in 0..MAX_WALK {
         let Some(parent) = parent_pid(current) else {

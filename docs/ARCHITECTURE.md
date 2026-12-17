@@ -3170,6 +3170,16 @@ that harness is gone or at its usage limit and costs no model call.
     The daemon checks the process binding and the credential generation again when the broker admits the call.
     Fleet binds a tool call to the calling process. For a pooled root, Fleet does not bind the call to the session of the credential.
     The request cannot select a caller. Native MCP delivery does not change.
+  - `fleet run mcp` uses the same root and one additive `Read` method,
+    `list_session_mcp_servers`, without caller or server parameters. Only a
+    live, identified Claude session on macOS or Linux with Fleet tools and
+    a dedicated process can list. Both proofs must match the current open.
+    The effective permission floor must be `full_access`. This does not
+    expand the permissions of `run_tool` or Remote Control.
+    The daemon checks the caller, floor, selection and deadline again before
+    the first response byte, including during shutdown drain. A selection or
+    catalog write invalidates pending lists for affected sessions under the
+    selection lock. A list has five seconds or the shorter request deadline.
   - *Daemons started inside a session* (an agent's test daemon in another
     `FLEET_HOME`) keep the credential they inherited. `FLEET_SESSION_HOME` is
     an OS path list: the issuing daemon's root, then every root above it. A
@@ -8573,6 +8583,9 @@ The filter preserves explicit assignments, including a generated route bearer
 with the same name. The daemon can still read the variable. A same-user agent that independently reads
 a `0600` secret file is outside this boundary.
 
+The session MCP list (§10a) reads static readiness only. It does not resolve
+slots, request sign-in, or register a gateway route.
+
 Managed MCP server slots (§10a) use the same `env:`, `file:` and `keychain:`
 references, plus `stored` values held by fleet. The `file:` resolver refuses
 any file that is a vault entry, judged on the descriptor it opened (device and
@@ -10636,6 +10649,34 @@ the check route registration runs). Stored rows are read with the older rules,
 so a row saved before a rule existed still loads.
 Commands, arguments and URLs are configuration and are shown; credential
 values never enter the record.
+
+`fleet run mcp` lists at most 64 permitted names from the stored session
+selection, not current project defaults. It starts no server and asks for
+no tool schemas. It returns only `name` and `readiness`, sorted by name.
+`needs_value` means a slot is unset. `configured` does not promise that
+references resolve or the server runs. Native delivery does not change.
+
+The operator can add this rule to `config.toml` before starting fleetd:
+
+```toml
+[[mcp_servers.cli_read]]
+server = "docs"
+revision = 3
+tool = "search"
+```
+
+Each rule names one read-only tool. Use it only for a tool the operator
+permits with every valid argument object. Tool names contain 1 to 128 ASCII
+letters, digits, dots, underscores or hyphens. No wildcards apply. This
+command lists servers only. It cannot invoke a tool. At least one rule must
+match the selected user-defined stdio server and its current revision.
+That revision must also match the one at Claude open. The command path
+must be absolute. No rule means no visible server. Selection, permission
+mode, sign-in, and server hints never grant access by themselves.
+Restart fleetd after rule changes. An edited or recreated server needs a
+matching revision and a new session open. Before a rollback, remove these
+rules. A daemon without `cli_read` support rejects a configuration that
+contains them.
 
 Each environment variable, HTTP header, bearer credential and OAuth client
 secret is a `SecretSlot`: `unset`, a person-managed `ref(SecretRef)` (`env:`,
