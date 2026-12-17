@@ -10,6 +10,7 @@
 //! ([`AgentGrants`]). Remote Control reads and changes also require an
 //! explicit entry in [`REMOTE_READS`] or [`REMOTE_CHANGES`].
 
+use fleet_core::mcp_servers::McpServerName;
 use fleet_protocol::RequestBody;
 use fleet_protocol::error::ErrorCode;
 use fleet_protocol::handshake::ClientInfo;
@@ -59,13 +60,42 @@ pub const AGENT_MCP_SIGN_IN: &[&str] = &[
     "cancel_mcp_sign_in",
 ];
 
-/// Person-only methods the person lets local agent sessions call. Set from
+/// One exact operator grant for a read-only managed MCP tool.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpCliReadGrant {
+    /// Managed MCP server name.
+    pub server: McpServerName,
+    /// Catalog revision captured by the operator.
+    pub revision: std::num::NonZeroU64,
+    /// Exact MCP tool name.
+    #[serde(deserialize_with = "exact_tool")]
+    pub tool: String,
+}
+
+fn exact_tool<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    let tool = <String as serde::Deserialize>::deserialize(input)?;
+    if !(1..=128).contains(&tool.len())
+        || !tool
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+    {
+        return Err(serde::de::Error::custom(
+            "expected an exact MCP tool name of 1 to 128 ASCII letters, digits, dots, underscores or hyphens",
+        ));
+    }
+    Ok(tool)
+}
+
+/// Permissions the person grants to local agent sessions. Set from
 /// `config.toml` at start only: no method, MCP tool or stored setting changes
 /// it, so an agent cannot turn it on through fleetd. Off by default.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AgentGrants {
     /// `[mcp_servers] agent_sign_in`: the methods on [`AGENT_MCP_SIGN_IN`].
     pub mcp_sign_in: bool,
+    /// Exact managed MCP grants. Empty means default deny.
+    pub mcp_cli_read: Vec<McpCliReadGrant>,
 }
 
 /// How [`enforce`] let a request through.
@@ -208,6 +238,7 @@ pub fn authority(body: &RequestBody) -> Authority {
         | R::DiscoverWorktrees { .. }
         | R::ListSessions { .. }
         | R::RunTool { .. }
+        | R::ListSessionMcpServers
         | R::GetSession { .. }
         | R::GetSessionUsage { .. }
         | R::GetTranscript { .. }
@@ -383,7 +414,7 @@ pub fn enforce(
     client: &ClientInfo,
     method: &'static str,
     authority: Authority,
-    grants: AgentGrants,
+    grants: &AgentGrants,
 ) -> ServiceResult<Admitted> {
     if matches!(caller, Caller::Remote(_)) {
         let refused = match authority {

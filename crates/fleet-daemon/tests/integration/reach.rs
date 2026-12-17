@@ -346,6 +346,9 @@ async fn unknown_child_and_credential_only_callers_are_plan() {
         harness: None,
         evidence: Evidence::Credential,
     });
+    let target = rig.session(PermissionMode::FullAccess).await;
+    let auth = rig.reach.authority(&borrowed).await;
+    let denial = rig.reach.check_reach(&auth, target.id).await;
     for caller in [
         borrowed,
         Caller::Unverified {
@@ -367,6 +370,47 @@ async fn unknown_child_and_credential_only_callers_are_plan() {
     }
     child.kill().await.expect("kill child");
     rig.kernel.shutdown().await;
+    let text = denial.expect_err("full_access exceeds plan").message;
+    assert!(text.contains("credential-only session caller stays at plan"));
+}
+
+#[tokio::test]
+async fn reach_refusal_logs_caller_evidence_and_modes() {
+    struct WarningWriter(Arc<parking_lot::Mutex<Vec<u8>>>);
+    impl std::io::Write for WarningWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            std::io::Write::write(&mut *self.0.lock(), bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let rig = Rig::new().await;
+    let caller = Caller::Session(SessionCaller {
+        session: Some(SessionId::new()),
+        harness: None,
+        evidence: Evidence::Credential,
+    });
+    let auth = rig.reach.authority(&caller).await;
+    rig.kernel.shutdown().await;
+    let logs = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let capture = Arc::clone(&logs);
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(move || WarningWriter(Arc::clone(&capture)))
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        Reach::check_mode(&auth, PermissionMode::FullAccess, "create").expect_err("cap");
+    });
+    assert!(!logs.lock().is_empty(), "missing reach warning");
+    let event: serde_json::Value = serde_json::from_slice(&logs.lock()).expect("one event");
+    assert_eq!(event["level"], "WARN");
+    assert_eq!(event["target"], "fleet::audit");
+    let fields = &event["fields"];
+    assert_eq!(fields["caller"], "session");
+    assert_eq!(fields["evidence"], "credential");
+    assert_eq!(fields["caller_floor"], "plan");
+    assert_eq!(fields["target_ceiling"], "full_access");
 }
 
 #[tokio::test]

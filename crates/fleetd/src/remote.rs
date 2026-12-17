@@ -703,25 +703,14 @@ mod tests {
     }
 
     fn hello(kind: DeviceKind) -> Value {
-        Value::object([
-            (
-                "version",
-                Value::object([
-                    (
-                        "protocolVersion",
-                        Value::Number(f64::from(fleet_remote::HOST_PROTOCOL_VERSION)),
-                    ),
-                    ("appVersion", Value::String("test".to_owned())),
-                ]),
-            ),
-            (
-                "controller",
-                Value::object([
-                    ("kind", Value::String(kind.as_str().to_owned())),
-                    ("minVersion", Value::Number(19.0)),
-                ]),
-            ),
-        ])
+        let web: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fleet-remote/tests/integration/fixtures/canopy/web-controller.json"
+        ))
+        .unwrap();
+        json!({
+            "version": {"protocolVersion": web["REMOTE_PROTOCOL_VERSION"], "appVersion": "test"},
+            "controller": {"kind": kind.as_str(), "minVersion": web["WEB_CONTROLLER_MIN_PROTOCOL_VERSION"]}
+        }).into()
     }
 
     async fn control(

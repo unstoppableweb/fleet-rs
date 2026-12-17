@@ -1432,7 +1432,7 @@ async fn person_only_methods_refuse_agents_and_unverified_callers_but_not_the_pe
                 &client,
                 method,
                 authority(&body),
-                fleet_daemon::policy::AgentGrants::default(),
+                &fleet_daemon::policy::AgentGrants::default(),
             )
             .is_ok(),
             "{method} refused the person"
@@ -1464,7 +1464,10 @@ async fn agent_mcp_sign_in_grant_admits_only_local_agents_to_the_sign_in_methods
     let d = start_configured(
         ServerOptions::default(),
         DaemonConfig {
-            agent_grants: AgentGrants { mcp_sign_in: true },
+            agent_grants: AgentGrants {
+                mcp_sign_in: true,
+                ..AgentGrants::default()
+            },
             ..DaemonConfig::default()
         },
     )

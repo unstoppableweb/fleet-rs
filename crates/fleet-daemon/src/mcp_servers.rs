@@ -49,6 +49,8 @@ pub struct McpServerService {
     catalog_reads: Arc<AtomicUsize>,
     #[cfg(test)]
     vault_reads: Arc<AtomicUsize>,
+    #[cfg(test)]
+    ref_reads: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for McpServerService {
@@ -153,6 +155,8 @@ impl McpServerService {
             catalog_reads: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             vault_reads: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            ref_reads: Arc::default(),
         }
     }
 
@@ -220,6 +224,82 @@ impl McpServerService {
             self.decorate(entry);
         }
         Ok(entries)
+    }
+
+    pub(crate) async fn permitted_metadata(
+        &self,
+        session: SessionId,
+        opened: Vec<(CompactString, u64)>,
+        config: Arc<crate::DaemonConfig>,
+    ) -> ServiceResult<Vec<fleet_protocol::SessionMcpServer>> {
+        use fleet_core::mcp_servers::{McpServerSource, McpServerStatus};
+        use fleet_protocol::{McpReadiness, SessionMcpServer};
+
+        if opened.is_empty() || config.agent_grants.mcp_cli_read.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[cfg(test)]
+        let reads = Arc::clone(&self.catalog_reads);
+        self.db
+            .read(move |conn| {
+                let mut selected =
+                    fleet_store::plugins::selection(conn, SelectionScope::Session(session))?
+                        .unwrap_or_default()
+                        .selection;
+                selected.validate().map_err(|_| {
+                    fleet_store::StoreError::Corrupt("invalid session selection".into())
+                })?;
+                selected.normalize();
+                let mut servers = Vec::new();
+                for name in selected.mcp_servers {
+                    let Some((_, revision)) = opened.iter().find(|(server, _)| *server == name)
+                    else {
+                        continue;
+                    };
+                    let Some(grant) = config.agent_grants.mcp_cli_read.iter().find(|grant| {
+                        grant.server.as_str() == name.as_str() && grant.revision.get() == *revision
+                    }) else {
+                        continue;
+                    };
+                    #[cfg(test)]
+                    reads.fetch_add(1, Ordering::Relaxed);
+                    let entry = fleet_store::mcp_servers::get(conn, &grant.server)?
+                        .filter(|entry| entry.revision != 0)
+                        .ok_or_else(|| {
+                            fleet_store::StoreError::Corrupt("invalid managed MCP entry".into())
+                        })?;
+                    let McpServerTransport::Stdio { command, .. } = entry.config.transport else {
+                        continue;
+                    };
+                    if entry.revision != *revision
+                        || entry.config.source != McpServerSource::User
+                        || !std::path::Path::new(&command).is_absolute()
+                    {
+                        continue;
+                    }
+                    let readiness = match entry.status {
+                        McpServerStatus::Ready => McpReadiness::Configured,
+                        McpServerStatus::NeedsValue { .. } => McpReadiness::NeedsValue,
+                        McpServerStatus::NeedsSignIn => continue,
+                    };
+                    servers.push(SessionMcpServer {
+                        name: entry.config.name,
+                        readiness,
+                    });
+                }
+                Ok(servers)
+            })
+            .await
+            .map_err(|_| ServiceError::unavailable("managed MCP catalog unavailable"))
+    }
+
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    pub(crate) fn read_counts(&self) -> (usize, usize, usize) {
+        (
+            self.catalog_reads.load(Ordering::Relaxed),
+            self.vault_reads.load(Ordering::Relaxed),
+            self.ref_reads.load(Ordering::Relaxed),
+        )
     }
 
     /// Reads every stored value and OAuth grant once, so each is sealed now
@@ -529,6 +609,10 @@ impl McpServerService {
         id: &McpSecretSlotId,
         slot: &SecretSlot,
     ) -> Result<String, SpecSkip> {
+        #[cfg(test)]
+        if matches!(slot, SecretSlot::Ref(_)) {
+            self.ref_reads.fetch_add(1, Ordering::Relaxed);
+        }
         let unreadable =
             || SpecSkip::Skipped(format!("it has an unreadable secret in <{}>", id.key()));
         match slot {
@@ -569,7 +653,13 @@ impl McpServerService {
         config: McpServerConfig,
         expected_revision: Option<u64>,
     ) -> ServiceResult<McpServerEntry> {
-        validate_config_for_write(&config)?;
+        if expected_revision.is_none() {
+            validate_config_for_write(&config, None)?;
+        } else {
+            config
+                .validate()
+                .map_err(|e| ServiceError::invalid(e.to_string()))?;
+        }
         let this = self.clone();
         // A caller disconnect cannot cancel a half-committed file/DB mutation.
         complete(async move { this.put_inner(config, expected_revision).await }).await
@@ -582,7 +672,7 @@ impl McpServerService {
         &self,
         config: McpServerConfig,
     ) -> ServiceResult<McpServerEntry> {
-        validate_config_for_write(&config)?;
+        validate_config_for_write(&config, None)?;
         let name = config.name.clone();
         if self.find(&name).await?.is_some() {
             return Err(ServiceError::conflict(format!(
@@ -640,6 +730,7 @@ impl McpServerService {
         let selection_guard = self.selection_lock.lock().await;
         let old = self.find(&config.name).await?;
         check_revision(old.as_ref(), expected)?;
+        validate_config_for_write(&config, old.as_ref().map(|e| &e.config))?;
         let previous_slots: HashMap<_, _> = old
             .as_ref()
             .map(|e| {
@@ -849,6 +940,7 @@ impl McpServerService {
                 .ok_or_else(|| ServiceError::not_found(format!("MCP server {name}")))?;
             check_revision(Some(&entry), Some(expected_revision))?;
             let revision = next_revision(entry.revision)?;
+            let previous_config = entry.config.clone();
             let target = entry
                 .config
                 .slot_mut(&slot)
@@ -856,7 +948,7 @@ impl McpServerService {
             *target = SecretSlot::Stored;
             entry
                 .config
-                .validate_for_write()
+                .validate_for_update(&previous_config)
                 .map_err(|error| ServiceError::invalid(error.to_string()))?;
             let key = vault_key(&name, &slot);
             let (updates, affected_sessions, _) =
@@ -1016,6 +1108,9 @@ impl McpServerService {
             let scope = match scope.as_str() {
                 "session" => {
                     let session = fleet_core::SessionId::from_uuid(uuid);
+                    if let Some(manager) = self.sessions.get().and_then(Weak::upgrade) {
+                        manager.invalidate_mcp_list(session);
+                    }
                     sessions.push(session);
                     SelectionScope::Session(session)
                 }
@@ -1046,10 +1141,15 @@ fn next_revision(revision: u64) -> ServiceResult<u64> {
         .filter(|&r| r <= i64::MAX.cast_unsigned())
         .ok_or_else(|| ServiceError::conflict("MCP server revision exhausted"))
 }
-fn validate_config_for_write(config: &McpServerConfig) -> ServiceResult<()> {
-    config
-        .validate_for_write()
-        .map_err(|e| ServiceError::invalid(e.to_string()))?;
+fn validate_config_for_write(
+    config: &McpServerConfig,
+    previous: Option<&McpServerConfig>,
+) -> ServiceResult<()> {
+    let checked = match previous {
+        Some(old) => config.validate_for_update(old),
+        None => config.validate_for_write(),
+    };
+    checked.map_err(|e| ServiceError::invalid(e.to_string()))?;
     // An OAuth server is reached through a gateway MCP route: refuse a URL
     // the route cannot carry now, not after sign-in reports it ready.
     if let (McpServerTransport::Http { url, .. }, McpAuth::OAuth { .. }) =
@@ -1183,5 +1283,93 @@ mod tests {
         assert_eq!(specs.notices.len(), 0);
         assert_eq!(service.catalog_reads.load(Ordering::Relaxed), 0);
         assert_eq!(service.vault_reads.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stored_non_host_file_reference_lists_allows_other_slot_rotation_and_refuses_read() {
+        use fleet_core::endpoint::SecretRef;
+        use fleet_core::mcp_servers::{McpAuth, McpServerSource, McpServerTransport, SecretSlot};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Store::open(dir.path().join("fleet.db"), StoreConfig::default()).unwrap();
+        let vault =
+            Arc::new(crate::secrets::vault::FileVault::open(dir.path().join("secrets")).unwrap());
+        let bus = EventBus::new(Epoch(1), BusConfig::default());
+        let catalogs = CatalogEvents::new(bus, Duration::ZERO, Duration::ZERO);
+        let service = McpServerService::new(db.clone(), vault, catalogs);
+
+        let name: McpServerName = "srv-stored".parse().unwrap();
+        let initial = McpServerConfig {
+            name: name.clone(),
+            description: None,
+            transport: McpServerTransport::Stdio {
+                command: "npx".into(),
+                args: vec![],
+                env: vec![
+                    (
+                        "OLD_REF".into(),
+                        SecretSlot::Ref(SecretRef("file:~/../shared/token".into())),
+                    ),
+                    ("ROTATE".into(), SecretSlot::Unset),
+                ],
+            },
+            auth: McpAuth::None,
+            source: McpServerSource::User,
+        };
+        let now = Timestamp::now();
+        let entry = McpServerEntry {
+            config: initial.clone(),
+            revision: 1,
+            created_at: now,
+            updated_at: now,
+            status: initial.status(),
+            auth_state: McpAuthState::None,
+        };
+        db.write(WriteCmd::PutMcpServer {
+            entry,
+            expected_revision: None,
+        })
+        .await
+        .unwrap();
+
+        let listed = service.list().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].config.name, name);
+
+        let rotated = service
+            .set_secret(
+                name.clone(),
+                McpSecretSlotId::Env {
+                    key: "ROTATE".into(),
+                },
+                Secret::new("fresh-token"),
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rotated.revision, 2);
+
+        let mut edited = rotated.config.clone();
+        edited.description = Some("updated".into());
+        let updated = service.put(edited, Some(2)).await.unwrap();
+        assert_eq!(updated.revision, 3);
+
+        let mut bad_new = updated.config.clone();
+        if let McpServerTransport::Stdio { env, .. } = &mut bad_new.transport {
+            env.push((
+                "NEW_BAD".into(),
+                SecretSlot::Ref(SecretRef("file:/etc/tok".into())),
+            ));
+        }
+        assert!(service.put(bad_new, Some(3)).await.is_err());
+
+        let store = crate::secrets::SecretStore::with_ttl(Duration::ZERO);
+        assert!(
+            store
+                .resolve(&SecretRef("file:~/../shared/token".into()))
+                .await
+                .is_err()
+        );
     }
 }

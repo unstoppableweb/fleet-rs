@@ -449,7 +449,7 @@ fn assert_refusal(error: ProtoError, session: SessionId, floor: &str, ceiling: &
     let ProtoError { code, message, .. } = error;
     assert_eq!(code, ErrorCode::Unauthorized);
     assert_eq!(
-        message,
+        message.split(" Reason: ").next().unwrap(),
         format!(
             "Refused to act on session {session} (target mode {ceiling}, caller floor {floor}): this would act with more autonomy than this caller has. Ask the person to do it themselves (in their own terminal or in the fleet app); do not try to work around this."
         )
