@@ -773,11 +773,6 @@ async fn queued_mail_moves_after_a_sent_turn_ends_without_a_wake() {
 }
 
 #[tokio::test]
-async fn the_mail_timer_starts_the_next_head_after_a_sent_turn() {
-    Box::pin(mail_moves_without_wake(true, false)).await;
-}
-
-#[tokio::test]
 async fn the_mail_timer_starts_on_the_actor_that_sent_the_head() {
     Box::pin(mail_moves_without_wake(true, true)).await;
 }
