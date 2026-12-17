@@ -9376,6 +9376,13 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     refused with a retryable `capacity_exceeded`. That bound and the tree's
     `max_tree_queue` stay refusal points on purpose: they bound the memory a
     flood of accepted work can hold, which waiting longer cannot.
+
+    After a send of queued mail succeeds, a waiting message arms one timer for
+    that actor life. An active timer takes priority over idle wakes. The timer
+    checks a store snapshot before it claims the next head. The timer treats a
+    success result from the session API as the signal to claim the next head.
+    When the durable write that accepts a report-carrying carrier or worker
+    returns `Unresolved`, no `delivery_unknown` notice is sent for its mail.
   - *Notices* are batched `Limits.notice_quiet` (750 ms) after the latest,
     `notice_cap` (2.5 s) after the first. Idle parent: a turn with
     `Provenance::DelegateNotice{child}`; busy: normally delivered when its turn ends,

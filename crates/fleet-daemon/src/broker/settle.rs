@@ -448,6 +448,10 @@ impl Inner {
             }
         }
         if !ev.closing {
+            #[cfg(test)]
+            if self.gates.skip_mail_end_wake.take(child) {
+                return;
+            }
             self.after_idle(child);
         }
     }

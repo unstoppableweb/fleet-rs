@@ -42,7 +42,7 @@ use crate::reach::QueuedAuthority;
 
 use super::error::ToolError;
 use crate::config::AgentLimits;
-use crate::sessions::{DelegateRouteChoice, ReopenId};
+use crate::sessions::{ActorLife, DelegateRouteChoice, ReopenId};
 
 /// How long a recorded stop reason is kept if the stop never reports.
 pub(crate) const INTENT_TTL: Duration = Duration::from_secs(120);
@@ -1106,6 +1106,8 @@ struct MailClaim {
     idle_pending: bool,
 }
 
+pub(super) type MailWait = (ActorLife, tokio_util::sync::DropGuard);
+
 /// Why a delegate is being stopped, recorded before the stop so the
 /// settlement can name it.
 #[derive(Debug, Clone)]
@@ -1165,6 +1167,7 @@ pub(crate) struct State {
     pub(crate) mail: HashMap<SessionId, VecDeque<Mail>>,
     // The claimed prefix stays in the queue and counts against both caps.
     mail_claims: HashMap<SessionId, MailClaim>,
+    pub(super) mail_waits: HashMap<SessionId, MailWait>,
     /// Parents that cannot take a notice now (see [`Away`]).
     pub(crate) away: HashMap<SessionId, Away>,
     /// The last [`Life`] handed out.
@@ -1970,6 +1973,7 @@ impl State {
         if count == 0 {
             return None;
         }
+        self.mail_waits.remove(&to);
         let token = self.new_life();
         self.mail_claims.insert(
             to,
@@ -2045,6 +2049,7 @@ impl State {
     /// Every message waiting for `to`, oldest first.
     pub(crate) fn take_mail(&mut self, to: SessionId) -> Vec<Mail> {
         self.mail_claims.remove(&to);
+        self.mail_waits.remove(&to);
         let taken: Vec<Mail> = self.mail.remove(&to).map(Vec::from).unwrap_or_default();
         let bytes: usize = taken.iter().map(|m| m.text.len()).sum();
         self.queued_bytes = self.queued_bytes.saturating_sub(bytes);
@@ -2059,6 +2064,7 @@ impl State {
         if mails.is_empty() {
             return;
         }
+        self.mail_waits.remove(&to);
         self.queued_bytes += mails.iter().map(|m| m.text.len()).sum::<usize>();
         let claimed = self.mail_claims.get(&to).map_or(0, |claim| claim.count);
         let queue = self.mail.entry(to).or_default();
