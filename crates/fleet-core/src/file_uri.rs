@@ -25,47 +25,90 @@ pub fn is_windows_drive_path(path: &str) -> bool {
         && matches!(bytes[2], b'\\' | b'/')
 }
 
+/// Classification of a `file:` reference path on a host platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretFilePathClass {
+    /// Accepted for new writes and runtime reads on this host.
+    HostNative,
+    /// Accepted when loading stored entries and resolving local paths on this host.
+    StoredLocal,
+    /// Accepted when loading stored entries, refused for new writes and runtime reads.
+    StoredUnusable,
+    /// Refused across write, load, and runtime checks.
+    Invalid,
+}
+
+/// Classifies `path` for `file:` references on the current host.
+#[must_use]
+pub fn classify_secret_file_path(path: &str) -> SecretFilePathClass {
+    classify_secret_file_path_for(path, cfg!(windows))
+}
+
+fn classify_secret_file_path_for(path: &str, windows: bool) -> SecretFilePathClass {
+    if !windows {
+        return if !path.contains('\0') && (path.starts_with('/') || path.starts_with("~/")) {
+            SecretFilePathClass::HostNative
+        } else {
+            SecretFilePathClass::Invalid
+        };
+    }
+    if is_windows_host_secret_file_path(path) {
+        return SecretFilePathClass::HostNative;
+    }
+    if !path.is_empty() && !has_control_byte(path) {
+        if let Some(rest) = path.strip_prefix("//?/")
+            && is_windows_drive_path(rest)
+            && !has_dotdot(&rest[3..], true)
+            && !has_reserved_windows_segment(&rest[3..])
+        {
+            return SecretFilePathClass::StoredLocal;
+        }
+        if path.starts_with('/')
+            && !path.starts_with("//")
+            && !path[1..].starts_with('\\')
+            && !has_reserved_windows_segment(&path[1..])
+        {
+            return SecretFilePathClass::StoredLocal;
+        }
+    }
+    if !path.contains('\0') && (path.starts_with('/') || path.starts_with("~/")) {
+        return SecretFilePathClass::StoredUnusable;
+    }
+    SecretFilePathClass::Invalid
+}
+
 /// Returns whether `path` is a valid host-native `file:` reference path.
 #[must_use]
 pub fn is_host_secret_file_path(path: &str) -> bool {
-    is_secret_file_path_for(path, cfg!(windows))
+    matches!(
+        classify_secret_file_path(path),
+        SecretFilePathClass::HostNative
+    )
 }
 
-/// Returns whether `path` is valid for a stored or resolved `file:` reference on this host.
+/// Returns whether `path` is resolvable as a local `file:` reference on this host.
 #[must_use]
-pub fn is_stored_secret_file_path(path: &str) -> bool {
-    is_stored_secret_file_path_for(path, cfg!(windows))
+pub fn is_resolvable_secret_file_path(path: &str) -> bool {
+    matches!(
+        classify_secret_file_path(path),
+        SecretFilePathClass::HostNative | SecretFilePathClass::StoredLocal
+    )
 }
 
-fn is_stored_secret_file_path_for(path: &str, windows: bool) -> bool {
-    if !windows {
-        return is_secret_file_path_for(path, false);
-    }
-    if is_secret_file_path_for(path, true) {
-        return true;
-    }
-    if path.is_empty() || has_control_byte(path) {
-        return false;
-    }
-    if let Some(rest) = path.strip_prefix("//?/") {
-        return is_windows_drive_path(rest)
-            && !has_dotdot(&rest[3..], true)
-            && !has_reserved_windows_segment(&rest[3..]);
-    }
-    path.starts_with('/')
-        && !path.starts_with("//")
-        && !path[1..].starts_with('\\')
-        && !has_reserved_windows_segment(&path[1..])
+/// Returns whether `path` is loadable from a stored `file:` reference on this host.
+#[must_use]
+pub fn is_loadable_secret_file_path(path: &str) -> bool {
+    !matches!(
+        classify_secret_file_path(path),
+        SecretFilePathClass::Invalid
+    )
 }
 
 fn has_control_byte(s: &str) -> bool {
     s.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
-fn is_secret_file_path_for(path: &str, windows: bool) -> bool {
-    if !windows {
-        return !path.contains('\0') && (path.starts_with('/') || path.starts_with("~/"));
-    }
+fn is_windows_host_secret_file_path(path: &str) -> bool {
     if path.is_empty() || has_control_byte(path) {
         return false;
     }
@@ -131,6 +174,9 @@ fn parse_unc(rest: &str, allow_backslash: bool) -> Option<(&str, &str, &str)> {
 }
 
 fn unc_to_windows_path(rest: &str) -> Option<Cow<'_, str>> {
+    if rest.contains(['?', '#']) {
+        return None;
+    }
     let (host, share, tail) = parse_unc(rest, false)?;
     (!has_reserved_windows_segment(tail))
         .then(|| Cow::Owned(format!(r"\\{host}\{share}{}", tail.replace('/', r"\"))))
@@ -213,7 +259,7 @@ fn parse_uri(uri: &str, flags: u8) -> Option<Cow<'_, str>> {
         || rest.is_empty()
         || (win && has_control_byte(rest))
         || (!win && rest.contains('\0'))
-        || (!allow_percent && rest.contains('%'))
+        || (!allow_percent && rest.contains(['%', '?', '#']))
     {
         return None;
     }
@@ -232,7 +278,8 @@ fn parse_uri(uri: &str, flags: u8) -> Option<Cow<'_, str>> {
             && let Some(after_slash) = rest.strip_prefix('/')
             && is_windows_drive_path(after_slash)
         {
-            return (!has_dotdot(&after_slash[3..], true)
+            return (!after_slash.contains(['?', '#'])
+                && !has_dotdot(&after_slash[3..], true)
                 && !has_reserved_windows_segment(&after_slash[3..]))
             .then(|| Cow::Owned(after_slash.replace('/', r"\")));
         }
@@ -277,12 +324,16 @@ mod tests {
 
     #[test]
     fn literal_encoded_and_host_uri_contracts() {
+        use SecretFilePathClass::{HostNative, Invalid, StoredLocal, StoredUnusable};
         let ux_lit = ALLOW_UNIX | ALLOW_PERCENT;
         let win_lit = 1 | ALLOW_UNIX | ALLOW_PERCENT;
 
         for (uri, flags, want) in [
             ("file:///tmp/a b", ux_lit, Some("/tmp/a b")),
             ("file:///tmp/a\tb", ux_lit, Some("/tmp/a\tb")),
+            ("file:///tmp/a?b#c", ux_lit, Some("/tmp/a?b#c")),
+            ("file:///tmp/a?b", 0, None),
+            ("file:///tmp/a#b", 0, None),
             ("file:///tmp/a\0b", ux_lit, None),
             ("FILE://LOCALHOST/tmp/a", 0, Some("/tmp/a")),
             ("file:///C:/a", ux_lit, Some("/C:/a")),
@@ -342,6 +393,12 @@ mod tests {
             "file://s/sh/CON",
             "file:///C:/a\nb",
             "file:///C:/a\0b",
+            "file:///C:/a?x=1",
+            "file:///C:/a#frag",
+            "file://localhost/C:/a?q",
+            "file://srv/share/a?q",
+            "file://srv/share/a#frag",
+            "file:////srv/share/a?q",
         ] {
             assert_eq!(parse_uri(bad, win_lit), None, "{bad}");
         }
@@ -391,50 +448,48 @@ mod tests {
             );
         }
 
-        for (path, unix_ok, win_ok, win_stored_ok) in [
-            ("/etc/k", true, false, true),
-            ("//?/C:/a/k", true, false, true),
-            ("//127.0.0.1/share/tok", true, false, false),
-            ("//?/UNC/127.0.0.1/share/tok", true, false, false),
-            ("//localhost/share/tok", true, false, false),
-            ("//./pipe/x", true, false, false),
-            (r"/\127.0.0.1\share\tok", true, false, false),
-            ("/CON", true, false, false),
-            ("~/sub/tok", true, true, true),
-            (r"~\sub\tok", false, true, true),
-            (r"C:\a\k", false, true, true),
-            ("C:/a/k", false, true, true),
-            (r"\\?\C:\a\k", false, true, true),
-            ("~/", true, false, false),
-            (r"~\", false, false, false),
-            ("~/../x", true, false, false),
-            ("~/../shared/token", true, false, false),
-            ("~/C:token", true, false, false),
-            (r"~\..\x", false, false, false),
-            (r"~/C:\x", true, false, false),
-            ("~//x", true, false, false),
-            ("~///127.0.0.1/share/tok", true, false, false),
-            (r"~/\\127.0.0.1\share\tok", true, false, false),
-            (r"~\a\..\b", false, false, false),
-            (r"C:\a\..\b", false, true, true),
-            ("/a/../b", true, false, true),
-            ("/a\tb", true, false, false),
-            ("/a\0b", false, false, false),
-            ("~/a\0b", false, false, false),
-            ("C:rel", false, false, false),
-            ("rel/k", false, false, false),
-            (r"C:\CON", false, false, false),
-            (r"C:\a:stream", false, false, false),
-            ("C:\\a\nb", false, false, false),
+        for (path, unix_class, win_class) in [
+            ("/etc/k", HostNative, StoredLocal),
+            ("//?/C:/a/k", HostNative, StoredLocal),
+            ("//127.0.0.1/share/tok", HostNative, StoredUnusable),
+            ("//?/UNC/127.0.0.1/share/tok", HostNative, StoredUnusable),
+            ("//localhost/share/tok", HostNative, StoredUnusable),
+            ("//./pipe/x", HostNative, StoredUnusable),
+            (r"/\127.0.0.1\share\tok", HostNative, StoredUnusable),
+            ("/CON", HostNative, StoredUnusable),
+            ("~/sub/tok", HostNative, HostNative),
+            (r"~\sub\tok", Invalid, HostNative),
+            (r"C:\a\k", Invalid, HostNative),
+            ("C:/a/k", Invalid, HostNative),
+            (r"\\?\C:\a\k", Invalid, HostNative),
+            ("~/", HostNative, StoredUnusable),
+            (r"~\", Invalid, Invalid),
+            ("~/../x", HostNative, StoredUnusable),
+            ("~/../shared/token", HostNative, StoredUnusable),
+            ("~/C:token", HostNative, StoredUnusable),
+            (r"~\..\x", Invalid, Invalid),
+            (r"~/C:\x", HostNative, StoredUnusable),
+            ("~//x", HostNative, StoredUnusable),
+            ("~///127.0.0.1/share/tok", HostNative, StoredUnusable),
+            (r"~/\\127.0.0.1\share\tok", HostNative, StoredUnusable),
+            (r"~\a\..\b", Invalid, Invalid),
+            (r"C:\a\..\b", Invalid, HostNative),
+            ("/a/../b", HostNative, StoredLocal),
+            ("/a\tb", HostNative, StoredUnusable),
+            ("/a\0b", Invalid, Invalid),
+            ("~/a\0b", Invalid, Invalid),
+            ("C:rel", Invalid, Invalid),
+            ("rel/k", Invalid, Invalid),
+            (r"C:\CON", Invalid, Invalid),
+            (r"C:\a:stream", Invalid, Invalid),
+            ("C:\\a\nb", Invalid, Invalid),
         ] {
             assert_eq!(
                 (
-                    is_secret_file_path_for(path, false),
-                    is_secret_file_path_for(path, true),
-                    is_stored_secret_file_path_for(path, false),
-                    is_stored_secret_file_path_for(path, true),
+                    classify_secret_file_path_for(path, false),
+                    classify_secret_file_path_for(path, true),
                 ),
-                (unix_ok, win_ok, unix_ok, win_stored_ok),
+                (unix_class, win_class),
                 "{path}"
             );
         }
@@ -471,17 +526,33 @@ mod tests {
             "~/",
             "/tmp/a\tb",
         ] {
+            assert_eq!(
+                classify_secret_file_path(ok),
+                SecretFilePathClass::HostNative,
+                "{ok}"
+            );
             assert!(is_host_secret_file_path(ok), "{ok}");
-            assert!(is_stored_secret_file_path(ok), "{ok}");
+            assert!(is_resolvable_secret_file_path(ok), "{ok}");
+            assert!(is_loadable_secret_file_path(ok), "{ok}");
         }
         for bad in ["", "rel/tok", r"C:\a\k", r"~\sub\tok", "/a\0b", "~/a\0b"] {
+            assert_eq!(
+                classify_secret_file_path(bad),
+                SecretFilePathClass::Invalid,
+                "{bad}"
+            );
             assert!(!is_host_secret_file_path(bad), "{bad}");
-            assert!(!is_stored_secret_file_path(bad), "{bad}");
+            assert!(!is_resolvable_secret_file_path(bad), "{bad}");
+            assert!(!is_loadable_secret_file_path(bad), "{bad}");
         }
 
         assert_eq!(
             strip_literal_uri("file:///tmp/a\tb/shot.png").as_deref(),
             Some("/tmp/a\tb/shot.png")
+        );
+        assert_eq!(
+            strip_literal_uri("file:///tmp/a?b#c").as_deref(),
+            Some("/tmp/a?b#c")
         );
         assert_eq!(strip_literal_uri("file:///tmp/a\0b"), None);
         assert_eq!(
@@ -508,5 +579,7 @@ mod tests {
             parse_unencoded_local_file_url("file:///tmp/a"),
             Some(PathBuf::from("/tmp/a"))
         );
+        assert_eq!(parse_unencoded_local_file_url("file:///tmp/a?b"), None);
+        assert_eq!(parse_unencoded_local_file_url("file:///tmp/a#b"), None);
     }
 }

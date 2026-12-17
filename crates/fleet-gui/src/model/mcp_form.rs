@@ -692,7 +692,7 @@ impl McpForm {
             }
         }
         for (key, slot) in self.typed_slots() {
-            if let Err(problem) = slot.slot() {
+            if let Err(problem) = self.slot_for(key, slot) {
                 errors.slots.push((key, problem));
             }
         }
@@ -717,7 +717,7 @@ impl McpForm {
         }
         if errors.is_clear()
             && let Ok(config) = self.build()
-            && let Err(problem) = config.validate_for_write()
+            && let Err(problem) = self.validate_config(&config)
         {
             errors.config = Some(problem.0.to_owned());
         }
@@ -730,16 +730,46 @@ impl McpForm {
         self.dirty() && self.errors().is_clear()
     }
 
+    fn slot_for(&self, key: SlotKey, slot: &SlotField) -> Result<SecretSlot, String> {
+        if slot.mode == SlotMode::Reference
+            && let Some(prev) = &self.initial
+            && let Some(id) = self.slot_id(key)
+            && let Some((_, SecretSlot::Ref(orig))) = prev
+                .slots()
+                .into_iter()
+                .find(|(slot_id, _)| slot_id.key() == id.key())
+            && slot.reference.trim() == orig.0.as_str()
+            && orig
+                .0
+                .strip_prefix("file:")
+                .is_some_and(fleet_core::file_uri::is_loadable_secret_file_path)
+        {
+            return Ok(SecretSlot::Ref(orig.clone()));
+        }
+        slot.slot()
+    }
+
+    fn validate_config(
+        &self,
+        config: &McpServerConfig,
+    ) -> Result<(), fleet_core::mcp_servers::McpConfigError> {
+        match &self.initial {
+            Some(prev) => config.validate_for_update(prev),
+            None => config.validate_for_write(),
+        }
+    }
+
     fn build(&self) -> Result<McpServerConfig, ()> {
         let name = match &self.editing {
             Some((name, _, _)) => name.clone(),
             None => McpServerName::new(self.name.trim()).map_err(|_| ())?,
         };
-        let slot = |s: &SlotField| s.slot().map_err(|_| ());
-        let collect = |rows: &[Pair]| {
+        let slot = |key: SlotKey, s: &SlotField| self.slot_for(key, s).map_err(|_| ());
+        let collect = |rows: &[Pair], key_of: fn(usize) -> SlotKey| {
             rows.iter()
-                .filter(|p| !p.key.trim().is_empty())
-                .map(|p| Ok((p.key.trim().to_owned(), slot(&p.slot)?)))
+                .enumerate()
+                .filter(|(_, p)| !p.key.trim().is_empty())
+                .map(|(ix, p)| Ok((p.key.trim().to_owned(), slot(key_of(ix), &p.slot)?)))
                 .collect::<Result<Vec<_>, ()>>()
         };
         let (transport, auth) = match self.transport {
@@ -747,7 +777,7 @@ impl McpForm {
                 McpServerTransport::Stdio {
                     command: self.command.trim().to_owned(),
                     args: self.args.clone(),
-                    env: collect(&self.env)?,
+                    env: collect(&self.env, SlotKey::Env)?,
                 },
                 McpAuth::None,
             ),
@@ -755,7 +785,7 @@ impl McpForm {
                 let auth = match self.auth {
                     AuthKind::None => McpAuth::None,
                     AuthKind::Bearer => McpAuth::Bearer {
-                        secret: slot(&self.bearer)?,
+                        secret: slot(SlotKey::Bearer, &self.bearer)?,
                     },
                     AuthKind::OAuth => {
                         let client_id = Some(self.client_id.trim())
@@ -773,7 +803,7 @@ impl McpForm {
                         McpAuth::OAuth {
                             scopes: self.scopes.split_whitespace().map(str::to_owned).collect(),
                             client_secret: if client_id.is_some() {
-                                slot(&self.client_secret)?
+                                slot(SlotKey::ClientSecret, &self.client_secret)?
                             } else {
                                 SecretSlot::Unset
                             },
@@ -785,7 +815,7 @@ impl McpForm {
                 (
                     McpServerTransport::Http {
                         url: self.url.trim().to_owned(),
-                        headers: collect(&self.headers)?,
+                        headers: collect(&self.headers, SlotKey::Header)?,
                     },
                     auth,
                 )
@@ -1174,5 +1204,60 @@ mod tests {
         assert!(form.holds_values(), "hidden but still typed");
         form.forget_values();
         assert!(!form.holds_values());
+    }
+
+    #[test]
+    fn edit_allows_unchanged_stored_file_ref_and_rejects_changed_or_moved() {
+        let mut entry = stored_entry();
+        if let McpServerTransport::Http { headers, .. } = &mut entry.config.transport {
+            headers[0].1 = SecretSlot::Ref(SecretRef("file:~/../shared/token".into()));
+        }
+        let mut form = McpForm::edit(&entry, vec![]);
+        assert!(!form.dirty());
+        assert!(form.errors().is_clear());
+
+        form.description = "Updated description".into();
+        assert!(form.errors().is_clear());
+        assert!(form.can_save());
+
+        form.set_value(SlotKey::Bearer, "rotated-token");
+        assert!(form.errors().is_clear());
+        assert!(form.can_save());
+        let save = form.submit().unwrap();
+        assert_eq!(save.secrets.len(), 1);
+        assert_eq!(save.secrets[0].0, McpSecretSlotId::Bearer);
+
+        let non_host = if cfg!(windows) {
+            "file:~/../other/token"
+        } else {
+            r"file:C:\tokens\tok"
+        };
+        let mut changed = McpForm::edit(&entry, vec![]);
+        changed.headers[0].slot.reference = non_host.into();
+        assert!(!changed.can_save());
+        assert!(changed.errors().slot(SlotKey::Header(0)).is_some());
+
+        let mut added = McpForm::edit(&entry, vec![]);
+        added.add_pair(PairList::Headers);
+        added.headers[2].key = "X-Extra".into();
+        added.headers[2].slot.mode = SlotMode::Reference;
+        added.headers[2].slot.reference = non_host.into();
+        assert!(!added.can_save());
+        assert!(added.errors().slot(SlotKey::Header(2)).is_some());
+
+        if cfg!(windows) {
+            let mut moved = McpForm::edit(&entry, vec![]);
+            moved.set_key(PairList::Headers, 0, "X-Other");
+            assert!(!moved.can_save());
+            assert!(moved.errors().slot(SlotKey::Header(0)).is_some());
+
+            let mut copied = McpForm::edit(&entry, vec![]);
+            copied.add_pair(PairList::Headers);
+            copied.headers[2].key = "X-Copy".into();
+            copied.headers[2].slot.mode = SlotMode::Reference;
+            copied.headers[2].slot.reference = "file:~/../shared/token".into();
+            assert!(!copied.can_save());
+            assert!(copied.errors().slot(SlotKey::Header(2)).is_some());
+        }
     }
 }

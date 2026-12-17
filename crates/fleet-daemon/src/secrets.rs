@@ -86,6 +86,13 @@ pub enum SecretError {
     SecureStorage(String),
 }
 
+#[derive(Clone, Copy)]
+enum ParseMode {
+    Write,
+    Resolve,
+    Stored,
+}
+
 impl SecretSource {
     /// Parses `reference`; this is the whole of "validation" for a profile.
     ///
@@ -94,7 +101,7 @@ impl SecretSource {
     /// [`SecretError::Invalid`] for an unknown scheme or an empty/malformed
     /// body.
     pub fn parse(reference: &SecretRef) -> Result<Self, SecretError> {
-        Self::parse_with(reference, false)
+        Self::parse_with(reference, ParseMode::Resolve)
     }
 
     /// Parses `reference` using host-native write rules.
@@ -104,10 +111,20 @@ impl SecretSource {
     /// [`SecretError::Invalid`] for an unknown scheme or an empty/malformed
     /// body.
     pub fn parse_for_write(reference: &SecretRef) -> Result<Self, SecretError> {
-        Self::parse_with(reference, true)
+        Self::parse_with(reference, ParseMode::Write)
     }
 
-    fn parse_with(reference: &SecretRef, write: bool) -> Result<Self, SecretError> {
+    /// Parses `reference` using stored-entry load rules.
+    ///
+    /// # Errors
+    ///
+    /// [`SecretError::Invalid`] for an unknown scheme or an empty/malformed
+    /// body.
+    pub fn parse_stored(reference: &SecretRef) -> Result<Self, SecretError> {
+        Self::parse_with(reference, ParseMode::Stored)
+    }
+
+    fn parse_with(reference: &SecretRef, mode: ParseMode) -> Result<Self, SecretError> {
         let text = reference.0.as_str();
         let bad = |why: &str| {
             SecretError::Invalid(format!(
@@ -127,18 +144,10 @@ impl SecretSource {
             };
         }
         if let Some(path) = text.strip_prefix("file:") {
-            #[cfg(windows)]
-            let ok = if write {
-                fleet_core::file_uri::is_host_secret_file_path(path)
-            } else {
-                fleet_core::file_uri::is_stored_secret_file_path(path)
-            };
-            #[cfg(not(windows))]
-            let ok = {
-                let _ = write;
-                !path.is_empty()
-                    && (path.starts_with('/') || path.starts_with("~/"))
-                    && !path.contains('\0')
+            let ok = match mode {
+                ParseMode::Write => fleet_core::file_uri::is_host_secret_file_path(path),
+                ParseMode::Resolve => fleet_core::file_uri::is_resolvable_secret_file_path(path),
+                ParseMode::Stored => fleet_core::file_uri::is_loadable_secret_file_path(path),
             };
             return if ok {
                 Ok(Self::File(path.to_owned()))
@@ -810,11 +819,22 @@ mod tests {
                 expected,
                 "{raw}"
             );
+            assert_eq!(
+                SecretSource::parse_stored(&r(raw)).unwrap(),
+                expected,
+                "{raw}"
+            );
         }
         for stored in ["file:/etc/tok", "file://?/C:/tokens/tok"] {
+            let expected = SecretSource::File(stored.strip_prefix("file:").unwrap().to_owned());
             assert_eq!(
                 SecretSource::parse(&r(stored)).unwrap(),
-                SecretSource::File(stored.strip_prefix("file:").unwrap().to_owned()),
+                expected,
+                "{stored}"
+            );
+            assert_eq!(
+                SecretSource::parse_stored(&r(stored)).unwrap(),
+                expected,
                 "{stored}"
             );
             assert!(
@@ -822,16 +842,32 @@ mod tests {
                 "{stored}"
             );
         }
-        for bad in [
+        for stored_unusable in [
             "file:~/",
-            r"file:~\",
             "file:~/../x",
-            r"file:~\..\x",
             r"file:~/C:\x",
             "file:~///127.0.0.1/share/tok",
             "file://127.0.0.1/share/tok",
             "file://?/UNC/127.0.0.1/share/tok",
             "file://./pipe/x",
+        ] {
+            assert_eq!(
+                SecretSource::parse_stored(&r(stored_unusable)).unwrap(),
+                SecretSource::File(stored_unusable.strip_prefix("file:").unwrap().to_owned()),
+                "{stored_unusable}"
+            );
+            assert!(
+                SecretSource::parse(&r(stored_unusable)).is_err(),
+                "{stored_unusable}"
+            );
+            assert!(
+                SecretSource::parse_for_write(&r(stored_unusable)).is_err(),
+                "{stored_unusable}"
+            );
+        }
+        for bad in [
+            r"file:~\",
+            r"file:~\..\x",
             r"file:C:\CON",
             "file:C:rel",
             "file:relative/path",
@@ -840,6 +876,7 @@ mod tests {
         ] {
             assert!(SecretSource::parse(&r(bad)).is_err(), "{bad}");
             assert!(SecretSource::parse_for_write(&r(bad)).is_err(), "{bad}");
+            assert!(SecretSource::parse_stored(&r(bad)).is_err(), "{bad}");
         }
         let home = directories::BaseDirs::new()
             .map_or_else(|| PathBuf::from("."), |d| d.home_dir().to_path_buf());
@@ -869,8 +906,8 @@ mod tests {
     }
 
     #[cfg(not(windows))]
-    #[test]
-    fn unix_file_references_parse_and_expand() {
+    #[tokio::test]
+    async fn unix_file_references_parse_and_expand() {
         for raw in [
             "file:/etc/tok",
             "file:~/sub/tok",
@@ -885,6 +922,11 @@ mod tests {
                 expected,
                 "{raw}"
             );
+            assert_eq!(
+                SecretSource::parse_stored(&r(raw)).unwrap(),
+                expected,
+                "{raw}"
+            );
         }
         for bad in [
             r"file:C:\tokens\tok",
@@ -894,14 +936,30 @@ mod tests {
         ] {
             assert!(SecretSource::parse(&r(bad)).is_err(), "{bad}");
             assert!(SecretSource::parse_for_write(&r(bad)).is_err(), "{bad}");
+            assert!(SecretSource::parse_stored(&r(bad)).is_err(), "{bad}");
         }
         let home = directories::BaseDirs::new()
             .map_or_else(|| PathBuf::from("."), |d| d.home_dir().to_path_buf());
         assert_eq!(expand("~/sub/tok").unwrap(), home.join("sub/tok"));
         assert_eq!(expand(r"~\sub\tok").unwrap(), PathBuf::from(r"~\sub\tok"));
         let custom = PathBuf::from("/tmp/fleet-home-override");
-        let store = SecretStore::with_ttl(Duration::ZERO).with_home_dir(custom.as_path());
-        assert_eq!(store.home_dir.as_deref(), Some(custom.as_path()));
+        assert_eq!(
+            expand_in("~/sub/tok", Some(custom.as_path())).unwrap(),
+            custom.join("sub/tok")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = tempfile::tempdir().unwrap();
+            let sub = dir.path().join("sub");
+            std::fs::create_dir(&sub).unwrap();
+            let tok = sub.join("tok");
+            std::fs::write(&tok, "override-tok\n").unwrap();
+            std::fs::set_permissions(&tok, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let store = SecretStore::with_ttl(Duration::ZERO).with_home_dir(dir.path());
+            let resolved = store.resolve(&r("file:~/sub/tok")).await.unwrap();
+            assert_eq!(resolved.expose(), "override-tok");
+        }
     }
 
     #[tokio::test]
