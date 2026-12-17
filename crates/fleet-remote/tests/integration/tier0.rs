@@ -1104,12 +1104,20 @@ async fn uuid_scope_returns_the_stored_identity_and_separate_name_and_label() {
 
 #[tokio::test]
 async fn wt_form_input_selects_the_same_uuid() {
-    let wt_form = scoped(chats(), FIRST_WT_FORM)
+    let mut data = chats();
+    let mut sibling = data.trees[0].clone();
+    sibling.worktree.id = WorktreeId::new();
+    sibling.worktree.slug = Slug::parse("sibling").unwrap();
+    sibling.worktree.branch = "sibling".into();
+    sibling.worktree.path = "/repo/sibling".into();
+    data.trees.push(sibling);
+    let wt_form = scoped(data, FIRST_WT_FORM)
         .await
         .expect("wt_ input")
         .to_json();
-    assert_eq!(wt_form["worktrees"].as_array().unwrap().len(), 1);
-    assert_eq!(wt_form["worktrees"][0]["localId"], FIRST_UUID);
+    let worktrees = wt_form["worktrees"].as_array().unwrap();
+    assert_eq!(worktrees.len(), 1, "wt_ must select one worktree");
+    assert_eq!(worktrees[0]["localId"], FIRST_UUID);
     assert_eq!(wt_form["chatSummaries"].as_array().unwrap().len(), 3);
     for summary in wt_form["chatSummaries"].as_array().unwrap() {
         assert_eq!(summary["worktreeLocalId"], FIRST_UUID);
@@ -1238,6 +1246,11 @@ async fn stale(events: &mut mpsc::Receiver<(String, Value)>) {
 
 #[tokio::test]
 async fn snapshot_goldens_cover_browser_and_every_hosted_parameter() {
+    assert_eq!(
+        HOST_PROTOCOL_VERSION,
+        web_floor(),
+        "host must answer at the pinned web floor"
+    );
     for kind in [DeviceKind::Browser, DeviceKind::Hosted] {
         golden_for_kind(kind).await;
     }

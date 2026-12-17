@@ -1349,34 +1349,6 @@ async fn delegated_revoke_removes_root_and_ends_root_and_children() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn production_version_29_negotiates_with_web_floor() {
-    assert_eq!(
-        HOST_PROTOCOL_VERSION,
-        web_floor(),
-        "host must answer at the pinned web floor"
-    );
-    for kind in [DeviceKind::Browser, DeviceKind::Hosted] {
-        let (env, host, controller) = setup_kind(kind).await;
-        let _daemon = tier0::Daemon::start(&env, tier0::fixture());
-        pair(&env, &controller).await;
-        let child = if kind == DeviceKind::Hosted {
-            Some(Controller::new(&env.stub, kind).await.unwrap())
-        } else {
-            None
-        };
-        let (rpc, _events) = if let Some(child) = &child {
-            delegated_control(&env, &controller, child, now_ms() + 60_000).await
-        } else {
-            control(&env, &controller, web_version()).await
-        };
-        let shell = tier0::snapshot(&rpc, serde_json::json!({})).await;
-        assert_eq!(shell["worktrees"].as_array().unwrap().len(), 1);
-        finish(host, controller).await;
-    }
-}
-
-#[cfg(unix)]
-#[tokio::test]
 async fn production_version_22_negotiates_with_all_security_features() {
     let (env, host, controller) = setup().await;
     let _daemon = tier0::Daemon::start(&env, tier0::fixture());
