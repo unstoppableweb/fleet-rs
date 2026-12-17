@@ -252,7 +252,7 @@ async fn connect_named_pipe(
             "invalid expected daemon pid 0".into(),
         ));
     }
-    validate_local_pipe_path(path).map_err(|e| io_err("connect", e))?;
+    validate_local_pipe_path(path).map_err(|e| ClientError::io("connect local named pipe", e))?;
     let (dl, mut delay) = (
         tokio::time::Instant::now() + timeout,
         Duration::from_millis(5),

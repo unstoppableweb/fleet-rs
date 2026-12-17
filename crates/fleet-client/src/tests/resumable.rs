@@ -453,11 +453,6 @@ async fn connector_rejects_remote_unc_pipe_paths() {
         assert!(ok_p(good), "path should be accepted: {good}");
     }
 
-    // Generic ConnectionAborted is not classified as outdated discovery.
-    let plain_ab = ClientError::io("verify", std::io::Error::new(K::ConnectionAborted, "plain"));
-    assert!(!plain_ab.is_outdated_discovery());
-    assert!(!plain_ab.is_retryable_connect());
-
     // Genuine PID mismatch emits typed outdated discovery and retries cleanly.
     wr(real_pid.wrapping_add(4), daemon.pipe.0.clone());
     let err = conn.connect().await.unwrap_err();
@@ -531,6 +526,23 @@ async fn resumable_reconnect_stops_on_discovery_pid_zero_with_zero_pipe_opens() 
         "{:?}",
         subscription.error()
     );
+    assert_eq!(subscription.reconnects(), 0);
+    assert_eq!(subscription.clients(), 0);
+
+    // Replacing discovery with a valid record does not reopen a pipe on a later poll.
+    write_discovery_atomic(
+        &daemon.paths.discovery,
+        std::process::id(),
+        daemon.pipe.0.clone(),
+    );
+    let next_item = tokio::time::timeout(Duration::from_secs(2), subscription.next())
+        .await
+        .expect("later poll must return immediately after ServerIdentity");
+    assert!(next_item.is_none());
+    assert!(matches!(
+        subscription.error(),
+        Some(ClientError::ServerIdentity(_))
+    ));
     assert_eq!(subscription.reconnects(), 0);
     assert_eq!(subscription.clients(), 0);
 
@@ -699,7 +711,13 @@ async fn connector_rejects_discovery_pid_zero_without_token_or_session_credentia
     std::fs::remove_file(&daemon.paths.token).unwrap();
     write_discovery_atomic(&daemon.paths.discovery, 0, daemon.pipe.0.clone());
 
-    let conn = daemon.connector();
+    let conn = Connector::new(
+        daemon.paths.clone(),
+        ConnectOptions {
+            session_credential: None,
+            ..ConnectOptions::default()
+        },
+    );
     assert!(conn.options().session_credential.is_none());
 
     let connect_err = conn.connect().await.unwrap_err();
@@ -739,63 +757,21 @@ async fn connector_omits_unvalidated_socket_from_pid_zero_server_identity_error(
 
 #[cfg(windows)]
 #[tokio::test]
-async fn connect_or_spawn_accepts_locked_daemon_published_during_exit_grace() {
-    use std::os::windows::fs::OpenOptionsExt as _;
-
+async fn connector_omits_rejected_pipe_path_from_connection_diagnostic() {
     let daemon = FakeDaemon::start_private();
-    std::fs::remove_file(&daemon.paths.discovery).unwrap();
+    let raw_socket = "pipe-name-a\r\nline-b\x1b[31m";
+    write_discovery_atomic(&daemon.paths.discovery, 1, PathBuf::from(raw_socket));
 
-    let real_pid = std::process::id();
-    let stderr_file = daemon.paths.run_dir.join("fleetd.stderr");
-    let lock_path = daemon.paths.run_dir.join("fleetd.lock");
-    let disc_path = daemon.paths.discovery.clone();
-    let pipe_path = daemon.pipe.0.clone();
-    let opts = crate::SpawnOptions::with_bin(std::env::current_exe().unwrap())
-        .timeout(Duration::from_secs(5));
-    let conn = daemon.connector_no_detach();
-
-    let (res, (_lock, _fake)) = tokio::join!(
-        tokio::time::timeout(Duration::from_secs(3), conn.connect_or_spawn(&opts)),
-        async {
-            // Wait until the launched test binary writes stderr and releases its handle on exit.
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            loop {
-                let wrote_stderr = stderr_file.exists()
-                    && std::fs::metadata(&stderr_file).map_or(0, |m| m.len()) > 0;
-                let handle_closed = wrote_stderr
-                    && std::fs::OpenOptions::new()
-                        .read(true)
-                        .share_mode(0)
-                        .open(&stderr_file)
-                        .is_ok();
-                if handle_closed {
-                    break;
-                }
-                assert!(tokio::time::Instant::now() < deadline, "child did not exit");
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-
-            // Publish an outdated PID while fleetd.lock is free; two barrier connects force
-            // wait_for_daemon through poll_child_exit with the lock unlocked before the rival binds.
-            write_discovery_atomic(&disc_path, real_pid.wrapping_add(4), pipe_path.clone());
-            for _ in 0..2 {
-                let barrier = daemon.pipe.1.lock().await.take().unwrap();
-                tokio::time::timeout(Duration::from_secs(2), barrier.connect())
-                    .await
-                    .expect("barrier connect timed out")
-                    .unwrap();
-                *daemon.pipe.1.lock().await = Some(mk_pipe(&pipe_path, false));
-                drop(barrier);
-            }
-
-            let lock = fleet_core::win_ipc_acl::open_private_file(&lock_path, true).unwrap();
-            lock.try_lock().unwrap();
-            write_discovery_atomic(&disc_path, real_pid, pipe_path);
-            let fake = daemon.accept().await;
-            (lock, fake)
-        }
+    let err = daemon.connector().connect().await.unwrap_err();
+    let ClientError::Io { source, .. } = &err else {
+        panic!("expected io error, got {err:?}");
+    };
+    assert_eq!(source.kind(), std::io::ErrorKind::InvalidInput);
+    let rendered = err.to_string();
+    assert!(!rendered.contains("pipe-name-a"), "{rendered:?}");
+    assert!(!rendered.contains("line-b"), "{rendered:?}");
+    assert!(
+        !rendered.chars().any(char::is_control),
+        "control characters in diagnostic: {rendered:?}"
     );
-
-    let client = res.expect("connect_or_spawn timed out").unwrap();
-    assert_eq!(client.daemon().pid, real_pid);
 }

@@ -108,6 +108,10 @@ impl ResumableSubscription {
     /// The next item. Reconnects (with backoff) as needed; `None` only when
     /// reconnecting has been given up on.
     pub async fn next(&mut self) -> Option<SubscriptionItem> {
+        #[cfg(windows)]
+        if matches!(self.error, Some(ClientError::ServerIdentity(_))) {
+            return None;
+        }
         loop {
             if self.current.is_none() && !self.resubscribe().await {
                 return None;
