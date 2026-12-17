@@ -1124,13 +1124,6 @@ async fn unknown_uuid_matches_nothing() {
 }
 
 #[tokio::test]
-async fn another_projects_uuid_matches_nothing() {
-    let shell = scoped(chats(), SECOND_UUID).await.unwrap().to_json();
-    assert_eq!(shell["worktrees"], json!([]), "other project rows");
-    assert_eq!(shell["chatSummaries"], json!([]), "other project summaries");
-}
-
-#[tokio::test]
 async fn unknown_and_other_project_replies_are_identical() {
     let mut data = chats();
     data.trees.pop();
