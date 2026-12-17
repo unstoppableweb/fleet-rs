@@ -49,6 +49,8 @@ pub struct McpServerService {
     catalog_reads: Arc<AtomicUsize>,
     #[cfg(test)]
     vault_reads: Arc<AtomicUsize>,
+    #[cfg(test)]
+    ref_reads: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for McpServerService {
@@ -153,6 +155,8 @@ impl McpServerService {
             catalog_reads: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             vault_reads: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            ref_reads: Arc::default(),
         }
     }
 
@@ -259,9 +263,11 @@ impl McpServerService {
                     };
                     #[cfg(test)]
                     reads.fetch_add(1, Ordering::Relaxed);
-                    let Some(entry) = fleet_store::mcp_servers::get(conn, &grant.server)? else {
-                        continue;
-                    };
+                    let entry = fleet_store::mcp_servers::get(conn, &grant.server)?
+                        .filter(|entry| entry.revision != 0)
+                        .ok_or_else(|| {
+                            fleet_store::StoreError::Corrupt("invalid managed MCP entry".into())
+                        })?;
                     let McpServerTransport::Stdio { command, .. } = entry.config.transport else {
                         continue;
                     };
@@ -288,10 +294,11 @@ impl McpServerService {
     }
 
     #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
-    pub(crate) fn read_counts(&self) -> (usize, usize) {
+    pub(crate) fn read_counts(&self) -> (usize, usize, usize) {
         (
             self.catalog_reads.load(Ordering::Relaxed),
             self.vault_reads.load(Ordering::Relaxed),
+            self.ref_reads.load(Ordering::Relaxed),
         )
     }
 
@@ -602,6 +609,10 @@ impl McpServerService {
         id: &McpSecretSlotId,
         slot: &SecretSlot,
     ) -> Result<String, SpecSkip> {
+        #[cfg(test)]
+        if matches!(slot, SecretSlot::Ref(_)) {
+            self.ref_reads.fetch_add(1, Ordering::Relaxed);
+        }
         let unreadable =
             || SpecSkip::Skipped(format!("it has an unreadable secret in <{}>", id.key()));
         match slot {

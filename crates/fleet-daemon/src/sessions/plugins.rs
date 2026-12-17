@@ -75,6 +75,14 @@ pub(super) struct PluginState {
 }
 
 impl super::SessionManager {
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    pub(crate) fn change_list_kind(&self, id: SessionId) {
+        let Some(live) = self.env.index.live(id) else {
+            return;
+        };
+        live.row.lock().harness.kind = HarnessKind::Fake;
+    }
+
     pub(crate) fn invalidate_mcp_list(&self, id: SessionId) {
         if let Some(live) = self.env.index.live(id) {
             *live.plugins.list_epoch.lock() += 1;

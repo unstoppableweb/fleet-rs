@@ -264,8 +264,10 @@ async fn flush(
         let mut count = 0;
         if let Some((reply, codec)) = check {
             let mut refused = false;
+            let mut stop = reply.list.as_ref().map(|list| Box::pin(list.stopped()));
             // The socket may wait before it accepts the first byte.
             count = poll_fn(|cx| {
+                let wake = stop.as_mut().map(|wait| wait.as_mut().poll(cx));
                 let mut write = |bytes: &[u8]| {
                     #[cfg(all(test, unix))]
                     std::task::ready!(
@@ -276,13 +278,14 @@ async fn flush(
                     Pin::new(&mut *sock).poll_write(cx, bytes)
                 };
                 if !refused {
-                    let result = match &reply.list {
-                        Some(list) => {
+                    let result = match (&reply.list, wake) {
+                        (_, Some(std::task::Poll::Ready(error))) => Err(error),
+                        (Some(list), _) => {
                             list.release(&reply.sessions, &reply.caller, reply.generation, || {
                                 write(buf)
                             })
                         }
-                        None => reply
+                        (None, _) => reply
                             .sessions
                             .with_tool_caller(&reply.caller, reply.generation, |_| write(buf))
                             .ok_or_else(ServiceError::run_tool_unauthorized),
@@ -292,6 +295,7 @@ async fn flush(
                         Err(error) => Response::err(reply.reply.id, error.into()),
                     };
                     refused = true;
+                    stop = None;
                     buf.clear();
                     encode_or_substitute(buf, codec, &Outbound::response(error));
                 }

@@ -103,12 +103,14 @@ fn peer_of(stream: &tokio::net::UnixStream) -> Peer {
 async fn serve_inner(shared: Arc<Shared>, stream: Stream, id: u64, _guard: ConnGuard) {
     let me = std::process::id();
     #[cfg(unix)]
-    let (peer, uid) = {
+    let (peer, list_peer, uid) = {
         let Peer::Us { pid: peer_pid, uid } = peer_of(&stream) else {
             tracing::warn!("rejecting connection from a different user");
             return;
         };
-        (super::peer::classify(peer_pid, me, &shared.sessions), uid)
+        let mut accepted = None;
+        let class = super::peer::classify_with_peer(peer_pid, me, &shared.sessions, &mut accepted);
+        (class, accepted, uid)
     };
     #[cfg(windows)]
     let (peer, uid) = {
@@ -243,6 +245,8 @@ async fn serve_inner(shared: Arc<Shared>, stream: Stream, id: u64, _guard: ConnG
         next_sub: 1,
         requests: 0,
         caller: accepted.caller.clone(),
+        #[cfg(unix)]
+        list_peer,
         lifecycle_caller: accepted.lifecycle_caller,
         tool_credential_generation: accepted.tool_credential_generation,
         local_repair: matches!(accepted.caller, crate::ctx::Caller::Person)
@@ -347,6 +351,8 @@ struct Conn {
     requests: u64,
     /// Who the peer is, fixed at accept (never promoted later).
     caller: crate::ctx::Caller,
+    #[cfg(unix)]
+    list_peer: Option<super::ListPeer>,
     lifecycle_caller: crate::ctx::Caller,
     tool_credential_generation: Option<u64>,
     local_repair: Option<Arc<crate::ctx::LocalRepair>>,
@@ -384,6 +390,10 @@ impl Conn {
     /// Queues a response; `Close` when the writer is gone.
     async fn reply(&self, id: u64, result: Result<ResponseBody, ProtoError>) -> Flow {
         let result = explain_earlier_run_limit(result, self.earlier_run_hint.as_deref());
+        self.send_reply(id, result).await
+    }
+
+    async fn send_reply(&self, id: u64, result: Result<ResponseBody, ProtoError>) -> Flow {
         match self
             .out
             .send(Outbound::response(Response { id, result }))
@@ -416,6 +426,9 @@ impl Conn {
             authority,
             &self.shared.kernel.deps.config.agent_grants,
         ) {
+            if matches!(body, RequestBody::ListSessionMcpServers) {
+                return self.send_reply(id, Err(refused.into())).await;
+            }
             return self.reply(id, Err(refused.into())).await;
         }
         match body {
@@ -526,6 +539,8 @@ impl Conn {
             cancel: self.cancel.child_token(),
             queue: None,
             caller: self.caller.clone(),
+            #[cfg(unix)]
+            list_peer: self.list_peer,
             tool_credential_generation: self.tool_credential_generation,
             local_repair: self.local_repair.clone(),
         };
@@ -891,7 +906,11 @@ async fn run_request(
     earlier_run_hint: Option<Arc<str>>,
     subscribed_create: Option<CreateSubscription>,
 ) {
-    let deadline = ctx.meta.deadline_ms.map(Duration::from_millis);
+    let deadline = ctx
+        .meta
+        .deadline_ms
+        .filter(|_| list.is_none())
+        .map(Duration::from_millis);
     let observing = matches!(body, RequestBody::CompactSession { observe: true, .. });
     let subscribed_create = match subscribed_create {
         Some(watch) => {
@@ -956,7 +975,9 @@ async fn run_request(
     {
         body.retain_legacy_endpoint_apis();
     }
-    let result = explain_earlier_run_limit(result, earlier_run_hint.as_deref());
+    if list.is_none() {
+        result = explain_earlier_run_limit(result, earlier_run_hint.as_deref());
+    }
     let (result, keep_subscription) = match (subscribed_create, result) {
         (Some((ready, cancel)), Ok(ResponseBody::SessionCreated(receipt))) => {
             let followed = ResponseBody::SessionCreatedAndSubscribed {
@@ -1060,6 +1081,7 @@ pub(crate) async fn queued_run_tool_response_for_test(
             args: serde_json::json!({"scope":"tree"}),
         },
         goodbye,
+        false,
         revoke.then_some(async move { park.park(session).await.map(drop) }),
     ))
     .await
@@ -1071,6 +1093,7 @@ async fn queued_reply(
     ctx: RequestCtx,
     body: RequestBody,
     goodbye: bool,
+    scripted: bool,
     change: Option<impl Future<Output = ServiceResult<()>>>,
 ) -> Result<Response, Box<dyn std::error::Error>> {
     use std::pin::Pin;
@@ -1109,12 +1132,22 @@ async fn queued_reply(
                 worktree_groups: false,
                 endpoint_api_extensions: true,
             },
-            None,
+            Some(Arc::from(earlier_run_limit_hint(4321, "fixture-home"))),
             None,
         ),
     ))
     .await?;
     assert_eq!(pending.len(), 1);
+    if scripted && change.is_none() {
+        if goodbye {
+            kernel.deps.shutdown.cancel();
+        } else {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::time::resume();
+        }
+    }
+    let scripted = scripted && change.is_some();
     let session = *caller.session().ok_or("missing caller session")?;
     let credentials = Arc::clone(&kernel.deps.credentials);
     let (attempt, attempted) = oneshot::channel();
@@ -1127,6 +1160,9 @@ async fn queued_reply(
         }
         if let Some(attempt) = attempt.take() {
             let _ = attempt.send(credentials.try_revoke_for_test(session));
+            if scripted {
+                return Poll::Pending;
+            }
         }
         Pin::new(&mut released).poll(cx).map(drop)
     };
@@ -1143,6 +1179,9 @@ async fn queued_reply(
     };
 
     let (sender, receiver) = tokio::net::UnixStream::pair()?;
+    if scripted {
+        tokio::time::timeout(WAIT, sender.writable()).await??;
+    }
     let (_, write_half) = sender.into_split();
     let (close, mode) = watch::channel(None);
     if goodbye {
@@ -1166,10 +1205,22 @@ async fn queued_reply(
             },
         ),
     );
-    Box::pin(tokio::time::timeout(WAIT, async {
-        tokio::try_join!(park, async { Ok(writer.await?) })
-    }))
-    .await??;
+    if scripted {
+        let mut writes = futures::stream::FuturesUnordered::new();
+        writes.push(Box::pin(tokio::task::unconstrained(writer)));
+        tokio::time::pause();
+        assert!(futures::poll!(writes.next()).is_pending());
+        tokio::time::timeout(Duration::from_secs(7), park).await??;
+        let next = tokio::time::timeout(Duration::from_millis(100), writes.next()).await;
+        tokio::time::resume();
+        next.map_err(|_| "no first-write wake")?
+            .ok_or("writer ended")??;
+    } else {
+        Box::pin(tokio::time::timeout(WAIT, async {
+            tokio::try_join!(park, async { Ok(writer.await?) })
+        }))
+        .await??;
+    }
     let mut wire = FramedRead::new(receiver, ClientCodec::new(codec));
     let frame = wire.next().await.ok_or("missing RunTool response")?;
     let ServerMessage::Response(reply) = frame?? else {
@@ -1355,6 +1406,7 @@ mod run_mcp {
                     evidence: Evidence::Both,
                 }),
                 tool_credential_generation: kernel.sessions.run_tool_generation(id),
+                list_peer: Some(crate::server::ListPeer(root, u32::MAX - 1)),
                 ..RequestCtx::internal()
             };
             Self {
@@ -1390,12 +1442,133 @@ mod run_mcp {
         }
     }
 
+    #[tokio::test]
+    async fn list_peer_observation() {
+        use crate::credentials::ProofCheck;
+        use crate::server::peer::{OBSERVED, PeerClass, Sessions, classify_with_peer};
+
+        let mut rig = Fixture::open(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
+        let sessions = Sessions {
+            daemon: DaemonSession::Unknown,
+            shared_before: vec![],
+            shared_unknown: false,
+        };
+        let observe =
+            |peer: &mut _| classify_with_peer(Some(u32::MAX), u32::MAX - 1, &sessions, peer);
+        let observed = (rig.root, std::cell::Cell::new(Some(1)));
+        let check = async {
+            let proof = ProofCheck::Valid(rig.id, rig.ctx.tool_credential_generation.unwrap());
+            let authority = |root| rig.kernel.deps.credentials.process_authority(root);
+            let class = observe(&mut rig.ctx.list_peer);
+            rig.ctx.caller = handshake::caller_of(class, Some(proof), authority);
+            assert!(rig.list(&rig.ctx).await.is_ok());
+            let change = async {
+                OBSERVED.with(|(_, start)| start.set(None));
+                assert_eq!(observe(&mut None), PeerClass::Uncertain);
+                Ok(())
+            };
+            let reply = Box::pin(queued_reply(
+                Arc::clone(&rig.kernel),
+                rig.ctx.clone(),
+                RequestBody::ListSessionMcpServers,
+                false,
+                false,
+                Some(change),
+            ))
+            .await
+            .unwrap();
+            let reads = rig.kernel.deps.mcp_servers.read_counts();
+            let admission = rig.list(&rig.ctx).await.err().map(|error| error.code);
+            let delivery = reply.result.err().map(|error| error.code);
+            let no_read = rig.kernel.deps.mcp_servers.read_counts() == reads;
+            (admission, delivery, no_read)
+        };
+        let result = OBSERVED.scope(observed, check).await;
+        rig.kernel.shutdown().await;
+        let denied = Some(ErrorCode::Unauthorized);
+        assert_eq!(result, (denied, denied, true), "peer observation");
+    }
+
+    async fn pending_list(trigger: &str, expected: ErrorCode, pending: bool) {
+        let mut rig = Fixture::open(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
+        if trigger == "refusal" {
+            rig.ctx.list_peer = None;
+        }
+        let credentials = &rig.kernel.deps.credentials;
+        let mut replacement = None;
+        let change = async {
+            match trigger {
+                "kind" => rig.kernel.sessions.change_list_kind(rig.id),
+                "floor" => credentials.lower_floor(rig.root, PermissionMode::Ask),
+                "generation" => replacement = Some(credentials.issue(rig.id).1),
+                "root" => drop(credentials.bind_process(
+                    rig.root.pid,
+                    rig.root.start_time,
+                    SessionId::new(),
+                    PermissionMode::FullAccess,
+                )),
+                "deadline" => tokio::time::advance(Duration::from_secs(5)).await,
+                "shutdown" => rig.kernel.deps.shutdown.cancel(),
+                "cancel" => rig.ctx.cancel.cancel(),
+                _ => unreachable!(),
+            }
+            Ok(())
+        };
+        let reply = Box::pin(queued_reply(
+            Arc::clone(&rig.kernel),
+            rig.ctx.clone(),
+            RequestBody::ListSessionMcpServers,
+            trigger == "shutdown",
+            expected != ErrorCode::Unauthorized,
+            pending.then_some(change),
+        ))
+        .await;
+        drop(replacement);
+        rig.kernel.shutdown().await;
+        let reply = reply.unwrap_or_else(|error| panic!("{trigger}: {error}"));
+        let error = reply.result.unwrap_err();
+        assert_eq!(error.code, expected, "{trigger}");
+        if expected == ErrorCode::Unauthorized {
+            let refusal = "this session cannot list managed MCP servers";
+            assert_eq!(error.message, refusal, "{trigger}");
+        }
+    }
+
+    #[tokio::test]
+    async fn delivery_authority() {
+        for gate in ["kind", "floor", "generation", "root", "refusal"] {
+            pending_list(gate, ErrorCode::Unauthorized, gate != "refusal").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_deadline() {
+        pending_list("deadline", ErrorCode::Timeout, true).await;
+    }
+
+    #[tokio::test]
+    async fn pending_shutdown() {
+        pending_list("shutdown", ErrorCode::Unavailable, true).await;
+    }
+
+    #[tokio::test]
+    async fn pending_cancel() {
+        pending_list("cancel", ErrorCode::Unavailable, true).await;
+    }
+
+    #[tokio::test]
+    async fn writable_queue() {
+        pending_list("deadline", ErrorCode::Timeout, false).await;
+        pending_list("shutdown", ErrorCode::Unavailable, false).await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn selected_metadata() {
         let rig = Fixture::open(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
         let spawned = rig.kernel.deps.supervisor.spawned_total();
         let service = &rig.kernel.deps.mcp_servers;
-        let (_, vault) = service.read_counts();
+        let (_, vault, refs) = service.read_counts();
+        assert!(refs > 0);
         let expected = json!({"servers":[
             {"name":"docs","readiness":"configured"}, {"name":"unset","readiness":"needs_value"}
         ]});
@@ -1403,6 +1576,7 @@ mod run_mcp {
             Arc::clone(&rig.kernel),
             rig.ctx.clone(),
             RequestBody::ListSessionMcpServers,
+            false,
             false,
             None::<std::future::Ready<ServiceResult<()>>>,
         ))
@@ -1414,18 +1588,32 @@ mod run_mcp {
         assert_eq!(serde_json::to_value(list).unwrap(), expected);
         assert_eq!(rig.list(&rig.ctx).await.unwrap(), expected);
         assert_eq!(service.read_counts().1, vault);
+        assert_eq!(service.read_counts().2, refs);
         assert_eq!(rig.kernel.deps.supervisor.spawned_total(), spawned);
         rig.select(&[]).await.unwrap();
         let before = service.read_counts();
         assert_eq!(rig.list(&rig.ctx).await.unwrap(), json!({"servers":[]}));
         assert_eq!(service.read_counts(), before);
-        rig.select(&["other", "docs"]).await.unwrap();
+        rig.select(&["other", "docs", "old"]).await.unwrap();
+        let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
+        let bump = "UPDATE mcp_servers SET revision = 2 WHERE name = ?";
+        assert_eq!(db.execute(bump, ["old"]).unwrap(), 1);
         let entry = service.get(&"docs".parse().unwrap()).await.unwrap();
         service
             .put(entry.config, Some(entry.revision))
             .await
             .unwrap();
         assert_eq!(rig.list(&rig.ctx).await.unwrap(), json!({"servers":[]}));
+        for sql in [
+            "UPDATE mcp_servers SET revision = 0 WHERE name = ?",
+            "DELETE FROM mcp_servers WHERE name = ?",
+        ] {
+            assert_eq!(db.execute(sql, ["docs"]).unwrap(), 1);
+            let error = rig.list(&rig.ctx).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unavailable);
+            assert_eq!(error.message, "managed MCP catalog unavailable");
+        }
+        drop(db);
         rig.kernel.shutdown().await;
     }
 
@@ -1550,6 +1738,7 @@ mod run_mcp {
                 ctx.clone(),
                 RequestBody::ListSessionMcpServers,
                 case == "park",
+                false,
                 Some(change),
             ))
             .await
@@ -1578,7 +1767,10 @@ mod run_mcp {
         assert_eq!(rig.list(&ctx).await.unwrap_err().code, ErrorCode::Timeout);
         ctx.meta.deadline_ms = None;
         ctx.cancel.cancel();
-        assert!(rig.list(&ctx).await.is_err());
+        assert_eq!(
+            rig.list(&ctx).await.unwrap_err().code,
+            ErrorCode::Unavailable
+        );
         drop(held);
         rig.kernel.shutdown().await;
     }

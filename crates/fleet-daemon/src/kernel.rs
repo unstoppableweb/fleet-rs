@@ -503,6 +503,8 @@ fn bound_harness_selects(harnesses: &mut [HarnessInfo]) {
 
 #[derive(Debug)]
 pub(crate) struct McpListGuard {
+    #[cfg(unix)]
+    peer: Option<crate::server::ListPeer>,
     deadline: tokio::time::Instant,
     cancel: CancellationToken,
     shutdown: CancellationToken,
@@ -530,6 +532,15 @@ impl McpListGuard {
         Ok(())
     }
 
+    pub(crate) async fn stopped(&self) -> ServiceError {
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => ServiceError::unavailable("managed MCP list cancelled"),
+            () = self.shutdown.cancelled() => ServiceError::unavailable("daemon is shutting down"),
+            () = tokio::time::sleep_until(self.deadline) => ServiceError::new(fleet_protocol::ErrorCode::Timeout, "managed MCP list deadline exceeded"),
+        }
+    }
+
     pub(crate) fn release<T>(
         &self,
         sessions: &SessionManager,
@@ -540,6 +551,10 @@ impl McpListGuard {
         let (authority, selection) = self.epochs.ok_or_else(Self::refused)?;
         sessions
             .with_mcp_caller(caller, generation, authority, |current, _| {
+                #[cfg(unix)]
+                if !self.peer.is_some_and(|peer| peer.matches(caller)) {
+                    return Err(Self::refused());
+                }
                 self.check_time()?;
                 if selection != current {
                     return Err(Self::refused());
@@ -557,6 +572,8 @@ impl Kernel {
         body: &RequestBody,
     ) -> Option<McpListGuard> {
         matches!(body, RequestBody::ListSessionMcpServers).then(|| McpListGuard {
+            #[cfg(unix)]
+            peer: ctx.list_peer,
             deadline: tokio::time::Instant::now()
                 + Duration::from_millis(ctx.meta.deadline_ms.unwrap_or(5000).min(5000)),
             cancel: ctx.cancel.clone(),
@@ -590,6 +607,11 @@ impl Kernel {
                 .await?;
             let lock = self.deps.plugins.selection_lock();
             let held = lock.lock().await;
+            #[cfg(unix)]
+            if !guard.peer.is_some_and(|peer| peer.matches(caller)) {
+                return Err(McpListGuard::refused());
+            }
+            guard.check_time()?;
             let (selection, opened) = self
                 .sessions
                 .with_mcp_caller(caller, generation, epoch, |selection, opened| {
@@ -606,9 +628,7 @@ impl Kernel {
         };
         let (epoch, selection, servers) = tokio::select! {
             biased;
-            () = guard.cancel.cancelled() => return Err(ServiceError::unavailable("managed MCP list cancelled")),
-            () = guard.shutdown.cancelled() => return Err(ServiceError::unavailable("daemon is shutting down")),
-            () = tokio::time::sleep_until(guard.deadline) => return Err(ServiceError::new(fleet_protocol::ErrorCode::Timeout, "managed MCP list deadline exceeded")),
+            error = guard.stopped() => return Err(error),
             result = read => result?,
         };
         guard.epochs = Some((epoch, selection));
