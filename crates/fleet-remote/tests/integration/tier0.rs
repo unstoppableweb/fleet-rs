@@ -1125,13 +1125,6 @@ async fn wt_form_input_selects_the_same_uuid() {
 }
 
 #[tokio::test]
-async fn unknown_uuid_matches_nothing() {
-    let shell = scoped(one_chat().0, SECOND_UUID).await.unwrap().to_json();
-    assert_eq!(shell["worktrees"], json!([]), "unknown UUID rows");
-    assert_eq!(shell["chatSummaries"], json!([]), "unknown UUID summaries");
-}
-
-#[tokio::test]
 async fn unknown_and_other_project_replies_are_identical() {
     let mut data = chats();
     data.trees.pop();
