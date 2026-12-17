@@ -289,7 +289,6 @@ fn read_tail(path: &Path) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-#[cfg(windows)]
 async fn read_tail_bounded(path: PathBuf) -> String {
     const TAIL_BUDGET: Duration = Duration::from_millis(50);
     tokio::time::timeout(
@@ -564,16 +563,11 @@ pub(crate) async fn connect_or_spawn(
     connector: &Connector,
     spawn: &SpawnOptions,
 ) -> Result<Client> {
-    #[cfg(windows)]
-    {
-        let mut result = connect_or_spawn_inner(connector, spawn).await;
-        if let Err(ClientError::Spawn(SpawnError::Timeout { log, .. })) = &mut result {
-            *log = read_tail_bounded(stderr_path(connector.paths())).await;
-        }
-        result
+    let mut result = connect_or_spawn_inner(connector, spawn).await;
+    if let Err(ClientError::Spawn(SpawnError::Timeout { log, .. })) = &mut result {
+        *log = read_tail_bounded(stderr_path(connector.paths())).await;
     }
-    #[cfg(not(windows))]
-    connect_or_spawn_inner(connector, spawn).await
+    result
 }
 
 async fn connect_or_spawn_inner(connector: &Connector, spawn: &SpawnOptions) -> Result<Client> {
@@ -582,9 +576,6 @@ async fn connect_or_spawn_inner(connector: &Connector, spawn: &SpawnOptions) -> 
     let timeout_error = || {
         ClientError::Spawn(SpawnError::Timeout {
             after: spawn.timeout,
-            #[cfg(not(windows))]
-            log: read_tail(&stderr_path(paths)),
-            #[cfg(windows)]
             log: String::new(),
         })
     };
