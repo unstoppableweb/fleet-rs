@@ -157,10 +157,9 @@ impl Connector {
             return Err(ClientError::NotRunning(paths.socket.clone()));
         };
         if discovery.pid == 0 {
-            return Err(ClientError::ServerIdentity(format!(
-                "{}: invalid discovery daemon pid 0",
-                discovery.socket.display()
-            )));
+            return Err(ClientError::ServerIdentity(
+                "invalid discovery daemon pid 0".into(),
+            ));
         }
         let token = self.resolve_token(paths.read_token_until(deadline).await)?;
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -249,10 +248,9 @@ async fn connect_named_pipe(
     let id_err =
         |e: std::io::Error| ClientError::ServerIdentity(format!("{}: {e}", path.display()));
     if expected == Some(0) {
-        return Err(ClientError::ServerIdentity(format!(
-            "{}: invalid expected daemon pid 0",
-            path.display()
-        )));
+        return Err(ClientError::ServerIdentity(
+            "invalid expected daemon pid 0".into(),
+        ));
     }
     validate_local_pipe_path(path).map_err(|e| io_err("connect", e))?;
     let (dl, mut delay) = (

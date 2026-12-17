@@ -54,6 +54,28 @@ fn mk_disc(pid: u32, socket: std::path::PathBuf) -> Vec<u8> {
     serde_json::to_vec(&d).unwrap()
 }
 
+fn write_discovery_atomic(path: &std::path::Path, pid: u32, socket: std::path::PathBuf) {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{n}.tmp", std::process::id()));
+    std::fs::write(&tmp, mk_disc(pid, socket)).unwrap();
+    for attempt in 0..20 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return,
+            Err(err) if attempt < 19 && matches!(err.raw_os_error(), Some(5 | 32)) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => {
+                panic!(
+                    "atomic discovery rename {} -> {}: {err}",
+                    tmp.display(),
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
 struct FakeDaemon {
     _dir: TempDir,
     #[cfg(unix)]
@@ -86,7 +108,7 @@ impl FakeDaemon {
             let first = mk_pipe(&p, true);
             ((p.clone(), tokio::sync::Mutex::new(Some(first))), p)
         };
-        std::fs::write(&paths.discovery, mk_disc(std::process::id(), socket_path)).unwrap();
+        write_discovery_atomic(&paths.discovery, std::process::id(), socket_path);
         Self {
             _dir: dir,
             #[cfg(unix)]
@@ -115,7 +137,7 @@ impl FakeDaemon {
         );
         let p = PathBuf::from(format!(r"\\.\pipe\fleetd-{pid:08x}f{n:07x}"));
         let first = mk_pipe(&p, true);
-        std::fs::write(&paths.discovery, mk_disc(pid, p.clone())).unwrap();
+        write_discovery_atomic(&paths.discovery, pid, p.clone());
         Self {
             _dir: dir,
             pipe: (p, tokio::sync::Mutex::new(Some(first))),
@@ -383,7 +405,7 @@ async fn connector_rejects_remote_unc_pipe_paths() {
     };
     let (daemon, real_pid) = (FakeDaemon::start(), std::process::id());
     let (conn, t3) = (daemon.connector(), Duration::from_secs(3));
-    let wr = |pid, sock| std::fs::write(&daemon.paths.discovery, mk_disc(pid, sock)).unwrap();
+    let wr = |pid, sock| write_discovery_atomic(&daemon.paths.discovery, pid, sock);
     let too_long = format!(r"\\.\pipe\fleetd-{}", "a".repeat(65));
     let hex_64 = format!(r"\\.\pipe\fleetd-{}", "0123456789abcdef".repeat(4));
     for bad in [
@@ -488,7 +510,7 @@ async fn resumable_reconnect_stops_on_discovery_pid_zero_with_zero_pipe_opens() 
     tokio::task::yield_now().await;
 
     // Write discovery.pid == 0 before disconnecting the established subscription.
-    std::fs::write(&daemon.paths.discovery, mk_disc(0, daemon.pipe.0.clone())).unwrap();
+    write_discovery_atomic(&daemon.paths.discovery, 0, daemon.pipe.0.clone());
     drop(first);
 
     let item = tokio::time::timeout(Duration::from_secs(2), subscription.next())
@@ -597,7 +619,7 @@ async fn connect_or_spawn_wait_loop_fails_fast_on_persistent_unauthorized() {
             );
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        std::fs::write(&disc_path, mk_disc(std::process::id(), pipe_path.clone())).unwrap();
+        write_discovery_atomic(&disc_path, std::process::id(), pipe_path.clone());
         let mut srv = first_pending;
         for _ in 0..5 {
             if srv.connect().await.is_err() {
@@ -652,7 +674,7 @@ async fn connect_or_spawn_rejects_unexpected_server_pid_after_launching_child() 
                 assert!(tokio::time::Instant::now() < deadline, "launch did not run");
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            std::fs::write(&disc_path, mk_disc(std::process::id(), pipe_path)).unwrap();
+            write_discovery_atomic(&disc_path, std::process::id(), pipe_path);
             daemon.accept().await
         }
     );
@@ -666,7 +688,7 @@ async fn connect_or_spawn_rejects_unexpected_server_pid_after_launching_child() 
 async fn connector_rejects_discovery_pid_zero_without_token_or_session_credential() {
     let daemon = FakeDaemon::start_private();
     std::fs::remove_file(&daemon.paths.token).unwrap();
-    std::fs::write(&daemon.paths.discovery, mk_disc(0, daemon.pipe.0.clone())).unwrap();
+    write_discovery_atomic(&daemon.paths.discovery, 0, daemon.pipe.0.clone());
 
     let conn = daemon.connector();
     assert!(conn.options().session_credential.is_none());
@@ -688,10 +710,33 @@ async fn connector_rejects_discovery_pid_zero_without_token_or_session_credentia
 
 #[cfg(windows)]
 #[tokio::test]
+async fn connector_omits_unvalidated_socket_from_pid_zero_server_identity_error() {
+    let daemon = FakeDaemon::start_private();
+    let raw_socket = "bad-pipe-marker\r\n\x1b[31minjected";
+    write_discovery_atomic(&daemon.paths.discovery, 0, PathBuf::from(raw_socket));
+
+    let err = daemon.connector().connect().await.unwrap_err();
+    let ClientError::ServerIdentity(detail) = &err else {
+        panic!("expected ServerIdentity, got {err:?}");
+    };
+    let rendered = err.to_string();
+    assert!(!detail.contains("bad-pipe-marker"), "{detail:?}");
+    assert!(!rendered.contains("bad-pipe-marker"), "{rendered:?}");
+    assert!(
+        !rendered.chars().any(char::is_control),
+        "control characters in diagnostic: {rendered:?}"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
 async fn connect_or_spawn_accepts_locked_daemon_published_during_exit_grace() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
     let daemon = FakeDaemon::start_private();
     std::fs::remove_file(&daemon.paths.discovery).unwrap();
 
+    let real_pid = std::process::id();
     let stderr_file = daemon.paths.run_dir.join("fleetd.stderr");
     let lock_path = daemon.paths.run_dir.join("fleetd.lock");
     let disc_path = daemon.paths.discovery.clone();
@@ -703,23 +748,45 @@ async fn connect_or_spawn_accepts_locked_daemon_published_during_exit_grace() {
     let (res, (_lock, _fake)) = tokio::join!(
         tokio::time::timeout(Duration::from_secs(3), conn.connect_or_spawn(&opts)),
         async {
-            // Wait until the launched test binary writes stderr and exits while fleetd.lock is free.
+            // Wait until the launched test binary writes stderr and releases its handle on exit.
             let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            while !stderr_file.exists()
-                || std::fs::metadata(&stderr_file).map_or(0, |m| m.len()) == 0
-            {
-                assert!(tokio::time::Instant::now() < deadline, "launch did not run");
+            loop {
+                let wrote_stderr = stderr_file.exists()
+                    && std::fs::metadata(&stderr_file).map_or(0, |m| m.len()) > 0;
+                let handle_closed = wrote_stderr
+                    && std::fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(0)
+                        .open(&stderr_file)
+                        .is_ok();
+                if handle_closed {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "child did not exit");
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            tokio::time::sleep(Duration::from_millis(120)).await;
+
+            // Publish an outdated PID while fleetd.lock is free; two barrier connects force
+            // wait_for_daemon through poll_child_exit with the lock unlocked before the rival binds.
+            write_discovery_atomic(&disc_path, real_pid.wrapping_add(4), pipe_path.clone());
+            for _ in 0..2 {
+                let barrier = daemon.pipe.1.lock().await.take().unwrap();
+                tokio::time::timeout(Duration::from_secs(2), barrier.connect())
+                    .await
+                    .expect("barrier connect timed out")
+                    .unwrap();
+                *daemon.pipe.1.lock().await = Some(mk_pipe(&pipe_path, false));
+                drop(barrier);
+            }
+
             let lock = fleet_core::win_ipc_acl::open_private_file(&lock_path, true).unwrap();
             lock.try_lock().unwrap();
-            std::fs::write(&disc_path, mk_disc(std::process::id(), pipe_path)).unwrap();
+            write_discovery_atomic(&disc_path, real_pid, pipe_path);
             let fake = daemon.accept().await;
             (lock, fake)
         }
     );
 
     let client = res.expect("connect_or_spawn timed out").unwrap();
-    assert_eq!(client.daemon().pid, std::process::id());
+    assert_eq!(client.daemon().pid, real_pid);
 }
