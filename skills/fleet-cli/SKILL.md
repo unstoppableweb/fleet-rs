@@ -1879,7 +1879,9 @@ It shows public OAuth auth state and readiness and never prints a secret value.
 Add stdio servers with `--command`, optional repeatable `--arg` and `--env`
 slots. Add streamable HTTP servers with `--url`, optional repeatable `--header`
 slots and bearer or OAuth auth. A slot name without `=ref` is created unset;
-references must use `env:`, `file:` or `keychain:`. `--bearer` creates an unset
+references must use `env:`, `file:` or `keychain:`. `file:` paths accept
+`file:/...` or `file:~/...` on Unix, and `file:C:\...`, `file:~\...` or
+`file:~/...` on Windows. `--bearer` creates an unset
 bearer slot; on `add`, `--bearer-stdin` reads the bearer from one stdin line and
 stores it in fleet's vault in the same step. URLs cannot contain userinfo or a query. OAuth options configure
 scopes, client id and an optional loopback callback. With no `--scope`, sign-in asks
@@ -2152,7 +2154,9 @@ Always stop the daemon you started.
 - Never write into `~/.fleet`, `~/.claude`, `~/.codex` or an attached checkout by hand;
   go through fleet commands.
 - Secrets are references (`env:NAME`, `file:PATH`, `keychain:SERVICE/ACCOUNT`); never paste
-  a key into a command line, a config or a transcript.
+  a key into a command line, a config or a transcript. `file:` paths accept
+  `file:/...` or `file:~/...` on Unix, and `file:C:\...`, `file:~\...` or
+  `file:~/...` on Windows.
 - Builds: ferric is off by default. With `[agents.build] enabled = true`, the
   ferric cargo shim is first on the agent's `PATH`. Ferric sets
   `CARGO_BUILD_JOBS`. Fleet sets `CARGO_INCREMENTAL=0` unless
