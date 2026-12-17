@@ -842,6 +842,7 @@ impl Inner {
                 && !run.settling
                 && !run.settlement_pending
                 && run.pending_end.is_none()
+                && !st.ends.contains_key(&run.rec.child)
         });
         if started {
             self.restart_wait(st, child);

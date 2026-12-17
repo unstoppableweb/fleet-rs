@@ -17647,14 +17647,19 @@ async fn background_wait_ignores_queued_children_and_siblings() {
 }
 
 #[tokio::test]
-async fn background_wait_expires_while_child_settles() {
-    check_background_wait(true, false, false, Settling::Yes).await;
+async fn background_wait_checks_child_states() {
+    use Settling::{Armed, Ended, Yes};
+    for state in [Armed, Yes, Ended] {
+        check_background_wait(state != Ended, false, false, state).await;
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Settling {
     No,
     Yes,
+    Armed,
+    Ended,
 }
 
 async fn check_background_wait(owned: bool, sibling: bool, queued: bool, settling: Settling) {
@@ -17671,7 +17676,6 @@ async fn check_background_wait(owned: bool, sibling: bool, queued: bool, settlin
         (rig, root)
     };
     let inner = rig.inner();
-    *inner.background_wait_limit.lock() = Duration::from_secs(1);
     let prompt = "!wait\n!background shell build";
     let parent = rig.delegate(root, "fake:chunks=1,steer=1", prompt).await;
     let owner = if sibling { root } else { parent };
@@ -17681,9 +17685,12 @@ async fn check_background_wait(owned: bool, sibling: bool, queued: bool, settlin
         let out = rig.tool(owner, "fleet_delegate", args).await;
         assert_eq!(out["status"], "queued");
         out["delegate"].as_str().unwrap().parse().unwrap()
+    } else if settling == Settling::Armed {
+        start_background(&rig, owner).await
     } else {
         rig.delegate(owner, "fake:chunks=1", "!wait").await
     };
+    *inner.background_wait_limit.lock() = Duration::from_secs(1);
     let input = TurnInput::text("finish");
     rig.kernel.sessions.steer(parent, input).await.unwrap();
     background_idle(&rig, root, parent).await;
@@ -17694,6 +17701,12 @@ async fn check_background_wait(owned: bool, sibling: bool, queued: bool, settlin
         tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
         Some(release)
     } else {
+        if settling == Settling::Ended {
+            let mut end = stopped(child);
+            end.parent = Some(parent);
+            inner.left(&end, false);
+            assert!(inner.state.lock().ends.contains_key(&child));
+        }
         None
     };
     let timer = |run: &super::state::Run| run.background_wait.as_ref().map(|wait| wait.epoch);
@@ -17727,13 +17740,13 @@ async fn check_background_wait(owned: bool, sibling: bool, queued: bool, settlin
         .await;
         let rec = record(&rig, root, parent).await;
         let result = (rec.status, rec.reason.as_deref());
-        if settling == Settling::Yes {
+        if release.is_some() || settling == Settling::Ended {
             assert_eq!(
                 result,
                 (Failed, Some("background_wait_timeout")),
-                "a delegate wait expires while its child settles"
+                "the child cannot renew the wait"
             );
-            release.unwrap().send(()).unwrap();
+            drop(release);
             break;
         }
         if sibling || queued {
