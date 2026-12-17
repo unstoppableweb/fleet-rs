@@ -680,6 +680,10 @@ async fn matching_version_serves_tier0_and_refuses_other_channels() {
     // The snapshot is served, and only Tier 0 channels are.
     let shell = tier0::snapshot(&rpc, serde_json::json!({})).await;
     assert_eq!(shell["workspaces"].as_array().unwrap().len(), 1);
+    error_code(
+        ask(&rpc, "ipc.invoke", tier0::page_request(1)).await,
+        rpc::codes::CHANNEL_UNAVAILABLE,
+    );
     for name in [
         // Canopy's browser allowlist does not list the install id: every
         // served set is a strict subset of its Canopy allowlist.
@@ -955,6 +959,11 @@ async fn hosted_code_pairing_pins_hosted_and_root_has_only_install_id() {
         RemoteKind::Hosted
     );
     let (rpc, _) = control(&env, &root, web_version()).await;
+    #[cfg(unix)]
+    error_code(
+        ask(&rpc, "ipc.invoke", tier0::page_request(1)).await,
+        rpc::codes::CHANNEL_UNAVAILABLE,
+    );
     assert_eq!(
         ask(&rpc, "ipc.invoke", channel("remote-control:install-id"))
             .await

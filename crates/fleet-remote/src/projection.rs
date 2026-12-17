@@ -1,17 +1,89 @@
-//! Cached Canopy rows. These are shell entities and chat summaries, never
-//! chat transcripts.
+//! Cached shell rows and uncached transcript pages. Pages contain only top-level
+//! user and assistant text, never tools, resources, images, reasoning or metadata.
 
 use fleet_core::{
     ProjectId, SessionId, Timestamp, TurnId, WorktreeId,
-    event::TurnOutcome,
+    event::{ContentBlock, Item, ItemBody, Role, TurnOutcome},
     model::{LastTurn, Project, ProjectState, Session, SessionState, Worktree, WorktreeState},
     pull_request::{ChecksState, PullRequest},
 };
-use fleet_protocol::WorktreeEntry;
-use fleet_relay::codec::Value;
+use fleet_protocol::{Page, WorktreeEntry};
+use fleet_relay::codec::{Value, write};
 use serde_json::json;
 
-use crate::reader::{self, Shown};
+use crate::{
+    channels::{MAX_ORDINAL, REVISION},
+    outbound::Prepared,
+    reader::{self, Shown},
+};
+
+const MESSAGE_BYTES: usize = 16 * 1024;
+const PAGE_BYTES: usize = 256 * 1024;
+const CUT: &str = "[text cut at 16384 bytes]";
+
+fn message(item: Item) -> Option<Value> {
+    let ItemBody::Message { role, content } = item.body else {
+        return None;
+    };
+    if item.parent.is_some() || !matches!(role, Role::User | Role::Assistant) {
+        return None;
+    }
+    let mut text = String::new();
+    for block in content {
+        let ContentBlock::Text { text: part } = block else {
+            continue;
+        };
+        let room = MESSAGE_BYTES - text.len();
+        if part.len() > room {
+            text.push_str(&part[..part.floor_char_boundary(room)]);
+            text.truncate(text.floor_char_boundary(MESSAGE_BYTES - CUT.len()));
+            text.push_str(CUT);
+            break;
+        }
+        text.push_str(&part);
+    }
+    (!text.is_empty()).then(|| {
+        json!({
+        "id": item.id, "role": role, "timestamp": item.created_at.map_or(0, Timestamp::as_millis),
+        "blocks": [{"type": "text", "text": text}]
+    }).into()
+    })
+}
+
+pub(crate) fn page(messages: Vec<Value>, before: Option<u64>) -> Value {
+    let mut fields = vec![
+        ("messages".into(), Value::Array(messages)),
+        ("transcriptRevision".into(), Value::from(REVISION)),
+    ];
+    if let Some(order) = before {
+        fields.push(("before".into(), json!(order).into()));
+    }
+    Value::Object(fields)
+}
+
+pub(crate) fn transcript(rows: Page<Item>) -> Option<Prepared> {
+    let mut messages = Vec::new();
+    let mut bytes = 256;
+    let mut oldest = None;
+    let mut more = rows.next.is_some();
+    for item in rows.items.into_iter().rev() {
+        let order = item
+            .order
+            .filter(|order| (1..=MAX_ORDINAL).contains(order))?;
+        if let Some(row) = message(item) {
+            bytes += write(&row).ok()?.len();
+            if bytes > PAGE_BYTES {
+                more = true;
+                break;
+            }
+            messages.push(row);
+        }
+        oldest = Some(order);
+    }
+    messages.reverse();
+    let value = page(messages, if more { Some(oldest?) } else { None });
+    (write(&value).ok()?.len() <= PAGE_BYTES).then(|| Prepared::new(value))
+}
 
 pub(crate) fn workspace(project: &Project) -> Value {
     json!({

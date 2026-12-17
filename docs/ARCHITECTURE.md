@@ -11392,7 +11392,7 @@ From the session row: `scope: "worktree"`, `workspaceLocalId`,
 `availableModels` and `lastMessageAt` (the row's `last_active_at`). The
 `title` is the session's title, which can hold up to 60 characters of the
 first line of its first prompt: allowed, because the controller is the
-owner's own paired client and later slices send transcripts anyway. From
+owner's own paired client. From
 the detail reader (below): `pendingQuestions` (one entry per open question
 request: its `requestId`, `answered: false` and one placeholder question with
 no options; the prompt text is not sent),
@@ -11402,6 +11402,34 @@ no options; the prompt text is not sent),
 `complete`). A session whose worktree row is not in the view starts no work
 and has no entry. A request with `standaloneChatLocalId` gets no summaries:
 fleet has no standalone chats.
+
+**Hosted transcript pages.** The hosted Tasks client lists tasks and chats
+and selects one chat from `desktop:session-snapshot`. Only a delegated hosted
+controller can invoke `chat:get-transcript-page`. Its one argument contains
+`projectId`, `worktreeId`, `chatId` and optional `before` and `transcriptRevision`.
+The host checks the cursor first. A bad cursor gets the error
+`Reload the chat.` without a code. A new tool call starts at the newest page.
+The chat must pass the snapshot summary scope before and after the read.
+The mirror also checks the current session row on its own connection. An
+unknown, hidden, child or out-of-scope chat gets the same empty page.
+
+The host reads at most 64 items plus the cursor item with `get_transcript`.
+The cursor item must exist and is excluded from the result. The reply has
+`messages` in ascending order, `transcriptRevision: 1` and, if more rows
+remain, `before` equal to the oldest item order consumed. The revision is
+constant. Each new item has a higher order, a body update keeps the
+item ID and order, and only session deletion removes the rows. An ordinal
+selects a position, not a chat. Each call checks the full scope.
+
+Each message contains its item `id`, `role`, `timestamp` in milliseconds
+(zero if unknown) and one text block. Only top-level user and assistant
+text is included. The host does not project tool inputs or results, file
+or environment data, paths, attachments, reasoning, or system messages.
+Message text is not scrubbed and may itself contain sensitive information.
+The host cuts text at a UTF-8 boundary within 16 KiB including the visible
+`[text cut at 16384 bytes]` marker. The encoded page limit is 256 KiB.
+The host keeps whole messages for the next page when the byte budget is
+full. The mirror does not cache transcript text.
 
 **Detail reader.** The row counts open questions but does not name them,
 and it does not carry the user item that started a turn. Only
@@ -11481,7 +11509,7 @@ read is applied, or at the change's time + 5 s, whichever is first. Another
 change's push can still show such a row before its detail.
 
 The remote caller gate refuses every daemon change in this phase.
-Transcripts, writes and task creation remain for later phases.
+Writes and task creation are not served.
 Every other channel returns `remote_channel_unavailable`.
 Every request checks the controller's current authorization first. A refusal
 answers `remote_controller_refused`, sends `session.ended` (`revoked` for a

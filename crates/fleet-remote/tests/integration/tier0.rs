@@ -4,7 +4,7 @@ use super::*;
 use fleet_client::{ConnectOptions, Connector, Discovery, Paths};
 use fleet_core::{
     ItemId, ProjectId, RequestId, SessionId, Slug, TurnId, WorktreeId,
-    event::{ApprovalRequest, ApprovalSubject, TurnOutcome},
+    event::{ApprovalRequest, ApprovalSubject, ContentBlock, Item, ItemBody, Role, TurnOutcome},
     model::{
         HarnessKind, HarnessRef, LastTurn, NativeRef, PermissionMode, Project, ProjectSource,
         ProjectState, Session, SessionState, Worktree, WorktreeOrigin, WorktreeReuse,
@@ -36,6 +36,7 @@ pub(super) struct Data {
     projects: Vec<Project>,
     trees: Vec<WorktreeEntry>,
     sessions: Vec<Session>,
+    transcripts: HashMap<SessionId, Vec<Item>>,
     detail_states: Vec<Session>,
     during_load: Vec<EventBody>,
     /// The user item that started a turn, once the turn is named.
@@ -349,6 +350,20 @@ async fn serve_daemon(
                     },
                     RequestBody::ListWorktrees { project, page, .. } => { assert!(subscribed && project.is_none()); assert_eq!(page.limit, 500); ResponseBody::Worktrees(page_of(&data.lock().unwrap().trees, &page)) },
                     RequestBody::ListSessions { filter, page } => { assert!(subscribed && filter.top_level && !filter.include_hidden); assert_eq!(page.limit, 500); ResponseBody::Sessions(page_of(&data.lock().unwrap().sessions, &page)) },
+                    RequestBody::GetSession { id } => {
+                        ResponseBody::Session(data.lock().unwrap().sessions.iter().find(|row| row.id == id).unwrap().clone())
+                    },
+                    RequestBody::GetTranscript { session, page, before: Some(cursor) } => {
+                        let data = data.lock().unwrap();
+                        let items = data.transcripts.get(&session).cloned().unwrap_or_default();
+                        let upper = if cursor.is_empty() { u64::MAX } else { cursor.parse().unwrap() };
+                        let end = items.partition_point(|item| item.order.unwrap() < upper);
+                        let start = end.saturating_sub(page.limit as usize);
+                        ResponseBody::Transcript(Page {
+                            items: items[start..end].to_vec(),
+                            next: (start > 0).then(|| items[start].order.unwrap().to_string()),
+                        })
+                    },
                     RequestBody::GetSessionDetail { id } => {
                         let index = control.read_started(id);
                         let answer = if control.fail_details.load(Ordering::SeqCst) {
@@ -1051,6 +1066,219 @@ async fn a_long_title_is_cut_to_60_whole_characters() {
     let shell = snapshot(&rpc, json!({"includeChatSummaries": true})).await;
     assert_eq!(shell["chatSummaries"][0]["title"], "🦀".repeat(60));
     finish(host, controller).await;
+}
+
+fn page_args(number: u32) -> serde_json::Value {
+    json!({
+        "projectId": id::<ProjectId>("prj", 0), "worktreeId": FIRST_UUID,
+        "chatId": id::<SessionId>("ses", number),
+    })
+}
+
+fn transcript_request(args: serde_json::Value) -> Value {
+    Value::object([
+        ("channel", Value::from("chat:get-transcript-page")),
+        ("args", Value::Array(vec![args.into()])),
+    ])
+}
+
+pub(super) fn page_request(number: u32) -> Value {
+    transcript_request(page_args(number))
+}
+
+fn message(number: u32, role: Role, text: &str) -> Item {
+    Item {
+        id: id("item", number),
+        turn: None,
+        parent: None,
+        native_id: None,
+        source: None,
+        order: Some(u64::from(number) * 2),
+        created_at: Some(AT),
+        body: ItemBody::Message {
+            role,
+            content: vec![ContentBlock::Text { text: text.into() }],
+        },
+    }
+}
+
+#[tokio::test]
+async fn hosted_transcript_scope_and_wire() {
+    let (env, host, root) = setup_kind(DeviceKind::Hosted).await;
+    let mut data = chats();
+    let mut prompt = message(1, Role::User, "prompt");
+    if let ItemBody::Message { content, .. } = &mut prompt.body {
+        content.push(ContentBlock::resource("file:example"));
+    }
+    let mut nested = message(2, Role::Assistant, "child");
+    nested.parent = Some(prompt.id);
+    data.transcripts.insert(
+        id("ses", 1),
+        vec![
+            prompt,
+            nested,
+            message(3, Role::System, "notice"),
+            message(4, Role::Assistant, "reply"),
+        ],
+    );
+    let daemon = Daemon::start(&env, data);
+    pair(&env, &root).await;
+    let child = Controller::new(&env.stub, DeviceKind::Hosted)
+        .await
+        .unwrap();
+    let (rpc, _) = delegated_control(&env, &root, &child, now_ms() + 60_000).await;
+    let page = ask(&rpc, "ipc.invoke", page_request(1)).await.unwrap();
+    assert_eq!(
+        page.to_json(),
+        json!({"transcriptRevision": 1, "messages": [
+            {"id": id::<ItemId>("item", 1), "role":"user", "timestamp": AT,
+             "blocks":[{"type":"text", "text":"prompt"}]},
+            {"id": id::<ItemId>("item", 4), "role":"assistant", "timestamp": AT,
+             "blocks":[{"type":"text", "text":"reply"}]}
+        ]})
+    );
+    let calls = daemon.calls.load(Ordering::SeqCst);
+    let mut foreign = page_args(1);
+    foreign["projectId"] = json!(id::<ProjectId>("prj", 1));
+    let mut other_tree = page_args(1);
+    other_tree["worktreeId"] = json!(SECOND_UUID);
+    let mut empty = None;
+    for args in [
+        page_args(8),
+        page_args(9),
+        page_args(10),
+        page_args(4),
+        foreign,
+        other_tree,
+    ] {
+        let result = ask(&rpc, "ipc.invoke", transcript_request(args))
+            .await
+            .unwrap();
+        assert_eq!(
+            result.to_json(),
+            json!({"messages":[], "transcriptRevision":1})
+        );
+        let bytes = fleet_relay::codec::write(&result).unwrap();
+        assert_eq!(&bytes, empty.get_or_insert_with(|| bytes.clone()));
+    }
+    assert_eq!(daemon.calls.load(Ordering::SeqCst), calls);
+    assert_eq!(daemon.connects.load(Ordering::SeqCst), 1);
+    daemon.data.lock().unwrap().sessions[0].hidden = true;
+    let page = ask(&rpc, "ipc.invoke", page_request(1)).await.unwrap();
+    assert_eq!(fleet_relay::codec::write(&page).unwrap(), empty.unwrap());
+    finish(host, root).await;
+}
+
+#[tokio::test]
+async fn hosted_transcript_cursor_checks_precede_scope() {
+    let (env, host, root) = setup_kind(DeviceKind::Hosted).await;
+    let mut data = chats();
+    data.transcripts.insert(id("ses", 1), Vec::new());
+    let daemon = Daemon::start(&env, data);
+    pair(&env, &root).await;
+    let child = Controller::new(&env.stub, DeviceKind::Hosted)
+        .await
+        .unwrap();
+    let (rpc, _) = delegated_control(&env, &root, &child, now_ms() + 60_000).await;
+    snapshot(&rpc, json!({})).await;
+    let calls = daemon.calls.load(Ordering::SeqCst);
+    for number in [1, 4, 8, 10] {
+        for (before, revision) in [(2.0, 2), (-1.0, 1), (0.5, 1), (9_007_199_254_740_992.0, 1)] {
+            let mut args = page_args(number);
+            args["before"] = json!(before);
+            args["transcriptRevision"] = json!(revision);
+            let Err(RpcError::Remote(error)) =
+                ask(&rpc, "ipc.invoke", transcript_request(args)).await
+            else {
+                panic!("expected a cursor refusal");
+            };
+            assert_eq!(error.code, None);
+            assert_eq!(error.message, "Reload the chat.");
+        }
+    }
+    let mut args = page_args(1);
+    args["limit"] = json!(1000);
+    error_code(
+        ask(&rpc, "ipc.invoke", transcript_request(args)).await,
+        rpc::codes::CHANNEL_UNAVAILABLE,
+    );
+    assert_eq!(daemon.calls.load(Ordering::SeqCst), calls);
+    finish(host, root).await;
+}
+
+#[tokio::test]
+async fn hosted_transcript_bounds_and_exclusive_order() {
+    let (env, host, root) = setup_kind(DeviceKind::Hosted).await;
+    let mut data = chats();
+    let text = format!("{}{}", "a".repeat(16_351), "界".repeat(30));
+    data.transcripts.insert(
+        id("ses", 1),
+        (1..=70)
+            .map(|number| message(number, Role::Assistant, "short"))
+            .collect(),
+    );
+    data.transcripts.insert(
+        id("ses", 2),
+        (1..=24)
+            .map(|number| message(number, Role::User, &text))
+            .collect(),
+    );
+    let daemon = Daemon::start(&env, data);
+    pair(&env, &root).await;
+    let child = Controller::new(&env.stub, DeviceKind::Hosted)
+        .await
+        .unwrap();
+    let (rpc, _) = delegated_control(&env, &root, &child, now_ms() + 60_000).await;
+    for (chat, count) in [(1, 70), (2, 24)] {
+        let mut args = page_args(chat);
+        let mut remaining = count;
+        loop {
+            let page = ask(&rpc, "ipc.invoke", transcript_request(args.clone()))
+                .await
+                .unwrap();
+            assert!(fleet_relay::codec::write(&page).unwrap().len() <= 256 * 1024);
+            let page = page.to_json();
+            assert_eq!(page["transcriptRevision"], 1);
+            let messages = page["messages"].as_array().unwrap();
+            assert!((1..=64).contains(&messages.len()));
+            for row in messages.iter().rev() {
+                assert_eq!(row["id"], json!(id::<ItemId>("item", remaining)));
+                if chat == 2 {
+                    let shown = row["blocks"][0]["text"].as_str().unwrap();
+                    let prefix = shown.strip_suffix("[text cut at 16384 bytes]").unwrap();
+                    assert!(text.starts_with(prefix) && (16_382..=16_384).contains(&shown.len()));
+                }
+                remaining -= 1;
+            }
+            if remaining == 0 {
+                assert!(page.get("before").is_none());
+                break;
+            }
+            if remaining == 6 && chat == 1 {
+                daemon
+                    .data
+                    .lock()
+                    .unwrap()
+                    .transcripts
+                    .get_mut(&id("ses", 1))
+                    .unwrap()
+                    .push(message(71, Role::Assistant, "next"));
+            }
+            assert_eq!(page["before"], (remaining + 1) * 2);
+            args["before"] = page["before"].clone();
+            args["transcriptRevision"] = page["transcriptRevision"].clone();
+        }
+    }
+    let mut args = page_args(1);
+    args["before"] = json!(1000);
+    let page = ask(&rpc, "ipc.invoke", transcript_request(args))
+        .await
+        .unwrap();
+    assert_eq!(
+        page.to_json(),
+        json!({"messages":[], "transcriptRevision":1})
+    );
+    finish(host, root).await;
 }
 
 async fn request_snapshot(rpc: &RpcHandle, args: serde_json::Value) -> Result<Value, RpcError> {

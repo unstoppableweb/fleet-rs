@@ -36,7 +36,7 @@ use tokio::{
 
 use crate::{
     HostEnv,
-    channels::{Filter, Scope},
+    channels::{Filter, Scope, Transcript},
     outbound::Prepared,
     projection::{self, Activity, Chat},
     reader::{self, Action, Found, SessionDetailState},
@@ -211,23 +211,81 @@ impl Mirror {
             .send_modify(|version| *version = version.wrapping_add(1));
     }
 
-    /// Returns the shared answer for this scope from the ready view. Only the
-    /// first request per view and scope builds and prices it.
-    pub(crate) async fn snapshot(&self, scope: &Scope) -> Result<Arc<Prepared>, RemoteError> {
+    async fn ready<T>(&self, read: impl Fn(&mut View) -> T) -> Result<T, RemoteError> {
         let mut changed = self.changes();
         let wait = async {
             loop {
                 if let Some(view) = lock(&self.state).view.as_mut() {
-                    return Ok(view.cell(scope));
+                    return Ok(read(view));
                 }
                 if changed.changed().await.is_err() {
                     return Err(unavailable());
                 }
             }
         };
-        let cell = tokio::time::timeout(Duration::from_secs(5), wait)
+        tokio::time::timeout(Duration::from_secs(5), wait)
             .await
-            .unwrap_or_else(|_| Err(unavailable()))?;
+            .unwrap_or_else(|_| Err(unavailable()))
+    }
+
+    pub(crate) async fn transcript(
+        &self,
+        request: Transcript,
+    ) -> Result<Arc<Prepared>, RemoteError> {
+        let empty = || Arc::new(Prepared::new(projection::page(Vec::new(), None)));
+        let Some(id) = request.chat else {
+            return Ok(empty());
+        };
+        let visible = |view: &View| {
+            view.chats
+                .get(&id)
+                .and_then(|chat| view.chat_project(&request.scope, chat))
+                .is_some()
+        };
+        let Some(client) = self
+            .ready(|view| view.client.clone().filter(|_| visible(view)))
+            .await?
+        else {
+            return Ok(empty());
+        };
+        let before = request
+            .before
+            .map(|order| fleet_protocol::transcript_before(order + 1));
+        let limit = 64 + u32::from(before.is_some());
+        let mut page = client
+            .transcript_before(id, before, limit)
+            .await
+            .map_err(|_| unavailable())?;
+        if let Some(order) = request.before
+            && page.items.pop().and_then(|item| item.order) != Some(order)
+        {
+            return Ok(empty());
+        }
+        let answer = tokio::task::spawn_blocking(move || projection::transcript(page))
+            .await
+            .map_err(|_| unavailable())?
+            .ok_or_else(unavailable)?;
+        let row = client.get_session(id).await.map_err(|_| unavailable())?;
+        if row.id != id
+            || row.hidden
+            || row.parent.is_some()
+            || !row
+                .project_id
+                .is_some_and(|project| request.scope.workspace.admits(&project))
+            || !row
+                .worktree_id
+                .is_some_and(|tree| request.scope.worktree.admits(&tree))
+            || !lock(&self.state).view.as_ref().is_some_and(visible)
+        {
+            return Ok(empty());
+        }
+        Ok(Arc::new(answer))
+    }
+
+    /// Returns the shared answer for this scope from the ready view. Only the
+    /// first request per view and scope builds and prices it.
+    pub(crate) async fn snapshot(&self, scope: &Scope) -> Result<Arc<Prepared>, RemoteError> {
+        let cell = self.ready(|view| view.cell(scope)).await?;
         cell.get_or_try_init(|| async {
             let value = {
                 let served = lock(&self.state);
@@ -464,7 +522,10 @@ impl Drop for Connection {
 }
 
 async fn load(client: &Client) -> fleet_client::Result<View> {
-    let mut view = View::default();
+    let mut view = View {
+        client: Some(client.clone()),
+        ..View::default()
+    };
     let mut page = PageRequest::first(500);
     loop {
         let result = client.list_projects(page).await?;
@@ -522,6 +583,7 @@ type Shared = Arc<OnceCell<Arc<Prepared>>>;
 
 #[derive(Default)]
 struct View {
+    client: Option<Client>,
     projects: BTreeMap<ProjectId, (Project, Value)>,
     children: BTreeMap<ProjectId, BTreeSet<WorktreeId>>,
     worktrees: BTreeMap<WorktreeId, Tree>,
@@ -639,14 +701,19 @@ impl View {
         self.chats
             .iter()
             .filter_map(|(id, chat)| {
-                let tree = self.worktrees.get(&chat.worktree)?;
-                let project = tree.entry.worktree.project_id;
-                (tree.row.is_some()
-                    && scope.worktree.admits(&chat.worktree)
-                    && scope.workspace.admits(&project))
-                .then(|| projection::summary(*id, project, chat, &reader.shown(id)))
+                let project = self.chat_project(scope, chat)?;
+                Some(projection::summary(*id, project, chat, &reader.shown(id)))
             })
             .collect()
+    }
+
+    fn chat_project(&self, scope: &Scope, chat: &Chat) -> Option<ProjectId> {
+        let tree = self.worktrees.get(&chat.worktree)?;
+        let project = tree.entry.worktree.project_id;
+        (tree.row.is_some()
+            && scope.worktree.admits(&chat.worktree)
+            && scope.workspace.admits(&project))
+        .then_some(project)
     }
 
     /// The reader's rows: the visible sessions whose worktree row is here.
