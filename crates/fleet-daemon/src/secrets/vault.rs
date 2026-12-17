@@ -95,11 +95,16 @@ impl FileVault {
         {
             let abs = std::path::absolute(&this.dir).map_err(|_| unavailable())?;
             if let Err(err) = crate::win_fs::create_private_dir_no_tighten(&abs) {
+                let note = if err.kind() == std::io::ErrorKind::PermissionDenied {
+                    "vault directory ACL or ownership check failed; fix directory permissions or move an empty directory aside without deleting vault files"
+                } else {
+                    "failed to open vault directory"
+                };
                 tracing::warn!(
                     step = "open_vault_dir",
                     kind = ?err.kind(),
                     error = %err,
-                    "vault directory permission or ownership check failed; remove any pre-existing unprotected secrets directory and retry"
+                    "{note}"
                 );
                 return Err(unavailable());
             }
@@ -1001,6 +1006,28 @@ mod tests {
         assert_eq!(vault.unsealed_entries().unwrap_err(), unavailable());
         drop(exclusive);
         assert_eq!(vault.unsealed_entries().unwrap(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_open_warning_keeps_vault_files() {
+        let root = tempfile::tempdir().unwrap();
+        let logs = crate::secrets::log_capture::logs();
+        let bad = root.path().join("bad");
+        std::fs::create_dir(&bad).unwrap();
+        grant_everyone_for_test(&bad, true).unwrap();
+        for (path, want) in [
+            (
+                root.path().join("absent/secrets"),
+                "failed to open vault directory",
+            ),
+            (bad, "without deleting vault files"),
+        ] {
+            let start = logs.text().len();
+            assert_eq!(FileVault::open(path).unwrap_err(), unavailable());
+            let msg = &logs.text()[start..];
+            assert!(!msg.contains("remove") && msg.contains(want), "{msg}");
+        }
     }
 
     #[cfg(unix)]

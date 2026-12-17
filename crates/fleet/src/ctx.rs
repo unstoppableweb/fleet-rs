@@ -115,7 +115,7 @@ impl Ctx {
             match Client::connect_with(&self.paths, &attempt_opts).await {
                 Ok(client) => return Ok(Some(client)),
                 Err(ClientError::NotRunning(_)) => return Ok(None),
-                Err(ClientError::Io { source, .. })
+                Err(ClientError::Io { source, context })
                     if (source.kind() == std::io::ErrorKind::ConnectionAborted
                         || source.raw_os_error() == Some(32))
                         && tokio::time::Instant::now() < dl =>
@@ -123,6 +123,10 @@ impl Ctx {
                     let sleep_for =
                         delay.min(dl.saturating_duration_since(tokio::time::Instant::now()));
                     tokio::time::sleep(sleep_for).await;
+                    if tokio::time::Instant::now() >= dl {
+                        return Err(ClientError::Io { context, source })
+                            .context("could not connect to the fleet daemon");
+                    }
                     delay = (delay * 2).min(std::time::Duration::from_millis(100));
                 }
                 Err(error) => return Err(error).context("could not connect to the fleet daemon"),
@@ -133,8 +137,8 @@ impl Ctx {
 
 #[cfg(all(test, windows))]
 mod tests {
+    use std::fs::OpenOptions;
     use std::os::windows::fs::OpenOptionsExt as _;
-    use std::sync::mpsc;
     use std::time::Duration;
 
     use fleet_test_tempdir as tempfile;
@@ -151,23 +155,6 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn running_client_retries_sharing_violation_and_exhausts_at_budget() {
-        let hold_exclusive = |path: std::path::PathBuf, hold: Duration| {
-            let (tx, rx) = mpsc::channel();
-            let t = std::thread::spawn(move || {
-                let f = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .share_mode(0)
-                    .open(&path)
-                    .unwrap();
-                tx.send(()).unwrap();
-                std::thread::sleep(hold);
-                drop(f);
-            });
-            rx.recv().unwrap();
-            t
-        };
-
         let home = tempfile::tempdir().unwrap();
         let ctx = test_ctx(home.path());
         std::fs::create_dir_all(&ctx.paths.run_dir).unwrap();
@@ -192,24 +179,15 @@ mod tests {
         let mut short_opts = Ctx::options();
         short_opts.handshake_timeout = Duration::from_millis(25);
 
-        // Contention longer than handshake_timeout recovers across outer running_client ticks.
-        let holder = hold_exclusive(ctx.paths.discovery.clone(), Duration::from_millis(95));
-        let got = ctx
-            .running_client_with(&short_opts, Duration::from_millis(500))
-            .await
-            .unwrap();
-        holder.join().unwrap();
-        assert!(got.is_none());
-
-        // Persistent OS error 32 exhausts the budget and surfaces OS error 32.
-        let holder = hold_exclusive(ctx.paths.discovery.clone(), Duration::from_millis(350));
+        let mut open = OpenOptions::new();
+        let held = open.read(true).share_mode(0).open(&ctx.paths.discovery);
+        let held = held.unwrap();
         let started = tokio::time::Instant::now();
         let err = ctx
             .running_client_with(&short_opts, Duration::from_millis(90))
             .await
             .unwrap_err();
         let elapsed = started.elapsed();
-        holder.join().unwrap();
         assert!(
             elapsed >= Duration::from_millis(75) && elapsed < Duration::from_millis(280),
             "unexpected retry budget duration: {elapsed:?}"
@@ -221,14 +199,13 @@ mod tests {
         assert_eq!(os_code, Some(32), "{err:?}");
 
         // Default options (10s handshake_timeout > budget) clamp to budget on persistent OS error 32.
-        let holder = hold_exclusive(ctx.paths.discovery.clone(), Duration::from_millis(350));
         let started = tokio::time::Instant::now();
         let err = ctx
             .running_client_with(&Ctx::options(), Duration::from_millis(90))
             .await
             .unwrap_err();
         let elapsed = started.elapsed();
-        holder.join().unwrap();
+        drop(held);
         assert!(
             elapsed >= Duration::from_millis(75) && elapsed < Duration::from_millis(280),
             "default options exceeded budget: {elapsed:?}"

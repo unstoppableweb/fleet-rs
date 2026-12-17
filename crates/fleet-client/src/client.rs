@@ -160,10 +160,12 @@ impl Connector {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let (stream, server_pid, server_handle) =
             connect_named_pipe(&discovery.socket, remaining, Some(discovery.pid)).await?;
+        let mut hs_opts = self.inner.options.clone();
+        hs_opts.handshake_timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
         Client::start(
             stream,
             token.as_deref(),
-            &self.inner.options,
+            &hs_opts,
             Some(self.clone()),
             Some((server_pid, server_handle)),
         )

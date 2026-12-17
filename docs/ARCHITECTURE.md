@@ -4190,10 +4190,9 @@ that harness is gone or at its usage limit and costs no model call.
   (`sweep_startup_leftovers`) sweeps vault leftovers under an owned
   `InstanceLock` for the same data root. On Windows, `FileVault::open` requires
   a protected owner-only DACL on `$FLEET_HOME/secrets` without tightening an
-  existing directory; developers upgrading from an earlier Windows build that
-  created an unprotected `secrets` directory must remove that directory before
-  starting `fleetd`. Private move helpers remain unwired for the attachments
-  follow-up.
+  existing directory; if `$FLEET_HOME/secrets` fails that check, inspect and fix
+  its ACL or back up existing entries before moving aside an empty unprotected
+  directory. Private move helpers remain unwired for the attachments follow-up.
 
 ## 5. Persistence (`fleet-store`)
 

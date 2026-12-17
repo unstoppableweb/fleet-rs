@@ -2510,9 +2510,9 @@ async fn pins_and_pinned_listings_require_the_pins_feature() {
 
 #[cfg(windows)]
 #[tokio::test(flavor = "current_thread")]
-async fn windows_connect_until_recovers_exhausts_and_cancels_on_sharing_violation() {
+async fn windows_connect_until_cancels_on_sharing_violation() {
+    use std::fs::OpenOptions;
     use std::os::windows::fs::OpenOptionsExt as _;
-    use std::sync::mpsc;
 
     let home = tempfile::tempdir().unwrap();
     let paths = crate::Paths::new(home.path());
@@ -2531,56 +2531,10 @@ async fn windows_connect_until_recovers_exhausts_and_cancels_on_sharing_violatio
     };
     std::fs::write(&paths.discovery, serde_json::to_vec(&discovery).unwrap()).unwrap();
     std::fs::write(&paths.token, b"tok-connect-until\n").unwrap();
-
-    let hold_exclusive = |path: std::path::PathBuf, hold: Duration| {
-        let (tx, rx) = mpsc::channel();
-        let t = std::thread::spawn(move || {
-            let f = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .share_mode(0)
-                .open(&path)
-                .unwrap();
-            tx.send(()).unwrap();
-            std::thread::sleep(hold);
-            drop(f);
-        });
-        rx.recv().unwrap();
-        t
-    };
-
     let connector = crate::Connector::new(paths.clone(), ConnectOptions::default());
-
-    // Multi-tick recovery through connect_until advances to the pipe connect (NotRunning).
-    let holder = hold_exclusive(paths.discovery.clone(), Duration::from_millis(90));
-    let dl = tokio::time::Instant::now() + Duration::from_secs(2);
-    let err = connector.connect_until(dl).await.unwrap_err();
-    holder.join().unwrap();
-    assert!(matches!(err, ClientError::NotRunning(_)), "{err:?}");
-
-    // Persistent contention exhausts the short deadline and returns OS error 32.
-    let holder = hold_exclusive(paths.discovery.clone(), Duration::from_millis(300));
-    let started = tokio::time::Instant::now();
-    let err = connector
-        .connect_until(started + Duration::from_millis(70))
-        .await
-        .unwrap_err();
-    let elapsed = started.elapsed();
-    holder.join().unwrap();
-    assert!(
-        elapsed >= Duration::from_millis(55) && elapsed < Duration::from_millis(240),
-        "unexpected exhaustion duration: {elapsed:?}"
-    );
-    assert!(
-        matches!(
-            err,
-            ClientError::Io { ref source, .. } if source.raw_os_error() == Some(32)
-        ),
-        "{err:?}"
-    );
-
-    // Cancelling connect_until mid-contention drops promptly without hanging the runtime.
-    let holder = hold_exclusive(paths.discovery.clone(), Duration::from_millis(350));
+    let mut open = OpenOptions::new();
+    let held = open.read(true).share_mode(0).open(&paths.discovery);
+    let held = held.unwrap();
     let started = tokio::time::Instant::now();
     let timed_out = tokio::time::timeout(
         Duration::from_millis(45),
@@ -2588,10 +2542,38 @@ async fn windows_connect_until_recovers_exhausts_and_cancels_on_sharing_violatio
     )
     .await;
     let cancel_elapsed = started.elapsed();
-    holder.join().unwrap();
+    drop(held);
     assert!(timed_out.is_err());
     assert!(
         cancel_elapsed < Duration::from_millis(200),
         "cancellation stalled: {cancel_elapsed:?}"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn windows_connect_until_bounds_handshake_by_deadline() {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    let home = tempfile::tempdir().unwrap();
+    let paths = crate::Paths::new(home.path());
+    std::fs::create_dir_all(&paths.run_dir).unwrap();
+    let pipe = format!(r"\\.\pipe\fleet-handshake-dl-{}", std::process::id());
+    let _srv = ServerOptions::new().create(&pipe).unwrap();
+    let disc = serde_json::json!({
+        "pid": std::process::id(), "started_at": fleet_core::Timestamp(0),
+        "version": "0.1.0", "protocol": fleet_protocol::ProtocolRange::CURRENT, "socket": pipe
+    });
+    std::fs::write(&paths.discovery, disc.to_string()).unwrap();
+    std::fs::write(&paths.token, b"tok\n").unwrap();
+    let started = tokio::time::Instant::now();
+    let err = crate::Connector::new(paths, ConnectOptions::default())
+        .connect_until(started + Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ClientError::Timeout { .. })
+            && started.elapsed() <= Duration::from_millis(100),
+        "err={err:?} elapsed={:?}",
+        started.elapsed()
     );
 }

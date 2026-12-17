@@ -2076,18 +2076,14 @@ fn marketplace_candidates(dir: &Path) -> Vec<PathBuf> {
                     .filter_map(|source| {
                         #[cfg(windows)]
                         let rel = {
-                            if source.is_empty() || source.contains(['\\', ':']) {
+                            if source.contains(['\\', ':']) {
                                 return None;
                             }
-                            if source == "./" {
-                                ""
-                            } else {
-                                let r = source.trim_start_matches("./");
-                                if r.is_empty() || r.starts_with('/') {
-                                    return None;
-                                }
-                                r
+                            let r = source.trim_start_matches("./");
+                            if r.starts_with('/') {
+                                return None;
                             }
+                            r
                         };
                         #[cfg(not(windows))]
                         let rel = source.trim_start_matches("./");
@@ -2743,7 +2739,7 @@ mod tests {
         std::fs::create_dir(market.join("good")).unwrap();
         let abs_out = outside.display().to_string().replace('\\', "\\\\");
         let doc = format!(
-            r#"{{"plugins":[{{"source":"./good"}},{{"source":"C:escape"}},{{"source":"C:\\escape"}},{{"source":"{abs_out}"}},{{"source":"\\escape"}},{{"source":"/escape"}},{{"source":"..\\escape"}},{{"source":"../escape"}},{{"source":"./..\\escape"}},{{"source":""}}]}}"#
+            r#"{{"plugins":[{{"source":"./good"}},{{"source":"C:escape"}},{{"source":"C:\\escape"}},{{"source":"{abs_out}"}},{{"source":"\\escape"}},{{"source":"/escape"}},{{"source":"..\\escape"}},{{"source":"../escape"}},{{"source":"./..\\escape"}}]}}"#
         );
         std::fs::write(meta.join("marketplace.json"), &doc).unwrap();
         assert_eq!(marketplace_candidates(&market), vec![market.join("good")]);
@@ -2780,5 +2776,17 @@ mod tests {
         std::fs::remove_file(&json_path).unwrap();
         std::fs::create_dir(&json_path).unwrap();
         assert!(marketplace_json(&market).is_none());
+    }
+
+    #[test]
+    fn marketplace_root_sources_match_across_platforms() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root-market");
+        std::fs::create_dir_all(root.join(".claude-plugin")).unwrap();
+        for (src, want) in [("", true), ("./", true), ("././", true), (".", false)] {
+            let body = format!(r#"{{"plugins":[{{"source":"{src}"}}]}}"#);
+            std::fs::write(root.join(".claude-plugin/marketplace.json"), body).unwrap();
+            assert_eq!(marketplace_candidates(&root).contains(&root), want, "{src}");
+        }
     }
 }

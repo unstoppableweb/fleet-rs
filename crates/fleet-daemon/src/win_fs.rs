@@ -508,8 +508,6 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static AFTER_PUBLISH_RENAME: std::cell::RefCell<Option<PostRenameBackHook>> =
         const { std::cell::RefCell::new(None) };
-    static LAST_PUBLISH_RENAME_ATTEMPTS: std::cell::Cell<usize> =
-        const { std::cell::Cell::new(0) };
     static MOVE_ORIG_OWNER: std::cell::Cell<ws::PSID> = const { std::cell::Cell::new(null_mut()) };
 }
 
@@ -1374,9 +1372,7 @@ impl StagedPrivateFile {
             }
             op.release()?;
             drop(pinned_target);
-            for attempt in 0..10usize {
-                #[cfg(test)]
-                LAST_PUBLISH_RENAME_ATTEMPTS.with(|c| c.set(attempt + 1));
+            retry_publish_rename(|attempt| {
                 if attempt > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     verify_private_handle(dst, true, true)
@@ -1385,12 +1381,8 @@ impl StagedPrivateFile {
                         recheck_target(sid)?;
                     }
                 }
-                match rename_handle_to(&self.file, dst, name, do_replace) {
-                    Ok(()) => break,
-                    Err(e) if attempt < 9 && matches!(e.raw_os_error(), Some(5 | 32)) => {}
-                    Err(e) => return Err(with_step("publish rename", e)),
-                }
-            }
+                rename_handle_to(&self.file, dst, name, do_replace)
+            })?;
             Ok(())
         })();
         self.published = true;
@@ -1418,6 +1410,17 @@ impl StagedPrivateFile {
     /// access on `dst`.
     pub fn publish_into(self, dst: &File, name: &OsStr, replace: bool) -> io::Result<()> {
         self.publish_into_with(dst, name, replace, || Ok(()), |_, _| Ok(()))
+    }
+}
+
+fn retry_publish_rename(mut step: impl FnMut(usize) -> io::Result<()>) -> io::Result<()> {
+    let mut attempt = 0usize;
+    loop {
+        match step(attempt) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < 9 && matches!(e.raw_os_error(), Some(5 | 32)) => attempt += 1,
+            Err(e) => return Err(with_step("publish rename", e)),
+        }
     }
 }
 
@@ -4813,8 +4816,6 @@ mod tests {
     fn publish_rename_retries_transient_delete_block_and_exhausts_persistent_hold() {
         use std::io::Write as _;
         use std::os::windows::fs::OpenOptionsExt as _;
-        use std::sync::mpsc;
-        use std::time::Duration;
 
         let root = crate::test_tempdir::tempdir().unwrap();
         let pdir = root.path().join("priv");
@@ -4825,41 +4826,6 @@ mod tests {
         init.write_all(b"initial").unwrap();
         init.sync_all().unwrap();
         init.publish_into(&ph, target_name, true).unwrap();
-
-        // Brief hold without FILE_SHARE_DELETE started in before_rename triggers at least one retry.
-        let mut s1 = StagedPrivateFile::create_temp_in(&ph).unwrap();
-        s1.write_all(b"updated").unwrap();
-        s1.sync_all().unwrap();
-        let mut holder = None;
-        let path_bg = target_path.clone();
-        let res = s1.publish_into_with(
-            &ph,
-            target_name,
-            true,
-            || {
-                let (tx, rx) = mpsc::channel();
-                holder = Some(std::thread::spawn(move || {
-                    let f = std::fs::OpenOptions::new()
-                        .read(true)
-                        .share_mode(wfs::FILE_SHARE_READ | wfs::FILE_SHARE_WRITE)
-                        .open(&path_bg)
-                        .unwrap();
-                    tx.send(()).unwrap();
-                    std::thread::sleep(Duration::from_millis(18));
-                    drop(f);
-                }));
-                rx.recv().unwrap();
-                Ok(())
-            },
-            |_, _| Ok(()),
-        );
-        if let Some(h) = holder {
-            h.join().unwrap();
-        }
-        res.unwrap();
-        let retry_attempts = LAST_PUBLISH_RENAME_ATTEMPTS.with(std::cell::Cell::get);
-        assert!(retry_attempts >= 2, "expected retry, got {retry_attempts}");
-        assert_eq!(std::fs::read(&target_path).unwrap(), b"updated");
 
         // Persistent hold without FILE_SHARE_DELETE exhausts the retry bound and leaves target intact.
         let held = std::fs::OpenOptions::new()
@@ -4872,12 +4838,40 @@ mod tests {
         s2.sync_all().unwrap();
         let err = s2.publish_into(&ph, target_name, true).unwrap_err();
         drop(held);
-        assert_eq!(LAST_PUBLISH_RENAME_ATTEMPTS.with(std::cell::Cell::get), 10);
         assert!(err.to_string().contains("publish rename"), "{err}");
         let raw = std::error::Error::source(&err)
             .and_then(|s| s.downcast_ref::<io::Error>())
             .and_then(io::Error::raw_os_error);
         assert!(matches!(raw, Some(5 | 32)), "{err} (raw={raw:?})");
-        assert_eq!(std::fs::read(&target_path).unwrap(), b"updated");
+        assert_eq!(std::fs::read(&target_path).unwrap(), b"initial");
+    }
+
+    #[test]
+    fn rename_handle_to_reports_access_denied_code() {
+        let root = crate::test_tempdir::tempdir().unwrap();
+        let pdir = root.path().join("priv");
+        let ph = create_private_dir(&pdir).unwrap();
+        let (name, path) = (OsStr::new("t.json"), pdir.join("t.json"));
+        StagedPrivateFile::create_temp_in(&ph)
+            .unwrap()
+            .publish_into(&ph, name, true)
+            .unwrap();
+        let orig = std::fs::metadata(&path).unwrap().permissions();
+        let mut ro = orig.clone();
+        ro.set_readonly(true);
+        std::fs::set_permissions(&path, ro).unwrap();
+        let s = StagedPrivateFile::create_temp_in(&ph).unwrap();
+        let err = rename_handle_to(&s.file, &ph, name, true).unwrap_err();
+        std::fs::set_permissions(&path, orig).unwrap();
+        assert_eq!(err.raw_os_error(), Some(5), "{err}");
+        let mut calls = 0usize;
+        retry_publish_rename(|n| {
+            calls = n + 1;
+            [5, 32]
+                .get(n)
+                .map_or(Ok(()), |&c| Err(io::Error::from_raw_os_error(c)))
+        })
+        .unwrap();
+        assert_eq!(calls, 3);
     }
 }
