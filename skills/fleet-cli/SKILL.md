@@ -308,7 +308,10 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   returns an error and releases the starting lock for a retry. The default
   readiness budget is five minutes; a timeout fails
   with "fleetd did not become ready" and leaves the daemon working. Another
-  attempt waits for it without relaunching. `$FLEET_SPAWN_TIMEOUT` (whole seconds,
+  attempt waits for it without relaunching. During startup wait loops, a
+  token-based `Unauthorized` rejection retries once before failing, and a
+  session-credential-only `Unauthorized` rejection fails immediately without
+  retrying. `$FLEET_SPAWN_TIMEOUT` (whole seconds,
   1–86400) overrides the budget. `run/starting.json` is advisory startup progress,
   valid only while `run/fleetd.lock` is held. Only regular, non-symlink
   markers up to 4 KiB are read without blocking; special files, unreadable or

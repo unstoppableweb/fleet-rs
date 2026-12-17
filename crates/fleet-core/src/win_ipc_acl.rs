@@ -109,6 +109,45 @@ pub fn current_user_sid_string() -> io::Result<String> {
     // SAFETY: `ConvertSidToStringSidW` returns a NUL-terminated UTF-16 string.
     Ok(unsafe { decode_wide_nul(po) })
 }
+#[derive(Debug)]
+struct SidMismatch;
+
+impl std::fmt::Display for SidMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SID mismatch")
+    }
+}
+
+impl std::error::Error for SidMismatch {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutdatedPipeServer {
+    ServerExited,
+    PidChanged { expected: u32, actual: u32 },
+}
+
+impl std::fmt::Display for OutdatedPipeServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ServerExited => f.write_str("named pipe server exited"),
+            Self::PidChanged { expected, actual } => {
+                write!(
+                    f,
+                    "named pipe server pid changed (expected {expected}, got {actual})"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for OutdatedPipeServer {}
+
+/// Reports whether `err` indicates that a named pipe server exited or changed PID.
+#[must_use]
+pub fn is_outdated_pipe_server(err: &io::Error) -> bool {
+    matches!(err.get_ref(), Some(inner) if inner.is::<OutdatedPipeServer>())
+}
+
 /// Verifies `pid` runs under the current user's `TokenUser` SID, opening it with `access | 0x1000`.
 pub fn verify_process_same_user_access(pid: u32, access: u32) -> io::Result<OwnedHandle> {
     if pid == 0 {
@@ -123,22 +162,37 @@ pub fn verify_process_same_user_access(pid: u32, access: u32) -> io::Result<Owne
     let (_pb, peer) = token_user_sid(ph.as_raw_handle())?;
     // SAFETY: Both SID pointers remain valid inside `_pb` and `_ob`.
     let same = unsafe { EqualSid(peer, own) } != 0;
-    same.then_some(ph).ok_or_else(|| denied("SID mismatch"))
+    same.then_some(ph)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, SidMismatch))
 }
 fn map_server_sid_err(err: &io::Error) -> io::Error {
     if err.raw_os_error() == Some(87) {
-        io::Error::new(io::ErrorKind::ConnectionAborted, "pipe server exited")
-    } else {
+        io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            OutdatedPipeServer::ServerExited,
+        )
+    } else if matches!(err.get_ref(), Some(inner) if inner.is::<SidMismatch>()) {
         denied("named pipe server belongs to another user")
+    } else if err.raw_os_error() == Some(5) {
+        denied("cannot query named pipe server process (different user or elevation level)")
+    } else {
+        denied("could not verify named pipe server process")
     }
 }
 fn verify_server_pid_and_sid(pid: u32, expected: Option<u32>) -> io::Result<(u32, OwnedHandle)> {
-    let err = |k, m| Err(io::Error::new(k, m));
+    if pid == 0 || expected == Some(0) {
+        return Err(denied("invalid named pipe server process id 0"));
+    }
     let h =
         verify_process_same_user_access(pid, 0x0010_1000).map_err(|e| map_server_sid_err(&e))?;
     match expected {
-        Some(0) => err(io::ErrorKind::InvalidData, "invalid expected pid 0"),
-        Some(exp) if pid != exp => err(io::ErrorKind::ConnectionAborted, "daemon pid changed"),
+        Some(exp) if pid != exp => Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            OutdatedPipeServer::PidChanged {
+                expected: exp,
+                actual: pid,
+            },
+        )),
         _ => Ok((pid, h)),
     }
 }
@@ -147,6 +201,9 @@ pub fn verify_pipe_server_same_user(
     pipe_handle: BorrowedHandle<'_>,
     expected_pid: Option<u32>,
 ) -> io::Result<(u32, OwnedHandle)> {
+    if expected_pid == Some(0) {
+        return Err(denied("invalid named pipe server process id 0"));
+    }
     let (mut pid, h) = (0u32, pipe_handle.as_raw_handle());
     // SAFETY: `h` is a valid open named-pipe handle and `pid` is writable.
     if unsafe { GetNamedPipeServerProcessId(h, &raw mut pid) } == 0 || pid == 0 {
@@ -902,6 +959,60 @@ mod tests {
     }
 
     #[test]
+    fn server_pid_zero_mixed_elevation_and_outdated_classification() {
+        let (me, pd, ab) = (
+            std::process::id(),
+            K::PermissionDenied,
+            K::ConnectionAborted,
+        );
+        let nx = me.wrapping_add(4);
+
+        // Expected PID 0 fails with PermissionDenied before OpenProcess runs.
+        let z_me = verify_server_pid_and_sid(me, Some(0)).unwrap_err();
+        let z_missing = verify_server_pid_and_sid(0x7fff_fff0, Some(0)).unwrap_err();
+        let z_actual = verify_server_pid_and_sid(0, None).unwrap_err();
+        for err in [&z_me, &z_missing, &z_actual] {
+            assert_eq!(err.kind(), pd);
+            assert!(!is_outdated_pipe_server(err));
+        }
+
+        // Exited server (ERROR_INVALID_PARAMETER = 87) and changed PID emit typed outdated errors.
+        let exited = verify_server_pid_and_sid(0x7fff_fff0, None).unwrap_err();
+        let changed = verify_server_pid_and_sid(me, Some(nx)).unwrap_err();
+        assert_eq!((exited.kind(), changed.kind()), (ab, ab));
+        assert!(is_outdated_pipe_server(&exited));
+        assert!(is_outdated_pipe_server(&changed));
+
+        // Generic ConnectionAborted is not classified as outdated.
+        let plain_ab = io::Error::new(ab, "generic abort");
+        assert!(!is_outdated_pipe_server(&plain_ab));
+
+        // Split diagnostics: OS error 5 vs explicit EqualSid mismatch vs other failures.
+        let access_denied = map_server_sid_err(&os_err(5));
+        assert_eq!(access_denied.kind(), pd);
+        assert!(
+            access_denied
+                .to_string()
+                .contains("different user or elevation level"),
+            "{access_denied}"
+        );
+        assert!(!is_outdated_pipe_server(&access_denied));
+
+        let sid_mismatch = map_server_sid_err(&io::Error::new(pd, SidMismatch));
+        assert_eq!(sid_mismatch.kind(), pd);
+        assert_eq!(
+            sid_mismatch.to_string(),
+            "named pipe server belongs to another user"
+        );
+        assert!(!is_outdated_pipe_server(&sid_mismatch));
+
+        let other = map_server_sid_err(&denied("m"));
+        assert_eq!(other.kind(), pd);
+        assert!(!other.to_string().contains("belongs to another user"));
+        assert!(!is_outdated_pipe_server(&other));
+    }
+
+    #[test]
     fn owner_only_sd_and_private_dir_enforce_strict_owner_dacl() {
         let sid = current_user_sid_string().unwrap();
         let sd = OwnerOnlySd::for_user_ace("A;;GA").unwrap();
@@ -959,10 +1070,7 @@ mod tests {
         rd.read_to_end(&mut buf).unwrap();
         assert_eq!(buf, b"tok");
         drop(rd);
-        assert_eq!(
-            (sp_err(0x7fff_fff0, None), sp_err(me, Some(0))),
-            (ab, K::InvalidData)
-        );
+        assert_eq!((sp_err(0x7fff_fff0, None), sp_err(me, Some(0))), (ab, pd));
         assert_eq!((sp_err(me, Some(nx)), sp_err(0, None)), (ab, pd));
         assert_eq!((mp(os_err(5)), mp(denied("m"))), (pd, pd));
         assert_eq!(verify_server_pid_and_sid(me, Some(me)).unwrap().0, me);
