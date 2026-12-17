@@ -417,9 +417,24 @@ fn terminate_and_wait<T>(
     target: &mut T,
     kill: impl FnOnce(&mut T) -> io::Result<()>,
     wait: impl FnOnce(&mut T) -> io::Result<ExitStatus>,
-) {
-    let _ = kill(target);
-    let _ = wait(target);
+    mut try_wait: impl FnMut(&mut T) -> io::Result<Option<ExitStatus>>,
+    bound: Duration,
+) -> String {
+    let Err(ke) = kill(target) else {
+        let _ = wait(target);
+        return String::new();
+    };
+    let end = std::time::Instant::now() + bound;
+    loop {
+        match try_wait(target) {
+            Ok(Some(_)) => return String::new(),
+            Err(we) => return format!("; kill failed ({ke}); wait probe failed ({we})"),
+            Ok(None) => match end.checked_duration_since(std::time::Instant::now()) {
+                Some(r) if !r.is_zero() => std::thread::sleep(r.min(Duration::from_millis(50))),
+                _ => return format!("; kill failed ({ke}); child exit unconfirmed"),
+            },
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -457,18 +472,20 @@ fn spawn_with_job_check(mut cmd: Command, bin: &Path, detach: bool) -> Result<Ch
         }
     };
     if detach {
+        let b = Duration::from_secs(2);
+        let f = |c: &mut Child| terminate_and_wait(c, Child::kill, Child::wait, Child::try_wait, b);
         match process_is_in_job(child.as_raw_handle()) {
             Ok(false) => {}
             Ok(true) => {
-                terminate_and_wait(&mut child, Child::kill, Child::wait);
+                let n = f(&mut child);
                 return Err(path_free_err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "detached process remained inside a Windows job object",
+                    format!("detached process remained inside a Windows job object{n}"),
                 )));
             }
             Err(source) => {
-                terminate_and_wait(&mut child, Child::kill, Child::wait);
-                return Err(path_free_err(source));
+                let msg = format!("{source}{}", f(&mut child));
+                return Err(path_free_err(io::Error::new(source.kind(), msg)));
             }
         }
     }
@@ -1630,10 +1647,16 @@ mod tests {
         use std::os::windows::process::ExitStatusExt as _;
         let mut waited = false;
         let deny = |_: &mut bool| Err(io::Error::from(io::ErrorKind::PermissionDenied));
-        terminate_and_wait(&mut waited, deny, |w| {
+        let bad = |_: &mut bool| -> io::Result<ExitStatus> { unreachable!() };
+        let (b, ok) = (Duration::from_millis(20), |w: &mut bool| {
             *w = true;
-            Ok(ExitStatus::from_raw(1))
+            Ok(Some(ExitStatus::from_raw(1)))
         });
+        assert_eq!(terminate_and_wait(&mut waited, deny, bad, ok, b), "");
         assert!(waited, "wait must run after a kill error");
+        let t0 = std::time::Instant::now();
+        let msg = terminate_and_wait(&mut waited, deny, bad, |_| Ok(None), b);
+        assert!(t0.elapsed() < Duration::from_millis(150));
+        assert!(msg.contains("child exit unconfirmed"));
     }
 }
