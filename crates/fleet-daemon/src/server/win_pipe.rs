@@ -1,6 +1,5 @@
 //! Windows named-pipe listener, peer/job verification, and console membership.
 
-use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::io::Read as _;
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
@@ -65,23 +64,14 @@ pub(crate) fn validate_pipe_path(raw: &[u8]) -> io::Result<PathBuf> {
     Ok(PathBuf::from(text))
 }
 
-/// Reads and strictly validates the persisted pipe path from owner-only `run/pipe-name`.
+/// Reads and validates the persisted pipe path from owner-only `run/pipe-name`.
 /// Returns `Ok(None)` only when `run/pipe-name` does not exist.
-pub(crate) fn read_pipe_name(run_dir: &Path) -> io::Result<Option<PathBuf>> {
-    let abs_run = if run_dir.is_absolute() {
-        Cow::Borrowed(run_dir)
-    } else {
-        Cow::Owned(std::path::absolute(run_dir)?)
-    };
-    let dir = match crate::win_fs::open_existing_private_dir(&abs_run) {
-        Ok(d) => d,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
+pub(crate) fn read_pipe_name_in_dir(dir: &std::fs::File) -> io::Result<Option<PathBuf>> {
+    crate::win_fs::verify_private_handle(dir, true, true)?;
     let file = match retry_sharing_with(
         || {
             open_child_no_follow(
-                &dir,
+                dir,
                 OsStr::new(PIPE_NAME_FILE),
                 FILE_GENERIC_READ | READ_CONTROL,
                 SHARE_ALL,
@@ -102,7 +92,6 @@ pub(crate) fn read_pipe_name(run_dir: &Path) -> io::Result<Option<PathBuf>> {
         Err(e) => return Err(e),
     };
     crate::win_fs::verify_private_handle(&file, false, true)?;
-    drop(dir);
     let mut buf = Vec::with_capacity(PIPE_PATH_LEN + 1);
     file.take((PIPE_PATH_LEN + 1) as u64)
         .read_to_end(&mut buf)?;

@@ -381,6 +381,8 @@ pub struct InstanceLock {
     #[cfg(windows)]
     file: Arc<std::fs::File>,
     #[cfg(windows)]
+    _run_dir: std::fs::File,
+    #[cfg(windows)]
     home_id: fleet_core::win_fs::StableFileId,
     #[cfg(windows)]
     pipe: PathBuf,
@@ -491,9 +493,10 @@ fn precheck_home_and_run_dir(abs_home: &Path, abs_run: &Path) -> Result<()> {
 fn verify_home_and_run_dir_handles(
     abs_home: &Path,
     abs_run: &Path,
-) -> Result<fleet_core::win_fs::StableFileId> {
+) -> Result<(fleet_core::win_fs::StableFileId, std::fs::File)> {
     use fleet_core::win_fs::{
-        file_identity, open_dir_walk_pinned_no_follow, open_parent_and_leaf_no_follow,
+        DIR_READ_ACCESS, SHARE_NO_DELETE, file_identity, open_dir_walk_pinned_no_follow,
+        open_parent_and_leaf_no_follow, reopen_dir_handle_no_follow,
     };
     let bad = |msg: &'static str| {
         ServerError::io(
@@ -522,6 +525,7 @@ fn verify_home_and_run_dir_handles(
         return Err(bad("run dir does not match home dir"));
     }
     let run_via_home = crate::win_fs::open_existing_private_child_dir(home_pinned.dir(), &run_leaf)
+        .and_then(|d| reopen_dir_handle_no_follow(&d, DIR_READ_ACCESS, SHARE_NO_DELETE))
         .map_err(|e| ServerError::io("open run dir", abs_run, e))?;
     let run_via_path = crate::win_fs::open_existing_private_dir(abs_run)
         .map_err(|e| ServerError::io("open run dir", abs_run, e))?;
@@ -534,7 +538,7 @@ fn verify_home_and_run_dir_handles(
     if id_a != id_b {
         return Err(bad("run dir identity mismatch"));
     }
-    Ok(home_id)
+    Ok((home_id, run_via_home))
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -604,14 +608,14 @@ impl InstanceLock {
         };
         files::ensure_run_dir(&paths.run_dir)?;
         #[cfg(windows)]
-        let home_id = verify_home_and_run_dir_handles(&abs_home, &abs_run)?;
+        let (home_id, run_dir_h) = verify_home_and_run_dir_handles(&abs_home, &abs_run)?;
         #[cfg(windows)]
         let file = {
-            let lock_socket = win_pipe::read_pipe_name(&abs_run)
+            let lock_socket = win_pipe::read_pipe_name_in_dir(&run_dir_h)
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| paths.socket.clone());
-            files::acquire_lock(&paths.run_dir, &lock_socket).await?
+            files::acquire_lock(&run_dir_h, &paths.run_dir, &lock_socket).await?
         };
         #[cfg(unix)]
         let file = files::acquire_lock(&paths.run_dir, &paths.socket).await?;
@@ -645,10 +649,10 @@ impl InstanceLock {
             // Dropping `InstanceLock` on cancellation removes `starting.json` before releasing `fleetd.lock`.
             tokio::task::spawn_blocking(move || {
                 before_sweep();
-                crate::win_fs::sweep_private_staging_leftovers(&abs_run)
+                crate::win_fs::sweep_private_staging_leftovers_in(&run_dir_h)
                     .map_err(|e| ServerError::io("sweep run dir", &run_dir, e))?;
                 let pipe_file = abs_run.join(win_pipe::PIPE_NAME_FILE);
-                let pipe = if let Some(stored) = win_pipe::read_pipe_name(&abs_run)
+                let pipe = if let Some(stored) = win_pipe::read_pipe_name_in_dir(&run_dir_h)
                     .map_err(|e| ServerError::io("read named pipe name", &pipe_file, e))?
                 {
                     let live = win_pipe::probe_pipe_is_live(&stored)
@@ -665,10 +669,13 @@ impl InstanceLock {
                         return Err(ServerError::AlreadyRunning { socket: generated });
                     }
                     let pipe_text = generated.to_string_lossy();
-                    files::write_atomic(&pipe_file, pipe_text.as_bytes(), 0o600)?;
+                    let pf = std::ffi::OsStr::new(win_pipe::PIPE_NAME_FILE);
+                    files::write_atomic_in_dir(&run_dir_h, &pipe_file, pf, pipe_text.as_bytes())?;
                     generated
                 };
-                let starting = match files::write_atomic(&p, status.as_bytes(), 0o600) {
+                let sf = std::ffi::OsStr::new("starting.json");
+                let wr = files::write_atomic_in_dir(&run_dir_h, &p, sf, status.as_bytes());
+                let starting = match wr {
                     Ok(()) => Some(p),
                     Err(error) => {
                         tracing::warn!(%error, "could not publish advisory startup status");
@@ -677,6 +684,7 @@ impl InstanceLock {
                 };
                 Ok::<_, ServerError>(Self {
                     file: Arc::new(file),
+                    _run_dir: run_dir_h,
                     home_id,
                     pipe,
                     starting,
@@ -1071,4 +1079,26 @@ fn accept(shared: &Arc<Shared>, stream: Stream) {
     shared
         .conns
         .spawn(conn::serve(Arc::clone(shared), stream, id, guard));
+}
+
+#[cfg(all(test, windows))]
+mod win_tests {
+    use super::*;
+
+    #[test]
+    fn verified_run_dir_stays_pinned_against_rename() {
+        let d = crate::test_tempdir::tempdir().unwrap();
+        let r = d.path().join("run");
+        files::ensure_run_dir(&r).unwrap();
+        let _pin = verify_home_and_run_dir_handles(d.path(), &r).unwrap();
+        assert!(std::fs::rename(&r, d.path().join("run-moved")).is_err());
+    }
+
+    #[tokio::test]
+    async fn fresh_verbatim_home_acquires_instance_lock() {
+        let d = crate::test_tempdir::tempdir().unwrap();
+        let v = PathBuf::from(format!(r"\\?\{}", d.path().display()));
+        let lock = InstanceLock::acquire(&crate::config::Paths::new(&v)).await;
+        assert!(lock.is_ok(), "{lock:?}");
+    }
 }

@@ -3011,7 +3011,7 @@ that harness is gone or at its usage limit and costs no model call.
   stored in owner-only `$FLEET_HOME/run/pipe-name` and published in
   `daemon.json`; startup refuses when a stored pipe name is already held) with
   an owner-only protected DACL and mutual `TokenUser` SID checks on accept and
-  connect (plus `discovery.pid` and spawned-child PID checks on discovered
+  connect (plus a `discovery.pid` check on discovered
   connects, matching Unix same-user trust parity; transport trait; in-memory
   pair for tests).
 - Discovery: `$FLEET_HOME/run/daemon.json` `{pid, started_at, protocol:

@@ -289,9 +289,9 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   `fleet` wires the foreground launcher with scoped Ctrl+C handling and `u8`
   exit-code forwarding—codes `0`–`255` pass through and other non-zero exit
   codes map to `1`—while full `fleetd.exe` startup remains blocked until
-  Windows attachment-root and file-vault support land). On Windows, client and
-  `fleetd` must run at the same elevation level under the same user account;
-  mixed-elevation calls return a token access error. On Windows, `fleetd`
+  Windows attachment-root and file-vault support land). On Windows, IPC checks
+  match client and `fleetd` `TokenUser` SIDs under the same user account;
+  mixed-elevation setups are not guaranteed to work. On Windows, `fleetd`
   stores a random 128-bit named pipe path (`\\.\pipe\fleetd-<32-hex>`) in
   owner-only `$FLEET_HOME/run/pipe-name` and publishes it in `run/daemon.json`;
   startup fails when a stored pipe name is already held. On Windows, an empty

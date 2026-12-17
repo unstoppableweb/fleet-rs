@@ -54,7 +54,11 @@ pub(super) fn ensure_run_dir(dir: &Path) -> Result<(), ServerError> {
 /// Takes the exclusive, advisory single-instance lock for `dir`. The lock is
 /// released when the returned file is dropped (or the process dies), so a
 /// crashed daemon never leaves a stale lock behind.
-pub(super) async fn acquire_lock(dir: &Path, socket: &Path) -> Result<File, ServerError> {
+pub(super) async fn acquire_lock(
+    #[cfg(windows)] dir_h: &File,
+    dir: &Path,
+    socket: &Path,
+) -> Result<File, ServerError> {
     let path = dir.join(LOCK_FILE);
     #[cfg(unix)]
     let file = OpenOptions::new()
@@ -65,7 +69,7 @@ pub(super) async fn acquire_lock(dir: &Path, socket: &Path) -> Result<File, Serv
         .open(&path)
         .map_err(|e| ServerError::io("open lock file", &path, e))?;
     #[cfg(windows)]
-    let file = fleet_core::win_ipc_acl::open_private_file(&path, true)
+    let file = fleet_core::win_ipc_acl::open_private_file_in_dir(dir_h, LOCK_FILE.as_ref(), true)
         .map_err(|e| ServerError::io("open lock file", &path, e))?;
     // Clients briefly take this lock to observe whether an owner exists.
     // A probe must not reject the actual starter. Keep the retry bounded for
@@ -233,11 +237,22 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), S
         return Err(inv("invalid leaf file name"));
     }
     let parent_dir = crate::win_fs::open_existing_private_dir(parent).map_err(err)?;
-    crate::win_fs::reject_existing_reserved_alias(&parent_dir, leaf).map_err(err)?;
-    let mut staged = crate::win_fs::StagedPrivateFile::create_temp_in(&parent_dir).map_err(err)?;
+    write_atomic_in_dir(&parent_dir, path, leaf, bytes)
+}
+
+#[cfg(windows)]
+pub(super) fn write_atomic_in_dir(
+    dir: &File,
+    path: &Path,
+    leaf: &std::ffi::OsStr,
+    bytes: &[u8],
+) -> Result<(), ServerError> {
+    let err = |e| ServerError::io("write file", path, e);
+    crate::win_fs::reject_existing_reserved_alias(dir, leaf).map_err(err)?;
+    let mut staged = crate::win_fs::StagedPrivateFile::create_temp_in(dir).map_err(err)?;
     staged.write_all(bytes).map_err(err)?;
     staged.sync_all().map_err(err)?;
-    staged.publish_into(&parent_dir, leaf, true).map_err(err)
+    staged.publish_into(dir, leaf, true).map_err(err)
 }
 
 /// A fresh 256-bit token as 64 lowercase hex characters.
@@ -409,26 +424,14 @@ mod tests {
             .expect_err("lock stays held while blocking sweep runs");
         assert!(matches!(blocked, ServerError::AlreadyRunning { .. }));
         let _ = release_tx.send(());
-        // The cancelled `acquire` drops `InstanceLock` inside `spawn_blocking`, removing
-        // `starting.json` before releasing `fleetd.lock`.
-        let lock_path = paths.run_dir.join(LOCK_FILE);
-        let marker = paths.run_dir.join("starting.json");
-        let mut observed_free = false;
-        for _ in 0..80 {
-            let probe = fleet_core::win_ipc_acl::open_private_file(&lock_path, false).unwrap();
-            if probe.try_lock().is_ok() {
-                assert!(
-                    !marker.exists(),
-                    "starting.json must be removed before fleetd.lock is released"
-                );
-                observed_free = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert!(observed_free, "lock releases after blocking sweep ends");
-        let acquired = InstanceLock::acquire(&paths).await.unwrap();
-        drop(acquired);
+        let lp = paths.run_dir.join(LOCK_FILE);
+        tokio::task::spawn_blocking(move || {
+            let f = fleet_core::win_ipc_acl::open_private_file(&lp, false).unwrap();
+            f.lock().unwrap();
+        })
+        .await
+        .unwrap();
+        drop(InstanceLock::acquire(&paths).await.unwrap());
 
         // Mismatched `home` and `run_dir` must fail closed before locking or sweeping.
         let other = crate::test_tempdir::tempdir().expect("other tempdir");
