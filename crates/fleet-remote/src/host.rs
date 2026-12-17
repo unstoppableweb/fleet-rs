@@ -35,8 +35,8 @@ use crate::{
 
 /// Mobile waits for Phase 08; desktop is never served.
 const SERVED_KINDS: &[RemoteKind] = &[RemoteKind::Browser, RemoteKind::Hosted];
-/// Fleet serves the channel contract verified against Canopy 22 (O21).
-pub const HOST_PROTOCOL_VERSION: u32 = 1022;
+/// Fleet serves UUID worktree identities; raise this number only when the matching feature is served.
+pub const HOST_PROTOCOL_VERSION: u32 = 29;
 
 /// Starts the Remote Control host while the daemon permits it to run.
 #[derive(Debug)]

@@ -2,7 +2,7 @@
   {
     "scope": "worktree",
     "workspaceLocalId": "prj_00000000000000000000000000",
-    "worktreeLocalId": "wt_00000000000000000000000000",
+    "worktreeLocalId": "0192d3e4-5f67-7000-8000-000000000001",
     "localId": "ses_00000000000000000000000010",
     "chatId": "ses_00000000000000000000000010",
     "title": "chat 1",
@@ -29,7 +29,7 @@
   {
     "scope": "worktree",
     "workspaceLocalId": "prj_00000000000000000000000000",
-    "worktreeLocalId": "wt_00000000000000000000000000",
+    "worktreeLocalId": "0192d3e4-5f67-7000-8000-000000000001",
     "localId": "ses_00000000000000000000000020",
     "chatId": "ses_00000000000000000000000020",
     "title": "chat 2",
@@ -52,7 +52,7 @@
   {
     "scope": "worktree",
     "workspaceLocalId": "prj_00000000000000000000000000",
-    "worktreeLocalId": "wt_00000000000000000000000000",
+    "worktreeLocalId": "0192d3e4-5f67-7000-8000-000000000001",
     "localId": "ses_00000000000000000000000030",
     "chatId": "ses_00000000000000000000000030",
     "title": "chat 3",
@@ -85,7 +85,7 @@
   {
     "scope": "worktree",
     "workspaceLocalId": "prj_00000000000000000000000010",
-    "worktreeLocalId": "wt_00000000000000000000000010",
+    "worktreeLocalId": "0192d3e4-5f67-7000-8000-000000000002",
     "localId": "ses_00000000000000000000000040",
     "chatId": "ses_00000000000000000000000040",
     "title": "chat 4",
@@ -112,7 +112,7 @@
   {
     "scope": "worktree",
     "workspaceLocalId": "prj_00000000000000000000000010",
-    "worktreeLocalId": "wt_00000000000000000000000010",
+    "worktreeLocalId": "0192d3e4-5f67-7000-8000-000000000002",
     "localId": "ses_00000000000000000000000050",
     "chatId": "ses_00000000000000000000000050",
     "title": "chat 5",
@@ -139,7 +139,7 @@
   {
     "scope": "worktree",
     "workspaceLocalId": "prj_00000000000000000000000010",
-    "worktreeLocalId": "wt_00000000000000000000000010",
+    "worktreeLocalId": "0192d3e4-5f67-7000-8000-000000000002",
     "localId": "ses_00000000000000000000000060",
     "chatId": "ses_00000000000000000000000060",
     "title": "chat 6",
@@ -166,7 +166,7 @@
   {
     "scope": "worktree",
     "workspaceLocalId": "prj_00000000000000000000000010",
-    "worktreeLocalId": "wt_00000000000000000000000010",
+    "worktreeLocalId": "0192d3e4-5f67-7000-8000-000000000002",
     "localId": "ses_00000000000000000000000070",
     "chatId": "ses_00000000000000000000000070",
     "title": "chat 7",

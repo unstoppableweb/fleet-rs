@@ -51,7 +51,8 @@ pub(crate) fn worktree(
 ) -> Value {
     let worktree = &entry.worktree;
     let mut row = json!({
-        "localId": worktree.id.to_string(), "workspaceLocalId": worktree.project_id.to_string(),
+        "localId": worktree.id.as_uuid().to_string(), "workspaceLocalId": worktree.project_id.to_string(),
+        "displayName": worktree.slug.as_str(),
         "branch": worktree.branch, "trackedBaseBranch": worktree.base_branch.as_ref().unwrap_or(&project.default_branch),
         "order": worktree.order_key().0, "createdAt": iso(worktree.created_at),
         "status": status(worktree), "hidden": matches!(worktree.state, WorktreeState::Archived | WorktreeState::Removing {..}),
@@ -206,7 +207,7 @@ pub(crate) const fn running(state: &SessionState) -> Option<TurnId> {
 pub(crate) fn summary(id: SessionId, project: ProjectId, chat: &Chat, shown: &Shown<'_>) -> Value {
     let active = chat.state.is_busy();
     let mut row = json!({
-        "scope": "worktree", "workspaceLocalId": project.to_string(), "worktreeLocalId": chat.worktree.to_string(),
+        "scope": "worktree", "workspaceLocalId": project.to_string(), "worktreeLocalId": chat.worktree.as_uuid().to_string(),
         "localId": id.to_string(), "chatId": id.to_string(), "title": chat.title,
         "turnActive": active, "turnPhase": if active { "foreground" } else if chat.background { "background" } else { "idle" },
         "awaitingApproval": chat.activity().approval > 0,
