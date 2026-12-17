@@ -413,6 +413,16 @@ fn process_is_in_job(proc_h: *mut std::ffi::c_void) -> io::Result<bool> {
 }
 
 #[cfg(windows)]
+fn terminate_and_wait<T>(
+    target: &mut T,
+    kill: impl FnOnce(&mut T) -> io::Result<()>,
+    wait: impl FnOnce(&mut T) -> io::Result<ExitStatus>,
+) {
+    let _ = kill(target);
+    let _ = wait(target);
+}
+
+#[cfg(windows)]
 fn spawn_with_job_check(mut cmd: Command, bin: &Path, detach: bool) -> Result<Child, SpawnError> {
     use std::os::windows::io::AsRawHandle as _;
     use std::os::windows::process::CommandExt as _;
@@ -450,18 +460,14 @@ fn spawn_with_job_check(mut cmd: Command, bin: &Path, detach: bool) -> Result<Ch
         match process_is_in_job(child.as_raw_handle()) {
             Ok(false) => {}
             Ok(true) => {
-                if child.kill().is_ok() {
-                    let _ = child.wait();
-                }
+                terminate_and_wait(&mut child, Child::kill, Child::wait);
                 return Err(path_free_err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "detached process remained inside a Windows job object",
                 )));
             }
             Err(source) => {
-                if child.kill().is_ok() {
-                    let _ = child.wait();
-                }
+                terminate_and_wait(&mut child, Child::kill, Child::wait);
                 return Err(path_free_err(source));
             }
         }
@@ -1616,5 +1622,18 @@ mod tests {
                 "spawn.lock remained held during blocking pool saturation"
             );
         });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_detached_cleanup_waits_after_kill_error() {
+        use std::os::windows::process::ExitStatusExt as _;
+        let mut waited = false;
+        let deny = |_: &mut bool| Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        terminate_and_wait(&mut waited, deny, |w| {
+            *w = true;
+            Ok(ExitStatus::from_raw(1))
+        });
+        assert!(waited, "wait must run after a kill error");
     }
 }
