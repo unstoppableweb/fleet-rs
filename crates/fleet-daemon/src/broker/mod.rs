@@ -118,6 +118,9 @@ mod error;
 mod host;
 mod legacy_recovery;
 mod notice;
+#[doc(hidden)]
+pub use notice::{MailAttempt, MailClaimHandle};
+pub(crate) use state::{MailEvidence, MailVerdict};
 mod persist;
 mod person_send;
 pub(crate) use person_send::PersonSendResponse;
@@ -245,6 +248,8 @@ pub(crate) struct Inner {
     #[cfg(feature = "test-support")]
     reopen_load_pause: crate::sessions::TestPause,
     #[cfg(feature = "test-support")]
+    mail_lookup_pause: crate::sessions::TestPause,
+    #[cfg(feature = "test-support")]
     notice_claim_gate: tokio::sync::RwLock<()>,
     #[cfg(feature = "test-support")]
     turn_end_check: Mutex<Option<(SessionId, oneshot::Sender<bool>)>>,
@@ -274,7 +279,10 @@ pub(crate) struct Gates {
     pub(crate) send: crate::test_gate::Gate,
     /// Signals when the broker spawns a peer-mail worker.
     pub(crate) mail_spawned: crate::test_gate::Gate,
+    pub(crate) mail_wake: crate::test_gate::Gate,
     pub(crate) mail_taken: crate::test_gate::Gate,
+    pub(crate) mail_lookup: crate::test_gate::FailOnce,
+    pub(crate) mail_writer_admitted: crate::test_gate::Gate,
     pub(crate) mail_exiting: crate::test_gate::Gate<Option<fleet_protocol::error::ErrorCode>>,
     pub(crate) mail_finished: crate::test_gate::Gate,
     pub(crate) timer_claim: crate::test_gate::Gate,
@@ -323,6 +331,7 @@ pub(crate) struct Gates {
     /// delegate's session row.
     pub(crate) message: crate::test_gate::Gate,
     pub(crate) peer_sending: crate::test_gate::Gate,
+    pub(crate) mail_append: crate::test_gate::Gate,
     pub(crate) person_wake_claimed: crate::test_gate::Gate,
     pub(crate) peer_conflict_read: crate::test_gate::Gate,
     /// A follow-up that observed a reopen, while it waits for that reopen.
@@ -749,9 +758,19 @@ impl SessionHooks for Hooks {
         }
     }
 
+    fn discard_mail(&self, session: SessionId) {
+        if let Some(inner) = self.0.upgrade() {
+            let mut st = inner.state.lock();
+            st.discard_mail(session);
+            inner.interest_changed(&st, session);
+        }
+    }
+
     fn session_hidden(&self, session: SessionId) {
         if let Some(inner) = self.0.upgrade() {
             let mut st = inner.state.lock();
+            st.discard_mail(session);
+            inner.interest_changed(&st, session);
             if st.kids_of(session) > 0 {
                 inner.cancel_child_retries(&mut st, session);
             }
@@ -765,6 +784,14 @@ impl SessionHooks for Hooks {
             // and what it can no longer take is cleared before a reopen can
             // load anything for it.
             inner.routes.revoke(event.session);
+            if event.state == fleet_core::model::SessionState::Parked {
+                inner.finish_mail_life(
+                    event.session,
+                    state::MailEnd::Park(event.mail_actor.as_ref()),
+                );
+            } else {
+                inner.end_mail(event.session, event.mail_actor.as_ref());
+            }
             let shutting_down = inner.closing();
             let scope = inner.left(&event, shutting_down);
             let _ = inner.events.send(HookEvent::End {
@@ -772,6 +799,12 @@ impl SessionHooks for Hooks {
                 scope,
                 shutting_down,
             });
+        }
+    }
+
+    fn mail_actor_ended(&self, session: SessionId, generation: &crate::sessions::MailActor) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.end_mail(session, Some(generation));
         }
     }
 
@@ -788,7 +821,6 @@ impl SessionHooks for Hooks {
             st.senders.remove(&session);
             st.away.insert(session, state::Away::Stopped);
             st.drop_batch(session);
-            st.take_mail(session);
             inner.interest_changed(&st, session);
         }
     }
@@ -922,6 +954,19 @@ impl Broker {
     }
 
     #[cfg(feature = "test-support")]
+    pub fn mail_lookup_pause(&self) -> &crate::sessions::TestPause {
+        &self.inner.mail_lookup_pause
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn queued_mail_for_test(&self, session: SessionId) -> Vec<String> {
+        let state = self.inner.state.lock();
+        state.mail.get(&session).map_or_else(Vec::new, |queue| {
+            queue.iter().map(|mail| mail.text.clone()).collect()
+        })
+    }
+
+    #[cfg(feature = "test-support")]
     pub async fn pause_notice_claim_for_test(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
         self.inner.notice_claim_gate.write().await
     }
@@ -974,6 +1019,8 @@ impl Broker {
             gates: Gates::default(),
             #[cfg(feature = "test-support")]
             reopen_load_pause: crate::sessions::TestPause::default(),
+            #[cfg(feature = "test-support")]
+            mail_lookup_pause: crate::sessions::TestPause::default(),
             #[cfg(feature = "test-support")]
             notice_claim_gate: tokio::sync::RwLock::default(),
             #[cfg(feature = "test-support")]

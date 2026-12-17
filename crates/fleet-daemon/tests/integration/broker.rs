@@ -3786,6 +3786,58 @@ async fn queued_reach_mail_riders_are_rechecked_after_opening() {
         "person continues"
     );
     rig.kernel.shutdown().await;
+    Box::pin(check_refused_carrier_mail()).await;
+}
+
+async fn check_refused_carrier_mail() {
+    use fleet_core::Change::Keep;
+    use fleet_daemon::ServiceError;
+
+    let rig = rig(limits()).await;
+    let sessions = &rig.kernel.sessions;
+    let peer = rig.root_with_mode(PermissionMode::FullAccess).await.id;
+    sessions.park(peer).await.unwrap();
+    let denied = rig.root_with_mode(PermissionMode::FullAccess).await.id;
+    let deferred = rig.root_with_mode(PermissionMode::FullAccess).await.id;
+    let allowed = rig.root_with_mode(PermissionMode::FullAccess).await.id;
+    for (from, text) in [
+        (denied, "denied"),
+        (deferred, "deferred"),
+        (allowed, "allowed"),
+    ] {
+        let args = json!({"to": peer, "message": text, "wake": false});
+        let (out, failed) = rig.host_call(from, "fleet_send_message", args).await;
+        assert!(!failed, "{out}");
+        assert_eq!(out["delivery"], "held_until_next_turn");
+    }
+    sessions
+        .update_settings(denied, Keep, Keep, Some(PermissionMode::Ask), None)
+        .await
+        .unwrap();
+    let broker = &rig.kernel.broker;
+    let (reached, release) = broker.mail_lookup_pause().arm(deferred);
+    drop(release);
+    let reached = Mutex::new(reached);
+    let guard: fleet_daemon::reach::SendGuard = Arc::new(move || {
+        let checked = reached.lock().try_recv().is_ok();
+        Box::pin(async move {
+            if checked {
+                return Err(ServiceError::conflict("the carrier guard refuses the turn"));
+            }
+            Ok(())
+        })
+    });
+    let input = TurnInput::text("carrier");
+    let ctx = RequestCtx::internal();
+    let send = sessions.send_turn_as_guarded(&ctx, peer, input, Provenance::Human, Some(guard));
+    let error = Box::pin(send).await.unwrap_err();
+    assert_eq!(error.code, fleet_protocol::error::ErrorCode::Conflict);
+    assert_eq!(error.message, "the carrier guard refuses the turn");
+    assert!(
+        broker.queued_mail_for_test(peer) == ["deferred", "allowed"],
+        "the queue keeps deferred and allowed mail"
+    );
+    rig.kernel.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6510,19 +6562,55 @@ async fn first_claude_rider(report: bool) {
                 .then_some(())
         })
         .await;
+        rig.run(parent, "first plain turn").await;
     } else {
+        use crate::send_records::{parts, read_sent};
+        use fleet_core::handoff::InputOrigin::{Mail, Person};
+
         let sender = rig.root_with_mode(PermissionMode::FullAccess).await;
-        let (out, failed) = rig
-            .host_call(
-                sender.id,
-                "fleet_send_message",
-                json!({"to":parent,"message":quotation,"wake":false}),
-            )
-            .await;
-        assert!(!failed, "{out}");
-        assert_eq!(out["delivery"], "held_until_next_turn");
+        let note = rig.home.join("mail-note");
+        std::fs::write(&note, b"fixture").unwrap();
+        let reference = format!("file://{}", note.display());
+        let messages = [quotation, reference.as_str(), "last message"];
+        for message in messages {
+            let args = json!({"to":parent,"message":message,"wake":false});
+            let (out, failed) = rig.host_call(sender.id, "fleet_send_message", args).await;
+            assert!(!failed, "{out}");
+            assert_eq!(out["delivery"], "held_until_next_turn");
+        }
+        let broker = &rig.kernel.broker;
+        let (reached, release) = broker.mail_lookup_pause().arm(sender.id);
+        let ctx = RequestCtx::internal();
+        let input = TurnInput::text("first plain turn");
+        let send = rig.kernel.sessions.send_turn(&ctx, parent, input);
+        let (result, ()) = tokio::join!(Box::pin(send), async {
+            tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+            assert!(
+                broker.queued_mail_for_test(parent) == messages,
+                "the turn holds all three messages"
+            );
+            release.send(()).unwrap();
+        });
+        assert!(
+            result.is_ok(),
+            "an invalid rider does not block the carrier"
+        );
+        wait::turn_ended(&rig.kernel, parent, result.unwrap()).await;
+        rig.wait_idle(parent).await;
+        let sent = read_sent(&rig.kernel.deps.store, parent).await;
+        assert_eq!(
+            parts(&sent),
+            [
+                (Mail, None),
+                (Mail, None),
+                (Person, Some("first plain turn"))
+            ]
+        );
+        assert!(
+            broker.queued_mail_for_test(parent).is_empty(),
+            "the turn settles all three messages"
+        );
     }
-    rig.run(parent, "first plain turn").await;
     let texts = rig.user_texts(parent).await;
     assert!(
         texts
@@ -6532,6 +6620,17 @@ async fn first_claude_rider(report: bool) {
     );
     if let Some(child) = child {
         rig.reported(parent, child).await;
+    } else {
+        let text = texts.last().unwrap();
+        let (_, tail) = text.split_once(quotation).unwrap();
+        assert!(
+            tail.contains("last message"),
+            "the tail follows the first message"
+        );
+        assert!(
+            !text.contains("mail-note"),
+            "the turn omits the invalid rider"
+        );
     }
     rig.run(parent, "one more turn").await;
     let texts = rig.user_texts(parent).await;

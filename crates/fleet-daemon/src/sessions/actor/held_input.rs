@@ -132,6 +132,8 @@ impl Actor {
         queue.completed = None;
         self.held_input = (!queue.entries.is_empty()).then_some(queue);
         self.held_start = Some((entry.charge, entry.applied));
+        #[cfg(test)]
+        self.env.mail_claim_checks.held_start.pause(self.id).await;
         let usage = self.env.usage_mark(self.id);
         let result = self
             .send_turn(

@@ -46,7 +46,10 @@ use fleet_store::broker_delivery::{GenerationId, WakeReservation, steer};
 use fleet_store::slot_reservation::SlotReservationProof;
 
 use super::settle::{DAEMON_RESTARTED, Outcome};
-use super::state::{Away, GrantedJob, Job, Life, Mail, NoticeEntry, Notices, State, TurnStamp};
+use super::state::{
+    Away, GrantedJob, Job, Life, Mail, MailEffect, MailEnd, MailOwner, NoticeEntry, Notices, State,
+    TurnStamp,
+};
 use super::{Inner, ResumeAttempt};
 use crate::ctx::{OpenOrigin, RequestCtx};
 use crate::error::{ServiceError, UnsentCause};
@@ -318,7 +321,6 @@ impl Inner {
             inner: Arc::clone(self),
             session,
             token: Some(token),
-            may_send: false,
         };
         let inner = Arc::clone(self);
         tokio::spawn(async move {
@@ -850,8 +852,8 @@ impl Inner {
                 entries,
                 life: Some(life),
                 reservation: wake_attempt,
-                mail: Vec::new(),
                 mail_life: None,
+                mail_attempt: None,
                 accepting: false,
                 sender_releases: true,
             });
@@ -1375,7 +1377,7 @@ impl Inner {
         session: SessionId,
         input: TurnInput,
         from: TurnFrom,
-        ceiling: fleet_core::model::PermissionMode,
+        _ceiling: fleet_core::model::PermissionMode,
     ) -> PreparedTurn {
         if !self.interest.contains(session) {
             return PreparedTurn::unchanged(input);
@@ -1400,23 +1402,17 @@ impl Inner {
             let mail_life = if self.closing() {
                 None
             } else {
-                st.claim_mail(session, usize::MAX, false)
+                st.claim_mail(
+                    session,
+                    usize::MAX,
+                    false,
+                    self.sessions.mail_actor(session),
+                )
             };
-            let mut mail = match mail_life.and_then(|_| st.mail.get(&session)) {
-                Some(queue) => Vec::from(queue.clone()),
-                None => Vec::new(),
-            };
-            mail.retain(|mail| {
-                let Some(authority) = &mail.authority else {
-                    return true;
-                };
-                let floor = self.reach.queued_floor_backstop(mail.from, authority);
-                if ceiling.within(floor) {
-                    return true;
-                }
-                tracing::warn!(target: "fleet::audit", sender = %mail.from, target_session = %session, ?floor, ?ceiling, "dropped queued mail outside sender reach");
-                false
-            });
+            let mail = mail_life
+                .and_then(|_| st.mail.get(&session))
+                .cloned()
+                .unwrap_or_default();
             let kids = Self::kids_after_reports(&st, session, &entries);
             (entries, life, mail, mail_life, kids)
         };
@@ -1444,37 +1440,21 @@ impl Inner {
         }
         let mut starts = vec![None; origins.len()];
         let mut riders = Vec::with_capacity(mail.len());
-        let mail = mail
-            .into_iter()
-            .map(|mail| {
-                let (mut text, start) = mail_text(&mail.from, &mail.text);
-                text.push_str("\n\n");
-                starts.push(Some(start));
-                let block = content.len();
-                content.push(ContentBlock::Text { text });
-                origins.push(InputOrigin::Mail);
-                let refused = Arc::new(AtomicBool::new(false));
-                if let Some(authority) = &mail.authority {
-                    let check = self.queued_guard(mail.from, session, authority.clone());
-                    let consumed = Arc::clone(&refused);
-                    riders.push(TurnRider {
-                        block,
-                        guard: Arc::new(move || {
-                            let check = Arc::clone(&check);
-                            let consumed = Arc::clone(&consumed);
-                            Box::pin(async move {
-                                let result = check().await;
-                                if result.is_err() {
-                                    consumed.store(true, Ordering::Relaxed);
-                                }
-                                result
-                            })
-                        }),
-                    });
-                }
-                (mail, refused)
-            })
-            .collect();
+        for (position, mail) in mail.into_iter().enumerate() {
+            let (mut text, start) = mail_text(&mail.from, &mail.text);
+            text.push_str("\n\n");
+            starts.push(Some(start));
+            let block = content.len();
+            content.push(ContentBlock::Text { text });
+            origins.push(InputOrigin::Mail);
+            if let Some(authority) = mail.authority {
+                riders.push(TurnRider {
+                    block,
+                    mail_position: Some(position),
+                    guard: self.queued_guard(mail.from, session, authority),
+                });
+            }
+        }
         let own = match from {
             TurnFrom::Person | TurnFrom::HeldPerson => InputOrigin::Person,
             TurnFrom::Agent { .. } => InputOrigin::Fleet,
@@ -1498,8 +1478,8 @@ impl Inner {
                 entries,
                 life,
                 reservation: None,
-                mail,
                 mail_life,
+                mail_attempt: None,
                 accepting: false,
                 sender_releases: false,
             })),
@@ -1527,7 +1507,6 @@ impl Inner {
             inner: Arc::clone(self),
             session,
             token: Some(token),
-            may_send: false,
         };
         let inner = Arc::clone(self);
         (
@@ -1538,10 +1517,11 @@ impl Inner {
 
     fn claim_head(&self, session: SessionId, on_idle: bool) -> Option<(Mail, Life)> {
         let mut st = self.state.lock();
-        if self.closing() || !self.sessions.accepts_idle_mail(session, on_idle) {
+        if self.closing() {
             return None;
         }
-        let token = st.claim_mail(session, 1, on_idle)?;
+        let actor = self.sessions.idle_mail_actor(session, on_idle)?;
+        let token = st.claim_mail(session, 1, on_idle, Some(actor))?;
         Some((st.mail.get(&session)?.front()?.clone(), token))
     }
 
@@ -1564,8 +1544,17 @@ impl Inner {
             let inner = Arc::clone(&inner);
             let authority = authority.clone();
             Box::pin(async move {
-                if let Some(check) = authority {
-                    check().await?;
+                if let Some(check) = authority
+                    && let Err(error) = check().await
+                {
+                    let denied = error.code == ErrorCode::Unauthorized;
+                    MailClaimHandle {
+                        inner,
+                        session,
+                        token,
+                    }
+                    .settle(MailEnd::GuardRefused { denied });
+                    return Err(error);
                 }
                 if !inner.state.lock().mail_claim_is_current(session, token) {
                     return Err(ServiceError::conflict("mail claim expired").not_sent());
@@ -1573,36 +1562,343 @@ impl Inner {
                 Ok(())
             })
         });
-        worker.may_send = true;
         let sent = self
             .sessions
-            .send_turn_as_guarded(
+            .send_queued_mail(
                 &notice_ctx(),
                 session,
                 mail_input(&mail.from, &mail.text),
                 Provenance::Agent { from: mail.from },
-                Some(guard),
+                guard,
+                MailClaimHandle {
+                    inner: Arc::clone(self),
+                    session,
+                    token,
+                },
             )
             .await
             .map(|_| ());
-        let retry = sent
-            .as_ref()
-            .is_err_and(|e| matches!(classify(e), Delivery::Later | Delivery::Retry));
-        if let Err(e) = &sent
-            && e.code == ErrorCode::Unauthorized
-        {
-            tracing::warn!(target: "fleet::audit", sender = %mail.from, target_session = %session, error = %e, "dropped queued mail refused at delivery");
-        }
         #[cfg(test)]
         self.gates
             .mail_exiting
             .pause_with(session, sent.as_ref().err().map(|error| error.code))
             .await;
-        if let Some(idle) = worker.finish(retry)
-            && (!retry || (idle && sent.as_ref().is_err_and(|error| error.not_sent)))
-        {
-            self.spawn_mail(session, idle);
+        worker.finish();
+        drop(sent);
+    }
+}
+
+/// Identifies the queued prefix that belongs to a turn.
+#[derive(Clone)]
+pub struct MailClaimHandle {
+    inner: Arc<Inner>,
+    session: SessionId,
+    token: Life,
+}
+
+impl std::fmt::Debug for MailClaimHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MailClaimHandle")
+            .field("session", &self.session)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Connects actor and writer evidence to the mail claim.
+#[derive(Clone, Debug)]
+pub struct MailAttempt {
+    claim: MailClaimHandle,
+    actor: crate::sessions::MailActor,
+    id: uuid::Uuid,
+}
+
+impl MailClaimHandle {
+    pub(crate) fn bind(self, actor: crate::sessions::MailActor) -> Option<MailAttempt> {
+        let attempt = MailAttempt {
+            claim: self,
+            actor,
+            id: uuid::Uuid::now_v7(),
+        };
+        attempt
+            .observe(super::MailEvidence::Bind)
+            .then_some(attempt)
+    }
+
+    pub(crate) fn prepare_reopen(&self, actor: &crate::sessions::MailActor) {
+        self.settle(MailEnd::Reopen(actor));
+    }
+
+    pub(crate) fn invalid_worker_reference(&self) {
+        self.settle(MailEnd::GuardRefused { denied: true });
+    }
+
+    fn settle(&self, end: MailEnd<'_>) {
+        self.settle_with_warning(end, false);
+    }
+
+    fn settle_with_warning(&self, end: MailEnd<'_>, held: bool) -> bool {
+        let effect = {
+            let mut state = self.inner.state.lock();
+            let effect = state.settle_mail(self.session, self.token, end);
+            self.inner.interest_changed(&state, self.session);
+            effect
+        };
+        match effect {
+            MailEffect::Hold => {}
+            MailEffect::Release(owner) => {
+                let claim = self.clone();
+                tokio::spawn(claim.release_owner(owner));
+            }
+            MailEffect::Settled { wake, warn } => {
+                if warn && held {
+                    return true;
+                }
+                if warn {
+                    let claim = self.clone();
+                    tokio::spawn(async move {
+                        let notice = Notice {
+                            severity: Severity::Warning,
+                            code: "delivery_unknown".into(),
+                            message: "Fleet could not confirm delivery of the queued messages."
+                                .into(),
+                            limit: None,
+                            compaction: None,
+                        };
+                        let _ = claim
+                            .inner
+                            .sessions
+                            .post_mail_notice(claim.session, notice)
+                            .await;
+                    });
+                }
+                if wake {
+                    #[cfg(test)]
+                    self.inner.gates.mail_wake.signal(self.session);
+                    self.inner.spawn_mail(self.session, true);
+                }
+            }
         }
+        false
+    }
+
+    fn release_owner(self, owner: MailOwner) -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(async move {
+            let mut delay = Duration::from_millis(50);
+            while !self.try_release_owner(owner).await {
+                tokio::select! {
+                    () = self.inner.deps.shutdown.cancelled() => return,
+                    () = tokio::time::sleep(delay) => {}
+                }
+                delay = (delay * 2).min(Duration::from_secs(2));
+            }
+            self.settle(MailEnd::Released);
+        })
+    }
+
+    async fn try_release_owner(&self, (owner, stamp): MailOwner) -> bool {
+        use fleet_store::broker_delivery::{
+            DispatchAttempt, DispatchOwner, DispatchUpdate, DispatchVerdict, EndDisposition,
+            EndEvidence, EndOwner, OwnerPhase, Write, owner_snapshot,
+        };
+        let store = &self.inner.deps.store;
+        let session = self.session;
+        let Ok(current) = store.read(move |conn| owner_snapshot(conn, session)).await else {
+            return false;
+        };
+        if let Some(current) =
+            current.filter(|current| current.key == owner && current.turn == Some(stamp))
+        {
+            let attempt = current.dispatch_attempt.and_then(|attempt| match attempt {
+                1 => Some(DispatchAttempt::First),
+                2 => Some(DispatchAttempt::Retry),
+                _ => None,
+            });
+            if current.phase == OwnerPhase::Submitting {
+                let Some(attempt) = attempt else {
+                    return false;
+                };
+                let change = DispatchOwner {
+                    operation: uuid::Uuid::now_v7(),
+                    session,
+                    owner,
+                    turn: stamp,
+                    attempt,
+                    update: DispatchUpdate::Resolve(DispatchVerdict::DefinitelyRefused),
+                };
+                if store
+                    .write(fleet_store::WriteCmd::BrokerDelivery(Box::new(
+                        Write::DispatchOwner(Box::new(change)),
+                    )))
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            let end = EndOwner {
+                operation: uuid::Uuid::now_v7(),
+                session,
+                owner,
+                turn: stamp,
+                evidence: EndEvidence::DefinitelyUnsent(attempt),
+                disposition: EndDisposition::Idle,
+            };
+            if store
+                .write(fleet_store::WriteCmd::BrokerDelivery(Box::new(
+                    Write::EndOwner(Box::new(end)),
+                )))
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl Inner {
+    pub(super) fn end_mail(
+        self: &Arc<Self>,
+        session: SessionId,
+        generation: Option<&crate::sessions::MailActor>,
+    ) {
+        self.finish_mail_life(session, MailEnd::Life(generation));
+    }
+
+    pub(super) fn finish_mail_life(self: &Arc<Self>, session: SessionId, end: MailEnd<'_>) {
+        let token = self.state.lock().mail_token(session);
+        if let Some(token) = token {
+            MailClaimHandle {
+                inner: Arc::clone(self),
+                session,
+                token,
+            }
+            .settle(end);
+        }
+    }
+}
+
+impl MailAttempt {
+    pub(crate) fn observe(&self, evidence: super::MailEvidence) -> bool {
+        self.claim.inner.state.lock().transition_mail(
+            self.claim.session,
+            self.claim.token,
+            &self.actor,
+            self.id,
+            evidence,
+            None,
+        )
+    }
+
+    pub(crate) fn outcome(&self) -> Option<super::MailVerdict> {
+        self.claim
+            .inner
+            .state
+            .lock()
+            .mail_outcome(self.claim.session, self.claim.token)
+    }
+
+    pub(crate) fn carries_mail(&self) -> bool {
+        self.claim
+            .inner
+            .state
+            .lock()
+            .mail_has_riders(self.claim.session, self.claim.token)
+    }
+
+    pub(crate) fn settle(&self) {
+        self.claim.settle(MailEnd::Attempt(self.id));
+    }
+
+    pub(crate) fn settle_held(&self) -> bool {
+        self.claim
+            .settle_with_warning(MailEnd::Attempt(self.id), true)
+    }
+
+    pub(crate) fn on_exit(&self) -> impl Drop + use<> {
+        struct Finish(MailAttempt);
+        impl Drop for Finish {
+            fn drop(&mut self) {
+                self.0.settle();
+            }
+        }
+        Finish(self.clone())
+    }
+
+    pub(crate) async fn write_input(
+        &self,
+        acceptance: fleet_store::broker_delivery::Acceptance,
+        owner: fleet_store::broker_delivery::InputOwner,
+        conditions: fleet_store::broker_delivery::InputConditions,
+        admit: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> fleet_store::broker_delivery::cutover::InputCommit {
+        use fleet_store::broker_delivery::{
+            TurnStamp,
+            cutover::{self, InputCommit},
+        };
+        let operation = uuid::Uuid::now_v7();
+        let Some(life) = owner.life else {
+            return InputCommit::Rejected;
+        };
+        let stamp = TurnStamp {
+            life,
+            turn: acceptance.target.turn,
+            revision: owner.revision,
+        };
+        let mail = self.clone();
+        let writer = self.clone();
+        let shutdown = self.claim.inner.deps.shutdown.clone();
+        tokio::spawn(async move {
+            let verdict = cutover::commit_owned_input_with_fence(
+                &mail.claim.inner.deps.store,
+                operation,
+                acceptance,
+                owner,
+                conditions,
+                move |fence| {
+                    if !admit() {
+                        return false;
+                    }
+                    let admitted = writer.claim.inner.state.lock().transition_mail(
+                        writer.claim.session,
+                        writer.claim.token,
+                        &writer.actor,
+                        writer.id,
+                        super::MailEvidence::WriterAdmitted(operation, owner, stamp),
+                        Some(fence),
+                    );
+                    #[cfg(test)]
+                    if admitted {
+                        writer
+                            .claim
+                            .inner
+                            .gates
+                            .mail_writer_admitted
+                            .pause_writer(writer.claim.session);
+                    }
+                    admitted
+                },
+                shutdown.cancelled(),
+            )
+            .await;
+            mail.observe(super::MailEvidence::WriterResult(
+                operation,
+                verdict.clone(),
+            ));
+            if mail
+                .claim
+                .inner
+                .state
+                .lock()
+                .mail_ended(mail.claim.session, mail.claim.token)
+            {
+                mail.settle();
+            }
+            verdict
+        })
+        .await
+        .unwrap_or(InputCommit::Unresolved)
     }
 }
 
@@ -1610,29 +1906,24 @@ struct MailWorker {
     inner: Arc<Inner>,
     session: SessionId,
     token: Option<Life>,
-    may_send: bool,
 }
 
 impl MailWorker {
-    fn finish(&mut self, keep: bool) -> Option<bool> {
-        let token = self.token.take()?;
-        let mut st = self.inner.state.lock();
-        let idle = st.finish_mail(self.session, token, keep)?;
-        self.inner.interest_changed(&st, self.session);
-        Some(idle)
+    fn finish(&mut self) {
+        if let Some(token) = self.token.take() {
+            MailClaimHandle {
+                inner: Arc::clone(&self.inner),
+                session: self.session,
+                token,
+            }
+            .settle(MailEnd::Unbound { sent: false });
+        }
     }
 }
 
 impl Drop for MailWorker {
     fn drop(&mut self) {
-        if let Some(idle) = self.finish(!self.may_send) {
-            if self.may_send {
-                tracing::warn!(session = %self.session, "queued mail delivery is unknown");
-            }
-            if idle {
-                self.inner.spawn_mail(self.session, true);
-            }
-        }
+        self.finish();
     }
 }
 
@@ -1692,8 +1983,8 @@ struct Claim {
     /// The batch's life the entries were taken in (`None`: no entries).
     life: Option<Life>,
     reservation: Option<ResumeAttempt>,
-    mail: Vec<(Mail, Arc<AtomicBool>)>,
     mail_life: Option<Life>,
+    mail_attempt: Option<MailAttempt>,
     accepting: bool,
     sender_releases: bool,
 }
@@ -1701,7 +1992,6 @@ struct Claim {
 #[derive(Clone, Copy)]
 enum ClaimDisposition {
     Restore,
-    RestoreWithoutWake,
     Consumed,
     Committed,
 }
@@ -1713,16 +2003,11 @@ impl Claim {
             ClaimDisposition::Consumed | ClaimDisposition::Committed
         );
         let entries = std::mem::take(&mut self.entries);
-        // A refused rider is consumed even if the surrounding turn fails.
-        let mail: Vec<Mail> = std::mem::take(&mut self.mail)
-            .into_iter()
-            .filter_map(|(mail, refused)| (!refused.load(Ordering::Relaxed)).then_some(mail))
-            .collect();
         if entries.is_empty() && self.mail_life.is_none() {
             return;
         }
         let inner = &self.inner;
-        let mail_idle = {
+        {
             let mut st = inner.state.lock();
             // In a later life (the session was stopped and reopened while
             // this turn was being started) the batch is not this claim's:
@@ -1776,21 +2061,20 @@ impl Claim {
                     inner.arm_notice_locked(&mut st, self.session);
                 }
             }
-            let mail_idle = self
-                .mail_life
-                .take()
-                .and_then(|token| st.finish_mail(self.session, token, false));
-            if !delivered && mail_idle.is_some() {
-                st.restore_mail(self.session, mail);
-            }
             inner.interest_changed(&st, self.session);
             if current && !self.sender_releases {
                 inner.reconcile_parent_wait_locked(&mut st, self.session);
             }
-            mail_idle
-        };
-        if mail_idle == Some(true) && !matches!(disposition, ClaimDisposition::RestoreWithoutWake) {
-            inner.spawn_mail(self.session, true);
+        }
+        if !matches!(disposition, ClaimDisposition::Committed)
+            && let Some(token) = self.mail_life.take()
+        {
+            MailClaimHandle {
+                inner: Arc::clone(inner),
+                session: self.session,
+                token,
+            }
+            .settle(MailEnd::Unbound { sent: delivered });
         }
         if !entries.is_empty() {
             inner.repin(self.session);
@@ -1808,6 +2092,18 @@ impl Claim {
 }
 
 impl TurnClaim for Claim {
+    fn mail_claim(&self) -> Option<MailClaimHandle> {
+        self.mail_life.map(|token| MailClaimHandle {
+            inner: Arc::clone(&self.inner),
+            session: self.session,
+            token,
+        })
+    }
+
+    fn set_mail_attempt(&mut self, mail: Option<MailAttempt>) {
+        self.mail_attempt = mail;
+    }
+
     fn reservation(&self) -> Option<ResumeAttempt> {
         self.reservation
     }
@@ -1845,22 +2141,27 @@ impl TurnClaim for Claim {
         let cancel = cancel.clone();
         Box::pin(async move {
             let inner = Arc::clone(&self.inner);
-            self.accepting = true;
-            let operation = uuid::Uuid::now_v7();
             #[cfg(test)]
             inner.gates.report_acceptance_writing.pause(parent).await;
-            let verdict = cutover::commit_owned_input_until_shutdown(
-                &self.inner.deps.store,
-                operation,
-                acceptance,
-                owner,
-                conditions,
-                move || !cancel.is_cancelled() && !inner.closing(),
-                self.inner.deps.shutdown.cancelled(),
-            )
-            .await;
+            let admit = move || !cancel.is_cancelled() && !inner.closing();
+            let verdict = if let Some(mail) = &self.mail_attempt {
+                mail.write_input(acceptance, owner, conditions, admit).await
+            } else {
+                self.accepting = true;
+                cutover::commit_owned_input_until_shutdown(
+                    &self.inner.deps.store,
+                    uuid::Uuid::now_v7(),
+                    acceptance,
+                    owner,
+                    conditions,
+                    admit,
+                    self.inner.deps.shutdown.cancelled(),
+                )
+                .await
+            };
             match verdict {
                 cutover::InputCommit::Committed => {
+                    self.accepting = true;
                     #[cfg(test)]
                     self.inner
                         .gates
@@ -1885,6 +2186,7 @@ impl TurnClaim for Claim {
                     Err(ServiceError::conflict(reason).not_sent())
                 }
                 cutover::InputCommit::Unresolved => {
+                    self.accepting = true;
                     Err(ServiceError::unavailable("input_verdict_unresolved"))
                 }
             }
@@ -1897,10 +2199,6 @@ impl TurnClaim for Claim {
 
     fn undo(mut self: Box<Self>) {
         self.release(ClaimDisposition::Restore);
-    }
-
-    fn restore_after_unknown_dispatch(mut self: Box<Self>) {
-        self.release(ClaimDisposition::RestoreWithoutWake);
     }
 }
 

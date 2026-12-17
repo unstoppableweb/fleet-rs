@@ -127,6 +127,8 @@ pub use hooks::{
     OpenGrant, PreparedTurn, Reopen, ReopenId, SessionEnd, SessionHooks, SharedHooks, TurnClaim,
     TurnEnd, TurnEndSource, TurnFrom, TurnRider, UsageLimitHit,
 };
+#[doc(hidden)]
+pub use index::Generation as MailActor;
 use open::OpenRequest;
 pub use read::{OpenSnapshot, SessionDetail};
 use tabs::RowPatch;
@@ -299,6 +301,14 @@ impl SessionManager {
         notice: fleet_core::event::Notice,
     ) -> ServiceResult<()> {
         self.env.post_notice(id, notice).await
+    }
+
+    pub(crate) async fn post_mail_notice(
+        &self,
+        id: SessionId,
+        notice: fleet_core::event::Notice,
+    ) -> ServiceResult<()> {
+        self.env.post_notice_once(id, notice).await
     }
 
     /// Creates the manager.
@@ -683,6 +693,11 @@ impl SessionManager {
     }
 
     #[cfg(test)]
+    pub(crate) fn mail_claim_checks(&self) -> &env::MailClaimChecks {
+        &self.env.mail_claim_checks
+    }
+
+    #[cfg(test)]
     pub(crate) fn before_owned_input_commit(&self) -> &crate::test_gate::Gate {
         &self.env.before_owned_input_commit
     }
@@ -931,6 +946,33 @@ impl SessionManager {
             .map(|(turn, _)| turn)
     }
 
+    pub(crate) async fn send_queued_mail(
+        &self,
+        ctx: &RequestCtx,
+        id: SessionId,
+        input: TurnInput,
+        provenance: Provenance,
+        guard: crate::reach::SendGuard,
+        mail: crate::broker::MailClaimHandle,
+    ) -> ServiceResult<TurnId> {
+        let origin = OpenOrigin::from_turn(&ctx.caller, &provenance);
+        self.env
+            .send_turn_inner(
+                id,
+                input,
+                provenance,
+                OpenRequest::new(&create::wait_of(ctx), &ctx.cancel, origin),
+                None,
+                ops::TurnPlan {
+                    guard: Some(guard),
+                    mail: Some(mail),
+                    ..ops::TurnPlan::default()
+                },
+            )
+            .await
+            .map(|(turn, _)| turn)
+    }
+
     pub async fn send_turn_with_options(
         &self,
         ctx: &RequestCtx,
@@ -1064,6 +1106,7 @@ impl SessionManager {
                     usage_stop,
                     riders: Vec::new(),
                     delivery: None,
+                    mail: None,
                     restart_continuation: None,
                     turn: Some(turn),
                     held_first,
@@ -1851,11 +1894,6 @@ impl SessionManager {
             })
     }
 
-    /// The current in-memory floor, if the sender still has a live harness.
-    pub(crate) fn live_floor(&self, id: SessionId) -> Option<PermissionMode> {
-        self.env.index.live(id).map(|live| live.autonomy().floor)
-    }
-
     /// Changes a session's model, reasoning effort (`Reset` = back to the
     /// default) and/or permission mode. Stored at once; the harness takes a
     /// model or effort before the next turn, a permission mode at once when
@@ -2115,15 +2153,23 @@ impl SessionManager {
         self.env.open_snapshot(id, tail, include_commands).await
     }
 
-    pub(crate) fn accepts_idle_mail(&self, id: SessionId, allow_pending: bool) -> bool {
-        self.env.index.live(id).is_some_and(|live| {
+    pub(crate) fn mail_actor(&self, id: SessionId) -> Option<MailActor> {
+        match self.env.index.get(id)? {
+            index::Slot::Opening(generation) => Some(generation),
+            index::Slot::Live(live) => Some(live.generation.clone()),
+        }
+    }
+
+    pub(crate) fn idle_mail_actor(&self, id: SessionId, allow_pending: bool) -> Option<MailActor> {
+        self.env.index.live(id).and_then(|live| {
             let row = live.row.lock();
             let phase = live.phase();
             // An idle row can precede actor readiness. Let wakes use the actor queue.
-            !row.hidden
+            (!row.hidden
                 && row.state == SessionState::Idle
                 && (phase == index::Phase::Idle
-                    || (allow_pending && phase != index::Phase::Closing))
+                    || (allow_pending && phase != index::Phase::Closing)))
+                .then(|| live.generation.clone())
         })
     }
 
@@ -2261,7 +2307,24 @@ impl SessionManager {
     /// `Unavailable` if sessions still hold the checkout after the budget
     /// (150 s, a little more than the open timeout).
     pub async fn stop_in_worktree(&self, worktree: WorktreeId) -> ServiceResult<usize> {
-        self.env.stop_in_worktree(worktree).await
+        Ok(self.env.stop_in_worktree(worktree).await?.0)
+    }
+
+    pub(crate) async fn drain_for_removal(
+        &self,
+        worktree: WorktreeId,
+    ) -> ServiceResult<crate::worktrees::OnRemoval> {
+        let (_, recipients) = self.env.stop_in_worktree(worktree).await?;
+        let Some(hooks) = self.env.hooks().cloned() else {
+            return Ok(None);
+        };
+        Ok(Some(Box::new(move |removed| {
+            if removed == worktree {
+                for session in recipients {
+                    hooks.discard_mail(session);
+                }
+            }
+        })))
     }
 
     pub(crate) async fn clear_removed_worktree_usage(

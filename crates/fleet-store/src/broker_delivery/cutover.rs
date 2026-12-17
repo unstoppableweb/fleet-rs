@@ -55,7 +55,7 @@ pub async fn commit_input(
         operation,
         acceptance,
         None,
-        current_claim,
+        move |fence| current_claim() && fence.claim(),
         std::future::pending(),
     )
     .await
@@ -96,12 +96,48 @@ pub async fn commit_owned_input_until_shutdown(
     not_cancelled: impl Fn() -> bool + Send + Sync + 'static,
     shutdown: impl Future<Output = ()>,
 ) -> InputCommit {
+    commit_owned_input_with_fence(
+        store,
+        operation,
+        acceptance,
+        owner,
+        conditions,
+        move |fence| not_cancelled() && fence.claim(),
+        shutdown,
+    )
+    .await
+}
+
+/// A writer admission step with the input deadline and cancellation fence.
+#[derive(Debug)]
+pub struct InputWriterFence<'a> {
+    claimed: &'a AtomicBool,
+    deadline: Instant,
+}
+
+impl InputWriterFence<'_> {
+    /// Returns true when this writer wins the input fence.
+    pub fn claim(self) -> bool {
+        Instant::now() < self.deadline && !self.claimed.swap(true, Ordering::AcqRel)
+    }
+}
+
+/// Commits owned input with a callback at the writer fence.
+pub async fn commit_owned_input_with_fence(
+    store: &Store,
+    operation: Uuid,
+    acceptance: Acceptance,
+    owner: InputOwner,
+    conditions: InputConditions,
+    admit: impl Fn(InputWriterFence<'_>) -> bool + Send + Sync + 'static,
+    shutdown: impl Future<Output = ()>,
+) -> InputCommit {
     commit_input_attempt(
         store,
         operation,
         acceptance,
         Some((owner, conditions)),
-        not_cancelled,
+        admit,
         shutdown,
     )
     .await
@@ -112,7 +148,7 @@ async fn commit_input_attempt(
     operation: Uuid,
     acceptance: Acceptance,
     owner: Option<(InputOwner, InputConditions)>,
-    current_claim: impl Fn() -> bool + Send + Sync + 'static,
+    admit: impl Fn(InputWriterFence<'_>) -> bool + Send + Sync + 'static,
     shutdown: impl Future<Output = ()>,
 ) -> InputCommit {
     let fence = InputFence(Arc::new(AtomicBool::new(false)));
@@ -131,8 +167,10 @@ async fn commit_input_attempt(
         },
     };
     let write = store.write_if(self::command(command), move || {
-        let admitted =
-            current_claim() && Instant::now() < deadline && !writer.swap(true, Ordering::AcqRel);
+        let admitted = admit(InputWriterFence {
+            claimed: &writer,
+            deadline,
+        });
         #[cfg(test)]
         if admitted {
             super::tests::pause_input_after_writer_claim(operation);

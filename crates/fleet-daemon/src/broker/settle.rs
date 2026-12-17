@@ -1139,7 +1139,11 @@ impl Inner {
         // It can no longer take notices or messages; delegates it started
         // keep running and their records stay unnotified until a reopen
         // loads them (a report the reopen could not load stays, held).
-        let had = st.notices.contains_key(&ev.session) | !st.take_mail(ev.session).is_empty();
+        let failed = matches!(ev.state, SessionState::Failed { .. });
+        if failed {
+            st.discard_mail(ev.session);
+        }
+        let had = failed || st.notices.contains_key(&ev.session);
         st.drop_batch(ev.session);
         if st.kids_of(ev.session) > 0 {
             st.away.insert(ev.session, Away::Stopped);

@@ -238,12 +238,26 @@ impl Reach {
         sender: SessionId,
         auth: &QueuedAuthority,
     ) -> PermissionMode {
+        self.queued_sender_floor_checked(sender, auth)
+            .await
+            .unwrap_or(PermissionMode::Plan)
+    }
+
+    pub(crate) async fn queued_sender_floor_checked(
+        &self,
+        sender: SessionId,
+        auth: &QueuedAuthority,
+    ) -> ServiceResult<PermissionMode> {
         // Every sender whose text the item holds: the one it was queued
         // under and any merged in after it. A sender that is gone is `plan`.
         let mut floor = auth.floor;
         for sender in std::iter::once(sender).chain(auth.senders.iter().copied()) {
-            let Ok(row) = self.sessions.get(sender).await else {
-                return PermissionMode::Plan;
+            let row = match self.sessions.get(sender).await {
+                Ok(row) => row,
+                Err(error) if error.code == fleet_protocol::error::ErrorCode::NotFound => {
+                    return Ok(PermissionMode::Plan);
+                }
+                Err(error) => return Err(error),
             };
             floor = lower(
                 floor,
@@ -251,42 +265,16 @@ impl Reach {
             );
         }
         if auth.processes.unresolved {
-            return PermissionMode::Plan;
+            return Ok(PermissionMode::Plan);
         }
         for &identity in &auth.processes.identities {
             match self.credentials.queued_process_floor(identity) {
                 (Liveness::Current, Some(sticky)) => floor = lower(floor, sticky),
                 (Liveness::Gone, _) => {}
-                (Liveness::Current | Liveness::Unknown, _) => return PermissionMode::Plan,
+                (Liveness::Current | Liveness::Unknown, _) => return Ok(PermissionMode::Plan),
             }
         }
-        floor
-    }
-
-    /// Cheap extra filter under the broker lock. This can only refuse more;
-    /// every retained mail item also carries the async queued-sender guard.
-    pub(crate) fn queued_floor_backstop(
-        &self,
-        sender: SessionId,
-        authority: &QueuedAuthority,
-    ) -> PermissionMode {
-        let mut floor = authority.floor;
-        if authority.processes.unresolved {
-            floor = lower(floor, PermissionMode::Plan);
-        }
-        // The recorded floor, with no OS probe under the broker lock: the
-        // async guard every retained item carries probes anyway (and holds a
-        // process of unknown liveness to `plan`, which this filter does not
-        // see).
-        for &identity in &authority.processes.identities {
-            if let Some(sticky) = self.credentials.recorded_floor(identity) {
-                floor = lower(floor, sticky);
-            }
-        }
-        if let Some(live) = self.sessions.live_floor(sender) {
-            floor = lower(floor, live);
-        }
-        floor
+        Ok(floor)
     }
 
     /// Runs `check` until no autonomy floor was lowered while it ran

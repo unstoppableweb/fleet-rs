@@ -62,6 +62,20 @@ type ReferenceReceiver = (
     ReferenceScope,
 );
 
+pub(crate) struct ReferenceError {
+    pub(crate) terminal: Option<usize>,
+    pub(crate) error: ServiceError,
+}
+
+impl From<ServiceError> for ReferenceError {
+    fn from(error: ServiceError) -> Self {
+        Self {
+            terminal: None,
+            error,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ReferenceScope {
     kind: fleet_core::model::HarnessKind,
@@ -230,7 +244,7 @@ impl Attachments {
         input: &TurnInput,
         receiver: Option<ReferenceReceiver>,
         compact: bool,
-    ) -> ServiceResult<Vec<(usize, ContentBlock)>> {
+    ) -> Result<Vec<(usize, ContentBlock)>, ReferenceError> {
         use fleet_core::model::HarnessKind;
         let kind = receiver
             .as_ref()
@@ -278,6 +292,11 @@ impl Attachments {
             };
             let mut bound = Vec::new();
             for (index, body_start, mut block) in targets {
+                let at = |error: ServiceError| ReferenceError {
+                    terminal: (error.code == fleet_protocol::error::ErrorCode::InvalidRequest)
+                        .then_some(index),
+                    error,
+                };
                 match &mut block {
                     ContentBlock::Text { text } => {
                         let mut replacements = Vec::new();
@@ -302,10 +321,10 @@ impl Attachments {
                             } else {
                                 continue;
                             };
-                            if let Some(path) = bind(name.into())? {
-                                let path = path.to_str().ok_or_else(refused_reference)?;
+                            if let Some(path) = bind(name.into()).map_err(at)? {
+                                let path = path.to_str().ok_or_else(refused_reference).map_err(at)?;
                                 if compact && (path.chars().any(char::is_control) || path.trim_end() != path) {
-                                    return Err(ServiceError::invalid("native compaction cannot represent the checked file location exactly; use a different file location"));
+                                    return Err(at(ServiceError::invalid("native compaction cannot represent the checked file location exactly; use a different file location")));
                                 }
                                 replacements.push((
                                     start..start + word.len(),
@@ -325,17 +344,18 @@ impl Attachments {
                         }
                     }
                     ContentBlock::Resource { uri, .. } => {
-                        let path = bind(reference_path(
+                        let target = reference_path(
                             uri,
                             kind,
                             receiver.as_ref().map(|(_, scope)| scope.cwd.as_path()),
-                        )?)?
-                        .ok_or_else(refused_reference)?;
+                        )
+                        .map_err(at)?;
+                        let path = bind(target).map_err(at)?.ok_or_else(|| at(refused_reference()))?;
                         *uri = if matches!(kind, HarnessKind::Claude | HarnessKind::Codex) {
-                            format!("file://{}", path.to_str().ok_or_else(refused_reference)?)
+                            format!("file://{}", path.to_str().ok_or_else(|| at(refused_reference()))?)
                         } else {
                             url::Url::from_file_path(path)
-                                .map_err(|()| refused_reference())?
+                                .map_err(|()| at(refused_reference()))?
                                 .into()
                         };
                     }
@@ -358,7 +378,9 @@ impl Attachments {
     ) -> ServiceResult<Resolved> {
         refuse_forged(&input)?;
         if input.attachments.is_empty() {
-            self.reference_blocks(&input, receiver, false).await?;
+            self.reference_blocks(&input, receiver, false)
+                .await
+                .map_err(|failure| failure.error)?;
             return Ok(Resolved {
                 input,
                 undo: Undo::default(),
@@ -371,7 +393,8 @@ impl Attachments {
             )));
         }
         self.reference_blocks(&input, receiver.clone(), false)
-            .await?;
+            .await
+            .map_err(|failure| failure.error)?;
         if let Some((index, _)) = &receiver {
             index.wait_for_reference_index().await?;
         }

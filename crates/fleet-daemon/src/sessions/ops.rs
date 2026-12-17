@@ -71,6 +71,7 @@ pub(super) struct FirstTurnSpec {
     pub(super) usage_stop: Option<UsageStopGuard>,
     pub(super) riders: Vec<super::TurnRider>,
     pub(super) delivery: Option<super::hooks::PendingTurnClaim>,
+    pub(super) mail: Option<crate::broker::MailClaimHandle>,
     /// A scheduled send (see [`TurnPlan::scheduled`]).
     pub(super) scheduled: bool,
     retry_busy: bool,
@@ -103,6 +104,7 @@ impl From<FirstTurn> for FirstTurnSpec {
             usage_stop: turn.usage_stop,
             riders: turn.riders,
             delivery: turn.delivery,
+            mail: turn.mail,
             scheduled: turn.scheduled,
             retry_busy: turn.retry_busy,
             interactive_person: turn.interactive_person,
@@ -360,6 +362,7 @@ pub(super) struct TurnPlan {
     /// Independently guarded blocks already merged into the input.
     pub(super) riders: Vec<super::TurnRider>,
     pub(super) delivery: Option<super::hooks::PendingTurnClaim>,
+    pub(super) mail: Option<crate::broker::MailClaimHandle>,
     /// The interruption generation a restart continuation continues (it
     /// folds held reports in while keeping `System` provenance).
     pub(super) restart_continuation: Option<Timestamp>,
@@ -488,6 +491,7 @@ impl Env {
                                         dispatch_fence: plan.dispatch_fence.clone(),
                                         riders: plan.riders.clone(),
                                         delivery: plan.delivery.clone(),
+                                        mail: plan.mail.clone(),
                                         cancel: request.caller.clone(),
                                         reply,
                                     }))
@@ -597,6 +601,11 @@ impl Env {
                                 return Err(CallError::Reopen.into_service(id).not_sent());
                             }
                             self.check_harness_launch(&live.row.lock().harness, request.origin)?;
+                            if let Some(mail) = &plan.mail
+                                && (reopen.is_err() || live.row.lock().parent.is_some())
+                            {
+                                mail.prepare_reopen(&live.generation);
+                            }
                             // A turn that applies a pending harness handoff
                             // parks the old harness also with background work
                             // or no resume; any other reopen (a plugin or
@@ -942,7 +951,15 @@ impl Env {
                 self.attachments
                     .reference_blocks(&input, Some(receiver), false)
                     .await
-                    .map_err(ServiceError::not_sent)?;
+                    .map_err(|failure| {
+                        if failure.terminal == Some(0)
+                            && input.meta.origins() == [fleet_core::handoff::InputOrigin::Mail]
+                            && let Some(mail) = &plan.mail
+                        {
+                            mail.invalid_worker_reference();
+                        }
+                        failure.error.not_sent()
+                    })?;
             }
             (input, None)
         };
@@ -1112,6 +1129,7 @@ impl Env {
             choice_authority: None,
             usage_stop: plan.usage_stop,
             riders: plan.riders,
+            mail: plan.mail,
             delivery: plan.delivery.or_else(|| {
                 prepared
                     .claim
@@ -1234,7 +1252,7 @@ impl Env {
         self: &Arc<Self>,
         id: SessionId,
         generation: &super::index::Generation,
-        first: FirstTurnSpec,
+        mut first: FirstTurnSpec,
         request: OpenRequest<'_>,
         reopen_guard: Option<&SendGuard>,
     ) -> Result<Opened, Option<ServiceError>> {
@@ -1271,6 +1289,31 @@ impl Env {
             tracing::debug!(session = %id, state = ?session.state, hidden = session.hidden, "a first turn that needs a restart found its session changed");
             return Err(None);
         }
+        if first
+            .delivery
+            .as_ref()
+            .and_then(super::hooks::PendingTurnClaim::mail_claim)
+            .is_some()
+        {
+            drop(first.delivery.take());
+            let input = (*first.preflight_input).clone();
+            let prepared = if first.scheduled && matches!(first.provenance, Provenance::System) {
+                self.prepare_restart_turn(id, input, session.permission_mode)
+            } else {
+                self.prepare_turn(
+                    id,
+                    input,
+                    &first.provenance,
+                    (session.parent.is_none(), false),
+                    session.permission_mode,
+                )
+            };
+            first.input = prepared.input;
+            first.riders = prepared.riders;
+            first.delivery = prepared
+                .claim
+                .map(|claim| super::hooks::PendingTurnClaim::new(claim, request.caller.clone()));
+        }
         Box::pin(self.open_cold_once(claim, session, Some(first), request, reopen_guard))
             .await
             .map_err(Some)
@@ -1283,6 +1326,23 @@ impl Env {
         self: &Arc<Self>,
         id: SessionId,
         notice: Notice,
+    ) -> ServiceResult<()> {
+        self.post_notice_to_session(id, notice, true).await
+    }
+
+    pub(super) async fn post_notice_once(
+        self: &Arc<Self>,
+        id: SessionId,
+        notice: Notice,
+    ) -> ServiceResult<()> {
+        self.post_notice_to_session(id, notice, false).await
+    }
+
+    async fn post_notice_to_session(
+        self: &Arc<Self>,
+        id: SessionId,
+        notice: Notice,
+        retry_gone: bool,
     ) -> ServiceResult<()> {
         loop {
             let changed = self.index.slot_changed();
@@ -1298,7 +1358,10 @@ impl Env {
                         .await
                     {
                         Ok(()) => return Ok(()),
-                        Err(CallError::Gone | CallError::Reopen) => {}
+                        Err(CallError::Gone | CallError::Reopen) if retry_gone => {}
+                        Err(error @ (CallError::Gone | CallError::Reopen)) => {
+                            return Err(error.into_service(id));
+                        }
                         Err(CallError::Rejected(error) | CallError::Busy(error)) => {
                             return Err(error);
                         }
@@ -1717,6 +1780,7 @@ impl Env {
                 usage_stop: f.usage_stop,
                 riders: f.riders,
                 delivery: f.delivery,
+                mail: f.mail,
                 announce_failure: f.announce_failure,
                 confirm_startup_effort: f.confirm_startup_effort,
                 scheduled: f.scheduled,

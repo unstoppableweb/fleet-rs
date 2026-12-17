@@ -1655,10 +1655,10 @@ daemon restart without a persisted counter or deleted-child records.
     Resuming a tab by itself leaves held delegate reports for the person’s
     next turn. Held reports do not pin the tab (they survive parking and lead
     the person's turn either way), so many reopened tabs with unread reports
-    do not hold their harnesses. A person's turn or a restart continuation takes a
-    top-level session's held reports: a peer's `fleet_send_message` to it
-    runs with the message alone and leaves them for the person (a delegate has no person, so its
-    parent's follow-up takes its own held reports).
+    do not hold their harnesses. A person's turn or a restart continuation takes
+    the held reports for a top-level session. A peer turn can take queued mail
+    and leaves those reports for the person. A parent's follow-up to a delegate
+    takes the reports held for that delegate.
 
     Reports that come in while the session is back are not held: a newly
     settled delegate notifies an idle parent as usual, and that notice turn
@@ -1671,15 +1671,12 @@ daemon restart without a persisted counter or deleted-child records.
 
     A report accepted on a turn stays on that turn even if a later reopen
     reads the same generation. Every committed report remains inspectable.
-    - *Away.* The broker keeps a parent that cannot take notices as *away*:
-      `stopped` (it was stopped or failed with delegates still active; set
-      synchronously by the `session_ended` hook, on the ending actor's task
-      before its slot is released, together with clearing its queued notices
-      and mail, so a stop seen late by the event task cannot clear what a
-      reopen loaded) or `reopening` (from the start of the `session_resumed`
-      hook until that reopen is over, signalled by `reopen_ended` with the
-      reopen's id when its guard is dropped, whether it succeeded, failed or
-      was abandoned; a reopen's end removes only its own mark).
+    - *Away.* The broker marks a parent as `stopped` when it stops or fails with active delegates.
+      The `session_ended` hook clears queued notices before the actor releases its slot.
+      A failed session releases its queued mail and the byte charge for that mail.
+      A visible stop or an ordinary park keeps eligible unsent mail in queue order.
+      The `session_resumed` hook marks the parent
+      as `reopening`. When the guard drops, `reopen_ended` clears only the matching reopen ID.
     - *Loading and inspection.* A stopped parent has no runnable batch.
       Reopen merges at most one store page (500 durable rows) with live arrivals,
       keyed by child and generation. Acceptance during a load is remembered
@@ -9009,9 +9006,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   ends the attempt. For a delegate with a session row, Fleet records
   `Failed` and gives the parent the reason. The first-turn permission check
   still applies.
-  Mail merged into another turn first passes a cheap synchronous filter
-  (recorded process floors only, with no OS probe under the broker lock),
-  then travels as separate text blocks with independent queued guards. The
+  Each queued message has its own text block and guard. The
   actor runs the turn's own guard and every rider's guard together, after
   preparation and any restart-claim write. Running them together does not
   make them simultaneous: a verdict reached early can age while another
@@ -9092,15 +9087,16 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   bytes queued before a lowering are still
   written when the writer is back-pressured (the agent does not read), so
   a floor lowered after the commit does not recall them. The epoch closes
-  the window up to the commit only. A queued mail that is finally refused
-  at delivery is logged on `fleet::audit`.
-  A refused rider is removed and consumed, even if the surrounding turn fails;
-  other input still runs.
-  Dropped mail logs at `warn` on `fleet::audit`, without message text:
-  mail outside its sender's reach logs sender, target and the floor and
-  ceiling modes; mail refused at delivery logs sender, target and the
-  refusal (no modes). Restart continuations are daemon automation, but any
-  agent mail riding them still carries these guards.
+  the window up to the commit only. The broker checks the claim token, actor generation
+  and attempt under one lock at writer admission. Authority checks also apply on restart turns.
+  The broker removes denied messages. Mail outside its sender's reach logs sender,
+  target, and the floor and ceiling modes at `warn` on `fleet::audit`, without message text.
+  A temporary lookup error defers eligible mail.
+  A refused message leaves only its own block out of the turn; other input runs.
+  The input echo links a provider receipt to a submission. An item confirms acceptance.
+  A receipt without an item confirms refusal. The broker waits for release of any matching
+  stored input before it makes refused mail available again. If delivery is uncertain,
+  the broker consumes the submitted mail once and tries to post one live warning per attempt.
 - **Identity comes from the transport, never from model args**: Claude
   in-band SDK MCP is per-process; Codex dynamic tools are per-thread; HTTP MCP
   uses a per-session bearer token.

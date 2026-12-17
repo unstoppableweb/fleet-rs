@@ -331,7 +331,10 @@ impl Actor {
         input: &TurnInput,
         conditions: InputConditions,
         dispatch: &Dispatch,
-        retry_cancel: Option<tokio_util::sync::CancellationToken>,
+        (retry_cancel, mail): (
+            Option<tokio_util::sync::CancellationToken>,
+            Option<&crate::broker::MailAttempt>,
+        ),
     ) -> Result<(), StartFailed> {
         #[cfg(test)]
         self.env.before_owned_input_commit.pause(self.id).await;
@@ -349,23 +352,36 @@ impl Actor {
             input: input.clone(),
             reports: Vec::new(),
         };
-        match cutover::commit_owned_input_until_shutdown(
-            self.env.store(),
-            Uuid::now_v7(),
-            acceptance,
-            owner.key,
-            conditions,
-            move || {
-                !shutdown.is_cancelled()
-                    && cancel.as_ref().is_none_or(|token| !token.is_cancelled())
-                    && retry_cancel
-                        .as_ref()
-                        .is_none_or(|token| !token.is_cancelled())
-            },
-            self.env.deps.shutdown.cancelled(),
-        )
-        .await
-        {
+        #[cfg(test)]
+        let (env, session) = (self.env.clone(), self.id);
+        let admit = move || {
+            let permitted = !shutdown.is_cancelled()
+                && cancel.as_ref().is_none_or(|token| !token.is_cancelled())
+                && retry_cancel
+                    .as_ref()
+                    .is_none_or(|token| !token.is_cancelled());
+            #[cfg(test)]
+            if permitted {
+                env.mail_claim_checks.writer_fence.pause_writer(session);
+            }
+            permitted
+        };
+        let verdict = if let Some(mail) = mail {
+            mail.write_input(acceptance, owner.key, conditions, admit)
+                .await
+        } else {
+            cutover::commit_owned_input_until_shutdown(
+                self.env.store(),
+                Uuid::now_v7(),
+                acceptance,
+                owner.key,
+                conditions,
+                admit,
+                self.env.deps.shutdown.cancelled(),
+            )
+            .await
+        };
+        match verdict {
             cutover::InputCommit::Committed => Ok(()),
             cutover::InputCommit::Refused(reason) => {
                 Err(ServiceError::conflict(reason).not_sent().into())
@@ -473,6 +489,12 @@ impl Actor {
         else {
             return Ok(());
         };
+        #[cfg(test)]
+        if self.env.mail_claim_checks.verdict_write.take(self.id) {
+            return Err(unresolved(ServiceError::unavailable(
+                "the verdict write is unavailable",
+            )));
+        }
         let change = owner.dispatch(self.id, attempt, DispatchUpdate::Resolve(verdict));
         self.env
             .store()

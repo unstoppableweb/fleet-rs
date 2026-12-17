@@ -113,11 +113,22 @@ pub struct SessionEnd {
     pub(crate) owned: Option<OwnedEnd>,
     pub(crate) unused: Option<Box<fleet_store::broker_delivery::InputOwner>>,
     pub(crate) writer_life: Option<(i64, i64)>,
+    pub(crate) mail_actor: Option<super::MailActor>,
 }
 
 /// Input held back for a session, claimed by [`SessionHooks::prepare_turn`]
 /// until the turn it was prepended to is known to have started or not.
 pub trait TurnClaim: Send {
+    /// The queued mail prefix, when this turn carries mail.
+    #[doc(hidden)]
+    fn mail_claim(&self) -> Option<crate::broker::MailClaimHandle> {
+        None
+    }
+
+    /// The mail attempt associated with this report or carrier input.
+    #[doc(hidden)]
+    fn set_mail_attempt(&mut self, _mail: Option<crate::broker::MailAttempt>) {}
+
     /// The exact slot owned by a broker wake, if this claim supplies it.
     fn reservation(&self) -> Option<crate::broker::ResumeAttempt> {
         None
@@ -144,10 +155,6 @@ pub trait TurnClaim: Send {
     fn commit(self: Box<Self>);
     /// The turn did not start: hand the held input back.
     fn undo(self: Box<Self>);
-    /// The dispatch result is unknown: hand input back without replaying the mail wake.
-    fn restore_after_unknown_dispatch(self: Box<Self>) {
-        self.undo();
-    }
 }
 
 #[derive(Clone)]
@@ -175,6 +182,16 @@ impl PendingTurnClaim {
         }
     }
 
+    pub(super) fn mail_claim(&self) -> Option<crate::broker::MailClaimHandle> {
+        self.state.claim.lock().as_ref()?.mail_claim()
+    }
+
+    pub(super) fn set_mail_attempt(&self, mail: crate::broker::MailAttempt) {
+        if let Some(claim) = self.state.claim.lock().as_mut() {
+            claim.set_mail_attempt(Some(mail));
+        }
+    }
+
     pub(super) async fn accept(
         &self,
         turn: fleet_core::TurnId,
@@ -185,20 +202,31 @@ impl PendingTurnClaim {
             fleet_store::broker_delivery::InputOwner,
             fleet_store::broker_delivery::InputConditions,
         )>,
+        has_mail: bool,
     ) -> crate::error::ServiceResult<Option<Box<dyn TurnClaim>>> {
         let claim = self.state.claim.lock().take();
-        let Some(mut claim) = claim else {
+        let Some(claim) = claim else {
             return Err(crate::error::ServiceError::conflict(
-                "turn input no longer belongs to this attempt",
+                "turn input claim has ended",
             ));
         };
-        if claim
-            .accept_before_dispatch(turn, input, &self.cancel, attempt, deadline, owner)
-            .await?
-        {
-            Ok(None)
+        let accept = |mut claim: Box<dyn TurnClaim>, input: TurnInput, cancel| async move {
+            if claim
+                .accept_before_dispatch(turn, &input, &cancel, attempt, deadline, owner)
+                .await?
+            {
+                Ok(None)
+            } else {
+                Ok(Some(claim))
+            }
+        };
+        let acceptance = accept(claim, input.clone(), self.cancel.clone());
+        if has_mail {
+            tokio::spawn(Box::pin(acceptance))
+                .await
+                .map_err(|_| crate::error::ServiceError::unavailable("input_verdict_unresolved"))?
         } else {
-            Ok(Some(claim))
+            acceptance.await
         }
     }
 
@@ -254,6 +282,7 @@ pub struct TurnRider {
     /// The index of its own content block in the prepared input: a refusal
     /// removes that block (and its origin), never one with the same text.
     pub block: usize,
+    pub(crate) mail_position: Option<usize>,
     /// Rechecked at the final harness boundary; refusal drops only this block.
     pub guard: crate::reach::SendGuard,
 }
@@ -348,6 +377,9 @@ pub trait SessionHooks: Send + Sync + 'static {
         Box::pin(std::future::ready(Ok(None)))
     }
 
+    #[doc(hidden)]
+    fn mail_actor_ended(&self, _session: SessionId, _generation: &super::MailActor) {}
+
     /// The harness [`SessionHooks::opened`] was called for could not be
     /// opened (it never became live, so no `session_ended` follows): release
     /// whatever `opened` granted.
@@ -398,6 +430,8 @@ pub trait SessionHooks: Send + Sync + 'static {
     fn cancel_delegate_retry(&self, _session: SessionId, _turn: TurnId) {}
 
     fn session_hidden(&self, _session: SessionId) {}
+
+    fn discard_mail(&self, _session: SessionId) {}
 
     /// A session ended.
     fn session_ended(&self, event: SessionEnd);
