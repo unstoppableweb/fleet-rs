@@ -79,6 +79,9 @@ impl<T: PartialEq> Filter<T> {
 fn worktree_id(id: &str) -> Result<WorktreeId, RemoteError> {
     // The wt_ form is accepted as input only.
     if id.starts_with("wt_") {
+        if id.as_bytes().iter().any(u8::is_ascii_uppercase) {
+            return Err(unavailable());
+        }
         return id.parse().map_err(|_| unavailable());
     }
     let tree = WorktreeId::from_uuid(id.parse().map_err(|_| unavailable())?);

@@ -1125,6 +1125,20 @@ async fn wt_form_input_selects_the_same_uuid() {
 }
 
 #[tokio::test]
+async fn wt_input_accepts_only_lowercase() {
+    let body = FIRST_WT_FORM.strip_prefix("wt_").unwrap();
+    for invalid in [
+        format!("wt_{}", body.to_ascii_uppercase()),
+        FIRST_WT_FORM.replacen('d', "D", 1),
+    ] {
+        error_code(
+            scoped(fixture(), &invalid).await,
+            rpc::codes::CHANNEL_UNAVAILABLE,
+        );
+    }
+}
+
+#[tokio::test]
 async fn unknown_and_other_project_replies_are_identical() {
     let mut data = chats();
     data.trees.pop();
