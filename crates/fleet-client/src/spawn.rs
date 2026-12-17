@@ -642,9 +642,6 @@ async fn check_spawned_server_pid(
         timeout_error,
     )
     .await?;
-    if *other_daemon_holds_lock {
-        return Ok(SpawnedPidCheck::Accept);
-    }
     if daemon_is_locked_until(paths, deadline, timeout_error).await? {
         if exited.is_some() {
             *other_daemon_holds_lock = true;
@@ -1419,6 +1416,20 @@ mod tests {
         );
         assert!(other_holds_lock);
         drop(lock);
+
+        // Once fleetd.lock is released, a cached other_holds_lock flag does not accept a mismatched PID.
+        let err = check_spawned_server_pid(
+            &paths,
+            child_pid.wrapping_add(4),
+            &mut child,
+            &mut exited,
+            &mut other_holds_lock,
+            deadline,
+            &timeout_error,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ClientError::ServerIdentity(_)), "{err:?}");
     }
 
     #[cfg(windows)]

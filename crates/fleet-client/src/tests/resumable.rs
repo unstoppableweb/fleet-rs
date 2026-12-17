@@ -179,13 +179,21 @@ impl FakeDaemon {
     }
 
     fn connector(&self) -> Connector {
-        Connector::new(self.paths.clone(), ConnectOptions::default())
+        let opts = ConnectOptions {
+            session_credential: None,
+            session_homes: Vec::new(),
+            session_homes_unknown: false,
+            ..ConnectOptions::default()
+        };
+        Connector::new(self.paths.clone(), opts)
     }
 
     #[cfg(windows)]
     fn connector_no_detach(&self) -> Connector {
         let opts = ConnectOptions {
+            session_credential: None,
             session_homes: vec![self.paths.home.with_file_name("other-session-home")],
+            session_homes_unknown: false,
             ..ConnectOptions::default()
         };
         Connector::new(self.paths.clone(), opts)
