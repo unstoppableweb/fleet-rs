@@ -3170,6 +3170,16 @@ that harness is gone or at its usage limit and costs no model call.
     The daemon checks the process binding and the credential generation again when the broker admits the call.
     Fleet binds a tool call to the calling process. For a pooled root, Fleet does not bind the call to the session of the credential.
     The request cannot select a caller. Native MCP delivery does not change.
+  - `fleet run mcp` uses the same root and one additive `Read` method,
+    `list_session_mcp_servers`, without caller or server parameters. Only a
+    live, identified Claude session on macOS or Linux with Fleet tools and
+    a dedicated process can list. Both proofs must match the current open.
+    The effective permission floor must be `full_access`. This does not
+    expand the permissions of `run_tool` or Remote Control.
+    The daemon checks the caller, floor, selection and deadline again before
+    the first response byte, including during shutdown drain. A selection or
+    catalog write invalidates pending lists for affected sessions under the
+    selection lock. A list has five seconds or the shorter request deadline.
   - *Daemons started inside a session* (an agent's test daemon in another
     `FLEET_HOME`) keep the credential they inherited. `FLEET_SESSION_HOME` is
     an OS path list: the issuing daemon's root, then every root above it. A
@@ -8573,6 +8583,9 @@ The filter preserves explicit assignments, including a generated route bearer
 with the same name. The daemon can still read the variable. A same-user agent that independently reads
 a `0600` secret file is outside this boundary.
 
+The session MCP list (§10a) reads static readiness only. It does not resolve
+slots, request sign-in, or register a gateway route.
+
 Managed MCP server slots (§10a) use the same `env:`, `file:` and `keychain:`
 references, plus `stored` values held by fleet. The `file:` resolver refuses
 any file that is a vault entry, judged on the descriptor it opened (device and
@@ -9376,6 +9389,13 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     refused with a retryable `capacity_exceeded`. That bound and the tree's
     `max_tree_queue` stay refusal points on purpose: they bound the memory a
     flood of accepted work can hold, which waiting longer cannot.
+
+    After a send of queued mail succeeds, a waiting message arms one timer for
+    that actor life. An active timer takes priority over idle wakes. The timer
+    checks a store snapshot before it claims the next head. The timer treats a
+    success result from the session API as the signal to claim the next head.
+    When the durable write that accepts a report-carrying carrier or worker
+    returns `Unresolved`, no `delivery_unknown` notice is sent for its mail.
   - *Notices* are batched `Limits.notice_quiet` (750 ms) after the latest,
     `notice_cap` (2.5 s) after the first. Idle parent: a turn with
     `Provenance::DelegateNotice{child}`; busy: normally delivered when its turn ends,
@@ -10630,6 +10650,34 @@ so a row saved before a rule existed still loads.
 Commands, arguments and URLs are configuration and are shown; credential
 values never enter the record.
 
+`fleet run mcp` lists at most 64 permitted names from the stored session
+selection, not current project defaults. It starts no server and asks for
+no tool schemas. It returns only `name` and `readiness`, sorted by name.
+`needs_value` means a slot is unset. `configured` does not promise that
+references resolve or the server runs. Native delivery does not change.
+
+The operator can add this rule to `config.toml` before starting fleetd:
+
+```toml
+[[mcp_servers.cli_read]]
+server = "docs"
+revision = 3
+tool = "search"
+```
+
+Each rule names one read-only tool. Use it only for a tool the operator
+permits with every valid argument object. Tool names contain 1 to 128 ASCII
+letters, digits, dots, underscores or hyphens. No wildcards apply. This
+command lists servers only. It cannot invoke a tool. At least one rule must
+match the selected user-defined stdio server and its current revision.
+That revision must also match the one at Claude open. The command path
+must be absolute. No rule means no visible server. Selection, permission
+mode, sign-in, and server hints never grant access by themselves.
+Restart fleetd after rule changes. An edited or recreated server needs a
+matching revision and a new session open. Before a rollback, remove these
+rules. A daemon without `cli_read` support rejects a configuration that
+contains them.
+
 Each environment variable, HTTP header, bearer credential and OAuth client
 secret is a `SecretSlot`: `unset`, a person-managed `ref(SecretRef)` (`env:`,
 `file:` or `keychain:`), or `stored`. A stored slot has no caller-chosen id;
@@ -11292,12 +11340,25 @@ are person-only methods.
 Each change emits `catalog_changed{remote_control}` so clients can read the state again.
 There is no MCP tool for these methods.
 
-**Served channels and limits.** The host answers protocol version 1022 (O21).
-It advertises `controllerProfiles`, `pairingProof`, `hostedDelegation` and `pairRevoke`.
+**Served channels and limits.** The host answers protocol version 29, the web
+controller floor for UUID worktree identities. Raise this number only when the
+matching feature is served. A browser or hosted controller at a different
+version is served when the host has the features that its kind needs and the
+controller's minimum version is at or below both its own version and the host's.
+The host advertises `controllerProfiles`, `pairingProof`, `hostedDelegation` and `pairRevoke`.
 It serves `session.hello`, pairing and `pair.revoke`.
 The `remote-control:install-id` channel returns `{installId}`.
 Tier 0 serves `desktop:session-snapshot`, snapshot invalidation and the stale push.
-The snapshot lists projects and worktrees. Each worktree row has `setupPhase`:
+The snapshot lists projects and worktrees. The only worktree ID on output is
+the stored lowercase UUID: `localId` on the worktree and `worktreeLocalId` on
+its chat summaries. The slug is `displayName`; `label` is separate. The
+`worktreeLocalId` filter accepts UUIDs only in canonical lowercase form. It
+refuses uppercase spellings. It also accepts Fleet's
+`wt_` form as input. It never resolves a name. An unknown ID and an ID in
+another project give the same empty worktree and summary lists. A malformed
+ID gets `remote_channel_unavailable`.
+
+Each worktree row has `setupPhase`:
 `git-pending` while fleet creates the checkout, `running-teardown` while it
 removes it, and `idle` in every other state (Canopy's `PortalWorktreeSetupPhase`).
 The host reads fleet through `fleet-client` with a per-run proof in `Auth.remote`.

@@ -18,7 +18,8 @@
   ],
   "worktrees": [
     {
-      "localId": "wt_00000000000000000000000000",
+      "localId": "0192d3e4-5f67-7000-8000-000000000001",
+      "displayName": "task-test",
       "workspaceLocalId": "prj_00000000000000000000000000",
       "branch": "main",
       "trackedBaseBranch": "main",

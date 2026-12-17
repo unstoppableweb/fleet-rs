@@ -80,7 +80,7 @@ Expect eleven `Canopy real-host interop PASS ...` lines and a passing Rust test:
 2. Wrong link proof is declined, with no daemon pin or pending code request.
 3. Canopy's `parsePairingFragment` accepts Fleet's `#device=…&secret=…` link;
    `pairWithHost` builds its proof and pins the browser.
-4. Browser `session.hello` returns 1022, passes Canopy's
+4. Browser `session.hello` returns 29, passes Canopy's
    `assertHostSupportsController` with pairing proof required, and its
    `createIpcCanopyClient` reads/decodes the real empty Tier 0 snapshot.
 5. Hosted root `pairWithHost` waits for the person's code decision. Rust
@@ -90,7 +90,7 @@ Expect eleven `Canopy real-host interop PASS ...` lines and a passing Rust test:
    own web schema and compared with the daemon's value. Its snapshot request
    is refused with `remote_channel_unavailable`.
 7. Canopy's `signHostedDelegation` signs an ephemeral hosted identity, as the
-   web hosted runtime does. That session's hello is 1022 and passes Canopy's
+   web hosted runtime does. That session's hello is 29 and passes Canopy's
    hosted-delegation feature check. `createIpcCanopyClient.query` decodes both
    snapshot calls: `{}` and `{ includeChatSummaries: true }`.
 8. A malformed hosted delegation is refused at hello1.

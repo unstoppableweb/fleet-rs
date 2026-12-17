@@ -998,6 +998,10 @@ fn error_failure(code: control::ErrorCode) -> Failure {
 fn close_failure(frame: Option<&CloseFrame>) -> Failure {
     let code = frame.map_or(0, |frame| u16::from(frame.code));
     match code {
+        1001 => Failure {
+            reason: DisconnectReason::RelayShuttingDown,
+            retry: RetryMode::Retry,
+        },
         4401 => Failure {
             reason: DisconnectReason::Unauthorized,
             retry: RetryMode::Retry,
@@ -1478,12 +1482,20 @@ mod tests {
         assert_eq!(failure.reason, DisconnectReason::Replaced);
         assert_eq!(failure.retry, RetryMode::Contested);
 
-        for code in [4401, 4400, 4408] {
+        for (code, reason) in [
+            (1001, DisconnectReason::RelayShuttingDown),
+            (4401, DisconnectReason::Unauthorized),
+            (4400, DisconnectReason::Protocol),
+            (4408, DisconnectReason::ReadyTimeout),
+            (1000, DisconnectReason::Network),
+        ] {
             let close = CloseFrame {
                 code: code.into(),
                 reason: "test".into(),
             };
-            assert_eq!(close_failure(Some(&close)).retry, RetryMode::Retry);
+            let failure = close_failure(Some(&close));
+            assert_eq!(failure.reason, reason, "close code {code}");
+            assert_eq!(failure.retry, RetryMode::Retry, "close code {code}");
         }
     }
 

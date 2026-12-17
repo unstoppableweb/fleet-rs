@@ -64,6 +64,8 @@ mod handshake;
 mod idle;
 #[cfg(any(unix, windows))]
 mod peer;
+#[cfg(unix)]
+pub(crate) use peer::ListPeer;
 #[cfg(any(unix, windows))]
 mod sub;
 #[cfg(windows)]

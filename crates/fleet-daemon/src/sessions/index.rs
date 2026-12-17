@@ -422,6 +422,15 @@ impl Live {
         self.process_bindings.identities()
     }
 
+    pub(super) fn dedicated_root(&self, root: crate::ctx::ProcessIdentity) -> bool {
+        let state = self.process_bindings.state.lock();
+        state.active
+            && !state.pooled
+            && !state.unresolved
+            && state.identities.len() == 1
+            && state.identities.contains_key(&root)
+    }
+
     pub(super) fn bound_harness_process(&self, pid: u32) -> Option<crate::ctx::ProcessIdentity> {
         let bindings = self.process_bindings.state.lock();
         let mut matching = bindings
@@ -622,7 +631,7 @@ impl std::fmt::Debug for Live {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct Generation(Arc<()>);
+pub(crate) struct Generation(pub(super) Arc<Notify>);
 
 impl PartialEq for Generation {
     fn eq(&self, other: &Self) -> bool {
@@ -768,7 +777,7 @@ impl Index {
         match self.map.write().entry(id) {
             Entry::Occupied(e) => Err(e.get().clone()),
             Entry::Vacant(e) => {
-                let generation = Generation(Arc::new(()));
+                let generation = Generation(Arc::new(Notify::new()));
                 e.insert(Slot::Opening(generation.clone()));
                 self.claims.lock().entry(id).or_default().0 += 1;
                 Ok(generation)
@@ -820,6 +829,7 @@ impl Index {
         }
         map.remove(&live.id);
         drop(map);
+        live.generation.0.notify_waiters();
         self.slot_changed.notify_waiters();
     }
 

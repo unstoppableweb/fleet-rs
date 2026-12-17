@@ -282,7 +282,7 @@ pub fn classify_secret(text: &str) -> SecretInput {
         };
     }
     if let Some(path) = text.strip_prefix("file:") {
-        let valid = (path.starts_with('/') || path.starts_with("~/")) && !path.contains('\0');
+        let valid = fleet_core::file_uri::is_host_secret_file_path(path);
         return if valid {
             SecretInput::Reference(SecretRef(text.into()))
         } else {
@@ -889,13 +889,24 @@ mod tests {
     fn references_are_checked_like_the_daemon_checks_them() {
         let reference = |t: &str| matches!(classify_secret(t), SecretInput::Reference(_));
         assert!(reference("env:CPA_CLIENT_KEY"));
-        assert!(reference("file:/etc/fleet/key"));
         assert!(reference("file:~/.cpa-key"));
         assert!(reference("keychain:fleet/cpa"));
         let rejected = |t: &str| match classify_secret(t) {
             SecretInput::Rejected(p) => p,
             other => panic!("{t}: {other:?}"),
         };
+        #[cfg(windows)]
+        {
+            assert!(reference(r"file:C:\tokens\cpa-key"));
+            assert!(reference(r"file:~\.cpa-key"));
+            assert_eq!(rejected("file:/etc/fleet/key"), SecretProblem::BadFile);
+            assert_eq!(rejected("file:~/../key"), SecretProblem::BadFile);
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(reference("file:/etc/fleet/key"));
+            assert_eq!(rejected(r"file:C:\tokens\cpa-key"), SecretProblem::BadFile);
+        }
         assert_eq!(rejected("env:"), SecretProblem::BadEnv);
         assert_eq!(rejected("env:1BAD"), SecretProblem::BadEnv);
         assert_eq!(rejected("env:A-B"), SecretProblem::BadEnv);

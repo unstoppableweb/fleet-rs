@@ -865,6 +865,10 @@ pub(crate) struct PluginToggles {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum RunCommand {
+    #[command(
+        about = "List permitted managed stdio servers for this Claude session as JSON. Starts no server."
+    )]
+    Mcp,
     /// Call a read-only Fleet tool.
     Tool {
         /// Fleet tool name.
