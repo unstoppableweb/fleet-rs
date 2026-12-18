@@ -141,9 +141,21 @@ pub(crate) struct LaunchPlan {
     pub(crate) base_ref: Option<CompactString>,
     pub(crate) title: CompactString,
     pub(crate) prompt: String,
+    pub(crate) file_prompt: bool,
     /// The delegate works in another existing worktree, so its autonomy was
     /// lowered to `ask` (reported to the parent).
     pub(crate) permission_lowered: bool,
+}
+
+impl LaunchPlan {
+    pub(super) fn check_prompt_merge(&self) -> Result<(), ToolError> {
+        if self.file_prompt {
+            return Err(ToolError::conflict(
+                "cannot merge a follow-up into a queued file prompt",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// How far a launched spawn got, as told to the waiting tool call.
@@ -1582,7 +1594,10 @@ impl State {
                     || matches!(j, Job::Resume(resume) if resume.retry.is_none()))
         }) {
             let target = match job {
-                Job::Spawn(j) => &mut j.plan.prompt,
+                Job::Spawn(spawn) => {
+                    spawn.plan.check_prompt_merge()?;
+                    &mut spawn.plan.prompt
+                }
                 Job::Resume(j) if j.restart.is_some() => {
                     return Err(ToolError::conflict(
                         "delegate is queued for restart recovery; retry the follow-up once it starts",
@@ -2454,6 +2469,7 @@ mod tests {
                 base_ref: None,
                 title: "t".into(),
                 prompt: prompt.to_owned(),
+                file_prompt: false,
                 permission_lowered: false,
             },
             reply: None,

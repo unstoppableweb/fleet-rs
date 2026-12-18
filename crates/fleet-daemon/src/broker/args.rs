@@ -169,9 +169,17 @@ pub(crate) struct DelegateArgs {
     /// conversation and none of your context, so include everything it needs:
     /// goal, relevant file paths, constraints, and what to report back.
     #[serde(alias = "message")]
-    pub(crate) prompt: String,
+    pub(crate) prompt: Option<String>,
+    /// Absolute path to a nonblank UTF-8 file in your checkout or the system temp folder.
+    /// Without a checkout, use only the temp folder. Fleet passes file text to the
+    /// adapter byte for byte. Do not use links, `..` or protected stores.
+    pub(crate) prompt_file: Option<String>,
+    /// SHA-256 of the file bytes or trimmed inline prompt (64 hex digits, either case).
+    pub(crate) expect_prompt_sha256: Option<String>,
     /// Short label for the task (at most 80 characters), shown in completion
-    /// notices and in the UI. Defaults to the first line of the prompt.
+    /// notices and in the UI. For a missing or blank label, Fleet uses the first
+    /// nonblank line of an inline prompt. For a file, it uses `prompt file ` plus
+    /// the first 12 hex digits of the file hash, never the file text.
     #[serde(default, alias = "task_name", alias = "title", alias = "name")]
     pub(crate) description: Option<String>,
     /// Agent family to run the delegate on: `claude`, `codex`, `acp` or
@@ -479,9 +487,7 @@ mod tests {
     fn null_arguments_are_an_empty_object() {
         let a: DelegatesArgs = parse(serde_json::Value::Null).unwrap();
         assert!(a.under.is_none());
-        let err = parse::<DelegateArgs>(serde_json::Value::Null).unwrap_err();
-        assert_eq!(err.code, "invalid_request");
-        assert!(err.message.contains("prompt"), "{}", err.message);
+        assert!(parse::<DelegateArgs>(serde_json::Value::Null).is_ok());
     }
 
     #[test]
