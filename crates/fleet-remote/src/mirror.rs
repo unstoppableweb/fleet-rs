@@ -252,11 +252,21 @@ impl Mirror {
         let before = request
             .before
             .map(|order| fleet_protocol::transcript_before(order + 1));
-        let limit = TRANSCRIPT_BATCH + u32::from(before.is_some());
-        let mut page = client
-            .transcript_before(id, before, limit)
-            .await
-            .map_err(|_| unavailable())?;
+        let mut limit = TRANSCRIPT_BATCH;
+        let mut page = loop {
+            let count = limit + u32::from(before.is_some());
+            match client.transcript_before(id, before.clone(), count).await {
+                Ok(page) => break page,
+                Err(fleet_client::ClientError::Daemon(error))
+                    if limit > 1
+                        && error.code == fleet_protocol::ErrorCode::Internal
+                        && error.message == "response could not be encoded (too large)" =>
+                {
+                    limit /= 2;
+                }
+                Err(_) => return Err(unavailable()),
+            }
+        };
         if let Some(order) = request.before
             && page.items.pop().and_then(|item| item.order) != Some(order)
         {
@@ -267,17 +277,25 @@ impl Mirror {
             .map_err(|_| unavailable())?
             .ok_or_else(unavailable)?;
         let row = client.get_session(id).await.map_err(|_| unavailable())?;
+        let Some(tree) = row.worktree_id else {
+            return Ok(empty());
+        };
         if row.id != id
             || row.hidden
             || row.parent.is_some()
             || !row
                 .project_id
                 .is_some_and(|project| request.scope.workspace.admits(&project))
-            || !row
-                .worktree_id
-                .is_some_and(|tree| request.scope.worktree.admits(&tree))
-            || !lock(&self.state).view.as_ref().is_some_and(visible)
+            || !request.scope.worktree.admits(&tree)
         {
+            return Ok(empty());
+        }
+        match client.get_worktree_base(tree).await {
+            Ok(base) if base.worktree == tree => {}
+            Err(error) if error.is_not_found() => return Ok(empty()),
+            _ => return Err(unavailable()),
+        }
+        if !lock(&self.state).view.as_ref().is_some_and(visible) {
             return Ok(empty());
         }
         Ok(Arc::new(answer))

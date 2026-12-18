@@ -37,6 +37,7 @@ pub(super) struct Data {
     trees: Vec<WorktreeEntry>,
     sessions: Vec<Session>,
     transcripts: HashMap<SessionId, Vec<Item>>,
+    drop_tree_on_session: bool,
     detail_states: Vec<Session>,
     during_load: Vec<EventBody>,
     /// The user item that started a turn, once the turn is named.
@@ -352,7 +353,21 @@ async fn serve_daemon(
                     RequestBody::ListWorktrees { project, page, .. } => { assert!(subscribed && project.is_none()); assert_eq!(page.limit, 500); ResponseBody::Worktrees(page_of(&data.lock().unwrap().trees, &page)) },
                     RequestBody::ListSessions { filter, page } => { assert!(subscribed && filter.top_level && !filter.include_hidden); assert_eq!(page.limit, 500); ResponseBody::Sessions(page_of(&data.lock().unwrap().sessions, &page)) },
                     RequestBody::GetSession { id } => {
-                        ResponseBody::Session(data.lock().unwrap().sessions.iter().find(|row| row.id == id).unwrap().clone())
+                        let mut data = data.lock().unwrap();
+                        let row = data.sessions.iter().find(|row| row.id == id).unwrap().clone();
+                        if std::mem::take(&mut data.drop_tree_on_session) {
+                            data.trees.retain(|entry| Some(entry.worktree.id) != row.worktree_id);
+                        }
+                        ResponseBody::Session(row)
+                    },
+                    RequestBody::GetWorktreeBase { id } => {
+                        if !data.lock().unwrap().trees.iter().any(|entry| entry.worktree.id == id) {
+                            let error = fleet_protocol::ProtoError::not_found("worktree");
+                            if io.send(ServerMessage::Response(Response::err(request.id, error))).await.is_err() { break; }
+                            continue;
+                        }
+                        let base = fleet_protocol::WorktreeBase { worktree: id, base_branch: None, effective_base: None };
+                        ResponseBody::WorktreeBase(base)
                     },
                     RequestBody::GetTranscript { session, page, before: Some(cursor) } => {
                         let data = data.lock().unwrap();
@@ -1175,7 +1190,12 @@ async fn hosted_transcript_scope_and_wire() {
     assert_eq!(daemon.connects.load(Ordering::SeqCst), 1);
     daemon.data.lock().unwrap().sessions[0].hidden = true;
     let page = ask(&rpc, "ipc.invoke", page_request(1)).await.unwrap();
-    assert_eq!(fleet_relay::codec::write(&page).unwrap(), empty.unwrap());
+    let empty = empty.unwrap();
+    assert_eq!(fleet_relay::codec::write(&page).unwrap(), empty);
+    daemon.data.lock().unwrap().sessions[0].hidden = false;
+    daemon.data.lock().unwrap().drop_tree_on_session = true;
+    let page = ask(&rpc, "ipc.invoke", page_request(1)).await.unwrap();
+    assert_eq!(fleet_relay::codec::write(&page).unwrap(), empty);
     finish(host, root).await;
 }
 
@@ -1264,8 +1284,10 @@ async fn hosted_transcript_bounds_and_exclusive_order() {
             .map(|number| message(number, Role::User, &text))
             .collect(),
     );
-    let frame_text = "x".repeat(256 * 1024);
-    let large = (1..=40).map(|number| message(number, Role::Assistant, &frame_text));
+    let frame_text = "x".repeat(3 * 1024 * 1024);
+    let large = (1..=3)
+        .map(|number| message(number, Role::Assistant, &frame_text))
+        .chain([message(4, Role::Assistant, "short")]);
     data.transcripts.insert(id("ses", 3), large.collect());
     let daemon = Daemon::start(&env, data);
     pair(&env, &root).await;
@@ -1273,7 +1295,7 @@ async fn hosted_transcript_bounds_and_exclusive_order() {
         .await
         .unwrap();
     let (rpc, _) = delegated_control(&env, &root, &child, now_ms() + 60_000).await;
-    for (chat, count) in [(1, 70), (2, 24), (3, 40)] {
+    for (chat, count) in [(1, 70), (2, 24), (3, 4)] {
         let mut args = page_args(chat);
         let mut remaining = count;
         loop {
@@ -1284,7 +1306,7 @@ async fn hosted_transcript_bounds_and_exclusive_order() {
             let page = page.to_json();
             assert_eq!(page["transcriptRevision"], 1);
             let messages = page["messages"].as_array().unwrap();
-            assert!((1..=64).contains(&messages.len()));
+            assert!((1..=8).contains(&messages.len()));
             for row in messages.iter().rev() {
                 assert_eq!(row["id"], json!(id::<ItemId>("item", remaining)));
                 if chat == 2 {

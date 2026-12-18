@@ -11410,10 +11410,12 @@ controller can invoke `chat:get-transcript-page`. Its one argument contains
 The host checks the cursor first. A bad cursor gets the error
 `Reload the chat.` without a code. A new tool call starts at the newest page.
 The chat must pass the snapshot summary scope before and after the read.
-The mirror also checks the current session row on its own connection. An
+The mirror checks the session row and its worktree on its own connection. An
 unknown, hidden, child or out-of-scope chat gets the same empty page.
 
-The host reads at most 64 items plus the cursor item with `get_transcript`.
+The host requests at most 8 items plus the cursor item with `get_transcript`.
+The page is unavailable if the newest eligible item and the cursor item,
+when present, exceed the 8 MiB daemon frame limit together.
 The cursor item must exist and is excluded from the result. The reply has
 `messages` in ascending order, `transcriptRevision: 1` and, if more rows
 remain, `before` equal to the oldest item order consumed. The revision is
