@@ -4334,7 +4334,6 @@ impl Actor {
         if let (Some(claim), Some(mail)) = (&delivery, &mail) {
             claim.set_mail_attempt(mail.clone());
         }
-        let mut mail_echo = None;
         let mut legacy_claim = None;
         let mut committed_input: Option<TurnInput> = None;
         let mut reports_committed = false;
@@ -4700,13 +4699,11 @@ impl Actor {
                     {
                         let submission = uuid::Uuid::now_v7();
                         mail.observe(crate::broker::MailEvidence::Submit(submission));
-                        if mail_echo != Some(echo)
-                            && let Some(owed) = self.echoes_owed.last_mut()
+                        if let Some(owed) = self.echoes_owed.last_mut()
                             && owed.record.echo == echo
                         {
                             owed.mail = Some((mail.clone(), submission));
                         }
-                        mail_echo = Some(echo);
                         mail_submission = Some((mail, submission));
                     }
                     let routed = self.routed_antigravity_generation().map(|generation| {

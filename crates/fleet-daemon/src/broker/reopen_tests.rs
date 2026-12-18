@@ -330,18 +330,44 @@ async fn a_dispatch_refused_before_it_starts_delivers_queued_mail() {
 
 #[tokio::test]
 async fn a_wake_recorded_before_a_dispatch_does_not_resend_at_once_after_an_ambiguous_timeout() {
+    for restart in [None, Some(true), Some(false)] {
+        Box::pin(check_mail_receipt(restart)).await;
+    }
+}
+
+async fn check_mail_receipt(restart: Option<bool>) {
     use fleet_protocol::error::ErrorCode::Timeout;
-    let (rig, root, mut attempts) = gated_mail_rig().await;
+    let (rig, root, mut attempts) = if restart.is_some() {
+        let (rig, attempts) = Box::pin(retry_rig(1)).await;
+        let root = rig.root_with("fake:dispatch_gate=1").await;
+        (rig, root, attempts)
+    } else {
+        gated_mail_rig().await
+    };
     let inner = rig.inner();
+    let sample = || inner.state.lock().mail_submission(root);
     let (taken, send) = inner.gates.mail_taken.arm(root);
     let (exiting, finish) = inner.gates.mail_exiting.arm(root);
     queue_peer_mail(&rig, root, "queued mail");
     inner.after_idle(root);
     mail_step("the head is claimed", taken).await.unwrap();
     inner.after_idle(root);
+    if restart == Some(true) {
+        rig.kernel.sessions.park(root).await.unwrap();
+        Box::pin(rig.resume(root)).await;
+    }
     send.send(()).unwrap();
 
-    let attempt = retry_dispatch(&mut attempts).await;
+    let mut attempt = retry_dispatch(&mut attempts).await;
+    if restart == Some(false) {
+        let echo = attempt.input.echo_id();
+        let refused = Err(HarnessError::AuthorityChanged);
+        attempt.reply.send(refused).unwrap();
+        attempt = retry_dispatch(&mut attempts).await;
+        assert_eq!(attempt.input.echo_id(), echo);
+    }
+    let pending = sample();
+    assert!(pending.is_some());
     assert!(
         matches!(attempt.input.content.as_slice(), [ContentBlock::Text { text }] if text.ends_with("queued mail"))
     );
@@ -349,6 +375,14 @@ async fn a_wake_recorded_before_a_dispatch_does_not_resend_at_once_after_an_ambi
     let timeout = Err(HarnessError::Timeout("dispatch"));
     attempt.reply.send(timeout).unwrap();
     let verdict = mail_step("mail verdict", exiting).await.unwrap();
+    if restart.is_some() {
+        let (id, submission, _) = pending.unwrap();
+        let sent = Some(super::MailVerdict::Sent);
+        assert_eq!(sample(), Some((id, submission, sent)));
+        finish.send(()).unwrap();
+        Box::pin(rig.kernel.shutdown()).await;
+        return;
+    }
     assert_eq!(verdict, Some(Timeout));
 
     let (mut next, _signal) = inner.gates.mail_spawned.arm(root);

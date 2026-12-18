@@ -1987,6 +1987,14 @@ impl State {
 
     // ---- agent mail ----------------------------------------------------------------
 
+    pub(super) fn park_mail(&mut self, to: SessionId) {
+        if let Some(claim) = self.mail_claims.get_mut(&to)
+            && claim.attempt.is_none()
+        {
+            claim.actor = None;
+        }
+    }
+
     pub(super) fn claim_mail(
         &mut self,
         to: SessionId,
@@ -2249,6 +2257,19 @@ mod tests {
     use fleet_core::model::DelegationPhase;
 
     use super::*;
+
+    impl State {
+        pub(in crate::broker) fn mail_submission(
+            &self,
+            session: SessionId,
+        ) -> Option<(Uuid, Uuid, Option<MailVerdict>)> {
+            let claim = self.mail_claims.get(&session)?;
+            let MailPhase::Submitting { attempt, outcome } = claim.phase else {
+                return None;
+            };
+            Some((claim.attempt?, attempt, outcome))
+        }
+    }
 
     fn reservation_issuer() -> ReservationIssuer {
         let directory = tempfile::tempdir().unwrap();
