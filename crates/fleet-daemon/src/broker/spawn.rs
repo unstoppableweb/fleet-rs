@@ -1578,8 +1578,11 @@ impl Inner {
                     }
                     if let Some(expected) = capacity {
                         let row = inner.sessions.get(child).await?;
+                        let digest = inner.sessions.route_digest(row.endpoint).await;
                         if row.harness != expected.harness
                             || row.endpoint != expected.endpoint
+                            || (row.endpoint.is_some() && digest.is_none())
+                            || digest != expected.route_digest
                             || row.native_sign_in != expected.native_sign_in
                             || row.model != expected.model
                             || row.reasoning_effort != expected.effort

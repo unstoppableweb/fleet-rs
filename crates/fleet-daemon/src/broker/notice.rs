@@ -1575,10 +1575,11 @@ impl Inner {
                 if let Some(check) = authority {
                     check().await?;
                 }
-                if !inner.state.lock().mail_claim_is_current(session, token) {
+                let state = inner.state.lock();
+                if !state.mail_claim_is_current(session, token) {
                     return Err(ServiceError::conflict("mail claim expired").not_sent());
                 }
-                Ok(())
+                state.check_followup(session)
             })
         });
         worker.may_send = true;

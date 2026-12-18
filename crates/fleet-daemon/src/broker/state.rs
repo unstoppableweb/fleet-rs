@@ -210,6 +210,7 @@ pub(super) struct CapacitySettings {
     pub(super) harness: HarnessRef,
     pub(super) endpoint: Option<EndpointId>,
     pub(super) native_sign_in: Option<bool>,
+    pub(super) route_digest: Option<u64>,
     pub(super) model: Option<CompactString>,
     pub(super) effort: Option<CompactString>,
     pub(super) speed: fleet_core::SessionSpeed,

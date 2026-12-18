@@ -402,7 +402,7 @@ pub trait SessionHooks: Send + Sync + 'static {
         _model: Option<compact_str::CompactString>,
         _effort: Option<compact_str::CompactString>,
         _speed: fleet_core::SessionSpeed,
-        _native_sign_in: Option<bool>,
+        _route: (Option<bool>, Option<u64>),
     ) {
         self.turn_ended(event);
     }

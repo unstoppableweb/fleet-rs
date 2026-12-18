@@ -742,13 +742,14 @@ impl SessionHooks for Hooks {
         model: Option<compact_str::CompactString>,
         effort: Option<compact_str::CompactString>,
         speed: fleet_core::SessionSpeed,
-        native_sign_in: Option<bool>,
+        (native_sign_in, route_digest): (Option<bool>, Option<u64>),
     ) {
         if let Some(inner) = self.0.upgrade() {
             let settings = state::CapacitySettings {
                 harness,
                 endpoint: event.endpoint,
                 native_sign_in,
+                route_digest,
                 model,
                 effort,
                 speed,

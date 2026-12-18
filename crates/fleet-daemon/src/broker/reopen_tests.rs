@@ -3979,6 +3979,10 @@ async fn chosen_model_peer_wake_retry_rechecks_authority_before_driver_open() {
 
 async fn park_for_handoff(rig: &Rig, recipient: SessionId) {
     rig.kernel.sessions.park(recipient).await.unwrap();
+    queue_handoff(rig, recipient, HarnessKind::Codex).await;
+}
+
+async fn queue_handoff(rig: &Rig, recipient: SessionId, kind: HarnessKind) {
     let queued = rig
         .kernel
         .sessions
@@ -3986,7 +3990,7 @@ async fn park_for_handoff(rig: &Rig, recipient: SessionId) {
             true,
             recipient,
             fleet_protocol::HandoffChange::Queue {
-                harness: HarnessRef::new(HarnessKind::Codex),
+                harness: HarnessRef::new(kind),
                 force: false,
                 covers: None,
             },
@@ -3995,10 +3999,7 @@ async fn park_for_handoff(rig: &Rig, recipient: SessionId) {
         )
         .await
         .unwrap();
-    assert_eq!(
-        queued.handoff.unwrap().pending.unwrap().harness.kind,
-        HarnessKind::Codex
-    );
+    assert_eq!(queued.handoff.unwrap().pending.unwrap().harness.kind, kind);
 }
 
 #[tokio::test]
@@ -17231,6 +17232,34 @@ async fn capacity_retry_keeps_ancestor_sender() {
 }
 
 #[tokio::test]
+async fn capacity_wait_refuses_peer_message_with_pending_handoff() {
+    let (rig, mut attempts) = retry_rig_with_option(1, false).await;
+    let (_, child) = capacity_delegate(&rig, &mut attempts, None, None).await;
+    let full = Some(PermissionMode::FullAccess);
+    let peer = rig
+        .root_with_mode(HarnessKind::Fake, "fake:chunks=1", full)
+        .await;
+    queue_handoff(&rig, child, HarnessKind::Fake).await;
+    let sessions = &rig.kernel.sessions;
+    let queued = sessions.get(child).await.unwrap();
+    assert_eq!(queued.state, SessionState::Idle);
+    let reply = peer_wake(&rig, peer, child, "new mail").await.unwrap();
+    let saved = sessions.get(child).await.unwrap();
+    assert_ne!(saved.state, SessionState::Parked);
+    assert!(!reply.is_error);
+    assert_eq!(mail_queue(&rig, child), ["new mail"]);
+    assert_eq!(saved.harness, queued.harness);
+    assert_eq!(saved.handoff, queued.handoff);
+    advance_retry_step(1, child).await;
+    let retry = retry_dispatch(&mut attempts).await;
+    assert_eq!(mail_queue(&rig, child), ["new mail"]);
+    assert_eq!(retry.session, child);
+    assert_retry_input(&retry);
+    retry.reply.send(Ok(())).unwrap();
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn capacity_retry_leaves_peer_mail_queued() {
     for cold in [false, true] {
         let (rig, mut attempts) = retry_rig_with_option(1, false).await;
@@ -17408,16 +17437,36 @@ async fn capacity_retry_refuses_changed_speed() {
 
 #[tokio::test]
 async fn capacity_retry_refuses_changed_route() {
+    check_capacity_route(RouteChange::Assign).await;
+}
+
+#[tokio::test]
+async fn capacity_retry_refuses_edited_route() {
+    check_capacity_route(RouteChange::Keep).await;
+    check_capacity_route(RouteChange::Edit).await;
+}
+
+enum RouteChange {
+    Assign,
+    Keep,
+    Edit,
+}
+
+async fn check_capacity_route(change: RouteChange) {
     use fleet_core::endpoint::{
         EndpointApi, EndpointAuth, EndpointCompat, EndpointProfile, EndpointVia,
     };
     use std::collections::BTreeMap;
 
+    let unchanged = matches!(change, RouteChange::Keep);
     for fail_open in [false, true] {
+        if unchanged && fail_open {
+            break;
+        }
         let (rig, mut attempts) = retry_rig_with_option(1, false).await;
         *rig.probe.advertise_routing.lock() = true;
         let id = fleet_core::EndpointId::new();
-        let profile = EndpointProfile {
+        let mut profile = EndpointProfile {
             id,
             name: "retry-route".into(),
             api: EndpointApi::OpenAiResponses,
@@ -17428,20 +17477,43 @@ async fn capacity_retry_refuses_changed_route() {
             compat: EndpointCompat::default(),
             via: EndpointVia::Direct,
         };
-        rig.kernel.deps.endpoints.put(profile).await.unwrap();
-        let (_, child) = capacity_delegate(&rig, &mut attempts, None, None).await;
+        let endpoints = &rig.kernel.deps.endpoints;
+        endpoints.put(profile.clone()).await.unwrap();
         let sessions = &rig.kernel.sessions;
-        assert_eq!(sessions.get(child).await.unwrap().endpoint, None);
+        let child = if matches!(change, RouteChange::Assign) {
+            let (_, child) = capacity_delegate(&rig, &mut attempts, None, None).await;
+            assert_eq!(sessions.get(child).await.unwrap().endpoint, None);
+            child
+        } else {
+            let parent = rig.root_with_harness(HarnessKind::Codex, "fake:").await;
+            let child = retry_delegate(&rig, parent, &mut attempts, "work", 0).await;
+            wait_for_retry_settlement(&rig, parent, child).await;
+            sessions.update_endpoint(child, Some(id)).await.unwrap();
+            let message = format!("!wait\n!fail-retry {CAPACITY}");
+            let args = json!({"delegate": child, "message": message});
+            rig.tool(parent, "fleet_delegate_message", args).await;
+            refuse_capacity(&rig, retry_dispatch(&mut attempts).await).await;
+            let record = retry_record(&rig, parent, child).await;
+            assert_eq!(record.status, DelegationStatus::Running);
+            assert_eq!(sessions.get(child).await.unwrap().endpoint, Some(id));
+            child
+        };
         sessions.park(child).await.unwrap();
         let (sending, send) = rig.inner().gates.resume_sending.arm(child);
         let (mut finished, _) = rig.inner().gates.resume_finished.arm(child);
         advance_retry_step(1, child).await;
         tokio::time::timeout(WAIT, sending).await.unwrap().unwrap();
-        let row = sessions
-            .update_endpoint_from(&crate::ctx::Caller::Person, child, Some(id))
-            .await
-            .unwrap();
-        assert_eq!(row.endpoint, Some(id));
+        match change {
+            RouteChange::Assign => {
+                let row = sessions.update_endpoint(child, Some(id)).await.unwrap();
+                assert_eq!(row.endpoint, Some(id));
+            }
+            RouteChange::Edit => {
+                profile.base_url = "http://127.0.0.1:2".into();
+                endpoints.put(profile).await.unwrap();
+            }
+            RouteChange::Keep => {}
+        }
         let probe = fail_open.then_some(child);
         *rig.probe.fail_open.lock() = probe;
         send.send(()).unwrap();
@@ -17453,7 +17525,7 @@ async fn capacity_retry_refuses_changed_route() {
                 true
             }
         };
-        assert!(!dispatched);
+        assert_eq!(dispatched, unchanged);
         assert_eq!(*rig.probe.fail_open.lock(), probe);
         rig.kernel.shutdown().await;
     }

@@ -9981,7 +9981,9 @@ impl Actor {
             };
             if let Some((model, effort, speed)) = capacity {
                 let harness = self.live.row.lock().harness.clone();
-                hooks.capacity_turn_ended(event, harness, model, effort, speed, native_sign_in);
+                let digest = self.env.deps.endpoints.route_digest(endpoint).await;
+                let route = (native_sign_in, digest);
+                hooks.capacity_turn_ended(event, harness, model, effort, speed, route);
             } else {
                 hooks.turn_ended(event);
             }

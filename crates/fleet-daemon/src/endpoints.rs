@@ -1517,6 +1517,14 @@ impl EndpointService {
         Ok(info)
     }
 
+    pub(crate) async fn route_digest(&self, id: Option<EndpointId>) -> Option<u64> {
+        use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+        let profile = self.get_for_use(id?).await.ok()?;
+        let mut hasher = DefaultHasher::new();
+        (profile.api, profile.via, profile.base_url).hash(&mut hasher);
+        Some(hasher.finish())
+    }
+
     pub(crate) async fn inherited_endpoint(
         &self,
         id: EndpointId,

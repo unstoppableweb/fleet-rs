@@ -53,9 +53,9 @@ enum Delivery {
 }
 
 impl State {
-    fn check_followup(&self, child: SessionId) -> ServiceResult<()> {
+    pub(super) fn check_followup(&self, child: SessionId) -> ServiceResult<()> {
         if self.runs.get(&child).is_some_and(|run| !run.admits(None)) {
-            return Err(ServiceError::conflict(super::error::DELEGATE_RETRY_WAIT));
+            return Err(ServiceError::conflict(super::error::DELEGATE_RETRY_WAIT).not_sent());
         }
         Ok(())
     }
@@ -659,7 +659,7 @@ impl Inner {
                     .floor
                     .unwrap_or(PermissionMode::Plan);
                 if theirs.within(mine) {
-                    Ok(())
+                    inner.state.lock().check_followup(to)
                 } else {
                     Err(ServiceError::new(
                         ErrorCode::Unauthorized,
