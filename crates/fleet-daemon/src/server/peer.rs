@@ -176,6 +176,7 @@ const SHARED_SESSION_FILE: &str = "shared-session";
 pub(crate) fn sessions_at_start(
     run_dir: &std::path::Path,
     #[cfg(windows)] run_dir_h: Option<&std::fs::File>,
+    #[cfg(windows)] swept_shared_session: bool,
     #[cfg(unix)] daemon: DaemonSession,
     #[cfg(windows)] startup: WinStartup,
 ) -> std::io::Result<Sessions> {
@@ -185,13 +186,14 @@ pub(crate) fn sessions_at_start(
     }
     #[cfg(windows)]
     {
-        sessions_at_start_with(run_dir, run_dir_h, startup, || {})
+        sessions_at_start_with(run_dir, run_dir_h, swept_shared_session, startup, || {})
     }
 }
 
 fn sessions_at_start_with(
     run_dir: &std::path::Path,
     #[cfg(windows)] run_dir_h: Option<&std::fs::File>,
+    #[cfg(windows)] swept_shared_session: bool,
     #[cfg(unix)] daemon: DaemonSession,
     #[cfg(windows)] startup: WinStartup,
     #[cfg(windows)] before_write: impl FnOnce(),
@@ -271,6 +273,13 @@ fn sessions_at_start_with(
             shared_before_started.push((sid, started));
             kept.push(line.to_owned());
         }
+    }
+    #[cfg(windows)]
+    if swept_shared_session {
+        if !kept.iter().any(|line| line == "unknown leader") {
+            kept.push("unknown leader".to_owned());
+        }
+        damaged = true;
     }
     if damaged {
         tracing::error!(
@@ -1182,7 +1191,7 @@ mod win_tests {
         let wk = || Some((ost, vec![(me, me_st)]));
         let ls = |p| (p == cpid).then_some(cst);
         let st_run = resolve_windows_startup(other, false, false, Some(&[other, me, cpid]), wk, ls);
-        let persisted = sessions_at_start(&run_dir, Some(&run_h), st_run).unwrap();
+        let persisted = sessions_at_start(&run_dir, Some(&run_h), false, st_run).unwrap();
         assert_eq!(persisted.shared_console_members, [(me, me_st), (cpid, cst)]);
         let rec = std::fs::read_to_string(run_dir.join(super::SHARED_SESSION_FILE)).unwrap();
         assert!(rec.contains(&format!("{me} {me_st}")) && rec.contains(&format!("{cpid} {cst}")));
@@ -1264,7 +1273,7 @@ mod win_tests {
             classify_windows_blocking(Some(me), Some(my_h.as_handle()), other, false, s)
         };
         let check = || {
-            let s = sessions_at_start(&run_dir, Some(&run_h), mk_st()).unwrap();
+            let s = sessions_at_start(&run_dir, Some(&run_h), false, mk_st()).unwrap();
             assert!(s.shared_unknown && cls(&s) == PeerClass::Uncertain);
             assert!(rec.symlink_metadata().is_ok());
         };
@@ -1279,7 +1288,7 @@ mod win_tests {
         };
         // Valid empty private record is removed and leaves shared_unknown false.
         let _ = wr_priv(dead);
-        let ok_s = sessions_at_start(&run_dir, Some(&run_h), mk_st()).unwrap();
+        let ok_s = sessions_at_start(&run_dir, Some(&run_h), false, mk_st()).unwrap();
         assert!(!ok_s.shared_unknown && cls(&ok_s) == PeerClass::Outside && !rec.exists());
         // Private hard-link fails the link-count check and is kept.
         let _ = wr_priv(dead);
@@ -1311,7 +1320,7 @@ mod win_tests {
         let ld = format!("{me} {me_st}\n4294967289 1\n");
         for (init, rep) in [(&dead[..], &b"sw-e\n"[..]), (ld.as_bytes(), b"sw-n\n")] {
             let _ = wr_priv(init);
-            let s = super::sessions_at_start_with(&run_dir, Some(&run_h), mk_st(), || {
+            let s = super::sessions_at_start_with(&run_dir, Some(&run_h), false, mk_st(), || {
                 std::fs::remove_file(&rec).unwrap();
                 let _ = wr_priv(rep);
             })
@@ -1321,7 +1330,7 @@ mod win_tests {
             let _ = std::fs::remove_file(&rec);
         }
         let sh = WinStartup(DaemonSession::Shares(other), 1, vec![(me, me_st)], false);
-        let cr = super::sessions_at_start_with(&run_dir, Some(&run_h), sh, || {
+        let cr = super::sessions_at_start_with(&run_dir, Some(&run_h), false, sh, || {
             let _ = wr_priv(b"cc\n");
         });
         assert!(cr.is_err() && std::fs::read(&rec).unwrap() == b"cc\n");

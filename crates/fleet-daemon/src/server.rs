@@ -919,11 +919,12 @@ impl Server {
             pid = info.pid,
             "fleetd listening"
         );
-        #[cfg_attr(unix, expect(unused_mut, reason = "Windows sets shared_unknown below"))]
-        let mut sessions = peer::sessions_at_start(
+        let sessions = peer::sessions_at_start(
             &paths.run_dir,
             #[cfg(windows)]
             Some(files.lock.run_dir()),
+            #[cfg(windows)]
+            files.lock.swept_shared_session,
             peer::daemon_session(std::process::id()),
         )
         .map_err(|source| ServerError::Io {
@@ -931,10 +932,6 @@ impl Server {
             path: paths.run_dir.clone(),
             source,
         })?;
-        #[cfg(windows)]
-        if files.lock.swept_shared_session {
-            sessions.shared_unknown = true;
-        }
         Ok((listener, files, token, sessions))
     }
 
@@ -1203,19 +1200,24 @@ mod win_tests {
             .run_dir
             .join(".fleet-move-old-shared-session-0123456789abcdef");
         std::fs::write(&old, b"4294967289 1\n").unwrap();
-        let lock = InstanceLock::acquire(&paths).await.unwrap();
         let info = fleet_protocol::DaemonInfo {
             pid: std::process::id(),
             version: "t".into(),
             started_at: fleet_core::Timestamp::now(),
             build: None,
         };
-        let (_l, _f, _t, mut s) = Server::publish_ipc(&paths, &info, None, lock).unwrap();
         let (me, other) = (std::process::id(), u32::MAX - 7);
-        s.daemon = peer::DaemonSession::Leads(other);
         let (_, h) = win_pipe::verify_peer_and_job(me, None).unwrap();
-        let cls = peer::classify_windows_blocking(Some(me), Some(h.as_handle()), other, false, &s);
-        assert!(!old.exists() && s.shared_unknown && cls == peer::PeerClass::Uncertain);
+        for _ in 0..2 {
+            let lock = InstanceLock::acquire(&paths).await.unwrap();
+            let (_l, _f, _t, mut s) = Server::publish_ipc(&paths, &info, None, lock).unwrap();
+            (s.daemon, s.shared_before_started) = (peer::DaemonSession::Leads(other), vec![]);
+            let cls =
+                peer::classify_windows_blocking(Some(me), Some(h.as_handle()), other, false, &s);
+            let rec = std::fs::read_to_string(paths.run_dir.join("shared-session")).unwrap();
+            assert!(!old.exists() && s.shared_unknown && cls == peer::PeerClass::Uncertain);
+            assert!(rec.lines().any(|line| line == "unknown leader"));
+        }
     }
 
     #[tokio::test]
