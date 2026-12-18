@@ -3007,10 +3007,13 @@ that harness is gone or at its usage limit and costs no model call.
 ## 4. Wire protocol (`fleet-protocol`)
 
 - Transport: Unix domain socket `$FLEET_HOME/run/fleetd.sock` (0700 dir);
-  Windows named pipe `\\.\pipe\fleetd-<16-hex>` with an owner-only protected
-  DACL and mutual `TokenUser` SID checks on accept and connect (plus
-  `discovery.pid` server-PID verification on discovered connects, matching
-  Unix same-user trust parity; transport trait; in-memory pair for tests).
+  Windows named pipe `\\.\pipe\fleetd-<32-hex>` (random 128-bit per-home name
+  stored in owner-only `$FLEET_HOME/run/pipe-name` and published in
+  `daemon.json`; startup refuses when a stored pipe name is already held) with
+  an owner-only protected DACL and mutual `TokenUser` SID checks on accept and
+  connect (plus a `discovery.pid` check on discovered
+  connects, matching Unix same-user trust parity; transport trait; in-memory
+  pair for tests).
 - Discovery: `$FLEET_HOME/run/daemon.json` `{pid, started_at, protocol:
   {min,max}, build, socket, mcp_http?}`; auth token in `$FLEET_HOME/run/token`
   (0600 on Unix; owner-only protected DACL on Windows for the run dir and

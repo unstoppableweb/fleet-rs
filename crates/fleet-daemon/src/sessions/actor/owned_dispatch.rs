@@ -331,7 +331,10 @@ impl Actor {
         input: &TurnInput,
         conditions: InputConditions,
         dispatch: &Dispatch,
-        retry_cancel: Option<tokio_util::sync::CancellationToken>,
+        (retry_cancel, mail): (
+            Option<tokio_util::sync::CancellationToken>,
+            Option<&crate::broker::MailAttempt>,
+        ),
     ) -> Result<(), StartFailed> {
         #[cfg(test)]
         self.env.before_owned_input_commit.pause(self.id).await;
@@ -349,23 +352,35 @@ impl Actor {
             input: input.clone(),
             reports: Vec::new(),
         };
-        match cutover::commit_owned_input_until_shutdown(
+        let operation = Uuid::now_v7();
+        let writer_mail = mail.cloned();
+        let verdict = cutover::commit_owned_input_with_fence(
             self.env.store(),
-            Uuid::now_v7(),
+            operation,
             acceptance,
             owner.key,
             conditions,
-            move || {
+            move |fence| {
                 !shutdown.is_cancelled()
                     && cancel.as_ref().is_none_or(|token| !token.is_cancelled())
                     && retry_cancel
                         .as_ref()
                         .is_none_or(|token| !token.is_cancelled())
+                    && match &writer_mail {
+                        Some(mail) => mail.writer_admitted(operation, fence),
+                        None => fence.claim(),
+                    }
             },
             self.env.deps.shutdown.cancelled(),
         )
-        .await
-        {
+        .await;
+        if let Some(mail) = mail {
+            mail.observe(crate::broker::MailEvidence::WriterResult(
+                operation,
+                verdict.clone(),
+            ));
+        }
+        match verdict {
             cutover::InputCommit::Committed => Ok(()),
             cutover::InputCommit::Refused(reason) => {
                 Err(ServiceError::conflict(reason).not_sent().into())

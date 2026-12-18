@@ -1997,7 +1997,7 @@ mod windows_conn_tests {
     use super::{HandshakeError, win_verify, windows_peer_reject_message};
     use crate::server::win_pipe::{
         PeerReject, WinPipeListener, capture_peer_process, duplicate_pipe_handle,
-        pipe_path_for_home, verify_captured_peer_binding,
+        generate_pipe_path, verify_captured_peer_binding,
     };
     use crate::server::writer::write_message;
 
@@ -2010,9 +2010,9 @@ mod windows_conn_tests {
         unsafe extern "system" {
             fn ImpersonateAnonymousToken(thread: HANDLE) -> i32;
         }
-        let (dir, mut opts) = (tempfile::tempdir().unwrap(), std::fs::OpenOptions::new());
+        let mut opts = std::fs::OpenOptions::new();
         opts.read(true).write(true).security_qos_flags(0x0015_0000);
-        let pipe = pipe_path_for_home(dir.path());
+        let pipe = generate_pipe_path();
         let mut lis = WinPipeListener::bind(pipe.clone()).unwrap();
         let mut cli = opts.open(&pipe).unwrap();
         let ((t1, r1), (t2, r2), (t3, r3)) = (channel(), channel(), channel());
@@ -2070,8 +2070,7 @@ mod windows_conn_tests {
                 Poll::Ready(Ok(()))
             }
         }
-        let dir = tempfile::tempdir().unwrap();
-        let pipe = pipe_path_for_home(dir.path());
+        let pipe = generate_pipe_path();
         let mut lis = WinPipeListener::bind(pipe.clone()).unwrap();
         let mut cli = ClientOptions::new().open(&pipe).unwrap();
         cli.write_all(&[0, 0, 0, 2, b'{', b'}']).await.unwrap();
@@ -2120,8 +2119,7 @@ mod windows_conn_tests {
 
     #[tokio::test]
     async fn windows_version_mismatch_goodbye_reaches_client() {
-        let (dir, cod) = (tempfile::tempdir().unwrap(), Codec::MessagePack);
-        let pipe = pipe_path_for_home(dir.path());
+        let (cod, pipe) = (Codec::MessagePack, generate_pipe_path());
         let mut lis = WinPipeListener::bind(pipe.clone()).unwrap();
         let cp = ClientOptions::new().open(&pipe).unwrap();
         let mut cli = Framed::new(cp, ClientCodec::new(cod));
@@ -2155,8 +2153,7 @@ mod windows_conn_tests {
     async fn timeout_disconnects_pipe_and_holds_conn_guard_until_verifier_exits() {
         use PeerReject::Io;
         use tokio::sync::oneshot::channel;
-        let dir = tempfile::tempdir().unwrap();
-        let pipe = pipe_path_for_home(dir.path());
+        let pipe = generate_pipe_path();
         let mut lis = WinPipeListener::bind(pipe.clone()).unwrap();
         let mut cli = ClientOptions::new().open(&pipe).unwrap();
         cli.write_all(b"x").await.unwrap();
@@ -2188,8 +2185,7 @@ mod windows_conn_tests {
 
     #[tokio::test]
     async fn pre_buffered_hello_binding_and_subsequent_frame_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        let pipe = pipe_path_for_home(dir.path());
+        let pipe = generate_pipe_path();
         let mut listener = WinPipeListener::bind(pipe.clone()).unwrap();
 
         let srv = tokio::spawn(async move {

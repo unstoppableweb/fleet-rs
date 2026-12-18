@@ -175,6 +175,7 @@ const SHARED_SESSION_FILE: &str = "shared-session";
 /// that qualifies as Outside becomes Uncertain.
 pub(crate) fn sessions_at_start(
     run_dir: &std::path::Path,
+    #[cfg(windows)] run_dir_h: Option<&std::fs::File>,
     #[cfg(unix)] daemon: DaemonSession,
     #[cfg(windows)] startup: WinStartup,
 ) -> std::io::Result<Sessions> {
@@ -283,9 +284,20 @@ pub(crate) fn sessions_at_start(
                 kept.push(format!("{pid} {started}"));
             }
         }
-        write_atomically(target, &kept).map_err(|e| unrecordable(target, &e.to_string()))?;
+        write_atomically(
+            target,
+            #[cfg(windows)]
+            run_dir_h,
+            &kept,
+        )
+        .map_err(|e| unrecordable(target, &e.to_string()))?;
     } else if text.is_some()
-        && let Err(error) = write_atomically(&path, &kept)
+        && let Err(error) = write_atomically(
+            &path,
+            #[cfg(windows)]
+            run_dir_h,
+            &kept,
+        )
     {
         // Only pruning failed: every live entry is still in the old record.
         tracing::warn!(%error, path = %path.display(), "cannot rewrite the shared-session record");
@@ -326,7 +338,11 @@ fn shared_record_stays(
 
 /// Replaces `path` with `lines` (temporary file and rename, so a crash never
 /// leaves a torn record); removes it when there are none.
-fn write_atomically(path: &std::path::Path, lines: &[String]) -> std::io::Result<()> {
+fn write_atomically(
+    path: &std::path::Path,
+    #[cfg(windows)] run_dir_h: Option<&std::fs::File>,
+    lines: &[String],
+) -> std::io::Result<()> {
     if lines.is_empty() {
         return match std::fs::remove_file(path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
@@ -343,7 +359,12 @@ fn write_atomically(path: &std::path::Path, lines: &[String]) -> std::io::Result
     }
     #[cfg(windows)]
     {
-        super::files::write_atomic(path, text.as_bytes(), 0o600).map_err(std::io::Error::other)
+        let sf = SHARED_SESSION_FILE.as_ref();
+        match run_dir_h {
+            Some(d) => super::files::write_atomic_in_dir(d, path, sf, text.as_bytes()),
+            None => super::files::write_atomic(path, text.as_bytes(), 0o600),
+        }
+        .map_err(std::io::Error::other)
     }
 }
 
@@ -1092,7 +1113,7 @@ mod win_tests {
         let wk = || Some((ost, vec![(me, me_st)]));
         let ls = |p| (p == cpid).then_some(cst);
         let st_run = resolve_windows_startup(other, false, false, Some(&[other, me, cpid]), wk, ls);
-        let persisted = sessions_at_start(&run_dir, st_run).unwrap();
+        let persisted = sessions_at_start(&run_dir, None, st_run).unwrap();
         assert_eq!(persisted.shared_console_members, [(me, me_st), (cpid, cst)]);
         let rec = std::fs::read_to_string(run_dir.join(super::SHARED_SESSION_FILE)).unwrap();
         assert!(rec.contains(&format!("{me} {me_st}")) && rec.contains(&format!("{cpid} {cst}")));

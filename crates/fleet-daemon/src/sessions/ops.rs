@@ -71,6 +71,7 @@ pub(super) struct FirstTurnSpec {
     pub(super) usage_stop: Option<UsageStopGuard>,
     pub(super) riders: Vec<super::TurnRider>,
     pub(super) delivery: Option<super::hooks::PendingTurnClaim>,
+    pub(super) mail: Option<crate::broker::MailClaimHandle>,
     /// A scheduled send (see [`TurnPlan::scheduled`]).
     pub(super) scheduled: bool,
     retry_busy: bool,
@@ -103,6 +104,7 @@ impl From<FirstTurn> for FirstTurnSpec {
             usage_stop: turn.usage_stop,
             riders: turn.riders,
             delivery: turn.delivery,
+            mail: turn.mail,
             scheduled: turn.scheduled,
             retry_busy: turn.retry_busy,
             interactive_person: turn.interactive_person,
@@ -360,6 +362,7 @@ pub(super) struct TurnPlan {
     /// Independently guarded blocks already merged into the input.
     pub(super) riders: Vec<super::TurnRider>,
     pub(super) delivery: Option<super::hooks::PendingTurnClaim>,
+    pub(super) mail: Option<crate::broker::MailClaimHandle>,
     /// The interruption generation a restart continuation continues (it
     /// folds held reports in while keeping `System` provenance).
     pub(super) restart_continuation: Option<Timestamp>,
@@ -488,6 +491,7 @@ impl Env {
                                         dispatch_fence: plan.dispatch_fence.clone(),
                                         riders: plan.riders.clone(),
                                         delivery: plan.delivery.clone(),
+                                        mail: plan.mail.clone(),
                                         cancel: request.caller.clone(),
                                         reply,
                                     }))
@@ -1113,6 +1117,7 @@ impl Env {
             choice_authority: None,
             usage_stop: plan.usage_stop,
             riders: plan.riders,
+            mail: plan.mail,
             delivery: plan.delivery.or_else(|| {
                 prepared
                     .claim
@@ -1718,6 +1723,7 @@ impl Env {
                 usage_stop: f.usage_stop,
                 riders: f.riders,
                 delivery: f.delivery,
+                mail: f.mail,
                 announce_failure: f.announce_failure,
                 confirm_startup_effort: f.confirm_startup_effort,
                 scheduled: f.scheduled,

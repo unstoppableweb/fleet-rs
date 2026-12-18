@@ -289,7 +289,15 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   `fleet` wires the foreground launcher with scoped Ctrl+C handling and `u8`
   exit-code forwarding—codes `0`–`255` pass through and other non-zero exit
   codes map to `1`—while full `fleetd.exe` startup remains blocked until
-  Windows attachment-root and file-vault support land).
+  Windows attachment-root and file-vault support land). On Windows, IPC checks
+  match client and `fleetd` `TokenUser` SIDs under the same user account;
+  mixed-elevation setups are not guaranteed to work. On Windows, `fleetd`
+  stores a random 128-bit named pipe path (`\\.\pipe\fleetd-<32-hex>`) in
+  owner-only `$FLEET_HOME/run/pipe-name` and publishes it in `run/daemon.json`;
+  startup fails when a stored pipe name is already held. On Windows, an empty
+  user-owned `$FLEET_HOME` directory with no untrusted write or permission ACEs
+  is tightened to an owner-only protected DACL. A non-empty directory
+  granting foreign access is refused.
   An unknown shared-session state makes every otherwise-outside caller
   unverified. Status gives the file paths. **If you are an agent:**
   report this state to the person and never stop fleetd or change
@@ -308,7 +316,10 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   returns an error and releases the starting lock for a retry. The default
   readiness budget is five minutes; a timeout fails
   with "fleetd did not become ready" and leaves the daemon working. Another
-  attempt waits for it without relaunching. `$FLEET_SPAWN_TIMEOUT` (whole seconds,
+  attempt waits for it without relaunching. During startup wait loops, a
+  token-based `Unauthorized` rejection retries once before failing, and a
+  session-credential-only `Unauthorized` rejection fails immediately without
+  retrying. `$FLEET_SPAWN_TIMEOUT` (whole seconds,
   1–86400) overrides the budget. `run/starting.json` is advisory startup progress,
   valid only while `run/fleetd.lock` is held. Only regular, non-symlink
   markers up to 4 KiB are read without blocking; special files, unreadable or

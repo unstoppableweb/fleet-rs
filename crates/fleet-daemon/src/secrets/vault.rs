@@ -126,12 +126,25 @@ impl FileVault {
         guard: &crate::server::VaultSweepGuard,
     ) -> Result<(), SecretError> {
         let vault_abs = std::path::absolute(&self.dir).map_err(|_| unavailable())?;
-        let expected =
-            std::path::absolute(guard.home_dir().join("secrets")).map_err(|_| unavailable())?;
-        if !fleet_core::win_fs::path_eq_ci(&vault_abs, &expected) {
+        let (parent, leaf) = fleet_core::win_fs::open_parent_and_leaf_no_follow(&vault_abs)
+            .map_err(|_| unavailable())?;
+        if !leaf
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("secrets"))
+        {
             return Err(unavailable());
         }
-        self.remove_temporaries()
+        let parent_id = fleet_core::win_fs::file_identity(parent.dir())
+            .and_then(|id| id.stable_id())
+            .map_err(|_| unavailable())?;
+        if parent_id != guard.home_id() {
+            return Err(unavailable());
+        }
+        let _exclusive = LOCK.write();
+        let dir = crate::win_fs::open_existing_private_child_dir(parent.dir(), &leaf)
+            .map_err(|_| unavailable())?;
+        drop(parent);
+        Self::remove_temporaries_in(&dir)
     }
 
     /// Removes the `.tmp-*` files a crash left between a write and its rename.
@@ -206,12 +219,11 @@ impl FileVault {
     }
 
     #[cfg(windows)]
-    fn remove_temporaries(&self) -> Result<(), SecretError> {
+    fn remove_temporaries_in(dir: &File) -> Result<(), SecretError> {
         use fleet_core::win_fs::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
-        let (_exclusive, dir) = (LOCK.write(), self.directory()?);
-        crate::win_fs::sweep_private_staging_leftovers_in(&dir).map_err(|_| unavailable())?;
+        crate::win_fs::sweep_private_staging_leftovers_in(dir).map_err(|_| unavailable())?;
         for (name, attrs) in
-            crate::win_fs::enumerate_dir_children(&dir).map_err(|_| unavailable())?
+            crate::win_fs::enumerate_dir_children(dir).map_err(|_| unavailable())?
         {
             if !has_tmp_prefix(&name) {
                 continue;
@@ -219,7 +231,7 @@ impl FileVault {
             if (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 {
                 return Err(unavailable());
             }
-            unlink_win_child(&dir, &name, true)?;
+            unlink_win_child(dir, &name, true)?;
         }
         Ok(())
     }
@@ -765,7 +777,26 @@ mod tests {
 
         // An `InstanceLock` for the matching data root sweeps leftovers and leaves live entries intact.
         let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
-        v2.sweep_startup_leftovers(&lock).unwrap();
+        // A guard carrying a mismatched home `StableFileId` is refused for the exact same path spelling.
+        let bad_guard = lock.vault_sweep_guard();
+        let (vol, fid) = bad_guard.home_id();
+        let flipped_guard = bad_guard.with_home_id((vol, fid ^ 1));
+        assert!(v2.sweep_with_guard(&flipped_guard).is_err());
+        assert!(tmp.exists() && stg.exists() && mv.exists());
+        drop((flipped_guard, bad_guard));
+
+        // A vault under the same locked home whose leaf is not `secrets` is refused.
+        let alt_vault_dir = paths.home.join("alt-vault");
+        let alt_vault = FileVault::open(&alt_vault_dir).unwrap();
+        let alt_tmp = alt_vault_dir.join(".tmp-alt");
+        std::fs::write(&alt_tmp, b"keep-alt").unwrap();
+        assert!(alt_vault.sweep_startup_leftovers(&lock).is_err());
+        assert!(alt_tmp.exists());
+
+        // Matching home handle identity via a verbatim path alias succeeds.
+        let verb_secrets = PathBuf::from(format!(r"\\?\{}", paths.secrets.display()));
+        let v_alias = FileVault::open(&verb_secrets).unwrap();
+        v_alias.sweep_startup_leftovers(&lock).unwrap();
         assert!(!tmp.exists() && !stg.exists() && !mv.exists());
         assert_eq!(v2.get("keep").unwrap().unwrap().expose(), "secret-val");
 

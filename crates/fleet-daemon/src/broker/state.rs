@@ -33,6 +33,7 @@ use fleet_core::model::{Delegation, DelegationStatus, DelegationWait, HarnessRef
 use fleet_core::{EndpointId, ProjectId, ReservationId, SessionId, Timestamp, TurnId, WorktreeId};
 use fleet_harness::LaunchCancellation;
 use fleet_store::broker_delivery::GenerationId;
+use fleet_store::broker_delivery::cutover::InputCommit;
 use fleet_store::slot_reservation::{ReservationIssuer, SlotReservation, SlotReservationProof};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -1104,6 +1105,36 @@ struct MailClaim {
     token: Life,
     count: usize,
     idle_pending: bool,
+    actor: Option<crate::sessions::MailActor>,
+    attempt: Option<Uuid>,
+    phase: MailPhase,
+}
+
+enum MailPhase {
+    Held,
+    WriterAdmitted(Uuid),
+    InputCommitted,
+    Submitting {
+        attempt: Uuid,
+        outcome: Option<MailVerdict>,
+    },
+}
+
+/// The verdict records the adapter result for one submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MailVerdict {
+    Sent,
+    Refused,
+    Unknown,
+}
+
+pub(crate) enum MailEvidence {
+    Bind,
+    WriterAdmitted(Uuid),
+    WriterResult(Uuid, InputCommit),
+    Submit(Uuid),
+    Adapter(Uuid, MailVerdict),
+    Receipt(Uuid, Option<fleet_core::ItemId>),
 }
 
 pub(super) type MailWait = (ActorLife, tokio_util::sync::DropGuard);
@@ -1959,11 +1990,20 @@ impl State {
 
     // ---- agent mail ----------------------------------------------------------------
 
+    pub(super) fn park_mail(&mut self, to: SessionId) {
+        if let Some(claim) = self.mail_claims.get_mut(&to)
+            && claim.attempt.is_none()
+        {
+            claim.actor = None;
+        }
+    }
+
     pub(super) fn claim_mail(
         &mut self,
         to: SessionId,
         limit: usize,
         on_idle: bool,
+        actor: Option<crate::sessions::MailActor>,
     ) -> Option<Life> {
         if let Some(claim) = self.mail_claims.get_mut(&to) {
             claim.idle_pending |= on_idle;
@@ -1981,9 +2021,99 @@ impl State {
                 token,
                 count,
                 idle_pending: false,
+                actor,
+                attempt: None,
+                phase: MailPhase::Held,
             },
         );
         Some(token)
+    }
+
+    pub(super) fn transition_mail(
+        &mut self,
+        session: SessionId,
+        token: Life,
+        actor: &crate::sessions::MailActor,
+        attempt: Uuid,
+        evidence: MailEvidence,
+    ) -> bool {
+        let Some(claim) = self.mail_claims.get_mut(&session) else {
+            return false;
+        };
+        if claim.token != token {
+            return false;
+        }
+        if matches!(evidence, MailEvidence::Bind) {
+            if !matches!(claim.phase, MailPhase::Held)
+                || claim.actor.as_ref().is_some_and(|bound| bound != actor)
+            {
+                return false;
+            }
+            claim.actor = Some(actor.clone());
+            claim.attempt = Some(attempt);
+            return true;
+        }
+        if claim.actor.as_ref() != Some(actor) || claim.attempt != Some(attempt) {
+            return false;
+        }
+        match (&mut claim.phase, evidence) {
+            (phase @ MailPhase::Held, MailEvidence::WriterAdmitted(operation)) => {
+                *phase = MailPhase::WriterAdmitted(operation);
+            }
+            (
+                phase @ MailPhase::WriterAdmitted(_),
+                MailEvidence::WriterResult(operation, verdict),
+            ) => {
+                if !matches!(*phase, MailPhase::WriterAdmitted(current) if current == operation) {
+                    return false;
+                }
+                *phase = match verdict {
+                    InputCommit::Committed => MailPhase::InputCommitted,
+                    InputCommit::Rejected | InputCommit::Refused(_) => MailPhase::Held,
+                    InputCommit::Unresolved => MailPhase::WriterAdmitted(operation),
+                };
+            }
+            (
+                phase @ (MailPhase::Held
+                | MailPhase::InputCommitted
+                | MailPhase::Submitting {
+                    outcome: Some(MailVerdict::Refused),
+                    ..
+                }),
+                MailEvidence::Submit(submission),
+            ) => {
+                *phase = MailPhase::Submitting {
+                    attempt: submission,
+                    outcome: None,
+                };
+            }
+            (
+                MailPhase::Submitting {
+                    attempt: current,
+                    outcome,
+                },
+                MailEvidence::Adapter(submission, verdict),
+            ) if *current == submission => {
+                if outcome.is_none() || *outcome == Some(MailVerdict::Unknown) {
+                    *outcome = Some(verdict);
+                }
+            }
+            (
+                MailPhase::Submitting {
+                    attempt: current,
+                    outcome,
+                },
+                MailEvidence::Receipt(submission, item),
+            ) if *current == submission => {
+                *outcome = Some(if item.is_some() {
+                    MailVerdict::Sent
+                } else {
+                    MailVerdict::Refused
+                });
+            }
+            _ => return false,
+        }
+        true
     }
 
     pub(super) fn mail_claim_is_current(&self, to: SessionId, token: Life) -> bool {
@@ -2133,6 +2263,27 @@ mod tests {
     use fleet_core::model::DelegationPhase;
 
     use super::*;
+
+    impl State {
+        pub(in crate::broker) fn mail_input_committed(&self, session: SessionId) -> bool {
+            match self.mail_claims[&session].phase {
+                MailPhase::Held => false,
+                MailPhase::InputCommitted => true,
+                _ => panic!("expected a held or committed mail claim"),
+            }
+        }
+
+        pub(in crate::broker) fn mail_submission(
+            &self,
+            session: SessionId,
+        ) -> Option<(Uuid, Uuid, Option<MailVerdict>)> {
+            let claim = self.mail_claims.get(&session)?;
+            let MailPhase::Submitting { attempt, outcome } = claim.phase else {
+                return None;
+            };
+            Some((claim.attempt?, attempt, outcome))
+        }
+    }
 
     fn reservation_issuer() -> ReservationIssuer {
         let directory = tempfile::tempdir().unwrap();
