@@ -873,6 +873,50 @@ async fn a_read_woken_by_a_stale_push_sees_the_change() {
     finish(host, controller).await;
 }
 
+#[tokio::test]
+async fn delegated_hosted_wait_reads_turn_start_and_end_on_stale_pushes() {
+    let (env, host, root) = setup_kind(DeviceKind::Hosted).await;
+    let (data, mut row) = one_chat();
+    let args = json!({
+        "workspaceLocalId": row.project_id,
+        "worktreeLocalId": data.trees[0].worktree.id.as_uuid(),
+        "includeChatSummaries": true,
+    });
+    let daemon = Daemon::start(&env, data);
+    pair(&env, &root).await;
+    let child = Controller::new(&env.stub, DeviceKind::Hosted)
+        .await
+        .unwrap();
+    let incoming = delegated_incoming(&env, &root, &child, now_ms() + 60_000).await;
+    let (rpc, mut events) = capture(incoming);
+    let answer = ask(&rpc, "session.hello", web_hello(child.kind()))
+        .await
+        .unwrap();
+    check_answer(&answer);
+    let baseline = snapshot(&rpc, args.clone()).await;
+    assert_eq!(baseline["chatSummaries"][0]["turnActive"], false);
+    stale(&mut events).await;
+
+    let (turn, item) = (TurnId::new(), ItemId::new());
+    daemon.data.lock().unwrap().items.insert(turn, item);
+    row.state = SessionState::Running { turn };
+    daemon.upsert(&row).await;
+    stale(&mut events).await;
+    let running = snapshot(&rpc, args.clone()).await;
+    assert_eq!(running["chatSummaries"][0]["turnActive"], true);
+
+    row.state = SessionState::Idle;
+    row.last_turn = Some(LastTurn::new(turn, ENDED, &TurnOutcome::Completed));
+    daemon.upsert(&row).await;
+    stale(&mut events).await;
+    let idle = snapshot(&rpc, args).await;
+    let summary = &idle["chatSummaries"][0];
+    assert_eq!(summary["turnActive"], false);
+    assert_eq!(summary["lastTurnEnd"]["userMessageId"], item.to_string());
+    assert_eq!(summary["lastTurnEnd"]["outcome"], "completed");
+    finish(host, root).await;
+}
+
 /// Polls the summary of a one-chat worktree until `done` holds, and checks
 /// that no summary on the way serves `closed`.
 async fn poll(

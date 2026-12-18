@@ -11375,6 +11375,9 @@ The host advertises `controllerProfiles`, `pairingProof`, `hostedDelegation` and
 It serves `session.hello`, pairing and `pair.revoke`.
 The `remote-control:install-id` channel returns `{installId}`.
 Tier 0 serves `desktop:session-snapshot`, snapshot invalidation and the stale push.
+For a hosted wait, the controller reads the snapshot again on each stale
+push; the host has no wait channel and holds no answer slot while the
+controller waits for a turn to start or end.
 The snapshot lists projects and worktrees. The only worktree ID on output is
 the stored lowercase UUID: `localId` on the worktree and `worktreeLocalId` on
 its chat summaries. The slug is `displayName`; `label` is separate. The
