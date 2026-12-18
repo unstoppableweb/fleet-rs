@@ -9252,13 +9252,17 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     even after its live task set clears, so eviction cannot lose the wake-up.
     Set the guard at turn end before broker processing. Release it at turn start,
     wait expiry or session close. Show only live tasks.
-    Expiry fails the wait once with `background_wait_timeout`. The session stays idle.
+    Expiry fails the wait once with `background_wait_timeout`. The session continues.
+    A native turn that starts while the expiry settlement is pending can leave the
+    session running until it is stopped.
+    After the wait expires, live background tasks can keep a session slot occupied
+    without a time limit.
     After the one-hour deadline, a confirmed timeout replaces an uncommitted
     saved success. It does not replace a committed result, an owned follow-up
     that won, or a Stop that won.
-    Block requests until settlement. Only a matching old close receipt keeps
-    this block after settlement. The request tells the caller to
-    start a new delegate. If the check fails, the request tells the caller to retry.
+    Block requests until settlement. Then retry the same delegate.
+    Only a matching legacy close receipt requires a new delegate.
+    If the expiry check fails, retry the request.
     A proof refusal does not change the interruption record. If the proof check
     refuses a person send, the send does not wait for wake restoration.
     Timers are cancelled on settlement and reject stale generation/wait epochs.

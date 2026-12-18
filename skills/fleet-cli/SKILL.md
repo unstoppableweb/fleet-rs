@@ -1668,6 +1668,8 @@ After settlement the live session accepts input and follow-ups. After the one-ho
 timeout replaces an uncommitted saved success. It does not replace a committed result,
 an owned follow-up that won, or a Stop that won. Only Claude reports background work.
 Codex and ACP keep settling at turn end. If a request says
+`Retry this delegate after settlement.`, do not start a new delegate.
+If a legacy close returns
 `the wait expired; start a new delegate`, do not resume or send to that delegate.
 If the expiry check is unavailable, retry the request.
 PHASE `queued on max_tree_concurrency` or `queued on max_live_sessions` says which

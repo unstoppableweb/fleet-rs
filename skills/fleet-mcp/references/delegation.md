@@ -176,6 +176,8 @@ without steering returns `Conflict` while a protected delegate runs a native tur
 After settlement the live session accepts input and follow-ups. After the one-hour deadline, a confirmed
 timeout replaces an uncommitted saved success. It does not replace a committed result,
 an owned follow-up that won, or a Stop that won. If a request says
+`Retry this delegate after settlement.`, do not start a new delegate.
+If a legacy close returns
 `the wait expired; start a new delegate`, do not resume or send to that delegate.
 If the expiry check is unavailable, retry the request.
 Only Claude reports this work. Codex app-server and ACP

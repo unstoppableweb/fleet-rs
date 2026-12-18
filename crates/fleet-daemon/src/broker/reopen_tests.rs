@@ -18616,7 +18616,7 @@ async fn cutover_background_expiry_commits_the_exact_wait_once() {
                 .unwrap_err()
                 .message
         };
-        assert_eq!(resume().await, EXPIRED_ANSWER);
+        assert_eq!(resume().await, RETRY_ANSWER);
         commit_settlement.send(()).unwrap();
         projecting.await.unwrap();
         let settled_owner = store
@@ -18732,6 +18732,33 @@ async fn background_timeout_allows_fresh_input_and_followup() {
     rig.kernel.shutdown().await;
 }
 
+#[tokio::test]
+async fn expiry_followup_before_apply() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    let inner = rig.inner();
+    let (ready, apply) = inner.gates.settlement_receipt_ready.arm(child);
+    expire_background(&rig, child);
+    tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+    let reply = expiry_follow_up(&rig, root, child).await;
+    apply.send(()).unwrap();
+    assert!(matches!(reply, Err(error) if error.code == "conflict" && error.retryable));
+    let removed = || async { (!inner.state.lock().runs.contains_key(&child)).then_some(()) };
+    wait_for("expired run removal", removed).await;
+    clear_background(&rig, child).await;
+    let followup = expiry_follow_up(&rig, root, child).await.unwrap();
+    assert_eq!(followup["generation"], 2);
+    wait_for("follow-up settlement", removed).await;
+    let transcript = inner.sessions.transcript(child, PageRequest::default());
+    let page = transcript.await.unwrap();
+    let answers = page.items.iter().filter_map(super::read::message_text);
+    assert_eq!(answers.filter(|text| text == "echo: continue").count(), 1);
+    rig.kernel.shutdown().await;
+}
+
+const RETRY_ANSWER: &str = "Retry this delegate after settlement.";
 const EXPIRED_ANSWER: &str = "the wait expired; start a new delegate";
 
 fn expire_background(rig: &Rig, child: SessionId) {
@@ -18834,10 +18861,9 @@ async fn assert_live_expiry_answer(resume: bool) {
     })
     .await;
     close.send(()).unwrap();
-    assert_eq!(
-        response.expect("reply before close").unwrap_err().message,
-        EXPIRED_ANSWER
-    );
+    let error = response.expect("reply before close").unwrap_err();
+    assert_eq!(error.message, RETRY_ANSWER);
+    assert_eq!(error.code, fleet_protocol::ErrorCode::Unavailable);
     rig.kernel.shutdown().await;
 }
 
@@ -18892,7 +18918,10 @@ async fn expiry_answers_parent_refuses_before_projection() {
         .await
         .unwrap();
     project.send(()).unwrap();
-    assert_eq!(reply.unwrap_err().message, EXPIRED_ANSWER);
+    let error = reply.unwrap_err();
+    assert_eq!(error.message, RETRY_ANSWER);
+    assert_eq!(error.code, "runtime_error");
+    assert!(error.retryable);
     assert_eq!(writes, 0);
     rig.kernel.shutdown().await;
 }
@@ -18958,7 +18987,7 @@ async fn expiry_answers_person_continuation_refuses_before_projection() {
     project.send(()).unwrap();
     assert_eq!(
         reply.expect("reply before projection").unwrap_err().message,
-        EXPIRED_ANSWER
+        RETRY_ANSWER
     );
     rig.kernel.shutdown().await;
 }

@@ -407,6 +407,7 @@ pub(super) enum ExpiryPhase {
     Armed,
     Checking,
     CheckingAgain,
+    Applying,
     Deferred,
 }
 

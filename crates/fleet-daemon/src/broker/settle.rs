@@ -947,9 +947,13 @@ impl Inner {
                                 let mut state = inner.state.lock();
                                 if let Some(run) = state.runs.get_mut(&child)
                                     && run.owned_wait == Some(proof)
+                                    && run.background_epoch == epoch
+                                    && let Some(wait) = &mut run.background_wait
+                                    && wait.epoch == epoch
+                                    && wait.proof == Some(proof)
                                 {
                                     run.settling = true;
-                                    run.background_wait = None;
+                                    wait.phase = ExpiryPhase::Applying;
                                 }
                             }
                         };
@@ -1085,7 +1089,7 @@ impl Inner {
             && (proof.key.incarnation, proof.key.life) == (life.0, Some(life.1))
         {
             wait.wake_undo = None;
-            if wait.phase != ExpiryPhase::Armed {
+            if !matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Applying) {
                 run.background_wait = None;
             }
         }
@@ -1397,7 +1401,8 @@ impl Inner {
         });
         run.settling = true;
         run.settlement_pending = true;
-        run.background_wait = None;
+        run.background_wait
+            .take_if(|wait| wait.phase != ExpiryPhase::Applying);
         run.wait_completion = None;
         let (operation, mut ack, activation_checked) =
             self.persist.settle_tracked(record.clone(), proof);

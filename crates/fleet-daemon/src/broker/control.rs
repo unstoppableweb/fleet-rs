@@ -67,11 +67,22 @@ impl Inner {
         &self,
         child: SessionId,
     ) -> Result<(MutexGuard<'_, State>, Option<Delegation>), ToolError> {
+        use super::state::ExpiryPhase::{Applying, Checking, CheckingAgain};
+
         let mut snapshot = None;
         for _ in 0..4 {
             let epoch = {
                 let st = self.state.lock();
-                if self.delivery.get().is_none() || st.runs.contains_key(&child) {
+                let run = st.runs.get(&child);
+                if let Some(run) = run
+                    && let Some(wait) = &run.background_wait
+                    && wait.epoch == run.background_epoch
+                    && wait.proof == run.owned_wait
+                    && matches!(wait.phase, Checking | CheckingAgain | Applying)
+                {
+                    return Err(ToolError::conflict("Retry this delegate later.").retryable());
+                }
+                if self.delivery.get().is_none() || run.is_some() {
                     return Ok((st, None));
                 }
                 if let Some((epoch, record)) = snapshot.take()
