@@ -2,7 +2,10 @@
 
 use std::fmt;
 use std::future::Future;
+use std::io::{self, Result as IoRes};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as Ctx, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -16,7 +19,7 @@ use fleet_protocol::{
     RequestMeta, ResponseBody, ServerMessage, SessionProof, SubscriptionFilter, Welcome,
 };
 use futures::{SinkExt as _, StreamExt as _};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf as IoBuf};
 #[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
@@ -416,7 +419,7 @@ impl Client {
         .await
     }
 
-    async fn start<T>(
+    pub(crate) async fn start<T>(
         io: T,
         token: Option<&[u8]>,
         options: &ConnectOptions,
@@ -427,16 +430,16 @@ impl Client {
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let io = DeadlineIo(io, deadline);
         let (framed, welcome) = if let Some(dl) = deadline {
-            check_handshake_deadline(Some(dl))?;
-            let out = tokio::time::timeout_at(dl, handshake(io, token, options, Some(dl)))
-                .await
-                .map_err(|_| handshake_timeout(Duration::ZERO))??;
-            check_handshake_deadline(Some(dl))?;
-            out
+            match tokio::time::timeout_at(dl, handshake(io, token, options)).await {
+                Ok(Ok(out)) if tokio::time::Instant::now() < dl => out,
+                Ok(Err(e)) if tokio::time::Instant::now() < dl => return Err(e),
+                _ => return Err(handshake_timeout(Duration::ZERO)),
+            }
         } else {
             let limit = options.handshake_timeout;
-            tokio::time::timeout(limit, handshake(io, token, options, None))
+            tokio::time::timeout(limit, handshake(io, token, options))
                 .await
                 .map_err(|_| handshake_timeout(limit))??
         };
@@ -454,7 +457,7 @@ impl Client {
         // normally empty; carry it over anyway.
         let mut parts = framed.into_parts();
         parts.codec.frames_mut().set_max_frame_len(MAX_FRAME_LEN);
-        let (read_half, write_half) = tokio::io::split(parts.io);
+        let (read_half, write_half) = tokio::io::split(parts.io.0);
         let mut frames = FramedRead::new(read_half, parts.codec);
         *frames.read_buffer_mut() = parts.read_buf;
 
@@ -1139,21 +1142,43 @@ fn handshake_timeout(after: Duration) -> ClientError {
     }
 }
 
-fn check_handshake_deadline(deadline: Option<tokio::time::Instant>) -> Result<()> {
-    if deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
-        return Err(handshake_timeout(Duration::ZERO));
+struct DeadlineIo<T>(T, Option<tokio::time::Instant>);
+impl<T> DeadlineIo<T> {
+    fn check(&self) -> IoRes<()> {
+        if self.1.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
     }
-    Ok(())
+}
+impl<T: AsyncRead + Unpin> AsyncRead for DeadlineIo<T> {
+    fn poll_read(mut self: Pin<&mut Self>, c: &mut Ctx<'_>, b: &mut IoBuf<'_>) -> Poll<IoRes<()>> {
+        self.check()?;
+        Pin::new(&mut self.0).poll_read(c, b)
+    }
+}
+impl<T: AsyncWrite + Unpin> AsyncWrite for DeadlineIo<T> {
+    fn poll_write(mut self: Pin<&mut Self>, c: &mut Ctx<'_>, b: &[u8]) -> Poll<IoRes<usize>> {
+        self.check()?;
+        Pin::new(&mut self.0).poll_write(c, b)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, c: &mut Ctx<'_>) -> Poll<IoRes<()>> {
+        self.check()?;
+        Pin::new(&mut self.0).poll_flush(c)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, c: &mut Ctx<'_>) -> Poll<IoRes<()>> {
+        self.check()?;
+        Pin::new(&mut self.0).poll_shutdown(c)
+    }
 }
 
 /// `Hello` -> `Challenge` -> `Auth` -> `Welcome`, with the 64 KiB pre-auth
 /// frame cap. Any decode failure before `Welcome` is fatal.
 async fn handshake<T>(
-    io: T,
+    io: DeadlineIo<T>,
     token: Option<&[u8]>,
     options: &ConnectOptions,
-    deadline: Option<tokio::time::Instant>,
-) -> Result<(Framed<T, ClientCodec>, Welcome)>
+) -> Result<(Framed<DeadlineIo<T>, ClientCodec>, Welcome)>
 where
     T: AsyncRead + AsyncWrite + Unpin,
 {
@@ -1162,7 +1187,6 @@ where
     if options.remote.is_some() {
         client.kind = fleet_protocol::ClientKind::Remote;
     }
-    check_handshake_deadline(deadline)?;
     framed
         .send(ClientMessage::Hello(Hello {
             protocol: ProtocolRange::CURRENT,
@@ -1172,7 +1196,7 @@ where
         }))
         .await?;
 
-    let challenge = match next_server_message(&mut framed, deadline).await? {
+    let challenge = match next_server_message(&mut framed).await? {
         ServerMessage::Challenge(challenge) => challenge,
         other => return Err(unexpected_handshake("Challenge", &other)),
     };
@@ -1193,7 +1217,6 @@ where
             session: *credential.session(),
             proof: Proof::compute(credential.secret(), &challenge.nonce),
         });
-    check_handshake_deadline(deadline)?;
     framed
         .send(ClientMessage::Auth(Auth {
             proof: token.map_or(Proof::ZERO, |token| Proof::compute(token, &challenge.nonce)),
@@ -1204,7 +1227,7 @@ where
             }),
         }))
         .await?;
-    let welcome = match next_server_message(&mut framed, deadline).await {
+    let welcome = match next_server_message(&mut framed).await {
         Err(ClientError::Rejected(GoodbyeReason::Unauthorized))
             if token.is_none() && options.session_credential.is_some() =>
         {
@@ -1216,7 +1239,6 @@ where
         Ok(ServerMessage::Welcome(welcome)) => welcome,
         Ok(other) => return Err(unexpected_handshake("Welcome", &other)),
     };
-    check_handshake_deadline(deadline)?;
     if !ProtocolRange::CURRENT.contains(welcome.protocol) {
         return Err(ClientError::VersionMismatch {
             client: ProtocolRange::CURRENT,
@@ -1231,16 +1253,14 @@ where
 
 /// The next message of the handshake; a `Goodbye` becomes a rejection.
 async fn next_server_message<T>(
-    framed: &mut Framed<T, ClientCodec>,
-    deadline: Option<tokio::time::Instant>,
+    framed: &mut Framed<DeadlineIo<T>, ClientCodec>,
 ) -> Result<ServerMessage>
 where
     T: AsyncRead + AsyncWrite + Unpin,
 {
-    check_handshake_deadline(deadline)?;
-    let next = framed.next().await;
-    check_handshake_deadline(deadline)?;
-    match next {
+    let io = framed.get_ref();
+    io.check().map_err(|e| ClientError::io("handshake", e))?;
+    match framed.next().await {
         None => Err(ClientError::Disconnected(DisconnectReason::Eof)),
         Some(Err(e)) => Err(e.into()),
         Some(Ok(Err(failure))) => Err(ClientError::Protocol(format!(

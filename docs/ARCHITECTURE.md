@@ -3016,8 +3016,9 @@ that harness is gone or at its usage limit and costs no model call.
   (0600 on Unix; owner-only protected DACL on Windows for the run dir and
   private files, plus file-based startup/instance locks). On Windows, async
   client discovery and token reads retry `ERROR_SHARING_VIOLATION` (OS error
-  32) through `spawn_blocking` and `tokio::time::sleep` within the remaining
-  connection deadline, and `fleet` `Ctx::running_client` retries OS error 32
+  32) on a dedicated cancellable worker thread (`CancelSynchronousIo`) with
+  `timeout_at` and `sleep_until` within the absolute connection deadline, and
+  `fleet` `Ctx::running_client` retries OS error 32
   alongside `ConnectionAborted` within its 3-second budget.
 - Handshake: client `Hello{protocol range, codec, client_kind}` → server
   `Challenge{nonce}` → client `Auth{proof: hmac_sha256(token, nonce),

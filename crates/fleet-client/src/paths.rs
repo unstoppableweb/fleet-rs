@@ -283,30 +283,57 @@ impl Paths {
 }
 
 #[cfg(windows)]
-async fn read_runtime_file_until(
+pub(crate) fn run_worker_read(
+    dl: std::time::Instant,
+    st: &std::sync::atomic::AtomicU8,
+    op: impl FnOnce() -> io::Result<Vec<u8>>,
+) -> Option<io::Result<Vec<u8>>> {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+    (std::time::Instant::now() < dl).then_some(())?;
+    st.compare_exchange(0, 1, AcqRel, Acquire).ok()?;
+    let res = op();
+    st.store(2, Release);
+    Some(res)
+}
+#[cfg(windows)]
+async fn read_runtime_file_until(p: &Path, dl: tokio::time::Instant) -> io::Result<Vec<u8>> {
+    read_runtime_file_with(p, dl, |p| std::fs::read(p)).await
+}
+#[cfg(windows)]
+pub(crate) async fn read_runtime_file_with(
     path: &Path,
     deadline: tokio::time::Instant,
+    read_op: impl Fn(&Path) -> io::Result<Vec<u8>> + Send + Sync + 'static,
 ) -> io::Result<Vec<u8>> {
     use std::os::windows::io::AsRawHandle as _;
     use std::sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
     };
+    use tokio::time::Instant;
     use windows_sys::Win32::System::IO::CancelSynchronousIo;
     const ERROR_SHARING_VIOLATION: i32 = 32;
-    struct CancelGuard(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+    struct CancelGuard(Arc<AtomicU8>, Option<std::thread::JoinHandle<()>>);
     impl Drop for CancelGuard {
         fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
-            if let Some(handle) = self.1.take() {
-                // SAFETY: Each worker is a dedicated single-operation thread; `JoinHandle`
-                // keeps the OS thread handle valid until `CancelSynchronousIo` returns.
-                unsafe {
-                    let _ = CancelSynchronousIo(handle.as_raw_handle().cast());
+            if self.0.swap(3, Ordering::AcqRel) == 1
+                && let Some(handle) = self.1.take()
+            {
+                for _ in 0..64 {
+                    // SAFETY: Each worker is a dedicated single-operation thread; `JoinHandle`
+                    // keeps the OS thread handle valid until `CancelSynchronousIo` returns.
+                    if unsafe { CancelSynchronousIo(handle.as_raw_handle().cast()) } != 0
+                        || io::Error::last_os_error().raw_os_error() != Some(1168)
+                        || self.0.load(Ordering::Acquire) == 2
+                    {
+                        break;
+                    }
+                    std::thread::yield_now();
                 }
             }
         }
     }
+    let read_op = Arc::new(read_op);
     let mut delay = std::time::Duration::from_millis(2);
     let mut last_sharing: Option<io::Error> = None;
     let expired = |last: &mut Option<io::Error>| {
@@ -317,23 +344,18 @@ async fn read_runtime_file_until(
         if tokio::time::Instant::now() >= deadline {
             return Err(expired(&mut last_sharing));
         }
-        let (owned, cancelled) = (path.to_path_buf(), Arc::new(AtomicBool::new(false)));
+        let std_dl = std::time::Instant::now() + deadline.saturating_duration_since(Instant::now());
+        let (owned, state) = (path.to_path_buf(), Arc::new(AtomicU8::new(0)));
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let c = Arc::clone(&cancelled);
+        let (st, op) = (Arc::clone(&state), Arc::clone(&read_op));
         let handle = std::thread::spawn(move || {
-            if c.load(Ordering::Acquire) {
-                return;
-            }
-            let _ = tx.send(std::fs::read(owned));
+            let _ = run_worker_read(std_dl, &st, || op(&owned)).map(|r| tx.send(r));
         });
-        let mut guard = CancelGuard(cancelled, Some(handle));
+        let mut guard = CancelGuard(state, Some(handle));
         let Ok(Ok(res)) = tokio::time::timeout_at(deadline, rx).await else {
             return Err(expired(&mut last_sharing));
         };
         let _ = guard.1.take();
-        if tokio::time::Instant::now() >= deadline {
-            return Err(expired(&mut last_sharing));
-        }
         match res {
             Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
                 last_sharing = Some(e);
@@ -343,6 +365,7 @@ async fn read_runtime_file_until(
                 }
                 delay = (delay * 2).min(std::time::Duration::from_millis(25));
             }
+            _ if Instant::now() >= deadline => return Err(expired(&mut last_sharing)),
             other => return other,
         }
     }
