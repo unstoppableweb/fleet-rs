@@ -37,6 +37,7 @@ pub(super) struct Data {
     trees: Vec<WorktreeEntry>,
     sessions: Vec<Session>,
     transcripts: HashMap<SessionId, Vec<Item>>,
+    missing_transcript: bool,
     drop_tree_on_session: bool,
     detail_states: Vec<Session>,
     during_load: Vec<EventBody>,
@@ -370,6 +371,11 @@ async fn serve_daemon(
                         ResponseBody::WorktreeBase(base)
                     },
                     RequestBody::GetTranscript { session, page, before: Some(cursor) } => {
+                        if std::mem::take(&mut data.lock().unwrap().missing_transcript) {
+                            let error = fleet_protocol::ProtoError::not_found("session");
+                            if io.send(ServerMessage::Response(Response::err(request.id, error))).await.is_err() { break; }
+                            continue;
+                        }
                         let data = data.lock().unwrap();
                         let items = data.transcripts.get(&session).map_or(&[][..], Vec::as_slice);
                         let upper = if cursor.is_empty() { u64::MAX } else { cursor.parse().unwrap() };
@@ -1193,6 +1199,9 @@ async fn hosted_transcript_scope_and_wire() {
     let empty = empty.unwrap();
     assert_eq!(fleet_relay::codec::write(&page).unwrap(), empty);
     daemon.data.lock().unwrap().sessions[0].hidden = false;
+    daemon.data.lock().unwrap().missing_transcript = true;
+    let page = ask(&rpc, "ipc.invoke", page_request(1)).await.unwrap();
+    assert_eq!(fleet_relay::codec::write(&page).unwrap(), empty);
     daemon.data.lock().unwrap().drop_tree_on_session = true;
     let page = ask(&rpc, "ipc.invoke", page_request(1)).await.unwrap();
     assert_eq!(fleet_relay::codec::write(&page).unwrap(), empty);

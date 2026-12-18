@@ -257,6 +257,7 @@ impl Mirror {
             let count = limit + u32::from(before.is_some());
             match client.transcript_before(id, before.clone(), count).await {
                 Ok(page) => break page,
+                Err(err) if err.is_not_found() => return Ok(empty()),
                 Err(fleet_client::ClientError::Daemon(error))
                     if limit > 1
                         && error.code == fleet_protocol::ErrorCode::Internal

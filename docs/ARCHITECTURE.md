@@ -11412,10 +11412,13 @@ The host checks the cursor first. A bad cursor gets the error
 The chat must pass the snapshot summary scope before and after the read.
 The mirror checks the session row and its worktree on its own connection. An
 unknown, hidden, child or out-of-scope chat gets the same empty page.
+The host may still return a page if the read overlaps worktree removal.
 
 The host requests at most 8 items plus the cursor item with `get_transcript`.
 The page is unavailable if the newest eligible item and the cursor item,
 when present, exceed the 8 MiB daemon frame limit together.
+If the cursor ordinal is absent and earlier rows exceed the frame limit,
+the host may report an unavailable page instead of an empty page.
 The cursor item must exist and is excluded from the result. The reply has
 `messages` in ascending order, `transcriptRevision: 1` and, if more rows
 remain, `before` equal to the oldest item order consumed. The revision is
@@ -11431,6 +11434,8 @@ or environment data, paths, attachments, reasoning, or system messages.
 Message text is not scrubbed and may itself contain sensitive information.
 The host cuts text at a UTF-8 boundary within 16 KiB including the visible
 `[text cut at 16384 bytes]` marker. The encoded page limit is 256 KiB.
+Only the visible marker identifies cut text, and the page has no structured
+truncation flag.
 The host keeps whole messages for the next page when the byte budget is
 full. The mirror does not cache transcript text.
 
