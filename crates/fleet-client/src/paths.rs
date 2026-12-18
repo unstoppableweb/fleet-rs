@@ -258,8 +258,13 @@ impl Paths {
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<Option<Discovery>> {
-        let res = read_runtime_file_until(&self.discovery, deadline).await;
-        self.decode_discovery(res)
+        match read_runtime_file_until(&self.discovery, deadline).await {
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(ClientError::Timeout {
+                method: "connect",
+                after: std::time::Duration::ZERO,
+            }),
+            res => self.decode_discovery(res),
+        }
     }
 
     #[cfg(windows)]
@@ -267,32 +272,121 @@ impl Paths {
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<Option<Vec<u8>>> {
-        let res = read_runtime_file_until(&self.token, deadline).await;
-        self.decode_token(res)
+        match read_runtime_file_until(&self.token, deadline).await {
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(ClientError::Timeout {
+                method: "connect",
+                after: std::time::Duration::ZERO,
+            }),
+            res => self.decode_token(res),
+        }
     }
 }
 
 #[cfg(windows)]
-async fn read_runtime_file_until(
+pub(crate) fn read_file_checked(p: &Path, active: &dyn Fn() -> bool) -> io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let check = || {
+        active()
+            .then_some(())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
+    };
+    check()?;
+    let mut f = std::fs::File::open(p)?;
+    check()?;
+    let cap = usize::try_from(f.metadata().map_or(0, |m| m.len())).unwrap_or(0);
+    let (mut buf, mut chunk) = (Vec::with_capacity(cap.min(64 * 1024)), [0u8; 8192]);
+    loop {
+        check()?;
+        match f.read(&mut chunk)? {
+            0 => return Ok(buf),
+            n => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+}
+#[cfg(windows)]
+fn run_worker_read(
+    dl: std::time::Instant,
+    st: &std::sync::atomic::AtomicU8,
+    op: impl FnOnce(&dyn Fn() -> bool) -> io::Result<Vec<u8>>,
+) -> Option<io::Result<Vec<u8>>> {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+    st.compare_exchange(0, 1, AcqRel, Acquire).ok()?;
+    let active = || st.load(Acquire) == 1 && std::time::Instant::now() < dl;
+    let res = active().then(|| op(&active));
+    st.store(2, Release);
+    res
+}
+#[cfg(windows)]
+async fn read_runtime_file_until(p: &Path, dl: tokio::time::Instant) -> io::Result<Vec<u8>> {
+    read_runtime_file_with(p, dl, |p, a| read_file_checked(p, a)).await
+}
+#[cfg(windows)]
+pub(crate) async fn read_runtime_file_with(
     path: &Path,
     deadline: tokio::time::Instant,
+    read_op: impl Fn(&Path, &dyn Fn() -> bool) -> io::Result<Vec<u8>> + Send + Sync + 'static,
 ) -> io::Result<Vec<u8>> {
+    use std::os::windows::io::AsRawHandle as _;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    };
+    use tokio::time::Instant;
+    use windows_sys::Win32::System::IO::CancelSynchronousIo;
     const ERROR_SHARING_VIOLATION: i32 = 32;
+    struct CancelGuard(Arc<AtomicU8>, Option<std::thread::JoinHandle<()>>);
+    impl Drop for CancelGuard {
+        fn drop(&mut self) {
+            if self.0.swap(3, Ordering::AcqRel) == 1
+                && let Some(handle) = self.1.take()
+            {
+                for _ in 0..64 {
+                    // SAFETY: Each worker is a dedicated single-operation thread; `JoinHandle`
+                    // keeps the OS thread handle valid until `CancelSynchronousIo` returns.
+                    if unsafe { CancelSynchronousIo(handle.as_raw_handle().cast()) } != 0
+                        || io::Error::last_os_error().raw_os_error() != Some(1168)
+                        || self.0.load(Ordering::Acquire) == 2
+                    {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+    let read_op = Arc::new(read_op);
     let mut delay = std::time::Duration::from_millis(2);
+    let mut last_sharing: Option<io::Error> = None;
+    let expired = |last: &mut Option<io::Error>| {
+        last.take()
+            .unwrap_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
+    };
     loop {
-        let owned = path.to_path_buf();
-        let res = tokio::task::spawn_blocking(move || std::fs::read(owned))
-            .await
-            .map_err(io::Error::other)?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(expired(&mut last_sharing));
+        }
+        let std_dl = std::time::Instant::now() + deadline.saturating_duration_since(Instant::now());
+        let (owned, state) = (path.to_path_buf(), Arc::new(AtomicU8::new(0)));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (st, op) = (Arc::clone(&state), Arc::clone(&read_op));
+        let handle = std::thread::spawn(move || {
+            let _ = run_worker_read(std_dl, &st, |a| op(&owned, a)).map(|r| tx.send(r));
+        });
+        let mut guard = CancelGuard(state, Some(handle));
+        let Ok(Ok(res)) = tokio::time::timeout_at(deadline, rx).await else {
+            return Err(expired(&mut last_sharing));
+        };
+        let _ = guard.1.take();
         match res {
             Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    return Err(e);
+                last_sharing = Some(e);
+                tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(deadline)).await;
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(expired(&mut last_sharing));
                 }
-                tokio::time::sleep(delay.min(remaining)).await;
                 delay = (delay * 2).min(std::time::Duration::from_millis(25));
             }
+            _ if Instant::now() >= deadline => return Err(expired(&mut last_sharing)),
             other => return other,
         }
     }

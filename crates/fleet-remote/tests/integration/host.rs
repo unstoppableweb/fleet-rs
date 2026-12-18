@@ -926,14 +926,14 @@ fn now_ms() -> u64 {
     .unwrap()
 }
 
-async fn delegated_control(
+async fn delegated_incoming(
     env: &Env,
     root: &Controller,
     child: &Controller,
     expiry: u64,
-) -> (RpcHandle, mpsc::Receiver<Value>) {
+) -> IncomingSession {
     let claim = root.delegate(*child.public_key(), expiry);
-    let incoming = child
+    child
         .connect_raw_with_delegation(
             env.identity.device_id(),
             Purpose::Control,
@@ -941,7 +941,16 @@ async fn delegated_control(
             serde_json::to_value(claim).unwrap(),
         )
         .await
-        .expect("delegated handshake");
+        .expect("delegated handshake")
+}
+
+async fn delegated_control(
+    env: &Env,
+    root: &Controller,
+    child: &Controller,
+    expiry: u64,
+) -> (RpcHandle, mpsc::Receiver<Value>) {
+    let incoming = delegated_incoming(env, root, child, expiry).await;
     let (rpc, events) = rpc_session(incoming);
     let answer = ask(&rpc, "session.hello", web_hello(child.kind()))
         .await

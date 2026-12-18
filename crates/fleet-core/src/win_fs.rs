@@ -1120,20 +1120,23 @@ pub fn rename_handle_to(f: &File, dir: &File, name: &OsStr, replace: bool) -> io
     if st >= 0 {
         return Ok(());
     }
+    let rename_err = |c: i32| {
+        if c.cast_unsigned() == 0xC000_0022 {
+            io::Error::from_raw_os_error(5)
+        } else {
+            ntstatus_to_io_error(c)
+        }
+    };
     let u = st.cast_unsigned();
     if !matches!(u, 0xC000_0002 | 0xC000_0003 | 0xC000_000D | 0xC000_00BB) {
-        return Err(ntstatus_to_io_error(st));
+        return Err(rename_err(st));
     }
     // SAFETY: `head` stays valid; set leading `BOOLEAN ReplaceIfExists` for legacy rename.
     let fb = unsafe {
         (*head).flags = u32::from(replace);
         NtSetInformationFile(h, &raw mut iosb, head.cast(), tot_u32, 10)
     };
-    if fb >= 0 {
-        Ok(())
-    } else {
-        Err(ntstatus_to_io_error(fb))
-    }
+    if fb >= 0 { Ok(()) } else { Err(rename_err(fb)) }
 }
 
 /// Unlinks an open handle (`DELETE`) via `FileDispositionInfoEx` with `FileDispositionInfo` fallback.

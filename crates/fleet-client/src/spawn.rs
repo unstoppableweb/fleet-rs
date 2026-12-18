@@ -698,6 +698,10 @@ async fn connect_or_spawn_inner(connector: &Connector, spawn: &SpawnOptions) -> 
     loop {
         match tokio::time::timeout_at(deadline, connect_before(connector, deadline)).await {
             Err(_) => return Err(timeout_error()),
+            #[cfg(windows)]
+            Ok(Err(ClientError::Timeout { .. })) if Instant::now() >= deadline => {
+                return Err(timeout_error());
+            }
             Ok(Ok(client)) => return Ok(client),
             Ok(Err(ClientError::NotRunning(path))) if connector.is_session_home() => {
                 return Err(ClientError::NotRunningForSessionHome(path));
@@ -706,6 +710,7 @@ async fn connect_or_spawn_inner(connector: &Connector, spawn: &SpawnOptions) -> 
             #[cfg(windows)]
             Ok(Err(error))
                 if error.is_outdated_discovery()
+                    || matches!(&error, ClientError::Timeout { .. })
                     || matches!(
                         &error,
                         ClientError::Io { source, .. } if source.raw_os_error() == Some(32)
@@ -738,6 +743,10 @@ async fn connect_or_spawn_inner(connector: &Connector, spawn: &SpawnOptions) -> 
         }
         match tokio::time::timeout_at(deadline, connect_before(connector, deadline)).await {
             Err(_) => return Err(timeout_error()),
+            #[cfg(windows)]
+            Ok(Err(ClientError::Timeout { .. })) if Instant::now() >= deadline => {
+                return Err(timeout_error());
+            }
             Ok(Ok(client)) => return Ok(client),
             Ok(Err(error)) if should_retry_connect(&error, &mut unauthorized_retries) => {}
             Ok(Err(error)) => return Err(error),

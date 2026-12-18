@@ -510,9 +510,18 @@ thread_local! {
     static FAIL_RESTORE_DACL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static POST_RENAME_BACK: std::cell::RefCell<Option<PostRenameBackHook>> =
         const { std::cell::RefCell::new(None) };
+    static AFTER_PUBLISH_RENAME: std::cell::RefCell<Option<PostRenameBackHook>> =
+        const { std::cell::RefCell::new(None) };
     static AFTER_TIGHTEN_DACL: std::cell::RefCell<Option<PostRenameBackHook>> =
         const { std::cell::RefCell::new(None) };
     static MOVE_ORIG_OWNER: std::cell::Cell<ws::PSID> = const { std::cell::Cell::new(null_mut()) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_after_publish_rename_hook(hook: Option<PostRenameBackHook>) {
+    AFTER_PUBLISH_RENAME.with(|h| {
+        *h.borrow_mut() = hook;
+    });
 }
 
 fn notify_retry(attempt: usize) {
@@ -1530,72 +1539,75 @@ impl StagedPrivateFile {
                 return Err(release_oplock_err(op, err));
             }
             op.release()?;
-            if matches!(mode, ReplaceMode::CreateOnly) {
-                return rename_handle_to(&self.file, dst, name, false)
-                    .map_err(|e| with_step("publish rename", e));
-            }
-            let acc = DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
-            let sp = (
-                acc,
-                SHARE_NO_DELETE,
-                ChildDisposition::OpenExisting,
-                ChildKind::Any,
-            );
-            let existing = match retry_sharing(|| open_child_no_follow_raw(dst, name, sp)) {
-                Ok(h) => h,
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    return if matches!(mode, ReplaceMode::OnlyId(_)) {
-                        Err(denied("replace target missing"))
-                    } else {
-                        rename_handle_to(&self.file, dst, name, false)
-                            .map_err(|e| with_step("publish rename", e))
-                    };
+            retry_publish_rename(|attempt| {
+                #[cfg(test)]
+                notify_retry(attempt);
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    verify_private_handle(dst, true, true)
+                        .map_err(|e| with_step("retry dst verify", e))?;
                 }
-                Err(e) => return Err(with_step("pin existing target", e)),
-            };
-            let leaf = long_leaf_name_from_handle(&existing)
-                .map_err(|e| with_step("query existing target name", e))?;
-            check_existing_leaf(name, &leaf)?;
-            let id = file_identity(&existing)
-                .map_err(|e| with_step("query existing target identity", e))?;
-            if id.is_reparse_point() || id.is_dir() {
-                return Err(denied("replace target is not a regular file"));
-            }
-            if let ReplaceMode::OnlyId(exp) = mode
-                && id.stable_id()? != exp
-            {
-                return Err(denied("replace target id mismatch"));
-            }
-            if verify_private_handle(&existing, false, true).is_err() {
-                verify_ow_locked_handle(&existing, false, FILE_GENERIC_READ)
-                    .map_err(|e| with_step("verify existing target", e))?;
-            }
-            let ss = name.eq_ignore_ascii_case("shared-session");
-            let aside = format!(
-                ".fleet-move-old-{}{:032x}",
-                if ss { "shared-session-" } else { "" },
-                rand::random::<u128>()
-            );
-            rename_handle_to(&existing, dst, OsStr::new(&aside), false)
-                .map_err(|e| with_step("move existing target", e))?;
-            if let Err(err) = rename_handle_to(&self.file, dst, name, false)
-                .map_err(|e| with_step("publish rename", e))
-            {
-                return Err(match rename_handle_to(&existing, dst, name, false) {
-                    Ok(()) => err,
-                    Err(rb) => {
-                        chain_err(err.kind(), "target move-back failed".into(), err, Some(rb))
+                let ReplaceMode::OnlyId(exp) = mode else {
+                    return rename_handle_to(&self.file, dst, name, false);
+                };
+                let acc = DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+                let sp = (
+                    acc,
+                    SHARE_NO_DELETE,
+                    ChildDisposition::OpenExisting,
+                    ChildKind::Any,
+                );
+                let existing = match open_child_no_follow_raw(dst, name, sp) {
+                    Ok(h) => h,
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        return Err(denied("replace target missing"));
                     }
-                });
-            }
-            if let Err(err) = delete_handle(&existing) {
-                tracing::warn!(error = %err, "failed to unlink moved target");
-            }
+                    Err(e) => return Err(e),
+                };
+                let leaf = long_leaf_name_from_handle(&existing)
+                    .map_err(|e| with_step("query existing target name", e))?;
+                check_existing_leaf(name, &leaf)?;
+                let id = file_identity(&existing)
+                    .map_err(|e| with_step("query existing target identity", e))?;
+                if id.is_reparse_point() || id.is_dir() {
+                    return Err(denied("replace target is not a regular file"));
+                }
+                if id.stable_id()? != exp {
+                    return Err(denied("replace target id mismatch"));
+                }
+                if verify_private_handle(&existing, false, true).is_err() {
+                    verify_ow_locked_handle(&existing, false, FILE_GENERIC_READ)
+                        .map_err(|e| with_step("verify existing target", e))?;
+                }
+                let ss = name.eq_ignore_ascii_case("shared-session");
+                let aside = format!(
+                    ".fleet-move-old-{}{:032x}",
+                    if ss { "shared-session-" } else { "" },
+                    rand::random::<u128>()
+                );
+                rename_handle_to(&existing, dst, OsStr::new(&aside), false)?;
+                if let Err(err) = rename_handle_to(&self.file, dst, name, false) {
+                    return Err(match rename_handle_to(&existing, dst, name, false) {
+                        Ok(()) => err,
+                        Err(rb) => {
+                            chain_err(err.kind(), "target move-back failed".into(), err, Some(rb))
+                        }
+                    });
+                }
+                if let Err(err) = delete_handle(&existing) {
+                    tracing::warn!(error = %err, "failed to unlink moved target");
+                }
+                Ok(())
+            })?;
             Ok(())
         })();
         self.published = true;
         if let Err(err) = res {
             return Err(delete_handle_on_error(&self.file, err));
+        }
+        #[cfg(test)]
+        if let Some(hook) = AFTER_PUBLISH_RENAME.with(|h| h.borrow_mut().take()) {
+            hook();
         }
         Ok(())
     }
@@ -1612,6 +1624,17 @@ impl StagedPrivateFile {
 
     pub fn publish_into(self, dst: &File, name: &OsStr, replace: bool) -> io::Result<()> {
         self.publish_into_with(dst, name, replace, || Ok(()), |_, _| Ok(()))
+    }
+}
+
+fn retry_publish_rename(mut step: impl FnMut(usize) -> io::Result<()>) -> io::Result<()> {
+    let mut attempt = 0usize;
+    loop {
+        match step(attempt) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < 9 && matches!(e.raw_os_error(), Some(5 | 32)) => attempt += 1,
+            Err(e) => return Err(with_step("publish rename", e)),
+        }
     }
 }
 
@@ -4800,7 +4823,7 @@ mod tests {
         drop(pin_del_hold);
         assert!(
             pin_del_e.kind() == K::PermissionDenied
-                && pin_del_e.to_string().contains("pin existing target")
+                && pin_del_e.to_string().contains("publish rename")
                 && src_os(&pin_del_e) == Some(5)
                 && !pdir.join("stg_pin_del.bin").exists()
                 && !dst_p.join("pin_del.bin").exists()
@@ -5192,6 +5215,77 @@ mod tests {
     }
 
     #[test]
+    fn publish_rename_retries_transient_delete_block_and_exhausts_persistent_hold() {
+        use std::io::Write as _;
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let root = crate::test_tempdir::tempdir().unwrap();
+        let pdir = root.path().join("priv");
+        let ph = create_private_dir(&pdir).unwrap();
+        let target_name = OsStr::new("target.json");
+        let target_path = pdir.join(target_name);
+        let mut init = StagedPrivateFile::create_temp_in(&ph).unwrap();
+        init.write_all(b"initial").unwrap();
+        init.sync_all().unwrap();
+        init.publish_into(&ph, target_name, true).unwrap();
+
+        let open_no_del = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(wfs::FILE_SHARE_READ | wfs::FILE_SHARE_WRITE)
+                .open(&target_path)
+                .unwrap()
+        };
+        let held = std::rc::Rc::new(std::cell::RefCell::new(Some(open_no_del())));
+        let (held_h, seen) = (
+            std::rc::Rc::clone(&held),
+            std::rc::Rc::new(std::cell::Cell::new(0usize)),
+        );
+        let seen_h = std::rc::Rc::clone(&seen);
+        RETRY_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |n| {
+                seen_h.set(n + 1);
+                if n == 1 {
+                    let _ = held_h.borrow_mut().take();
+                }
+            }));
+        });
+        let mut s1 = StagedPrivateFile::create_temp_in(&ph).unwrap();
+        s1.write_all(b"updated").unwrap();
+        s1.sync_all().unwrap();
+        let pub_res = s1.publish_into(&ph, target_name, true);
+        RETRY_HOOK.with(|h| *h.borrow_mut() = None);
+        drop(held.borrow_mut().take());
+        pub_res.unwrap();
+        assert_eq!(seen.get(), 2);
+        assert_eq!(std::fs::read(&target_path).unwrap(), b"updated");
+
+        let held = open_no_del();
+        seen.set(0);
+        let seen_h = std::rc::Rc::clone(&seen);
+        RETRY_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(move |n| seen_h.set(n + 1))));
+        let mut s2 = StagedPrivateFile::create_temp_in(&ph).unwrap();
+        s2.write_all(b"never-published").unwrap();
+        s2.sync_all().unwrap();
+        let err = s2.publish_into(&ph, target_name, true).unwrap_err();
+        RETRY_HOOK.with(|h| *h.borrow_mut() = None);
+        drop(held);
+        assert_eq!(seen.get(), 10);
+        assert!(err.to_string().contains("publish rename"), "{err}");
+        let raw = std::error::Error::source(&err)
+            .and_then(|s| s.downcast_ref::<io::Error>())
+            .and_then(io::Error::raw_os_error);
+        assert!(matches!(raw, Some(5 | 32)), "{err} (raw={raw:?})");
+        assert_eq!(std::fs::read(&target_path).unwrap(), b"updated");
+        assert!(
+            std::fs::read_dir(&pdir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|e| !e.file_name().to_string_lossy().starts_with(".fleet-stage-"))
+        );
+    }
+
+    #[test]
     fn tighten_reverts_dacl_when_child_appears_during_update() {
         let root = tempfile::tempdir().unwrap();
         let (us, dp) = (current_user_sid_string().unwrap(), root.path().join("d"));
@@ -5277,6 +5371,35 @@ mod tests {
             cleanup_err(&err).map(io::Error::kind),
             Some(ErrorKind::PermissionDenied)
         );
+    }
+
+    #[test]
+    fn rename_handle_to_reports_access_denied_code() {
+        let root = crate::test_tempdir::tempdir().unwrap();
+        let pdir = root.path().join("priv");
+        let ph = create_private_dir(&pdir).unwrap();
+        let (name, path) = (OsStr::new("t.json"), pdir.join("t.json"));
+        StagedPrivateFile::create_temp_in(&ph)
+            .unwrap()
+            .publish_into(&ph, name, true)
+            .unwrap();
+        let orig = std::fs::metadata(&path).unwrap().permissions();
+        let mut ro = orig.clone();
+        ro.set_readonly(true);
+        std::fs::set_permissions(&path, ro).unwrap();
+        let s = StagedPrivateFile::create_temp_in(&ph).unwrap();
+        let err = rename_handle_to(&s.file, &ph, name, true).unwrap_err();
+        std::fs::set_permissions(&path, orig).unwrap();
+        assert_eq!(err.raw_os_error(), Some(5), "{err}");
+        let mut calls = 0usize;
+        retry_publish_rename(|n| {
+            calls = n + 1;
+            [5, 32]
+                .get(n)
+                .map_or(Ok(()), |&c| Err(io::Error::from_raw_os_error(c)))
+        })
+        .unwrap();
+        assert_eq!(calls, 3);
     }
 
     #[test]
