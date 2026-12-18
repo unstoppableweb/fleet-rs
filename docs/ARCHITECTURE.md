@@ -3074,13 +3074,11 @@ that harness is gone or at its usage limit and costs no model call.
     client read via `ImpersonateNamedPipeClient` `TokenUser` SID and
     `TokenStatistics` `AuthenticationId`, where `agents_job` Job Object
     membership is required for `Agent` and a handle-pinned
-    `NtQueryInformationProcess` ancestry walk -- falling back on
-    `ERROR_ACCESS_DENIED` to `NtQuerySystemInformation`
-    (`SystemProcessInformation`, requiring `NumberOfThreads > 0`) -- to a
+    `NtQueryInformationProcess` ancestry walk to a
     kernel root, or `ParentGone` from an absent or exited parent only when the
     daemon is detached (`Leads`) with no current or prior shared console
     (`shared-session` empty), establishes `Outside`, while `ParentGone` under
-    a shared console, unavailable `ERROR_ACCESS_DENIED` snapshots,
+    a shared console, `ERROR_ACCESS_DENIED` ancestors (no snapshot fallback),
     reversed-clock or cyclic walks (`Incomplete`), non-job processes claiming
     the daemon as parent, and indeterminate or agent-started daemon sessions
     fail closed to `Uncertain`; Windows clients verify the server's

@@ -914,6 +914,15 @@ mod tests {
         use tokio::time::timeout;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         struct ChildGuard(Option<ChildStdin>, Option<Child>);
+        impl ChildGuard {
+            fn wait_exit(&mut self, ms: u32) -> std::process::ExitStatus {
+                let (_, c) = (self.0.take(), self.1.as_mut().expect("child"));
+                let h = c.as_raw_handle().cast();
+                // SAFETY: `c` owns a live process handle while `self.1` holds it.
+                assert_eq!(unsafe { WaitForSingleObject(h, ms) }, 0);
+                self.1.take().unwrap().wait().unwrap()
+            }
+        }
         impl Drop for ChildGuard {
             fn drop(&mut self) {
                 let _ = self.0.take();
@@ -960,8 +969,7 @@ mod tests {
         assert_ne!(ok, 0, "DuplicateHandle: {}", io::Error::last_os_error());
         // SAFETY: `d` is an owned handle returned by `DuplicateHandle`.
         let mut dup_client = unsafe { std::fs::File::from_raw_handle(d.cast()) };
-        drop(cg.0.take());
-        assert!(cg.1.take().unwrap().wait().unwrap().success());
+        assert!(cg.wait_exit(10_000).success());
 
         let me = std::process::id();
         let me_start = fleet_proc::process_start_time(me).unwrap();
@@ -982,6 +990,7 @@ mod tests {
                 me,
                 false,
                 &sessions,
+                &std::sync::atomic::AtomicBool::new(false),
             );
             (bind, cls, server)
         })

@@ -123,11 +123,21 @@ async fn win_verify<T: Send + 'static>(
     stream: &Stream,
     guard: ConnGuard,
     deadline: Instant,
+    wait_ready: bool,
     f: impl FnOnce(Arc<std::sync::atomic::AtomicBool>) -> T + Send + 'static,
 ) -> Option<(ConnGuard, T)> {
     if Instant::now() >= deadline {
         let _ = stream.disconnect();
         return None;
+    }
+    // Wait for the first client write via readiness before splitting or polling read.
+    if wait_ready {
+        let ok = handshake::with_deadline(deadline, stream.readable()).await;
+        if !matches!(ok, Ok(Ok(()))) {
+            let _ = stream.disconnect();
+            tracing::info!("handshake failed or timed out");
+            return None;
+        }
     }
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = Arc::clone(&cancel);
@@ -243,19 +253,6 @@ async fn serve_inner(
                 return;
             }
         };
-        // Wait for the first client write via readiness before splitting or polling read.
-        match handshake::with_deadline(handshake_deadline, stream.readable()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                tracing::info!(%error, "handshake failed");
-                return;
-            }
-            Err(_) => {
-                let _ = stream.disconnect();
-                tracing::info!("handshake timed out");
-                return;
-            }
-        }
         let job = shared.kernel.deps.supervisor.outer_job().cloned();
         let sess = shared.sessions.clone();
         let run_verify = move |cancel: Arc<std::sync::atomic::AtomicBool>| {
@@ -275,11 +272,12 @@ async fn serve_inner(
                     me,
                     in_job,
                     &sess,
+                    &cancel,
                 ))
             })
         };
-        let (class, guard) = match win_verify(&stream, guard, handshake_deadline, run_verify).await
-        {
+        let dl = handshake_deadline;
+        let (class, guard) = match win_verify(&stream, guard, dl, true, run_verify).await {
             Some((g, Ok(class))) => (class, g),
             Some((_, Err(reject))) => {
                 log_windows_peer_reject(Some(peer_pid), &reject);
@@ -2003,38 +2001,58 @@ mod windows_conn_tests {
 
     #[tokio::test]
     async fn dynamic_sqos_anonymous_first_write_rejected_before_second_write() {
-        use std::{io::Write as _, os::windows::fs::OpenOptionsExt as _, sync::mpsc::channel};
+        use std::io::{Read as _, Write as _};
+        use std::{os::windows::fs::OpenOptionsExt as _, sync::mpsc::channel};
         use windows_sys::Win32::System::Threading::GetCurrentThread;
         use windows_sys::Win32::{Foundation::HANDLE, Security::RevertToSelf};
         #[link(name = "advapi32")]
         unsafe extern "system" {
             fn ImpersonateAnonymousToken(thread: HANDLE) -> i32;
         }
+        let (cod, mut frame) = (Codec::MessagePack, bytes::BytesMut::new());
+        let enc = fleet_protocol::encode_message_into;
+        let mut h = Hello {
+            protocol: ProtocolRange::CURRENT,
+            codec: cod,
+            client: ClientInfo {
+                kind: ClientKind::Cli,
+                name: "a".repeat(4000).into(),
+                version: "".into(),
+            },
+            features: vec![],
+        };
+        enc(&mut frame, cod, &ClientMessage::Hello(h.clone()), 8192).unwrap();
+        h.client.name.push_str(&"a".repeat(4096 - frame.len()));
+        frame.clear();
+        enc(&mut frame, cod, &ClientMessage::Hello(h), 8192).unwrap();
+        assert_eq!(frame.len(), 4096);
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true).write(true).security_qos_flags(0x0015_0000);
         let pipe = generate_pipe_path();
         let mut lis = WinPipeListener::bind(pipe.clone()).unwrap();
         let mut cli = opts.open(&pipe).unwrap();
-        let ((t1, r1), (t2, r2), (t3, r3)) = (channel(), channel(), channel());
+        let (tx, rx) = channel();
         let thr = std::thread::spawn(move || {
             // SAFETY: `GetCurrentThread` is the current thread pseudo-handle.
             assert_ne!(unsafe { ImpersonateAnonymousToken(GetCurrentThread()) }, 0);
-            let w1 = cli.write_all(b"1");
+            let w1 = cli.write_all(&frame);
             // SAFETY: Reverts active thread impersonation.
             assert_ne!(unsafe { RevertToSelf() }, 0);
-            let _ = (w1.unwrap(), r1.recv().unwrap());
-            let _ = (cli.write_all(b"2").unwrap(), t2.send(()), r3.recv());
+            let _ = (w1.unwrap(), cli.write_all(b"2").unwrap(), tx.send(()));
+            cli.read(&mut [0u8; 1])
         });
         let stream = lis.accept().await.unwrap();
         let cap = capture_peer_process(&stream).unwrap();
         let dup = duplicate_pipe_handle(&stream).unwrap();
-        stream.readable().await.unwrap();
-        let _ = (t1.send(()), r2.recv().unwrap());
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let run = move || verify_captured_peer_binding(dup.as_handle(), &cap, None);
-        let res = tokio::task::spawn_blocking(run).await.unwrap();
-        let _ = (t3.send(()), thr.join());
-        assert!(matches!(res, Err(PeerReject::SidMismatch)));
+        rx.recv().unwrap();
+        let dl = super::Instant::now() + Duration::from_secs(5);
+        let m = super::Arc::new(crate::server::Metrics::default());
+        let run = move |_| verify_captured_peer_binding(dup.as_handle(), &cap, None);
+        let out = win_verify(&stream, super::ConnGuard::new(&m), dl, true, run).await;
+        let ok = matches!(out, Some((_, Err(PeerReject::SidMismatch))));
+        drop((out, stream));
+        assert!(ok && m.connections.load(super::Ordering::Relaxed) == 0);
+        assert!(matches!(thr.join().unwrap(), Ok(0) | Err(_)));
     }
 
     #[test]
@@ -2102,7 +2120,7 @@ mod windows_conn_tests {
         assert_eq!(wh.write(b"x").await.unwrap_err().kind(), TimedOut);
         let m = super::Arc::new(crate::server::Metrics::default());
         let srv_p = rd.into_inner().0.unsplit(wh.0);
-        let ok = win_verify(&srv_p, super::ConnGuard::new(&m), exp, |_| ()).await;
+        let ok = win_verify(&srv_p, super::ConnGuard::new(&m), exp, false, |_| ()).await;
         assert!(ok.is_none() && m.connections.load(super::Ordering::Relaxed) == 0);
         assert!(matches!(cli.read(&mut [0u8; 1]).await, Ok(0) | Err(_)));
         let (dl, (mut peer, srv)) = (exp + Duration::from_secs(1), tokio::io::duplex(64));
@@ -2170,7 +2188,7 @@ mod windows_conn_tests {
             let res = verify_captured_peer_binding(dup.as_handle(), &cap, None);
             let _ = dtx.send((flag.load(super::Ordering::Acquire), res));
         };
-        let task = tokio::spawn(async move { win_verify(&srv, grd, dl, work).await });
+        let task = tokio::spawn(async move { win_verify(&srv, grd, dl, false, work).await });
         srx.await.unwrap();
         tokio::time::advance(Duration::from_secs(2)).await;
         assert!(task.await.unwrap().is_none() && m.connections.load(super::Ordering::Relaxed) == 1);

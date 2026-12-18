@@ -627,11 +627,9 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use std::collections::HashMap;
     use std::ffi::c_void;
-    use std::mem::{MaybeUninit, offset_of, size_of};
+    use std::mem::{MaybeUninit, size_of};
     use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
-    use std::ptr;
 
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, GetLastError, HANDLE, STILL_ACTIVE,
@@ -654,52 +652,10 @@ mod imp {
     }
     const _: () = assert!(size_of::<ProcessBasicInformation>() == 6 * size_of::<usize>());
 
-    #[repr(C)]
-    struct UnicodeString {
-        length: u16,
-        maximum_length: u16,
-        buffer: *mut u16,
-    }
-
-    #[repr(C)]
-    struct SystemProcessInformationPrefix {
-        next_entry_offset: u32,
-        number_of_threads: u32,
-        working_set_private_size: i64,
-        hard_fault_count: u32,
-        number_of_threads_high_watermark: u32,
-        cycle_time: u64,
-        create_time: i64,
-        user_time: i64,
-        kernel_time: i64,
-        image_name: UnicodeString,
-        base_priority: i32,
-        unique_process_id: usize,
-        inherited_from_unique_process_id: usize,
-    }
-    const _: () = assert!(offset_of!(SystemProcessInformationPrefix, create_time) == 0x20);
-    #[cfg(target_pointer_width = "64")]
-    const _: () = {
-        assert!(offset_of!(SystemProcessInformationPrefix, unique_process_id) == 0x50);
-        assert!(
-            offset_of!(
-                SystemProcessInformationPrefix,
-                inherited_from_unique_process_id
-            ) == 0x58
-        );
-    };
-
-    const SYSTEM_PROCESS_INFORMATION_CLASS: u32 = 5;
-    const STATUS_INFO_LENGTH_MISMATCH: i32 = i32::from_ne_bytes(0xC000_0004u32.to_ne_bytes());
-    const INITIAL_SYS_INFO_BYTES: usize = 256 * 1024;
-    const MAX_SYS_INFO_BYTES: usize = 64 * 1024 * 1024;
-    const MAX_SYS_INFO_ATTEMPTS: usize = 8;
-
     #[link(name = "ntdll")]
     unsafe extern "system" {
         fn NtQueryInformationProcess(p: HANDLE, c: u32, i: *mut c_void, l: u32, r: *mut u32)
         -> i32;
-        fn NtQuerySystemInformation(c: u32, i: *mut c_void, l: u32, r: *mut u32) -> i32;
     }
 
     /// Seconds between the Windows FILETIME epoch (1601-01-01) and the Unix
@@ -872,96 +828,7 @@ mod imp {
         (pbi_pid == expected).then_some((start, ppid, alive))
     }
 
-    type SnapMap = HashMap<u32, (u64, u32, bool)>;
-    pub(super) fn parse_system_process_info(bytes: &[u8]) -> Option<SnapMap> {
-        let min_entry = size_of::<SystemProcessInformationPrefix>();
-        if bytes.is_empty() {
-            return Some(HashMap::new());
-        }
-        let mut entries = HashMap::new();
-        let mut offset = 0usize;
-        loop {
-            let end = offset.checked_add(min_entry)?;
-            if end > bytes.len() {
-                return None;
-            }
-            // SAFETY: `offset + size_of::<SystemProcessInformationPrefix>() <= bytes.len()`
-            // and `read_unaligned` handles arbitrary byte offsets without alignment UB.
-            let entry = unsafe {
-                ptr::read_unaligned(
-                    bytes
-                        .as_ptr()
-                        .add(offset)
-                        .cast::<SystemProcessInformationPrefix>(),
-                )
-            };
-            if entry.unique_process_id != 0 {
-                let pid = u32::try_from(entry.unique_process_id).ok()?;
-                let ppid = u32::try_from(entry.inherited_from_unique_process_id).ok()?;
-                let start = u64::try_from(entry.create_time).ok()?;
-                let alive = entry.number_of_threads > 0;
-                if entries.insert(pid, (start, ppid, alive)).is_some() {
-                    return None;
-                }
-            }
-            let next = usize::try_from(entry.next_entry_offset).ok()?;
-            if next == 0 {
-                break;
-            }
-            if next < min_entry {
-                return None;
-            }
-            let next_offset = offset.checked_add(next)?;
-            if next_offset > bytes.len() {
-                return None;
-            }
-            offset = next_offset;
-        }
-        Some(entries)
-    }
-
-    pub(super) fn query_system_process_info() -> Option<HashMap<u32, (u64, u32, bool)>> {
-        let mut buf_bytes = INITIAL_SYS_INFO_BYTES;
-        for _ in 0..MAX_SYS_INFO_ATTEMPTS {
-            let words = buf_bytes.div_ceil(size_of::<u64>());
-            let alloc_bytes = words.checked_mul(size_of::<u64>())?;
-            let len = u32::try_from(alloc_bytes).ok()?;
-            let mut buf: Vec<u64> = vec![0; words];
-            let mut returned = 0u32;
-            // SAFETY: `buf` is writable for `len` bytes and aligned to 8 bytes;
-            // `returned` is a valid local `u32`.
-            let st = unsafe {
-                NtQuerySystemInformation(
-                    SYSTEM_PROCESS_INFORMATION_CLASS,
-                    buf.as_mut_ptr().cast(),
-                    len,
-                    &raw mut returned,
-                )
-            };
-            if st == STATUS_INFO_LENGTH_MISMATCH {
-                let hinted = usize::try_from(returned).ok()?.saturating_add(64 * 1024);
-                let next = buf_bytes.saturating_mul(2).max(hinted);
-                if next > MAX_SYS_INFO_BYTES {
-                    return None;
-                }
-                buf_bytes = next;
-                continue;
-            }
-            if st < 0 {
-                return None;
-            }
-            let used = usize::try_from(returned).ok()?;
-            if used == 0 || used > alloc_bytes {
-                return None;
-            }
-            // SAFETY: `buf` holds `alloc_bytes` initialized bytes and `used <= alloc_bytes`.
-            let raw = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), used) };
-            return parse_system_process_info(raw);
-        }
-        None
-    }
-
-    // Ancestry liveness and identity use kernel handle or thread state.
+    // Ancestry liveness and identity use kernel handle state.
     pub(super) fn classify_parent_info(
         info: Option<(u64, u32, bool)>,
         cur_start: u64,
@@ -975,31 +842,13 @@ mod imp {
         }
     }
 
-    pub(super) fn step_parent_from_entries(
-        ppid: u32,
-        cur_start: u64,
-        entries: Option<&SnapMap>,
-    ) -> super::StepResult {
-        use super::StepResult::{AccessDenied, Incomplete, Live};
-        let Some(entries) = entries else {
-            return AccessDenied;
-        };
-        match entries.get(&ppid).copied() {
-            Some((start, parent, true)) if start != 0 && start <= cur_start => Live(start, parent),
-            _ => Incomplete,
-        }
-    }
-
     pub(super) fn step_parent(ppid: u32, cur_start: u64) -> super::StepResult {
-        use super::StepResult::{Gone, Incomplete};
+        use super::StepResult::{AccessDenied, Gone, Incomplete};
         let info = match open_process(ppid, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE) {
             Ok(h) => read_handle_info(ppid, h.as_handle()),
             // `OpenProcess` returns `ERROR_INVALID_PARAMETER` when no kernel process object exists for `ppid`.
             Err(ERROR_INVALID_PARAMETER) => return Gone,
-            Err(ERROR_ACCESS_DENIED) => {
-                let s = query_system_process_info();
-                return step_parent_from_entries(ppid, cur_start, s.as_ref());
-            }
+            Err(ERROR_ACCESS_DENIED) => return AccessDenied,
             Err(_) => return Incomplete,
         };
         classify_parent_info(info, cur_start)
@@ -1062,12 +911,17 @@ fn walk_with_stepper(
     start: u64,
     first_ppid: u32,
     max_depth: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     mut step: impl FnMut(u32, u64) -> StepResult,
 ) -> ParentChain {
     use ParentChainStop as S;
+    use std::sync::atomic::Ordering;
     let done = |chain, stop| ParentChain { chain, stop };
     let (mut chain, mut cp, mut cs, mut pp) = (Vec::new(), pid, start, first_ppid);
     for _ in 0..max_depth {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return done(chain, S::Incomplete);
+        }
         if pp == 0 || pp == cp {
             return done(chain, S::Root);
         }
@@ -1109,13 +963,29 @@ pub fn walk_parent_chain_from_handle(
     handle: std::os::windows::io::BorrowedHandle<'_>,
     max_depth: usize,
 ) -> Option<(u64, ParentChain)> {
+    let no = std::sync::atomic::AtomicBool::new(false);
+    walk_parent_chain_from_handle_cancel(pid, handle, max_depth, &no)
+}
+
+/// Walks up to `max_depth` verified `(pid, start_time)` ancestors, stopping on `cancel`.
+#[cfg(windows)]
+#[must_use]
+pub fn walk_parent_chain_from_handle_cancel(
+    pid: u32,
+    handle: std::os::windows::io::BorrowedHandle<'_>,
+    max_depth: usize,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<(u64, ParentChain)> {
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
     let (start, ppid, alive) = imp::read_handle_info(pid, handle)?;
     if !alive {
         return None;
     }
     Some((
         start,
-        walk_with_stepper(pid, start, ppid, max_depth, imp::step_parent),
+        walk_with_stepper(pid, start, ppid, max_depth, Some(cancel), imp::step_parent),
     ))
 }
 
@@ -1395,17 +1265,8 @@ mod tests {
         assert!(!handle_is_alive(child.as_handle()));
         assert_eq!(live_process_start_time(pid), None);
         assert!(walk_parent_chain_from_handle(pid, child.as_handle(), 8).is_none());
-        assert!(matches!(
-            imp::step_parent_from_entries(pid, u64::MAX, None),
-            StepResult::AccessDenied
-        ));
         let (rev, gone) = (imp::step_parent(pid, cst - 1), imp::step_parent(pid, cst));
         assert!(matches!((rev, gone), (Incomplete, Gone)));
-        let live = imp::query_system_process_info();
-        assert!(matches!(
-            imp::step_parent_from_entries(pid, u64::MAX, live.as_ref()),
-            Incomplete
-        ));
 
         // Closing the child handle via `wait` + `drop` finishes cleanup; the
         // process remains reported non-existent and never live.
@@ -1414,7 +1275,7 @@ mod tests {
         assert_eq!(process_exists(pid), Some(false));
         assert_ne!(process_is_zombie(pid), Some(false));
 
-        let run = |ppid, d, f: fn(u32, u64) -> StepResult| walk_with_stepper(10, 500, ppid, d, f);
+        let run = |p, d, f: fn(u32, u64) -> StepResult| walk_with_stepper(10, 500, p, d, None, f);
         let pc = |chain, stop| ParentChain { chain, stop };
         assert_eq!(run(20, 4, |_, _| Live(600, 0)).stop, S::Incomplete);
         assert_eq!(run(20, 4, |_, _| Live(0, 0)).stop, S::Incomplete);
@@ -1463,91 +1324,20 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_system_process_info_fallback_and_current_walk() {
+    fn windows_current_walk_and_cancellation() {
         use ParentChainStop as S;
-        use imp::step_parent_from_entries as ss;
-        use std::collections::HashMap;
-
-        // Build two valid 96-byte entries plus one zero-thread exited entry.
-        const ENTRY_SIZE: usize = 96;
-        let write_entry =
-            |buf: &mut [u8], next: u32, threads: u32, create: i64, pid: u64, ppid: u64| {
-                buf[0..4].copy_from_slice(&next.to_ne_bytes());
-                buf[4..8].copy_from_slice(&threads.to_ne_bytes());
-                buf[0x20..0x28].copy_from_slice(&create.to_ne_bytes());
-                #[cfg(target_pointer_width = "64")]
-                {
-                    buf[0x50..0x58].copy_from_slice(&pid.to_ne_bytes());
-                    buf[0x58..0x60].copy_from_slice(&ppid.to_ne_bytes());
-                }
-                #[cfg(target_pointer_width = "32")]
-                {
-                    buf[0x44..0x48].copy_from_slice(&u32::try_from(pid).unwrap().to_ne_bytes());
-                    buf[0x48..0x4C].copy_from_slice(&u32::try_from(ppid).unwrap().to_ne_bytes());
-                }
-            };
-
-        let mut raw = vec![0u8; ENTRY_SIZE * 3];
-        write_entry(&mut raw[0..ENTRY_SIZE], 96, 2, 1000, 200, 4);
-        write_entry(&mut raw[ENTRY_SIZE..ENTRY_SIZE * 2], 96, 0, 900, 300, 4);
-        write_entry(&mut raw[ENTRY_SIZE * 2..ENTRY_SIZE * 3], 0, 8, 500, 4, 0);
-
-        let parsed = imp::parse_system_process_info(&raw).expect("valid buffer");
-        assert_eq!(parsed.get(&200), Some(&(1000, 4, true)));
-        assert_eq!(parsed.get(&4), Some(&(500, 0, true)));
-        assert_eq!(parsed.get(&300), Some(&(900, 4, false)));
-
-        // Reject truncated buffer, short stride, and out-of-bounds NextEntryOffset.
-        assert!(imp::parse_system_process_info(&raw[..32]).is_none());
-        let mut short_stride = vec![0u8; ENTRY_SIZE * 2];
-        write_entry(&mut short_stride[0..ENTRY_SIZE], 16, 1, 1000, 200, 4);
-        assert!(imp::parse_system_process_info(&short_stride).is_none());
-        let mut oob = vec![0u8; ENTRY_SIZE];
-        write_entry(&mut oob[0..ENTRY_SIZE], 256, 1, 1000, 200, 4);
-        assert!(imp::parse_system_process_info(&oob).is_none());
-
-        // Reject negative create_time and duplicate live PIDs fail-closed.
-        let mut neg_time = vec![0u8; ENTRY_SIZE];
-        write_entry(&mut neg_time[0..ENTRY_SIZE], 0, 1, -1, 200, 4);
-        assert!(imp::parse_system_process_info(&neg_time).is_none());
-        let mut dup_pid = vec![0u8; ENTRY_SIZE * 2];
-        write_entry(&mut dup_pid[0..ENTRY_SIZE], 96, 1, 1000, 200, 4);
-        write_entry(&mut dup_pid[ENTRY_SIZE..ENTRY_SIZE * 2], 0, 1, 1001, 200, 4);
-        assert!(imp::parse_system_process_info(&dup_pid).is_none());
-
-        let p = Some(&parsed);
-        let walked = walk_with_stepper(500, 1500, 200, 8, |pid, cs| ss(pid, cs, p));
-        assert_eq!(walked.chain, vec![(200, 1000), (4, 500)]);
-        assert_eq!(walked.stop, S::Root);
-        assert!(matches!(ss(300, 1500, p), StepResult::Incomplete));
-        assert!(matches!(ss(300, 800, p), StepResult::Incomplete));
-
-        let reused_map = HashMap::from([(200, (2000, 4, true))]);
-        let reused = walk_with_stepper(500, 1500, 200, 8, |p, cs| ss(p, cs, Some(&reused_map)));
-        assert_eq!(reused.stop, S::Incomplete);
-
-        let empty = HashMap::new();
-        let missing = walk_with_stepper(500, 1500, 200, 8, |p, cs| ss(p, cs, Some(&empty)));
-        assert_eq!(missing.stop, S::Incomplete);
-
-        let failed = walk_with_stepper(500, 1500, 200, 8, |p, cs| ss(p, cs, None));
-        assert_eq!(failed.stop, S::AccessDenied);
-
-        // Live query includes this process with matching creation time.
-        let me = std::process::id();
-        let me_start = process_start_time(me).expect("own start time");
-        let live_entries = imp::query_system_process_info().expect("live system process info");
-        let (snap_start, _, snap_alive) = live_entries.get(&me).copied().expect("own entry");
-        assert_eq!((snap_start, snap_alive), (me_start, true));
-
-        // Live walk of the current process reaches Root or ParentGone.
-        let (walk_start, chain) = walk_parent_chain_current(64).expect("walk current");
-        assert_eq!(walk_start, me_start);
-        assert!(
-            matches!(chain.stop, S::Root | S::ParentGone),
-            "unexpected stop: {:?}",
-            chain.stop
-        );
+        use StepResult::{AccessDenied as D, Live as L};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (ws, chain) = walk_parent_chain_current(64).expect("walk current");
+        assert_eq!(ws, process_start_time(std::process::id()).unwrap());
+        let ok = matches!(chain.stop, S::Root | S::ParentGone | S::AccessDenied);
+        let (cancel, mut n, mut hops) = (AtomicBool::new(false), 0usize, 0usize);
+        let denied = walk_with_stepper(10, 500, 20, 4, None, |_, _| (n += 1, D).1);
+        let step = |_, _| (hops += 1, cancel.store(true, Ordering::Release), L(400, 30)).2;
+        let mid = walk_with_stepper(10, 500, 20, 4, Some(&cancel), step);
+        let pre = walk_with_stepper(10, 500, 20, 4, Some(&cancel), |_, _| panic!("no hop"));
+        let got = (denied.stop, n, mid.stop, mid.chain.len(), hops, pre.stop);
+        assert!(ok && got == (S::AccessDenied, 1, S::Incomplete, 1, 1, S::Incomplete));
     }
 
     #[cfg(windows)]

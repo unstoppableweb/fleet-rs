@@ -491,8 +491,10 @@ pub(crate) fn classify_windows_blocking(
     me: u32,
     in_agents_job: bool,
     sessions: &Sessions,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> PeerClass {
-    let Some(peer) = peer.filter(|&pid| pid != 0) else {
+    let stop = || cancel.load(std::sync::atomic::Ordering::Acquire);
+    let Some(peer) = peer.filter(|&pid| pid != 0 && !stop()) else {
         return PeerClass::Uncertain;
     };
     if peer == me {
@@ -501,7 +503,8 @@ pub(crate) fn classify_windows_blocking(
     let Some(h) = peer_handle else {
         return PeerClass::Uncertain;
     };
-    let Some((st, walked)) = fleet_proc::walk_parent_chain_from_handle(peer, h, MAX_WALK) else {
+    let walk = fleet_proc::walk_parent_chain_from_handle_cancel(peer, h, MAX_WALK, cancel);
+    let Some((st, walked)) = walk.filter(|_| !stop()) else {
         return PeerClass::Uncertain;
     };
     let in_con = if matches!(sessions.daemon, DaemonSession::Shares(_)) {
@@ -509,14 +512,15 @@ pub(crate) fn classify_windows_blocking(
     } else {
         Some(false)
     };
-    let alive = || fleet_proc::handle_is_alive(h);
+    let alive = || !stop() && fleet_proc::handle_is_alive(h);
+    let start_of = |p| (!stop()).then(|| process_start_time(p)).flatten();
     classify_with_walk(
         (peer, st),
         (me, in_agents_job, in_con),
         &walked,
         sessions,
         alive,
-        process_start_time,
+        start_of,
     )
 }
 
@@ -1057,7 +1061,8 @@ mod win_tests {
             shared_before_started: prev,
         };
         let det = mk(D::Leads(me), me_st, vec![], vec![], false);
-        let c0 = |p| classify_windows_blocking(p, None, me, false, &det);
+        let no = std::sync::atomic::AtomicBool::new(false);
+        let c0 = |p| classify_windows_blocking(p, None, me, false, &det, &no);
         assert_eq!(c0(Some(me)), P::InProcess);
         assert_eq!((c0(None), c0(Some(0))), (P::Uncertain, P::Uncertain));
 
@@ -1130,7 +1135,7 @@ mod win_tests {
         let punk = mk(D::Leads(other), ost, vec![], vec![], true);
         let stale = mk(D::Leads(other), ost, vec![], vec![(me, 1)], false);
         let bh = ph.as_handle();
-        let live = |m, j, s: &Sessions| classify_windows_blocking(Some(cpid), Some(bh), m, j, s);
+        let live = |m, j, s| classify_windows_blocking(Some(cpid), Some(bh), m, j, s, &no);
         let root = Some(ProcessIdentity {
             pid: cpid,
             start_time: cst,
@@ -1449,8 +1454,9 @@ mod win_tests {
                 .expect("walk non-job child");
         assert!(walked.chain.contains(&(me, me_st)));
 
-        let class =
-            classify_windows_blocking(Some(child_pid), Some(query_h.as_handle()), me, false, &det);
+        let no = std::sync::atomic::AtomicBool::new(false);
+        let h = query_h.as_handle();
+        let class = classify_windows_blocking(Some(child_pid), Some(h), me, false, &det, &no);
         assert_eq!(class, P::Uncertain);
     }
 }
