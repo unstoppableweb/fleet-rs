@@ -1020,7 +1020,12 @@ async fn resumable_unauthorized_limits_terminal_and_rotation() {
 
 #[tokio::test]
 async fn resumable_backoff_cancellation_keeps_unauthorized_budget() {
-    use fleet_protocol::{ClientKind, GoodbyeReason::Unauthorized};
+    use fleet_protocol::{
+        Challenge, ClientKind, ClientMessage, Codec, GoodbyeReason::Unauthorized, Nonce,
+        ProtocolRange, ServerCodec, ServerMessage,
+    };
+    use futures::{SinkExt as _, StreamExt as _};
+    use tokio_util::codec::Framed;
 
     // ClientKind::Remote with no remote proof does not mark token_auth_rejected.
     let rd = FakeDaemon::start();
@@ -1070,9 +1075,29 @@ async fn resumable_backoff_cancellation_keeps_unauthorized_budget() {
         for _ in 0..4 {
             let s = sd.accept_stream().await;
             sn.fetch_add(1, Ordering::SeqCst);
-            let _ = Fake::accept(s, &Script::default()).await;
             if let Some(tx) = tx.take() {
+                let mut io = Framed::new(s, ServerCodec::pre_auth(Codec::MessagePack));
+                let Some(Ok(Ok(ClientMessage::Hello(h)))) = io.next().await else {
+                    panic!("expected Hello");
+                };
+                io.codec_mut().set_codec(h.codec);
+                let ch = Challenge {
+                    nonce: Nonce::random(),
+                    server_protocol: ProtocolRange::CURRENT,
+                };
+                io.send(ServerMessage::Challenge(ch)).await.unwrap();
+                let Some(Ok(Ok(ClientMessage::Auth(_)))) = io.next().await else {
+                    panic!("expected Auth");
+                };
+                io.send(ServerMessage::Goodbye {
+                    reason: Unauthorized,
+                })
+                .await
+                .unwrap();
+                let _ = io.next().await;
                 let _ = tx.send(());
+            } else {
+                let _ = Fake::accept(s, &Script::default()).await;
             }
         }
     });
@@ -1080,12 +1105,14 @@ async fn resumable_backoff_cancellation_keeps_unauthorized_budget() {
     {
         let next_fut = sub.next();
         tokio::pin!(next_fut);
-        tokio::select! { _ = &mut next_fut => panic!("remains in backoff"), _ = rx => {} }
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), &mut next_fut)
-                .await
-                .is_err()
-        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                _ = &mut next_fut => panic!("remains in backoff"),
+                res = rx => res.unwrap(),
+            }
+        })
+        .await
+        .expect("first rejection enters backoff");
     }
     assert_eq!(n.load(Ordering::SeqCst), 1);
     let item = tokio::time::timeout(Duration::from_secs(2), sub.next())
