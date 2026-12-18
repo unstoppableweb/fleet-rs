@@ -14,7 +14,7 @@ use fleet_core::{Change, SessionId};
 use fleet_protocol::error::ErrorCode;
 use fleet_protocol::request::StopScope;
 use fleet_store::WriteCmd;
-use fleet_store::broker_delivery::{EndEvidence, GenerationId, GenerationState, Write, generation};
+use fleet_store::broker_delivery::{GenerationId, GenerationState, Write, generation};
 use parking_lot::MutexGuard;
 use serde_json::{Value, json};
 
@@ -50,6 +50,15 @@ enum Delivery {
     Start { position: Option<usize> },
     /// Injected into the running turn.
     Steer,
+}
+
+impl State {
+    fn check_followup(&self, child: SessionId) -> ServiceResult<()> {
+        if self.runs.get(&child).is_some_and(|run| !run.admits(None)) {
+            return Err(ServiceError::conflict(super::error::DELEGATE_RETRY_WAIT));
+        }
+        Ok(())
+    }
 }
 
 impl Inner {
@@ -157,15 +166,6 @@ impl Inner {
                 _ => {}
             }
         }
-        let check_wait = move |st: &State| {
-            if let Some(run) = st.runs.get(&child)
-                && let (Some(retry), Some(wait)) = (&run.retry_wait, run.owned_wait)
-                && wait.evidence == EndEvidence::Waiting(retry.id)
-            {
-                return Err(ServiceError::conflict(super::error::DELEGATE_RETRY_WAIT));
-            }
-            Ok(())
-        };
         // A new model or effort is checked and stored before the message is
         // accepted, so the turn that message starts (now, or when a slot
         // frees) runs with it. If the message is then refused (capacity), the
@@ -187,7 +187,7 @@ impl Inner {
                         let processes = processes.clone();
                         Box::pin(async move {
                             inner.check_message_reach(caller, &processes, child).await?;
-                            check_wait(&inner.state.lock())
+                            inner.state.lock().check_followup(child)
                         })
                     });
                     guard
@@ -242,7 +242,7 @@ impl Inner {
 
         let queued: Result<_, ToolError> = async {
             let (mut st, current) = self.followup_snapshot(child).await?;
-            check_wait(&st)?;
+            st.check_followup(child)?;
             let rec = current.as_ref().unwrap_or(&rec);
             if restart.is_some() && st.runs.contains_key(&child) {
                 return Err(ToolError::conflict(

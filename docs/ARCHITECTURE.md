@@ -9281,7 +9281,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     `[daemon].delegate_retries` defaults to `false` for HTTP hints.
     `[daemon].delegate_capacity_retries` defaults to `true` for Codex delegates only.
     The failed completion's `error.message` must equal `Selected model is at capacity. Please try a different model.`
-    The adapter sends the turn ID before the turn ends. The broker uses the same session, model and effort.
+    The adapter sends the turn ID before the turn ends. The broker keeps the session, model,
+    effort and speed. It refuses a retry if the endpoint ID or native sign-in choice changes.
+    The capacity retry binds the route choice of the session, not the account behind it.
+    Fleet defers child reports and refuses parent follow-ups while the capacity retry is pending.
     It waits 60, 120, 300, 600 and 600 s, plus less than 30 s each time.
     The child transcript shows each wait. After six refusals the parent gets one failure with `5 retries; 6 tries`.
     Stopping only the parent ends its delegates' pending retry waits. Other

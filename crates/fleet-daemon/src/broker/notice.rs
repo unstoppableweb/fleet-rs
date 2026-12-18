@@ -46,7 +46,9 @@ use fleet_store::broker_delivery::{GenerationId, WakeReservation, steer};
 use fleet_store::slot_reservation::SlotReservationProof;
 
 use super::settle::{DAEMON_RESTARTED, Outcome};
-use super::state::{Away, GrantedJob, Job, Life, Mail, NoticeEntry, Notices, State, TurnStamp};
+use super::state::{
+    Away, Continuation, GrantedJob, Job, Life, Mail, NoticeEntry, Notices, State, TurnStamp,
+};
 use super::{Inner, ResumeAttempt};
 use crate::ctx::{OpenOrigin, RequestCtx};
 use crate::error::{ServiceError, UnsentCause};
@@ -684,6 +686,11 @@ impl Inner {
             if st.fresh_scans.contains_key(&parent) {
                 return Delivery::Later;
             }
+            if let Some(run) = st.runs.get(&parent)
+                && !run.admits(Some(Continuation::Report))
+            {
+                return Delivery::Later;
+            }
             let Some(batch) = st.notices_in(parent, life) else {
                 return Delivery::Held;
             };
@@ -754,7 +761,8 @@ impl Inner {
             let Some(attempt) = attempt else {
                 return Delivery::Held;
             };
-            match self.claim_continuation(attempt, None).await {
+            let source = Some(Continuation::Report);
+            match self.claim_continuation(attempt, source).await {
                 Ok(claim) => *continuation = claim.map(|(wake, ..)| wake),
                 Err(error) if error.not_sent => return Delivery::ReadRetry,
                 Err(error) => {
@@ -1265,7 +1273,7 @@ impl Inner {
                 Err(Delivery::Later)
             };
         };
-        if run.settlement_pending {
+        if run.settlement_pending || !run.admits(Some(Continuation::Report)) {
             return Err(Delivery::Later);
         }
         let root = run.rec.root;

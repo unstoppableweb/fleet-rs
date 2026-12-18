@@ -1517,6 +1517,7 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   postpone the handoff. A send then uses the current harness and the session
   posts a notice, whether or not it had to reopen. The handoff stays pending.
   A Codex capacity retry uses the current harness and leaves a queued handoff pending.
+  Fleet refuses the retry if the endpoint ID or native sign-in choice changes.
   After Fleet confirms the old process exited, a failed transcript write alone
   does not postpone the handoff. Fleet uses its stored transcript and posts a
   `handoff_transcript_gap` notice if some records may be missing. A checked

@@ -9603,12 +9603,13 @@ impl Actor {
                 tokens.effort.clone_from(&active.effort);
             }
         }
-        let (background, delegate, endpoint) = {
+        let (background, delegate, endpoint, native_sign_in) = {
             let row = self.live.row.lock();
             (
                 !row.background.is_empty(),
                 row.parent.is_some(),
                 row.endpoint,
+                row.native_sign_in,
             )
         };
         let pending = matches!(&self.pending_turn, Some((t, _)) if *t == turn);
@@ -9980,7 +9981,7 @@ impl Actor {
             };
             if let Some((model, effort, speed)) = capacity {
                 let harness = self.live.row.lock().harness.clone();
-                hooks.capacity_turn_ended(event, harness, model, effort, speed);
+                hooks.capacity_turn_ended(event, harness, model, effort, speed, native_sign_in);
             } else {
                 hooks.turn_ended(event);
             }

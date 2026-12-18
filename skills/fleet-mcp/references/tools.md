@@ -63,6 +63,7 @@ A source history checkpoint can postpone a queued handoff.
 `fleet_session_send` uses the current harness in that case, whether or not it
 had to reopen. The session posts a `handoff_checkpoint_pending` notice.
 A Codex capacity retry uses the current harness and leaves a queued handoff pending.
+Fleet refuses the retry if the endpoint ID or native sign-in choice changes.
 After confirmed exit, a failed transcript write does not postpone the handoff.
 The session posts `handoff_transcript_gap` if the stored transcript may be incomplete.
 

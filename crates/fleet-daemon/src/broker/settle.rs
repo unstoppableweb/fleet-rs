@@ -33,8 +33,8 @@ use uuid::Uuid;
 use super::persist::{SETTLEMENT_ACK_BUDGET, SettlementProof};
 use super::read::{message_text, truncate_bytes};
 use super::state::{
-    Away, BackgroundWait, Caps, ExpiryPhase, GrantedJob, Hold, Job, Life, NoticeEntry,
-    ReportTiming, ResumeAttempt, ResumeJob, RetryWait, State, TurnStamp,
+    Away, BackgroundWait, Caps, Continuation, ExpiryPhase, GrantedJob, Hold, Job, Life,
+    NoticeEntry, ReportTiming, ResumeAttempt, ResumeJob, RetryWait, State, TurnStamp,
 };
 use super::{HookEvent, Inner};
 use crate::error::{ServiceError, ServiceResult};
@@ -587,6 +587,14 @@ impl Inner {
                         && run.observed_turn() == Some(stamp)
                     {
                         run.settling = false;
+                        if run
+                            .retry_wait
+                            .as_ref()
+                            .is_some_and(|retry| retry.id == wait)
+                        {
+                            run.retry_wait = None;
+                            inner.arm_notice_locked(&mut state, child);
+                        }
                     }
                     tracing::warn!(session = %child, %reason, "exact turn wait was refused");
                     return;
@@ -686,16 +694,14 @@ impl Inner {
                             && run.rec.generation == stamp.generation
                             && run.turn == Some(stamp)
                             && run.observed_turn() == Some(stamp)
-                            && run.owned_wait.is_some_and(|end| {
-                                end.turn == proof.turn && end.evidence == EndEvidence::Waiting(wait)
-                            })
+                            && run.owned_wait.is_some_and(|end| end.turn == proof.turn)
                     })
                 {
                     return;
                 }
                 let limits = inner.limits();
                 let caps = Caps::of(&limits);
-                if retry.cancel.is_cancelled()
+                if !st.runs[&child].admits(Some(Continuation::Retry(&retry)))
                     || !parent_visible
                     || st.away.get(&parent) == Some(&Away::Stopped)
                     || st.retry_blocked(root, child)
@@ -1961,6 +1967,10 @@ impl Inner {
             );
             self.interest_changed(st, parent);
         }
+        let recheck = st
+            .runs
+            .get(&child)
+            .is_some_and(|run| run.retries > 0 || !run.admits(Some(Continuation::Report)));
         if continues {
             if let Some(run) = st.runs.get_mut(&child) {
                 run.rec = record.clone();
@@ -1976,6 +1986,7 @@ impl Inner {
                 run.resume_after_stop = false;
                 run.pending_end = None;
                 run.reset_turns(false);
+                run.retry_wait = None;
                 run.background_wait = None;
                 run.wake_queued = false;
                 run.live_ticket = None;
@@ -1991,6 +2002,9 @@ impl Inner {
             if st.remove_kid(parent) == 0 && away == Some(Away::Stopped) {
                 st.away.remove(&parent);
             }
+        }
+        if recheck && st.notices.contains_key(&child) {
+            self.arm_notice_locked(st, child);
         }
         if matches!(durability, SettlementState::Quarantined)
             && !record.notified

@@ -1579,6 +1579,8 @@ impl Inner {
                     if let Some(expected) = capacity {
                         let row = inner.sessions.get(child).await?;
                         if row.harness != expected.harness
+                            || row.endpoint != expected.endpoint
+                            || row.native_sign_in != expected.native_sign_in
                             || row.model != expected.model
                             || row.reasoning_effort != expected.effort
                             || row.speed != expected.speed
@@ -1589,7 +1591,8 @@ impl Inner {
                     inner.check_resume_owner(attempt)
                 })
             });
-            let continuation = match self.claim_continuation(attempt, retry.as_ref()).await {
+            let source = retry.as_ref().map(super::state::Continuation::Retry);
+            let continuation = match self.claim_continuation(attempt, source).await {
                 Ok(claim) => claim.map(|(wake, ..)| wake),
                 Err(error) if error.not_sent => {
                     if let Some(retry) = &retry {

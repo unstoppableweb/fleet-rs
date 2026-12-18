@@ -32,7 +32,7 @@ use compact_str::CompactString;
 use fleet_core::model::{Delegation, DelegationStatus, DelegationWait, HarnessRef, PermissionMode};
 use fleet_core::{EndpointId, ProjectId, ReservationId, SessionId, Timestamp, TurnId, WorktreeId};
 use fleet_harness::LaunchCancellation;
-use fleet_store::broker_delivery::GenerationId;
+use fleet_store::broker_delivery::{EndEvidence, GenerationId};
 use fleet_store::slot_reservation::{ReservationIssuer, SlotReservation, SlotReservationProof};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -208,6 +208,8 @@ pub(super) type RetrySender = (SessionId, QueuedAuthority);
 #[derive(Clone)]
 pub(super) struct CapacitySettings {
     pub(super) harness: HarnessRef,
+    pub(super) endpoint: Option<EndpointId>,
+    pub(super) native_sign_in: Option<bool>,
     pub(super) model: Option<CompactString>,
     pub(super) effort: Option<CompactString>,
     pub(super) speed: fleet_core::SessionSpeed,
@@ -219,6 +221,13 @@ pub(super) struct RetryWait {
     pub(super) id: Uuid,
     pub(super) cancel: CancellationToken,
     pub(super) reopening: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Continuation<'a> {
+    Report,
+    Person,
+    Retry(&'a RetryWait),
 }
 
 /// Work waiting for a slot of its tree, in FIFO order.
@@ -477,8 +486,34 @@ impl Run {
         self.submitting.or(self.turn)
     }
 
+    pub(super) fn admits(&self, source: Option<Continuation<'_>>) -> bool {
+        if let Some((stamp, Some(_), _)) = &self.pending_retry
+            && self.observed_turn() == Some(*stamp)
+        {
+            return false;
+        }
+        let Some(wait) = &self.retry_wait else {
+            return !matches!(source, Some(Continuation::Retry(_)));
+        };
+        let published = self
+            .owned_wait
+            .is_some_and(|end| end.evidence == EndEvidence::Waiting(wait.id));
+        match source {
+            Some(Continuation::Retry(retry)) => {
+                published && wait.id == retry.id && !retry.cancel.is_cancelled()
+            }
+            Some(Continuation::Person) => published,
+            Some(Continuation::Report) => published && wait.capacity.is_none(),
+            None => !published && wait.capacity.is_none(),
+        }
+    }
+
     pub(super) fn cancel_retry(&mut self) -> Option<Uuid> {
-        self.pending_retry = None;
+        if let Some((_, Some(_), sender)) = &mut self.pending_retry {
+            *sender = None;
+        } else {
+            self.pending_retry = None;
+        }
         let retry = self.retry_wait.as_ref()?;
         retry.cancel.cancel();
         Some(retry.id)
@@ -1714,15 +1749,11 @@ impl State {
             let run = self.runs.get_mut(&owner);
             if let Job::Resume(resume) = &job
                 && let Some(retry) = &resume.retry
-                && (retry.cancel.is_cancelled()
-                    || !run.as_ref().is_some_and(|run| {
-                        run.reservation.is_none()
-                            && !run.settling
-                            && run.owned_wait.is_some_and(|end| {
-                                end.evidence
-                                    == fleet_store::broker_delivery::EndEvidence::Waiting(retry.id)
-                            })
-                    }))
+                && !run.as_ref().is_some_and(|run| {
+                    run.reservation.is_none()
+                        && !run.settling
+                        && run.admits(Some(Continuation::Retry(retry)))
+                })
             {
                 continue;
             }
@@ -1741,7 +1772,11 @@ impl State {
                 }
                 continue;
             }
+            let wake = matches!(job, Job::Wake { .. });
             match run {
+                Some(run) if wake && !run.admits(Some(Continuation::Report)) => {
+                    run.wake_queued = false;
+                }
                 Some(run) if run.reservation.is_none() && !run.settlement_pending => {
                     let reservation = run.reserve_slot(issuer).proof();
                     match &job {
