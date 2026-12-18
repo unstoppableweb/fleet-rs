@@ -41,6 +41,8 @@ pub struct RequestCtx {
     /// and any session proof; never the client's self-description). See
     /// [`Caller`].
     pub caller: Caller,
+    #[cfg(unix)]
+    pub(crate) list_peer: Option<crate::server::ListPeer>,
     pub(crate) tool_credential_generation: Option<u64>,
     pub(crate) local_repair: Option<Arc<LocalRepair>>,
 }
@@ -63,6 +65,8 @@ impl RequestCtx {
             cancel: CancellationToken::new(),
             queue: None,
             caller: Caller::Internal,
+            #[cfg(unix)]
+            list_peer: None,
             tool_credential_generation: None,
             local_repair: None,
         }

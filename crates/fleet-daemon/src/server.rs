@@ -64,6 +64,8 @@ mod handshake;
 mod idle;
 #[cfg(any(unix, windows))]
 mod peer;
+#[cfg(unix)]
+pub(crate) use peer::ListPeer;
 #[cfg(any(unix, windows))]
 mod sub;
 #[cfg(windows)]
@@ -379,24 +381,166 @@ pub struct InstanceLock {
     #[cfg(windows)]
     file: Arc<std::fs::File>,
     #[cfg(windows)]
-    home: PathBuf,
-    #[cfg(any(unix, windows))]
+    run_dir: std::fs::File,
+    #[cfg(windows)]
+    home_id: fleet_core::win_fs::StableFileId,
+    #[cfg(windows)]
+    pipe: PathBuf,
+    #[cfg(unix)]
     starting: Option<PathBuf>,
+    #[cfg(windows)]
+    starting: Option<fleet_core::win_fs::StableFileId>,
+    #[cfg(windows)]
+    pub(super) mcp_token_id: std::sync::OnceLock<fleet_core::win_fs::StableFileId>,
 }
 
 /// Owned handle keeping the Windows instance lock alive across a blocking vault startup sweep.
 #[cfg(windows)]
 #[derive(Debug)]
 pub(crate) struct VaultSweepGuard {
-    _file: Arc<std::fs::File>,
-    home: PathBuf,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "keeps instance lock handle alive")
+    )]
+    lock_file: Arc<std::fs::File>,
+    home_id: fleet_core::win_fs::StableFileId,
 }
 
 #[cfg(windows)]
 impl VaultSweepGuard {
-    pub(crate) fn home_dir(&self) -> &Path {
-        &self.home
+    pub(crate) const fn home_id(&self) -> fleet_core::win_fs::StableFileId {
+        self.home_id
     }
+
+    #[cfg(test)]
+    pub(crate) fn with_home_id(&self, home_id: fleet_core::win_fs::StableFileId) -> Self {
+        Self {
+            lock_file: Arc::clone(&self.lock_file),
+            home_id,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn prepare_and_pin_home_and_run(
+    abs_home: &Path,
+    abs_run: &Path,
+) -> Result<(fleet_core::win_fs::StableFileId, std::fs::File)> {
+    use fleet_core::win_fs::{
+        ChildDisposition, ChildKind, DIR_READ_ACCESS, SHARE_NO_DELETE, file_identity,
+        open_child_no_follow, open_dir_walk_pinned_no_follow,
+        walk_existing_prefix_pinned_no_follow,
+    };
+    let bad = |msg: &'static str| {
+        ServerError::io(
+            "validate run dir",
+            abs_run,
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg),
+        )
+    };
+    let Some(run_leaf) = abs_run.file_name() else {
+        return Err(bad("run dir has no leaf"));
+    };
+    if !run_leaf
+        .to_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("run"))
+    {
+        return Err(bad("run dir does not match home dir"));
+    }
+    let Some(run_parent) = abs_run.parent() else {
+        return Err(bad("run dir has no parent"));
+    };
+    let pin_run = |home_h: &std::fs::File, run_h: std::fs::File| -> Result<std::fs::File> {
+        let e = |err| ServerError::io("pin run dir", abs_run, err);
+        let first = file_identity(&run_h)
+            .and_then(|i| i.stable_id())
+            .map_err(e)?;
+        let pin = open_child_no_follow(
+            home_h,
+            run_leaf,
+            DIR_READ_ACCESS,
+            SHARE_NO_DELETE,
+            ChildDisposition::OpenExisting,
+            ChildKind::Directory,
+        )
+        .map_err(e)?;
+        if file_identity(&pin).and_then(|i| i.stable_id()).map_err(e)? != first {
+            return Err(bad("run dir handle mismatch"));
+        }
+        Ok(pin)
+    };
+    let (home_id, run_pin) = match (
+        open_dir_walk_pinned_no_follow(abs_home),
+        open_dir_walk_pinned_no_follow(run_parent),
+    ) {
+        (Ok(hp), Ok(rp)) => {
+            let hid = file_identity(hp.dir())
+                .and_then(|i| i.stable_id())
+                .map_err(|e| ServerError::io("inspect home dir", abs_home, e))?;
+            let rid = file_identity(rp.dir())
+                .and_then(|i| i.stable_id())
+                .map_err(|e| ServerError::io("inspect run parent", run_parent, e))?;
+            if hid != rid {
+                return Err(bad("run dir does not match home dir"));
+            }
+            let run_h =
+                crate::win_fs::create_private_child_dir(hp.dir(), run_leaf).map_err(|e| {
+                    ServerError::io(
+                        "prepare run dir",
+                        abs_run,
+                        crate::win_fs::dir_sharing_err(abs_run, e),
+                    )
+                })?;
+            (hid, pin_run(hp.dir(), run_h)?)
+        }
+        (Err(he), Err(re))
+            if he.kind() == std::io::ErrorKind::NotFound
+                && re.kind() == std::io::ErrorKind::NotFound =>
+        {
+            let (mut hp, h_tail) = walk_existing_prefix_pinned_no_follow(abs_home)
+                .map_err(|e| ServerError::io("walk home dir", abs_home, e))?;
+            let (rp, r_tail) = walk_existing_prefix_pinned_no_follow(run_parent)
+                .map_err(|e| ServerError::io("walk run parent", run_parent, e))?;
+            let (Some(hd), Some(rd)) = (hp.last(), rp.last()) else {
+                return Err(bad("missing existing ancestor"));
+            };
+            let hid = file_identity(hd)
+                .and_then(|i| i.stable_id())
+                .map_err(|e| ServerError::io("inspect home ancestor", abs_home, e))?;
+            let rid = file_identity(rd)
+                .and_then(|i| i.stable_id())
+                .map_err(|e| ServerError::io("inspect run ancestor", run_parent, e))?;
+            let tail_eq =
+                h_tail.len() == r_tail.len() && h_tail.iter().zip(&r_tail).all(|(a, b)| a == b);
+            if hid != rid || !tail_eq {
+                return Err(bad("run dir does not match home dir"));
+            }
+            for comp in &h_tail {
+                let cur = hp.last().ok_or_else(|| bad("missing existing ancestor"))?;
+                let next = crate::win_fs::create_private_intermediate_dir(cur, comp)
+                    .map_err(|e| ServerError::io("prepare home dir", abs_home, e))?;
+                hp.push(next);
+            }
+            let home_h = hp.last().ok_or_else(|| bad("missing home dir"))?;
+            let home_id = file_identity(home_h)
+                .and_then(|i| i.stable_id())
+                .map_err(|e| ServerError::io("inspect home dir", abs_home, e))?;
+            let run_h = crate::win_fs::create_private_child_dir(home_h, run_leaf).map_err(|e| {
+                ServerError::io(
+                    "prepare run dir",
+                    abs_run,
+                    crate::win_fs::dir_sharing_err(abs_run, e),
+                )
+            })?;
+            (home_id, pin_run(home_h, run_h)?)
+        }
+        (Ok(_), Err(e)) | (Err(e), Ok(_)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(bad("run dir does not match home dir"));
+        }
+        (Err(e), _) => return Err(ServerError::io("open home dir", abs_home, e)),
+        (_, Err(e)) => return Err(ServerError::io("open run parent", run_parent, e)),
+    };
+    Ok((home_id, run_pin))
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -430,12 +574,34 @@ impl InstanceLock {
         .await
     }
 
+    /// Writes the HTTP MCP token file and records its Windows file id for cleanup.
+    pub fn write_mcp_token(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        #[cfg(unix)]
+        files::write_atomic(path, bytes, 0o600)?;
+        #[cfg(windows)]
+        {
+            let id = files::write_atomic_in_dir(&self.run_dir, path, "mcp.token".as_ref(), bytes)?;
+            let _ = self.mcp_token_id.set(id);
+        }
+        Ok(())
+    }
+
     #[cfg(windows)]
     pub(crate) fn vault_sweep_guard(&self) -> VaultSweepGuard {
         VaultSweepGuard {
-            _file: Arc::clone(&self.file),
-            home: self.home.clone(),
+            lock_file: Arc::clone(&self.file),
+            home_id: self.home_id,
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn pipe_path(&self) -> &Path {
+        &self.pipe
+    }
+
+    #[cfg(windows)]
+    pub(crate) const fn run_dir(&self) -> &std::fs::File {
+        &self.run_dir
     }
 
     #[cfg(all(test, windows))]
@@ -451,78 +617,98 @@ impl InstanceLock {
         #[cfg(windows)] before_sweep: impl FnOnce() + Send + 'static,
     ) -> Result<Self> {
         #[cfg(windows)]
-        let home = {
+        let (abs_run, home_id, run_dir_h) = {
             let abs_home = std::path::absolute(&paths.home)
                 .map_err(|e| ServerError::io("resolve home dir", &paths.home, e))?;
             let abs_run = std::path::absolute(&paths.run_dir)
                 .map_err(|e| ServerError::io("resolve run dir", &paths.run_dir, e))?;
-            let expected_run = abs_home.join("run");
-            let parent_ok = abs_run
-                .parent()
-                .is_some_and(|p| fleet_core::win_fs::path_eq_ci(p, &abs_home));
-            if !parent_ok || !fleet_core::win_fs::path_eq_ci(&abs_run, &expected_run) {
-                return Err(ServerError::io(
-                    "validate run dir",
-                    &paths.run_dir,
-                    std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "run dir does not match home dir",
-                    ),
-                ));
-            }
-            abs_home
+            let (home_id, run_dir_h) = prepare_and_pin_home_and_run(&abs_home, &abs_run)?;
+            (abs_run, home_id, run_dir_h)
         };
+        #[cfg(unix)]
         files::ensure_run_dir(&paths.run_dir)?;
+        #[cfg(windows)]
+        let file = {
+            let lock_socket = win_pipe::read_pipe_name_in_dir(&run_dir_h)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| paths.socket.clone());
+            files::acquire_lock(&run_dir_h, &paths.run_dir, &lock_socket).await?
+        };
+        #[cfg(unix)]
         let file = files::acquire_lock(&paths.run_dir, &paths.socket).await?;
         #[cfg(unix)]
-        let live = paths.socket.exists() && files::socket_is_live(&paths.socket).await;
-        #[cfg(windows)]
-        let live = files::socket_is_live(&paths.socket).await?;
-        if live {
-            // E.g. an older daemon that predates the lock file.
-            return Err(ServerError::AlreadyRunning {
-                socket: paths.socket.clone(),
-            });
+        {
+            if paths.socket.exists() && files::socket_is_live(&paths.socket).await {
+                // E.g. an older daemon that predates the lock file.
+                return Err(ServerError::AlreadyRunning {
+                    socket: paths.socket.clone(),
+                });
+            }
+            let starting = paths.run_dir.join("starting.json");
+            let status = format!("{{\"pid\":{},\"state\":\"starting\"}}", std::process::id());
+            let starting = match files::write_atomic(&starting, status.as_bytes(), 0o600) {
+                Ok(()) => Some(starting),
+                Err(error) => {
+                    tracing::warn!(%error, "could not publish advisory startup status");
+                    None
+                }
+            };
+            Ok(Self {
+                _file: file,
+                starting,
+            })
         }
-        let starting = paths.run_dir.join("starting.json");
-        let status = format!("{{\"pid\":{},\"state\":\"starting\"}}", std::process::id());
-        #[cfg(unix)]
-        let res = files::write_atomic(&starting, status.as_bytes(), 0o600);
         #[cfg(windows)]
-        let (file, res) = {
-            let (run_dir, p) = (paths.run_dir.clone(), starting.clone());
-            // Keep `file` owned inside the blocking task so cancelling the async future
-            // cannot release the instance lock while the leftover sweep or marker write runs.
+        {
+            let (run_dir, p) = (paths.run_dir.clone(), abs_run.join("starting.json"));
+            let status = format!("{{\"pid\":{},\"state\":\"starting\"}}", std::process::id());
+            // Build `InstanceLock` inside the blocking task while holding `file`.
+            // Dropping `InstanceLock` on cancellation removes `starting.json` before releasing `fleetd.lock`.
             tokio::task::spawn_blocking(move || {
                 before_sweep();
-                let abs = std::path::absolute(&run_dir)
+                let pipe_file = abs_run.join(win_pipe::PIPE_NAME_FILE);
+                let stored = win_pipe::read_pipe_name_in_dir(&run_dir_h)
+                    .map_err(|e| ServerError::io("read named pipe name", &pipe_file, e))?;
+                let (pipe, need_write) = match stored {
+                    Some(p) => (p, false),
+                    None => (win_pipe::generate_pipe_path(), true),
+                };
+                if win_pipe::probe_pipe_is_live(&pipe)
+                    .map_err(|e| ServerError::io("probe named pipe", &pipe, e))?
+                {
+                    return Err(ServerError::AlreadyRunning { socket: pipe });
+                }
+                crate::win_fs::sweep_private_staging_leftovers_in(&run_dir_h)
                     .map_err(|e| ServerError::io("sweep run dir", &run_dir, e))?;
-                crate::win_fs::sweep_private_staging_leftovers(&abs)
-                    .map_err(|e| ServerError::io("sweep run dir", &run_dir, e))?;
-                let res = files::write_atomic(&p, status.as_bytes(), 0o600);
-                Ok::<_, ServerError>((Arc::new(file), res))
+                if need_write {
+                    let pipe_text = pipe.to_string_lossy();
+                    let pf = std::ffi::OsStr::new(win_pipe::PIPE_NAME_FILE);
+                    files::write_atomic_in_dir(&run_dir_h, &pipe_file, pf, pipe_text.as_bytes())?;
+                }
+                let sf = std::ffi::OsStr::new("starting.json");
+                let wr = files::write_atomic_in_dir(&run_dir_h, &p, sf, status.as_bytes());
+                let starting = match wr {
+                    Ok(id) => Some(id),
+                    Err(error) => {
+                        tracing::warn!(%error, "could not publish advisory startup status");
+                        None
+                    }
+                };
+                Ok::<_, ServerError>(Self {
+                    file: Arc::new(file),
+                    run_dir: run_dir_h,
+                    home_id,
+                    pipe,
+                    starting,
+                    mcp_token_id: std::sync::OnceLock::new(),
+                })
             })
             .await
             .map_err(|e| {
                 ServerError::io("sweep run dir", &paths.run_dir, std::io::Error::other(e))
-            })??
-        };
-        let starting = match res {
-            Ok(()) => Some(starting),
-            Err(error) => {
-                tracing::warn!(%error, "could not publish advisory startup status");
-                None
-            }
-        };
-        Ok(Self {
-            #[cfg(unix)]
-            _file: file,
-            #[cfg(windows)]
-            file,
-            #[cfg(windows)]
-            home,
-            starting,
-        })
+            })?
+        }
     }
 }
 
@@ -532,7 +718,12 @@ impl InstanceLock {
         let Some(starting) = &self.starting else {
             return;
         };
-        if let Err(error) = std::fs::remove_file(starting)
+        #[cfg(unix)]
+        let res = std::fs::remove_file(starting);
+        #[cfg(windows)]
+        let res =
+            crate::win_fs::delete_private_child_in_dir(&self.run_dir, "starting.json", *starting);
+        if let Err(error) = res
             && error.kind() != std::io::ErrorKind::NotFound
         {
             tracing::warn!(%error, "could not remove startup status");
@@ -631,6 +822,107 @@ impl Server {
         Self::bind_locked(kernel, opts, lock)
     }
 
+    fn publish_ipc(
+        paths: &crate::config::Paths,
+        info: &fleet_protocol::DaemonInfo,
+        mcp_http: Option<&fleet_protocol::McpHttpInfo>,
+        lock: InstanceLock,
+    ) -> Result<(Listener, FilesGuard, String, peer::Sessions)> {
+        #[cfg(unix)]
+        if paths.socket.exists() {
+            // We hold the lock and the probe found nobody listening.
+            tracing::info!(socket = %paths.socket.display(), "removing stale socket");
+            files::remove_socket_file(&paths.socket)?;
+        }
+
+        let token = files::new_token();
+        #[cfg(unix)]
+        files::write_atomic(&paths.token, token.as_bytes(), 0o600)?;
+        #[cfg(windows)]
+        files::write_atomic_in_dir(
+            lock.run_dir(),
+            &paths.token,
+            "token".as_ref(),
+            token.as_bytes(),
+        )?;
+
+        #[cfg(unix)]
+        let socket: &Path = &paths.socket;
+        #[cfg(windows)]
+        let socket_buf = lock.pipe_path().to_path_buf();
+        #[cfg(windows)]
+        let socket: &Path = &socket_buf;
+
+        #[cfg(unix)]
+        let listener = UnixListener::bind(&paths.socket)
+            .map_err(|e| ServerError::io("bind socket", &paths.socket, e))?;
+        #[cfg(windows)]
+        let listener = win_pipe::WinPipeListener::bind(socket.to_path_buf())
+            .map_err(|e| ServerError::io("bind named pipe", socket, e))?;
+        // From here on the guard removes the socket if anything below fails.
+        #[cfg_attr(unix, expect(unused_mut, reason = "Windows sets discovery_id below"))]
+        let mut files = FilesGuard {
+            socket: socket.to_path_buf(),
+            discovery: paths.discovery.clone(),
+            mcp_token: paths.mcp_token.clone(),
+            #[cfg(windows)]
+            discovery_id: None,
+            lock,
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| ServerError::io("chmod socket", &paths.socket, e))?;
+        }
+
+        let discovery = Discovery {
+            pid: info.pid,
+            started_at: info.started_at,
+            version: info.version.clone(),
+            protocol: ProtocolRange::CURRENT,
+            socket: socket.to_path_buf(),
+            mcp_http: mcp_http.cloned(),
+        };
+        let json = serde_json::to_vec_pretty(&discovery).map_err(|e| {
+            ServerError::io(
+                "encode discovery",
+                &paths.discovery,
+                std::io::Error::other(e),
+            )
+        })?;
+        #[cfg(unix)]
+        files::write_atomic(&paths.discovery, &json, 0o600)?;
+        #[cfg(windows)]
+        {
+            files.discovery_id = Some(files::write_atomic_in_dir(
+                files.lock.run_dir(),
+                &paths.discovery,
+                "daemon.json".as_ref(),
+                &json,
+            )?);
+        }
+        files.lock.startup_complete();
+
+        tracing::info!(
+            socket = %socket.display(),
+            pid = info.pid,
+            "fleetd listening"
+        );
+        let sessions = peer::sessions_at_start(
+            &paths.run_dir,
+            #[cfg(windows)]
+            Some(files.lock.run_dir()),
+            peer::daemon_session(std::process::id()),
+        )
+        .map_err(|source| ServerError::Io {
+            context: "record the shared terminal session in",
+            path: paths.run_dir.clone(),
+            source,
+        })?;
+        Ok((listener, files, token, sessions))
+    }
+
     /// Replaces any stale socket (Unix) and binds, publishing the token and
     /// discovery file.
     ///
@@ -644,68 +936,9 @@ impl Server {
         lock: InstanceLock,
     ) -> Result<Self> {
         let paths = Arc::clone(&kernel.deps.paths);
-        #[cfg(unix)]
-        if paths.socket.exists() {
-            // We hold the lock and the probe found nobody listening.
-            tracing::info!(socket = %paths.socket.display(), "removing stale socket");
-            files::remove_socket_file(&paths.socket)?;
-        }
-
-        let token = files::new_token();
-        files::write_atomic(&paths.token, token.as_bytes(), 0o600)?;
-
-        #[cfg(unix)]
-        let listener = UnixListener::bind(&paths.socket)
-            .map_err(|e| ServerError::io("bind socket", &paths.socket, e))?;
-        #[cfg(windows)]
-        let listener = win_pipe::WinPipeListener::bind(paths.socket.clone())
-            .map_err(|e| ServerError::io("bind named pipe", &paths.socket, e))?;
-        // From here on the guard removes the socket if anything below fails.
-        let files = FilesGuard {
-            socket: paths.socket.clone(),
-            discovery: paths.discovery.clone(),
-            mcp_token: paths.mcp_token.clone(),
-            lock,
-        };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| ServerError::io("chmod socket", &paths.socket, e))?;
-        }
-
-        let info = kernel.info();
-        let discovery = Discovery {
-            pid: info.pid,
-            started_at: info.started_at,
-            version: info.version.clone(),
-            protocol: ProtocolRange::CURRENT,
-            socket: paths.socket.clone(),
-            mcp_http: kernel.mcp_http().cloned(),
-        };
-        let json = serde_json::to_vec_pretty(&discovery).map_err(|e| {
-            ServerError::io(
-                "encode discovery",
-                &paths.discovery,
-                std::io::Error::other(e),
-            )
-        })?;
-        files::write_atomic(&paths.discovery, &json, 0o600)?;
-        files.lock.startup_complete();
-
-        tracing::info!(
-            socket = %paths.socket.display(),
-            pid = info.pid,
-            "fleetd listening"
-        );
+        let (listener, files, token, sessions) =
+            Self::publish_ipc(&paths, kernel.info(), kernel.mcp_http(), lock)?;
         let request_slots = Arc::new(tokio::sync::Semaphore::new(opts.max_requests.max(1)));
-        let sessions =
-            peer::sessions_at_start(&paths.run_dir, peer::daemon_session(std::process::id()))
-                .map_err(|source| ServerError::Io {
-                    context: "record the shared terminal session in",
-                    path: paths.run_dir.clone(),
-                    source,
-                })?;
         // The restart sweep's survivors: never taken for the person.
         if !sessions.shared_before.is_empty() {
             tracing::warn!(
@@ -900,4 +1133,58 @@ fn accept(shared: &Arc<Shared>, stream: Stream) {
     shared
         .conns
         .spawn(conn::serve(Arc::clone(shared), stream, id, guard));
+}
+
+#[cfg(all(test, windows))]
+mod win_tests {
+    use super::*;
+
+    #[test]
+    fn verified_run_dir_stays_pinned_against_rename() {
+        let d = crate::test_tempdir::tempdir().unwrap();
+        let r = d.path().join("run");
+        let _pin = prepare_and_pin_home_and_run(d.path(), &r).unwrap();
+        assert!(std::fs::rename(&r, d.path().join("run-moved")).is_err());
+    }
+
+    #[tokio::test]
+    async fn fresh_verbatim_home_acquires_instance_lock() {
+        let d = crate::test_tempdir::tempdir().unwrap();
+        let v = PathBuf::from(format!(r"\\?\{}", d.path().display()));
+        let paths = crate::config::Paths::new(&v);
+        let lock = InstanceLock::acquire(&paths).await.unwrap();
+        let pipe = lock.pipe_path().to_path_buf();
+        let info = fleet_protocol::DaemonInfo {
+            pid: std::process::id(),
+            version: "test".into(),
+            started_at: fleet_core::Timestamp::now(),
+            build: None,
+        };
+        let (_listener, files, token, _sessions) =
+            Server::publish_ipc(&paths, &info, None, lock).unwrap();
+        assert!(
+            std::fs::read_to_string(&paths.token).unwrap() == token,
+            "published token mismatch"
+        );
+        let disc: Discovery =
+            serde_json::from_slice(&std::fs::read(&paths.discovery).unwrap()).unwrap();
+        assert_eq!(disc.socket, pipe);
+        drop(files);
+        assert!(!paths.discovery.exists());
+    }
+
+    #[tokio::test]
+    async fn live_pipe_skips_staging_sweep() {
+        let d = crate::test_tempdir::tempdir().unwrap();
+        let paths = crate::config::Paths::new(d.path());
+        let lock = InstanceLock::acquire(&paths).await.unwrap();
+        let pipe = lock.pipe_path().to_path_buf();
+        drop(lock);
+        let _listener = win_pipe::WinPipeListener::bind(pipe).unwrap();
+        let staged = paths.run_dir.join(".fleet-stage-live");
+        std::fs::write(&staged, b"keep").unwrap();
+        let err = InstanceLock::acquire(&paths).await.unwrap_err();
+        assert!(matches!(err, ServerError::AlreadyRunning { .. }), "{err:?}");
+        assert!(staged.exists());
+    }
 }

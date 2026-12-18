@@ -95,19 +95,9 @@ impl Paths {
         }
         #[cfg(windows)]
         {
-            let path = self.run_dir.join("fleetd.lock");
-            let file = match fleet_core::win_ipc_acl::open_private_file(&path, false) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-                Err(error) => return Err(ClientError::io("open daemon lock", error)),
-            };
-            match file.try_lock() {
-                Ok(()) => Ok(false), // released by dropping this handle
-                Err(std::fs::TryLockError::WouldBlock) => Ok(true),
-                Err(std::fs::TryLockError::Error(error)) => {
-                    Err(ClientError::io("probe daemon lock", error))
-                }
-            }
+            self.daemon_is_locked_until(
+                std::time::Instant::now() + fleet_core::win_ipc_acl::SHARING_RETRY_BUDGET,
+            )
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -118,6 +108,23 @@ impl Paths {
                     "daemon lock probing is not implemented on this platform",
                 ),
             ))
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn daemon_is_locked_until(&self, deadline: std::time::Instant) -> Result<bool> {
+        let path = self.run_dir.join("fleetd.lock");
+        let file = match fleet_core::win_ipc_acl::open_private_file_until(&path, false, deadline) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(ClientError::io("open daemon lock", error)),
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(false), // released by dropping this handle
+            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+            Err(std::fs::TryLockError::Error(error)) => {
+                Err(ClientError::io("probe daemon lock", error))
+            }
         }
     }
 
@@ -177,21 +184,20 @@ impl Paths {
     /// Best-effort PID of a daemon in startup, including backup/migration.
     #[cfg(windows)]
     pub fn starting_pid(&self) -> Option<u32> {
-        use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+        let pid = Self::read_starting_marker(&self.run_dir.join("starting.json"))?;
+        (crate::process::is_alive(pid) && self.daemon_is_locked().ok()?).then_some(pid)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn read_starting_marker(path: &Path) -> Option<u32> {
         #[derive(Deserialize)]
         struct Starting {
             pid: u32,
             state: String,
         }
-        // `FILE_FLAG_OPEN_REPARSE_POINT` = 0x0020_0000; `REPARSE_POINT` = 0x0400.
-        let mut opts = std::fs::OpenOptions::new();
-        let file = opts
-            .read(true)
-            .custom_flags(0x0020_0000)
-            .open(self.run_dir.join("starting.json"))
-            .ok()?;
+        let file = fleet_core::win_ipc_acl::open_private_read(path).ok()?;
         let meta = file.metadata().ok()?;
-        if (meta.file_attributes() & 0x0400) != 0 || !meta.is_file() || meta.len() > 4096 {
+        if !meta.is_file() || meta.len() > 4096 {
             return None;
         }
         let mut buf = Vec::new();
@@ -199,10 +205,10 @@ impl Paths {
         if buf.len() > 4096 {
             return None;
         }
-        let st = serde_json::from_slice::<Starting>(&buf)
+        serde_json::from_slice::<Starting>(&buf)
             .ok()
-            .filter(|s| s.state == "starting")?;
-        (crate::process::is_alive(st.pid) && self.daemon_is_locked().ok()?).then_some(st.pid)
+            .filter(|s| s.state == "starting")
+            .map(|s| s.pid)
     }
 
     /// Best-effort PID of a daemon in startup, including backup/migration.

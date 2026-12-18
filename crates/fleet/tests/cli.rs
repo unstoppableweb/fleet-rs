@@ -49,12 +49,93 @@ use fleet::{Fleet, bench, fleetd_bin, metric};
 use steer_agent::install_steering_fixture;
 
 #[test]
+fn run_mcp_compat() {
+    let fleet = Fleet::new();
+    let offline = fleet.output(&["run", "mcp", "--json"]);
+    assert_eq!(offline.status.code(), Some(1));
+    assert_eq!(offline.stdout, b"");
+    assert!(String::from_utf8_lossy(&offline.stderr).contains("unavailable"));
+    for args in [
+        vec!["run", "mcp", "docs"],
+        vec!["run", "mcp", "docs", "get"],
+    ] {
+        assert_eq!(fleet.output(&args).status.code(), Some(2));
+    }
+    assert!(fleet.daemon_pid().is_none());
+}
+
+#[test]
 fn run_tool_does_not_start_daemon() {
     let fleet = Fleet::new();
     let output = fleet.output(&["run", "tool", "fleet_sessions"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("daemon is not running"));
     assert!(fleet.daemon_pid().is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_mcp_io() {
+    use fleet_protocol::{ErrorCode, ProtoError, RequestBody};
+    use serde_json::json;
+
+    let mut old = fleet_protocol::Manifest::current();
+    old.methods
+        .retain(|name| name != "list_session_mcp_servers");
+    let missing = run_with_contract_daemon(&["run", "mcp"], old, [], async |mut command| {
+        command.output().await.unwrap()
+    })
+    .await;
+    assert_eq!(missing.status.code(), Some(1));
+    assert_eq!(missing.stdout, b"");
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("unavailable"));
+    let limit = fleet_core::plugins::MAX_ENABLED_MCP_SERVERS;
+    for count in [limit, limit + 1] {
+        let servers: Vec<_> = (0..count)
+            .map(|index| json!({"name":format!("server-{index:02}"),"readiness":"configured"}))
+            .collect();
+        let data = json!({"servers":servers});
+        let reply = json!({"ok":{"type":"session_mcp_servers","data":data}});
+        let output = run_scripted_cli(
+            &["run", "mcp"],
+            [(RequestBody::ListSessionMcpServers, reply)],
+        )
+        .await;
+        if count == limit {
+            assert!(output.status.success());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                data
+            );
+        } else {
+            assert_eq!(output.status.code(), Some(1));
+            assert_eq!(output.stdout, b"");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("unavailable"));
+        }
+    }
+    let data = json!({"servers":[{"name":"docs","readiness":"needs_value"}]});
+    for args in [&["run", "mcp"][..], &["run", "mcp", "--json"]] {
+        let reply = json!({"ok":{"type":"session_mcp_servers","data":data}});
+        let output = run_scripted_cli(args, [(RequestBody::ListSessionMcpServers, reply)]).await;
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            data
+        );
+        for (code, expected) in [
+            (ErrorCode::Unauthorized, "refused"),
+            (ErrorCode::Timeout, "unavailable"),
+        ] {
+            let reply = json!({"err":ProtoError::new(code, "fixture-detail")});
+            let output =
+                run_scripted_cli(args, [(RequestBody::ListSessionMcpServers, reply)]).await;
+            assert_eq!(output.status.code(), Some(1));
+            assert_eq!(output.stdout, b"");
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(error.contains(expected));
+            assert!(!error.contains("fixture-detail"));
+        }
+    }
 }
 
 #[tokio::test]

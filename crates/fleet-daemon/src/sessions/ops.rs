@@ -71,6 +71,7 @@ pub(super) struct FirstTurnSpec {
     pub(super) usage_stop: Option<UsageStopGuard>,
     pub(super) riders: Vec<super::TurnRider>,
     pub(super) delivery: Option<super::hooks::PendingTurnClaim>,
+    pub(super) mail: Option<crate::broker::MailClaimHandle>,
     /// A scheduled send (see [`TurnPlan::scheduled`]).
     pub(super) scheduled: bool,
     retry_busy: bool,
@@ -103,6 +104,7 @@ impl From<FirstTurn> for FirstTurnSpec {
             usage_stop: turn.usage_stop,
             riders: turn.riders,
             delivery: turn.delivery,
+            mail: turn.mail,
             scheduled: turn.scheduled,
             retry_busy: turn.retry_busy,
             interactive_person: turn.interactive_person,
@@ -360,6 +362,7 @@ pub(super) struct TurnPlan {
     /// Independently guarded blocks already merged into the input.
     pub(super) riders: Vec<super::TurnRider>,
     pub(super) delivery: Option<super::hooks::PendingTurnClaim>,
+    pub(super) mail: Option<crate::broker::MailClaimHandle>,
     /// The interruption generation a restart continuation continues (it
     /// folds held reports in while keeping `System` provenance).
     pub(super) restart_continuation: Option<Timestamp>,
@@ -426,7 +429,7 @@ impl Env {
         request: OpenRequest<'_>,
         options: Option<&SendOptions>,
         mut plan: TurnPlan,
-    ) -> ServiceResult<(TurnId, bool)> {
+    ) -> ServiceResult<(TurnId, bool, super::ActorLife)> {
         let restart_continuation = plan.restart_continuation;
         let continuation = options.is_some() && plan.dispatch_fence.is_some();
         self.check_open().map_err(ServiceError::not_sent)?;
@@ -488,6 +491,7 @@ impl Env {
                                         dispatch_fence: plan.dispatch_fence.clone(),
                                         riders: plan.riders.clone(),
                                         delivery: plan.delivery.clone(),
+                                        mail: plan.mail.clone(),
                                         cancel: request.caller.clone(),
                                         reply,
                                     }))
@@ -561,9 +565,10 @@ impl Env {
                         attempts -= 1;
                         continue;
                     }
+                    let life = || live.generation.clone();
                     match sent {
-                        Ok(StartTurnOutcome::Started(turn)) => return Ok((turn, false)),
-                        Ok(StartTurnOutcome::Held(turn)) => return Ok((turn, true)),
+                        Ok(StartTurnOutcome::Started(turn)) => return Ok((turn, false, life())),
+                        Ok(StartTurnOutcome::Held(turn)) => return Ok((turn, true, life())),
                         Err(CallError::Rejected(e)) => return Err(e),
                         Err(CallError::Busy(e)) | Ok(StartTurnOutcome::RetryAfterUnsentEnd(e))
                             if plan.scheduled && options.is_none_or(|o| !o.steer) =>
@@ -721,7 +726,7 @@ impl Env {
                             (options, plan),
                         ))
                         .await
-                        .map(|turn| (turn, false));
+                        .map(|(turn, life)| (turn, false, life));
                     }
                     // Someone claimed it between the lookup and the claim.
                 }
@@ -848,7 +853,7 @@ impl Env {
         provenance: Provenance,
         request: OpenRequest<'_>,
         (options, plan): (Option<&SendOptions>, TurnPlan),
-    ) -> ServiceResult<TurnId> {
+    ) -> ServiceResult<(TurnId, super::ActorLife)> {
         let origin = request.origin;
         let session = self
             .store()
@@ -973,7 +978,7 @@ impl Env {
         provenance: Provenance,
         request: OpenRequest<'_>,
         (mut plan, retry_busy): (TurnPlan, bool),
-    ) -> ServiceResult<TurnId> {
+    ) -> ServiceResult<(TurnId, super::ActorLife)> {
         let id = session.id;
         let applying = plan.hand_off
             || session
@@ -1116,6 +1121,7 @@ impl Env {
             choice_authority: None,
             usage_stop: plan.usage_stop,
             riders: plan.riders,
+            mail: plan.mail,
             delivery: plan.delivery.or_else(|| {
                 prepared
                     .claim
@@ -1138,7 +1144,7 @@ impl Env {
             live.seen_by_person();
         }
         drop(reopening);
-        Ok(turn)
+        Ok((turn, live.generation.clone()))
     }
 
     /// Opens the harness of a session that has none (parked, or a stopped one
@@ -1721,6 +1727,7 @@ impl Env {
                 usage_stop: f.usage_stop,
                 riders: f.riders,
                 delivery: f.delivery,
+                mail: f.mail,
                 announce_failure: f.announce_failure,
                 confirm_startup_effort: f.confirm_startup_effort,
                 scheduled: f.scheduled,

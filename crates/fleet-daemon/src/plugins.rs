@@ -30,7 +30,7 @@ mod builtin;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use compact_str::CompactString;
@@ -230,6 +230,7 @@ pub struct PluginService {
     catalog_lock: AsyncMutex<()>,
     /// Serializes read-modify-write of stored selections.
     selection_lock: Arc<AsyncMutex<()>>,
+    sessions: OnceLock<Weak<crate::sessions::SessionManager>>,
     /// Where catalog and project-default changes are announced.
     catalogs: CatalogEvents,
 }
@@ -272,6 +273,7 @@ impl PluginService {
             memo: Mutex::new(HashMap::new()),
             catalog_lock: AsyncMutex::new(()),
             selection_lock: Arc::new(AsyncMutex::new(())),
+            sessions: OnceLock::new(),
             catalogs,
         };
         // Refresh before restoring sessions; record bumps enabled selections
@@ -313,6 +315,16 @@ impl PluginService {
     #[must_use]
     pub(crate) fn selection_lock(&self) -> Arc<AsyncMutex<()>> {
         Arc::clone(&self.selection_lock)
+    }
+
+    pub(crate) fn register_sessions(&self, sessions: Weak<crate::sessions::SessionManager>) {
+        let _ = self.sessions.set(sessions);
+    }
+
+    pub(crate) fn invalidate_mcp_list(&self, id: SessionId) {
+        if let Some(sessions) = self.sessions.get().and_then(Weak::upgrade) {
+            sessions.invalidate_mcp_list(id);
+        }
     }
 
     /// Catalog lock for the atomic importer migration. Catalog mutations take
@@ -638,6 +650,7 @@ impl PluginService {
             }
             record.generation += 1;
             let session = SessionId::from_uuid(uuid::Uuid::from_bytes(id));
+            self.invalidate_mcp_list(session);
             affected.push(session);
             writes.push(WriteCmd::PutPluginSelection {
                 scope: SelectionScope::Session(session),
@@ -677,6 +690,7 @@ impl PluginService {
                 "session" => {
                     record.generation += 1;
                     let session = SessionId::from_uuid(uuid::Uuid::from_bytes(id));
+                    self.invalidate_mcp_list(session);
                     change.affected_sessions.push(session);
                     SelectionScope::Session(session)
                 }
@@ -1225,6 +1239,7 @@ impl PluginService {
         session: SessionId,
         record: SelectionRecord,
     ) -> ServiceResult<()> {
+        self.invalidate_mcp_list(session);
         self.db
             .write(WriteCmd::PutPluginSelection {
                 scope: SelectionScope::Session(session),

@@ -434,12 +434,19 @@ pub struct HeldSettings {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InputMeta(Option<Box<MetaFields>>);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Authorship {
+    Generated,
+    Caller(usize),
+    FilePrompt,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct MetaFields {
     origins: Vec<InputOrigin>,
     echo: Option<ItemId>,
     copies: Vec<crate::attachment::paths::PreparedAttachment>,
-    authored_starts: Vec<Option<usize>>,
+    authorship: Vec<Authorship>,
     source: Option<crate::source::SentSource>,
     held_settings: Option<HeldSettings>,
 }
@@ -473,25 +480,38 @@ impl InputMeta {
             .find(|copy| copy.matches(session, path))
     }
 
-    /// Whether a text block is input to the local reference check, not Fleet's delivery text.
+    fn authorship(&self, index: usize) -> Authorship {
+        self.0
+            .as_ref()
+            .and_then(|fields| fields.authorship.get(index))
+            .copied()
+            .unwrap_or(Authorship::Caller(0))
+    }
+
+    pub fn prepend_file_prompt(&mut self) {
+        self.fields().authorship.insert(0, Authorship::FilePrompt);
+    }
+
+    /// Whether a text block is input to the local reference check.
     #[must_use]
     pub fn checks_text_references(&self, index: usize) -> bool {
-        self.authored_start(index).is_some()
+        matches!(self.authorship(index), Authorship::Caller(_))
     }
 
     /// Byte offset of the caller's text, or `None` for a block written entirely by Fleet.
     #[must_use]
     pub fn authored_start(&self, index: usize) -> Option<usize> {
-        self.0
-            .as_ref()
-            .and_then(|fields| fields.authored_starts.get(index))
-            .copied()
-            .unwrap_or(Some(0))
+        match self.authorship(index) {
+            Authorship::Generated => None,
+            Authorship::Caller(start) => Some(start),
+            Authorship::FilePrompt => Some(0),
+        }
     }
 
     /// Adds the byte boundaries for prepended blocks in their delivery order.
     pub fn prepend_authorship(&mut self, starts: impl Iterator<Item = Option<usize>>) {
-        self.fields().authored_starts.splice(0..0, starts);
+        let blocks = starts.map(|start| start.map_or(Authorship::Generated, Authorship::Caller));
+        self.fields().authorship.splice(0..0, blocks);
     }
 
     pub fn prepend_generated(&mut self, count: usize) {
@@ -521,9 +541,9 @@ impl InputMeta {
     /// Removes the origin of block `index`, when there is one.
     pub fn remove_origin(&mut self, index: usize) {
         if let Some(fields) = self.0.as_mut()
-            && index < fields.authored_starts.len()
+            && index < fields.authorship.len()
         {
-            fields.authored_starts.remove(index);
+            fields.authorship.remove(index);
         }
         if let Some(fields) = self.0.as_mut()
             && index < fields.origins.len()

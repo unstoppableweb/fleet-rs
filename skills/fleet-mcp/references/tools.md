@@ -104,6 +104,12 @@ Check the session state and request the reopen again if needed.
 | `fleet_scheduled_update` | `id`*, `at`, `in_s`, `text`, `expected_revision` | Pending sends only (`Conflict` otherwise, or on a stale `expected_revision`). Text replaces the text; attachments and options are kept |
 | `fleet_scheduled_cancel` | `id`* | Pending sends only (`Conflict` otherwise). Returns the cancelled record |
 
+### Delegate prompt
+
+Give `fleet_delegate` exactly one of `prompt` or `prompt_file` (absolute path).
+The optional `expect_prompt_sha256` checks the trimmed inline text or the exact file bytes.
+The receipt gives `prompt_sha256` and `prompt_bytes`.
+
 ### Session tools: model and effort arguments
 
 The delegation tools are injected into sessions, not served by `fleet serve mcp`; their full

@@ -660,18 +660,52 @@ async fn a_dispatch_refused_before_it_starts_delivers_queued_mail() {
 
 #[tokio::test]
 async fn a_wake_recorded_before_a_dispatch_does_not_resend_at_once_after_an_ambiguous_timeout() {
+    for restart in [None, Some(true), Some(false)] {
+        Box::pin(check_mail_receipt(restart)).await;
+    }
+}
+
+async fn check_mail_receipt(restart: Option<bool>) {
     use fleet_protocol::error::ErrorCode::Timeout;
-    let (rig, root, mut attempts) = gated_mail_rig().await;
+    let (rig, root, mut attempts) = if restart.is_some() {
+        let (rig, attempts) = Box::pin(retry_rig(1)).await;
+        let root = rig.root_with("fake:dispatch_gate=1").await;
+        (rig, root, attempts)
+    } else {
+        gated_mail_rig().await
+    };
     let inner = rig.inner();
+    let sample = || inner.state.lock().mail_submission(root);
     let (taken, send) = inner.gates.mail_taken.arm(root);
     let (exiting, finish) = inner.gates.mail_exiting.arm(root);
     queue_peer_mail(&rig, root, "queued mail");
     inner.after_idle(root);
     mail_step("the head is claimed", taken).await.unwrap();
     inner.after_idle(root);
+    if restart == Some(true) {
+        rig.kernel.sessions.park(root).await.unwrap();
+        Box::pin(rig.resume(root)).await;
+    }
+    drain_broker_events(inner).await;
+    let (dispatching, dispatch) = rig.kernel.sessions.dispatch_pause().arm(root);
     send.send(()).unwrap();
+    mail_step("the input is ready", dispatching).await.unwrap();
+    let committed = inner.state.lock().mail_input_committed(root);
+    assert_eq!(committed, restart.is_some());
+    dispatch.send(()).unwrap();
 
-    let attempt = retry_dispatch(&mut attempts).await;
+    let mut attempt = retry_dispatch(&mut attempts).await;
+    if restart == Some(false) {
+        let first = sample().unwrap().1;
+        let echo = attempt.input.echo_id();
+        let refused = Err(HarnessError::AuthorityChanged);
+        attempt.reply.send(refused).unwrap();
+        attempt = retry_dispatch(&mut attempts).await;
+        assert_eq!(attempt.input.echo_id(), echo);
+        assert_ne!(sample().unwrap().1, first);
+    }
+    let pending = sample();
+    assert!(pending.is_some());
     assert!(
         matches!(attempt.input.content.as_slice(), [ContentBlock::Text { text }] if text.ends_with("queued mail"))
     );
@@ -679,6 +713,14 @@ async fn a_wake_recorded_before_a_dispatch_does_not_resend_at_once_after_an_ambi
     let timeout = Err(HarnessError::Timeout("dispatch"));
     attempt.reply.send(timeout).unwrap();
     let verdict = mail_step("mail verdict", exiting).await.unwrap();
+    if restart.is_some() {
+        let (id, submission, _) = pending.unwrap();
+        let sent = Some(super::MailVerdict::Sent);
+        assert_eq!(sample(), Some((id, submission, sent)));
+        finish.send(()).unwrap();
+        Box::pin(rig.kernel.shutdown()).await;
+        return;
+    }
     assert_eq!(verdict, Some(Timeout));
 
     let (mut next, _signal) = inner.gates.mail_spawned.arm(root);
@@ -1029,6 +1071,217 @@ async fn a_turn_after_shutdown_opens_no_mail_claim() {
     );
     assert_eq!(rig.inner().state.lock().mail[&root].len(), 1);
     Box::pin(mail_step("the mail rig shuts down", rig.kernel.shutdown())).await;
+}
+
+#[tokio::test]
+async fn a_carrier_claim_cancels_the_mail_timer() {
+    for carrier in [true, false] {
+        let (rig, root, mut attempts) = Box::pin(gated_mail_rig()).await;
+        let inner = rig.inner();
+        let (finished, _signal) = inner.gates.mail_finished.arm(root);
+        let (timer_exited, _signal) = inner.gates.mail_timer_exited.arm(root);
+        queue_peer_mail(&rig, root, "!wait");
+        inner.spawn_mail(root, false);
+        let attempt = retry_dispatch(&mut attempts).await;
+        queue_peer_mail(&rig, root, "rider");
+        attempt.reply.send(Ok(())).unwrap();
+        mail_step("the worker exits", finished).await.unwrap();
+        assert!(
+            has_mail_timer(&rig, root),
+            "a waiting message arms the mail timer"
+        );
+        let claim = if carrier {
+            prepare_mail_carrier(&rig, root).claim
+        } else {
+            queue_peer_mail(&rig, root, "restored rider");
+            None
+        };
+        let exited = tokio::time::timeout(Duration::from_secs(5), timer_exited).await;
+        assert!(matches!(exited, Ok(Ok(()))), "the mail timer exits");
+        if carrier {
+            claim.unwrap().restore_after_unknown_dispatch();
+        }
+        Box::pin(rig.kernel.shutdown()).await;
+    }
+}
+
+#[tokio::test]
+async fn an_empty_mail_queue_releases_broker_interest() {
+    let (rig, root, mut attempts) = Box::pin(mail_timer_rig()).await;
+    let inner = rig.inner();
+    let (finished, _signal) = inner.gates.mail_finished.arm(root);
+    queue_peer_mail(&rig, root, "!wait");
+    inner.spawn_mail(root, false);
+    let first = retry_dispatch(&mut attempts).await;
+    queue_peer_mail(&rig, root, "!wait");
+    first.reply.send(Ok(())).unwrap();
+    mail_step("the worker exits", finished).await.unwrap();
+    assert!(
+        has_mail_timer(&rig, root),
+        "a waiting message arms the mail timer"
+    );
+
+    let (finished, _signal) = inner.gates.mail_finished.arm(root);
+    inner.gates.skip_mail_turn_end.arm(root);
+    let end = rig.end_person_send_turn(root, first.turn);
+    Box::pin(mail_step("the sent turn ends", end)).await;
+    let last = retry_dispatch(&mut attempts).await;
+    last.reply.send(Ok(())).unwrap();
+    mail_step("the worker exits", finished).await.unwrap();
+    assert!(
+        !has_mail_timer(&rig, root),
+        "an empty mail queue clears the timer"
+    );
+    assert!(
+        !inner.interest.contains(root),
+        "an empty mail queue releases broker interest"
+    );
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
+async fn queued_mail_moves_after_a_sent_turn_ends_without_a_wake() {
+    Box::pin(mail_moves_without_wake(false, false)).await;
+}
+
+#[tokio::test]
+async fn the_mail_timer_starts_on_the_actor_that_sent_the_head() {
+    Box::pin(mail_moves_without_wake(true, true)).await;
+}
+
+#[tokio::test]
+async fn the_mail_timer_keeps_its_actor_during_a_refused_close() {
+    let rig = Box::pin(Rig::new()).await;
+    let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
+    let root = Box::pin(rig.root()).await;
+    let sessions = &rig.kernel.sessions;
+    let actor = sessions.mail_actor(root).unwrap();
+    let (closing, release) = rig.probe.close_without_exit.arm(root);
+    *refusal.lock() = Some(root);
+    let check = async {
+        mail_step("the close starts", closing).await.unwrap();
+        let same = sessions.mail_actor(root).as_ref() == Some(&actor);
+        release.send(()).unwrap();
+        same
+    };
+    let (park, same) = tokio::join!(Box::pin(sessions.park(root)), check);
+    assert!(park.is_err(), "the harness refuses the close");
+    assert!(same, "a closing actor keeps its generation");
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
+async fn the_mail_timer_exits_when_its_actor_parks_during_a_read() {
+    let (rig, root, mut attempts) = Box::pin(mail_timer_rig()).await;
+    let inner = rig.inner();
+    let (reading, _hold) = inner.gates.mail_timer_read.arm(root);
+    let (exited, _signal) = inner.gates.mail_timer_exited.arm(root);
+    let (finished, _signal) = inner.gates.mail_finished.arm(root);
+    queue_peer_mail(&rig, root, "!wait");
+    inner.spawn_mail(root, false);
+    let first = retry_dispatch(&mut attempts).await;
+    queue_peer_mail(&rig, root, "next head");
+    first.reply.send(Ok(())).unwrap();
+    mail_step("the worker exits", finished).await.unwrap();
+    inner.gates.skip_mail_turn_end.arm(root);
+    let end = rig.end_person_send_turn(root, first.turn);
+    Box::pin(mail_step("the sent turn ends", end)).await;
+    mail_step("the timer checks the fence", reading)
+        .await
+        .unwrap();
+    assert!(has_mail_timer(&rig, root), "the mail timer is active");
+    let sessions = &rig.kernel.sessions;
+    let actor = sessions.mail_actor(root).unwrap();
+    let wakes = Arc::new(TimerWakes(AtomicUsize::new(0)));
+    let waker = std::task::Waker::from(Arc::clone(&wakes));
+    let mut ended = std::pin::pin!(sessions.mail_actor_ended(root, &actor));
+    let status = ended
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(&waker));
+    assert!(status.is_pending(), "the timer waits for its actor");
+    let other = Box::pin(mail_step("another actor opens", rig.root())).await;
+    assert!(sessions.is_live(other), "the other actor is live");
+    let count = wakes.0.load(Ordering::Relaxed);
+    assert_eq!(count, 0, "another actor does not wake the mail timer");
+    let park = rig.kernel.sessions.park(root);
+    Box::pin(mail_step("the actor parks", park)).await.unwrap();
+    let exit = tokio::time::timeout(Duration::from_secs(5), exited).await;
+    assert!(matches!(exit, Ok(Ok(()))), "the mail timer exits on park");
+    assert!(!has_mail_timer(&rig, root), "park clears the mail wait");
+    assert_eq!(mail_queue(&rig, root), ["next head"]);
+    let count = wakes.0.load(Ordering::Relaxed);
+    assert_eq!(count, 1, "the actor park wakes its mail timer once");
+    Box::pin(mail_step("the mail rig shuts down", rig.kernel.shutdown())).await;
+}
+
+struct TimerWakes(AtomicUsize);
+
+impl std::task::Wake for TimerWakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn has_mail_timer(rig: &Rig, root: SessionId) -> bool {
+    rig.inner().state.lock().mail_waits.contains_key(&root)
+}
+
+async fn mail_timer_rig() -> (
+    Rig,
+    SessionId,
+    tokio::sync::mpsc::UnboundedReceiver<DispatchAttempt>,
+) {
+    let rig = Box::pin(mail_step("the mail rig opens", Rig::new())).await;
+    let (dispatch, attempts) = tokio::sync::mpsc::unbounded_channel();
+    *rig.probe.dispatch.lock() = Some(dispatch);
+    mail_step("cutover starts", enable_cutover(&rig)).await;
+    let root = rig.root_with("fake:chunks=1,steer=1,dispatch_gate=1");
+    let root = mail_step("the recipient opens", root).await;
+    (rig, root, attempts)
+}
+
+async fn mail_moves_without_wake(skip_event: bool, restart: bool) {
+    let (rig, root, mut attempts) = Box::pin(mail_timer_rig()).await;
+    let sessions = &rig.kernel.sessions;
+    let previous = sessions.mail_actor(root);
+    if restart {
+        use fleet_core::Change::{Keep, Set};
+        let settings = sessions.update_settings(root, Set("fake-deep".into()), Keep, None, None);
+        Box::pin(settings).await.unwrap();
+    }
+    let inner = rig.inner();
+    queue_peer_mail(&rig, root, "!wait");
+    inner.spawn_mail(root, false);
+    let first = retry_dispatch(&mut attempts).await;
+    queue_peer_mail(&rig, root, "next head");
+    first.reply.send(Ok(())).unwrap();
+    wait_for("the first head is consumed", || async {
+        let state = inner.state.lock();
+        (state.mail.get(&root)?.front()?.text == "next head").then_some(())
+    })
+    .await;
+    if restart {
+        let actor = sessions.mail_actor(root);
+        let state = inner.state.lock();
+        let timer_actor = state.mail_waits.get(&root).map(|(life, _)| life);
+        assert!(
+            actor != previous && timer_actor == actor.as_ref(),
+            "the replacement actor owns the mail timer"
+        );
+    }
+    let check = if skip_event {
+        inner.gates.skip_mail_turn_end.arm(root);
+        "the timer starts the next head"
+    } else {
+        inner.gates.skip_mail_end_wake.arm(root);
+        "the next head dispatches"
+    };
+    let end = rig.end_person_send_turn(root, first.turn);
+    Box::pin(mail_step("the sent turn ends", end)).await;
+    let next = tokio::time::timeout(Duration::from_secs(10), attempts.recv()).await;
+    assert!(matches!(next, Ok(Some(_))), "{check}");
+    next.unwrap().unwrap().reply.send(Ok(())).unwrap();
+    mail_step("the mail rig shuts down", rig.kernel.shutdown()).await;
 }
 
 #[tokio::test]
@@ -2708,6 +2961,7 @@ impl HarnessDriver for ControlledFake {
                 retry_failures: AtomicUsize::new(retry_failures),
                 capacity,
                 close_without_exit,
+                close_pause: Arc::clone(&self.close_without_exit),
                 session,
                 close_refusal,
                 panic_on_park,
@@ -2749,6 +3003,7 @@ struct GatedHarness {
     retry_failures: AtomicUsize,
     capacity: bool,
     close_without_exit: Option<(SessionId, Arc<crate::test_gate::Gate>)>,
+    close_pause: Arc<crate::test_gate::Gate>,
     session: SessionId,
     close_refusal: Option<Arc<Mutex<Option<SessionId>>>>,
     panic_on_park: bool,
@@ -2875,9 +3130,12 @@ impl HarnessSession for GatedHarness {
         &self,
         mode: fleet_harness::CloseMode,
     ) -> Result<fleet_core::model::NativeRef, HarnessError> {
-        if let Some(refusal) = &self.close_refusal
-            && refusal.lock().take_if(|id| *id == self.session).is_some()
-        {
+        let refused = self
+            .close_refusal
+            .as_ref()
+            .is_some_and(|refusal| refusal.lock().take_if(|id| *id == self.session).is_some());
+        if refused {
+            self.close_pause.pause(self.session).await;
             return Err(HarnessError::Unavailable("close not accepted".into()));
         }
         assert!(
@@ -9085,6 +9343,92 @@ async fn cutover_writer_replacement_refuses_the_old_acceptance() {
 #[tokio::test]
 async fn cutover_writer_acceptance_makes_the_replacement_wait_for_the_exact_end() {
     assert_writer_acceptance_order(true).await;
+}
+
+#[tokio::test]
+async fn mail_cancelled_caller_keeps_queued_mail() {
+    let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
+    let parent = Box::pin(rig.root_with("fake:dispatch_gate=1")).await;
+    let inner = rig.inner();
+    let report = commit_test_report(inner, parent, Box::pin(rig.root()).await).await;
+    rig.report(parent, report.child);
+    queue_peer_mail(&rig, parent, "queued mail");
+    let (writing, release) = inner.gates.report_acceptance_writing.arm(parent);
+    let ctx = RequestCtx::internal();
+    let input = TurnInput::text("cancel this input");
+    let send = Box::pin(rig.kernel.sessions.send_turn(&ctx, parent, input));
+    let (result, ()) = tokio::join!(tokio::time::timeout(WAIT, send), async {
+        mail_step("the writer starts", writing).await.unwrap();
+        assert!(!inner.state.lock().mail_input_committed(parent));
+        ctx.cancel.cancel();
+        release.send(()).unwrap();
+    });
+    assert!(attempts.try_recv().is_err());
+    assert!(result.unwrap().unwrap_err().not_sent);
+    let store = &inner.deps.store;
+    assert!(accepted_test_report(store, report).await.is_none());
+    assert_eq!(mail_queue(&rig, parent), ["queued mail"]);
+    let carrier = prepare_mail_carrier(&rig, parent);
+    assert!(carrier.claim.unwrap().mail_claim().is_some());
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
+async fn mail_writer_commits_while_broker_state_is_locked() {
+    let committed = mail_commit_under_lock().await;
+    assert!(committed, "mail writer waited for broker state");
+}
+
+async fn mail_commit_under_lock() -> bool {
+    use fleet_store::broker_delivery::{acceptance_receipt, generation};
+
+    const MAIL: &str = "queued peer mail";
+
+    tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let parent = rig.root().await;
+        let inner = Arc::clone(rig.inner());
+        let report = commit_test_report(&inner, parent, rig.root().await).await;
+        rig.report(parent, report.child);
+        queue_peer_mail(&rig, parent, MAIL);
+        let (writing, accept) = inner.gates.report_acceptance_writing.arm(parent);
+        let (accepted, resume) = inner.gates.report_acceptance_committed.arm(parent);
+        let path = rig.kernel.deps.paths.db.clone();
+        let state = &rig.inner().state;
+        let check = async move {
+            writing.await.unwrap();
+            let committed = tokio::task::spawn_blocking(move || {
+                let conn = fleet_store::Store::open_read_only(path).unwrap().unwrap();
+                conn.busy_timeout(Duration::ZERO).unwrap();
+                let _state = inner.state.try_lock_for(Duration::from_secs(2)).unwrap();
+                accept.send(()).unwrap();
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(2) {
+                    let row = generation(&conn, report).unwrap().unwrap();
+                    if let Some(operation) = row.accepted_by {
+                        let receipt = acceptance_receipt(&conn, operation).unwrap().unwrap();
+                        return receipt.input.content.iter().any(|block| {
+                            matches!(block, ContentBlock::Text { text } if text.contains(MAIL))
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                false
+            })
+            .await
+            .unwrap();
+            accepted.await.unwrap();
+            assert!(state.lock().mail_input_committed(parent));
+            resume.send(()).unwrap();
+            committed
+        };
+        let (_, committed) = tokio::join!(Box::pin(rig.send(parent, "read the report")), check);
+        rig.kernel.shutdown().await;
+        committed
+    })
+    .await
+    .unwrap()
 }
 
 async fn assert_writer_acceptance_order(acceptance_first: bool) {

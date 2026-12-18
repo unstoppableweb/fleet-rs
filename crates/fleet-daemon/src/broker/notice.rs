@@ -33,8 +33,8 @@
 //! (queued first-in-first-out when the tree is full).
 
 use std::fmt::Write as _;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use fleet_core::event::{ContentBlock, Notice, Provenance, Severity, TurnInput};
@@ -42,7 +42,8 @@ use fleet_core::handoff::InputOrigin;
 use fleet_core::model::{DelegationPhase, DelegationStatus, Session, SessionState};
 use fleet_core::source::{MessageSource, SentSource};
 use fleet_core::{ReservationId, SessionId, TurnId};
-use fleet_store::broker_delivery::{GenerationId, WakeReservation, steer};
+use fleet_store::broker_delivery::cutover::InputCommit;
+use fleet_store::broker_delivery::{GenerationId, WakeReservation, owner_snapshot, steer};
 use fleet_store::slot_reservation::SlotReservationProof;
 
 use super::settle::{DAEMON_RESTARTED, Outcome};
@@ -53,8 +54,8 @@ use super::{Inner, ResumeAttempt};
 use crate::ctx::{OpenOrigin, RequestCtx};
 use crate::error::{ServiceError, UnsentCause};
 use crate::sessions::{
-    PreparedTurn, REPORT_STEER_BUDGET, ReportSteer, ReportSteerOutcome, TurnClaim, TurnFrom,
-    TurnRider,
+    ActorLife, PreparedTurn, REPORT_STEER_BUDGET, ReportSteer, ReportSteerOutcome, TurnClaim,
+    TurnFrom, TurnRider,
 };
 use fleet_protocol::error::ErrorCode;
 
@@ -313,7 +314,11 @@ impl Inner {
     }
 
     pub(super) fn spawn_mail(self: &Arc<Self>, session: SessionId, on_idle: bool) {
-        let Some((mail, token)) = self.claim_head(session, on_idle) else {
+        self.launch_mail(session, self.claim_head(session, on_idle));
+    }
+
+    fn launch_mail(self: &Arc<Self>, session: SessionId, claim: Option<(Mail, Life)>) {
+        let Some((mail, token)) = claim else {
             return;
         };
         let mut worker = MailWorker {
@@ -860,6 +865,7 @@ impl Inner {
                 reservation: wake_attempt,
                 mail: Vec::new(),
                 mail_life: None,
+                mail_attempt: None,
                 accepting: false,
                 sender_releases: true,
             });
@@ -1408,7 +1414,12 @@ impl Inner {
             let mail_life = if self.closing() {
                 None
             } else {
-                st.claim_mail(session, usize::MAX, false)
+                st.claim_mail(
+                    session,
+                    usize::MAX,
+                    false,
+                    self.sessions.mail_actor(session),
+                )
             };
             let mut mail = match mail_life.and_then(|_| st.mail.get(&session)) {
                 Some(queue) => Vec::from(queue.clone()),
@@ -1508,6 +1519,7 @@ impl Inner {
                 reservation: None,
                 mail,
                 mail_life,
+                mail_attempt: None,
                 accepting: false,
                 sender_releases: false,
             })),
@@ -1546,11 +1558,85 @@ impl Inner {
 
     fn claim_head(&self, session: SessionId, on_idle: bool) -> Option<(Mail, Life)> {
         let mut st = self.state.lock();
-        if self.closing() || !self.sessions.accepts_idle_mail(session, on_idle) {
+        if self.closing() {
             return None;
         }
-        let token = st.claim_mail(session, 1, on_idle)?;
+        if let Some((actor, _)) = st.mail_waits.get(&session) {
+            if self.sessions.mail_actor(session).as_ref() == Some(actor) {
+                return None;
+            }
+            st.mail_waits.remove(&session);
+        }
+        let actor = self.sessions.idle_mail_actor(session, on_idle)?;
+        let token = st.claim_mail(session, 1, on_idle, Some(actor))?;
         Some((st.mail.get(&session)?.front()?.clone(), token))
+    }
+
+    fn arm_mail_wait(self: &Arc<Self>, st: &mut State, session: SessionId, actor: ActorLife) {
+        let cancel = self.deps.shutdown.child_token();
+        st.mail_waits
+            .insert(session, (actor.clone(), cancel.clone().drop_guard()));
+        let inner = Arc::clone(self);
+        tokio::spawn(async move {
+            let ready = || inner.sessions.mail_timer_ready(session, &actor);
+            let poll = async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    if inner.sessions.mail_actor(session).as_ref() != Some(&actor) {
+                        break;
+                    }
+                    if !ready() {
+                        continue;
+                    }
+                    let read = inner.deps.store.read(move |conn| {
+                        Ok(owner_snapshot(conn, session)?
+                            .is_none_or(|owner| !owner.has_execution_fence()))
+                    });
+                    #[cfg(test)]
+                    let read = async {
+                        inner.gates.mail_timer_read.pause(session).await;
+                        read.await
+                    };
+                    let clear = tokio::select! {
+                        biased;
+                        () = inner.sessions.mail_actor_ended(session, &actor) => break,
+                        result = read => result,
+                    };
+                    if !matches!(clear, Ok(true)) {
+                        continue;
+                    }
+                    let mut st = inner.state.lock();
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    if !ready() {
+                        continue;
+                    }
+                    st.mail_waits.remove(&session);
+                    let mail = st
+                        .mail
+                        .get(&session)
+                        .and_then(|queue| queue.front())
+                        .cloned();
+                    let token = st.claim_mail(session, 1, true, Some(actor.clone()));
+                    drop(st);
+                    inner.launch_mail(session, mail.zip(token));
+                    return;
+                }
+                let mut st = inner.state.lock();
+                if !cancel.is_cancelled()
+                    && st
+                        .mail_waits
+                        .get(&session)
+                        .is_some_and(|(life, _)| life == &actor)
+                {
+                    st.mail_waits.remove(&session);
+                }
+            };
+            let _ = cancel.run_until_cancelled(poll).await;
+            #[cfg(test)]
+            inner.gates.mail_timer_exited.signal(session);
+        });
     }
 
     async fn deliver_mail(self: &Arc<Self>, mail: Mail, worker: &mut MailWorker) {
@@ -1585,15 +1671,19 @@ impl Inner {
         worker.may_send = true;
         let sent = self
             .sessions
-            .send_turn_as_guarded(
+            .send_queued_mail(
                 &notice_ctx(),
                 session,
                 mail_input(&mail.from, &mail.text),
                 Provenance::Agent { from: mail.from },
-                Some(guard),
+                guard,
+                MailClaimHandle {
+                    inner: Arc::clone(self),
+                    session,
+                    token,
+                },
             )
-            .await
-            .map(|_| ());
+            .await;
         let retry = sent
             .as_ref()
             .is_err_and(|e| matches!(classify(e), Delivery::Later | Delivery::Retry));
@@ -1607,11 +1697,76 @@ impl Inner {
             .mail_exiting
             .pause_with(session, sent.as_ref().err().map(|error| error.code))
             .await;
-        if let Some(idle) = worker.finish(retry)
+        let sent_by = sent.as_ref().ok().map(|(_, life)| life.clone());
+        if let Some(idle) = worker.finish(retry, sent_by)
             && (!retry || (idle && sent.as_ref().is_err_and(|error| error.not_sent)))
         {
             self.spawn_mail(session, idle);
         }
+    }
+}
+
+/// Identifies the queued prefix that belongs to a turn.
+#[derive(Clone)]
+pub struct MailClaimHandle {
+    inner: Arc<Inner>,
+    session: SessionId,
+    token: Life,
+}
+
+impl std::fmt::Debug for MailClaimHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MailClaimHandle")
+            .field("session", &self.session)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Connects actor and writer evidence to the mail claim.
+#[derive(Clone, Debug)]
+pub struct MailAttempt {
+    claim: MailClaimHandle,
+    actor: crate::sessions::MailActor,
+    id: uuid::Uuid,
+    writer: Arc<OnceLock<uuid::Uuid>>,
+}
+
+impl MailClaimHandle {
+    pub(crate) fn bind(self, actor: crate::sessions::MailActor) -> MailAttempt {
+        let attempt = MailAttempt {
+            claim: self,
+            actor,
+            id: uuid::Uuid::now_v7(),
+            writer: Arc::new(OnceLock::new()),
+        };
+        attempt.observe(super::MailEvidence::Bind);
+        attempt
+    }
+}
+
+impl MailAttempt {
+    pub(crate) fn observe(&self, evidence: super::MailEvidence) {
+        let claim = &self.claim;
+        let mut state = claim.inner.state.lock();
+        let mut transition =
+            |event| state.transition_mail(claim.session, claim.token, &self.actor, self.id, event);
+        if let super::MailEvidence::WriterResult(operation, verdict) = &evidence {
+            match self.writer.get() {
+                Some(winner) if winner == operation => {}
+                None if matches!(verdict, InputCommit::Unresolved) => {}
+                _ => return,
+            }
+            transition(super::MailEvidence::WriterAdmitted(*operation));
+        }
+        transition(evidence);
+    }
+
+    pub(crate) fn writer_admitted(
+        &self,
+        operation: uuid::Uuid,
+        fence: fleet_store::broker_delivery::cutover::InputWriterFence<'_>,
+    ) -> bool {
+        fence.claim() && self.writer.set(operation).is_ok()
     }
 }
 
@@ -1623,10 +1778,16 @@ struct MailWorker {
 }
 
 impl MailWorker {
-    fn finish(&mut self, keep: bool) -> Option<bool> {
+    fn finish(&mut self, keep: bool, sent_by: Option<ActorLife>) -> Option<bool> {
         let token = self.token.take()?;
         let mut st = self.inner.state.lock();
         let idle = st.finish_mail(self.session, token, keep)?;
+        if st.mail.contains_key(&self.session)
+            && let Some(actor) = sent_by
+            && self.inner.sessions.mail_actor(self.session).as_ref() == Some(&actor)
+        {
+            self.inner.arm_mail_wait(&mut st, self.session, actor);
+        }
         self.inner.interest_changed(&st, self.session);
         Some(idle)
     }
@@ -1634,7 +1795,7 @@ impl MailWorker {
 
 impl Drop for MailWorker {
     fn drop(&mut self) {
-        if let Some(idle) = self.finish(!self.may_send) {
+        if let Some(idle) = self.finish(!self.may_send, None) {
             if self.may_send {
                 tracing::warn!(session = %self.session, "queued mail delivery is unknown");
             }
@@ -1703,6 +1864,7 @@ struct Claim {
     reservation: Option<ResumeAttempt>,
     mail: Vec<(Mail, Arc<AtomicBool>)>,
     mail_life: Option<Life>,
+    mail_attempt: Option<MailAttempt>,
     accepting: bool,
     sender_releases: bool,
 }
@@ -1817,6 +1979,18 @@ impl Claim {
 }
 
 impl TurnClaim for Claim {
+    fn mail_claim(&self) -> Option<MailClaimHandle> {
+        self.mail_life.map(|token| MailClaimHandle {
+            inner: Arc::clone(&self.inner),
+            session: self.session,
+            token,
+        })
+    }
+
+    fn set_mail_attempt(&mut self, mail: Option<MailAttempt>) {
+        self.mail_attempt = mail;
+    }
+
     fn reservation(&self) -> Option<ResumeAttempt> {
         self.reservation
     }
@@ -1858,16 +2032,30 @@ impl TurnClaim for Claim {
             let operation = uuid::Uuid::now_v7();
             #[cfg(test)]
             inner.gates.report_acceptance_writing.pause(parent).await;
-            let verdict = cutover::commit_owned_input_until_shutdown(
+            let mail = self.mail_attempt.clone();
+            let verdict = cutover::commit_owned_input_with_fence(
                 &self.inner.deps.store,
                 operation,
                 acceptance,
                 owner,
                 conditions,
-                move || !cancel.is_cancelled() && !inner.closing(),
+                move |fence| {
+                    !cancel.is_cancelled()
+                        && !inner.closing()
+                        && match &mail {
+                            Some(mail) => mail.writer_admitted(operation, fence),
+                            None => fence.claim(),
+                        }
+                },
                 self.inner.deps.shutdown.cancelled(),
             )
             .await;
+            if let Some(mail) = &self.mail_attempt {
+                mail.observe(super::MailEvidence::WriterResult(
+                    operation,
+                    verdict.clone(),
+                ));
+            }
             match verdict {
                 cutover::InputCommit::Committed => {
                     #[cfg(test)]

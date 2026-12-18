@@ -8,7 +8,7 @@
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::File;
 use std::io::{self, ErrorKind};
-use std::mem::{MaybeUninit, offset_of, size_of};
+use std::mem::{MaybeUninit, align_of, offset_of, size_of};
 use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::windows::fs::FileExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
@@ -33,6 +33,12 @@ pub const SHARE_READ: u32 = 0x0001;
 pub const SHARE_WRITE: u32 = 0x0002;
 pub const SHARE_NO_DELETE: u32 = SHARE_READ | SHARE_WRITE;
 pub const SHARE_ALL: u32 = 0x0007;
+pub const DRIVE_REMOVABLE: u32 = 2;
+pub const DRIVE_FIXED: u32 = 3;
+pub const DRIVE_REMOTE: u32 = 4;
+pub const DRIVE_RAMDISK: u32 = 6;
+pub const FILE_DEVICE_DISK: u32 = 0x0000_0007;
+pub const FILE_REMOTE_DEVICE: u32 = 0x0000_0010;
 const FILE_OPEN: u32 = 1;
 const FILE_CREATE: u32 = 2;
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
@@ -93,6 +99,26 @@ struct FileRenameInfoHead {
     file_name_length: u32,
     file_name: [u16; 1],
 }
+#[repr(C)]
+struct FileFullDirInfo {
+    next_entry_offset: u32,
+    file_index: u32,
+    creation_time: i64,
+    last_access_time: i64,
+    last_write_time: i64,
+    change_time: i64,
+    end_of_file: i64,
+    allocation_size: i64,
+    file_attributes: u32,
+    file_name_length: u32,
+    ea_size: u32,
+    file_name: [u16; 1],
+}
+#[repr(C)]
+struct FileFsDeviceInfo {
+    device_type: u32,
+    characteristics: u32,
+}
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -106,6 +132,7 @@ unsafe extern "system" {
         f: u32,
         t: H,
     ) -> H;
+    fn GetDriveTypeW(root: *const u16) -> u32;
     fn GetFileInformationByHandle(f: H, i: *mut [u32; 13]) -> i32;
     fn GetFileInformationByHandleEx(f: H, class: i32, buf: H, len: u32) -> i32;
     fn GetFinalPathNameByHandleW(f: H, s: *mut u16, cap: u32, flags: u32) -> u32;
@@ -130,18 +157,62 @@ unsafe extern "system" {
         ea: H,
         el: u32,
     ) -> i32;
+    fn NtQueryVolumeInformationFile(h: H, io: *mut Iosb, info: H, len: u32, cls: u32) -> i32;
     fn NtSetInformationFile(h: H, io: *mut Iosb, info: H, len: u32, cls: u32) -> i32;
     fn RtlNtStatusToDosError(status: i32) -> u32;
-}
-#[link(name = "bcrypt")]
-unsafe extern "system" {
-    fn BCryptOpenAlgorithmProvider(a: *mut H, id: *const u16, i: *const u16, f: u32) -> i32;
-    fn BCryptHash(a: H, s: *mut u8, sl: u32, i: *const u8, il: u32, o: *mut u8, ol: u32) -> i32;
-    fn BCryptCloseAlgorithmProvider(a: H, f: u32) -> i32;
 }
 
 fn err_k(kind: ErrorKind, msg: &'static str) -> io::Error {
     io::Error::new(kind, msg)
+}
+
+/// Returns whether a Win32 `GetDriveTypeW` value identifies a local disk drive.
+#[must_use]
+pub const fn is_local_drive_type(drive_type: u32) -> bool {
+    matches!(drive_type, DRIVE_REMOVABLE | DRIVE_FIXED | DRIVE_RAMDISK)
+}
+
+/// Returns whether `FileFsDeviceInformation` fields describe a local disk device.
+#[must_use]
+pub const fn is_local_disk_device_info(device_type: u32, characteristics: u32) -> bool {
+    device_type == FILE_DEVICE_DISK && (characteristics & FILE_REMOTE_DEVICE) == 0
+}
+
+/// Checks `drive` via `GetDriveTypeW` and rejects non-local drive letters before open.
+pub fn ensure_local_drive_letter(drive: u8) -> io::Result<()> {
+    if !drive.is_ascii_alphabetic() {
+        return Err(err_k(ErrorKind::InvalidInput, "invalid drive letter"));
+    }
+    let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: `root` is a NUL-terminated UTF-16 drive root path.
+    let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+    if is_local_drive_type(kind) {
+        Ok(())
+    } else {
+        Err(err_k(ErrorKind::PermissionDenied, "non-local drive"))
+    }
+}
+
+/// Queries `FileFsDeviceInformation` on `file` and rejects remote or non-disk volumes.
+pub fn ensure_handle_on_local_disk(file: &File) -> io::Result<()> {
+    let mut iosb: Iosb = [0; 2];
+    let mut info = FileFsDeviceInfo {
+        device_type: 0,
+        characteristics: 0,
+    };
+    let len = u32::try_from(size_of::<FileFsDeviceInfo>()).unwrap_or(0);
+    let h = file.as_raw_handle();
+    // SAFETY: `file` owns a valid handle and `info` matches `FILE_FS_DEVICE_INFORMATION`.
+    let st =
+        unsafe { NtQueryVolumeInformationFile(h, &raw mut iosb, (&raw mut info).cast(), len, 4) };
+    if st < 0 {
+        return Err(ntstatus_to_io_error(st));
+    }
+    if is_local_disk_device_info(info.device_type, info.characteristics) {
+        Ok(())
+    } else {
+        Err(err_k(ErrorKind::PermissionDenied, "non-local volume"))
+    }
 }
 
 /// Handle-level identity backed by 128-bit `FileIdInfo` and `BY_HANDLE_FILE_INFORMATION`.
@@ -705,6 +776,30 @@ pub fn retry_sharing_with<T>(
     op()
 }
 
+/// Retries an operation on Windows `ERROR_SHARING_VIOLATION` (32) until `deadline`.
+pub fn retry_sharing_until<T>(
+    deadline: std::time::Instant,
+    mut op: impl FnMut() -> io::Result<T>,
+    mut on_retry: impl FnMut(usize),
+) -> io::Result<T> {
+    let mut step = 0usize;
+    loop {
+        match op() {
+            Err(e) if e.raw_os_error() == Some(32) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(e);
+                }
+                step += 1;
+                on_retry(step);
+                let d = std::time::Duration::from_millis((1u64 << step.min(4)).min(16));
+                std::thread::sleep(d.min(deadline - now));
+            }
+            res => return res,
+        }
+    }
+}
+
 /// Walks existing parent components from root without following reparse points, pinning every
 /// opened ancestor handle with `SHARE_NO_DELETE`, and returning `(pinned_ancestors, tail)`.
 ///
@@ -720,6 +815,25 @@ pub fn walk_existing_prefix_pinned_no_follow(
 /// Like [`walk_existing_prefix_pinned_no_follow`], calling `on_retry` on sharing retries.
 pub fn walk_existing_prefix_pinned_no_follow_with(
     path: &Path,
+    on_retry: impl FnMut(usize),
+) -> io::Result<(Vec<File>, Vec<OsString>)> {
+    walk_existing_prefix_pinned_inner(path, true, on_retry)
+}
+
+/// Like [`walk_existing_prefix_pinned_no_follow`], with one attempt per component.
+///
+/// # Errors
+/// Fails on root-only/relative/device paths, any reparse point (`PermissionDenied`),
+/// non-directory ancestors (`NotADirectory`), sharing violations, or OS errors.
+pub fn walk_existing_prefix_pinned_no_follow_no_retry(
+    path: &Path,
+) -> io::Result<(Vec<File>, Vec<OsString>)> {
+    walk_existing_prefix_pinned_inner(path, false, |_| {})
+}
+
+fn walk_existing_prefix_pinned_inner(
+    path: &Path,
+    retry: bool,
     mut on_retry: impl FnMut(usize),
 ) -> io::Result<(Vec<File>, Vec<OsString>)> {
     let (root_w, mut parts) = parse_walk_path(path)?;
@@ -736,11 +850,14 @@ pub fn walk_existing_prefix_pinned_no_follow_with(
     for i in 0..parent_count {
         let spec = (mid, SHARE_NO_DELETE, oe, dk, OBJ_CASE_INSENSITIVE);
         let cur = pinned.last().ok_or_else(|| io::Error::other("no root"))?;
-        match retry_sharing_with(
-            // SAFETY: Null security descriptor is always valid for `open_child_raw`.
-            || unsafe { open_child_raw(cur, &parts[i], spec, null_mut()) },
-            &mut on_retry,
-        ) {
+        // SAFETY: Null security descriptor is always valid for `open_child_raw`.
+        let open = || unsafe { open_child_raw(cur, &parts[i], spec, null_mut()) };
+        let res = if retry {
+            retry_sharing_with(open, &mut on_retry)
+        } else {
+            open()
+        };
+        match res {
             Ok(next) => pinned.push(next),
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 let tail = parts.split_off(i);
@@ -1257,44 +1374,70 @@ pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
     abs
 }
 
-/// Normalizes a home path for deterministic Windows named-pipe derivation.
-#[must_use]
-pub fn normalize_pipe_home(home: &Path) -> String {
-    let resolved = canonicalize_best_effort(home);
-    strip_verbatim(&resolved.to_string_lossy()).to_ascii_lowercase()
-}
-
-/// Computes the deterministic daemon named-pipe path for `home` under the current user SID.
-#[must_use]
-pub fn home_pipe_path(home: &Path) -> Option<PathBuf> {
-    let sid = crate::win_ipc_acl::current_user_sid_string().ok()?;
-    let norm = normalize_pipe_home(home);
-    let data = [sid.as_bytes(), &[0], norm.as_bytes()].concat();
-    let (mut alg, sha, mut out) = (null_mut(), [83u16, 72, 65, 50, 53, 54, 0], [0u8; 32]);
-    // SAFETY: `sha` is NUL-terminated `"SHA256"`; `BCryptOpen/Hash/Close` use valid buffers.
-    let st = unsafe {
-        if BCryptOpenAlgorithmProvider(&raw mut alg, sha.as_ptr(), null_mut(), 0) != 0 {
-            return None;
+/// Reports whether open directory handle `dir` contains zero child entries (excluding `.` and `..`).
+///
+/// # Errors
+/// Fails if querying directory entries on `dir` via `FileFullDirectoryRestartInfo` fails.
+pub fn dir_is_empty(dir: &File) -> io::Result<bool> {
+    let (head, entry_min, align) = (
+        offset_of!(FileFullDirInfo, file_name),
+        size_of::<FileFullDirInfo>(),
+        align_of::<FileFullDirInfo>().max(8),
+    );
+    let (h, mut buf, mut class) = (dir.as_raw_handle(), vec![0u64; 512], 15i32);
+    loop {
+        let bytes = buf.len() * size_of::<u64>();
+        let cap = u32::try_from(bytes).unwrap_or(u32::MAX);
+        // SAFETY: `dir` is valid; `buf` is 8-byte aligned and writable for `cap` bytes.
+        if unsafe { GetFileInformationByHandleEx(h, class, buf.as_mut_ptr().cast(), cap) } == 0 {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error().map(i32::cast_unsigned) {
+                Some(2 | 18) => return Ok(true),
+                Some(122 | 234) if buf.len() < 65_536 => {
+                    buf.resize(buf.len().saturating_mul(2), 0);
+                    continue;
+                }
+                _ => return Err(err),
+            }
         }
-        let op = out.as_mut_ptr();
-        let r = u32::try_from(data.len()).map_or(-1, |l| {
-            BCryptHash(alg, null_mut(), 0, data.as_ptr(), l, op, 32)
-        });
-        BCryptCloseAlgorithmProvider(alg, 0);
-        r
-    };
-    let p: [u8; 8] = out[..8].try_into().ok()?;
-    (st == 0).then(|| PathBuf::from(format!(r"\\.\pipe\fleetd-{:016x}", u64::from_be_bytes(p))))
-}
-
-/// Probes the server PID of the deterministic daemon named pipe for `home`.
-#[must_use]
-pub fn home_pipe_server_pid(home: &Path) -> Option<u32> {
-    home_pipe_path(home).and_then(|pipe| named_pipe_server_pid(&pipe))
+        class = 14;
+        let mut off = 0usize;
+        loop {
+            if off.saturating_add(entry_min) > bytes || !off.is_multiple_of(align) {
+                return Err(io::Error::other("invalid directory entry alignment"));
+            }
+            // SAFETY: `off` is 8-byte aligned and `off + size_of::<FileFullDirInfo>() <= bytes`.
+            let (next, nlen) = unsafe {
+                let e = &*buf.as_ptr().add(off / 8).cast::<FileFullDirInfo>();
+                (
+                    usize::try_from(e.next_entry_offset).unwrap_or(usize::MAX),
+                    usize::try_from(e.file_name_length).unwrap_or(usize::MAX),
+                )
+            };
+            let start = off.saturating_add(head);
+            if nlen == 0 || ((nlen | start) & 1) != 0 || start.saturating_add(nlen) > bytes {
+                return Err(io::Error::other("invalid directory entry name"));
+            }
+            // SAFETY: `start` is 2-byte aligned and `start + nlen <= bytes`.
+            let wide = unsafe {
+                std::slice::from_raw_parts(buf.as_ptr().cast::<u16>().add(start / 2), nlen / 2)
+            };
+            if wide != [u16::from(b'.')] && wide != [u16::from(b'.'), u16::from(b'.')] {
+                return Ok(false);
+            }
+            if next == 0 {
+                break;
+            }
+            off = off
+                .checked_add(next)
+                .filter(|&n| n > off && n < bytes)
+                .ok_or_else(|| io::Error::other("invalid directory entry offset"))?;
+        }
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs::OpenOptions;
     use std::io::{Read as _, Seek as _, SeekFrom};
     use std::os::windows::fs::OpenOptionsExt as _;
@@ -1326,7 +1469,7 @@ mod tests {
         fn SetKernelObjectSecurity(h: H, info: u32, sd: H) -> i32;
     }
 
-    fn create_ntfs_junction(junction: &Path, target: &Path) -> io::Result<()> {
+    pub(crate) fn create_ntfs_junction(junction: &Path, target: &Path) -> io::Result<()> {
         std::fs::create_dir(junction)?;
         let print = strip_verbatim(&target.canonicalize()?.to_string_lossy());
         let sub = format!(r"\??\{print}");
@@ -1434,10 +1577,14 @@ mod tests {
             ]
         );
         assert!(!dir.path().join("a").exists());
-        assert_eq!(
-            home_pipe_path(&junc.join("missing-leaf")),
-            home_pipe_path(&outside.path().join("missing-leaf"))
-        );
+        assert!(!dir_is_empty(&dir_h).unwrap());
+        let empty_dir = dir.path().join("empty-check");
+        std::fs::create_dir(&empty_dir).unwrap();
+        let empty_h = open_dir_walk_no_follow(&empty_dir).unwrap();
+        assert!(dir_is_empty(&empty_h).unwrap());
+        std::fs::write(empty_dir.join("child"), b"x").unwrap();
+        assert!(!dir_is_empty(&empty_h).unwrap());
+        drop(empty_h);
         std::fs::remove_dir(&junc).unwrap();
         assert!(secret.exists());
     }
@@ -2169,5 +2316,45 @@ mod tests {
             assert_eq!(strip_prefix_ci(Path::new(p), Path::new(rt)), None);
             assert!(!path_starts_with_ci(Path::new(p), Path::new(rt)));
         }
+    }
+
+    #[test]
+    fn local_drive_and_volume_device_checks() {
+        for (drive_type, expected) in [
+            (0, false),
+            (1, false),
+            (DRIVE_REMOVABLE, true),
+            (DRIVE_FIXED, true),
+            (DRIVE_REMOTE, false),
+            (5, false),
+            (DRIVE_RAMDISK, true),
+        ] {
+            assert_eq!(is_local_drive_type(drive_type), expected, "{drive_type}");
+        }
+        assert!(is_local_disk_device_info(FILE_DEVICE_DISK, 0));
+        assert!(!is_local_disk_device_info(
+            FILE_DEVICE_DISK,
+            FILE_REMOTE_DEVICE
+        ));
+        assert!(!is_local_disk_device_info(0x14, 0));
+        assert!(!is_local_disk_device_info(0x14, FILE_REMOTE_DEVICE));
+
+        let root = tempfile::tempdir().unwrap();
+        let file_path = root.path().join("local.txt");
+        std::fs::write(&file_path, b"ok").unwrap();
+        let drive = match std::path::absolute(&file_path).unwrap().components().next() {
+            Some(std::path::Component::Prefix(p)) => match p.kind() {
+                std::path::Prefix::Disk(d) | std::path::Prefix::VerbatimDisk(d) => d,
+                other => panic!("unexpected prefix: {other:?}"),
+            },
+            other => panic!("unexpected component: {other:?}"),
+        };
+        ensure_local_drive_letter(drive).unwrap();
+        assert_eq!(
+            ensure_local_drive_letter(b'1').unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        let f = File::open(&file_path).unwrap();
+        ensure_handle_on_local_disk(&f).unwrap();
     }
 }

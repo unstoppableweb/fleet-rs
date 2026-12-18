@@ -3008,10 +3008,13 @@ that harness is gone or at its usage limit and costs no model call.
 ## 4. Wire protocol (`fleet-protocol`)
 
 - Transport: Unix domain socket `$FLEET_HOME/run/fleetd.sock` (0700 dir);
-  Windows named pipe `\\.\pipe\fleetd-<16-hex>` with an owner-only protected
-  DACL and mutual `TokenUser` SID checks on accept and connect (plus
-  `discovery.pid` server-PID verification on discovered connects, matching
-  Unix same-user trust parity; transport trait; in-memory pair for tests).
+  Windows named pipe `\\.\pipe\fleetd-<32-hex>` (random 128-bit per-home name
+  stored in owner-only `$FLEET_HOME/run/pipe-name` and published in
+  `daemon.json`; startup refuses when a stored pipe name is already held) with
+  an owner-only protected DACL and mutual `TokenUser` SID checks on accept and
+  connect (plus a `discovery.pid` check on discovered
+  connects, matching Unix same-user trust parity; transport trait; in-memory
+  pair for tests).
 - Discovery: `$FLEET_HOME/run/daemon.json` `{pid, started_at, protocol:
   {min,max}, build, socket, mcp_http?}`; auth token in `$FLEET_HOME/run/token`
   (0600 on Unix; owner-only protected DACL on Windows for the run dir and
@@ -3171,6 +3174,16 @@ that harness is gone or at its usage limit and costs no model call.
     The daemon checks the process binding and the credential generation again when the broker admits the call.
     Fleet binds a tool call to the calling process. For a pooled root, Fleet does not bind the call to the session of the credential.
     The request cannot select a caller. Native MCP delivery does not change.
+  - `fleet run mcp` uses the same root and one additive `Read` method,
+    `list_session_mcp_servers`, without caller or server parameters. Only a
+    live, identified Claude session on macOS or Linux with Fleet tools and
+    a dedicated process can list. Both proofs must match the current open.
+    The effective permission floor must be `full_access`. This does not
+    expand the permissions of `run_tool` or Remote Control.
+    The daemon checks the caller, floor, selection and deadline again before
+    the first response byte, including during shutdown drain. A selection or
+    catalog write invalidates pending lists for affected sessions under the
+    selection lock. A list has five seconds or the shorter request deadline.
   - *Daemons started inside a session* (an agent's test daemon in another
     `FLEET_HOME`) keep the credential they inherited. `FLEET_SESSION_HOME` is
     an OS path list: the issuing daemon's root, then every root above it. A
@@ -8574,6 +8587,9 @@ The filter preserves explicit assignments, including a generated route bearer
 with the same name. The daemon can still read the variable. A same-user agent that independently reads
 a `0600` secret file is outside this boundary.
 
+The session MCP list (§10a) reads static readiness only. It does not resolve
+slots, request sign-in, or register a gateway route.
+
 Managed MCP server slots (§10a) use the same `env:`, `file:` and `keychain:`
 references, plus `stored` values held by fleet. The `file:` resolver refuses
 any file that is a vault entry, judged on the descriptor it opened (device and
@@ -9139,6 +9155,29 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   A scheduled send cut short this way by shutdown stays pending. A later ancestor
   opt-out does not move a live descendant: it keeps its route until it ends
   or the person stops it. Routing for other harnesses is unchanged.
+- **Delegate prompt.** `fleet_delegate` takes exactly one of `prompt` (alias
+  `message`) or `prompt_file`. The broker trims inline text. It reads a file
+  once before admission on a blocking worker. The absolute path must resolve
+  inside the caller's checkout or the daemon's temp folder (`TMPDIR` or the system default).
+  A directory-only session uses its innermost attached checkout.
+  The broker refuses file prompts from directory-only sessions inside an owned checkout.
+  Without a checkout, only the temp folder applies. The checkout root must be canonical.
+  Only the temp root permits an alias: the broker accepts its canonical path but can
+  refuse an alias for a canonical root. The broker rejects `..`, links below either root,
+  other checkouts and protected stores. The reference policy applies inside the caller's
+  own Fleet worktree. Fleet state outside that checkout stays protected.
+  The broker requires a secure open of a regular file.
+  It reads at most `max_prompt_bytes` plus one byte.
+  It accepts nonblank UTF-8 up to the limit (default 65,536 bytes). Only file
+  prompts have a byte guarantee. Fleet passes literal file text to the adapter
+  with CRLF intact and no reference expansion.
+  For both sources, the child transcript, live item events and answer excerpt can show the prompt.
+  If `description` is absent or blank, the title is the first nonblank line of an inline prompt
+  or `prompt file ` plus the first 12 hex digits of the file's SHA-256 digest.
+  The broker checks `expect_prompt_sha256` against the prompt before admission.
+  Each receipt gives `prompt_sha256` and `prompt_bytes` for the file bytes or
+  the trimmed inline text as submitted, before reference expansion. A follow-up
+  cannot merge into a queued file prompt (`conflict`). This keeps the file hash valid.
 - **Model and thinking effort.** `fleet_delegate` takes `model` and
   `reasoning_effort` (aliases `effort`, `thinking_effort`), and
   `fleet_delegate_message` takes both to change a delegate from its next run
@@ -9383,6 +9422,13 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     refused with a retryable `capacity_exceeded`. That bound and the tree's
     `max_tree_queue` stay refusal points on purpose: they bound the memory a
     flood of accepted work can hold, which waiting longer cannot.
+
+    After a send of queued mail succeeds, a waiting message arms one timer for
+    that actor life. An active timer takes priority over idle wakes. The timer
+    checks a store snapshot before it claims the next head. The timer treats a
+    success result from the session API as the signal to claim the next head.
+    When the durable write that accepts a report-carrying carrier or worker
+    returns `Unresolved`, no `delivery_unknown` notice is sent for its mail.
   - *Notices* are batched `Limits.notice_quiet` (750 ms) after the latest,
     `notice_cap` (2.5 s) after the first. Idle parent: a turn with
     `Provenance::DelegateNotice{child}`; busy: normally delivered when its turn ends,
@@ -10637,6 +10683,34 @@ so a row saved before a rule existed still loads.
 Commands, arguments and URLs are configuration and are shown; credential
 values never enter the record.
 
+`fleet run mcp` lists at most 64 permitted names from the stored session
+selection, not current project defaults. It starts no server and asks for
+no tool schemas. It returns only `name` and `readiness`, sorted by name.
+`needs_value` means a slot is unset. `configured` does not promise that
+references resolve or the server runs. Native delivery does not change.
+
+The operator can add this rule to `config.toml` before starting fleetd:
+
+```toml
+[[mcp_servers.cli_read]]
+server = "docs"
+revision = 3
+tool = "search"
+```
+
+Each rule names one read-only tool. Use it only for a tool the operator
+permits with every valid argument object. Tool names contain 1 to 128 ASCII
+letters, digits, dots, underscores or hyphens. No wildcards apply. This
+command lists servers only. It cannot invoke a tool. At least one rule must
+match the selected user-defined stdio server and its current revision.
+That revision must also match the one at Claude open. The command path
+must be absolute. No rule means no visible server. Selection, permission
+mode, sign-in, and server hints never grant access by themselves.
+Restart fleetd after rule changes. An edited or recreated server needs a
+matching revision and a new session open. Before a rollback, remove these
+rules. A daemon without `cli_read` support rejects a configuration that
+contains them.
+
 Each environment variable, HTTP header, bearer credential and OAuth client
 secret is a `SecretSlot`: `unset`, a person-managed `ref(SecretRef)` (`env:`,
 `file:` or `keychain:`), or `stored`. A stored slot has no caller-chosen id;
@@ -11299,12 +11373,25 @@ are person-only methods.
 Each change emits `catalog_changed{remote_control}` so clients can read the state again.
 There is no MCP tool for these methods.
 
-**Served channels and limits.** The host answers protocol version 1022 (O21).
-It advertises `controllerProfiles`, `pairingProof`, `hostedDelegation` and `pairRevoke`.
+**Served channels and limits.** The host answers protocol version 29, the web
+controller floor for UUID worktree identities. Raise this number only when the
+matching feature is served. A browser or hosted controller at a different
+version is served when the host has the features that its kind needs and the
+controller's minimum version is at or below both its own version and the host's.
+The host advertises `controllerProfiles`, `pairingProof`, `hostedDelegation` and `pairRevoke`.
 It serves `session.hello`, pairing and `pair.revoke`.
 The `remote-control:install-id` channel returns `{installId}`.
 Tier 0 serves `desktop:session-snapshot`, snapshot invalidation and the stale push.
-The snapshot lists projects and worktrees. Each worktree row has `setupPhase`:
+The snapshot lists projects and worktrees. The only worktree ID on output is
+the stored lowercase UUID: `localId` on the worktree and `worktreeLocalId` on
+its chat summaries. The slug is `displayName`; `label` is separate. The
+`worktreeLocalId` filter accepts UUIDs only in canonical lowercase form. It
+refuses uppercase spellings. It also accepts Fleet's
+`wt_` form as input. It never resolves a name. An unknown ID and an ID in
+another project give the same empty worktree and summary lists. A malformed
+ID gets `remote_channel_unavailable`.
+
+Each worktree row has `setupPhase`:
 `git-pending` while fleet creates the checkout, `running-teardown` while it
 removes it, and `idle` in every other state (Canopy's `PortalWorktreeSetupPhase`).
 The host reads fleet through `fleet-client` with a per-run proof in `Auth.remote`.
@@ -11338,7 +11425,7 @@ From the session row: `scope: "worktree"`, `workspaceLocalId`,
 `availableModels` and `lastMessageAt` (the row's `last_active_at`). The
 `title` is the session's title, which can hold up to 60 characters of the
 first line of its first prompt: allowed, because the controller is the
-owner's own paired client and later slices send transcripts anyway. From
+owner's own paired client. From
 the detail reader (below): `pendingQuestions` (one entry per open question
 request: its `requestId`, `answered: false` and one placeholder question with
 no options; the prompt text is not sent),
@@ -11348,6 +11435,49 @@ no options; the prompt text is not sent),
 `complete`). A session whose worktree row is not in the view starts no work
 and has no entry. A request with `standaloneChatLocalId` gets no summaries:
 fleet has no standalone chats.
+
+**Hosted transcript pages.** The hosted Tasks client lists tasks and chats
+and selects one chat from `desktop:session-snapshot`. Only a delegated hosted
+controller can invoke `chat:get-transcript-page`. Its one argument contains
+`projectId`, `worktreeId`, `chatId` and optional `before` and `transcriptRevision`.
+The host checks the cursor first. A bad cursor gets the error
+`Reload the chat.` without a code. A new tool call starts at the newest page.
+The chat must pass the snapshot summary scope before and after the read.
+The mirror checks the session row and its worktree on its own connection. An
+unknown, hidden, child or out-of-scope chat gets the same empty page.
+A page read that overlaps a worktree removal or a hide can return.
+The hosted read checks the session and the worktree against the daemon and then
+the mirror view in sequence; a chat that is not visible in the mirror view when
+the read fails gets the empty page; a hide or removal that lands inside the
+sequence can still return a page.
+During a reload, a chat that was hidden just before can take longer to answer
+than an unknown chat; the page bytes are equal.
+The hosted read follows the daemon's worktree index until the daemon refreshes it.
+
+The host requests at most 8 items plus the cursor item with `get_transcript`.
+The page is unavailable if the newest eligible item and the cursor item,
+when present, exceed the 8 MiB daemon frame limit together.
+If the cursor ordinal is absent and earlier rows exceed the frame limit,
+the host may report an unavailable page instead of an empty page.
+The cursor item must exist and is excluded from the result. The reply has
+`messages` in ascending order, `transcriptRevision: 1` and, if more rows
+remain, `before` equal to the oldest item order consumed. The revision is
+constant. Each new item has a higher order, a body update keeps the
+item ID and order, and only session deletion removes the rows. An ordinal
+selects a position, not a chat. Each call checks the full scope.
+
+Each message contains its item `id`, `role`, `timestamp` in milliseconds
+(zero if unknown) and one text block. Only top-level user and assistant
+text is included. A top-level `ItemBody::FocusedResponse` is shown as assistant
+text without its label. The host does not project tool inputs or results, file
+or environment data, paths, attachments, reasoning, or system messages.
+Message text is not scrubbed and may itself contain sensitive information.
+The host cuts text at a UTF-8 boundary within 16 KiB including the visible
+`[text cut at 16384 bytes]` marker. The encoded page limit is 256 KiB.
+Only the visible marker identifies cut text, and the page has no structured
+truncation flag.
+The host keeps whole messages for the next page when the byte budget is
+full. The mirror does not cache transcript text.
 
 **Detail reader.** The row counts open questions but does not name them,
 and it does not carry the user item that started a turn. Only
@@ -11427,7 +11557,7 @@ read is applied, or at the change's time + 5 s, whichever is first. Another
 change's push can still show such a row before its detail.
 
 The remote caller gate refuses every daemon change in this phase.
-Transcripts, writes and task creation remain for later phases.
+Writes and task creation are not served.
 Every other channel returns `remote_channel_unavailable`.
 Every request checks the controller's current authorization first. A refusal
 answers `remote_controller_refused`, sends `session.ended` (`revoked` for a

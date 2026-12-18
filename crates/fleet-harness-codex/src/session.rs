@@ -1134,7 +1134,7 @@ fn to_user_input(input: &TurnInput) -> Result<Vec<UserInput>, HarnessError> {
         if let Some((path, meta)) = block.as_attachment() {
             match meta.kind {
                 AttachmentKind::Image => images.push(UserInput::LocalImage {
-                    path: path.to_owned(),
+                    path: path.into_owned(),
                 }),
                 AttachmentKind::File | AttachmentKind::Other => by_path.push(path),
             }

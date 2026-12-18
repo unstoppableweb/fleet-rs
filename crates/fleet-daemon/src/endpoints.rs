@@ -888,7 +888,7 @@ impl EndpointService {
         routing.account_proxies.retain(|conn| {
             let mut reserved = None;
             for key in conn.keys() {
-                if let Ok(SecretSource::Env(name)) = SecretSource::parse(key) {
+                if let Ok(SecretSource::Env(name)) = SecretSource::parse_stored(key) {
                     match validate_gateway_env_name(Some(&name)) {
                         Ok(()) => { startup_env_names.insert(name); }
                         Err(error) => reserved = Some(error),
@@ -954,7 +954,7 @@ impl EndpointService {
                 )));
             }
             for key in conn.keys() {
-                SecretSource::parse(key).map_err(|e| {
+                SecretSource::parse_stored(key).map_err(|e| {
                     ServiceError::invalid(format!("[[account_proxy]] `{}`: {e}", conn.name))
                 })?;
             }
@@ -1600,7 +1600,7 @@ impl EndpointService {
         self: &Arc<Self>,
         mut profile: EndpointProfile,
     ) -> ServiceResult<EndpointInfo> {
-        validate_profile(&profile)?;
+        validate_profile_for_write(&profile)?;
         // A connect in progress checked its names before its slow probe; a
         // profile saved meanwhile could take one, so wait for it to finish.
         let proxy_writing = Arc::clone(&self.proxy_writing).lock_owned().await;
@@ -3194,6 +3194,19 @@ fn plain_http_off_box(base_url: &str) -> bool {
 ///
 /// `InvalidRequest` with the first problem found.
 pub fn validate_profile(profile: &EndpointProfile) -> ServiceResult<()> {
+    validate_profile_with(profile, false)
+}
+
+/// Checks `profile` using host-native write rules for `file:` references.
+///
+/// # Errors
+///
+/// `InvalidRequest` with the first problem found.
+pub fn validate_profile_for_write(profile: &EndpointProfile) -> ServiceResult<()> {
+    validate_profile_with(profile, true)
+}
+
+fn validate_profile_with(profile: &EndpointProfile, write: bool) -> ServiceResult<()> {
     check_known_api(profile)?;
     let name = profile.name.as_str();
     let name_ok = (1..=64).contains(&name.len())
@@ -3210,7 +3223,12 @@ pub fn validate_profile(profile: &EndpointProfile) -> ServiceResult<()> {
     match &profile.auth {
         EndpointAuth::None => {}
         EndpointAuth::Bearer { secret } | EndpointAuth::ApiKey { secret } => {
-            SecretSource::parse(secret).map_err(|e| ServiceError::invalid(e.to_string()))?;
+            let parsed = if write {
+                SecretSource::parse_for_write(secret)
+            } else {
+                SecretSource::parse_stored(secret)
+            };
+            parsed.map_err(|e| ServiceError::invalid(e.to_string()))?;
         }
     }
     validate_gateway_env_name(gateway_credential_env(profile))?;
@@ -4053,6 +4071,132 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
         p.headers.clear();
         p.headers.insert("X-Ok".into(), "line\nbreak".into());
         assert!(validate_profile(&p).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_profile_file_reference_write_and_load_rules() {
+        let with_file = |raw: &str| {
+            let mut p = profile("http://127.0.0.1:1", EndpointVia::Direct);
+            p.auth = EndpointAuth::Bearer {
+                secret: SecretRef(raw.into()),
+            };
+            p
+        };
+        for ok in [
+            r"file:C:\tokens\tok",
+            "file:C:/tokens/tok",
+            r"file:~\sub\tok",
+            "file:~/sub/tok",
+        ] {
+            assert!(validate_profile(&with_file(ok)).is_ok(), "{ok}");
+            assert!(validate_profile_for_write(&with_file(ok)).is_ok(), "{ok}");
+        }
+        for stored in ["file:/etc/tok", "file://?/C:/tokens/tok"] {
+            assert!(validate_profile(&with_file(stored)).is_ok(), "{stored}");
+            assert!(
+                validate_profile_for_write(&with_file(stored)).is_err(),
+                "{stored}"
+            );
+        }
+        for stored_unusable in [
+            "file://127.0.0.1/share/tok",
+            "file://?/UNC/127.0.0.1/share/tok",
+            "file:~///127.0.0.1/share/tok",
+            "file://./pipe/x",
+            r"file:~/C:\x",
+            "file:~/../x",
+            "file:~/",
+        ] {
+            assert!(
+                validate_profile(&with_file(stored_unusable)).is_ok(),
+                "{stored_unusable}"
+            );
+            assert!(
+                validate_profile_for_write(&with_file(stored_unusable)).is_err(),
+                "{stored_unusable}"
+            );
+            assert!(
+                SecretSource::parse(&SecretRef(stored_unusable.into())).is_err(),
+                "{stored_unusable}"
+            );
+        }
+        for bad in [
+            r"file:~\",
+            r"file:~\..\x",
+            r"file:C:\CON",
+            "file:C:rel",
+            "file:relative/path",
+            "file:",
+            "file:/a\0b",
+        ] {
+            assert!(validate_profile(&with_file(bad)).is_err(), "{bad}");
+            assert!(
+                validate_profile_for_write(&with_file(bad)).is_err(),
+                "{bad}"
+            );
+            assert!(
+                SecretSource::parse(&SecretRef(bad.into())).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_startup_allows_stored_unusable_file_ref_and_refuses_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path().join("fleet.db"),
+            fleet_store::StoreConfig::default(),
+        )
+        .unwrap();
+        let secrets = Arc::new(SecretStore::with_ttl(Duration::ZERO));
+        let unusable = SecretRef("file:~/../shared/token".into());
+        let routing = RoutingConfig {
+            endpoints: vec![EndpointConfig {
+                name: "stored-ep".into(),
+                api: EndpointApi::Anthropic,
+                base_url: "http://127.0.0.1:1".into(),
+                auth: EndpointAuth::Bearer {
+                    secret: unusable.clone(),
+                },
+                headers: BTreeMap::new(),
+                model_map: BTreeMap::new(),
+                compat: EndpointCompat::default(),
+                via: EndpointVia::Direct,
+            }],
+            account_proxies: vec![AccountProxyConfig {
+                name: "stored-proxy".into(),
+                url: "http://127.0.0.1:8317".into(),
+                client_key: Some(unusable.clone()),
+                management_key: None,
+                keep_chat_on_one_account: true,
+                claude: true,
+                codex: false,
+            }],
+            ..RoutingConfig::default()
+        };
+        let bus = crate::bus::EventBus::new(
+            fleet_protocol::event::Epoch(1),
+            crate::bus::BusConfig::default(),
+        );
+        let catalogs = CatalogEvents::new(bus, Duration::ZERO, Duration::ZERO);
+        let service = EndpointService::new(store, Arc::clone(&secrets), routing, catalogs)
+            .await
+            .unwrap();
+        assert!(
+            service
+                .list()
+                .await
+                .unwrap()
+                .iter()
+                .any(|p| p.profile.name == "stored-ep")
+        );
+        assert!(matches!(
+            secrets.resolve(&unusable).await,
+            Err(crate::secrets::SecretError::Invalid(_))
+        ));
     }
 
     #[cfg(unix)]

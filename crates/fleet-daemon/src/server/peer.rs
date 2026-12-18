@@ -23,6 +23,11 @@ use fleet_proc::{parent_pid, session_id};
 
 use crate::ctx::ProcessIdentity;
 
+#[cfg(all(test, unix))]
+tokio::task_local! {
+    pub(super) static OBSERVED: (ProcessIdentity, std::cell::Cell<Option<u64>>);
+}
+
 /// Most parent links followed before giving up (and calling the peer
 /// [`PeerClass::Uncertain`]). Real process trees are a dozen deep at most.
 const MAX_WALK: usize = 64;
@@ -133,7 +138,7 @@ fn resolve_windows_startup(
     WinStartup(D::Shares(anc), me_st, shared, false)
 }
 
-/// Where the daemon stands among Unix sessions, for [`classify`].
+/// Where the daemon stands among Unix sessions, for [`classify_with_peer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Sessions {
     /// The session this daemon is in.
@@ -170,6 +175,7 @@ const SHARED_SESSION_FILE: &str = "shared-session";
 /// that qualifies as Outside becomes Uncertain.
 pub(crate) fn sessions_at_start(
     run_dir: &std::path::Path,
+    #[cfg(windows)] run_dir_h: Option<&std::fs::File>,
     #[cfg(unix)] daemon: DaemonSession,
     #[cfg(windows)] startup: WinStartup,
 ) -> std::io::Result<Sessions> {
@@ -179,11 +185,31 @@ pub(crate) fn sessions_at_start(
     // This marker means the record may omit a shared session.
     #[cfg(unix)]
     let marker = path.with_extension("unknown");
-    let text = match std::fs::read(&path) {
+    #[cfg(unix)]
+    let read_res = match std::fs::read(&path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    #[cfg(windows)]
+    let mut read_id = None;
+    #[cfg(windows)]
+    let read_res = match run_dir_h {
+        Some(dir) => crate::win_fs::read_private_child_in_dir(dir, SHARED_SESSION_FILE),
+        None => crate::win_fs::open_existing_private_dir(run_dir)
+            .and_then(|d| crate::win_fs::read_private_child_in_dir(&d, SHARED_SESSION_FILE)),
+    }
+    .map(|opt| {
+        opt.map(|(id, b)| {
+            read_id = Some(id);
+            b
+        })
+    });
+    let text = match read_res {
         // Lossy, so the readable lines still count; a damaged one makes the
         // record unknown below.
-        Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        Ok(Some(bytes)) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+        Ok(None) => Some(String::new()),
         Err(error) => {
             tracing::error!(
                 %error,
@@ -278,12 +304,41 @@ pub(crate) fn sessions_at_start(
                 kept.push(format!("{pid} {started}"));
             }
         }
-        write_atomically(target, &kept).map_err(|e| unrecordable(target, &e.to_string()))?;
-    } else if text.is_some()
-        && let Err(error) = write_atomically(&path, &kept)
-    {
-        // Only pruning failed: every live entry is still in the old record.
-        tracing::warn!(%error, path = %path.display(), "cannot rewrite the shared-session record");
+        write_atomically(
+            target,
+            #[cfg(windows)]
+            run_dir_h,
+            #[cfg(windows)]
+            read_id,
+            &kept,
+        )
+        .map_err(|e| unrecordable(target, &e.to_string()))?;
+    } else if text.is_some() {
+        #[cfg(windows)]
+        let skip = kept.is_empty() && read_id.is_none();
+        #[cfg(unix)]
+        let skip = false;
+        if !skip
+            && let Err(error) = write_atomically(
+                &path,
+                #[cfg(windows)]
+                run_dir_h,
+                #[cfg(windows)]
+                read_id,
+                &kept,
+            )
+        {
+            #[cfg(windows)]
+            {
+                let _ = error;
+                tracing::warn!("shared-session record update skipped");
+                if kept.is_empty() {
+                    damaged = true;
+                }
+            }
+            #[cfg(unix)]
+            tracing::warn!(%error, path = %path.display(), "cannot rewrite the shared-session record");
+        }
     }
     #[cfg(unix)]
     let damaged = damaged
@@ -321,12 +376,31 @@ fn shared_record_stays(
 
 /// Replaces `path` with `lines` (temporary file and rename, so a crash never
 /// leaves a torn record); removes it when there are none.
-fn write_atomically(path: &std::path::Path, lines: &[String]) -> std::io::Result<()> {
+fn write_atomically(
+    path: &std::path::Path,
+    #[cfg(windows)] run_dir_h: Option<&std::fs::File>,
+    #[cfg(windows)] expected_id: Option<fleet_core::win_fs::StableFileId>,
+    lines: &[String],
+) -> std::io::Result<()> {
     if lines.is_empty() {
+        #[cfg(unix)]
         return match std::fs::remove_file(path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
         };
+        #[cfg(windows)]
+        {
+            let Some(id) = expected_id else {
+                return Ok(());
+            };
+            return match run_dir_h {
+                Some(d) => crate::win_fs::delete_private_child_in_dir(d, SHARED_SESSION_FILE, id),
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "missing run dir handle",
+                )),
+            };
+        }
     }
     let mut text = lines.join("\n");
     text.push('\n');
@@ -338,14 +412,63 @@ fn write_atomically(path: &std::path::Path, lines: &[String]) -> std::io::Result
     }
     #[cfg(windows)]
     {
-        super::files::write_atomic(path, text.as_bytes(), 0o600).map_err(std::io::Error::other)
+        let sf = SHARED_SESSION_FILE.as_ref();
+        match run_dir_h {
+            Some(d) => super::files::write_atomic_in_dir(d, path, sf, text.as_bytes()).map(|_| ()),
+            None => super::files::write_atomic(path, text.as_bytes(), 0o600),
+        }
+        .map_err(std::io::Error::other)
     }
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ListPeer(pub(super) ProcessIdentity, pub(super) u32);
+
+#[cfg(unix)]
+impl ListPeer {
+    pub(crate) fn matches(self, caller: &crate::ctx::Caller) -> bool {
+        let crate::ctx::Caller::Session(session) = caller else {
+            return false;
+        };
+        let Self(ProcessIdentity { pid, start_time }, daemon) = self;
+        let current = || peer_start(pid) == Some(start_time);
+        #[cfg(test)]
+        let alive = |pid| pid == u32::MAX || alive(pid);
+        current()
+            && alive(pid)
+            && matches!(
+                walk(pid, daemon),
+                Walk::Reached { root } if Some(root) == session.harness
+            )
+            && current()
+    }
+}
+
+#[cfg(unix)]
+fn peer_start(pid: u32) -> Option<u64> {
+    #[cfg(test)]
+    if pid == u32::MAX {
+        return OBSERVED.try_with(|(_, start)| start.get()).ok().flatten();
+    }
+    process_start_time(pid)
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn classify(peer: Option<u32>, me: u32, sessions: &Sessions) -> PeerClass {
+    classify_with_peer(peer, me, sessions, &mut None)
 }
 
 /// Classifies the process with pid `peer` (from `LOCAL_PEERPID` /
 /// `SO_PEERCRED`), relative to this daemon's pid `me` and its Unix session.
 #[cfg(unix)]
-pub(crate) fn classify(peer: Option<u32>, me: u32, sessions: &Sessions) -> PeerClass {
+pub(super) fn classify_with_peer(
+    peer: Option<u32>,
+    me: u32,
+    sessions: &Sessions,
+    accepted: &mut Option<ListPeer>,
+) -> PeerClass {
+    *accepted = None;
     let daemon = sessions.daemon;
     let Some(peer) = peer.filter(|&pid| pid != 0) else {
         return PeerClass::Uncertain;
@@ -353,16 +476,21 @@ pub(crate) fn classify(peer: Option<u32>, me: u32, sessions: &Sessions) -> PeerC
     if peer == me {
         return PeerClass::InProcess;
     }
-    let Some(started) = process_start_time(peer) else {
+    let Some(started) = peer_start(peer) else {
         return PeerClass::Uncertain;
     };
     match walk(peer, me) {
         Walk::Reached { root } => {
-            if process_start_time(peer) != Some(started)
+            if peer_start(peer) != Some(started)
                 || process_start_time(root.pid) != Some(root.start_time)
             {
                 return PeerClass::Uncertain;
             }
+            let identity = ProcessIdentity {
+                pid: peer,
+                start_time: started,
+            };
+            *accepted = Some(ListPeer(identity, me));
             return PeerClass::Agent { root: Some(root) };
         }
         Walk::Init => {}
@@ -551,6 +679,13 @@ enum Walk {
 
 #[cfg(unix)]
 fn walk(peer: u32, me: u32) -> Walk {
+    #[cfg(test)]
+    let parent_pid = |pid| match OBSERVED.try_with(|(root, _)| root.pid) {
+        Ok(root) if pid == u32::MAX => Some(root),
+        Ok(root) if pid == root => Some(me),
+        _ if me == u32::MAX - 1 && pid == std::process::id() => Some(me),
+        _ => parent_pid(pid),
+    };
     let mut current = peer;
     for _ in 0..MAX_WALK {
         let Some(parent) = parent_pid(current) else {
@@ -1024,7 +1159,7 @@ mod win_tests {
         let wk = || Some((ost, vec![(me, me_st)]));
         let ls = |p| (p == cpid).then_some(cst);
         let st_run = resolve_windows_startup(other, false, false, Some(&[other, me, cpid]), wk, ls);
-        let persisted = sessions_at_start(&run_dir, st_run).unwrap();
+        let persisted = sessions_at_start(&run_dir, None, st_run).unwrap();
         assert_eq!(persisted.shared_console_members, [(me, me_st), (cpid, cst)]);
         let rec = std::fs::read_to_string(run_dir.join(super::SHARED_SESSION_FILE)).unwrap();
         assert!(rec.contains(&format!("{me} {me_st}")) && rec.contains(&format!("{cpid} {cst}")));
@@ -1086,5 +1221,75 @@ mod win_tests {
         let _ = tokio::time::timeout(Duration::from_secs(5), child.wait())
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn sessions_at_start_treats_untrusted_record_as_unknown() {
+        use std::os::windows::io::AsRawHandle as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let run_dir = tmp.path().join("run");
+        crate::server::files::ensure_run_dir(&run_dir).unwrap();
+        let run_h = crate::win_fs::open_existing_private_dir(&run_dir).unwrap();
+        let rec = run_dir.join(super::SHARED_SESSION_FILE);
+        let check = || {
+            let st = WinStartup(DaemonSession::Leads(1), 1, vec![], false);
+            assert!(
+                sessions_at_start(&run_dir, Some(&run_h), st)
+                    .unwrap()
+                    .shared_unknown
+            );
+            assert!(rec.symlink_metadata().is_ok());
+        };
+        let wr_priv = |b: &[u8]| {
+            crate::server::files::write_atomic_in_dir(
+                &run_h,
+                &rec,
+                super::SHARED_SESSION_FILE.as_ref(),
+                b,
+            )
+            .unwrap()
+        };
+        // Valid empty private record is removed and leaves shared_unknown false.
+        let _ = wr_priv(b"");
+        let st = WinStartup(DaemonSession::Leads(1), 1, vec![], false);
+        assert!(
+            !sessions_at_start(&run_dir, Some(&run_h), st)
+                .unwrap()
+                .shared_unknown
+        );
+        assert!(!rec.exists());
+        // Private hard-link fails the link-count check and is kept.
+        let _ = wr_priv(b"");
+        let hl = run_dir.join("shared-hl");
+        std::fs::hard_link(&rec, &hl).unwrap();
+        check();
+        let _ = (std::fs::remove_file(&hl), std::fs::remove_file(&rec));
+        // Broken symlink fails loudly if symlink creation is unavailable and is kept.
+        std::os::windows::fs::symlink_file(tmp.path().join("missing"), &rec).unwrap();
+        check();
+        let _ = std::fs::remove_file(&rec);
+        let _ = wr_priv(b"");
+        let sid = fleet_core::win_ipc_acl::current_user_sid_string().unwrap();
+        let sddl = format!("(A;;FA;;;{sid})(A;;FR;;;WD)");
+        let weak = fleet_core::win_ipc_acl::OwnerOnlySd::from_dacl_body(&sddl).unwrap();
+        let fh = fleet_core::win_fs::open_file_walk_no_follow(&rec, 0x0006_0080, 7).unwrap();
+        // SAFETY: `fh` has `WRITE_DAC` and `weak` holds a valid self-relative SD.
+        let ok = unsafe {
+            windows_sys::Win32::Security::SetKernelObjectSecurity(
+                fh.as_raw_handle().cast(),
+                4,
+                weak.raw_descriptor().cast(),
+            )
+        };
+        assert_ne!(ok, 0);
+        drop(fh);
+        check();
+        let _ = std::fs::remove_file(&rec);
+        // Swapped private record between read and prune is kept.
+        let old_id = wr_priv(b"");
+        std::fs::remove_file(&rec).unwrap();
+        let _ = wr_priv(b"swapped");
+        assert!(super::write_atomically(&rec, Some(&run_h), Some(old_id), &[]).is_err());
+        assert!(rec.exists());
     }
 }

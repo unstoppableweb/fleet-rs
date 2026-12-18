@@ -166,6 +166,10 @@ server. Sign-out and every other person-only action stay the person's, and the H
 endpoint and Remote Control are still refused. Never turn the setting on yourself.
 Claude loads updated managed stdio MCP configuration at its next open. Until then, it keeps the running servers after catalog removal, credential clearing, or a per-session disable.
 Claude skips managed HTTP MCP servers at every open, including after an OAuth token refresh.
+The separate CLI command `fleet run mcp` lists permitted managed stdio names and static readiness only.
+It requires an identified, dedicated local Claude session on macOS or Linux with Fleet tools and full access.
+The session selection and revision at open must match an operator rule and the current catalog revision.
+No rule means an empty list. Server hints do not grant access. The list starts no server and adds no MCP tool.
 
 Autonomy limits apply to these tools too. An agent may send to, steer, schedule a send for,
 or change the settings or endpoint of another session (`fleet_session_send`,
@@ -746,6 +750,12 @@ well: `fleet_delegate {model?, reasoning_effort?}` (alias `effort`) and
 (see [references/delegation.md](references/delegation.md)). A level the agent or model
 refuses is rejected up front with the accepted ones named.
 
+For `fleet_delegate`, supply exactly one of `prompt` or `prompt_file`.
+Use an absolute file path in your checkout or the system temp folder. Without a
+checkout, use only the temp folder. Fleet passes file bytes to the adapter without
+reference expansion and trims inline text. Use `expect_prompt_sha256`
+to check either source. The receipt includes `prompt_sha256` and `prompt_bytes`.
+
 `fleet_session_set {session, speed: "normal" | "fast" | "ultrafast"}` sets Codex
 inference speed independently of reasoning effort. It is persisted and applies before
 the next turn (including resume), never during one. `fleet_session_create` also accepts
@@ -858,6 +868,9 @@ Every result is bounded; nothing is unbounded text.
   (default 2000, at most 20000) with a note. A page also has a total size budget, so a
   full page of long items shrinks the text of each. Codex todo updates can include the
   provider's explanation; these are not proposed plans.
+  Attached file blocks render as `[attachment NAME (KIND, SIZE) PATH]`: literal `file://` URIs
+  decode to Unix, Windows drive, or UNC host paths, and unparsed URIs fall back to the raw URI
+  text.
 - Waiting tools: `timeout_s` defaults to 60 and is capped at 600. Replies are cut at
   8000 characters; approval input previews at 600.
 - Read-only views also exist as resources: `fleet://status`, `fleet://projects`,

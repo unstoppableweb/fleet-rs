@@ -75,6 +75,7 @@ pub(crate) const EXPIRED_WAIT_REFUSAL: &str = "the wait expired; start a new del
 #[cfg(test)]
 mod implement_restart_tests;
 mod index;
+pub(crate) use index::Generation as ActorLife;
 mod interrupted;
 mod lifecycle;
 mod open;
@@ -127,6 +128,7 @@ pub use hooks::{
     OpenGrant, PreparedTurn, Reopen, ReopenId, SessionEnd, SessionHooks, SharedHooks, TurnClaim,
     TurnEnd, TurnEndSource, TurnFrom, TurnRider, UsageLimitHit,
 };
+pub(crate) use index::Generation as MailActor;
 use open::OpenRequest;
 pub use read::{OpenSnapshot, SessionDetail};
 use tabs::RowPatch;
@@ -862,7 +864,7 @@ impl SessionManager {
                 },
             )
             .await
-            .map(|(turn, _)| turn);
+            .map(|(turn, ..)| turn);
         (sent, delivery.may_run())
     }
 
@@ -898,6 +900,7 @@ impl SessionManager {
     ) -> ServiceResult<TurnId> {
         self.send_turn_with_dispatch_fence(ctx, id, input, provenance, guard, None, false)
             .await
+            .map(|(turn, _)| turn)
     }
 
     #[expect(clippy::too_many_arguments, reason = "guard, fence and explicit flag")]
@@ -910,7 +913,7 @@ impl SessionManager {
         guard: Option<crate::reach::SendGuard>,
         dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
         explicit: bool,
-    ) -> ServiceResult<TurnId> {
+    ) -> ServiceResult<(TurnId, ActorLife)> {
         let origin = OpenOrigin::from_turn(&ctx.caller, &provenance);
         self.env
             .send_turn_inner(
@@ -928,7 +931,34 @@ impl SessionManager {
                 },
             )
             .await
-            .map(|(turn, _)| turn)
+            .map(|(turn, _, life)| (turn, life))
+    }
+
+    pub(crate) async fn send_queued_mail(
+        &self,
+        ctx: &RequestCtx,
+        id: SessionId,
+        input: TurnInput,
+        provenance: Provenance,
+        guard: crate::reach::SendGuard,
+        mail: crate::broker::MailClaimHandle,
+    ) -> ServiceResult<(TurnId, ActorLife)> {
+        let origin = OpenOrigin::from_turn(&ctx.caller, &provenance);
+        self.env
+            .send_turn_inner(
+                id,
+                input,
+                provenance,
+                OpenRequest::new(&create::wait_of(ctx), &ctx.cancel, origin),
+                None,
+                ops::TurnPlan {
+                    guard: Some(guard),
+                    mail: Some(mail),
+                    ..ops::TurnPlan::default()
+                },
+            )
+            .await
+            .map(|(turn, _, life)| (turn, life))
     }
 
     pub async fn send_turn_with_options(
@@ -975,6 +1005,7 @@ impl SessionManager {
                 },
             )
             .await
+            .map(|(turn, held, _)| (turn, held))
     }
 
     pub(crate) async fn send_person_continuation(
@@ -1002,7 +1033,7 @@ impl SessionManager {
                 },
             )
             .await
-            .map(|(turn, _)| turn)
+            .map(|(turn, ..)| turn)
     }
 
     /// A scheduled send firing: [`SessionManager::send_turn_with_options`]
@@ -1064,6 +1095,7 @@ impl SessionManager {
                     usage_stop,
                     riders: Vec::new(),
                     delivery: None,
+                    mail: None,
                     restart_continuation: None,
                     turn: Some(turn),
                     held_first,
@@ -1078,7 +1110,7 @@ impl SessionManager {
                 },
             )
             .await
-            .map(|(turn, _)| turn)
+            .map(|(turn, ..)| turn)
     }
 
     /// Pauses a session's next turn start right before its last checks (the
@@ -2119,15 +2151,42 @@ impl SessionManager {
         self.env.open_snapshot(id, tail, include_commands).await
     }
 
-    pub(crate) fn accepts_idle_mail(&self, id: SessionId, allow_pending: bool) -> bool {
+    pub(crate) fn mail_actor(&self, id: SessionId) -> Option<ActorLife> {
+        Some(self.env.index.live(id)?.generation.clone())
+    }
+
+    pub(crate) async fn mail_actor_ended(&self, id: SessionId, actor: &ActorLife) {
+        loop {
+            let changed = actor.0.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.mail_actor(id).as_ref() != Some(actor) {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    pub(crate) fn mail_timer_ready(&self, id: SessionId, actor: &ActorLife) -> bool {
         self.env.index.live(id).is_some_and(|live| {
+            if &live.generation != actor || !live.idle_without_input() {
+                return false;
+            }
+            let row = live.row.lock();
+            !row.hidden && row.state == SessionState::Idle && live.phase() == index::Phase::Idle
+        })
+    }
+
+    pub(crate) fn idle_mail_actor(&self, id: SessionId, allow_pending: bool) -> Option<MailActor> {
+        self.env.index.live(id).and_then(|live| {
             let row = live.row.lock();
             let phase = live.phase();
             // An idle row can precede actor readiness. Let wakes use the actor queue.
-            !row.hidden
+            (!row.hidden
                 && row.state == SessionState::Idle
                 && (phase == index::Phase::Idle
-                    || (allow_pending && phase != index::Phase::Closing))
+                    || (allow_pending && phase != index::Phase::Closing)))
+                .then(|| live.generation.clone())
         })
     }
 

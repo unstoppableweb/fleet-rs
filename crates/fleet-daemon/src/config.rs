@@ -54,7 +54,7 @@ impl Paths {
         let home = home.into();
         let run_dir = home.join("run");
         #[cfg(windows)]
-        let socket = crate::server::win_pipe::pipe_path_for_home(&home);
+        let socket = run_dir.join(crate::server::win_pipe::PIPE_NAME_FILE);
         #[cfg(not(windows))]
         let socket = run_dir.join("fleetd.sock");
         Self {

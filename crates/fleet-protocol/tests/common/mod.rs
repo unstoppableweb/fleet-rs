@@ -1122,6 +1122,7 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
             name: "fleet_sessions".into(),
             args: serde_json::json!({"scope": "tree"}),
         },
+        RequestBody::ListSessionMcpServers,
     ]
 }
 
@@ -1847,6 +1848,12 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
             text: r#"{"ok":true,"sessions":[],"next_cursor":null}"#.into(),
             is_error: false,
         },
+        ResponseBody::SessionMcpServers(SessionMcpServers {
+            servers: vec![SessionMcpServer {
+                name: "docs".parse().unwrap(),
+                readiness: McpReadiness::Configured,
+            }],
+        }),
     ]
 }
 

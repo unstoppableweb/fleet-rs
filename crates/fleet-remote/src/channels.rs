@@ -1,6 +1,6 @@
-//! Tier 0 is a strict subset of both Canopy controller profiles (aa555b11).
+//! Tier 0 is a strict subset of both Canopy controller profiles.
 
-use fleet_core::{ProjectId, WorktreeId};
+use fleet_core::{ProjectId, SessionId, WorktreeId};
 use fleet_relay::{
     DeviceKind,
     codec::Value,
@@ -41,7 +41,75 @@ pub(crate) async fn invoke(
             mirror.invalidate();
             Ok(Reply::Value(Value::Undefined))
         }
+        Some("chat:get-transcript-page") if kind == DeviceKind::Hosted => {
+            let request = Transcript::parse(params.get("args"))?;
+            mirror.transcript(request).await.map(Reply::Prepared)
+        }
         _ => Err(unavailable()),
+    }
+}
+
+pub(crate) const REVISION: u32 = 1;
+pub(crate) const MAX_ORDINAL: u64 = (1 << 53) - 1;
+
+pub(crate) struct Transcript {
+    pub(crate) scope: Scope,
+    pub(crate) chat: Option<SessionId>,
+    pub(crate) before: Option<u64>,
+}
+
+impl Transcript {
+    fn parse(args: Option<&Value>) -> Result<Self, RemoteError> {
+        let Some(Value::Array(args)) = args else {
+            return Err(unavailable());
+        };
+        let [Value::Object(fields)] = args.as_slice() else {
+            return Err(unavailable());
+        };
+        let reload = || RemoteError {
+            code: None,
+            message: "Reload the chat.".into(),
+        };
+        let mut workspace = None;
+        let mut tree = None;
+        let mut chat = None;
+        let mut before = None;
+        let mut revision = None;
+        for (key, value) in fields {
+            match (key.as_str(), value) {
+                ("projectId", Value::String(id)) if workspace.is_none() => {
+                    workspace = Some(Filter::parse(id));
+                }
+                ("worktreeId", Value::String(id)) if tree.is_none() => {
+                    tree = Some(worktree_id(id)?);
+                }
+                ("chatId", Value::String(id)) if chat.is_none() => chat = Some(id),
+                ("before", Value::Number(_)) if before.is_none() => {
+                    let order = value.to_json().as_u64().ok_or_else(reload)?;
+                    if order > MAX_ORDINAL {
+                        return Err(reload());
+                    }
+                    before = Some(order);
+                }
+                ("transcriptRevision", Value::Number(_)) if revision.is_none() => {
+                    revision = Some(value.to_json().as_u64().ok_or_else(reload)?);
+                    if revision != Some(u64::from(REVISION)) {
+                        return Err(reload());
+                    }
+                }
+                ("before" | "transcriptRevision", _) => return Err(reload()),
+                _ => return Err(unavailable()),
+            }
+        }
+        Ok(Self {
+            scope: Scope {
+                workspace: workspace.ok_or_else(unavailable)?,
+                worktree: Filter::Only(tree.ok_or_else(unavailable)?),
+                summaries: true,
+            },
+            chat: chat.ok_or_else(unavailable)?.parse().ok(),
+            before,
+        })
     }
 }
 
@@ -75,6 +143,26 @@ impl<T: PartialEq> Filter<T> {
     }
 }
 
+// Unknown and other-project IDs get the same empty result.
+fn worktree_id(id: &str) -> Result<WorktreeId, RemoteError> {
+    // The wt_ form is accepted as input only.
+    if id.starts_with("wt_") {
+        if id.as_bytes().iter().any(u8::is_ascii_uppercase) {
+            return Err(unavailable());
+        }
+        return id.parse().map_err(|_| unavailable());
+    }
+    let tree = WorktreeId::from_uuid(id.parse().map_err(|_| unavailable())?);
+    let uuid = tree.as_uuid();
+    if uuid.hyphenated().encode_lower(&mut [0; 36]) != id
+        || !matches!(uuid.get_version_num(), 1..=8)
+        || !matches!(id.as_bytes()[19], b'8' | b'9' | b'a' | b'b')
+    {
+        return Err(unavailable());
+    }
+    Ok(tree)
+}
+
 /// A snapshot request's scope, also the key of its shared answer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Scope {
@@ -101,7 +189,9 @@ impl Scope {
         for (key, value) in fields {
             match (key.as_str(), value) {
                 ("workspaceLocalId", Value::String(id)) => scope.workspace = Filter::parse(id),
-                ("worktreeLocalId", Value::String(id)) => scope.worktree = Filter::parse(id),
+                ("worktreeLocalId", Value::String(id)) => {
+                    scope.worktree = Filter::Only(worktree_id(id)?);
+                }
                 ("includeChatSummaries", Value::Bool(summaries)) => scope.summaries = *summaries,
                 ("standaloneChatLocalId", Value::String(_)) => standalone = true,
                 (

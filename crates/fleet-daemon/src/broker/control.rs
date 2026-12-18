@@ -781,6 +781,7 @@ impl Inner {
         ) = {
             let mut st = self.state.lock();
             let plan = st.queued_plan(rec.root, rec.child).ok_or_else(starting)?;
+            plan.check_prompt_merge()?;
             (
                 plan.harness.clone(),
                 plan.endpoint,

@@ -13,6 +13,7 @@ pub mod change;
 pub mod commands;
 pub mod endpoint;
 pub mod event;
+pub mod file_uri;
 pub mod group;
 pub mod handoff;
 pub mod ids;
