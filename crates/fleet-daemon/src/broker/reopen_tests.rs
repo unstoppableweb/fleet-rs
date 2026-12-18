@@ -18809,6 +18809,52 @@ async fn expiry_park_stop_resume() {
     rig.kernel.shutdown().await;
 }
 
+#[tokio::test]
+async fn release_skips_later_wait() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    {
+        let state = rig.inner().state.lock();
+        let run = &state.runs[&child];
+        let turn = run.owned_wait.unwrap().turn;
+        let mut other = turn;
+        other.turn = TurnId::new();
+        assert!(run.another_turn_waits(other));
+        assert!(!run.another_turn_waits(turn));
+        let fresh = super::state::Run::new(run.rec.clone());
+        assert!(!fresh.another_turn_waits(other));
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn parked_due() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = idle_after_native_background_turn(&rig, root).await;
+    rig.kernel.sessions.park(child).await.unwrap();
+    let removed = || async { (!rig.kernel.sessions.is_live(child)).then_some(()) };
+    wait_for("the parked actor to unregister", removed).await;
+    expire_background(&rig, child);
+    wait_for("the parked wait to settle", || async {
+        rig.delegation_settled(root, child).await.then_some(())
+    })
+    .await;
+    let result = record(&rig, root, child).await;
+    assert_eq!(result.results.len(), 1);
+    assert_eq!(result.results[0].status, DelegationStatus::Failed);
+    assert_eq!(result.reason.as_deref(), Some("background_wait_timeout"));
+    assert!(!rig.inner().state.lock().runs.contains_key(&child));
+    assert_eq!(rig.state(child).await, SessionState::Parked);
+    rig.resume(child).await;
+    rig.actor_idle(child).await;
+    assert_eq!(record(&rig, root, child).await.results.len(), 1);
+    rig.kernel.shutdown().await;
+}
+
 const RETRY_ANSWER: &str = "Retry this delegate after settlement.";
 const EXPIRED_ANSWER: &str = "the wait expired; start a new delegate";
 
@@ -20238,6 +20284,113 @@ async fn cutover_armed_wait_expires_after_reopen() {
     tokio::time::resume();
     assert_due_timeout(&rig, root, child).await;
     rig.kernel.shutdown().await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn native_end_before_install() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let prompt = "!wait\n!background shell build";
+    let child = rig.delegate(root, "fake:chunks=1,steer=1", prompt).await;
+    let sessions = &rig.kernel.sessions;
+    let (at_end, release_end) = rig.inner().gates.turn.arm(child);
+    let input = TurnInput::text("finish the turn");
+    sessions.steer(child, input).await.unwrap();
+    tokio::time::timeout(WAIT, at_end).await.unwrap().unwrap();
+    let turn = native_start(&rig, child).await;
+    native_end(&rig, child, turn).await;
+    rig.actor_idle(child).await;
+    clear_background(&rig, child).await;
+    let refusal = sessions.park(child).await.unwrap_err();
+    assert_eq!(refusal.code, fleet_protocol::ErrorCode::Conflict);
+    release_end.send(()).unwrap();
+    background_idle(&rig, root, child).await;
+    expire_background(&rig, child);
+    assert_due_timeout(&rig, root, child).await;
+    assert!(sessions.is_live(child));
+    rig.kernel.shutdown().await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn native_end_after_reopen() {
+    use fleet_core::background::{BackgroundKind, BackgroundTask};
+
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = idle_after_native_background_turn(&rig, root).await;
+    let sessions = &rig.kernel.sessions;
+    let life = sessions.writer_life(child).unwrap();
+    sessions.park(child).await.unwrap();
+    rig.resume(child).await;
+    rig.actor_idle(child).await;
+    assert_ne!(sessions.writer_life(child).unwrap(), life);
+    let turn = native_start(&rig, child).await;
+    let task = BackgroundTask::new("test", BackgroundKind::Shell, "test");
+    rig.probe
+        .sink(child)
+        .send(HarnessEvent::BackgroundWork {
+            tasks: vec![task],
+            truncated: false,
+        })
+        .await
+        .unwrap();
+    native_end(&rig, child, turn).await;
+    rig.actor_idle(child).await;
+    clear_background(&rig, child).await;
+    let refusal = sessions.park(child).await.unwrap_err();
+    assert_eq!(refusal.code, fleet_protocol::ErrorCode::Conflict);
+    expire_background(&rig, child);
+    assert_due_timeout(&rig, root, child).await;
+    assert!(sessions.is_live(child));
+    rig.kernel.shutdown().await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn parent_wins_during_check() {
+    use super::state::ExpiryPhase::{Checking, CheckingAgain};
+
+    for phase in [Checking, CheckingAgain] {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let child = start_background(&rig, root).await;
+        let inner = rig.inner();
+        let (expiring, decide) = inner.gates.background_expiring.arm(child);
+        expire_background(&rig, child);
+        tokio::time::timeout(WAIT, expiring).await.unwrap().unwrap();
+        clear_background(&rig, child).await;
+        if phase == CheckingAgain {
+            let turn = native_start(&rig, child).await;
+            native_end(&rig, child, turn).await;
+            rig.actor_idle(child).await;
+        }
+        {
+            let state = inner.state.lock();
+            let wait = state.runs[&child].background_wait.as_ref().unwrap();
+            assert!(wait.phase == phase);
+        }
+        let reply = expiry_follow_up(&rig, root, child).await.unwrap();
+        assert_eq!(reply["generation"], 1);
+        assert_eq!(reply["delivery"], "started");
+        wait_for("follow-up settlement", || async {
+            rig.delegation_settled(root, child).await.then_some(())
+        })
+        .await;
+        let (checked, _release) = inner.gates.background_checked.arm(child);
+        decide.send(()).unwrap();
+        tokio::time::timeout(WAIT, checked).await.unwrap().unwrap();
+        let result = record(&rig, root, child).await;
+        assert_eq!(result.results.len(), 1);
+        assert_eq!(result.results[0].generation, 1);
+        assert_eq!(result.results[0].status, DelegationStatus::Completed);
+        assert_eq!(result.results[0].excerpt, "echo: continue");
+        rig.kernel.shutdown().await;
+    }
 }
 
 #[cfg(feature = "test-support")]

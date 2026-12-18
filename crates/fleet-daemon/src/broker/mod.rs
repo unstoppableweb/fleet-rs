@@ -693,8 +693,12 @@ impl SessionHooks for Hooks {
             }
             let check = inner.state.lock().runs.get_mut(&session).and_then(|run| {
                 let proof = run.owned_wait?;
+                let open = matches!(run.timed_wait(), Some(state::WaitView::Open(_)));
                 let wait = run.background_wait.as_mut()?;
                 let same_life = life == Some((proof.key.incarnation, proof.key.life?));
+                if same_life && open {
+                    wait.proof = Some(proof);
+                }
                 if !same_life || wait.proof != Some(proof) || wait.epoch != run.background_epoch {
                     return None;
                 }
@@ -840,14 +844,19 @@ impl SessionHooks for Hooks {
     }
 
     fn holds_followup(&self, session: SessionId, life: Option<(i64, i64)>) -> bool {
+        use state::WaitView::{Installing, Open};
+
         self.0.upgrade().is_some_and(|inner| {
             let state = inner.state.lock();
             let run = state.runs.get(&session);
             if inner.delivery.get().is_none() {
                 return run.is_some_and(|run| !run.settling);
             }
-            run.and_then(state::Run::installed_timed_wait)
-                .is_some_and(|(end, _)| life == Some((end.key.incarnation, end.turn.life)))
+            matches!(
+                run.and_then(state::Run::timed_wait),
+                Some(Installing(key) | Open(key))
+                    if life.is_some() && life == key.life.map(|id| (key.incarnation, id))
+            )
         })
     }
 
