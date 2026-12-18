@@ -31,6 +31,7 @@ fn message(item: Item) -> Option<Value> {
         return None;
     }
     let mut text = String::new();
+    let mut truncated = false;
     for block in content {
         let ContentBlock::Text { text: part } = block else {
             continue;
@@ -40,15 +41,20 @@ fn message(item: Item) -> Option<Value> {
             text.push_str(&part[..part.floor_char_boundary(room)]);
             text.truncate(text.floor_char_boundary(MESSAGE_BYTES - CUT.len()));
             text.push_str(CUT);
+            truncated = true;
             break;
         }
         text.push_str(&part);
     }
     (!text.is_empty()).then(|| {
-        json!({
-        "id": item.id, "role": role, "timestamp": item.created_at.map_or(0, Timestamp::as_millis),
-        "blocks": [{"type": "text", "text": text}]
-    }).into()
+        let mut message = json!({
+            "id": item.id, "role": role, "timestamp": item.created_at.map_or(0, Timestamp::as_millis),
+            "blocks": [{"type": "text", "text": text}]
+        });
+        if truncated {
+            message["textTruncated"] = json!(true);
+        }
+        message.into()
     })
 }
 
