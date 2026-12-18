@@ -20,7 +20,7 @@ use fleet_core::win_fs::{
     open_child_metadata_allow_reparse, open_child_no_follow, open_child_no_follow_raw,
     open_child_no_follow_sd, open_child_no_follow_sd_async, open_dir_walk_pinned_no_follow,
     open_parent_and_leaf_no_follow, rename_handle_to, reopen_dir_handle_no_follow,
-    retry_sharing_with, walk_existing_prefix_pinned_no_follow_with,
+    retry_sharing_until, retry_sharing_with, walk_existing_prefix_pinned_no_follow_with,
 };
 use fleet_core::win_ipc_acl::OwnerOnlySd;
 use windows_sys::Win32::Foundation as wf;
@@ -632,7 +632,9 @@ fn create_private_child_dir_checked(
     }
     drop((g1, ro));
 
-    let rw = retry_sharing(|| open_child_no_follow(parent, name, wfs::WRITE_DAC | a, 0, oe, d))?;
+    let dl = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    let open_rw = || open_child_no_follow(parent, name, wfs::WRITE_DAC | a, 0, oe, d);
+    let rw = retry_sharing_until(dl, open_rw, notify_retry)?;
     if file_identity(&rw)?.stable_id()? != initial {
         return Err(denied("directory changed before ACL update"));
     }
@@ -675,10 +677,15 @@ fn create_private_child_dir_checked(
     };
     guard.commit();
     drop((g2, rw));
-    Ok(final_ro)
+    let listed = retry_sharing(|| reopen_dir_handle_no_follow(&final_ro, a, s))?;
+    verify_private_handle(&listed, true, true)?;
+    if file_identity(&listed)?.stable_id()? != initial {
+        return Err(denied("directory id changed"));
+    }
+    Ok(listed)
 }
 
-fn create_private_intermediate_dir(parent: &File, name: &OsStr) -> io::Result<File> {
+pub(crate) fn create_private_intermediate_dir(parent: &File, name: &OsStr) -> io::Result<File> {
     create_private_child_dir_checked(parent, name, false, |d| {
         verify_private_handle(d, true, true)
     })
@@ -690,6 +697,17 @@ fn create_private_intermediate_dir(parent: &File, name: &OsStr) -> io::Result<Fi
 /// Fails on reparse points, foreign ownership, identity change during ACL update, or OS errors.
 pub fn create_private_child_dir(parent: &File, name: &OsStr) -> io::Result<File> {
     create_private_child_dir_checked(parent, name, true, |d| verify_private_handle(d, true, true))
+}
+
+pub(crate) fn dir_sharing_err(path: &Path, e: io::Error) -> io::Error {
+    if e.raw_os_error() == Some(32) {
+        io::Error::other(format!(
+            "directory '{}' is in use by another process",
+            path.display()
+        ))
+    } else {
+        e
+    }
 }
 
 // A directory that passed its own verification is kept when a later step fails; cleanup
@@ -710,7 +728,7 @@ fn create_private_dir_with(
         pinned.push(create_private_intermediate_dir(parent, comp)?);
     }
     let parent = pinned.last().ok_or_else(|| io::Error::other("no parent"))?;
-    leaf_op(parent, leaf)
+    leaf_op(parent, leaf).map_err(|e| dir_sharing_err(path, e))
 }
 
 /// Walks existing ancestors without following reparse points and creates each missing
@@ -1191,6 +1209,51 @@ fn verify_ow_locked_handle(file: &File, is_dir: bool, expected_mask: u32) -> io:
     verify_ow_locked_security(file, expected_mask)
 }
 
+fn open_private_child_in_dir(dir: &File, leaf: &str, access: u32) -> io::Result<Option<File>> {
+    let (s, oe, any) = (
+        SHARE_NO_DELETE,
+        ChildDisposition::OpenExisting,
+        ChildKind::Any,
+    );
+    let f = match retry_sharing(|| open_child_no_follow(dir, OsStr::new(leaf), access, s, oe, any))
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::IsADirectory => return Err(denied("path is a directory")),
+        Err(e) => return Err(e),
+    };
+    verify_private_handle(&f, false, true)?;
+    Ok(Some(f))
+}
+
+pub(crate) fn read_private_child_in_dir(
+    dir: &File,
+    leaf: &str,
+) -> io::Result<Option<(StableFileId, Vec<u8>)>> {
+    let Some(f) = open_private_child_in_dir(dir, leaf, FILE_GENERIC_READ | READ_CONTROL)? else {
+        return Ok(None);
+    };
+    let id = file_identity(&f)?.stable_id()?;
+    let mut buf = Vec::new();
+    io::Read::read_to_end(&mut &f, &mut buf)?;
+    Ok(Some((id, buf)))
+}
+
+pub(crate) fn delete_private_child_in_dir(
+    dir: &File,
+    leaf: &str,
+    expected_id: StableFileId,
+) -> io::Result<()> {
+    let a = DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+    let Some(h) = open_private_child_in_dir(dir, leaf, a)? else {
+        return Ok(());
+    };
+    if file_identity(&h)?.stable_id()? != expected_id {
+        return Err(denied("file id mismatch before unlink"));
+    }
+    delete_handle(&h)
+}
+
 pub(crate) fn is_reserved_prefix(name: &OsStr) -> bool {
     let b = name.as_encoded_bytes();
     [b".fleet-stage-".as_slice(), b".fleet-move-"]
@@ -1502,6 +1565,10 @@ impl StagedPrivateFile {
     /// rename; between the `StableFileId` recheck and a replacing rename inside `dst`, only the
     /// same user or a privileged principal can swap the target entry, matching their existing
     /// access on `dst`.
+    pub(crate) fn stable_id(&self) -> io::Result<StableFileId> {
+        file_identity(&self.file)?.stable_id()
+    }
+
     pub fn publish_into(self, dst: &File, name: &OsStr, replace: bool) -> io::Result<()> {
         self.publish_into_with(dst, name, replace, || Ok(()), |_, _| Ok(()))
     }
@@ -5115,5 +5182,18 @@ mod tests {
         set(&prw, owner_only_sd(true).unwrap().raw_descriptor());
         set(&fh, owner_only_sd(false).unwrap().raw_descriptor());
         assert!(res.is_ok(), "{res:?}");
+    }
+
+    #[test]
+    fn tighten_sharing_error_names_dir_and_returned_handle_lists() {
+        let (_root, dp, _) = foreign_empty_dir();
+        let renamed = dp.with_file_name("busy-home");
+        std::fs::rename(&dp, &renamed).unwrap();
+        let busy = open_dir_walk_no_follow(&renamed).unwrap();
+        let err = create_private_dir(&renamed).unwrap_err();
+        assert!(err.to_string().contains("busy-home"), "{err}");
+        drop(busy);
+        let h = create_private_dir(&renamed).unwrap();
+        assert!(dir_is_empty(&h).unwrap());
     }
 }
