@@ -307,6 +307,7 @@ pub(super) struct StartTurnCmd {
     pub(super) dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
     pub(super) riders: Vec<super::TurnRider>,
     pub(super) delivery: Option<super::hooks::PendingTurnClaim>,
+    pub(super) mail: Option<crate::broker::MailClaimHandle>,
     pub(super) cancel: tokio_util::sync::CancellationToken,
     pub(super) reply: Reply<StartTurnOutcome>,
 }
@@ -846,6 +847,7 @@ pub(super) struct FirstTurn {
     pub(super) usage_stop: Option<super::UsageStopGuard>,
     pub(super) riders: Vec<super::TurnRider>,
     pub(super) delivery: Option<super::hooks::PendingTurnClaim>,
+    pub(super) mail: Option<crate::broker::MailClaimHandle>,
     /// Publish a warning notice if the harness refuses the initial prompt.
     pub(super) announce_failure: bool,
     /// This turn carries the standalone create's explicit effort check.
@@ -887,6 +889,7 @@ pub(super) fn initial_prompt_failed(error: &ServiceError) -> Notice {
 struct TurnAdditions {
     riders: Vec<super::TurnRider>,
     delivery: Option<super::hooks::PendingTurnClaim>,
+    mail: Option<crate::broker::MailClaimHandle>,
     dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
 }
 
@@ -2433,6 +2436,7 @@ impl Actor {
                     dispatch_fence,
                     riders,
                     delivery,
+                    mail,
                     cancel,
                     reply,
                 } = *c;
@@ -2459,6 +2463,7 @@ impl Actor {
                             TurnAdditions {
                                 riders,
                                 delivery,
+                                mail,
                                 dispatch_fence,
                             },
                             cancel,
@@ -3741,6 +3746,7 @@ impl Actor {
             TurnAdditions {
                 riders: first.riders,
                 delivery: first.delivery,
+                mail: first.mail,
                 dispatch_fence: first.dispatch_fence,
             },
             Dispatch::Turn {
@@ -4209,6 +4215,7 @@ impl Actor {
         TurnAdditions {
             riders,
             mut delivery,
+            mail,
             dispatch_fence,
         }: TurnAdditions,
         dispatch: Dispatch,
@@ -4310,6 +4317,16 @@ impl Actor {
         // The input as it was before any refused rider was taken out: each
         // pass below starts from it.
         let given = input;
+        let mail = mail
+            .or_else(|| {
+                delivery
+                    .as_ref()
+                    .and_then(super::hooks::PendingTurnClaim::mail_claim)
+            })
+            .map(|claim| claim.bind(self.live.generation.clone()));
+        if let (Some(claim), Some(mail)) = (&delivery, &mail) {
+            claim.set_mail_attempt(mail.clone());
+        }
         let mut legacy_claim = None;
         let mut committed_input: Option<TurnInput> = None;
         let mut reports_committed = false;
@@ -4541,9 +4558,12 @@ impl Actor {
                             &input,
                             conditions,
                             &dispatch,
-                            dispatch_fence
-                                .as_ref()
-                                .and_then(|fence| fence.retry_cancel.clone()),
+                            (
+                                dispatch_fence
+                                    .as_ref()
+                                    .and_then(|fence| fence.retry_cancel.clone()),
+                                mail.as_ref(),
+                            ),
                         )
                         .await
                     {
@@ -4657,6 +4677,7 @@ impl Actor {
             if let Some(claim) = &dispatch_claim {
                 claim.set_may_run(true);
             }
+            let mut mail_submission = None;
             let result = match dispatch.clone() {
                 _ if self.held_start.as_ref().is_some_and(|(_, applied)| {
                     !self.can_receive_held_input(restart.checkpoint)
@@ -4666,6 +4687,18 @@ impl Actor {
                     Err(HarnessError::AuthorityChanged)
                 }
                 Dispatch::Turn { cancel, .. } => {
+                    if let (Some(echo), Some(mail)) = (echo, &mail)
+                        && input.meta.origins().contains(&InputOrigin::Mail)
+                    {
+                        let submission = uuid::Uuid::now_v7();
+                        mail.observe(crate::broker::MailEvidence::Submit(submission));
+                        if let Some(owed) = self.echoes_owed.last_mut()
+                            && owed.record.echo == echo
+                        {
+                            owed.mail = Some((mail.clone(), submission));
+                        }
+                        mail_submission = Some((mail, submission));
+                    }
                     let routed = self.routed_antigravity_generation().map(|generation| {
                         (Arc::clone(&self.env.deps.endpoints), self.id, generation)
                     });
@@ -4722,6 +4755,12 @@ impl Actor {
             };
             let error = match result {
                 Ok(()) => {
+                    if let Some((mail, submission)) = mail_submission {
+                        mail.observe(crate::broker::MailEvidence::Adapter(
+                            submission,
+                            crate::broker::MailVerdict::Sent,
+                        ));
+                    }
                     if let Some(claim) = legacy_claim {
                         claim.commit();
                     }
@@ -4775,6 +4814,14 @@ impl Actor {
                 _ if held && !held_acp => StartOutcome::Refused,
                 _ => StartOutcome::Ambiguous,
             };
+            if let Some((mail, submission)) = mail_submission {
+                let verdict = if outcome == StartOutcome::Refused {
+                    crate::broker::MailVerdict::Refused
+                } else {
+                    crate::broker::MailVerdict::Unknown
+                };
+                mail.observe(crate::broker::MailEvidence::Adapter(submission, verdict));
+            }
             if outcome == StartOutcome::Ambiguous
                 && let Some(claim) = legacy_claim.take()
             {
@@ -5444,6 +5491,7 @@ impl Actor {
             after_seq: self.emitter.seq(),
             n: self.last_input_n,
             record,
+            mail: None,
         });
         // A missing record is safe; the oldest goes first past either cap.
         while self.echoes_owed.len() > MAX_ECHOES_OWED
@@ -5562,8 +5610,12 @@ impl Actor {
                 after_seq,
                 n,
                 record: mut input,
+                mail,
                 ..
             } = self.echoes_owed.remove(at);
+            if let Some((mail, submission)) = mail {
+                mail.observe(crate::broker::MailEvidence::Receipt(submission, item));
+            }
             if let Some(item) = item {
                 input.echo = item;
                 recorded_turn = Some(input.turn);
@@ -6991,6 +7043,7 @@ impl Actor {
             None,
             TurnAdditions {
                 riders: prepared.riders,
+                mail: None,
                 delivery: prepared.claim.map(|claim| {
                     super::hooks::PendingTurnClaim::new(
                         claim,
@@ -12201,6 +12254,7 @@ struct Owed {
     /// Its send order among records at `after_seq`.
     n: u64,
     record: fleet_core::handoff::SentInput,
+    mail: Option<(crate::broker::MailAttempt, uuid::Uuid)>,
 }
 
 impl Owed {

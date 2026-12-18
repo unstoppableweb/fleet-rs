@@ -7,7 +7,7 @@ use std::fs::File;
 use std::mem::{offset_of, size_of};
 use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::io::{AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle};
-use std::{io, path::Path, ptr};
+use std::{io, path::Path, ptr, time::Instant};
 
 use crate::win_fs;
 
@@ -768,14 +768,23 @@ pub fn open_private_file_until(
     let abs = resolve_walk_path(path)?;
     let (parent, leaf) =
         retry_sharing_until(deadline, || win_fs::open_parent_and_leaf_no_follow(&abs))?;
-    verify_trusted_parent_dir(parent.dir())?;
+    open_in_dir(parent.dir(), &leaf, create, deadline)
+}
+
+/// Opens or creates a private file relative to an open directory handle.
+pub fn open_private_file_in_dir(parent: &File, leaf: &OsStr, create: bool) -> io::Result<File> {
+    open_in_dir(parent, leaf, create, Instant::now() + SHARING_RETRY_BUDGET)
+}
+
+fn open_in_dir(dir: &File, leaf: &OsStr, create: bool, deadline: Instant) -> io::Result<File> {
+    verify_trusted_parent_dir(dir)?;
     if create {
         let sd = OwnerOnlySd::for_user_ace("A;;FA")?;
         // SAFETY: `sd.raw_descriptor()` is a valid self-relative SD alive for the call.
         match unsafe {
             win_fs::open_child_no_follow_sd(
-                parent.dir(),
-                &leaf,
+                dir,
+                leaf,
                 PRIVATE_RW_ACCESS | win_fs::DELETE,
                 0,
                 win_fs::ChildDisposition::CreateNew,
@@ -818,8 +827,8 @@ pub fn open_private_file_until(
                 drop(created);
                 let file = retry_sharing_until(deadline, || {
                     win_fs::open_child_no_follow(
-                        parent.dir(),
-                        &leaf,
+                        dir,
+                        leaf,
                         PRIVATE_RW_ACCESS,
                         win_fs::SHARE_NO_DELETE,
                         win_fs::ChildDisposition::OpenExisting,
@@ -832,7 +841,6 @@ pub fn open_private_file_until(
                 }
                 verify_private_handle(&file, false)?;
                 drop(meta);
-                drop(parent);
                 return Ok(file);
             }
             Err(err)
@@ -845,8 +853,8 @@ pub fn open_private_file_until(
     }
     let file = retry_sharing_until(deadline, || {
         win_fs::open_child_no_follow(
-            parent.dir(),
-            &leaf,
+            dir,
+            leaf,
             PRIVATE_RW_ACCESS,
             win_fs::SHARE_NO_DELETE,
             win_fs::ChildDisposition::OpenExisting,
@@ -855,7 +863,6 @@ pub fn open_private_file_until(
     })
     .map_err(map_dir_as_denied)?;
     verify_private_handle(&file, false)?;
-    drop(parent);
     Ok(file)
 }
 

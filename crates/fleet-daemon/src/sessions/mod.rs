@@ -129,6 +129,7 @@ pub use hooks::{
     OpenGrant, PreparedTurn, Reopen, ReopenId, SessionEnd, SessionHooks, SharedHooks, TurnClaim,
     TurnEnd, TurnEndSource, TurnFrom, TurnRider, UsageLimitHit,
 };
+pub(crate) use index::Generation as MailActor;
 use open::OpenRequest;
 pub use read::{OpenSnapshot, SessionDetail};
 use tabs::RowPatch;
@@ -937,6 +938,33 @@ impl SessionManager {
             .map(|(turn, _, life)| (turn, life))
     }
 
+    pub(crate) async fn send_queued_mail(
+        &self,
+        ctx: &RequestCtx,
+        id: SessionId,
+        input: TurnInput,
+        provenance: Provenance,
+        guard: crate::reach::SendGuard,
+        mail: crate::broker::MailClaimHandle,
+    ) -> ServiceResult<(TurnId, ActorLife)> {
+        let origin = OpenOrigin::from_turn(&ctx.caller, &provenance);
+        self.env
+            .send_turn_inner(
+                id,
+                input,
+                provenance,
+                OpenRequest::new(&create::wait_of(ctx), &ctx.cancel, origin),
+                None,
+                ops::TurnPlan {
+                    guard: Some(guard),
+                    mail: Some(mail),
+                    ..ops::TurnPlan::default()
+                },
+            )
+            .await
+            .map(|(turn, _, life)| (turn, life))
+    }
+
     pub async fn send_turn_with_options(
         &self,
         ctx: &RequestCtx,
@@ -1071,6 +1099,7 @@ impl SessionManager {
                     usage_stop,
                     riders: Vec::new(),
                     delivery: None,
+                    mail: None,
                     restart_continuation: None,
                     turn: Some(turn),
                     held_first,
@@ -2148,15 +2177,16 @@ impl SessionManager {
         })
     }
 
-    pub(crate) fn accepts_idle_mail(&self, id: SessionId, allow_pending: bool) -> bool {
-        self.env.index.live(id).is_some_and(|live| {
+    pub(crate) fn idle_mail_actor(&self, id: SessionId, allow_pending: bool) -> Option<MailActor> {
+        self.env.index.live(id).and_then(|live| {
             let row = live.row.lock();
             let phase = live.phase();
             // An idle row can precede actor readiness. Let wakes use the actor queue.
-            !row.hidden
+            (!row.hidden
                 && row.state == SessionState::Idle
                 && (phase == index::Phase::Idle
-                    || (allow_pending && phase != index::Phase::Closing))
+                    || (allow_pending && phase != index::Phase::Closing)))
+                .then(|| live.generation.clone())
         })
     }
 

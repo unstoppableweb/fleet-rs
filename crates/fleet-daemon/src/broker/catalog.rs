@@ -180,7 +180,9 @@ An Antigravity delegate stays native if any ancestor, regardless of its harness,
 A legacy ancestor with no endpoint and no recorded choice also keeps the delegate native. \
 Do not supply `endpoint`. The tool refuses it with `invalid_request` for a delegate that inherits this choice.
 
-The delegate starts with an empty conversation: put everything it needs in `prompt`. Its `permission_mode` \
+The delegate starts with an empty conversation. Supply exactly one of `prompt` or `prompt_file`. \
+The default limit is 65,536 bytes. The receipt includes `prompt_sha256` and `prompt_bytes`. \
+Use `expect_prompt_sha256` to reject a mismatch before launch. The delegate's `permission_mode` \
 can never exceed yours. By default it shares your checkout (`worktree: inherit`); use `worktree: new` \
 when it will edit files that could collide with your work or another delegate's. Use `worktree: reuse` \
 to take over a finished (recycled) worktree of your project with its warm build output, on a fresh branch \
@@ -240,7 +242,8 @@ Send a message to one of your delegates. `follow_up` (default) gives it a new ta
 idle a new run (generation) starts immediately and ends with a new completion notice; if it is still \
 working, the message waits and starts the next run when the current one ends. `steer` injects guidance \
 into the run in progress when the delegate's agent supports that, otherwise it is queued like a \
-follow-up. Delegates keep their conversation across follow-ups, so you can refer to earlier work. \
+follow-up. Fleet returns `conflict` if a follow-up changes a queued `prompt_file` task before launch. \
+Delegates keep their conversation across follow-ups, so you can refer to earlier work. \
 A stopped or failed delegate cannot be messaged: start a new one with `fleet_delegate`. \
 If the tree is at its concurrency limit a new run queues first-in-first-out (`if_busy: reject` fails \
 with `capacity_exceeded` instead), and a run that needs a session while the daemon is at its live-session \
@@ -435,7 +438,11 @@ mod tests {
                 .map(|a| a.iter().map(|v| v.as_str().unwrap().to_owned()).collect())
                 .unwrap_or_default()
         };
-        assert_eq!(required(DELEGATE), ["prompt"]);
+        assert_eq!(required(DELEGATE), Vec::<String>::new());
+        let delegate = defs().iter().find(|d| d.name == DELEGATE).unwrap();
+        for name in ["prompt", "prompt_file", "expect_prompt_sha256"] {
+            assert_eq!(delegate.input_schema["properties"][name]["type"], "string");
+        }
         assert_eq!(required(DELEGATE_OUTPUT), ["delegate"]);
         assert_eq!(required(DELEGATE_MESSAGE), ["delegate", "message"]);
         assert_eq!(required(DELEGATE_STOP), ["delegate"]);

@@ -118,6 +118,16 @@ pub struct SessionEnd {
 /// Input held back for a session, claimed by [`SessionHooks::prepare_turn`]
 /// until the turn it was prepended to is known to have started or not.
 pub trait TurnClaim: Send {
+    /// The queued mail prefix, when this turn carries mail.
+    #[doc(hidden)]
+    fn mail_claim(&self) -> Option<crate::broker::MailClaimHandle> {
+        None
+    }
+
+    /// The mail attempt associated with this report or carrier input.
+    #[doc(hidden)]
+    fn set_mail_attempt(&mut self, _mail: Option<crate::broker::MailAttempt>) {}
+
     /// The exact slot owned by a broker wake, if this claim supplies it.
     fn reservation(&self) -> Option<crate::broker::ResumeAttempt> {
         None
@@ -172,6 +182,16 @@ impl PendingTurnClaim {
                 may_run: std::sync::atomic::AtomicBool::new(false),
             }),
             cancel,
+        }
+    }
+
+    pub(super) fn mail_claim(&self) -> Option<crate::broker::MailClaimHandle> {
+        self.state.claim.lock().as_ref()?.mail_claim()
+    }
+
+    pub(super) fn set_mail_attempt(&self, mail: crate::broker::MailAttempt) {
+        if let Some(claim) = self.state.claim.lock().as_mut() {
+            claim.set_mail_attempt(Some(mail));
         }
     }
 

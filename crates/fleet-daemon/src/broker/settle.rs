@@ -1255,6 +1255,7 @@ impl Inner {
 
     fn on_session_end(self: &Arc<Self>, ev: &SessionEnd, scope: EndScope, shutting_down: bool) {
         if matches!(scope, EndScope::IdlePark) {
+            self.state.lock().park_mail(ev.session);
             return;
         }
         let ended = matches!(

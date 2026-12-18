@@ -28,9 +28,10 @@ Session rows include the `labels` map. The map is `{}` when the session has no l
 
 ## The flow: spawn, do not poll, read
 
-1. `fleet_delegate {prompt, description?, harness?, model?, reasoning_effort?, worktree?,
+1. `fleet_delegate {prompt?, prompt_file?, expect_prompt_sha256?, description?,
+   harness?, model?, reasoning_effort?, worktree?,
    permission_mode?, if_busy?}` returns at once with `{ok, delegate, title, generation, depth,
-   harness, model?, reasoning_effort?, permission_mode, status, phase,
+   prompt_sha256, prompt_bytes, harness, model?, reasoning_effort?, permission_mode, status, phase,
    settings_provisional?, note}`. Save `delegate`.
    When it cannot start yet, `status` is `queued` with `waiting_on` (`max_tree_concurrency`
    or `max_live_sessions`), `queue_position` and `limit`: it starts by itself, in order.
@@ -80,11 +81,30 @@ errors                 -> {"ok":false,"error":{"code":"invalid_request","message
 ## Arguments
 
 `fleet_delegate`
-- `prompt`* (also accepted as `message`): the delegate starts with an **empty conversation**
-  and none of your context. Include the goal, relevant file paths, constraints and what to
-  report back. At most 64 KiB by default (the daemon's `max_prompt_bytes`).
+- Supply exactly one of `prompt` (alias `message`) or `prompt_file`. The delegate starts
+  with an **empty conversation**. Include the goal, paths, constraints and expected report.
+  For both sources, the child transcript, live item events and answer excerpt can show the prompt.
+  Fleet trims inline text. The limit for either source is `max_prompt_bytes` (default 64 KiB).
+- `prompt_file`: absolute path to a regular file in your checkout or the daemon's temp folder.
+  The daemon uses `TMPDIR` or the system default. A directory-only session uses its
+  innermost attached checkout. Fleet refuses file prompts from directory-only sessions
+  inside an owned checkout. Without a checkout, use only the temp folder.
+  The reference policy applies inside your own Fleet worktree.
+  The checkout root must be canonical. Only the temp root permits an alias: Fleet accepts
+  its canonical path but can refuse an alias for a canonical root. Use nonblank UTF-8. Fleet sends
+  file text to the adapter without reference expansion. Only file prompts preserve all
+  bytes, including CRLF. Do not use `..`, links, other checkouts, protected stores or
+  Fleet state outside your checkout. A file error returns
+  `invalid_request` with `prompt_file_unreadable`.
+- `expect_prompt_sha256`: 64 hex digits in either case. Fleet checks the file bytes or
+  trimmed inline text. A mismatch returns `invalid_request` with `prompt_sha256_mismatch`.
+  Neither error starts a delegate. Each receipt gives the SHA-256 digest (`prompt_sha256`)
+  and byte count (`prompt_bytes`) of the file bytes or the trimmed inline text as
+  submitted, before reference expansion.
 - `description` (aliases `task_name`, `title`, `name`): label, at most 80 characters, shown in
-  notices and the UI. Defaults to the first line of the prompt.
+  notices and the UI. For a missing or blank label, Fleet uses the first nonblank line
+  of an inline prompt. For a file, it uses `prompt file ` plus the first 12 hex digits
+  of `prompt_sha256`, never the file text.
 - `harness`: `claude`, `codex`, `acp`, `fake`. Omit for your own family. `agent`: an agent
   within the family (an ACP id). `model`: omit to inherit yours when the family is the same.
   A delegate inherits the parent's endpoint only within the same family and only when the
@@ -198,8 +218,9 @@ While a delegate waits to retry, Fleet refuses new parent follow-ups with the re
 An accepted follow-up can return `followup_id`. If a delegate enters a retry wait with an accepted follow-up still pending, Fleet records a `followup_requires_new_request` notice in the sender's transcript. The notice is available on the next transcript read or refresh. A daemon restart before admission produces a notice with the same code. The notice gives the follow-up ID and target. Match the tool reply's `followup_id` to the notice item's `id`. Send a new request if the work is still needed.
 
 A `steer` is your message, not the user's: it does not settle the delegate's open async
-questions or its offered plan, which stay for the user. A `steer` never alters the run in progress. A delegate still waiting in the queue for its
-first slot takes them on its launch. If another edit changes those queued settings during
+questions or its offered plan, which stay for the user. A `steer` never alters the run in progress.
+Fleet returns `conflict` for a merge into a file prompt that waits for its first tree slot.
+For an inline prompt, Fleet applies queued settings at launch. If another edit changes those queued settings during
 validation, the tool returns a retryable `conflict` before applying the edit or message.
 A delegate that runs with more autonomy than you have
 now (because your mode was lowered since you started it, or your harness process also
