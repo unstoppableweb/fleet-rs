@@ -39,8 +39,10 @@ pub trait Vault: Send + Sync + std::fmt::Debug {
     fn lost_headers(&self) -> Result<Vec<Secret>, SecretError> {
         Ok(Vec::new())
     }
-    /// How many entries are not sealed records yet (headers and temporaries
-    /// aside). A count for a report: never names or values.
+    /// Counts unsealed entries, excluding headers and temporaries, for
+    /// reporting without exposing names or values. On Unix, entries that fail
+    /// to open are skipped; on Windows, non-`NotFound` open or read failures
+    /// return an unavailable error.
     fn unsealed_entries(&self) -> Result<usize, SecretError> {
         Ok(0)
     }
@@ -55,7 +57,9 @@ pub struct FileVault {
 /// Serializes vault renames and unlinks (exclusive) with `file:` reads, which
 /// hold it shared across open, [`refuse_opened`] and read: an entry cannot be
 /// replaced or deleted between "this descriptor is not a vault entry" and the
-/// read. Process-wide: one daemon owns one vault; uncontended in practice.
+/// read. On Windows, [`FileVault::get`] and [`FileVault::unsealed_entries`]
+/// also hold this lock shared across directory and entry reads. Process-wide:
+/// one daemon owns one vault; uncontended in practice.
 pub(super) static LOCK: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
 
 // Every entry is stored sealed (`super::sealed`), so the file holds the sealed
@@ -90,8 +94,24 @@ impl FileVault {
         #[cfg(windows)]
         {
             let abs = std::path::absolute(&this.dir).map_err(|_| unavailable())?;
-            let _ =
-                crate::win_fs::create_private_dir_no_tighten(&abs).map_err(|_| unavailable())?;
+            if let Err(err) = crate::win_fs::create_private_dir_no_tighten(&abs) {
+                let note = if err.kind() == std::io::ErrorKind::PermissionDenied
+                    && err.to_string().contains("reparse")
+                {
+                    "vault directory or ancestor is a reparse point; use a real local directory without deleting vault files"
+                } else if err.kind() == std::io::ErrorKind::PermissionDenied {
+                    "vault directory ACL or ownership check failed; fix directory permissions or move an empty directory aside without deleting vault files"
+                } else {
+                    "failed to open vault directory"
+                };
+                tracing::warn!(
+                    step = "open_vault_dir",
+                    kind = ?err.kind(),
+                    error = %err,
+                    "{note}"
+                );
+                return Err(unavailable());
+            }
         }
         #[cfg(not(any(unix, windows)))]
         std::fs::create_dir(&this.dir)
@@ -132,12 +152,20 @@ impl FileVault {
             .to_str()
             .is_some_and(|s| s.eq_ignore_ascii_case("secrets"))
         {
+            tracing::warn!(
+                step = "verify_sweep_root",
+                "vault startup sweep root did not match locked data root"
+            );
             return Err(unavailable());
         }
         let parent_id = fleet_core::win_fs::file_identity(parent.dir())
             .and_then(|id| id.stable_id())
             .map_err(|_| unavailable())?;
         if parent_id != guard.home_id() {
+            tracing::warn!(
+                step = "verify_sweep_root",
+                "vault startup sweep root did not match locked data root"
+            );
             return Err(unavailable());
         }
         let _exclusive = LOCK.write();
@@ -220,18 +248,57 @@ impl FileVault {
 
     #[cfg(windows)]
     fn remove_temporaries_in(dir: &File) -> Result<(), SecretError> {
-        use fleet_core::win_fs::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
-        crate::win_fs::sweep_private_staging_leftovers_in(dir).map_err(|_| unavailable())?;
-        for (name, attrs) in
-            crate::win_fs::enumerate_dir_children(dir).map_err(|_| unavailable())?
-        {
+        use fleet_core::win_fs::{
+            ChainedError, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        };
+        if let Err(err) = crate::win_fs::sweep_private_staging_leftovers_in(dir) {
+            let cleanup_kind = err
+                .get_ref()
+                .and_then(|r| r.downcast_ref::<ChainedError>())
+                .and_then(ChainedError::cleanup)
+                .map(std::io::Error::kind);
+            tracing::warn!(
+                step = "sweep_private_staging_leftovers",
+                kind = ?err.kind(),
+                cleanup_kind = ?cleanup_kind,
+                error = %err,
+                "vault startup sweep failed"
+            );
+            return Err(unavailable());
+        }
+        let entries = match crate::win_fs::enumerate_dir_children(dir) {
+            Ok(entries) => entries,
+            Err(err) => {
+                tracing::warn!(
+                    step = "enumerate_vault_children",
+                    kind = ?err.kind(),
+                    error = %err,
+                    "vault startup sweep failed"
+                );
+                return Err(unavailable());
+            }
+        };
+        for (name, attrs) in entries {
             if !has_tmp_prefix(&name) {
                 continue;
             }
             if (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 {
+                tracing::warn!(
+                    step = "check_tmp_entry",
+                    attrs,
+                    "vault startup sweep encountered non-file temporary entry"
+                );
                 return Err(unavailable());
             }
-            unlink_win_child(dir, &name, true)?;
+            if let Err(err) = unlink_win_child_io(dir, &name, true) {
+                tracing::warn!(
+                    step = "unlink_tmp_entry",
+                    kind = ?err.kind(),
+                    error = %err,
+                    "vault startup sweep failed"
+                );
+                return Err(unavailable());
+            }
         }
         Ok(())
     }
@@ -420,11 +487,11 @@ fn opt_not_found<T>(res: std::io::Result<T>) -> Result<Option<T>, SecretError> {
     }
 }
 #[cfg(windows)]
-fn unlink_win_child(
+fn unlink_win_child_io(
     dir: &File,
     name: &std::ffi::OsStr,
     require_single_link: bool,
-) -> Result<(), SecretError> {
+) -> std::io::Result<()> {
     use fleet_core::win_fs as w;
     let acc = w::DELETE | w::FILE_READ_ATTRIBUTES | w::SYNCHRONIZE;
     let share = if require_single_link {
@@ -440,16 +507,31 @@ fn unlink_win_child(
         w::ChildDisposition::OpenExisting,
         w::ChildKind::File,
     );
-    if let Some(f) = opt_not_found(open)? {
-        if require_single_link {
-            let id = w::file_identity(&f).map_err(|_| unavailable())?;
-            if id.is_reparse_point() || id.is_dir() || id.links != 1 {
-                return Err(unavailable());
+    match open {
+        Ok(f) => {
+            if require_single_link {
+                let id = w::file_identity(&f)?;
+                if id.is_reparse_point() || id.is_dir() || id.links != 1 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "temporary entry is not a single-link regular file",
+                    ));
+                }
             }
+            w::delete_handle(&f)
         }
-        w::delete_handle(&f).map_err(|_| unavailable())?;
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
-    Ok(())
+}
+
+#[cfg(windows)]
+fn unlink_win_child(
+    dir: &File,
+    name: &std::ffi::OsStr,
+    require_single_link: bool,
+) -> Result<(), SecretError> {
+    unlink_win_child_io(dir, name, require_single_link).map_err(|_| unavailable())
 }
 
 #[cfg(windows)]
@@ -891,31 +973,57 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn concurrent_put_and_get_on_same_key_never_fail() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
+    fn vault_get_waits_across_publish_rename_until_staged_handle_closes() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
         let root = tempfile::tempdir().unwrap();
         let vault = Arc::new(FileVault::open(root.path().join("secrets")).unwrap());
         vault.put("entry", &Secret::new("v-init")).unwrap();
-        let done = Arc::new(AtomicBool::new(false));
-        let reader = {
-            let (vault, done) = (Arc::clone(&vault), Arc::clone(&done));
+
+        let (renamed_tx, renamed_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let writer = {
+            let vault = Arc::clone(&vault);
             std::thread::spawn(move || {
-                let mut reads = 0usize;
-                while !done.load(Ordering::Acquire) || reads < 64 {
-                    let val = vault.get("entry").unwrap().unwrap();
-                    assert!(val.expose().starts_with("v-"), "{}", val.expose());
-                    reads += 1;
-                }
+                crate::win_fs::set_after_publish_rename_hook(Some(Box::new(move || {
+                    renamed_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                })));
+                vault.put("entry", &Secret::new("v-final")).unwrap();
             })
         };
-        for i in 0..64 {
-            vault.put("entry", &Secret::new(format!("v-{i}"))).unwrap();
+
+        renamed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (read_tx, read_rx) = mpsc::channel();
+        let reader = {
+            let vault = Arc::clone(&vault);
+            std::thread::spawn(move || {
+                read_tx.send(vault.get("entry")).unwrap();
+            })
+        };
+
+        // While the staged handle stays open after rename, `get` waits on the shared lock.
+        if let Ok(early) = read_rx.recv_timeout(Duration::from_millis(120)) {
+            let shown = early
+                .as_ref()
+                .map(|o| o.as_ref().map(|s| s.expose().to_owned()));
+            let _ = release_tx.send(());
+            let _ = writer.join();
+            let _ = reader.join();
+            panic!("get returned while staged handle was still open: {shown:?}");
         }
-        done.store(true, Ordering::Release);
+
+        release_tx.send(()).unwrap();
+        writer.join().unwrap();
+        let got = read_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap()
+            .unwrap();
         reader.join().unwrap();
+        assert_eq!(got.expose(), "v-final");
     }
 
     #[cfg(windows)]
@@ -937,6 +1045,66 @@ mod tests {
         assert_eq!(vault.unsealed_entries().unwrap_err(), unavailable());
         drop(exclusive);
         assert_eq!(vault.unsealed_entries().unwrap(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_open_warning_keeps_vault_files() {
+        let root = tempfile::tempdir().unwrap();
+        let bad = root.path().join("bad");
+        std::fs::create_dir(&bad).unwrap();
+        grant_everyone_for_test(&bad, true).unwrap();
+        let (real, junc) = (root.path().join("real"), root.path().join("junc"));
+        std::fs::create_dir(&real).unwrap();
+        let st = std::os::windows::process::CommandExt::creation_flags(
+            std::process::Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junc)
+                .arg(&real)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+            0x0800_0000,
+        )
+        .status()
+        .unwrap();
+        assert!(st.success());
+        for (path, want, forbid) in [
+            (
+                root.path().join("absent/secrets"),
+                "failed to open vault directory",
+                "remove",
+            ),
+            (bad, "without deleting vault files", "remove"),
+            (junc.clone(), "reparse point", "ACL or ownership"),
+        ] {
+            let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            let w = std::sync::Arc::clone(&buf);
+            let sub = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(move || {
+                    struct W(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+                    impl std::io::Write for W {
+                        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                            self.0.lock().unwrap().extend_from_slice(b);
+                            Ok(b.len())
+                        }
+                        fn flush(&mut self) -> std::io::Result<()> {
+                            Ok(())
+                        }
+                    }
+                    W(std::sync::Arc::clone(&w))
+                })
+                .finish();
+            let res = tracing::subscriber::with_default(sub, || FileVault::open(path));
+            assert_eq!(res.unwrap_err(), unavailable());
+            let msg = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+            assert!(
+                msg.contains("open_vault_dir") && msg.contains(want) && !msg.contains(forbid),
+                "{msg}"
+            );
+        }
+        std::fs::remove_dir(&junc).unwrap();
     }
 
     #[cfg(unix)]
