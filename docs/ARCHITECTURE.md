@@ -11413,6 +11413,7 @@ The chat must pass the snapshot summary scope before and after the read.
 The mirror checks the session row and its worktree on its own connection. An
 unknown, hidden, child or out-of-scope chat gets the same empty page.
 The host may still return a page if the read overlaps worktree removal.
+The hosted read follows the daemon's worktree index until the daemon refreshes it.
 
 The host requests at most 8 items plus the cursor item with `get_transcript`.
 The page is unavailable if the newest eligible item and the cursor item,

@@ -38,6 +38,8 @@ pub(super) struct Data {
     sessions: Vec<Session>,
     transcripts: HashMap<SessionId, Vec<Item>>,
     missing_transcript: bool,
+    oversized_transcript: bool,
+    stall_transcript: bool,
     drop_tree_on_session: bool,
     detail_states: Vec<Session>,
     during_load: Vec<EventBody>,
@@ -371,6 +373,12 @@ async fn serve_daemon(
                         ResponseBody::WorktreeBase(base)
                     },
                     RequestBody::GetTranscript { session, page, before: Some(cursor) } => {
+                        if std::mem::take(&mut data.lock().unwrap().stall_transcript) {
+                            tokio::time::pause();
+                            tokio::time::advance(Duration::from_secs(6)).await;
+                            tokio::time::resume();
+                            continue;
+                        }
                         if std::mem::take(&mut data.lock().unwrap().missing_transcript) {
                             let error = fleet_protocol::ProtoError::not_found("session");
                             if io.send(ServerMessage::Response(Response::err(request.id, error))).await.is_err() { break; }
@@ -407,7 +415,8 @@ async fn serve_daemon(
                 };
                 let mut response = Response::ok(request.id, body);
                 if matches!(&response.result, Ok(ResponseBody::Transcript(_)))
-                    && serde_json::to_vec(&response).is_ok_and(|bytes| bytes.len() > fleet_protocol::MAX_FRAME_LEN) {
+                    && (data.lock().unwrap().oversized_transcript
+                        || serde_json::to_vec(&response).is_ok_and(|bytes| bytes.len() > fleet_protocol::MAX_FRAME_LEN)) {
                     let error = fleet_protocol::ProtoError::internal("response could not be encoded (too large)");
                     response = Response::err(request.id, error);
                 }
@@ -1198,7 +1207,13 @@ async fn hosted_transcript_scope_and_wire() {
     let page = ask(&rpc, "ipc.invoke", page_request(1)).await.unwrap();
     let empty = empty.unwrap();
     assert_eq!(fleet_relay::codec::write(&page).unwrap(), empty);
+    daemon.data.lock().unwrap().oversized_transcript = true;
+    let page = ask(&rpc, "ipc.invoke", page_request(1)).await.unwrap();
+    assert_eq!(fleet_relay::codec::write(&page).unwrap(), empty);
     daemon.data.lock().unwrap().sessions[0].hidden = false;
+    let result = ask(&rpc, "ipc.invoke", page_request(1)).await;
+    error_code(result, "remote_snapshot_unavailable");
+    daemon.data.lock().unwrap().oversized_transcript = false;
     daemon.data.lock().unwrap().missing_transcript = true;
     let page = ask(&rpc, "ipc.invoke", page_request(1)).await.unwrap();
     assert_eq!(fleet_relay::codec::write(&page).unwrap(), empty);
@@ -1353,6 +1368,15 @@ async fn hosted_transcript_bounds_and_exclusive_order() {
         page.to_json(),
         json!({"messages":[], "transcriptRevision":1})
     );
+    daemon.data.lock().unwrap().stall_transcript = true;
+    let result = rpc
+        .request(
+            "ipc.invoke",
+            page_request(1),
+            RequestTimeout::After(Duration::from_secs(7)),
+        )
+        .await;
+    error_code(result, "remote_snapshot_unavailable");
     finish(host, root).await;
 }
 

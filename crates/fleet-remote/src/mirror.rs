@@ -43,6 +43,7 @@ use crate::{
 };
 
 const TRANSCRIPT_BATCH: u32 = 8;
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const LOADING_EVENTS: usize = 1024;
 /// The least time between the starts of two reloads.
 const RELOAD_GAP: Duration = Duration::from_secs(1);
@@ -224,7 +225,7 @@ impl Mirror {
                 }
             }
         };
-        tokio::time::timeout(Duration::from_secs(5), wait)
+        tokio::time::timeout(READ_TIMEOUT, wait)
             .await
             .unwrap_or_else(|_| Err(unavailable()))
     }
@@ -233,6 +234,12 @@ impl Mirror {
         &self,
         request: Transcript,
     ) -> Result<Arc<Prepared>, RemoteError> {
+        tokio::time::timeout(READ_TIMEOUT, self.read_transcript(request))
+            .await
+            .unwrap_or_else(|_| Err(unavailable()))
+    }
+
+    async fn read_transcript(&self, request: Transcript) -> Result<Arc<Prepared>, RemoteError> {
         let empty = || Arc::new(Prepared::new(projection::page(Vec::new(), None)));
         let Some(id) = request.chat else {
             return Ok(empty());
@@ -253,10 +260,20 @@ impl Mirror {
             .before
             .map(|order| fleet_protocol::transcript_before(order + 1));
         let mut limit = TRANSCRIPT_BATCH;
-        let mut page = loop {
+        let answer = loop {
             let count = limit + u32::from(before.is_some());
             match client.transcript_before(id, before.clone(), count).await {
-                Ok(page) => break page,
+                Ok(mut page) => {
+                    if let Some(order) = request.before
+                        && page.items.pop().and_then(|item| item.order) != Some(order)
+                    {
+                        return Ok(empty());
+                    }
+                    break tokio::task::spawn_blocking(move || projection::transcript(page))
+                        .await
+                        .ok()
+                        .flatten();
+                }
                 Err(err) if err.is_not_found() => return Ok(empty()),
                 Err(fleet_client::ClientError::Daemon(error))
                     if limit > 1
@@ -265,19 +282,14 @@ impl Mirror {
                 {
                     limit /= 2;
                 }
-                Err(_) => return Err(unavailable()),
+                Err(_) => break None,
             }
         };
-        if let Some(order) = request.before
-            && page.items.pop().and_then(|item| item.order) != Some(order)
-        {
-            return Ok(empty());
-        }
-        let answer = tokio::task::spawn_blocking(move || projection::transcript(page))
-            .await
-            .map_err(|_| unavailable())?
-            .ok_or_else(unavailable)?;
-        let row = client.get_session(id).await.map_err(|_| unavailable())?;
+        let row = match client.get_session(id).await {
+            Ok(row) => row,
+            Err(error) if error.is_not_found() => return Ok(empty()),
+            Err(_) => return Err(unavailable()),
+        };
         let Some(tree) = row.worktree_id else {
             return Ok(empty());
         };
@@ -299,7 +311,7 @@ impl Mirror {
         if !lock(&self.state).view.as_ref().is_some_and(visible) {
             return Ok(empty());
         }
-        Ok(Arc::new(answer))
+        answer.map(Arc::new).ok_or_else(unavailable)
     }
 
     /// Returns the shared answer for this scope from the ready view. Only the
