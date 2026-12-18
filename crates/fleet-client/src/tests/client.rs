@@ -2557,7 +2557,7 @@ async fn windows_connect_until_bounds_handshake_by_deadline() {
     let home = tempfile::tempdir().unwrap();
     let paths = crate::Paths::new(home.path());
     std::fs::create_dir_all(&paths.run_dir).unwrap();
-    let pipe = format!(r"\\.\pipe\fleet-handshake-dl-{}", std::process::id());
+    let pipe = format!(r"\\.\pipe\fleetd-{:016x}", std::process::id());
     let _srv = ServerOptions::new().create(&pipe).unwrap();
     let disc = serde_json::json!({
         "pid": std::process::id(), "started_at": fleet_core::Timestamp(0),
