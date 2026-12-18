@@ -113,7 +113,7 @@ pub use identity::process_start_time_and_exit;
 #[cfg(windows)]
 pub use identity::{
     ParentChain, ParentChainStop, handle_is_alive, live_process_start_time,
-    walk_parent_chain_current, walk_parent_chain_from_handle,
+    walk_parent_chain_current, walk_parent_chain_from_handle, walk_parent_chain_from_handle_cancel,
 };
 pub use identity::{
     StartTime, parent_pid, parent_pid_async, process_exists, process_is_zombie, process_start_time,
