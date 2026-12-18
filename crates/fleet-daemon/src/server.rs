@@ -390,6 +390,8 @@ pub struct InstanceLock {
     starting: Option<PathBuf>,
     #[cfg(windows)]
     starting: Option<fleet_core::win_fs::StableFileId>,
+    #[cfg(windows)]
+    pub(super) mcp_token_id: std::sync::OnceLock<fleet_core::win_fs::StableFileId>,
 }
 
 /// Owned handle keeping the Windows instance lock alive across a blocking vault startup sweep.
@@ -425,8 +427,9 @@ fn prepare_and_pin_home_and_run(
     abs_run: &Path,
 ) -> Result<(fleet_core::win_fs::StableFileId, std::fs::File)> {
     use fleet_core::win_fs::{
-        DIR_READ_ACCESS, SHARE_NO_DELETE, file_identity, open_dir_walk_pinned_no_follow,
-        reopen_dir_handle_no_follow, walk_existing_prefix_pinned_no_follow,
+        ChildDisposition, ChildKind, DIR_READ_ACCESS, SHARE_NO_DELETE, file_identity,
+        open_child_no_follow, open_dir_walk_pinned_no_follow,
+        walk_existing_prefix_pinned_no_follow,
     };
     let bad = |msg: &'static str| {
         ServerError::io(
@@ -447,7 +450,26 @@ fn prepare_and_pin_home_and_run(
     let Some(run_parent) = abs_run.parent() else {
         return Err(bad("run dir has no parent"));
     };
-    let (home_id, run_h) = match (
+    let pin_run = |home_h: &std::fs::File, run_h: std::fs::File| -> Result<std::fs::File> {
+        let e = |err| ServerError::io("pin run dir", abs_run, err);
+        let first = file_identity(&run_h)
+            .and_then(|i| i.stable_id())
+            .map_err(e)?;
+        let pin = open_child_no_follow(
+            home_h,
+            run_leaf,
+            DIR_READ_ACCESS,
+            SHARE_NO_DELETE,
+            ChildDisposition::OpenExisting,
+            ChildKind::Directory,
+        )
+        .map_err(e)?;
+        if file_identity(&pin).and_then(|i| i.stable_id()).map_err(e)? != first {
+            return Err(bad("run dir handle mismatch"));
+        }
+        Ok(pin)
+    };
+    let (home_id, run_pin) = match (
         open_dir_walk_pinned_no_follow(abs_home),
         open_dir_walk_pinned_no_follow(run_parent),
     ) {
@@ -461,9 +483,15 @@ fn prepare_and_pin_home_and_run(
             if hid != rid {
                 return Err(bad("run dir does not match home dir"));
             }
-            let run_h = crate::win_fs::create_private_child_dir(hp.dir(), run_leaf)
-                .map_err(|e| ServerError::io("prepare run dir", abs_run, e))?;
-            (hid, run_h)
+            let run_h =
+                crate::win_fs::create_private_child_dir(hp.dir(), run_leaf).map_err(|e| {
+                    ServerError::io(
+                        "prepare run dir",
+                        abs_run,
+                        crate::win_fs::dir_sharing_err(abs_run, e),
+                    )
+                })?;
+            (hid, pin_run(hp.dir(), run_h)?)
         }
         (Err(he), Err(re))
             if he.kind() == std::io::ErrorKind::NotFound
@@ -489,7 +517,7 @@ fn prepare_and_pin_home_and_run(
             }
             for comp in &h_tail {
                 let cur = hp.last().ok_or_else(|| bad("missing existing ancestor"))?;
-                let next = crate::win_fs::create_private_child_dir(cur, comp)
+                let next = crate::win_fs::create_private_intermediate_dir(cur, comp)
                     .map_err(|e| ServerError::io("prepare home dir", abs_home, e))?;
                 hp.push(next);
             }
@@ -497,9 +525,14 @@ fn prepare_and_pin_home_and_run(
             let home_id = file_identity(home_h)
                 .and_then(|i| i.stable_id())
                 .map_err(|e| ServerError::io("inspect home dir", abs_home, e))?;
-            let run_h = crate::win_fs::create_private_child_dir(home_h, run_leaf)
-                .map_err(|e| ServerError::io("prepare run dir", abs_run, e))?;
-            (home_id, run_h)
+            let run_h = crate::win_fs::create_private_child_dir(home_h, run_leaf).map_err(|e| {
+                ServerError::io(
+                    "prepare run dir",
+                    abs_run,
+                    crate::win_fs::dir_sharing_err(abs_run, e),
+                )
+            })?;
+            (home_id, pin_run(home_h, run_h)?)
         }
         (Ok(_), Err(e)) | (Err(e), Ok(_)) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(bad("run dir does not match home dir"));
@@ -507,20 +540,6 @@ fn prepare_and_pin_home_and_run(
         (Err(e), _) => return Err(ServerError::io("open home dir", abs_home, e)),
         (_, Err(e)) => return Err(ServerError::io("open run parent", run_parent, e)),
     };
-    let pin_err = |e| ServerError::io("pin run dir", abs_run, e);
-    let run_pin =
-        reopen_dir_handle_no_follow(&run_h, DIR_READ_ACCESS, SHARE_NO_DELETE).map_err(pin_err)?;
-    let (a, b) = (
-        file_identity(&run_h)
-            .and_then(|i| i.stable_id())
-            .map_err(pin_err)?,
-        file_identity(&run_pin)
-            .and_then(|i| i.stable_id())
-            .map_err(pin_err)?,
-    );
-    if a != b {
-        return Err(bad("run dir handle mismatch"));
-    }
     Ok((home_id, run_pin))
 }
 
@@ -553,6 +572,25 @@ impl InstanceLock {
             || {},
         )
         .await
+    }
+
+    /// Writes the HTTP MCP token file and records its Windows file id for cleanup.
+    #[cfg_attr(
+        unix,
+        expect(
+            clippy::unused_self,
+            reason = "Windows records the published file id on self"
+        )
+    )]
+    pub fn write_mcp_token(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        #[cfg(unix)]
+        files::write_atomic(path, bytes, 0o600)?;
+        #[cfg(windows)]
+        {
+            let id = files::write_atomic_in_dir(&self.run_dir, path, "mcp.token".as_ref(), bytes)?;
+            let _ = self.mcp_token_id.set(id);
+        }
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -670,6 +708,7 @@ impl InstanceLock {
                     home_id,
                     pipe,
                     starting,
+                    mcp_token_id: std::sync::OnceLock::new(),
                 })
             })
             .await
@@ -689,11 +728,8 @@ impl InstanceLock {
         #[cfg(unix)]
         let res = std::fs::remove_file(starting);
         #[cfg(windows)]
-        let res = crate::win_fs::delete_private_child_in_dir(
-            &self.run_dir,
-            "starting.json",
-            Some(*starting),
-        );
+        let res =
+            crate::win_fs::delete_private_child_in_dir(&self.run_dir, "starting.json", *starting);
         if let Err(error) = res
             && error.kind() != std::io::ErrorKind::NotFound
         {

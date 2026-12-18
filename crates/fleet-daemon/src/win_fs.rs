@@ -685,7 +685,7 @@ fn create_private_child_dir_checked(
     Ok(listed)
 }
 
-fn create_private_intermediate_dir(parent: &File, name: &OsStr) -> io::Result<File> {
+pub(crate) fn create_private_intermediate_dir(parent: &File, name: &OsStr) -> io::Result<File> {
     create_private_child_dir_checked(parent, name, false, |d| {
         verify_private_handle(d, true, true)
     })
@@ -697,6 +697,17 @@ fn create_private_intermediate_dir(parent: &File, name: &OsStr) -> io::Result<Fi
 /// Fails on reparse points, foreign ownership, identity change during ACL update, or OS errors.
 pub fn create_private_child_dir(parent: &File, name: &OsStr) -> io::Result<File> {
     create_private_child_dir_checked(parent, name, true, |d| verify_private_handle(d, true, true))
+}
+
+pub(crate) fn dir_sharing_err(path: &Path, e: io::Error) -> io::Error {
+    if e.raw_os_error() == Some(32) {
+        io::Error::other(format!(
+            "directory '{}' is in use by another process",
+            path.display()
+        ))
+    } else {
+        e
+    }
 }
 
 // A directory that passed its own verification is kept when a later step fails; cleanup
@@ -717,16 +728,7 @@ fn create_private_dir_with(
         pinned.push(create_private_intermediate_dir(parent, comp)?);
     }
     let parent = pinned.last().ok_or_else(|| io::Error::other("no parent"))?;
-    leaf_op(parent, leaf).map_err(|e| {
-        if e.raw_os_error() == Some(32) {
-            io::Error::other(format!(
-                "directory '{}' is in use by another process: {e}",
-                path.display()
-            ))
-        } else {
-            e
-        }
-    })
+    leaf_op(parent, leaf).map_err(|e| dir_sharing_err(path, e))
 }
 
 /// Walks existing ancestors without following reparse points and creates each missing
@@ -1224,27 +1226,29 @@ fn open_private_child_in_dir(dir: &File, leaf: &str, access: u32) -> io::Result<
     Ok(Some(f))
 }
 
-pub(crate) fn read_private_child_in_dir(dir: &File, leaf: &str) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_private_child_in_dir(
+    dir: &File,
+    leaf: &str,
+) -> io::Result<Option<(StableFileId, Vec<u8>)>> {
     let Some(f) = open_private_child_in_dir(dir, leaf, FILE_GENERIC_READ | READ_CONTROL)? else {
         return Ok(None);
     };
+    let id = file_identity(&f)?.stable_id()?;
     let mut buf = Vec::new();
     io::Read::read_to_end(&mut &f, &mut buf)?;
-    Ok(Some(buf))
+    Ok(Some((id, buf)))
 }
 
 pub(crate) fn delete_private_child_in_dir(
     dir: &File,
     leaf: &str,
-    expected_id: Option<StableFileId>,
+    expected_id: StableFileId,
 ) -> io::Result<()> {
     let a = DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
     let Some(h) = open_private_child_in_dir(dir, leaf, a)? else {
         return Ok(());
     };
-    if let Some(id) = expected_id
-        && file_identity(&h)?.stable_id()? != id
-    {
+    if file_identity(&h)?.stable_id()? != expected_id {
         return Err(denied("file id mismatch before unlink"));
     }
     delete_handle(&h)

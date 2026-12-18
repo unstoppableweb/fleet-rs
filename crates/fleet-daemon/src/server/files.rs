@@ -299,11 +299,13 @@ impl Drop for FilesGuard {
             let run_dir = self.lock.run_dir();
             if let Some(id) = self.discovery_id
                 && let Err(e) =
-                    crate::win_fs::delete_private_child_in_dir(run_dir, "daemon.json", Some(id))
+                    crate::win_fs::delete_private_child_in_dir(run_dir, "daemon.json", id)
             {
                 tracing::warn!(path = %self.discovery.display(), error = %e, "failed to remove runtime file");
             }
-            if let Err(e) = crate::win_fs::delete_private_child_in_dir(run_dir, "mcp.token", None) {
+            if let Some(&id) = self.lock.mcp_token_id.get()
+                && let Err(e) = crate::win_fs::delete_private_child_in_dir(run_dir, "mcp.token", id)
+            {
                 tracing::warn!(path = %self.mcp_token.display(), error = %e, "failed to remove runtime file");
             }
         }
@@ -580,6 +582,7 @@ mod tests {
         let lock = InstanceLock::acquire(&paths).await.unwrap();
         let (d, l) = (&paths.discovery, "daemon.json".as_ref());
         let id = write_atomic_in_dir(lock.run_dir(), d, l, b"orig").unwrap();
+        lock.write_mcp_token(&paths.mcp_token, b"m1").unwrap();
         let guard = FilesGuard {
             socket: lock.pipe_path().to_path_buf(),
             discovery: d.clone(),
@@ -589,7 +592,10 @@ mod tests {
         };
         fs::remove_file(d).unwrap();
         write_atomic(d, b"swapped", 0o600).unwrap();
+        fs::remove_file(&paths.mcp_token).unwrap();
+        write_atomic(&paths.mcp_token, b"m2", 0o600).unwrap();
         drop(guard);
         assert!(d.exists());
+        assert!(paths.mcp_token.exists());
     }
 }
