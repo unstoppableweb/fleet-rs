@@ -1481,7 +1481,7 @@ impl StagedPrivateFile {
         before_rename: impl FnOnce() -> io::Result<()>,
         after_restore: impl FnOnce(&File, wf::HANDLE) -> io::Result<()>,
     ) -> io::Result<()> {
-        let mode = replace.into();
+        let mut mode = replace.into();
         if let Some(err) = self.prior_io_err() {
             self.published = true;
             return Err(delete_handle_on_error(&self.file, err));
@@ -1494,6 +1494,23 @@ impl StagedPrivateFile {
                 self.sync_file()
                     .map_err(|e| with_step("sync staged file", e))?;
                 self.synced = true;
+            }
+            if matches!(mode, ReplaceMode::Any) {
+                mode = match open_child_attrs_allow_reparse(dst, name) {
+                    Ok(cur) => {
+                        let leaf = long_leaf_name_from_handle(&cur)
+                            .map_err(|e| with_step("query existing target name", e))?;
+                        check_existing_leaf(name, &leaf)?;
+                        let id = file_identity(&cur)
+                            .map_err(|e| with_step("query existing target identity", e))?;
+                        if id.is_reparse_point() || id.is_dir() {
+                            return Err(denied("replace target is not a regular file"));
+                        }
+                        ReplaceMode::OnlyId(id.stable_id()?)
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => ReplaceMode::CreateOnly,
+                    Err(e) => return Err(with_step("check existing target", e)),
+                };
             }
             before_rename()?;
             verify_ow_locked_handle(&self.file, false, FILE_GENERIC_READ)
@@ -1553,7 +1570,12 @@ impl StagedPrivateFile {
                 verify_ow_locked_handle(&existing, false, FILE_GENERIC_READ)
                     .map_err(|e| with_step("verify existing target", e))?;
             }
-            let aside = format!(".fleet-move-old-{:032x}", rand::random::<u128>());
+            let ss = name.eq_ignore_ascii_case("shared-session");
+            let aside = format!(
+                ".fleet-move-old-{}{:032x}",
+                if ss { "shared-session-" } else { "" },
+                rand::random::<u128>()
+            );
             rename_handle_to(&existing, dst, OsStr::new(&aside), false)
                 .map_err(|e| with_step("move existing target", e))?;
             if let Err(err) = rename_handle_to(&self.file, dst, name, false)
@@ -2321,14 +2343,19 @@ fn sweep_entry_recursive_with(
 }
 
 /// Sweeps `.fleet-stage-*` and `.fleet-move-*` leftovers inside an open strict private directory.
-pub(crate) fn sweep_private_staging_leftovers_in(dir: &File) -> io::Result<()> {
+pub(crate) fn sweep_private_staging_leftovers_in(dir: &File) -> io::Result<bool> {
     verify_private_handle(dir, true, true)?;
+    let (mut swept, tag) = (false, b".fleet-move-old-shared-session-".as_slice());
     for (name, attrs) in enumerate_dir_children(dir)? {
         if is_reserved_prefix(&name) {
+            let b = name.as_encoded_bytes();
+            swept |= b
+                .get(..tag.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(tag));
             sweep_entry_recursive(dir, &name, attrs, 0)?;
         }
     }
-    Ok(())
+    Ok(swept)
 }
 
 /// Sweeps `.fleet-stage-*` and `.fleet-move-*` leftovers in strict private directory `dir_path`.
@@ -2336,7 +2363,7 @@ pub(crate) fn sweep_private_staging_leftovers_in(dir: &File) -> io::Result<()> {
 #[cfg(test)]
 pub(crate) fn sweep_private_staging_leftovers(dir_path: &Path) -> io::Result<()> {
     match open_existing_private_dir(dir_path) {
-        Ok(dir) => sweep_private_staging_leftovers_in(&dir),
+        Ok(dir) => sweep_private_staging_leftovers_in(&dir).map(|_| ()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
@@ -4704,7 +4731,7 @@ mod tests {
             .publish_into_with(
                 &dh,
                 os("ins_after.bin"),
-                false,
+                true,
                 || wr_d("ins_after.bin", b"inserted"),
                 ok2,
             )
@@ -4736,7 +4763,7 @@ mod tests {
         let sw_new = sid_of(&open_child_metadata_allow_reparse(&dh, os("swap_after.bin")).unwrap());
         assert!(
             sw_e.kind() == K::PermissionDenied
-                && sw_e.to_string().contains("verify existing target")
+                && sw_e.to_string().contains("replace target id mismatch")
                 && sw_new != sw_orig
                 && !pdir.join("stg_swp.bin").exists()
                 && rd("swap_after.bin") == b"swapped"

@@ -221,7 +221,8 @@ impl FileVault {
     #[cfg(windows)]
     fn remove_temporaries_in(dir: &File) -> Result<(), SecretError> {
         use fleet_core::win_fs::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
-        crate::win_fs::sweep_private_staging_leftovers_in(dir).map_err(|_| unavailable())?;
+        let _ =
+            crate::win_fs::sweep_private_staging_leftovers_in(dir).map_err(|_| unavailable())?;
         for (name, attrs) in
             crate::win_fs::enumerate_dir_children(dir).map_err(|_| unavailable())?
         {

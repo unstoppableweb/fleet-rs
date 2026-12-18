@@ -392,6 +392,8 @@ pub struct InstanceLock {
     starting: Option<fleet_core::win_fs::StableFileId>,
     #[cfg(windows)]
     pub(super) mcp_token_id: std::sync::OnceLock<fleet_core::win_fs::StableFileId>,
+    #[cfg(windows)]
+    swept_shared_session: bool,
 }
 
 /// Owned handle keeping the Windows instance lock alive across a blocking vault startup sweep.
@@ -685,8 +687,9 @@ impl InstanceLock {
                 {
                     return Err(ServerError::AlreadyRunning { socket: pipe });
                 }
-                crate::win_fs::sweep_private_staging_leftovers_in(&run_dir_h)
-                    .map_err(|e| ServerError::io("sweep run dir", &run_dir, e))?;
+                let swept_shared_session =
+                    crate::win_fs::sweep_private_staging_leftovers_in(&run_dir_h)
+                        .map_err(|e| ServerError::io("sweep run dir", &run_dir, e))?;
                 if need_write {
                     let pipe_text = pipe.to_string_lossy();
                     let pf = std::ffi::OsStr::new(win_pipe::PIPE_NAME_FILE);
@@ -708,6 +711,7 @@ impl InstanceLock {
                     pipe,
                     starting,
                     mcp_token_id: std::sync::OnceLock::new(),
+                    swept_shared_session,
                 })
             })
             .await
@@ -915,7 +919,8 @@ impl Server {
             pid = info.pid,
             "fleetd listening"
         );
-        let sessions = peer::sessions_at_start(
+        #[cfg_attr(unix, expect(unused_mut, reason = "Windows sets shared_unknown below"))]
+        let mut sessions = peer::sessions_at_start(
             &paths.run_dir,
             #[cfg(windows)]
             Some(files.lock.run_dir()),
@@ -926,6 +931,10 @@ impl Server {
             path: paths.run_dir.clone(),
             source,
         })?;
+        #[cfg(windows)]
+        if files.lock.swept_shared_session {
+            sessions.shared_unknown = true;
+        }
         Ok((listener, files, token, sessions))
     }
 
@@ -1182,6 +1191,31 @@ mod win_tests {
         assert!(dt >= Duration::from_millis(200) && dt < Duration::from_secs(2));
         drop(busy);
         drop(InstanceLock::acquire(&paths).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn interrupted_shared_session_move_sets_shared_unknown() {
+        use std::os::windows::io::AsHandle as _;
+        let d = crate::test_tempdir::tempdir().unwrap();
+        let paths = crate::config::Paths::new(d.path());
+        files::ensure_run_dir(&paths.run_dir).unwrap();
+        let old = paths
+            .run_dir
+            .join(".fleet-move-old-shared-session-0123456789abcdef");
+        std::fs::write(&old, b"4294967289 1\n").unwrap();
+        let lock = InstanceLock::acquire(&paths).await.unwrap();
+        let info = fleet_protocol::DaemonInfo {
+            pid: std::process::id(),
+            version: "t".into(),
+            started_at: fleet_core::Timestamp::now(),
+            build: None,
+        };
+        let (_l, _f, _t, mut s) = Server::publish_ipc(&paths, &info, None, lock).unwrap();
+        let (me, other) = (std::process::id(), u32::MAX - 7);
+        s.daemon = peer::DaemonSession::Leads(other);
+        let (_, h) = win_pipe::verify_peer_and_job(me, None).unwrap();
+        let cls = peer::classify_windows_blocking(Some(me), Some(h.as_handle()), other, false, &s);
+        assert!(!old.exists() && s.shared_unknown && cls == peer::PeerClass::Uncertain);
     }
 
     #[tokio::test]
