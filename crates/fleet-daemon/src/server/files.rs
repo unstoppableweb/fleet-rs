@@ -555,6 +555,32 @@ mod tests {
             }
         }
         fs::remove_file(&stage_path).unwrap();
+
+        let (ld, ll) = (
+            target.join("long-ancestor-alias-dir"),
+            "long-regular-file-name.txt",
+        );
+        let _ = crate::win_fs::create_private_dir(&ld).unwrap();
+        let lf = ld.join(ll);
+        write_atomic(&lf, b"keep-long", 0o600).unwrap();
+        let w = fleet_core::win_ipc_acl::encode_wide_nul(lf.as_os_str()).unwrap();
+        // SAFETY: `w` is NUL-terminated UTF-16 and `short_buf` is writable.
+        let n2 = unsafe { GetShortPathNameW(w.as_ptr(), short_buf.as_mut_ptr(), 512) } as usize;
+        let inv = |e: ServerError| matches!(e, ServerError::Io { ref source, .. } if source.kind() == io::ErrorKind::InvalidInput);
+        if n2 > 0 && n2 < short_buf.len() {
+            let sp = PathBuf::from(std::ffi::OsString::from_wide(&short_buf[..n2]));
+            if let Some(sd) = sp.parent().filter(|p| p.file_name() != ld.file_name()) {
+                let wk = fleet_core::win_fs::open_dir_walk_no_follow(sd).unwrap_err();
+                assert_eq!(wk.kind(), io::ErrorKind::InvalidInput);
+                assert!(inv(
+                    write_atomic(&sd.join("a.txt"), b"x", 0o600).unwrap_err()
+                ));
+            }
+            if let Some(sf) = sp.file_name().filter(|f| *f != OsStr::new(ll)) {
+                assert!(inv(write_atomic(&ld.join(sf), b"bad", 0o600).unwrap_err()));
+                assert_eq!(fs::read(&lf).unwrap(), b"keep-long");
+            }
+        }
     }
 
     #[cfg(windows)]
