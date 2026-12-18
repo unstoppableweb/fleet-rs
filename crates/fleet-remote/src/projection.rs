@@ -22,8 +22,10 @@ const PAGE_BYTES: usize = 256 * 1024;
 const CUT: &str = "[text cut at 16384 bytes]";
 
 fn message(item: Item) -> Option<Value> {
-    let ItemBody::Message { role, content } = item.body else {
-        return None;
+    let (role, content) = match item.body {
+        ItemBody::Message { role, content } => (role, content),
+        ItemBody::FocusedResponse { text } => (Role::Assistant, vec![ContentBlock::Text { text }]),
+        _ => return None,
     };
     if item.parent.is_some() || !matches!(role, Role::User | Role::Assistant) {
         return None;

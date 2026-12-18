@@ -42,6 +42,7 @@ use crate::{
     reader::{self, Action, Found, SessionDetailState},
 };
 
+const TRANSCRIPT_BATCH: u32 = 8;
 const LOADING_EVENTS: usize = 1024;
 /// The least time between the starts of two reloads.
 const RELOAD_GAP: Duration = Duration::from_secs(1);
@@ -251,7 +252,7 @@ impl Mirror {
         let before = request
             .before
             .map(|order| fleet_protocol::transcript_before(order + 1));
-        let limit = 64 + u32::from(before.is_some());
+        let limit = TRANSCRIPT_BATCH + u32::from(before.is_some());
         let mut page = client
             .transcript_before(id, before, limit)
             .await
@@ -317,6 +318,7 @@ impl Mirror {
             feature::APPROVAL_PLAN.into(),
             feature::TURN_OUTCOMES.into(),
             feature::WORKTREE_PULL_REQUEST.into(),
+            feature::ITEM_FOCUSED_RESPONSE.into(),
         ]);
         let connector = Connector::new(supplied.paths().clone(), options);
         let mut backoff = Duration::from_millis(100);

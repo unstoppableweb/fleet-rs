@@ -275,7 +275,8 @@ async fn serve_daemon(
             "approval.questions",
             "approval.plan",
             "turn.outcomes",
-            "worktree.pull_request"
+            "worktree.pull_request",
+            "item.focused_response"
         ]
     );
     io.codec_mut().set_codec(hello.codec);
@@ -355,12 +356,15 @@ async fn serve_daemon(
                     },
                     RequestBody::GetTranscript { session, page, before: Some(cursor) } => {
                         let data = data.lock().unwrap();
-                        let items = data.transcripts.get(&session).cloned().unwrap_or_default();
+                        let items = data.transcripts.get(&session).map_or(&[][..], Vec::as_slice);
                         let upper = if cursor.is_empty() { u64::MAX } else { cursor.parse().unwrap() };
                         let end = items.partition_point(|item| item.order.unwrap() < upper);
                         let start = end.saturating_sub(page.limit as usize);
                         ResponseBody::Transcript(Page {
-                            items: items[start..end].to_vec(),
+                            items: items[start..end].iter().map(|item| {
+                                if hello.understands("item.focused_response") { item.clone() }
+                                else { item.downgraded_focused().unwrap_or_else(|| item.clone()) }
+                            }).collect(),
                             next: (start > 0).then(|| items[start].order.unwrap().to_string()),
                         })
                     },
@@ -380,7 +384,13 @@ async fn serve_daemon(
                     RequestBody::Unsubscribe { .. } => continue,
                     _ => panic!("mirror used a method outside its read set"),
                 };
-                if io.send(ServerMessage::Response(Response::ok(request.id, body))).await.is_err() { break; }
+                let mut response = Response::ok(request.id, body);
+                if matches!(&response.result, Ok(ResponseBody::Transcript(_)))
+                    && serde_json::to_vec(&response).is_ok_and(|bytes| bytes.len() > fleet_protocol::MAX_FRAME_LEN) {
+                    let error = fleet_protocol::ProtoError::internal("response could not be encoded (too large)");
+                    response = Response::err(request.id, error);
+                }
+                if io.send(ServerMessage::Response(response)).await.is_err() { break; }
                 for event in during_load { seq += 1; if io.send(envelope(event, seq)).await.is_err() { return; } }
             },
             event = events.recv(), if subscribed => {
@@ -1207,6 +1217,37 @@ async fn hosted_transcript_cursor_checks_precede_scope() {
 }
 
 #[tokio::test]
+async fn hosted_transcript_shows_focused_response_as_assistant_text() {
+    let (env, host, root) = setup_kind(DeviceKind::Hosted).await;
+    let (mut data, row) = one_chat();
+    let mut tool = message(1, Role::Assistant, "");
+    tool.body = serde_json::from_value(json!({
+        "type":"tool_call", "name":"lookup", "kind":"other", "title":"lookup",
+        "input":{"text":"query"}, "status":"completed"
+    }))
+    .unwrap();
+    let mut reply = message(2, Role::Assistant, "");
+    reply.body = ItemBody::FocusedResponse { text: "ok".into() };
+    data.transcripts.insert(row.id, vec![tool, reply]);
+    let _daemon = Daemon::start(&env, data);
+    pair(&env, &root).await;
+    let child = Controller::new(&env.stub, DeviceKind::Hosted)
+        .await
+        .unwrap();
+    let (rpc, _) = delegated_control(&env, &root, &child, now_ms() + 60_000).await;
+    let mut args = page_args(1);
+    args["chatId"] = json!(row.id);
+    let request = transcript_request(args);
+    let page = ask(&rpc, "ipc.invoke", request).await.unwrap();
+    let expected = json!([{
+        "id": id::<ItemId>("item", 2), "role":"assistant", "timestamp": AT,
+        "blocks":[{"type":"text", "text":"ok"}]
+    }]);
+    assert_eq!(page.to_json()["messages"], expected);
+    finish(host, root).await;
+}
+
+#[tokio::test]
 async fn hosted_transcript_bounds_and_exclusive_order() {
     let (env, host, root) = setup_kind(DeviceKind::Hosted).await;
     let mut data = chats();
@@ -1223,13 +1264,16 @@ async fn hosted_transcript_bounds_and_exclusive_order() {
             .map(|number| message(number, Role::User, &text))
             .collect(),
     );
+    let frame_text = "x".repeat(256 * 1024);
+    let large = (1..=40).map(|number| message(number, Role::Assistant, &frame_text));
+    data.transcripts.insert(id("ses", 3), large.collect());
     let daemon = Daemon::start(&env, data);
     pair(&env, &root).await;
     let child = Controller::new(&env.stub, DeviceKind::Hosted)
         .await
         .unwrap();
     let (rpc, _) = delegated_control(&env, &root, &child, now_ms() + 60_000).await;
-    for (chat, count) in [(1, 70), (2, 24)] {
+    for (chat, count) in [(1, 70), (2, 24), (3, 40)] {
         let mut args = page_args(chat);
         let mut remaining = count;
         loop {

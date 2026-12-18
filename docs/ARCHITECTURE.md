@@ -11423,7 +11423,8 @@ selects a position, not a chat. Each call checks the full scope.
 
 Each message contains its item `id`, `role`, `timestamp` in milliseconds
 (zero if unknown) and one text block. Only top-level user and assistant
-text is included. The host does not project tool inputs or results, file
+text is included. A top-level `ItemBody::FocusedResponse` is shown as assistant
+text without its label. The host does not project tool inputs or results, file
 or environment data, paths, attachments, reasoning, or system messages.
 Message text is not scrubbed and may itself contain sensitive information.
 The host cuts text at a UTF-8 boundary within 16 KiB including the visible
