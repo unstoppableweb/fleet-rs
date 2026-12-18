@@ -1414,6 +1414,9 @@ async fn hosted_transcript_bounds_and_exclusive_order() {
                     let shown = row["blocks"][0]["text"].as_str().unwrap();
                     let prefix = shown.strip_suffix("[text cut at 16384 bytes]").unwrap();
                     assert!(text.starts_with(prefix) && (16_382..=16_384).contains(&shown.len()));
+                    assert_eq!(row["textTruncated"], true);
+                } else if chat == 1 {
+                    assert!(row.get("textTruncated").is_none());
                 }
                 remaining -= 1;
             }

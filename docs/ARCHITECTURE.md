@@ -11474,6 +11474,7 @@ than an unknown chat; the page bytes are equal.
 The hosted read follows the daemon's worktree index until the daemon refreshes it.
 
 The host requests at most 8 items plus the cursor item with `get_transcript`.
+A single raw transcript row over the daemon frame limit can make the page unavailable.
 The page is unavailable if the newest eligible item and the cursor item,
 when present, exceed the 8 MiB daemon frame limit together.
 If the cursor ordinal is absent and earlier rows exceed the frame limit,
@@ -11493,8 +11494,8 @@ or environment data, paths, attachments, reasoning, or system messages.
 Message text is not scrubbed and may itself contain sensitive information.
 The host cuts text at a UTF-8 boundary within 16 KiB including the visible
 `[text cut at 16384 bytes]` marker. The encoded page limit is 256 KiB.
-Only the visible marker identifies cut text, and the page has no structured
-truncation flag.
+When the host cuts text, it also sets `textTruncated: true` on the message
+alongside `blocks`. It omits the field when the text fits.
 The host keeps whole messages for the next page when the byte budget is
 full. The mirror does not cache transcript text.
 
