@@ -16,11 +16,11 @@ use fleet_core::win_fs::{
     ChainedError, ChildDisposition, ChildKind, DELETE, DIR_READ_ACCESS, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
     FileIdentity, READ_CONTROL, SHARE_ALL, SHARE_NO_DELETE, SYNCHRONIZE, StableFileId,
-    delete_handle, delete_handle_on_error, file_identity, open_child_metadata_allow_reparse,
-    open_child_no_follow, open_child_no_follow_raw, open_child_no_follow_sd,
-    open_child_no_follow_sd_async, open_dir_walk_pinned_no_follow, open_parent_and_leaf_no_follow,
-    rename_handle_to, reopen_dir_handle_no_follow, retry_sharing_with,
-    walk_existing_prefix_pinned_no_follow_with,
+    delete_handle, delete_handle_on_error, dir_is_empty, file_identity,
+    open_child_metadata_allow_reparse, open_child_no_follow, open_child_no_follow_raw,
+    open_child_no_follow_sd, open_child_no_follow_sd_async, open_dir_walk_pinned_no_follow,
+    open_parent_and_leaf_no_follow, rename_handle_to, reopen_dir_handle_no_follow,
+    retry_sharing_with, walk_existing_prefix_pinned_no_follow_with,
 };
 use fleet_core::win_ipc_acl::OwnerOnlySd;
 use windows_sys::Win32::Foundation as wf;
@@ -325,10 +325,11 @@ fn is_system_or_admin_sid(sid: ws::PSID) -> bool {
     }
 }
 
-fn verify_safe_to_tighten(dacl: *mut ws::ACL, user: ws::PSID) -> io::Result<()> {
+fn verify_safe_to_tighten(dacl: *mut ws::ACL, user: ws::PSID) -> io::Result<bool> {
     if dacl.is_null() {
         return Err(denied("null DACL grants untrusted access"));
     }
+    let mut has_foreign = false;
     for i in 0..acl_ace_count(dacl)? {
         let Some((_, mask, sid)) = read_allowed_ace(dacl, i, true)? else {
             continue;
@@ -340,8 +341,11 @@ fn verify_safe_to_tighten(dacl: *mut ws::ACL, user: ws::PSID) -> io::Result<()> 
                 "existing directory grants untrusted write or permission rights",
             ));
         }
+        if !trusted && mask != 0 {
+            has_foreign = true;
+        }
     }
-    Ok(())
+    Ok(has_foreign)
 }
 
 fn verify_private_sd(
@@ -508,6 +512,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static AFTER_PUBLISH_RENAME: std::cell::RefCell<Option<PostRenameBackHook>> =
         const { std::cell::RefCell::new(None) };
+    static AFTER_TIGHTEN_DACL: std::cell::RefCell<Option<PostRenameBackHook>> =
+        const { std::cell::RefCell::new(None) };
     static MOVE_ORIG_OWNER: std::cell::Cell<ws::PSID> = const { std::cell::Cell::new(null_mut()) };
 }
 
@@ -531,6 +537,32 @@ fn notify_retry(attempt: usize) {
 
 fn retry_sharing<T>(op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     retry_sharing_with(op, notify_retry)
+}
+
+struct DaclRollbackGuard<'a>(&'a File, ws::PSECURITY_DESCRIPTOR, bool);
+
+impl DaclRollbackGuard<'_> {
+    fn commit(mut self) {
+        self.2 = false;
+    }
+
+    fn rollback_with(mut self, err: io::Error) -> io::Error {
+        self.2 = false;
+        match apply_protected_dacl(self.0.as_handle(), self.1) {
+            Ok(()) => err,
+            Err(r) => chain_err(err.kind(), "ACL rollback failed".into(), err, Some(r)),
+        }
+    }
+}
+
+impl Drop for DaclRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if self.2
+            && let Err(err) = apply_protected_dacl(self.0.as_handle(), self.1)
+        {
+            tracing::error!(error = %err, "failed to restore directory DACL during rollback");
+        }
+    }
 }
 
 fn create_private_child_dir_checked(
@@ -601,24 +633,57 @@ fn create_private_child_dir_checked(
         owner: user.psid(),
         is_elevated: false,
     };
-    let (_, ro_owner, ro_dacl, _g1) = query_security(&ro)?;
+    let (_, ro_owner, ro_dacl, g1) = query_security(&ro)?;
     let _ = verify_owner_sid(ro_owner, strict_caller, true)?;
-    verify_safe_to_tighten(ro_dacl, user.psid())?;
+    let ro_foreign = verify_safe_to_tighten(ro_dacl, user.psid())?;
+    if ro_foreign && !dir_is_empty(&ro)? {
+        return Err(denied("existing non-empty directory grants foreign access"));
+    }
+    drop((g1, ro));
 
-    let rw = open_child_no_follow(parent, name, wfs::WRITE_DAC | a, SHARE_NO_DELETE, oe, d)?;
+    let rw = retry_sharing(|| open_child_no_follow(parent, name, wfs::WRITE_DAC | a, 0, oe, d))?;
     if file_identity(&rw)?.stable_id()? != initial {
         return Err(denied("directory changed before ACL update"));
     }
-    let (_, rw_owner, rw_dacl, _g2) = query_security(&rw)?;
+    let (rw_sd, rw_owner, rw_dacl, g2) = query_security(&rw)?;
     let _ = verify_owner_sid(rw_owner, strict_caller, true)?;
-    verify_safe_to_tighten(rw_dacl, user.psid())?;
-    apply_protected_dacl(rw.as_handle(), sd.raw_descriptor())?;
-    verify_private_handle(&rw, true, true)?;
-    let final_ro = open_existing_private_child_dir(parent, name)?;
-    if file_identity(&final_ro)?.stable_id()? != initial {
-        return Err(denied("directory changed after ACL update"));
+    let rw_foreign = verify_safe_to_tighten(rw_dacl, user.psid())?;
+    if rw_foreign && !dir_is_empty(&rw)? {
+        return Err(denied("existing non-empty directory grants foreign access"));
     }
-    drop(rw);
+    apply_protected_dacl(rw.as_handle(), sd.raw_descriptor())?;
+    // Reapplies the saved descriptor on drop until verification completes and commit runs.
+    let guard = DaclRollbackGuard(&rw, rw_sd, true);
+    #[cfg(test)]
+    if let Some(f) = AFTER_TIGHTEN_DACL.with(|h| h.borrow_mut().take()) {
+        f();
+    }
+    let post = (|| -> io::Result<File> {
+        if rw_foreign && !dir_is_empty(&rw)? {
+            return Err(denied("directory became non-empty during ACL update"));
+        }
+        verify_private_handle(&rw, true, true)?;
+        if file_identity(&rw)?.stable_id()? != initial {
+            return Err(denied("directory changed during ACL update"));
+        }
+        let final_ro =
+            reopen_dir_handle_no_follow(&rw, FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE, s)?;
+        verify_private_handle(&final_ro, true, true)?;
+        if file_identity(&final_ro)?.stable_id()? != initial {
+            return Err(denied("directory id changed"));
+        }
+        #[cfg(test)]
+        if FAIL_HANDOFF.with(|f| f.replace(false)) {
+            return Err(io::Error::other("post-update check failed"));
+        }
+        Ok(final_ro)
+    })();
+    let final_ro = match post {
+        Ok(final_ro) => final_ro,
+        Err(err) => return Err(guard.rollback_with(err)),
+    };
+    guard.commit();
+    drop((g2, rw));
     Ok(final_ro)
 }
 
@@ -1142,6 +1207,61 @@ pub(crate) fn is_reserved_prefix(name: &OsStr) -> bool {
         .any(|p| b.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p)))
 }
 
+pub(crate) fn check_existing_leaf(requested: &OsStr, actual: &OsStr) -> io::Result<()> {
+    reject_reserved_prefix(actual)?;
+    if !fleet_core::win_fs::path_eq_ci(Path::new(requested), Path::new(actual)) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "short filename alias",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn long_leaf_name_from_handle(file: &File) -> io::Result<OsString> {
+    let mut buf = vec![0u16; 512];
+    loop {
+        let cap = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        // SAFETY: `file` is valid and `buf` is writable for `cap` UTF-16 code units.
+        let n = unsafe {
+            wfs::GetFinalPathNameByHandleW(
+                file.as_raw_handle().cast(),
+                buf.as_mut_ptr(),
+                cap,
+                wfs::VOLUME_NAME_NONE | wfs::FILE_NAME_NORMALIZED,
+            )
+        };
+        if n == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n_usize = usize::try_from(n).unwrap_or(usize::MAX);
+        if n_usize >= buf.len() {
+            if n_usize > 32_768 {
+                return Err(io::Error::other("normalized file name too long"));
+            }
+            buf.resize(n_usize.saturating_add(1), 0);
+            continue;
+        }
+        let wide = &buf[..n_usize];
+        let leaf = wide
+            .rsplit(|&u| u == u16::from(b'\\') || u == u16::from(b'/'))
+            .next()
+            .unwrap_or(wide);
+        return Ok(OsString::from_wide(leaf));
+    }
+}
+
+pub(crate) fn reject_existing_reserved_alias(dir: &File, name: &OsStr) -> io::Result<()> {
+    match open_child_attrs_allow_reparse(dir, name) {
+        Ok(existing) => {
+            let long_leaf = long_leaf_name_from_handle(&existing)?;
+            check_existing_leaf(name, &long_leaf)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 fn reject_reserved_prefix(name: &OsStr) -> io::Result<()> {
     (!is_reserved_prefix(name))
         .then_some(())
@@ -1311,6 +1431,9 @@ impl StagedPrivateFile {
             let pinned_target = if replace {
                 match open_child_attrs_allow_reparse(dst, name) {
                     Ok(existing) => {
+                        let long_leaf = long_leaf_name_from_handle(&existing)
+                            .map_err(|e| with_step("query existing target name", e))?;
+                        check_existing_leaf(name, &long_leaf)?;
                         let id = file_identity(&existing)
                             .map_err(|e| with_step("query existing target identity", e))?;
                         if id.is_reparse_point() || id.is_dir() {
@@ -1340,6 +1463,9 @@ impl StagedPrivateFile {
                         with_step("recheck existing target", e)
                     }
                 })?;
+                let cur_leaf = long_leaf_name_from_handle(&cur)
+                    .map_err(|e| with_step("recheck existing target name", e))?;
+                check_existing_leaf(name, &cur_leaf)?;
                 let cur_id = file_identity(&cur)
                     .map_err(|e| with_step("recheck existing target identity", e))?;
                 let cur_sid = cur_id
@@ -1975,6 +2101,16 @@ fn open_child_owner_dac_no_follow(parent: &File, name: &OsStr, is_dir: bool) -> 
 
 fn recover_empty_dacl_leftover(parent: &File, name: &OsStr, is_dir: bool) -> io::Result<()> {
     let h = open_child_owner_dac_no_follow(parent, name, is_dir)?;
+    let (_, attrs) = enumerate_dir_children(parent)?
+        .into_iter()
+        .find(|(n, _)| n == name)
+        .ok_or_else(|| io::Error::from(ErrorKind::NotFound))?;
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(denied("reparse point in restricted staging leftover"));
+    }
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) != is_dir {
+        return Err(denied("restricted staging leftover type mismatch"));
+    }
     let (sd, owner, dacl, _guard) = query_security(&h)?;
     verify_strict_owner_sid(owner)?;
     let (mut ctrl, mut rev) = (0u16, 0u32);
@@ -2093,11 +2229,60 @@ pub(crate) fn sweep_private_staging_leftovers_in(dir: &File) -> io::Result<()> {
 
 /// Sweeps `.fleet-stage-*` and `.fleet-move-*` leftovers in strict private directory `dir_path`.
 /// Returns `Ok(())` if `dir_path` does not exist; fails closed on non-private dirs or reparse points.
+#[cfg(test)]
 pub(crate) fn sweep_private_staging_leftovers(dir_path: &Path) -> io::Result<()> {
     match open_existing_private_dir(dir_path) {
         Ok(dir) => sweep_private_staging_leftovers_in(&dir),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn create_test_junction(junc: &Path, target: &Path) {
+    use std::os::windows::ffi::OsStrExt as _;
+    std::fs::create_dir(junc).unwrap();
+    let pr = target.canonicalize().unwrap();
+    let pr = fleet_core::win_fs::strip_verbatim(&pr.to_string_lossy());
+    let sw: Vec<u16> = OsStr::new(&format!(r"\??\{pr}")).encode_wide().collect();
+    let pw: Vec<u16> = OsStr::new(&pr).encode_wide().collect();
+    let (sb, pb) = (
+        u16::try_from(sw.len() * 2).unwrap(),
+        u16::try_from(pw.len() * 2).unwrap(),
+    );
+    let mut rb = 0xA000_0003u32.to_le_bytes().to_vec();
+    for w in [8 + sb + 2 + pb + 2, 0, 0, sb, sb + 2, pb] {
+        rb.extend_from_slice(&w.to_le_bytes());
+    }
+    for u in sw.into_iter().chain(Some(0)).chain(pw).chain(Some(0)) {
+        rb.extend_from_slice(&u.to_le_bytes());
+    }
+    let jw = fleet_core::win_ipc_acl::encode_wide_nul(junc.as_os_str()).unwrap();
+    let mut ret = 0u32;
+    // SAFETY: `jw` is NUL-terminated UTF-16 and `rb` is a valid NTFS mount-point reparse buffer.
+    unsafe {
+        let raw = wfs::CreateFileW(
+            jw.as_ptr(),
+            wf::GENERIC_WRITE,
+            SHARE_ALL,
+            null_mut(),
+            3,
+            0x0220_0000,
+            null_mut(),
+        );
+        assert_ne!(raw, wf::INVALID_HANDLE_VALUE);
+        let h = OwnedHandle::from_raw_handle(raw.cast());
+        let ok = DeviceIoControl(
+            h.as_raw_handle().cast(),
+            0x0009_00A4,
+            rb.as_ptr().cast(),
+            u32::try_from(rb.len()).unwrap(),
+            null_mut(),
+            0,
+            &raw mut ret,
+            null_mut(),
+        );
+        assert_ne!(ok, 0);
     }
 }
 
@@ -2357,24 +2542,29 @@ mod tests {
             ErrorKind::InvalidInput
         );
 
-        // Tightening updates only the directory handle (`SetKernelObjectSecurity`): pre-existing
-        // inheriting child keeps its inherited DACL untouched while a brand-new child inherits
-        // only the tightened owner-only DACL.
+        // Tightening refuses a non-empty directory with foreign read access (`WD` or `BU`)
+        // without mutating its DACL; an empty directory is tightened and an already owner-only
+        // directory with existing files is accepted.
         let priv_dir = root.path().join("priv");
         let id1 = sid_of(&create_private_dir(&priv_dir).unwrap());
         assert_eq!(sid_of(&create_private_dir(&priv_dir).unwrap()), id1);
+        for foreign in ["WD", "BU"] {
+            set_dacl(&priv_dir, &format!("P{fa_dir}(A;OICI;FR;;;{foreign})"));
+            let pre_child = priv_dir.join("pre.txt");
+            std::fs::write(&pre_child, b"old").unwrap();
+            assert!(open_existing_private_dir(&priv_dir).is_err());
+            let before_nonempty = sd_snapshot(&open_dir_walk_no_follow(&priv_dir).unwrap());
+            assert_eq!(
+                create_private_dir(&priv_dir).unwrap_err().kind(),
+                ErrorKind::PermissionDenied
+            );
+            assert_eq!(
+                sd_snapshot(&open_dir_walk_no_follow(&priv_dir).unwrap()),
+                before_nonempty
+            );
+            std::fs::remove_file(&pre_child).unwrap();
+        }
         set_dacl(&priv_dir, &format!("P{fa_dir}(A;OICI;FR;;;WD)"));
-        let pre_child = priv_dir.join("pre.txt");
-        std::fs::write(&pre_child, b"old").unwrap();
-        let pre_before = fleet_core::win_fs::open_file_walk_no_follow(
-            &pre_child,
-            fleet_core::win_fs::FILE_GENERIC_READ | READ_CONTROL,
-            SHARE_ALL,
-        )
-        .unwrap();
-        assert!(verify_private_handle(&pre_before, false, false).is_err());
-        drop(pre_before);
-        assert!(open_existing_private_dir(&priv_dir).is_err());
 
         // Holding an external `DELETE` handle blocks tightening (`SHARE_NO_DELETE`) without mutating DACL.
         let root_h = open_dir_walk_no_follow(root.path()).unwrap();
@@ -2401,14 +2591,6 @@ mod tests {
         verify_private_handle(&tightened, true, true).unwrap();
         drop(tightened);
         open_existing_private_dir(&priv_dir).unwrap();
-        let pre_h = fleet_core::win_fs::open_file_walk_no_follow(
-            &pre_child,
-            fleet_core::win_fs::FILE_GENERIC_READ | READ_CONTROL,
-            SHARE_ALL,
-        )
-        .unwrap();
-        assert!(verify_private_handle(&pre_h, false, false).is_err());
-        drop(pre_h);
         let new_child = priv_dir.join("new.txt");
         std::fs::write(&new_child, b"fresh").unwrap();
         let new_h = fleet_core::win_fs::open_file_walk_no_follow(
@@ -2421,6 +2603,13 @@ mod tests {
         let (_, _, new_dacl, _ng) = query_security(&new_h).unwrap();
         assert_eq!(acl_ace_count(new_dacl).unwrap(), 1);
         drop(new_h);
+        // Existing owner-only directory with state files is accepted.
+        assert_eq!(sid_of(&create_private_dir(&priv_dir).unwrap()), id1);
+        // Empty plain `mkdir` directory is tightened to an owner-only protected DACL.
+        let plain_empty = root.path().join("plain_empty");
+        std::fs::create_dir(&plain_empty).unwrap();
+        let _ = create_private_dir(&plain_empty).unwrap();
+        open_existing_private_dir(&plain_empty).unwrap();
 
         // Holding a `DELETE` handle on an existing ancestor blocks `create_private_dir` tighten.
         let anc = root.path().join("anc");
@@ -2668,7 +2857,7 @@ mod tests {
         mvf("fmove.bin", Some(fid), "fmove_dst").unwrap();
         assert!(pdir.join("fmove_dst").is_file() && !pdir.join("fmove.bin").exists());
         let u_sid = current_user_sid().unwrap();
-        let dacl_ctrl = |f: &File| -> (u16, io::Result<()>) {
+        let dacl_ctrl = |f: &File| -> (u16, io::Result<bool>) {
             let (sd, _, dacl, _g) = query_security(f).unwrap();
             let (mut c, mut r) = (0u16, 0u32);
             // SAFETY: `sd` is valid inside `_g`.
@@ -4778,6 +4967,46 @@ mod tests {
         assert_eq!(std::fs::read(&keep_out).unwrap(), b"do-not-delete");
         std::fs::remove_dir(&top_junc).unwrap();
 
+        // Empty-DACL NTFS junction is refused by recovery without mutating its DACL.
+        let empty_junc = pdir.join(".fleet-move-empty-junc");
+        make_junction(&empty_junc, outside.path());
+        let ej_w = open_child_no_follow_raw(
+            &ph,
+            OsStr::new(".fleet-move-empty-junc"),
+            (
+                READ_CONTROL | wfs::WRITE_DAC | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                SHARE_ALL,
+                ChildDisposition::OpenExisting,
+                ChildKind::Directory,
+            ),
+        )
+        .unwrap();
+        apply_protected_dacl(ej_w.as_handle(), empty_sd.raw_descriptor()).unwrap();
+        let empty_junc_before = sd_snapshot(&ej_w);
+        drop(ej_w);
+        assert_eq!(
+            recover_empty_dacl_leftover(&ph, OsStr::new(".fleet-move-empty-junc"), true)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            sweep_private_staging_leftovers(&pdir).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        let ej_chk =
+            open_child_owner_dac_no_follow(&ph, OsStr::new(".fleet-move-empty-junc"), true)
+                .unwrap();
+        assert_eq!(sd_snapshot(&ej_chk), empty_junc_before);
+        apply_protected_dacl(
+            ej_chk.as_handle(),
+            owner_only_sd(true).unwrap().raw_descriptor(),
+        )
+        .unwrap();
+        drop(ej_chk);
+        assert_eq!(std::fs::read(&keep_out).unwrap(), b"do-not-delete");
+        std::fs::remove_dir(&empty_junc).unwrap();
+
         // Junction nested inside a leftover dir is refused without touching target.
         let nested_dir = pdir.join(".fleet-move-nested");
         std::fs::create_dir(&nested_dir).unwrap();
@@ -4886,6 +5115,87 @@ mod tests {
     }
 
     #[test]
+    fn tighten_reverts_dacl_when_child_appears_during_update() {
+        let root = tempfile::tempdir().unwrap();
+        let (us, dp) = (current_user_sid_string().unwrap(), root.path().join("d"));
+        let (h, pd) = (
+            create_private_dir(&dp).unwrap(),
+            ErrorKind::PermissionDenied,
+        );
+        let sd = sd_from_sddl(&format!("D:P(A;OICI;FA;;;{us})(A;OICI;FR;;;WD)")).unwrap();
+        let rw = reopen_dir_handle_no_follow(&h, wfs::WRITE_DAC | READ_CONTROL, SHARE_ALL).unwrap();
+        apply_protected_dacl(rw.as_handle(), sd.0).unwrap();
+        let (before, child) = (sd_snapshot(&h), dp.join("child.txt"));
+        drop((rw, h));
+        let hook = Box::new(move || std::fs::write(&child, b"x").unwrap());
+        AFTER_TIGHTEN_DACL.with(|s| *s.borrow_mut() = Some(hook));
+        assert!(matches!(create_private_dir(&dp), Err(e) if e.kind() == pd));
+        assert!(matches!(create_private_dir(&dp), Err(e) if e.kind() == pd));
+        assert_eq!(sd_snapshot(&open_dir_walk_no_follow(&dp).unwrap()), before);
+    }
+
+    fn foreign_empty_dir() -> (tempfile::TempDir, PathBuf, String) {
+        let root = tempfile::tempdir().unwrap();
+        let (us, dp) = (current_user_sid_string().unwrap(), root.path().join("d"));
+        let h = create_private_dir(&dp).unwrap();
+        let sd = sd_from_sddl(&format!("D:P(A;OICI;FA;;;{us})(A;OICI;FR;;;WD)")).unwrap();
+        let rw = reopen_dir_handle_no_follow(&h, wfs::WRITE_DAC | READ_CONTROL, SHARE_ALL).unwrap();
+        apply_protected_dacl(rw.as_handle(), sd.0).unwrap();
+        let before = sd_snapshot(&h);
+        (root, dp, before)
+    }
+
+    #[test]
+    fn tighten_reverts_on_post_update_error() {
+        let (_root, dp, before) = foreign_empty_dir();
+        FAIL_HANDOFF.with(|f| f.set(true));
+        let err = create_private_dir(&dp).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Other, "{err:?}");
+        assert_eq!(sd_snapshot(&open_dir_walk_no_follow(&dp).unwrap()), before);
+    }
+
+    #[test]
+    fn tighten_blocks_concurrent_open_during_update() {
+        let (_root, dp, _) = foreign_empty_dir();
+        let saw = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (dp_chk, saw_c) = (dp.clone(), std::sync::Arc::clone(&saw));
+        let hook = Box::new(move || {
+            let blocked = open_existing_private_dir(&dp_chk).is_err();
+            saw_c.store(blocked, std::sync::atomic::Ordering::SeqCst);
+        });
+        AFTER_TIGHTEN_DACL.with(|s| *s.borrow_mut() = Some(hook));
+        let _ = create_private_dir(&dp).unwrap();
+        assert!(saw.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn dacl_rollback_guard_logs_unwind_error_and_chains_explicit_error() {
+        let root = tempfile::tempdir().unwrap();
+        let dp = root.path().join("d");
+        let ro = create_private_dir(&dp).unwrap();
+        let sd = owner_only_sd(true).unwrap();
+        let log_path = root.path().join("unwind.log");
+        let sub = tracing_subscriber::fmt()
+            .with_writer(std::fs::File::create(&log_path).unwrap())
+            .with_ansi(false)
+            .finish();
+        let guard = DaclRollbackGuard(&ro, sd.raw_descriptor(), true);
+        tracing::subscriber::with_default(sub, || drop(guard));
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log.contains("failed to restore directory DACL during rollback"),
+            "{log}"
+        );
+        let err = DaclRollbackGuard(&ro, sd.raw_descriptor(), true)
+            .rollback_with(denied("post-update failed"));
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(
+            cleanup_err(&err).map(io::Error::kind),
+            Some(ErrorKind::PermissionDenied)
+        );
+    }
+
+    #[test]
     fn rename_handle_to_reports_access_denied_code() {
         let root = crate::test_tempdir::tempdir().unwrap();
         let pdir = root.path().join("priv");
@@ -4912,5 +5222,43 @@ mod tests {
         })
         .unwrap();
         assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn check_existing_leaf_rejects_alias_and_allows_case_match() {
+        let os = OsStr::new;
+        check_existing_leaf(os("notes~1.txt"), os("NOTES~1.TXT")).unwrap();
+        for (req, act) in [
+            ("FLEETS~1", ".fleet-stage-1"),
+            ("NOTES~1.TXT", "notes-long.txt"),
+            (".fleet-stage-1", ".fleet-stage-1"),
+        ] {
+            assert_eq!(
+                check_existing_leaf(os(req), os(act)).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[test]
+    fn empty_dacl_recovery_open_uses_owner_rights_only() {
+        let root = tempfile::tempdir().unwrap();
+        let (us, pdir) = (current_user_sid_string().unwrap(), root.path().join("p"));
+        let name = OsStr::new(".fleet-stage-e");
+        let ph = create_private_dir(&pdir).unwrap();
+        std::fs::write(pdir.join(name), b"x").unwrap();
+        let (d, k) = (ChildDisposition::OpenExisting, ChildKind::File);
+        let fh = open_child_no_follow(&ph, name, wfs::WRITE_DAC, SHARE_ALL, d, k).unwrap();
+        let set = |f: &File, sd| apply_protected_dacl(f.as_handle(), sd).unwrap();
+        let ro = |a| reopen_dir_handle_no_follow(&ph, a, SHARE_ALL).unwrap();
+        let (empty, prw) = (OwnerOnlySd::from_dacl_body("").unwrap(), ro(wfs::WRITE_DAC));
+        let tr = sd_from_sddl(&format!("D:P(A;;0x00100020;;;{us})")).unwrap();
+        set(&fh, empty.raw_descriptor());
+        set(&prw, tr.0);
+        let p_tr = ro(fleet_core::win_fs::FILE_TRAVERSE | SYNCHRONIZE);
+        let res = open_child_owner_dac_no_follow(&p_tr, name, false);
+        set(&prw, owner_only_sd(true).unwrap().raw_descriptor());
+        set(&fh, owner_only_sd(false).unwrap().raw_descriptor());
+        assert!(res.is_ok(), "{res:?}");
     }
 }
