@@ -530,6 +530,30 @@ fn retry_sharing<T>(op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     retry_sharing_with(op, notify_retry)
 }
 
+struct DaclRollbackGuard<'a>(&'a File, ws::PSECURITY_DESCRIPTOR, bool);
+
+impl DaclRollbackGuard<'_> {
+    fn commit(mut self) {
+        self.2 = false;
+    }
+
+    fn rollback_with(mut self, err: io::Error) -> io::Error {
+        self.2 = false;
+        match apply_protected_dacl(self.0.as_handle(), self.1) {
+            Ok(()) => err,
+            Err(r) => chain_err(err.kind(), "ACL rollback failed".into(), err, Some(r)),
+        }
+    }
+}
+
+impl Drop for DaclRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if self.2 {
+            let _ = apply_protected_dacl(self.0.as_handle(), self.1);
+        }
+    }
+}
+
 fn create_private_child_dir_checked(
     parent: &File,
     name: &OsStr,
@@ -598,41 +622,60 @@ fn create_private_child_dir_checked(
         owner: user.psid(),
         is_elevated: false,
     };
-    let (_, ro_owner, ro_dacl, _g1) = query_security(&ro)?;
+    let (_, ro_owner, ro_dacl, g1) = query_security(&ro)?;
     let _ = verify_owner_sid(ro_owner, strict_caller, true)?;
     let ro_foreign = verify_safe_to_tighten(ro_dacl, user.psid())?;
     if ro_foreign && !dir_is_empty(&ro)? {
         return Err(denied("existing non-empty directory grants foreign access"));
     }
+    drop((g1, ro));
 
-    let rw = open_child_no_follow(parent, name, wfs::WRITE_DAC | a, SHARE_NO_DELETE, oe, d)?;
+    let rw = retry_sharing(|| open_child_no_follow(parent, name, wfs::WRITE_DAC | a, 0, oe, d))?;
     if file_identity(&rw)?.stable_id()? != initial {
         return Err(denied("directory changed before ACL update"));
     }
-    let (rw_sd, rw_owner, rw_dacl, _g2) = query_security(&rw)?;
+    let (rw_sd, rw_owner, rw_dacl, g2) = query_security(&rw)?;
     let _ = verify_owner_sid(rw_owner, strict_caller, true)?;
     let rw_foreign = verify_safe_to_tighten(rw_dacl, user.psid())?;
     if rw_foreign && !dir_is_empty(&rw)? {
         return Err(denied("existing non-empty directory grants foreign access"));
     }
     apply_protected_dacl(rw.as_handle(), sd.raw_descriptor())?;
+    // Reapplies the saved descriptor on drop until verification completes and commit runs.
+    let guard = DaclRollbackGuard(&rw, rw_sd, true);
     #[cfg(test)]
     if let Some(f) = AFTER_TIGHTEN_DACL.with(|h| h.borrow_mut().take()) {
         f();
     }
-    if rw_foreign && !dir_is_empty(&rw)? {
-        let err = denied("directory became non-empty during ACL update");
-        return Err(match apply_protected_dacl(rw.as_handle(), rw_sd) {
-            Ok(()) => err,
-            Err(r) => chain_err(err.kind(), "ACL rollback failed".into(), err, Some(r)),
-        });
-    }
-    verify_private_handle(&rw, true, true)?;
-    let final_ro = open_existing_private_child_dir(parent, name)?;
+    let post = (|| -> io::Result<File> {
+        if rw_foreign && !dir_is_empty(&rw)? {
+            return Err(denied("directory became non-empty during ACL update"));
+        }
+        verify_private_handle(&rw, true, true)?;
+        if file_identity(&rw)?.stable_id()? != initial {
+            return Err(denied("directory changed during ACL update"));
+        }
+        #[cfg(test)]
+        if FAIL_HANDOFF.with(|f| f.replace(false)) {
+            return Err(io::Error::other("post-update check failed"));
+        }
+        let meta = reopen_dir_handle_no_follow(&rw, FILE_READ_ATTRIBUTES | SYNCHRONIZE, s)?;
+        if file_identity(&meta)?.stable_id()? != initial {
+            return Err(denied("directory id changed"));
+        }
+        Ok(meta)
+    })();
+    let meta = match post {
+        Ok(meta) => meta,
+        Err(err) => return Err(guard.rollback_with(err)),
+    };
+    guard.commit();
+    drop((g2, rw));
+    let final_ro = retry_sharing(|| open_existing_private_child_dir(parent, name))?;
     if file_identity(&final_ro)?.stable_id()? != initial {
         return Err(denied("directory changed after ACL update"));
     }
-    drop(rw);
+    drop(meta);
     Ok(final_ro)
 }
 
@@ -4985,6 +5028,40 @@ mod tests {
         assert!(matches!(create_private_dir(&dp), Err(e) if e.kind() == pd));
         assert!(matches!(create_private_dir(&dp), Err(e) if e.kind() == pd));
         assert_eq!(sd_snapshot(&open_dir_walk_no_follow(&dp).unwrap()), before);
+    }
+
+    fn foreign_empty_dir() -> (tempfile::TempDir, PathBuf, String) {
+        let root = tempfile::tempdir().unwrap();
+        let (us, dp) = (current_user_sid_string().unwrap(), root.path().join("d"));
+        let h = create_private_dir(&dp).unwrap();
+        let sd = sd_from_sddl(&format!("D:P(A;OICI;FA;;;{us})(A;OICI;FR;;;WD)")).unwrap();
+        let rw = reopen_dir_handle_no_follow(&h, wfs::WRITE_DAC | READ_CONTROL, SHARE_ALL).unwrap();
+        apply_protected_dacl(rw.as_handle(), sd.0).unwrap();
+        let before = sd_snapshot(&h);
+        (root, dp, before)
+    }
+
+    #[test]
+    fn tighten_reverts_on_post_update_error() {
+        let (_root, dp, before) = foreign_empty_dir();
+        FAIL_HANDOFF.with(|f| f.set(true));
+        let err = create_private_dir(&dp).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Other, "{err:?}");
+        assert_eq!(sd_snapshot(&open_dir_walk_no_follow(&dp).unwrap()), before);
+    }
+
+    #[test]
+    fn tighten_blocks_concurrent_open_during_update() {
+        let (_root, dp, _) = foreign_empty_dir();
+        let saw = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (dp_chk, saw_c) = (dp.clone(), std::sync::Arc::clone(&saw));
+        let hook = Box::new(move || {
+            let blocked = open_existing_private_dir(&dp_chk).is_err();
+            saw_c.store(blocked, std::sync::atomic::Ordering::SeqCst);
+        });
+        AFTER_TIGHTEN_DACL.with(|s| *s.borrow_mut() = Some(hook));
+        let _ = create_private_dir(&dp).unwrap();
+        assert!(saw.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]

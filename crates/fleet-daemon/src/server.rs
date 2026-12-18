@@ -381,7 +381,7 @@ pub struct InstanceLock {
     #[cfg(windows)]
     file: Arc<std::fs::File>,
     #[cfg(windows)]
-    _run_dir: std::fs::File,
+    run_dir: std::fs::File,
     #[cfg(windows)]
     home_id: fleet_core::win_fs::StableFileId,
     #[cfg(windows)]
@@ -585,6 +585,11 @@ impl InstanceLock {
         &self.pipe
     }
 
+    #[cfg(windows)]
+    pub(crate) const fn run_dir(&self) -> &std::fs::File {
+        &self.run_dir
+    }
+
     #[cfg(all(test, windows))]
     pub(crate) async fn acquire_with_sweep_hook(
         paths: &crate::config::Paths,
@@ -649,30 +654,25 @@ impl InstanceLock {
             // Dropping `InstanceLock` on cancellation removes `starting.json` before releasing `fleetd.lock`.
             tokio::task::spawn_blocking(move || {
                 before_sweep();
+                let pipe_file = abs_run.join(win_pipe::PIPE_NAME_FILE);
+                let stored = win_pipe::read_pipe_name_in_dir(&run_dir_h)
+                    .map_err(|e| ServerError::io("read named pipe name", &pipe_file, e))?;
+                let (pipe, need_write) = match stored {
+                    Some(p) => (p, false),
+                    None => (win_pipe::generate_pipe_path(), true),
+                };
+                if win_pipe::probe_pipe_is_live(&pipe)
+                    .map_err(|e| ServerError::io("probe named pipe", &pipe, e))?
+                {
+                    return Err(ServerError::AlreadyRunning { socket: pipe });
+                }
                 crate::win_fs::sweep_private_staging_leftovers_in(&run_dir_h)
                     .map_err(|e| ServerError::io("sweep run dir", &run_dir, e))?;
-                let pipe_file = abs_run.join(win_pipe::PIPE_NAME_FILE);
-                let pipe = if let Some(stored) = win_pipe::read_pipe_name_in_dir(&run_dir_h)
-                    .map_err(|e| ServerError::io("read named pipe name", &pipe_file, e))?
-                {
-                    let live = win_pipe::probe_pipe_is_live(&stored)
-                        .map_err(|e| ServerError::io("probe named pipe", &stored, e))?;
-                    if live {
-                        return Err(ServerError::AlreadyRunning { socket: stored });
-                    }
-                    stored
-                } else {
-                    let generated = win_pipe::generate_pipe_path();
-                    let live = win_pipe::probe_pipe_is_live(&generated)
-                        .map_err(|e| ServerError::io("probe named pipe", &generated, e))?;
-                    if live {
-                        return Err(ServerError::AlreadyRunning { socket: generated });
-                    }
-                    let pipe_text = generated.to_string_lossy();
+                if need_write {
+                    let pipe_text = pipe.to_string_lossy();
                     let pf = std::ffi::OsStr::new(win_pipe::PIPE_NAME_FILE);
                     files::write_atomic_in_dir(&run_dir_h, &pipe_file, pf, pipe_text.as_bytes())?;
-                    generated
-                };
+                }
                 let sf = std::ffi::OsStr::new("starting.json");
                 let wr = files::write_atomic_in_dir(&run_dir_h, &p, sf, status.as_bytes());
                 let starting = match wr {
@@ -684,7 +684,7 @@ impl InstanceLock {
                 };
                 Ok::<_, ServerError>(Self {
                     file: Arc::new(file),
-                    _run_dir: run_dir_h,
+                    run_dir: run_dir_h,
                     home_id,
                     pipe,
                     starting,
@@ -803,19 +803,12 @@ impl Server {
         Self::bind_locked(kernel, opts, lock)
     }
 
-    /// Replaces any stale socket (Unix) and binds, publishing the token and
-    /// discovery file.
-    ///
-    /// Order matters: the lock (and liveness probe) come first, so a second
-    /// daemon can never clobber the token of a running one; the token is
-    /// written before the socket appears, so a client that sees the socket
-    /// can always read a valid token; the discovery file comes last.
-    pub fn bind_locked(
-        kernel: Arc<Kernel>,
-        opts: ServerOptions,
+    fn publish_ipc(
+        paths: &crate::config::Paths,
+        info: &fleet_protocol::DaemonInfo,
+        mcp_http: Option<&fleet_protocol::McpHttpInfo>,
         lock: InstanceLock,
-    ) -> Result<Self> {
-        let paths = Arc::clone(&kernel.deps.paths);
+    ) -> Result<(Listener, FilesGuard, String, peer::Sessions)> {
         #[cfg(unix)]
         if paths.socket.exists() {
             // We hold the lock and the probe found nobody listening.
@@ -824,7 +817,15 @@ impl Server {
         }
 
         let token = files::new_token();
+        #[cfg(unix)]
         files::write_atomic(&paths.token, token.as_bytes(), 0o600)?;
+        #[cfg(windows)]
+        files::write_atomic_in_dir(
+            lock.run_dir(),
+            &paths.token,
+            "token".as_ref(),
+            token.as_bytes(),
+        )?;
 
         #[cfg(unix)]
         let socket: &Path = &paths.socket;
@@ -853,14 +854,13 @@ impl Server {
                 .map_err(|e| ServerError::io("chmod socket", &paths.socket, e))?;
         }
 
-        let info = kernel.info();
         let discovery = Discovery {
             pid: info.pid,
             started_at: info.started_at,
             version: info.version.clone(),
             protocol: ProtocolRange::CURRENT,
             socket: socket.to_path_buf(),
-            mcp_http: kernel.mcp_http().cloned(),
+            mcp_http: mcp_http.cloned(),
         };
         let json = serde_json::to_vec_pretty(&discovery).map_err(|e| {
             ServerError::io(
@@ -869,7 +869,15 @@ impl Server {
                 std::io::Error::other(e),
             )
         })?;
+        #[cfg(unix)]
         files::write_atomic(&paths.discovery, &json, 0o600)?;
+        #[cfg(windows)]
+        files::write_atomic_in_dir(
+            files.lock.run_dir(),
+            &paths.discovery,
+            "daemon.json".as_ref(),
+            &json,
+        )?;
         files.lock.startup_complete();
 
         tracing::info!(
@@ -877,14 +885,36 @@ impl Server {
             pid = info.pid,
             "fleetd listening"
         );
+        let sessions = peer::sessions_at_start(
+            &paths.run_dir,
+            #[cfg(windows)]
+            Some(files.lock.run_dir()),
+            peer::daemon_session(std::process::id()),
+        )
+        .map_err(|source| ServerError::Io {
+            context: "record the shared terminal session in",
+            path: paths.run_dir.clone(),
+            source,
+        })?;
+        Ok((listener, files, token, sessions))
+    }
+
+    /// Replaces any stale socket (Unix) and binds, publishing the token and
+    /// discovery file.
+    ///
+    /// Order matters: the lock (and liveness probe) come first, so a second
+    /// daemon can never clobber the token of a running one; the token is
+    /// written before the socket appears, so a client that sees the socket
+    /// can always read a valid token; the discovery file comes last.
+    pub fn bind_locked(
+        kernel: Arc<Kernel>,
+        opts: ServerOptions,
+        lock: InstanceLock,
+    ) -> Result<Self> {
+        let paths = Arc::clone(&kernel.deps.paths);
+        let (listener, files, token, sessions) =
+            Self::publish_ipc(&paths, kernel.info(), kernel.mcp_http(), lock)?;
         let request_slots = Arc::new(tokio::sync::Semaphore::new(opts.max_requests.max(1)));
-        let sessions =
-            peer::sessions_at_start(&paths.run_dir, peer::daemon_session(std::process::id()))
-                .map_err(|source| ServerError::Io {
-                    context: "record the shared terminal session in",
-                    path: paths.run_dir.clone(),
-                    source,
-                })?;
         // The restart sweep's survivors: never taken for the person.
         if !sessions.shared_before.is_empty() {
             tracing::warn!(
@@ -1098,7 +1128,37 @@ mod win_tests {
     async fn fresh_verbatim_home_acquires_instance_lock() {
         let d = crate::test_tempdir::tempdir().unwrap();
         let v = PathBuf::from(format!(r"\\?\{}", d.path().display()));
-        let lock = InstanceLock::acquire(&crate::config::Paths::new(&v)).await;
-        assert!(lock.is_ok(), "{lock:?}");
+        let paths = crate::config::Paths::new(&v);
+        let lock = InstanceLock::acquire(&paths).await.unwrap();
+        let pipe = lock.pipe_path().to_path_buf();
+        let info = fleet_protocol::DaemonInfo {
+            pid: std::process::id(),
+            version: "test".into(),
+            started_at: fleet_core::Timestamp::now(),
+            build: None,
+        };
+        let (_listener, files, token, _sessions) =
+            Server::publish_ipc(&paths, &info, None, lock).unwrap();
+        assert_eq!(std::fs::read_to_string(&paths.token).unwrap(), token);
+        let disc: Discovery =
+            serde_json::from_slice(&std::fs::read(&paths.discovery).unwrap()).unwrap();
+        assert_eq!(disc.socket, pipe);
+        drop(files);
+        assert!(!paths.discovery.exists());
+    }
+
+    #[tokio::test]
+    async fn live_pipe_skips_staging_sweep() {
+        let d = crate::test_tempdir::tempdir().unwrap();
+        let paths = crate::config::Paths::new(d.path());
+        let lock = InstanceLock::acquire(&paths).await.unwrap();
+        let pipe = lock.pipe_path().to_path_buf();
+        drop(lock);
+        let _listener = win_pipe::WinPipeListener::bind(pipe).unwrap();
+        let staged = paths.run_dir.join(".fleet-stage-live");
+        std::fs::write(&staged, b"keep").unwrap();
+        let err = InstanceLock::acquire(&paths).await.unwrap_err();
+        assert!(matches!(err, ServerError::AlreadyRunning { .. }), "{err:?}");
+        assert!(staged.exists());
     }
 }

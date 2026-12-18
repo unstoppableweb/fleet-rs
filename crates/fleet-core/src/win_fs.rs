@@ -1353,23 +1353,18 @@ pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
 /// Reports whether open directory handle `dir` contains zero child entries (excluding `.` and `..`).
 ///
 /// # Errors
-/// Fails if reopening the scan handle or querying directory entries fails.
+/// Fails if querying directory entries on `dir` via `FileFullDirectoryRestartInfo` fails.
 pub fn dir_is_empty(dir: &File) -> io::Result<bool> {
-    let scan = reopen_dir_handle_no_follow(
-        dir,
-        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-        SHARE_ALL,
-    )?;
     let (head, entry_min, align) = (
         offset_of!(FileFullDirInfo, file_name),
         size_of::<FileFullDirInfo>(),
         align_of::<FileFullDirInfo>().max(8),
     );
-    let (h, mut buf, mut class) = (scan.as_raw_handle(), vec![0u64; 512], 15i32);
+    let (h, mut buf, mut class) = (dir.as_raw_handle(), vec![0u64; 512], 15i32);
     loop {
         let bytes = buf.len() * size_of::<u64>();
         let cap = u32::try_from(bytes).unwrap_or(u32::MAX);
-        // SAFETY: `scan` is valid; `buf` is 8-byte aligned and writable for `cap` bytes.
+        // SAFETY: `dir` is valid; `buf` is 8-byte aligned and writable for `cap` bytes.
         if unsafe { GetFileInformationByHandleEx(h, class, buf.as_mut_ptr().cast(), cap) } == 0 {
             let err = io::Error::last_os_error();
             match err.raw_os_error().map(i32::cast_unsigned) {

@@ -258,18 +258,26 @@ mod tests {
         let lock_verb = InstanceLock::acquire(&Paths::new(&verb)).await.unwrap();
         assert_eq!(pipe, lock_verb.pipe_path());
         drop(lock_verb);
-        if Path::new("../../target").is_dir() {
-            let rel_home =
-                Path::new("../../target").join(format!("fleet-pipe-rel-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&rel_home);
-            let abs_home = std::path::absolute(&rel_home).unwrap();
+        let rel_tmp = crate::test_tempdir::tempdir().unwrap();
+        let abs_home = std::path::absolute(rel_tmp.path()).unwrap();
+        let cwd = std::path::absolute(std::env::current_dir().unwrap()).unwrap();
+        let (mut cc, mut ac) = (
+            cwd.components().peekable(),
+            abs_home.components().peekable(),
+        );
+        if cc.peek() == ac.peek() {
+            while cc.peek().is_some() && cc.peek() == ac.peek() {
+                let _ = (cc.next(), ac.next());
+            }
+            let mut rel_home: PathBuf = cc.map(|_| "..").collect();
+            rel_home.extend(ac);
+            assert!(!rel_home.is_absolute());
             let l_rel = InstanceLock::acquire(&Paths::new(&rel_home)).await.unwrap();
             let rel_pipe = l_rel.pipe_path().to_path_buf();
             drop(l_rel);
             let l_abs = InstanceLock::acquire(&Paths::new(&abs_home)).await.unwrap();
             assert_eq!(rel_pipe, l_abs.pipe_path());
             drop(l_abs);
-            let _ = std::fs::remove_dir_all(&rel_home);
         }
 
         // Strict pipe-name validation rejects malformed, uppercase, short, and traversal values.

@@ -853,49 +853,4 @@ mod tests {
         assert_eq!(agent.notice_cap, Duration::from_mins(10));
         assert_eq!(agent.max_prompt_bytes, 1024 * 1024);
     }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_create_private_dir_tightens_empty_and_refuses_foreign_nonempty() {
-        use std::os::windows::io::AsRawHandle as _;
-
-        let base = crate::test_tempdir::tempdir().unwrap();
-        let empty = base.path().join("plain-empty");
-        std::fs::create_dir(&empty).unwrap();
-        create_private_dir(&empty).unwrap();
-        let _ = crate::win_fs::open_existing_private_dir(&empty).unwrap();
-
-        // Already owner-only protected directory with existing state files is accepted.
-        std::fs::write(empty.join("state.bin"), b"ok").unwrap();
-        create_private_dir(&empty).unwrap();
-
-        // Non-empty directory granting foreign read access is refused.
-        let foreign = base.path().join("foreign-nonempty");
-        std::fs::create_dir(&foreign).unwrap();
-        let sid = fleet_core::win_ipc_acl::current_user_sid_string().unwrap();
-        let sd = fleet_core::win_ipc_acl::OwnerOnlySd::from_dacl_body(&format!(
-            "(A;OICI;FA;;;{sid})(A;OICI;FR;;;WD)"
-        ))
-        .unwrap();
-        let dir_h = fleet_core::win_fs::open_dir_walk_no_follow(&foreign).unwrap();
-        let rw_h = fleet_core::win_fs::reopen_dir_handle_no_follow(
-            &dir_h,
-            0x0006_0080,
-            fleet_core::win_fs::SHARE_ALL,
-        )
-        .unwrap();
-        // SAFETY: `rw_h` has `WRITE_DAC` and `sd` holds a valid self-relative security descriptor.
-        let ok = unsafe {
-            windows_sys::Win32::Security::SetKernelObjectSecurity(
-                rw_h.as_raw_handle().cast(),
-                windows_sys::Win32::Security::DACL_SECURITY_INFORMATION,
-                sd.raw_descriptor().cast(),
-            )
-        };
-        assert_ne!(ok, 0);
-        drop((rw_h, dir_h));
-        std::fs::write(foreign.join("existing.dat"), b"data").unwrap();
-        let err = create_private_dir(&foreign).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-    }
 }

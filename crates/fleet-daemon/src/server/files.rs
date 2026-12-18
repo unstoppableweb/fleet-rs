@@ -423,11 +423,15 @@ mod tests {
             .await
             .expect_err("lock stays held while blocking sweep runs");
         assert!(matches!(blocked, ServerError::AlreadyRunning { .. }));
+        let marker = paths.run_dir.join("starting.json");
+        write_atomic(&marker, b"{\"state\":\"starting\"}", 0o600).unwrap();
+        assert!(marker.exists());
         let _ = release_tx.send(());
         let lp = paths.run_dir.join(LOCK_FILE);
         tokio::task::spawn_blocking(move || {
             let f = fleet_core::win_ipc_acl::open_private_file(&lp, false).unwrap();
             f.lock().unwrap();
+            assert!(!marker.exists());
         })
         .await
         .unwrap();
