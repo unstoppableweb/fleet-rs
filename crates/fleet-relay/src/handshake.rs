@@ -218,6 +218,7 @@ pub struct DelegatedGrant {
     pub root_key: PublicKey,
     /// The expiry in Unix milliseconds.
     pub expires_at_ms: u64,
+    pub first_party_client: Option<crate::delegation::FirstPartyClient>,
 }
 
 /// The inputs supplied to the host's authorization policy.
@@ -1575,13 +1576,16 @@ mod tests {
         let root = identity();
         let other = identity();
         let expires_at_ms = 1_700_000_000_000;
+        let first_party_client = Some(crate::delegation::FirstPartyClient::Slack);
         let claim = HostedDelegation {
             root_public_key: *root.public_key(),
             session_public_key: *initiator_identity.public_key(),
             expires_at_ms,
+            first_party_client,
             signature: root.sign(&crate::delegation::signing_bytes(
                 initiator_identity.public_key(),
                 expires_at_ms,
+                first_party_client,
             )),
         };
         let first = Grant {
@@ -1591,19 +1595,21 @@ mod tests {
                 root_device: root.device_id(),
                 root_key: *root.public_key(),
                 expires_at_ms,
+                first_party_client,
             }),
         };
         let mut variants = vec![first.clone()];
         let mut missing = first.clone();
         missing.delegated = None;
         variants.push(missing);
-        for field in 0..3 {
+        for field in 0..4 {
             let mut changed = first.clone();
             let delegated = changed.delegated.as_mut().unwrap();
             match field {
                 0 => delegated.root_device = other.device_id(),
                 1 => delegated.root_key = *other.public_key(),
-                _ => delegated.expires_at_ms += 1,
+                2 => delegated.expires_at_ms += 1,
+                _ => delegated.first_party_client = None,
             }
             variants.push(changed);
         }
