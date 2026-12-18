@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     EndpointService, MAX_PROBE_BYTES, ProxyConnection, config_profile_id, endpoint_profiles,
-    gateway_credential_env, validate_profile,
+    gateway_credential_env, validate_profile, validate_profile_for_write,
 };
 use crate::error::{ServiceError, ServiceResult};
 use crate::secrets::SecretSource;
@@ -654,7 +654,7 @@ impl EndpointService {
         };
         let conn = stored_connection(url, key);
         for (profile, _) in &conn.profiles {
-            if let Err(e) = validate_profile(profile) {
+            if let Err(e) = validate_profile_for_write(profile) {
                 let check = finish(Outcome::failed(ProxyFailure::BadUrl, e.message), started);
                 return Ok(AccountProxyResult {
                     check,

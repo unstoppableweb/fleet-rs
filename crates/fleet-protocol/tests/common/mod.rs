@@ -379,6 +379,7 @@ pub(crate) fn session() -> Session {
         model_choice: None,
         handoff: None,
         labels: fleet_core::session_labels::SessionLabels::default(),
+        select: None,
         native_sign_in: None,
         id: session_id(),
         parent: None,
@@ -556,6 +557,7 @@ pub(crate) fn delta_batch() -> DeltaBatch {
 pub(crate) fn all_requests() -> Vec<RequestBody> {
     let create = CreateSession {
         labels: fleet_core::session_labels::SessionLabels::default(),
+        select: None,
         mcp_servers: None,
         harness: HarnessRef::new(HarnessKind::Codex),
         worktree: Some(worktree_id()),
@@ -1116,6 +1118,11 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
         RequestBody::DiscardStagedUploads {
             session: session_id(),
         },
+        RequestBody::RunTool {
+            name: "fleet_sessions".into(),
+            args: serde_json::json!({"scope": "tree"}),
+        },
+        RequestBody::ListSessionMcpServers,
     ]
 }
 
@@ -1327,6 +1334,7 @@ pub(crate) fn plugin_entry() -> fleet_core::plugins::PluginEntry {
                 transport: "stdio".into(),
             }],
             hooks: 0,
+            extension: None,
         },
         warnings: vec!["a warning".into()],
         added_at: T0,
@@ -1836,6 +1844,16 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
                 seq: 17,
             },
         },
+        ResponseBody::ToolResult {
+            text: r#"{"ok":true,"sessions":[],"next_cursor":null}"#.into(),
+            is_error: false,
+        },
+        ResponseBody::SessionMcpServers(SessionMcpServers {
+            servers: vec![SessionMcpServer {
+                name: "docs".parse().unwrap(),
+                readiness: McpReadiness::Configured,
+            }],
+        }),
     ]
 }
 

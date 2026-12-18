@@ -139,6 +139,9 @@ pub enum DisconnectReason {
     /// A fresh token could not be obtained.
     #[error("could not obtain a relay token")]
     Token,
+    /// The relay closed the connection because it is shutting down.
+    #[error("the relay is shutting down")]
+    RelayShuttingDown,
     /// A transport operation failed or the socket closed.
     #[error("the relay connection closed")]
     Network,

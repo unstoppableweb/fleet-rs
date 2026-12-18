@@ -2265,6 +2265,22 @@ async fn a_forced_handoff_requires_the_named_force_feature() {
 }
 
 #[tokio::test]
+async fn acp_select_old_daemon() {
+    use RequestBody::{CreateSession, CreateSessionWithTurn, CreateSessionWithTurnAndSubscribe};
+    let mut script = Script::default();
+    script.manifest.features.clear();
+    let (client, mut fake) = pair_with(script, ConnectOptions::default()).await;
+    let raw = serde_json::json!({"harness":{"kind":"acp"},"select":{"id":"other","value":"tiny"}});
+    let subscribe = CreateSessionWithTurnAndSubscribe;
+    for form in [CreateSession, CreateSessionWithTurn, subscribe] {
+        let call = client.request(form(serde_json::from_value(raw.clone()).unwrap()));
+        let error = tokio::select! { result = call => result.err(), _ = fake.request() => None };
+        let message = "This daemon cannot set an ACP select option. Upgrade and restart fleetd.";
+        assert_eq!(error.map(|err| err.to_string()).as_deref(), Some(message));
+    }
+}
+
+#[tokio::test]
 async fn session_speed_requires_feature_before_sending_even_on_raw_requests() {
     let mut script = Script::default();
     script

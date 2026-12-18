@@ -278,6 +278,8 @@ impl RelayHandle {
     /// Drains queued frames for at most two seconds, then closes the socket
     /// and waits for the relay task. Call after stopping session producers.
     pub async fn shutdown_gracefully(&self) {
+        #[cfg(feature = "testing")]
+        crate::testing::HOLD_UNTIL_DRAIN.with(|hold| hold.send_replace(false));
         let _ = timeout(Duration::from_secs(2), async {
             while self.outbound.state().queued_bytes != 0 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -996,6 +998,10 @@ fn error_failure(code: control::ErrorCode) -> Failure {
 fn close_failure(frame: Option<&CloseFrame>) -> Failure {
     let code = frame.map_or(0, |frame| u16::from(frame.code));
     match code {
+        1001 => Failure {
+            reason: DisconnectReason::RelayShuttingDown,
+            retry: RetryMode::Retry,
+        },
         4401 => Failure {
             reason: DisconnectReason::Unauthorized,
             retry: RetryMode::Retry,
@@ -1260,6 +1266,11 @@ where
                 }
             }
             frame = outbound.next_frame() => {
+                #[cfg(feature = "testing")]
+                if device.kind.is_none() {
+                    let mut hold = crate::testing::HOLD_UNTIL_DRAIN.with(watch::Sender::subscribe);
+                    let _ = hold.wait_for(|held| !*held).await;
+                }
                 let frame_bytes = frame.len();
                 let sent = write_message(
                     sink,
@@ -1471,12 +1482,20 @@ mod tests {
         assert_eq!(failure.reason, DisconnectReason::Replaced);
         assert_eq!(failure.retry, RetryMode::Contested);
 
-        for code in [4401, 4400, 4408] {
+        for (code, reason) in [
+            (1001, DisconnectReason::RelayShuttingDown),
+            (4401, DisconnectReason::Unauthorized),
+            (4400, DisconnectReason::Protocol),
+            (4408, DisconnectReason::ReadyTimeout),
+            (1000, DisconnectReason::Network),
+        ] {
             let close = CloseFrame {
                 code: code.into(),
                 reason: "test".into(),
             };
-            assert_eq!(close_failure(Some(&close)).retry, RetryMode::Retry);
+            let failure = close_failure(Some(&close));
+            assert_eq!(failure.reason, reason, "close code {code}");
+            assert_eq!(failure.retry, RetryMode::Retry, "close code {code}");
         }
     }
 

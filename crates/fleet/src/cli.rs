@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use fleet_core::capabilities::SelectChoice;
 use fleet_core::limits::{LimitKey, LimitSetting};
 use fleet_core::model::{HarnessKind, InterruptionCause, OnRestart, PermissionMode};
 use fleet_core::plugins::SkillRef;
@@ -72,6 +73,11 @@ pub(crate) enum Command {
     Session {
         #[command(subcommand)]
         command: SessionCommand,
+    },
+    /// Run a Fleet operation from a live local session.
+    Run {
+        #[command(subcommand)]
+        command: RunCommand,
     },
     /// List and arrange the tabs (top-level agents) of a worktree.
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
@@ -499,7 +505,7 @@ pub(crate) enum PluginCommand {
         /// Plugin name.
         name: String,
     },
-    /// Show what a plugin provides: skills, commands, agents, MCP servers.
+    /// Show a plugin's skills, commands, agents, MCP servers and extension.
     Skills {
         /// Plugin name.
         plugin: String,
@@ -855,6 +861,22 @@ pub(crate) struct PluginToggles {
         conflicts_with_all = ["enable", "disable", "enable_mcp", "disable_mcp", "enable_skill", "disable_skill", "none"]
     )]
     pub(crate) only: Vec<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum RunCommand {
+    #[command(
+        about = "List permitted managed stdio servers for this Claude session as JSON. Starts no server."
+    )]
+    Mcp,
+    /// Call a read-only Fleet tool.
+    Tool {
+        /// Fleet tool name.
+        name: String,
+        /// JSON object, or `-` to read it from stdin.
+        #[arg(default_value = "{}")]
+        arguments: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1791,6 +1813,17 @@ impl From<StateArg> for SessionStateKind {
     }
 }
 
+fn parse_select(text: &str) -> Result<Box<SelectChoice>, &'static str> {
+    let (id, value) = text
+        .split_once('=')
+        .filter(|(id, value)| !id.is_empty() && !value.is_empty())
+        .ok_or("Use ID=VALUE.")?;
+    Ok(Box::new(SelectChoice {
+        id: id.into(),
+        value: value.into(),
+    }))
+}
+
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("target").required(true).args(["worktree", "cwd"])))]
 pub(crate) struct SessionNew {
@@ -1813,6 +1846,9 @@ pub(crate) struct SessionNew {
     /// model's own). `fleet harnesses` lists what each model accepts.
     #[arg(long, value_name = "LEVEL")]
     pub(crate) effort: Option<String>,
+    /// Set one extra select option that the ACP route offers.
+    #[arg(long, value_name = "ID=VALUE", value_parser = parse_select)]
+    pub(crate) select: Option<Box<SelectChoice>>,
     /// Codex inference speed (default: normal). Ultrafast requires account support.
     #[arg(long, value_enum)]
     pub(crate) speed: Option<SpeedArg>,
@@ -2441,6 +2477,13 @@ pub(crate) struct McpArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acp_select_cli_argument() {
+        let args = "fleet session new --harness acp --cwd . --select".split_whitespace();
+        assert!(Cli::try_parse_from(args.clone().chain(["other=tiny"])).is_ok());
+        assert!(Cli::try_parse_from(args.chain(["other"])).is_err());
+    }
 
     #[test]
     fn session_auth_flags_are_standalone_and_mutually_exclusive() {

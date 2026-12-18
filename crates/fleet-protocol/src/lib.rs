@@ -119,10 +119,11 @@ pub use response::{
     AttachOutcome, AttachResult, BlobChunk, CallerKind, CallerView, ClaudeSettingSources,
     DaemonCounters, DaemonStatus, DelegationRow, EARLIER_CHILD_TEXT_BYTES, EARLIER_CHILDREN_SHOWN,
     EarlierChild, GithubAuth, GithubStatus, HarnessAgentInfo, HarnessInfo, InterruptedOutcome,
-    LeftoverReason, LimitInfo, LimitOrigin, LimitsInfo, McpHttpInfo, OnRestartInfo, ProjectAdded,
-    RateLimit, Response, ResponseBody, ResumeOutcome, ResumeRefusal, SessionDetail, SessionOpened,
-    SessionUsage, SettingSourcesOrigin, SharedSessionsView, StagedAttachment, TurnUsage,
-    UsageResumeInfo, WorktreeBase, WorktreeEntry, WorktreeGroupEntry, leftover_recovery,
+    LeftoverReason, LimitInfo, LimitOrigin, LimitsInfo, McpHttpInfo, McpReadiness, OnRestartInfo,
+    ProjectAdded, RateLimit, Response, ResponseBody, ResumeOutcome, ResumeRefusal, SessionDetail,
+    SessionMcpServer, SessionMcpServers, SessionOpened, SessionUsage, SettingSourcesOrigin,
+    SharedSessionsView, StagedAttachment, TurnUsage, UsageResumeInfo, WorktreeBase, WorktreeEntry,
+    WorktreeGroupEntry, leftover_recovery,
 };
 pub use routing::{
     AccountProxy, AccountProxyResult, EndpointInfo, EndpointSource, EndpointTest, McpSecretSlotId,

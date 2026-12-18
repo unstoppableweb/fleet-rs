@@ -92,6 +92,90 @@ async fn an_open_that_the_caller_cancels_logs_one_cancelled_step() {
         .collect();
     assert_eq!(events.len(), 1, "one started New step is logged");
     assert_eq!(events[0]["fields"]["outcome"], "cancelled");
+
+    for (outer, cancel_ms) in [(2, 2500), (6, 4500)] {
+        let (conn, mut peer) = connect_prompt_peer(Connection::in_memory(STALL)).await;
+        let mut spec = SessionSpec::new(SessionId::new(), HarnessKind::Acp, std::env::temp_dir());
+        spec.select = Some(Box::new(SelectChoice {
+            id: "other".into(),
+            value: "tiny".into(),
+        }));
+        spec.reasoning_effort = Some("high".into());
+        let (sink, _events) = fleet_harness::sink::channel(8);
+        let slot = Slot::in_memory(Arc::clone(&conn));
+        let open = open_test_session(slot, spec, sink, tuning, None);
+        let deadline = Instant::now() + Duration::from_millis(cancel_ms);
+        let reply = async {
+            let new = peer.recv().await;
+            assert_eq!(new["method"], "session/new");
+            tokio::time::sleep(STALL).await;
+            peer.send(json!({"jsonrpc":"2.0", "id":new["id"], "result":{
+                "sessionId":"synthetic-session", "configOptions":[
+                    {"id":"other", "name":"Other", "type":"select", "category":"model",
+                     "currentValue":"large", "options":[{"value":"tiny", "name":"Tiny"}]},
+                    {"id":"effort", "name":"Effort", "type":"select", "category":"thought_level",
+                     "currentValue":"low", "options":[{"value":"high", "name":"High"}]}
+                ]
+            }}))
+            .await;
+            let request = peer.recv().await;
+            assert_eq!(request["method"], "session/set_config_option");
+            assert_eq!(request["params"]["configId"], "effort");
+            let Ok(line) = tokio::time::timeout_at(deadline, peer.input.next_line()).await else {
+                panic!("missing config cancel");
+            };
+            let cancel: Value = serde_json::from_str(&line.unwrap().unwrap()).unwrap();
+            assert_eq!(cancel["method"], "$/cancel_request");
+            assert_eq!(cancel["params"]["requestId"], request["id"]);
+        };
+        let bounded = tokio::time::timeout(STALL * outer, open);
+        let (result, ()) = Box::pin(async { tokio::join!(bounded, reply) }).await;
+        assert_eq!(result.is_err(), outer == 2);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn final_select_reply_is_applied_before_a_later_config_update() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let (gate, update) = std::sync::mpsc::sync_channel(0);
+    let mut agent = AcpAgentConfig::new("synthetic-agent", "unused");
+    agent.config_values_gate = Some(Arc::new(move |locked| gate.send(locked).unwrap()));
+    let conn = Connection::in_memory_with_config(STALL, agent);
+    let (conn, mut peer) = connect_prompt_peer(conn).await;
+    let up = conn.wait_ready().await.unwrap();
+    let slot = Slot::in_memory(Arc::clone(&conn));
+    let (launch, _) = launch_in_mode(up.cx.clone(), conn, false, PermissionMode::Ask);
+    let mut spec = SessionSpec::new(SessionId::new(), HarnessKind::Acp, std::env::temp_dir());
+    spec.select = serde_json::from_value(json!({"id":"other","value":"tiny"})).unwrap();
+    let (sink, _events) = fleet_harness::sink::channel(8);
+    let open = tokio::spawn(open_test_session(slot, spec, sink, launch.tuning, None));
+    let mut options = json!([
+        {"id":"model","name":"Model","type":"select","category":"model","currentValue":"fast","options":[{"value":"fast","name":"Fast"},{"value":"slow","name":"Slow"}]},
+        {"id":"effort","name":"Effort","type":"select","category":"thought_level","currentValue":"low","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]},
+        {"id":"other","name":"Other","type":"select","category":"model","currentValue":"large","options":[{"value":"large","name":"Large"},{"value":"tiny","name":"Tiny"}]}
+    ]);
+    let new = peer.recv().await;
+    assert_eq!(new["method"], "session/new");
+    let id = "synthetic-session";
+    let result = json!({"sessionId":id,"configOptions":options});
+    peer.send(json!({"jsonrpc":"2.0","id":new["id"],"result":result}))
+        .await;
+    let request = peer.recv().await;
+    assert_eq!(request["method"], "session/set_config_option");
+    assert_eq!(request["params"]["configId"], "other");
+    assert_eq!(request["params"]["value"], "tiny");
+    options[2]["currentValue"] = json!("tiny");
+    let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{"configOptions":options}});
+    options[0]["currentValue"] = json!("slow");
+    let notice = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":id,
+        "update":{"sessionUpdate":"config_option_update","configOptions":options}}});
+    let frames = format!("{reply}\n{notice}\n");
+    peer.output.write_all(frames.as_bytes()).await.unwrap();
+    assert!(update.recv_timeout(STALL).unwrap());
+    let session = open.await.unwrap().unwrap();
+    let options = session.shared.options.lock();
+    assert_eq!(current_of(&options.values, Named::Model), Some("slow"));
 }
 
 async fn test_slot(

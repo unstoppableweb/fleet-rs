@@ -83,14 +83,59 @@ impl Connector {
         )
     )]
     pub async fn connect(&self) -> Result<Client> {
-        let paths = &self.inner.paths;
-        let Some(discovery) = paths.read_discovery()? else {
-            return Err(ClientError::NotRunning(paths.socket.clone()));
-        };
-        let token = match paths.read_token() {
-            Ok(Some(token)) => Some(token),
-            Ok(None) if self.inner.options.session_credential.is_some() => None,
-            Ok(None) => return Err(ClientError::NotRunning(paths.socket.clone())),
+        #[cfg(windows)]
+        {
+            let deadline = tokio::time::Instant::now() + self.inner.options.handshake_timeout;
+            self.connect_until(deadline).await
+        }
+        #[cfg(not(windows))]
+        {
+            let paths = &self.inner.paths;
+            let Some(discovery) = paths.read_discovery()? else {
+                return Err(ClientError::NotRunning(paths.socket.clone()));
+            };
+            let token = self.resolve_token(paths.read_token())?;
+            #[cfg(unix)]
+            {
+                let stream = match UnixStream::connect(&discovery.socket).await {
+                    Ok(stream) => stream,
+                    Err(e) if is_absent(&e) => {
+                        return Err(ClientError::NotRunning(discovery.socket));
+                    }
+                    Err(e) => {
+                        return Err(ClientError::io(
+                            format!("connect {}", discovery.socket.display()),
+                            e,
+                        ));
+                    }
+                };
+                Client::start(
+                    stream,
+                    token.as_deref(),
+                    &self.inner.options,
+                    Some(self.clone()),
+                )
+                .await
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = token;
+                Err(ClientError::io(
+                    format!("connect {}", discovery.socket.display()),
+                    std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "daemon transport is not implemented on this platform",
+                    ),
+                ))
+            }
+        }
+    }
+
+    fn resolve_token(&self, read: Result<Option<Vec<u8>>>) -> Result<Option<Vec<u8>>> {
+        match read {
+            Ok(Some(token)) => Ok(Some(token)),
+            Ok(None) if self.inner.options.session_credential.is_some() => Ok(None),
+            Ok(None) => Err(ClientError::NotRunning(self.inner.paths.socket.clone())),
             Err(error)
                 if self.inner.options.session_credential.is_some()
                     && matches!(
@@ -99,60 +144,35 @@ impl Connector {
                             if source.kind() == std::io::ErrorKind::PermissionDenied
                     ) =>
             {
-                None
+                Ok(None)
             }
-            Err(error) => return Err(error),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn connect_until(&self, deadline: tokio::time::Instant) -> Result<Client> {
+        let paths = &self.inner.paths;
+        let Some(discovery) = paths.read_discovery_until(deadline).await? else {
+            return Err(ClientError::NotRunning(paths.socket.clone()));
         };
-        #[cfg(unix)]
-        {
-            let stream = match UnixStream::connect(&discovery.socket).await {
-                Ok(stream) => stream,
-                Err(e) if is_absent(&e) => {
-                    return Err(ClientError::NotRunning(discovery.socket));
-                }
-                Err(e) => {
-                    return Err(ClientError::io(
-                        format!("connect {}", discovery.socket.display()),
-                        e,
-                    ));
-                }
-            };
-            Client::start(
-                stream,
-                token.as_deref(),
-                &self.inner.options,
-                Some(self.clone()),
-            )
-            .await
+        if discovery.pid == 0 {
+            return Err(ClientError::ServerIdentity(
+                "invalid discovery daemon pid 0".into(),
+            ));
         }
-        #[cfg(windows)]
-        {
-            let (stream, server_pid, server_handle) = connect_named_pipe(
-                &discovery.socket,
-                self.inner.options.handshake_timeout,
-                Some(discovery.pid),
-            )
-            .await?;
-            Client::start(
-                stream,
-                token.as_deref(),
-                &self.inner.options,
-                Some(self.clone()),
-                Some((server_pid, server_handle)),
-            )
-            .await
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = token;
-            Err(ClientError::io(
-                format!("connect {}", discovery.socket.display()),
-                std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "daemon transport is not implemented on this platform",
-                ),
-            ))
-        }
+        let token = self.resolve_token(paths.read_token_until(deadline).await)?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let (stream, server_pid, server_handle) =
+            connect_named_pipe(&discovery.socket, remaining, Some(discovery.pid)).await?;
+        Client::start(
+            stream,
+            token.as_deref(),
+            &self.inner.options,
+            Some(self.clone()),
+            Some((server_pid, server_handle)),
+        )
+        .await
     }
 
     /// Connects, starting `fleetd` first when none is running. See
@@ -162,23 +182,50 @@ impl Connector {
     }
 }
 
-/// Validates that the discovery file specifies a local Windows named-pipe path.
+/// Validates that the discovery file specifies a local `fleetd` Windows named-pipe path.
 #[cfg(windows)]
 pub(crate) fn validate_local_pipe_path(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
-    const PFX: &[u8] = br"\\.\pipe\";
-    let invalid = |m| std::io::Error::new(std::io::ErrorKind::InvalidInput, m);
-    let u: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if u.contains(&0) {
+    const PIPE_PREFIX: &[u8] = br"\\.\pipe\";
+    const NAME_PREFIX: &[u8] = b"fleetd-";
+    const MIN_HEX_LEN: usize = 16;
+    const MAX_HEX_LEN: usize = 64;
+
+    let invalid = |msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
         return Err(invalid("named pipe path contains embedded NUL"));
     }
-    let ok = u.len() > PFX.len()
-        && u[..PFX.len()]
+    let Some((prefix, rest)) = wide.split_at_checked(PIPE_PREFIX.len()) else {
+        return Err(invalid(
+            r"expected local named pipe path under \\.\pipe\fleetd-<hex>",
+        ));
+    };
+    let prefix_ok = prefix
+        .iter()
+        .zip(PIPE_PREFIX)
+        .all(|(&a, &e)| u8::try_from(a).is_ok_and(|b| b.to_ascii_lowercase() == e));
+    if !prefix_ok {
+        return Err(invalid(
+            r"expected local named pipe path under \\.\pipe\fleetd-<hex>",
+        ));
+    }
+    let Some((name_prefix, suffix)) = rest.split_at_checked(NAME_PREFIX.len()) else {
+        return Err(invalid(
+            r"expected local named pipe path under \\.\pipe\fleetd-<hex>",
+        ));
+    };
+    let name_ok = name_prefix
+        .iter()
+        .zip(NAME_PREFIX)
+        .all(|(&a, &e)| u8::try_from(a).is_ok_and(|b| b == e));
+    let hex_ok = (MIN_HEX_LEN..=MAX_HEX_LEN).contains(&suffix.len())
+        && suffix
             .iter()
-            .zip(PFX)
-            .all(|(&a, &e)| u8::try_from(a).is_ok_and(|b| b.to_ascii_lowercase() == e));
-    ok.then_some(())
-        .ok_or_else(|| invalid(r"expected local named pipe path under \\.\pipe\"))
+            .all(|&c| u8::try_from(c).is_ok_and(|b| b.is_ascii_hexdigit()));
+    (name_ok && hex_ok)
+        .then_some(())
+        .ok_or_else(|| invalid(r"expected local named pipe path under \\.\pipe\fleetd-<hex>"))
 }
 
 #[cfg(windows)]
@@ -200,7 +247,12 @@ async fn connect_named_pipe(
     let io_err = |op, err| ClientError::io(format!("{op} {}", path.display()), err);
     let id_err =
         |e: std::io::Error| ClientError::ServerIdentity(format!("{}: {e}", path.display()));
-    validate_local_pipe_path(path).map_err(|e| io_err("connect", e))?;
+    if expected == Some(0) {
+        return Err(ClientError::ServerIdentity(
+            "invalid expected daemon pid 0".into(),
+        ));
+    }
+    validate_local_pipe_path(path).map_err(|e| ClientError::io("connect local named pipe", e))?;
     let (dl, mut delay) = (
         tokio::time::Instant::now() + timeout,
         Duration::from_millis(5),
@@ -550,6 +602,14 @@ impl Client {
 
     fn check_request(&self, body: &RequestBody) -> Result<()> {
         let method = body.method();
+        if matches!(body,
+            RequestBody::CreateSession(params)
+            | RequestBody::CreateSessionWithTurn(params)
+            | RequestBody::CreateSessionWithTurnAndSubscribe(params) if params.select.is_some())
+            && !self.manifest().has_feature(feature::SESSION_SELECT)
+        {
+            return Err(ClientError::SelectUnsupported);
+        }
         if matches!(body,
             RequestBody::CreateSession(params)
             | RequestBody::CreateSessionWithTurn(params)

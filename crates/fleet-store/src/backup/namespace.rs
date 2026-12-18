@@ -7,6 +7,8 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::ops::Deref;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 
@@ -439,12 +441,43 @@ struct Binding {
 }
 
 #[derive(Debug)]
+struct LockedDirectory(File);
+
+impl LockedDirectory {
+    fn acquire(file: File) -> rustix::io::Result<Self> {
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for LockedDirectory {
+    fn drop(&mut self) {
+        // The unlock is explicit, so it does not depend on other open descriptors.
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
+impl Deref for LockedDirectory {
+    type Target = File;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsFd for LockedDirectory {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct Namespace {
     pub(super) path: PathBuf,
     pub(super) root_path: PathBuf,
     parent_path: PathBuf,
     parent: File,
-    directory: File,
+    directory: LockedDirectory,
     root: File,
     root_name: OsString,
     dir_name: OsString,
@@ -511,11 +544,8 @@ impl Namespace {
             };
             private(&directory, true)
                 .map_err(|e| error(&path, "validate rootless namespace", e))?;
-            rustix::fs::flock(
-                &directory,
-                rustix::fs::FlockOperation::NonBlockingLockExclusive,
-            )
-            .map_err(|e| error(&path, "acquire rootless namespace ownership", e))?;
+            let directory = LockedDirectory::acquire(directory)
+                .map_err(|e| error(&path, "acquire rootless namespace ownership", e))?;
             verify_pins(
                 &parent,
                 &parent_path,
@@ -705,11 +735,8 @@ impl Namespace {
         };
         private(&directory, true).map_err(|e| error(&path, "validate namespace", e))?;
         // A replaced shared-parent OpenLock cannot split private ownership.
-        rustix::fs::flock(
-            &directory,
-            rustix::fs::FlockOperation::NonBlockingLockExclusive,
-        )
-        .map_err(|e| error(&path, "acquire exclusive namespace ownership", e))?;
+        let directory = LockedDirectory::acquire(directory)
+            .map_err(|e| error(&path, "acquire exclusive namespace ownership", e))?;
         if bootstrap {
             hook(Boundary::NamespaceCreated, &path)?;
         }
@@ -1446,6 +1473,27 @@ mod tests {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch("CREATE TABLE sentinel(value); INSERT INTO sentinel VALUES('preserved'); PRAGMA user_version=1;").unwrap();
         (directory, path, conn)
+    }
+
+    #[test]
+    fn dropping_namespace_unlocks_with_a_duplicate_descriptor_open() {
+        let (_dir, path, conn) = database();
+        let live = LiveFiles::capture(&path, Some(&conn)).unwrap();
+        let held = Namespace::open(&path, true, &live).unwrap().unwrap();
+        let duplicate = held.directory.try_clone().unwrap();
+        assert!(matches!(
+            Namespace::open(&path, true, &live),
+            Err(StoreError::Backup {
+                operation: "acquire exclusive namespace ownership",
+                reason,
+                ..
+            }) if reason == rustix::io::Errno::WOULDBLOCK.to_string()
+        ));
+
+        drop(held);
+        let reopened = Namespace::open(&path, true, &live);
+        assert!(matches!(&reopened, Ok(Some(_))), "{reopened:?}");
+        drop(duplicate);
     }
 
     fn private_file(path: &Path, bytes: &[u8]) {

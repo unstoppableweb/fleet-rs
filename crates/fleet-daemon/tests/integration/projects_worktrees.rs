@@ -788,6 +788,7 @@ async fn creation_attribution_uses_daemon_verified_session_caller() -> TestResul
             &RequestCtx::internal(),
             CreateSession {
                 labels: fleet_core::session_labels::SessionLabels::default(),
+                select: None,
                 mcp_servers: None,
                 harness: HarnessRef::new(HarnessKind::Fake),
                 worktree: Some(worktree.id),

@@ -75,6 +75,7 @@ pub(crate) const EXPIRED_WAIT_REFUSAL: &str = "the wait expired; start a new del
 #[cfg(test)]
 mod implement_restart_tests;
 mod index;
+pub(crate) use index::Generation as ActorLife;
 mod interrupted;
 mod lifecycle;
 mod open;
@@ -728,11 +729,44 @@ impl SessionManager {
         }
     }
 
-    /// Whether the running agent of `id` got the fleet tools at its open;
+    /// Whether the running agent of `id` can send focused responses;
     /// `None` when it has no running agent.
     #[must_use]
     pub fn fleet_tools(&self, id: SessionId) -> Option<bool> {
         self.env.index.live(id).map(|live| live.fleet_tools)
+    }
+
+    pub(crate) fn tool_caller(&self, caller: &Caller, generation: Option<u64>) -> Option<Session> {
+        self.with_tool_caller(caller, generation, Session::clone)
+    }
+
+    // The callback runs under the live index, session row, and credential guards.
+    pub(crate) fn with_tool_caller<T>(
+        &self,
+        caller: &Caller,
+        generation: Option<u64>,
+        use_caller: impl FnOnce(&Session) -> T,
+    ) -> Option<T> {
+        let id = *caller.session()?;
+        let generation = generation?;
+        let credentials = &self.env.deps.credentials;
+        self.env.index.with_live(id, |live| {
+            if !live.tool_grant || live.credential_generation != Some(generation) {
+                return None;
+            }
+            live.with_shown_row(|session| {
+                if !session.state.is_live() {
+                    return None;
+                }
+                credentials.with_run_tool_authority(caller, generation, || use_caller(session))
+            })
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_tool_generation(&self, id: SessionId) -> Option<u64> {
+        let live = self.env.index.live(id)?;
+        live.credential_generation
     }
 
     /// Writes the agent's focused response `text` into `id`'s transcript, in
@@ -830,7 +864,7 @@ impl SessionManager {
                 },
             )
             .await
-            .map(|(turn, _)| turn);
+            .map(|(turn, ..)| turn);
         (sent, delivery.may_run())
     }
 
@@ -866,6 +900,7 @@ impl SessionManager {
     ) -> ServiceResult<TurnId> {
         self.send_turn_with_dispatch_fence(ctx, id, input, provenance, guard, None, false)
             .await
+            .map(|(turn, _)| turn)
     }
 
     #[expect(clippy::too_many_arguments, reason = "guard, fence and explicit flag")]
@@ -878,7 +913,7 @@ impl SessionManager {
         guard: Option<crate::reach::SendGuard>,
         dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
         explicit: bool,
-    ) -> ServiceResult<TurnId> {
+    ) -> ServiceResult<(TurnId, ActorLife)> {
         let origin = OpenOrigin::from_turn(&ctx.caller, &provenance);
         self.env
             .send_turn_inner(
@@ -896,7 +931,7 @@ impl SessionManager {
                 },
             )
             .await
-            .map(|(turn, _)| turn)
+            .map(|(turn, _, life)| (turn, life))
     }
 
     pub(crate) async fn send_queued_mail(
@@ -907,7 +942,7 @@ impl SessionManager {
         provenance: Provenance,
         guard: crate::reach::SendGuard,
         mail: crate::broker::MailClaimHandle,
-    ) -> ServiceResult<TurnId> {
+    ) -> ServiceResult<(TurnId, ActorLife)> {
         let origin = OpenOrigin::from_turn(&ctx.caller, &provenance);
         self.env
             .send_turn_inner(
@@ -923,7 +958,7 @@ impl SessionManager {
                 },
             )
             .await
-            .map(|(turn, _)| turn)
+            .map(|(turn, _, life)| (turn, life))
     }
 
     pub async fn send_turn_with_options(
@@ -970,6 +1005,7 @@ impl SessionManager {
                 },
             )
             .await
+            .map(|(turn, held, _)| (turn, held))
     }
 
     pub(crate) async fn send_person_continuation(
@@ -997,7 +1033,7 @@ impl SessionManager {
                 },
             )
             .await
-            .map(|(turn, _)| turn)
+            .map(|(turn, ..)| turn)
     }
 
     /// A scheduled send firing: [`SessionManager::send_turn_with_options`]
@@ -1074,7 +1110,7 @@ impl SessionManager {
                 },
             )
             .await
-            .map(|(turn, _)| turn)
+            .map(|(turn, ..)| turn)
     }
 
     /// Pauses a session's next turn start right before its last checks (the
@@ -1089,6 +1125,11 @@ impl SessionManager {
     #[cfg(feature = "test-support")]
     pub fn verdicts_pause(&self) -> &env::TestPause {
         &self.env.verdicts_pause
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn force_reopen(&self, enabled: bool) {
+        self.env.force_reopen.store(enabled, Ordering::SeqCst);
     }
 
     /// Fails the next handoff context build (the apply then fails).
@@ -2106,8 +2147,30 @@ impl SessionManager {
         self.env.open_snapshot(id, tail, include_commands).await
     }
 
-    pub(crate) fn mail_actor(&self, id: SessionId) -> Option<MailActor> {
+    pub(crate) fn mail_actor(&self, id: SessionId) -> Option<ActorLife> {
         Some(self.env.index.live(id)?.generation.clone())
+    }
+
+    pub(crate) async fn mail_actor_ended(&self, id: SessionId, actor: &ActorLife) {
+        loop {
+            let changed = actor.0.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.mail_actor(id).as_ref() != Some(actor) {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    pub(crate) fn mail_timer_ready(&self, id: SessionId, actor: &ActorLife) -> bool {
+        self.env.index.live(id).is_some_and(|live| {
+            if &live.generation != actor || !live.idle_without_input() {
+                return false;
+            }
+            let row = live.row.lock();
+            !row.hidden && row.state == SessionState::Idle && live.phase() == index::Phase::Idle
+        })
     }
 
     pub(crate) fn idle_mail_actor(&self, id: SessionId, allow_pending: bool) -> Option<MailActor> {

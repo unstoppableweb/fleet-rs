@@ -3716,6 +3716,10 @@ impl Actor {
                 }
                 other => other,
             })?;
+        #[cfg(feature = "test-support")]
+        if self.env.force_reopen.swap(false, Ordering::SeqCst) {
+            return Err(CallError::Reopen.into());
+        }
         #[cfg(test)]
         if self.env.reopen_first_turn.take(self.id) {
             return Err(StartFailed {

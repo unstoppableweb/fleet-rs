@@ -659,6 +659,7 @@ async fn open_session_inner(
     // A credential for this open only: revoked with the admission (open
     // failure, park, stop, failure, shutdown), like the tool-route bearer.
     let (credential, credential_guard) = env.deps.credentials.issue(session.id);
+    let credential_generation = credential_guard.generation;
     admitted.attach(credential_guard);
     // Every harness but Claude may share one process between sessions.
     let process_bindings = ProcessBindings::new(
@@ -712,6 +713,7 @@ async fn open_session_inner(
         open_authority: None,
         resume_mode: resume_mode.clone(),
         reasoning_effort: session.reasoning_effort.clone().or(explicit.effort),
+        select: if is_new { session.select.clone() } else { None },
         startup_effort_check: match &first_turn {
             Some(first) if first.confirm_startup_effort => StartupEffortCheck::FirstPrompt(first.turn),
             None if guarded_new && session.parent.is_none() && session.reasoning_effort.is_some() => {
@@ -1355,6 +1357,8 @@ async fn open_session_inner(
     );
     live.writer_life = actor_owner.and_then(|owner| Some((owner.incarnation, owner.life?)));
     live.fleet_tools = fleet_tools;
+    live.tool_grant = tools_given;
+    live.credential_generation = Some(credential_generation);
     // Cwd-only sessions protect their checkout without changing their row.
     live.worktree = admitted.worktree_id();
     // Until the commit, reads show the stored row (the old harness).
@@ -1832,6 +1836,7 @@ mod origin_tests {
                     &RequestCtx::internal(),
                     CreateSession {
                         labels: fleet_core::session_labels::SessionLabels::default(),
+                        select: None,
                         harness: HarnessRef::new(HarnessKind::Fake),
                         cwd: Some(home.path().to_path_buf()),
                         worktree: None,

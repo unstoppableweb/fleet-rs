@@ -592,6 +592,8 @@ pub(crate) struct SessionView {
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub select: Option<Box<fleet_core::capabilities::SelectChoice>>,
     pub speed: fleet_core::SessionSpeed,
     pub permission_mode: String,
     /// Selected endpoint profile id, or null for the harness's native sign-in.
@@ -827,6 +829,7 @@ impl From<Session> for SessionView {
             harness: harness_label(&s.harness),
             model: s.model.map(|m| m.to_string()),
             reasoning_effort: s.reasoning_effort.map(|e| e.to_string()),
+            select: s.select,
             speed: s.speed,
             permission_mode: serde_json::to_value(s.permission_mode)
                 .ok()
@@ -1017,7 +1020,8 @@ pub(crate) fn message_text(content: &[ContentBlock]) -> String {
                 attachment: Some(meta),
             } => {
                 use std::fmt::Write as _;
-                let path = uri.strip_prefix("file://").unwrap_or(uri);
+                let path = fleet_core::file_uri::strip_literal_uri(uri);
+                let path = path.as_deref().unwrap_or(uri);
                 let _ = write!(
                     out,
                     "[attachment {} ({}, {}) {path}]",

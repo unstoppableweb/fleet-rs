@@ -33,6 +33,12 @@ pub const SHARE_READ: u32 = 0x0001;
 pub const SHARE_WRITE: u32 = 0x0002;
 pub const SHARE_NO_DELETE: u32 = SHARE_READ | SHARE_WRITE;
 pub const SHARE_ALL: u32 = 0x0007;
+pub const DRIVE_REMOVABLE: u32 = 2;
+pub const DRIVE_FIXED: u32 = 3;
+pub const DRIVE_REMOTE: u32 = 4;
+pub const DRIVE_RAMDISK: u32 = 6;
+pub const FILE_DEVICE_DISK: u32 = 0x0000_0007;
+pub const FILE_REMOTE_DEVICE: u32 = 0x0000_0010;
 const FILE_OPEN: u32 = 1;
 const FILE_CREATE: u32 = 2;
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
@@ -93,6 +99,11 @@ struct FileRenameInfoHead {
     file_name_length: u32,
     file_name: [u16; 1],
 }
+#[repr(C)]
+struct FileFsDeviceInfo {
+    device_type: u32,
+    characteristics: u32,
+}
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -106,6 +117,7 @@ unsafe extern "system" {
         f: u32,
         t: H,
     ) -> H;
+    fn GetDriveTypeW(root: *const u16) -> u32;
     fn GetFileInformationByHandle(f: H, i: *mut [u32; 13]) -> i32;
     fn GetFileInformationByHandleEx(f: H, class: i32, buf: H, len: u32) -> i32;
     fn GetFinalPathNameByHandleW(f: H, s: *mut u16, cap: u32, flags: u32) -> u32;
@@ -130,6 +142,7 @@ unsafe extern "system" {
         ea: H,
         el: u32,
     ) -> i32;
+    fn NtQueryVolumeInformationFile(h: H, io: *mut Iosb, info: H, len: u32, cls: u32) -> i32;
     fn NtSetInformationFile(h: H, io: *mut Iosb, info: H, len: u32, cls: u32) -> i32;
     fn RtlNtStatusToDosError(status: i32) -> u32;
 }
@@ -142,6 +155,55 @@ unsafe extern "system" {
 
 fn err_k(kind: ErrorKind, msg: &'static str) -> io::Error {
     io::Error::new(kind, msg)
+}
+
+/// Returns whether a Win32 `GetDriveTypeW` value identifies a local disk drive.
+#[must_use]
+pub const fn is_local_drive_type(drive_type: u32) -> bool {
+    matches!(drive_type, DRIVE_REMOVABLE | DRIVE_FIXED | DRIVE_RAMDISK)
+}
+
+/// Returns whether `FileFsDeviceInformation` fields describe a local disk device.
+#[must_use]
+pub const fn is_local_disk_device_info(device_type: u32, characteristics: u32) -> bool {
+    device_type == FILE_DEVICE_DISK && (characteristics & FILE_REMOTE_DEVICE) == 0
+}
+
+/// Checks `drive` via `GetDriveTypeW` and rejects non-local drive letters before open.
+pub fn ensure_local_drive_letter(drive: u8) -> io::Result<()> {
+    if !drive.is_ascii_alphabetic() {
+        return Err(err_k(ErrorKind::InvalidInput, "invalid drive letter"));
+    }
+    let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: `root` is a NUL-terminated UTF-16 drive root path.
+    let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+    if is_local_drive_type(kind) {
+        Ok(())
+    } else {
+        Err(err_k(ErrorKind::PermissionDenied, "non-local drive"))
+    }
+}
+
+/// Queries `FileFsDeviceInformation` on `file` and rejects remote or non-disk volumes.
+pub fn ensure_handle_on_local_disk(file: &File) -> io::Result<()> {
+    let mut iosb: Iosb = [0; 2];
+    let mut info = FileFsDeviceInfo {
+        device_type: 0,
+        characteristics: 0,
+    };
+    let len = u32::try_from(size_of::<FileFsDeviceInfo>()).unwrap_or(0);
+    let h = file.as_raw_handle();
+    // SAFETY: `file` owns a valid handle and `info` matches `FILE_FS_DEVICE_INFORMATION`.
+    let st =
+        unsafe { NtQueryVolumeInformationFile(h, &raw mut iosb, (&raw mut info).cast(), len, 4) };
+    if st < 0 {
+        return Err(ntstatus_to_io_error(st));
+    }
+    if is_local_disk_device_info(info.device_type, info.characteristics) {
+        Ok(())
+    } else {
+        Err(err_k(ErrorKind::PermissionDenied, "non-local volume"))
+    }
 }
 
 /// Handle-level identity backed by 128-bit `FileIdInfo` and `BY_HANDLE_FILE_INFORMATION`.
@@ -263,12 +325,67 @@ fn validate_opened_identity(id: FileIdentity, kind: ChildKind) -> io::Result<Sta
     }
 }
 
-/// Deletes a newly created handle after failure, preserving `err.kind()` and surfacing cleanup errors.
+/// Error payload holding a primary `io::Error` and an optional secondary `io::Error`.
+#[derive(Debug)]
+pub struct ChainedError {
+    message: String,
+    primary: io::Error,
+    cleanup: Option<io::Error>,
+}
+
+impl ChainedError {
+    /// Wraps `primary` and an optional `cleanup` error in an `io::Error` with `kind` and `message`.
+    #[must_use]
+    pub fn into_io_error(
+        kind: ErrorKind,
+        message: String,
+        primary: io::Error,
+        cleanup: Option<io::Error>,
+    ) -> io::Error {
+        io::Error::new(
+            kind,
+            Self {
+                message,
+                primary,
+                cleanup,
+            },
+        )
+    }
+
+    /// Returns the primary `io::Error`.
+    #[must_use]
+    pub const fn primary(&self) -> &io::Error {
+        &self.primary
+    }
+
+    /// Returns the secondary or cleanup `io::Error`, if present.
+    #[must_use]
+    pub const fn cleanup(&self) -> Option<&io::Error> {
+        self.cleanup.as_ref()
+    }
+}
+
+impl std::fmt::Display for ChainedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ChainedError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.primary)
+    }
+}
+
+/// Deletes an open handle after an error, retaining `err` and any cleanup error.
 #[must_use]
-pub fn rollback_created_handle(file: &File, err: io::Error) -> io::Error {
+pub fn delete_handle_on_error(file: &File, err: io::Error) -> io::Error {
     match delete_handle(file) {
         Ok(()) => err,
-        Err(e) => io::Error::new(err.kind(), format!("{err} (rollback delete failed: {e})")),
+        Err(e) => {
+            let msg = format!("{err} (rollback delete failed: {e})");
+            ChainedError::into_io_error(err.kind(), msg, err, Some(e))
+        }
     }
 }
 
@@ -279,6 +396,7 @@ unsafe fn open_rel_raw_checked(
     name: Option<&OsStr>,
     (access, share, disp, kind, obj_attrs): (u32, u32, ChildDisposition, ChildKind, u32),
     sd: *mut c_void,
+    sync: bool,
     validate: impl FnOnce(&File) -> io::Result<()>,
 ) -> io::Result<File> {
     if (share & !SHARE_ALL) != 0 || (disp == ChildDisposition::CreateNew && kind == ChildKind::Any)
@@ -314,7 +432,7 @@ unsafe fn open_rel_raw_checked(
     };
     let (mut iosb, mut h, n0): (Iosb, H, H) = ([0; 2], null_mut(), null_mut());
     let acc = access | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-    let opt = (kind as u32) | 0x0020_0020; // FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT
+    let opt = (kind as u32) | 0x0020_0000 | if sync { 0x20 } else { 0 }; // FILE_OPEN_REPARSE_POINT [| FILE_SYNCHRONOUS_IO_NONALERT]
     let is_dir = kind == ChildKind::Directory;
     let a = if is_dir { 0x10 } else { 0x80 };
     let (hp, oap, ip, dp) = (&raw mut h, &raw mut oa, &raw mut iosb, disp as u32);
@@ -330,7 +448,7 @@ unsafe fn open_rel_raw_checked(
     let file = unsafe { File::from_raw_handle(h) };
     match validate(&file) {
         Ok(()) => Ok(file),
-        Err(err) if iosb[1] == FILE_CREATED => Err(rollback_created_handle(&file, err)),
+        Err(err) if iosb[1] == FILE_CREATED => Err(delete_handle_on_error(&file, err)),
         Err(err) => Err(err),
     }
 }
@@ -343,7 +461,7 @@ unsafe fn open_rel_raw(
 ) -> io::Result<File> {
     let check = |f: &File| file_identity(f).and_then(|id| validate_opened_identity(id, spec.3));
     // SAFETY: Caller guarantees `sd` is null or points to a valid security descriptor.
-    unsafe { open_rel_raw_checked(dir, name, spec, sd, |f| check(f).map(|_| ())) }
+    unsafe { open_rel_raw_checked(dir, name, spec, sd, true, |f| check(f).map(|_| ())) }
 }
 
 unsafe fn open_child_raw(
@@ -405,6 +523,42 @@ pub fn open_child_no_follow(
 ) -> io::Result<File> {
     // SAFETY: Null security descriptor is always valid for `open_child_no_follow_sd`.
     unsafe { open_child_no_follow_sd(dir, name, access, share, disp, kind, null_mut()) }
+}
+
+/// Opens or creates a child without following reparse points or post-open identity checks.
+pub fn open_child_no_follow_raw(
+    dir: &File,
+    name: &OsStr,
+    (a, s, d, k): (u32, u32, ChildDisposition, ChildKind),
+) -> io::Result<File> {
+    let sp = (a, s, d, k, OBJ_CASE_INSENSITIVE);
+    // SAFETY: Null security descriptor is valid for `open_rel_raw_checked`.
+    unsafe { open_rel_raw_checked(dir, Some(name), sp, null_mut(), true, |_| Ok(())) }
+}
+
+/// Opens or creates a child for overlapped I/O without following reparse points or identity checks.
+///
+/// # Safety
+/// `sd` must be null or point to a valid Win32 `SECURITY_DESCRIPTOR` alive for the call.
+pub unsafe fn open_child_no_follow_sd_async(
+    dir: &File,
+    name: &OsStr,
+    (a, s, d, k): (u32, u32, ChildDisposition, ChildKind),
+    sd: *mut c_void,
+) -> io::Result<File> {
+    let sp = (a, s, d, k, OBJ_CASE_INSENSITIVE);
+    // SAFETY: Caller guarantees `sd` is null or points to a valid security descriptor.
+    unsafe { open_rel_raw_checked(dir, Some(name), sp, sd, false, |_| Ok(())) }
+}
+
+/// Opens a child for metadata and security queries without following reparse points.
+pub fn open_child_metadata_allow_reparse(dir: &File, name: &OsStr) -> io::Result<File> {
+    let a = FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+    open_child_no_follow_raw(
+        dir,
+        name,
+        (a, SHARE_ALL, ChildDisposition::OpenExisting, ChildKind::Any),
+    )
 }
 
 fn is_sep(u: u16) -> bool {
@@ -628,6 +782,25 @@ pub fn walk_existing_prefix_pinned_no_follow(
 /// Like [`walk_existing_prefix_pinned_no_follow`], calling `on_retry` on sharing retries.
 pub fn walk_existing_prefix_pinned_no_follow_with(
     path: &Path,
+    on_retry: impl FnMut(usize),
+) -> io::Result<(Vec<File>, Vec<OsString>)> {
+    walk_existing_prefix_pinned_inner(path, true, on_retry)
+}
+
+/// Like [`walk_existing_prefix_pinned_no_follow`], with one attempt per component.
+///
+/// # Errors
+/// Fails on root-only/relative/device paths, any reparse point (`PermissionDenied`),
+/// non-directory ancestors (`NotADirectory`), sharing violations, or OS errors.
+pub fn walk_existing_prefix_pinned_no_follow_no_retry(
+    path: &Path,
+) -> io::Result<(Vec<File>, Vec<OsString>)> {
+    walk_existing_prefix_pinned_inner(path, false, |_| {})
+}
+
+fn walk_existing_prefix_pinned_inner(
+    path: &Path,
+    retry: bool,
     mut on_retry: impl FnMut(usize),
 ) -> io::Result<(Vec<File>, Vec<OsString>)> {
     let (root_w, mut parts) = parse_walk_path(path)?;
@@ -644,11 +817,14 @@ pub fn walk_existing_prefix_pinned_no_follow_with(
     for i in 0..parent_count {
         let spec = (mid, SHARE_NO_DELETE, oe, dk, OBJ_CASE_INSENSITIVE);
         let cur = pinned.last().ok_or_else(|| io::Error::other("no root"))?;
-        match retry_sharing_with(
-            // SAFETY: Null security descriptor is always valid for `open_child_raw`.
-            || unsafe { open_child_raw(cur, &parts[i], spec, null_mut()) },
-            &mut on_retry,
-        ) {
+        // SAFETY: Null security descriptor is always valid for `open_child_raw`.
+        let open = || unsafe { open_child_raw(cur, &parts[i], spec, null_mut()) };
+        let res = if retry {
+            retry_sharing_with(open, &mut on_retry)
+        } else {
+            open()
+        };
+        match res {
             Ok(next) => pinned.push(next),
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 let tail = parts.split_off(i);
@@ -1202,7 +1378,7 @@ pub fn home_pipe_server_pid(home: &Path) -> Option<u32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs::OpenOptions;
     use std::io::{Read as _, Seek as _, SeekFrom};
     use std::os::windows::fs::OpenOptionsExt as _;
@@ -1234,7 +1410,7 @@ mod tests {
         fn SetKernelObjectSecurity(h: H, info: u32, sd: H) -> i32;
     }
 
-    fn create_ntfs_junction(junction: &Path, target: &Path) -> io::Result<()> {
+    pub(crate) fn create_ntfs_junction(junction: &Path, target: &Path) -> io::Result<()> {
         std::fs::create_dir(junction)?;
         let print = strip_verbatim(&target.canonicalize()?.to_string_lossy());
         let sub = format!(r"\??\{print}");
@@ -2004,7 +2180,16 @@ mod tests {
         let nad = |e: io::Error| assert_eq!(e.kind(), ErrorKind::NotADirectory);
         let try_raw = |nm: &str, acc: u32, d: ChildDisposition| {
             // SAFETY: Null security descriptor is valid for `open_rel_raw_checked`.
-            unsafe { open_rel_raw_checked(&rh, Some(os(nm)), (acc, s, d, fk, 0), null_mut(), fail) }
+            unsafe {
+                open_rel_raw_checked(
+                    &rh,
+                    Some(os(nm)),
+                    (acc, s, d, fk, 0),
+                    null_mut(),
+                    true,
+                    fail,
+                )
+            }
         };
         nad(try_raw("rb.txt", r | DELETE, cr).unwrap_err());
         assert!(!root.path().join("rb.txt").exists());
@@ -2013,9 +2198,19 @@ mod tests {
         nad(try_raw("keep.txt", r | DELETE, oe).unwrap_err());
         assert_eq!(std::fs::read(&kp).unwrap(), b"stay");
         let rok = open_file_walk_no_follow(&kp, r, s).unwrap();
-        let rbe = rollback_created_handle(&rok, err_k(ErrorKind::PermissionDenied, "verify"));
+        let rbe = delete_handle_on_error(&rok, io::Error::from_raw_os_error(112));
         assert!(rbe.to_string().contains("rollback delete failed"));
-        assert_eq!(rbe.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(rbe.kind(), io::Error::from_raw_os_error(112).kind());
+        let src_os = std::error::Error::source(&rbe)
+            .and_then(|e| e.downcast_ref::<io::Error>())
+            .and_then(io::Error::raw_os_error);
+        let chained = rbe
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<ChainedError>())
+            .unwrap();
+        assert_eq!(src_os, Some(112));
+        assert_eq!(chained.primary().raw_os_error(), Some(112));
+        assert_eq!(chained.cleanup().and_then(io::Error::raw_os_error), Some(5));
         drop(rok);
         let vw: Vec<u16> = os(&format!(r"\\?\{}\trail.", root.path().display()))
             .encode_wide()
@@ -2058,5 +2253,45 @@ mod tests {
             assert_eq!(strip_prefix_ci(Path::new(p), Path::new(rt)), None);
             assert!(!path_starts_with_ci(Path::new(p), Path::new(rt)));
         }
+    }
+
+    #[test]
+    fn local_drive_and_volume_device_checks() {
+        for (drive_type, expected) in [
+            (0, false),
+            (1, false),
+            (DRIVE_REMOVABLE, true),
+            (DRIVE_FIXED, true),
+            (DRIVE_REMOTE, false),
+            (5, false),
+            (DRIVE_RAMDISK, true),
+        ] {
+            assert_eq!(is_local_drive_type(drive_type), expected, "{drive_type}");
+        }
+        assert!(is_local_disk_device_info(FILE_DEVICE_DISK, 0));
+        assert!(!is_local_disk_device_info(
+            FILE_DEVICE_DISK,
+            FILE_REMOTE_DEVICE
+        ));
+        assert!(!is_local_disk_device_info(0x14, 0));
+        assert!(!is_local_disk_device_info(0x14, FILE_REMOTE_DEVICE));
+
+        let root = tempfile::tempdir().unwrap();
+        let file_path = root.path().join("local.txt");
+        std::fs::write(&file_path, b"ok").unwrap();
+        let drive = match std::path::absolute(&file_path).unwrap().components().next() {
+            Some(std::path::Component::Prefix(p)) => match p.kind() {
+                std::path::Prefix::Disk(d) | std::path::Prefix::VerbatimDisk(d) => d,
+                other => panic!("unexpected prefix: {other:?}"),
+            },
+            other => panic!("unexpected component: {other:?}"),
+        };
+        ensure_local_drive_letter(drive).unwrap();
+        assert_eq!(
+            ensure_local_drive_letter(b'1').unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        let f = File::open(&file_path).unwrap();
+        ensure_handle_on_local_disk(&f).unwrap();
     }
 }

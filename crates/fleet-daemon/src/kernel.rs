@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use fleet_core::capabilities::SelectOptionInfo;
 use fleet_core::event::TurnInput;
@@ -174,6 +174,8 @@ struct Seams {
     github: Option<Github>,
     clock: Arc<dyn crate::scheduled::Clock>,
     previous_children_gone: Option<bool>,
+    #[cfg(windows)]
+    vault_sweep_lock: Option<crate::server::VaultSweepGuard>,
     #[cfg(feature = "test-support")]
     worktree_wait_observer: Option<Arc<tokio::sync::Notify>>,
 }
@@ -499,7 +501,142 @@ fn bound_harness_selects(harnesses: &mut [HarnessInfo]) {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct McpListGuard {
+    #[cfg(unix)]
+    peer: Option<crate::server::ListPeer>,
+    deadline: tokio::time::Instant,
+    cancel: CancellationToken,
+    shutdown: CancellationToken,
+    epochs: Option<(u64, u64)>,
+}
+
+impl McpListGuard {
+    fn refused() -> ServiceError {
+        ServiceError::new(
+            fleet_protocol::ErrorCode::Unauthorized,
+            "this session cannot list managed MCP servers",
+        )
+    }
+
+    fn check_time(&self) -> ServiceResult<()> {
+        if tokio::time::Instant::now() >= self.deadline {
+            return Err(ServiceError::new(
+                fleet_protocol::ErrorCode::Timeout,
+                "managed MCP list deadline exceeded",
+            ));
+        }
+        if self.cancel.is_cancelled() || self.shutdown.is_cancelled() {
+            return Err(ServiceError::unavailable("managed MCP list cancelled"));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn stopped(&self) -> ServiceError {
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => ServiceError::unavailable("managed MCP list cancelled"),
+            () = self.shutdown.cancelled() => ServiceError::unavailable("daemon is shutting down"),
+            () = tokio::time::sleep_until(self.deadline) => ServiceError::new(fleet_protocol::ErrorCode::Timeout, "managed MCP list deadline exceeded"),
+        }
+    }
+
+    pub(crate) fn release<T>(
+        &self,
+        sessions: &SessionManager,
+        caller: &Caller,
+        generation: Option<u64>,
+        write: impl FnOnce() -> T,
+    ) -> ServiceResult<T> {
+        let (authority, selection) = self.epochs.ok_or_else(Self::refused)?;
+        sessions
+            .with_mcp_caller(caller, generation, authority, |current, _| {
+                #[cfg(unix)]
+                if !self.peer.is_some_and(|peer| peer.matches(caller)) {
+                    return Err(Self::refused());
+                }
+                self.check_time()?;
+                if selection != current {
+                    return Err(Self::refused());
+                }
+                Ok(write())
+            })
+            .ok_or_else(Self::refused)?
+    }
+}
+
 impl Kernel {
+    pub(crate) fn mcp_list_guard(
+        &self,
+        ctx: &RequestCtx,
+        body: &RequestBody,
+    ) -> Option<McpListGuard> {
+        matches!(body, RequestBody::ListSessionMcpServers).then(|| McpListGuard {
+            #[cfg(unix)]
+            peer: ctx.list_peer,
+            deadline: tokio::time::Instant::now()
+                + Duration::from_millis(ctx.meta.deadline_ms.unwrap_or(5000).min(5000)),
+            cancel: ctx.cancel.clone(),
+            shutdown: self.deps.shutdown.clone(),
+            epochs: None,
+        })
+    }
+
+    async fn list_session_mcp_servers(
+        &self,
+        ctx: &RequestCtx,
+        guard: &mut McpListGuard,
+    ) -> ServiceResult<ResponseBody> {
+        use fleet_core::model::PermissionMode;
+
+        guard.check_time()?;
+        let caller = &ctx.caller;
+        let id = *caller.session().ok_or_else(McpListGuard::refused)?;
+        let generation = ctx.tool_credential_generation;
+        let read = async {
+            let epoch = self
+                .reach
+                .settled_check(|| async {
+                    let authority = self.reach.authority(caller).await;
+                    if authority.tree != [id] || authority.floor != Some(PermissionMode::FullAccess)
+                    {
+                        return Err(McpListGuard::refused());
+                    }
+                    Ok(())
+                })
+                .await?;
+            let lock = self.deps.plugins.selection_lock();
+            let held = lock.lock().await;
+            #[cfg(unix)]
+            if !guard.peer.is_some_and(|peer| peer.matches(caller)) {
+                return Err(McpListGuard::refused());
+            }
+            guard.check_time()?;
+            let (selection, opened) = self
+                .sessions
+                .with_mcp_caller(caller, generation, epoch, |selection, opened| {
+                    (selection, opened.to_vec())
+                })
+                .ok_or_else(McpListGuard::refused)?;
+            drop(held);
+            let servers = self
+                .deps
+                .mcp_servers
+                .permitted_metadata(id, opened, Arc::clone(&self.deps.config))
+                .await?;
+            Ok::<_, ServiceError>((epoch, selection, servers))
+        };
+        let (epoch, selection, servers) = tokio::select! {
+            biased;
+            error = guard.stopped() => return Err(error),
+            result = read => result?,
+        };
+        guard.epochs = Some((epoch, selection));
+        guard.release(&self.sessions, caller, generation, || {
+            ResponseBody::SessionMcpServers(fleet_protocol::SessionMcpServers { servers })
+        })
+    }
+
     /// Origin-scoped Remote Control state for fleetd's host adapter.
     pub fn remote_control(&self) -> Arc<crate::canopy::remote::RemoteService> {
         self.deps.canopy.remote_control()
@@ -541,8 +678,17 @@ impl Kernel {
         routing: RoutingConfig,
         sweep: Option<&fleet_proc::SweepReport>,
     ) -> ServiceResult<Arc<Self>> {
-        Self::open_with_startup_evidence(paths, config, drivers, supervisor, routing, (sweep, None))
-            .await
+        Self::open_with_startup_evidence(
+            paths,
+            config,
+            drivers,
+            supervisor,
+            routing,
+            (sweep, None),
+            #[cfg(windows)]
+            None,
+        )
+        .await
     }
 
     /// Open under the daemon instance fence after its read-only orphan sweep.
@@ -556,12 +702,14 @@ impl Kernel {
         supervisor: Supervisor,
         routing: RoutingConfig,
         sweep: &fleet_proc::SweepReport,
-        _instance: &crate::server::InstanceLock,
+        instance: &crate::server::InstanceLock,
     ) -> ServiceResult<Arc<Self>> {
         let gone = sweep
             .gone
             .iter()
             .map(|&(pid, start_time)| TransportProcess { pid, start_time });
+        #[cfg(not(windows))]
+        let _ = instance;
         Self::open_with_startup_evidence(
             paths,
             config,
@@ -569,6 +717,8 @@ impl Kernel {
             supervisor,
             routing,
             (Some(sweep), Some(gone.collect())),
+            #[cfg(windows)]
+            Some(instance.vault_sweep_guard()),
         )
         .await
     }
@@ -583,6 +733,7 @@ impl Kernel {
             Option<&fleet_proc::SweepReport>,
             Option<HashSet<TransportProcess>>,
         ),
+        #[cfg(windows)] vault_sweep_lock: Option<crate::server::VaultSweepGuard>,
     ) -> ServiceResult<Arc<Self>> {
         Self::open_inner(
             paths,
@@ -596,6 +747,8 @@ impl Kernel {
                 github: None,
                 clock: Arc::new(crate::scheduled::SystemClock),
                 previous_children_gone: sweep.map(|report| !report.may_be_alive()),
+                #[cfg(windows)]
+                vault_sweep_lock,
                 #[cfg(feature = "test-support")]
                 worktree_wait_observer: None,
             },
@@ -630,6 +783,8 @@ impl Kernel {
                 github: None,
                 clock: Arc::new(crate::scheduled::SystemClock),
                 previous_children_gone: None,
+                #[cfg(windows)]
+                vault_sweep_lock: None,
                 worktree_wait_observer: None,
             },
         )
@@ -663,6 +818,8 @@ impl Kernel {
                 clock: Arc::new(crate::scheduled::SystemClock),
                 worktree_wait_observer: Some(wait_entered),
                 previous_children_gone: None,
+                #[cfg(windows)]
+                vault_sweep_lock: None,
             },
         )
         .await
@@ -696,6 +853,8 @@ impl Kernel {
                 github: Some(Github::new(github_config, token_source)),
                 clock: Arc::new(crate::scheduled::SystemClock),
                 previous_children_gone: None,
+                #[cfg(windows)]
+                vault_sweep_lock: None,
                 worktree_wait_observer: None,
             },
         )
@@ -750,6 +909,8 @@ impl Kernel {
                 github: None,
                 clock,
                 previous_children_gone: None,
+                #[cfg(windows)]
+                vault_sweep_lock: None,
                 worktree_wait_observer: None,
             },
         )
@@ -783,6 +944,8 @@ impl Kernel {
             github,
             clock,
             previous_children_gone,
+            #[cfg(windows)]
+            vault_sweep_lock,
             #[cfg(feature = "test-support")]
             worktree_wait_observer,
         } = seams;
@@ -844,10 +1007,17 @@ impl Kernel {
             .with_clock(Arc::clone(&clock)),
         );
         let vault_dir = paths.secrets.clone();
-        let vault = tokio::task::spawn_blocking(move || FileVault::open(vault_dir))
-            .await
-            .map_err(|_| ServiceError::internal("MCP vault open interrupted"))?
-            .map_err(|_| ServiceError::internal("MCP vault is unavailable or not private"))?;
+        let vault = tokio::task::spawn_blocking(move || {
+            let vault = FileVault::open(vault_dir)?;
+            #[cfg(windows)]
+            if let Some(guard) = vault_sweep_lock {
+                vault.sweep_with_guard(&guard)?;
+            }
+            Ok::<_, crate::secrets::SecretError>(vault)
+        })
+        .await
+        .map_err(|_| ServiceError::internal("MCP vault open interrupted"))?
+        .map_err(|_| ServiceError::internal("MCP vault is unavailable or not private"))?;
         // OAuth records are sealed with a key from the OS keychain, read on
         // first use (never at boot unless a stored sign-in exists).
         // After the open: the account is derived from the created, canonical path.
@@ -966,6 +1136,7 @@ impl Kernel {
         deps.canopy.attach_ingest_tap(sessions.ingest_tap());
         deps.mcp_servers
             .register_sessions(Arc::downgrade(&sessions));
+        deps.plugins.register_sessions(Arc::downgrade(&sessions));
         let reach = crate::reach::Reach::new(Arc::clone(&deps.credentials), Arc::clone(&sessions));
         let broker = Broker::new(
             deps.clone(),
@@ -1371,7 +1542,8 @@ impl Kernel {
     /// shutdown, subscribe, unsubscribe) are handled by the server and are
     /// rejected here.
     pub async fn handle(&self, ctx: &RequestCtx, body: RequestBody) -> ServiceResult<ResponseBody> {
-        Box::pin(self.handle_with_create_id(ctx, body, None, None)).await
+        let mut list = self.mcp_list_guard(ctx, &body);
+        Box::pin(self.handle_with_create_id(ctx, body, None, None, list.as_mut())).await
     }
 
     pub(crate) async fn handle_with_create_id(
@@ -1380,6 +1552,7 @@ impl Kernel {
         body: RequestBody,
         create_id: Option<SessionId>,
         lifecycle_caller: Option<&Caller>,
+        list: Option<&mut McpListGuard>,
     ) -> ServiceResult<ResponseBody> {
         use RequestBody as R;
         use ResponseBody as S;
@@ -1395,7 +1568,7 @@ impl Kernel {
             &ctx.client,
             method,
             crate::policy::authority(&body),
-            self.deps.config.agent_grants,
+            &self.deps.config.agent_grants,
         )?;
         if admitted == crate::policy::Admitted::AgentMcpSignIn {
             self.audit_agent_mcp_sign_in(ctx, &body);
@@ -1653,6 +1826,18 @@ impl Kernel {
                 self.detach_worktree(id, force).await?;
                 sweep_attachments(&self.attachments, &self.deps.store);
                 Ok(S::Ok)
+            }
+            R::ListSessionMcpServers => {
+                self.list_session_mcp_servers(ctx, list.ok_or_else(McpListGuard::refused)?)
+                    .await
+            }
+            R::RunTool { name, args } => {
+                let result = self.broker.run_read_tool(ctx, &name, args).await;
+                let result = result.ok_or_else(ServiceError::run_tool_unauthorized)?;
+                Ok(S::ToolResult {
+                    text: result.text,
+                    is_error: result.is_error,
+                })
             }
             R::ListSessions { filter, page } => {
                 self.sessions.list(filter, page).await.map(S::Sessions)

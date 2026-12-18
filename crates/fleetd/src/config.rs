@@ -196,7 +196,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
-use fleet_core::endpoint::AntigravityPreset;
+use fleet_core::endpoint::{AntigravityPreset, EndpointApi};
+use fleet_core::model::PermissionMode;
 use fleet_daemon::config::CanopyOrigin;
 use fleet_daemon::endpoints::{
     AccountProxyConfig, EndpointConfig, EndpointDefaults, RoutingConfig,
@@ -207,6 +208,7 @@ use fleet_harness::{HarnessDriver as _, fake::FakeDriver};
 use fleet_harness_acp::ANTIGRAVITY_APP_DATA_DIR;
 use fleet_harness_acp::{
     ANTIGRAVITY_ID, AcpAgentConfig, AcpDriver, AcpDriverConfig, CLAUDE_ACP_ID, CODEX_ACP_ID,
+    EndpointEnvMapping,
 };
 use fleet_harness_claude::{ClaudeConfig, ClaudeDriver, SettingSource, SettingSources};
 use fleet_harness_codex::{CodexConfig, CodexDriver};
@@ -271,6 +273,7 @@ pub(crate) struct McpServersSection {
     /// Let local agent sessions start, wait for, finish and cancel OAuth
     /// sign-in (default false: the person's alone).
     pub(crate) agent_sign_in: bool,
+    cli_read: Vec<fleet_daemon::policy::McpCliReadGrant>,
 }
 
 /// `[canopy]`: the validated Canopy web origin.
@@ -415,6 +418,71 @@ pub(crate) struct CustomAgent {
     pub(crate) env: BTreeMap<String, String>,
     #[serde(default)]
     pub(crate) display_name: Option<String>,
+    permission_modes: Option<Vec<PermissionMode>>,
+    #[serde(default)]
+    require_model: bool,
+    required_account_proxy: Option<RequiredAccountProxy>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequiredAccountProxy {
+    api: EndpointApi,
+    default_profile: Option<compact_str::CompactString>,
+    base_url_env: String,
+    bearer_env: String,
+}
+
+impl RequiredAccountProxy {
+    fn mapping(&self) -> EndpointEnvMapping {
+        EndpointEnvMapping::Vars {
+            base_url: Some(self.base_url_env.clone()),
+            bearer: Some(self.bearer_env.clone()),
+            api_key: None,
+        }
+    }
+}
+
+impl CustomAgent {
+    fn validate(&self) -> anyhow::Result<()> {
+        if let Some(modes) = &self.permission_modes
+            && modes.as_slice() != [PermissionMode::FullAccess]
+        {
+            bail!(r#"[[acp.custom]] permission_modes must be ["full_access"]"#);
+        }
+        let Some(proxy) = &self.required_account_proxy else {
+            return Ok(());
+        };
+        if proxy.api != EndpointApi::Anthropic {
+            bail!("[[acp.custom]] required_account_proxy needs api = 'anthropic'");
+        }
+        if proxy
+            .default_profile
+            .as_ref()
+            .is_none_or(|name| name.trim().is_empty())
+        {
+            bail!("[[acp.custom]] default_profile must name a profile");
+        }
+        let vars = [&proxy.base_url_env, &proxy.bearer_env];
+        let home = |key: &String| key.eq_ignore_ascii_case(fleet_client::FLEET_HOME_ENV);
+        let valid = |key| proxy.mapping().valid_for_required_proxy(key);
+        if !valid(None) || vars.into_iter().any(home) {
+            bail!("[[acp.custom]] required_account_proxy needs distinct, valid variable names");
+        }
+        if self.env.keys().any(|key| home(key) || !valid(Some(key))) {
+            bail!("[[acp.custom]] literal env needs valid variable names");
+        }
+        for name in [&proxy.base_url_env, &proxy.bearer_env] {
+            if self
+                .env
+                .keys()
+                .any(|key| key == name || (cfg!(windows) && key.eq_ignore_ascii_case(name)))
+            {
+                bail!("[[acp.custom]] keep proxy variables out of literal env");
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `[codex]`.
@@ -465,6 +533,7 @@ impl FileConfig {
             antigravity_auto_resume: self.antigravity.auto_resume,
             agent_grants: fleet_daemon::policy::AgentGrants {
                 mcp_sign_in: self.mcp_servers.agent_sign_in,
+                mcp_cli_read: self.mcp_servers.cli_read.clone(),
             },
             ..self.daemon.clone()
         }
@@ -521,6 +590,9 @@ impl FileConfig {
             toml::from_str(text).with_context(|| format!("invalid config {}", origin.display()))?;
         if config.ri.binary.as_deref().is_some_and(Path::is_relative) {
             bail!("[ri] binary must be an absolute path");
+        }
+        for custom in &config.acp.custom {
+            custom.validate()?;
         }
         Ok(config)
     }
@@ -771,6 +843,14 @@ fn build_acp(
         for (key, value) in &custom.env {
             agent = agent.env(key, value);
         }
+        if let Some(modes) = &custom.permission_modes {
+            agent.permission_modes.clone_from(modes);
+        }
+        agent.require_model = custom.require_model;
+        if let Some(proxy) = &custom.required_account_proxy {
+            agent.required_account_proxy = Some((proxy.api, proxy.default_profile.clone()));
+            agent = agent.endpoint_mapping(proxy.mapping());
+        }
         agents.push(agent);
     }
     let mut default_agent = section
@@ -1015,6 +1095,126 @@ mod tests {
     }
 
     #[test]
+    fn custom_agent_uses_configured_model_guard() {
+        let home = tempfile::tempdir().unwrap();
+        let custom = "[acp]\nagents = []\n[[acp.custom]]\nid = 'custom'\ncommand = 'bridge'\n";
+        for (setting, required) in [
+            ("require_model = true", true),
+            ("require_model = false", false),
+            ("", false),
+        ] {
+            let cfg = parse(&format!("{custom}{setting}")).expect("custom model guard parses");
+            let driver = build_acp(&cfg, home.path(), &Supervisor::new())
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                driver.confirms_settings(Some("custom")),
+                required,
+                "{setting}"
+            );
+        }
+    }
+
+    const CUSTOM: &str = "[[account_proxy]]\nname='cpa'\nurl='http://127.0.0.1:1'\n\
+        [[acp.custom]]\nid='custom'\ncommand='python3'\npermission_modes=['full_access']\n\
+        required_account_proxy={api='anthropic',default_profile='cpa-claude',base_url_env='ROUTE_URL',bearer_env='ROUTE_TOKEN'}\n";
+    #[test]
+    fn custom_agent_registers_with_a_required_proxy() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let cfg = parse(CUSTOM);
+        assert!(cfg.is_ok(), "custom proxy parses");
+        let driver = build_acp(&cfg?, home.path(), &Supervisor::new())?.unwrap();
+        let api = fleet_core::endpoint::EndpointApi::Anthropic;
+        let proxy = driver.required_account_proxy(None);
+        assert_eq!(proxy, Some((api, Some("cpa-claude"))));
+        let full = fleet_core::model::PermissionMode::FullAccess;
+        assert_eq!(driver.capabilities(None).permission_modes, [full]);
+        Ok(())
+    }
+    #[test]
+    fn custom_agent_rejects_invalid_launch_settings() {
+        assert!(parse(CUSTOM).is_ok(), "valid launch settings parse");
+        let path = parse(&format!("{CUSTOM}env={{PATH='sample'}}"));
+        let keeps_path = path.is_ok_and(|cfg| cfg.acp.custom[0].env["PATH"] == "sample");
+        assert!(keeps_path, "literal PATH");
+        let mut mismatches = Vec::new();
+        for (field, value, reason) in [
+            ("'full_access'", "", "permission_modes"),
+            ("full_access", "ask", "permission_modes"),
+            ("anthropic", "gemini", "anthropic"),
+            ("cpa-claude", " ", "default_profile"),
+            (",default_profile='cpa-claude'", "", "default_profile"),
+            (",bearer_env='ROUTE_TOKEN'", "", "missing field"),
+            ("ROUTE_URL", "PATH", "variable names"),
+            ("ROUTE_TOKEN", "FLEET_HOME", "variable names"),
+            ("ROUTE_URL", "ROUTE_TOKEN", "required_account_proxy"),
+            ("ROUTE_URL", "FlEeT_HoMe", "required_account_proxy"),
+            ("}\n", "}\nenv={FLEET_HOME='sample'}", "literal env"),
+            ("}\n", "}\nenv={FlEeT_HoMe='sample'}", "literal env"),
+            ("}\n", "}\nenv={' FLEET_HOME '='sample'}", "literal env"),
+            ("}\n", "}\nenv={ROUTE_TOKEN='sample'}", "literal env"),
+        ] {
+            let result = parse(&CUSTOM.replace(field, value));
+            let matches = result.is_err_and(|err| format!("{err:#}").contains(reason));
+            if !matches {
+                mismatches.push(reason);
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn proxy_url_and_bearer_are_absent_from_args_config_session_row_and_ready_events()
+    -> anyhow::Result<()> {
+        use fleet_daemon::{Kernel, Paths, bus::Delivery, ctx::RequestCtx};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let script = home.join("probe.py");
+        let probe = r"import json, os, pathlib, socket, sqlite3, sys
+home = pathlib.Path(__file__).parent
+peer = socket.socket(socket.AF_UNIX)
+peer.connect(str(home/'check'))
+for line in sys.stdin:
+    request = json.loads(line)
+    result = {'protocolVersion':1} if request['method']=='initialize' else {'sessionId':'probe'}
+    print(json.dumps({'jsonrpc':'2.0','id':request['id'],'result':result}), flush=True)
+    if request['method']=='session/new':
+        events = peer.makefile().read()
+        row, = sqlite3.connect(home/'fleet.db').execute('SELECT data FROM sessions').fetchone()
+        url, token = os.getenv('ROUTE_URL',''), os.getenv('ROUTE_TOKEN','')
+        data = events + row + (home/'config.toml').read_text()
+        valid = sys.argv[1:]==['acp'] and url.startswith('http://127.0.0.1:') and url.endswith('/r/'+token)
+        peer.sendall(bytes([valid and 'session_upserted' in events and url not in data and token not in data]))
+";
+        std::fs::write(&script, probe)?;
+        let path = home.join("config.toml");
+        std::fs::write(&path, format!("{CUSTOM}args=[{script:?},'acp']"))?;
+        let cfg = FileConfig::load(&path);
+        assert!(cfg.is_ok(), "route settings parse");
+        let cfg = cfg?;
+        let sup = Supervisor::new();
+        let driver = build_acp(&cfg, home, &sup)?.unwrap();
+        let drivers = DriverRegistry::new().with(Arc::new(driver));
+        let paths = Paths::new(home);
+        let app = Kernel::open_with(paths, cfg.daemon.clone(), drivers, sup, cfg.routing()).await?;
+        let filter = fleet_protocol::SubscriptionFilter::default();
+        let mut sub = app.deps.bus.subscribe(filter, None)?;
+        let req = serde_json::from_value(serde_json::json!({"harness":{"kind":"acp"},"cwd":home}))?;
+        let socket = tokio::net::UnixListener::bind(home.join("check"))?;
+        app.sessions.create(&RequestCtx::internal(), req).await?;
+        let (mut peer, _) = socket.accept().await?;
+        while let Some(Some(Delivery::Event(ev))) = futures::FutureExt::now_or_never(sub.next()) {
+            peer.write_all(&serde_json::to_vec(ev.body.as_ref())?)
+                .await?;
+        }
+        peer.shutdown().await?;
+        assert_eq!(peer.read_u8().await?, 1, "route variables");
+        app.shutdown().await;
+        Ok(())
+    }
+
+    #[test]
     fn ri_preset_requires_an_explicit_absolute_binary() {
         let home = tempfile::tempdir().unwrap();
         let supervisor = Supervisor::new();
@@ -1059,6 +1259,35 @@ mod tests {
             codex_initialize_timeout(default, Some("18446744073709551615")),
             default
         );
+    }
+
+    #[test]
+    fn run_mcp_rules_are_exact_and_opt_in() {
+        assert_eq!(
+            parse("").unwrap().daemon_config().agent_grants.mcp_cli_read,
+            []
+        );
+        let rule = "[[mcp_servers.cli_read]]\nserver = 'docs'\nrevision = 3\ntool = 'search.v2'";
+        let cfg = parse(rule).unwrap().daemon_config().agent_grants;
+        assert_eq!(cfg.mcp_cli_read.len(), 1);
+        let grant = &cfg.mcp_cli_read[0];
+        assert_eq!(grant.server.as_str(), "docs");
+        assert_eq!(grant.revision.get(), 3);
+        assert_eq!(grant.tool, "search.v2");
+        for invalid in [
+            rule.replace("docs", "*"),
+            rule.replace("docs", "plugin-one"),
+            rule.replace('3', "0"),
+            rule.replace('3', "-1"),
+            rule.replace("search.v2", ""),
+            rule.replace("search.v2", "search*"),
+            rule.replace("search.v2", &"a".repeat(129)),
+            rule.replace("tool", "hint"),
+            format!("{rule}\nextra = true"),
+            rule.replace("mcp_servers.cli_read", "daemon.mcp_cli_read"),
+        ] {
+            assert!(parse(&invalid).is_err());
+        }
     }
 
     #[test]

@@ -309,6 +309,56 @@ mod tests {
     }
 
     #[test]
+    fn desktop_profile_never_relaxes_exact_equality() {
+        let host = host();
+        let version = f64::from(host.protocol_version);
+        for (peer, expected) in [
+            (version, Compatibility::Compatible),
+            (version - 1.0, Compatibility::Incompatible),
+            (version + 1.0, Compatibility::Incompatible),
+        ] {
+            assert_eq!(
+                negotiate(
+                    &params(peer, Some(("desktop", 1.0))),
+                    DeviceKind::Desktop,
+                    &host
+                )
+                .map(|(_, state)| state),
+                Ok(expected),
+                "ordinary desktop requires exact equality"
+            );
+        }
+    }
+
+    #[test]
+    fn restricted_profiles_require_their_own_security_features() {
+        for kind in [DeviceKind::Hosted, DeviceKind::Browser] {
+            let mut host = host();
+            let floor = f64::from(host.protocol_version);
+            let hello = params(floor + 1.0, Some((kind.as_str(), floor)));
+            let decision = |host: &HostInfo| negotiate(&hello, kind, host).map(|(_, state)| state);
+            assert_eq!(decision(&host), Ok(Compatibility::Compatible));
+            host.features.controller_profiles = false;
+            assert_eq!(
+                decision(&host),
+                Ok(Compatibility::Incompatible),
+                "missing controller profiles"
+            );
+            host.features.controller_profiles = true;
+            if kind == DeviceKind::Hosted {
+                host.features.hosted_delegation = false;
+            } else {
+                host.features.pairing_proof = false;
+            }
+            assert_eq!(
+                decision(&host),
+                Ok(Compatibility::Incompatible),
+                "missing security feature for {kind:?}"
+            );
+        }
+    }
+
+    #[test]
     fn desktop_without_controller_is_incompatible_when_versions_differ() {
         assert_eq!(
             negotiate(&params(17.0, None), DeviceKind::Desktop, &host())

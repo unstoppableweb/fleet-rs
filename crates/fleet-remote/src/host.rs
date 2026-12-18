@@ -35,8 +35,8 @@ use crate::{
 
 /// Mobile waits for Phase 08; desktop is never served.
 const SERVED_KINDS: &[RemoteKind] = &[RemoteKind::Browser, RemoteKind::Hosted];
-/// Fleet serves the channel contract verified against Canopy 22 (O21).
-pub const HOST_PROTOCOL_VERSION: u32 = 1022;
+/// Fleet serves UUID worktree identities; raise this number only when the matching feature is served.
+pub const HOST_PROTOCOL_VERSION: u32 = 29;
 
 /// Starts the Remote Control host while the daemon permits it to run.
 #[derive(Debug)]
@@ -266,8 +266,8 @@ async fn run<E: HostEnv>(env: Arc<E>, mut stopped: oneshot::Receiver<()>) {
     while sessions.next().await.is_some() {}
     mirror_task.stop().await;
     writer.stop().await;
-    manager.shutdown_and_wait().await;
     relay.shutdown_gracefully().await;
+    manager.shutdown_and_wait().await;
 }
 
 fn serve<E: HostEnv>(

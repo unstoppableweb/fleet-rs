@@ -23,6 +23,11 @@ use fleet_proc::{parent_pid, session_id};
 
 use crate::ctx::ProcessIdentity;
 
+#[cfg(all(test, unix))]
+tokio::task_local! {
+    pub(super) static OBSERVED: (ProcessIdentity, std::cell::Cell<Option<u64>>);
+}
+
 /// Most parent links followed before giving up (and calling the peer
 /// [`PeerClass::Uncertain`]). Real process trees are a dozen deep at most.
 const MAX_WALK: usize = 64;
@@ -133,7 +138,7 @@ fn resolve_windows_startup(
     WinStartup(D::Shares(anc), me_st, shared, false)
 }
 
-/// Where the daemon stands among Unix sessions, for [`classify`].
+/// Where the daemon stands among Unix sessions, for [`classify_with_peer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Sessions {
     /// The session this daemon is in.
@@ -142,9 +147,9 @@ pub(crate) struct Sessions {
     /// shell job) whose leader still lives: agents of those daemons may have
     /// outlived them there, so their members are Uncertain.
     pub(crate) shared_before: Vec<u32>,
-    /// The record of those sessions exists but could not be read: which
-    /// terminals they were is unknown, so no peer outside fleetd's tree and
-    /// session passes for the person until it is repaired.
+    /// True if the record is unreadable, is damaged, or contains an
+    /// `unknown leader` line. Also true if the marker exists or fleetd
+    /// cannot check for it.
     pub(crate) shared_unknown: bool,
     #[cfg(windows)]
     pub(crate) me_start: u64,
@@ -160,16 +165,14 @@ pub(crate) struct Sessions {
 /// one `<sid> <leader start time>` per line.
 const SHARED_SESSION_FILE: &str = "shared-session";
 
-/// Works out [`Sessions`] at start, failing closed: every recorded terminal
-/// session whose leader may still be the recorded process stays Uncertain,
-/// and the session this daemon shares (if it does) is added for the next one.
-/// An entry is dropped only when its leader is provably gone or replaced; a
-/// line that cannot be parsed is kept as it is, and a record that cannot be
-/// read is left alone and makes every would-be person Uncertain
-/// ([`Sessions::shared_unknown`]) rather than counting as empty. The record
-/// is bounded by the terminals still open, since every start drops the
-/// entries whose leader is proven gone ([`shared_record_stays`]); an
-/// unreadable state keeps an entry.
+/// Loads [`Sessions`] at start. It keeps entries until [`shared_record_stays`]
+/// proves that a leader has exited or that its PID identifies a different
+/// process. It keeps lines it cannot parse and leaves an unreadable record
+/// intact. On Unix, fleetd records the session it shares. It adds
+/// `unknown leader` when the leader start time is unavailable. If it cannot
+/// read the record for a shared session, it writes the marker.
+/// Either form keeps [`Sessions::shared_unknown`] set across starts. A peer
+/// that qualifies as Outside becomes Uncertain.
 pub(crate) fn sessions_at_start(
     run_dir: &std::path::Path,
     #[cfg(unix)] daemon: DaemonSession,
@@ -178,6 +181,9 @@ pub(crate) fn sessions_at_start(
     #[cfg(windows)]
     let daemon = startup.0;
     let path = run_dir.join(SHARED_SESSION_FILE);
+    // This marker means the record may omit a shared session.
+    #[cfg(unix)]
+    let marker = path.with_extension("unknown");
     let text = match std::fs::read(&path) {
         // Lossy, so the readable lines still count; a damaged one makes the
         // record unknown below.
@@ -187,8 +193,8 @@ pub(crate) fn sessions_at_start(
             tracing::error!(
                 %error,
                 path = %path.display(),
-                "cannot read the shared-session record: until it is readable again (or removed by \
-                 the person), no caller outside fleetd's own tree is treated as the person"
+                "cannot read the shared-session record. \
+                 Recovery steps are for the person: see \"Callers\" in section 4 of docs/ARCHITECTURE.md."
             );
             None
         }
@@ -236,33 +242,40 @@ pub(crate) fn sessions_at_start(
         );
     }
     if let DaemonSession::Shares(sid) = daemon {
-        // A daemon sharing a terminal's session must leave a record of it,
-        // or its agents could later pass for the person: no record, no start.
-        let unrecordable = |why: &str| {
+        let unrecordable = |target: &std::path::Path, why: &str| {
             std::io::Error::other(format!(
                 "fleetd shares a terminal's Unix session (started as a shell job) and cannot \
                  record it in {} ({why}); start it from its own session instead (without \
                  --foreground, or with `setsid`)",
-                path.display()
+                target.display()
             ))
         };
+        #[cfg(windows)]
         if text.is_none() {
-            return Err(unrecordable("the record cannot be read"));
+            return Err(unrecordable(&path, "the record cannot be read"));
         }
+        let target = &path;
         #[cfg(unix)]
-        {
-            let Some(started) = process_start_time(sid) else {
-                return Err(unrecordable("the session leader's start time is unknown"));
-            };
+        let target = if text.is_none() { &marker } else { target };
+        #[cfg(unix)]
+        if let Some(started) = text.as_ref().and_then(|_| process_start_time(sid)) {
             let sid_text = sid.to_string();
             kept.retain(|line| line.split_whitespace().next() != Some(sid_text.as_str()));
             kept.push(format!("{sid} {started}"));
+        } else {
+            if !kept.iter().any(|line| line == "unknown leader") {
+                kept.push("unknown leader".to_owned());
+            }
+            damaged = true;
+            if text.is_some() {
+                tracing::warn!("shared terminal session leader start time is unavailable");
+            }
         }
         #[cfg(windows)]
         {
             let _ = sid;
             if startup.3 || startup.2.is_empty() || startup.2.iter().any(|&(_, s)| s == 0) {
-                return Err(unrecordable("shared console members are unknown"));
+                return Err(unrecordable(target, "shared console members are unknown"));
             }
             for &(pid, started) in &startup.2 {
                 let ptxt = pid.to_string();
@@ -270,13 +283,16 @@ pub(crate) fn sessions_at_start(
                 kept.push(format!("{pid} {started}"));
             }
         }
-        write_atomically(&path, &kept).map_err(|error| unrecordable(&error.to_string()))?;
+        write_atomically(target, &kept).map_err(|e| unrecordable(target, &e.to_string()))?;
     } else if text.is_some()
         && let Err(error) = write_atomically(&path, &kept)
     {
         // Only pruning failed: every live entry is still in the old record.
         tracing::warn!(%error, path = %path.display(), "cannot rewrite the shared-session record");
     }
+    #[cfg(unix)]
+    let damaged = damaged
+        || !matches!(marker.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
     Ok(Sessions {
         #[cfg(windows)]
         me_start: startup.1,
@@ -331,10 +347,54 @@ fn write_atomically(path: &std::path::Path, lines: &[String]) -> std::io::Result
     }
 }
 
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ListPeer(pub(super) ProcessIdentity, pub(super) u32);
+
+#[cfg(unix)]
+impl ListPeer {
+    pub(crate) fn matches(self, caller: &crate::ctx::Caller) -> bool {
+        let crate::ctx::Caller::Session(session) = caller else {
+            return false;
+        };
+        let Self(ProcessIdentity { pid, start_time }, daemon) = self;
+        let current = || peer_start(pid) == Some(start_time);
+        #[cfg(test)]
+        let alive = |pid| pid == u32::MAX || alive(pid);
+        current()
+            && alive(pid)
+            && matches!(
+                walk(pid, daemon),
+                Walk::Reached { root } if Some(root) == session.harness
+            )
+            && current()
+    }
+}
+
+#[cfg(unix)]
+fn peer_start(pid: u32) -> Option<u64> {
+    #[cfg(test)]
+    if pid == u32::MAX {
+        return OBSERVED.try_with(|(_, start)| start.get()).ok().flatten();
+    }
+    process_start_time(pid)
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn classify(peer: Option<u32>, me: u32, sessions: &Sessions) -> PeerClass {
+    classify_with_peer(peer, me, sessions, &mut None)
+}
+
 /// Classifies the process with pid `peer` (from `LOCAL_PEERPID` /
 /// `SO_PEERCRED`), relative to this daemon's pid `me` and its Unix session.
 #[cfg(unix)]
-pub(crate) fn classify(peer: Option<u32>, me: u32, sessions: &Sessions) -> PeerClass {
+pub(super) fn classify_with_peer(
+    peer: Option<u32>,
+    me: u32,
+    sessions: &Sessions,
+    accepted: &mut Option<ListPeer>,
+) -> PeerClass {
+    *accepted = None;
     let daemon = sessions.daemon;
     let Some(peer) = peer.filter(|&pid| pid != 0) else {
         return PeerClass::Uncertain;
@@ -342,16 +402,21 @@ pub(crate) fn classify(peer: Option<u32>, me: u32, sessions: &Sessions) -> PeerC
     if peer == me {
         return PeerClass::InProcess;
     }
-    let Some(started) = process_start_time(peer) else {
+    let Some(started) = peer_start(peer) else {
         return PeerClass::Uncertain;
     };
     match walk(peer, me) {
         Walk::Reached { root } => {
-            if process_start_time(peer) != Some(started)
+            if peer_start(peer) != Some(started)
                 || process_start_time(root.pid) != Some(root.start_time)
             {
                 return PeerClass::Uncertain;
             }
+            let identity = ProcessIdentity {
+                pid: peer,
+                start_time: started,
+            };
+            *accepted = Some(ListPeer(identity, me));
             return PeerClass::Agent { root: Some(root) };
         }
         Walk::Init => {}
@@ -540,6 +605,13 @@ enum Walk {
 
 #[cfg(unix)]
 fn walk(peer: u32, me: u32) -> Walk {
+    #[cfg(test)]
+    let parent_pid = |pid| match OBSERVED.try_with(|(root, _)| root.pid) {
+        Ok(root) if pid == u32::MAX => Some(root),
+        Ok(root) if pid == root => Some(me),
+        _ if me == u32::MAX - 1 && pid == std::process::id() => Some(me),
+        _ => parent_pid(pid),
+    };
     let mut current = peer;
     for _ in 0..MAX_WALK {
         let Some(parent) = parent_pid(current) else {
@@ -869,24 +941,59 @@ mod tests {
     }
 
     #[test]
-    fn a_clean_record_names_its_terminals_and_a_daemon_that_cannot_record_its_own_refuses() {
+    fn shared_session_starts_with_an_unreadable_record() {
         let run = tempfile::tempdir().expect("run dir");
         let path = run.path().join(super::SHARED_SESSION_FILE);
         let (leader, child) = detached_session(true);
         let started = fleet_proc::process_start_time(leader).expect("start time");
         std::fs::write(&path, format!("{leader} {started}\n")).expect("write the record");
         let clean = super::sessions_at_start(run.path(), DaemonSession::Leads(u32::MAX));
-        // A daemon sharing a session whose record cannot be read must not
-        // start: its agents would be forgotten.
-        std::fs::remove_file(&path).expect("remove");
+        let saved = run.path().join("saved");
+        std::fs::rename(&path, &saved).expect("save the readable record");
         std::fs::create_dir(&path).expect("make the record unreadable as a file");
-        let refused = super::sessions_at_start(run.path(), DaemonSession::Shares(leader));
+        let shared = super::sessions_at_start(run.path(), DaemonSession::Shares(leader));
+        let original = run.path().join("original");
+        std::fs::rename(&path, &original).expect("preserve the unreadable record");
+        std::fs::rename(&saved, &path).expect("move the readable record back");
+        let next = super::sessions_at_start(run.path(), DaemonSession::Leads(u32::MAX));
         kill(child);
         kill(leader);
         let clean = clean.expect("sessions");
         assert_eq!(clean.shared_before, vec![leader]);
         assert!(!clean.shared_unknown);
-        assert!(refused.is_err());
+        let shared = shared.expect("startup with an unreadable record");
+        assert!(original.is_dir());
+        assert!(shared.shared_unknown);
+        assert!(next.expect("startup with a readable record").shared_unknown);
+    }
+
+    #[test]
+    fn shared_session_marker_write_error_names_the_marker() {
+        let run = tempfile::tempdir().expect("run dir");
+        std::fs::create_dir(run.path().join(super::SHARED_SESSION_FILE)).expect("record directory");
+        std::fs::create_dir(run.path().join("shared-session.unknown")).expect("marker directory");
+        let error = super::sessions_at_start(run.path(), DaemonSession::Shares(u32::MAX))
+            .expect_err("marker write error")
+            .to_string();
+        assert!(error.contains("shared-session.unknown ("), "{error}");
+    }
+
+    #[test]
+    fn shared_session_starts_when_leader_start_time_is_unavailable() {
+        let run = tempfile::tempdir().expect("run dir");
+        let shared = super::sessions_at_start(run.path(), DaemonSession::Shares(u32::MAX))
+            .expect("startup without a leader start time");
+        assert!(shared.shared_unknown);
+        let next =
+            super::sessions_at_start(run.path(), DaemonSession::Leads(u32::MAX)).expect("sessions");
+        assert!(next.shared_unknown);
+        let (leader, peer) = detached_session(true);
+        let baseline = classify(Some(peer), me(), &other());
+        let classified = classify(Some(peer), me(), &next);
+        kill(peer);
+        kill(leader);
+        assert_eq!(baseline, PeerClass::Outside);
+        assert_eq!(classified, PeerClass::Uncertain);
     }
 }
 
@@ -973,12 +1080,14 @@ mod win_tests {
         let (in_job, ph) = jh.await.unwrap().unwrap();
         assert!(in_job);
         let tmp = tempfile::tempdir().unwrap();
+        let run_dir = tmp.path().join("run");
+        crate::server::files::ensure_run_dir(&run_dir).unwrap();
         let wk = || Some((ost, vec![(me, me_st)]));
         let ls = |p| (p == cpid).then_some(cst);
         let st_run = resolve_windows_startup(other, false, false, Some(&[other, me, cpid]), wk, ls);
-        let persisted = sessions_at_start(tmp.path(), st_run).unwrap();
+        let persisted = sessions_at_start(&run_dir, st_run).unwrap();
         assert_eq!(persisted.shared_console_members, [(me, me_st), (cpid, cst)]);
-        let rec = std::fs::read_to_string(tmp.path().join(super::SHARED_SESSION_FILE)).unwrap();
+        let rec = std::fs::read_to_string(run_dir.join(super::SHARED_SESSION_FILE)).unwrap();
         assert!(rec.contains(&format!("{me} {me_st}")) && rec.contains(&format!("{cpid} {cst}")));
         let olead = mk(D::Leads(other), ost, vec![], vec![], false);
         let oshar = mk(

@@ -42,7 +42,7 @@ use fleet_core::handoff::InputOrigin;
 use fleet_core::model::{DelegationPhase, DelegationStatus, Session, SessionState};
 use fleet_core::source::{MessageSource, SentSource};
 use fleet_core::{ReservationId, SessionId, TurnId};
-use fleet_store::broker_delivery::{GenerationId, WakeReservation, steer};
+use fleet_store::broker_delivery::{GenerationId, WakeReservation, owner_snapshot, steer};
 use fleet_store::slot_reservation::SlotReservationProof;
 
 use super::settle::{DAEMON_RESTARTED, Outcome};
@@ -51,8 +51,8 @@ use super::{Inner, ResumeAttempt};
 use crate::ctx::{OpenOrigin, RequestCtx};
 use crate::error::{ServiceError, UnsentCause};
 use crate::sessions::{
-    PreparedTurn, REPORT_STEER_BUDGET, ReportSteer, ReportSteerOutcome, TurnClaim, TurnFrom,
-    TurnRider,
+    ActorLife, PreparedTurn, REPORT_STEER_BUDGET, ReportSteer, ReportSteerOutcome, TurnClaim,
+    TurnFrom, TurnRider,
 };
 use fleet_protocol::error::ErrorCode;
 
@@ -311,7 +311,11 @@ impl Inner {
     }
 
     pub(super) fn spawn_mail(self: &Arc<Self>, session: SessionId, on_idle: bool) {
-        let Some((mail, token)) = self.claim_head(session, on_idle) else {
+        self.launch_mail(session, self.claim_head(session, on_idle));
+    }
+
+    fn launch_mail(self: &Arc<Self>, session: SessionId, claim: Option<(Mail, Life)>) {
+        let Some((mail, token)) = claim else {
             return;
         };
         let mut worker = MailWorker {
@@ -1548,9 +1552,82 @@ impl Inner {
         if self.closing() {
             return None;
         }
+        if let Some((actor, _)) = st.mail_waits.get(&session) {
+            if self.sessions.mail_actor(session).as_ref() == Some(actor) {
+                return None;
+            }
+            st.mail_waits.remove(&session);
+        }
         let actor = self.sessions.idle_mail_actor(session, on_idle)?;
         let token = st.claim_mail(session, 1, on_idle, Some(actor))?;
         Some((st.mail.get(&session)?.front()?.clone(), token))
+    }
+
+    fn arm_mail_wait(self: &Arc<Self>, st: &mut State, session: SessionId, actor: ActorLife) {
+        let cancel = self.deps.shutdown.child_token();
+        st.mail_waits
+            .insert(session, (actor.clone(), cancel.clone().drop_guard()));
+        let inner = Arc::clone(self);
+        tokio::spawn(async move {
+            let ready = || inner.sessions.mail_timer_ready(session, &actor);
+            let poll = async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    if inner.sessions.mail_actor(session).as_ref() != Some(&actor) {
+                        break;
+                    }
+                    if !ready() {
+                        continue;
+                    }
+                    let read = inner.deps.store.read(move |conn| {
+                        Ok(owner_snapshot(conn, session)?
+                            .is_none_or(|owner| !owner.has_execution_fence()))
+                    });
+                    #[cfg(test)]
+                    let read = async {
+                        inner.gates.mail_timer_read.pause(session).await;
+                        read.await
+                    };
+                    let clear = tokio::select! {
+                        biased;
+                        () = inner.sessions.mail_actor_ended(session, &actor) => break,
+                        result = read => result,
+                    };
+                    if !matches!(clear, Ok(true)) {
+                        continue;
+                    }
+                    let mut st = inner.state.lock();
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    if !ready() {
+                        continue;
+                    }
+                    st.mail_waits.remove(&session);
+                    let mail = st
+                        .mail
+                        .get(&session)
+                        .and_then(|queue| queue.front())
+                        .cloned();
+                    let token = st.claim_mail(session, 1, true, Some(actor.clone()));
+                    drop(st);
+                    inner.launch_mail(session, mail.zip(token));
+                    return;
+                }
+                let mut st = inner.state.lock();
+                if !cancel.is_cancelled()
+                    && st
+                        .mail_waits
+                        .get(&session)
+                        .is_some_and(|(life, _)| life == &actor)
+                {
+                    st.mail_waits.remove(&session);
+                }
+            };
+            let _ = cancel.run_until_cancelled(poll).await;
+            #[cfg(test)]
+            inner.gates.mail_timer_exited.signal(session);
+        });
     }
 
     async fn deliver_mail(self: &Arc<Self>, mail: Mail, worker: &mut MailWorker) {
@@ -1596,8 +1673,7 @@ impl Inner {
                     token,
                 },
             )
-            .await
-            .map(|_| ());
+            .await;
         let retry = sent
             .as_ref()
             .is_err_and(|e| matches!(classify(e), Delivery::Later | Delivery::Retry));
@@ -1611,7 +1687,8 @@ impl Inner {
             .mail_exiting
             .pause_with(session, sent.as_ref().err().map(|error| error.code))
             .await;
-        if let Some(idle) = worker.finish(retry)
+        let sent_by = sent.as_ref().ok().map(|(_, life)| life.clone());
+        if let Some(idle) = worker.finish(retry, sent_by)
             && (!retry || (idle && sent.as_ref().is_err_and(|error| error.not_sent)))
         {
             self.spawn_mail(session, idle);
@@ -1694,10 +1771,16 @@ struct MailWorker {
 }
 
 impl MailWorker {
-    fn finish(&mut self, keep: bool) -> Option<bool> {
+    fn finish(&mut self, keep: bool, sent_by: Option<ActorLife>) -> Option<bool> {
         let token = self.token.take()?;
         let mut st = self.inner.state.lock();
         let idle = st.finish_mail(self.session, token, keep)?;
+        if st.mail.contains_key(&self.session)
+            && let Some(actor) = sent_by
+            && self.inner.sessions.mail_actor(self.session).as_ref() == Some(&actor)
+        {
+            self.inner.arm_mail_wait(&mut st, self.session, actor);
+        }
         self.inner.interest_changed(&st, self.session);
         Some(idle)
     }
@@ -1705,7 +1788,7 @@ impl MailWorker {
 
 impl Drop for MailWorker {
     fn drop(&mut self) {
-        if let Some(idle) = self.finish(!self.may_send) {
+        if let Some(idle) = self.finish(!self.may_send, None) {
             if self.may_send {
                 tracing::warn!(session = %self.session, "queued mail delivery is unknown");
             }

@@ -703,25 +703,14 @@ mod tests {
     }
 
     fn hello(kind: DeviceKind) -> Value {
-        Value::object([
-            (
-                "version",
-                Value::object([
-                    (
-                        "protocolVersion",
-                        Value::Number(f64::from(fleet_remote::HOST_PROTOCOL_VERSION)),
-                    ),
-                    ("appVersion", Value::String("test".to_owned())),
-                ]),
-            ),
-            (
-                "controller",
-                Value::object([
-                    ("kind", Value::String(kind.as_str().to_owned())),
-                    ("minVersion", Value::Number(19.0)),
-                ]),
-            ),
-        ])
+        let web: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fleet-remote/tests/integration/fixtures/canopy/web-controller.json"
+        ))
+        .unwrap();
+        json!({
+            "version": {"protocolVersion": web["REMOTE_PROTOCOL_VERSION"], "appVersion": "test"},
+            "controller": {"kind": kind.as_str(), "minVersion": web["WEB_CONTROLLER_MIN_PROTOCOL_VERSION"]}
+        }).into()
     }
 
     async fn control(
@@ -1057,11 +1046,29 @@ mod tests {
             };
             let (paired, ()) = tokio::join!(pairing, decide);
             assert!(paired.unwrap().approved);
-            let (rpc, mut events) = control(&controller, &device).await;
+            let key = Some(device.public_key);
+            let mut raw = controller
+                .connect_raw(device.device_id.clone(), Purpose::Control, key)
+                .await
+                .unwrap();
+            let (forward, inbound) = mpsc::channel(8);
+            let (rpc, mut events) = rpc_session(IncomingSession { inbound, ..raw });
+            tokio::spawn(async move {
+                while let Some(frame) = raw.inbound.recv().await {
+                    if matches!(frame, rpc::Inbound::Closed(_))
+                        || forward.send(frame).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            ask(&rpc, "session.hello", hello(controller.kind()))
+                .await
+                .unwrap();
 
             // A process exit must preserve the final event from its real Shutdown path.
             client.shutdown().await.unwrap();
-            tokio::time::timeout(WAIT, rpc.closed()).await.unwrap();
+            let close_reason = tokio::time::timeout(WAIT, rpc.closed()).await.unwrap();
             assert!(
                 tokio::time::timeout(WAIT, child.wait())
                     .await
@@ -1072,6 +1079,7 @@ mod tests {
             let ended = events
                 .try_recv()
                 .expect("session.ended must precede RPC close and process exit");
+            assert_eq!(close_reason, CloseReason::PeerClosed);
             assert_eq!(
                 ended.get("reason").and_then(Value::as_str),
                 Some("disconnected")

@@ -1,0 +1,33 @@
+package fleet:ext@0.1.0;
+
+world extension {
+    enum direction {
+        row,
+        column,
+    }
+
+    record panel-button {
+        label: string,
+        handle: u32,
+    }
+
+    variant panel-element {
+        box(direction),
+        text(string),
+        button(panel-button),
+        %list,
+    }
+
+    record panel-node {
+        id: u32,
+        parent: option<u32>,
+        key: option<string>,
+        element: panel-element,
+    }
+
+    import invalidate: func();
+
+    export call-tool: func(name: string, arguments-json: string) -> result<string, string>;
+    export render: func(tab: string) -> list<panel-node>;
+    export on-event: func(tab: string, handle: u32);
+}

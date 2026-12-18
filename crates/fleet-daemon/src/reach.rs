@@ -46,6 +46,7 @@ pub struct OwnSessions {
     pub session: Option<SessionId>,
     /// The harness processes whose history counts.
     pub processes: Vec<ProcessIdentity>,
+    diagnostics: Option<(&'static str, &'static str)>,
 }
 
 impl OwnSessions {
@@ -130,6 +131,15 @@ impl Reach {
             process: None,
             own: OwnSessions::default(),
         };
+        let evidence = match caller {
+            Caller::Session(session) => match session.evidence {
+                crate::ctx::Evidence::Credential => "credential",
+                crate::ctx::Evidence::Tree => "tree",
+                crate::ctx::Evidence::Both => "both",
+            },
+            _ => "unknown",
+        };
+        auth.own.diagnostics = Some((caller.kind(), evidence));
         match caller {
             Caller::Person | Caller::Internal => auth.floor = None,
             Caller::Unverified { .. } => {}
@@ -183,6 +193,7 @@ impl Reach {
             own: OwnSessions {
                 session: Some(session),
                 processes: Vec::new(),
+                diagnostics: None,
             },
         };
         let Ok(row) = self.sessions.get(session).await else {
@@ -195,6 +206,7 @@ impl Reach {
             own: OwnSessions {
                 session: Some(session),
                 processes: processes.identities.clone(),
+                diagnostics: None,
             },
         };
         // A harness that reported a process fleetd could not identify is held
@@ -321,7 +333,8 @@ impl Reach {
     ) -> ServiceResult<()> {
         match auth.floor {
             Some(floor) if !ceiling.within(floor) => {
-                Err(refusal(&format!("act on session {target}"), ceiling, floor))
+                let action = format!("act on session {target}");
+                Err(refusal(&action, ceiling, floor, auth))
             }
             _ => Ok(()),
         }
@@ -336,7 +349,7 @@ impl Reach {
         action: &str,
     ) -> ServiceResult<()> {
         match auth.floor {
-            Some(floor) if !mode.within(floor) => Err(refusal(action, mode, floor)),
+            Some(floor) if !mode.within(floor) => Err(refusal(action, mode, floor, auth)),
             _ => Ok(()),
         }
     }
@@ -363,7 +376,7 @@ impl Reach {
         } else {
             "answer an approval without a full_access caller floor for session"
         };
-        Err(refusal(&format!("{reason} {target}"), ceiling, floor))
+        Err(refusal(&format!("{reason} {target}"), ceiling, floor, auth))
     }
 
     /// Rechecks a scheduled send's recorded authority against current floors.
@@ -392,19 +405,34 @@ fn lower(a: PermissionMode, b: PermissionMode) -> PermissionMode {
     if a.within(b) { a } else { b }
 }
 
-fn refusal(what: &str, target: PermissionMode, caller: PermissionMode) -> ServiceError {
+fn refusal(
+    what: &str,
+    target: PermissionMode,
+    caller: PermissionMode,
+    auth: &CallerAuthority,
+) -> ServiceError {
     let name = |mode| match mode {
         PermissionMode::Plan => "plan",
         PermissionMode::Ask => "ask",
         PermissionMode::AcceptEdits => "accept_edits",
         PermissionMode::FullAccess => "full_access",
     };
+    let (class, evidence) = auth.own.diagnostics.unwrap_or(("unknown", "unknown"));
+    let floor = name(caller);
+    tracing::warn!(target: "fleet::audit", caller = class, evidence,
+        caller_floor = floor, target_ceiling = name(target), "refused: reach");
+    let reason = match (floor, class, evidence, auth.process) {
+        ("plan", "session", "credential", None) => "The credential-only session caller stays at plan because a credential does not prove membership in a live harness process tree.".to_owned(),
+        ("plan", "session", ..) if auth.own.processes.is_empty() => format!("The session caller has {evidence} evidence, but no live harness binding confirms its authority, so the floor stays at plan."),
+        ("plan", ..) => format!("The {class} caller has {evidence} evidence, so the floor stays at plan."),
+        _ => format!("The {class} caller has {evidence} evidence, so the floor is {floor}."),
+    };
     ServiceError::new(
         ErrorCode::Unauthorized,
         format!(
             "Refused to {what} (target mode {}, caller floor {}): this would act with more \
              autonomy than this caller has. Ask the person to do it themselves (in their own \
-             terminal or in the fleet app); do not try to work around this.",
+             terminal or in the fleet app); do not try to work around this. Reason: {reason}",
             name(target),
             name(caller),
         ),
@@ -482,6 +510,7 @@ mod tests {
                 &RequestCtx::internal(),
                 CreateSession {
                     labels: fleet_core::session_labels::SessionLabels::default(),
+                    select: None,
                     harness: HarnessRef {
                         kind: HarnessKind::Fake,
                         agent: None,
@@ -597,6 +626,7 @@ mod tests {
             own: OwnSessions {
                 session: None,
                 processes: vec![identity],
+                diagnostics: None,
             },
         };
         APPROVER_LIVENESS.store(0, std::sync::atomic::Ordering::SeqCst);

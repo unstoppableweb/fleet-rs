@@ -129,6 +129,13 @@ async fn skill_and_tools_agree() {
                 "tool `{name}` has no row in {TOOLS_FILE} (a table line starting with {marker})"
             )),
             Some(row) => {
+                if name == "fleet_session_create" {
+                    let rule = "Do not combine `select` and `prompt`.";
+                    let arg = &tool.input_schema["properties"]["select"]["description"];
+                    assert!(row.contains(rule));
+                    assert!(tool.description.as_deref().unwrap().contains(rule));
+                    assert!(arg.as_str().unwrap().contains(rule));
+                }
                 let in_row = tokens(row);
                 for param in params(tool) {
                     if !in_row.contains(param.as_str()) {

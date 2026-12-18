@@ -155,6 +155,8 @@ pub enum ClientError {
         "this daemon cannot limit a force to the tasks you name; restart fleetd after upgrading"
     )]
     NamedForceUnsupported,
+    #[error("This daemon cannot set an ACP select option. Upgrade and restart fleetd.")]
+    SelectUnsupported,
     /// The daemon answered with a response variant the method never returns.
     #[error("unexpected response to `{method}`: {got}")]
     UnexpectedResponse {
@@ -279,9 +281,19 @@ impl ClientError {
         }
     }
 
+    /// Whether a Windows connect attempt encountered a superseded discovery record
+    /// (the named pipe server exited or a different same-user daemon PID answered).
+    #[cfg(windows)]
+    #[must_use]
+    pub fn is_outdated_discovery(&self) -> bool {
+        matches!(
+            self,
+            Self::Io { source, .. } if fleet_core::win_ipc_acl::is_outdated_pipe_server(source)
+        )
+    }
+
     /// Whether a connection attempt that failed this way is worth repeating
-    /// shortly (the daemon is starting, restarting, or rotated its token
-    /// between our read and our connect).
+    /// shortly while the daemon is starting or restarting.
     #[must_use]
     pub(crate) fn is_retryable_connect(&self) -> bool {
         match self {
@@ -289,18 +301,26 @@ impl ClientError {
             | Self::NotRunningForSessionHome(_)
             | Self::Timeout { .. }
             | Self::Disconnected(_) => true,
-            Self::Rejected(reason) | Self::SessionCredentialOnlyRejected(reason) => {
-                *reason == GoodbyeReason::Unauthorized
+            Self::Io { source, .. } => {
+                #[cfg(windows)]
+                {
+                    if source.raw_os_error() == Some(32) {
+                        return true;
+                    }
+                    if source.kind() == io::ErrorKind::ConnectionAborted {
+                        return fleet_core::win_ipc_acl::is_outdated_pipe_server(source);
+                    }
+                }
+                matches!(
+                    source.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::NotFound
+                        | io::ErrorKind::ConnectionRefused
+                )
             }
-            Self::Io { source, .. } => matches!(
-                source.kind(),
-                io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::ConnectionAborted
-                    | io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::UnexpectedEof
-                    | io::ErrorKind::NotFound
-                    | io::ErrorKind::ConnectionRefused
-            ),
             _ => false,
         }
     }
