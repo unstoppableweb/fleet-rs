@@ -550,6 +550,21 @@ fn reap(mut child: Child) {
 /// during startup wait loops, then returns the rejection.
 pub(crate) const MAX_UNAUTHORIZED_RETRIES: u8 = 1;
 
+/// Charges the final auth retry before dialing; keeps it spent if dropped or `Unauthorized`.
+pub(crate) async fn run_auth_attempt<T>(
+    retries: &mut u8,
+    f: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    use fleet_protocol::GoodbyeReason::Unauthorized;
+    let charged = *retries == MAX_UNAUTHORIZED_RETRIES;
+    *retries += u8::from(charged);
+    let res = f.await;
+    if charged && !matches!(res, Err(ClientError::Rejected(Unauthorized))) {
+        *retries = u8::from(res.is_err()) * MAX_UNAUTHORIZED_RETRIES;
+    }
+    res
+}
+
 fn should_retry_connect(
     error: &ClientError,
     token_auth_rejected: bool,
@@ -661,7 +676,11 @@ async fn check_spawned_server_pid(
     )))
 }
 
-async fn connect_before(
+async fn connect_before(c: &Connector, d: Instant, r: &mut u8, t: &mut bool) -> Result<Client> {
+    run_auth_attempt(r, dial_before(c, d, t)).await
+}
+
+async fn dial_before(
     connector: &Connector,
     deadline: Instant,
     token_auth_rejected: &mut bool,
@@ -731,7 +750,12 @@ async fn connect_or_spawn_inner(
     loop {
         match tokio::time::timeout_at(
             deadline,
-            connect_before(connector, deadline, token_auth_rejected),
+            connect_before(
+                connector,
+                deadline,
+                unauthorized_retries,
+                token_auth_rejected,
+            ),
         )
         .await
         {
@@ -775,7 +799,12 @@ async fn connect_or_spawn_inner(
         }
         match tokio::time::timeout_at(
             deadline,
-            connect_before(connector, deadline, token_auth_rejected),
+            connect_before(
+                connector,
+                deadline,
+                unauthorized_retries,
+                token_auth_rejected,
+            ),
         )
         .await
         {
@@ -795,7 +824,12 @@ async fn connect_or_spawn_inner(
     // The previous holder may have finished the job.
     match tokio::time::timeout_at(
         deadline,
-        connect_before(connector, deadline, token_auth_rejected),
+        connect_before(
+            connector,
+            deadline,
+            unauthorized_retries,
+            token_auth_rejected,
+        ),
     )
     .await
     {
@@ -848,7 +882,12 @@ async fn wait_for_daemon(
     loop {
         match tokio::time::timeout_at(
             deadline,
-            connect_before(connector, deadline, token_auth_rejected),
+            connect_before(
+                connector,
+                deadline,
+                unauthorized_retries,
+                token_auth_rejected,
+            ),
         )
         .await
         {

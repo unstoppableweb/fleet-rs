@@ -179,6 +179,10 @@ impl ResumableSubscription {
     }
 
     async fn resubscribe(&mut self) -> bool {
+        if self.unauthorized_retries > crate::spawn::MAX_UNAUTHORIZED_RETRIES {
+            self.error = Some(ClientError::Rejected(GoodbyeReason::Unauthorized));
+            return false;
+        }
         let mut backoff = self.options.initial_backoff;
         let mut attempts = 0u32;
         loop {
@@ -201,6 +205,11 @@ impl ResumableSubscription {
                     let exhausted = self.options.max_attempts.is_some_and(|max| attempts >= max);
                     let is_unauth =
                         matches!(error, ClientError::Rejected(GoodbyeReason::Unauthorized));
+                    if !is_unauth {
+                        self.unauthorized_retries = self
+                            .unauthorized_retries
+                            .min(crate::spawn::MAX_UNAUTHORIZED_RETRIES);
+                    }
                     let unauth_stop = is_unauth
                         && (!token_auth_rejected
                             || self.unauthorized_retries >= crate::spawn::MAX_UNAUTHORIZED_RETRIES);
@@ -236,7 +245,11 @@ impl ResumableSubscription {
                     false,
                 ),
                 None => (
-                    self.connector.connect_detailed(token_auth_rejected).await?,
+                    crate::spawn::run_auth_attempt(
+                        &mut self.unauthorized_retries,
+                        self.connector.connect_detailed(token_auth_rejected),
+                    )
+                    .await?,
                     false,
                 ),
             },

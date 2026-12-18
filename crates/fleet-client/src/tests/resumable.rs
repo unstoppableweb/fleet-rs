@@ -1122,3 +1122,68 @@ async fn resumable_backoff_cancellation_keeps_unauthorized_budget() {
     assert_eq!(n.load(Ordering::SeqCst), 2);
     srv.abort();
 }
+
+#[tokio::test]
+async fn resumable_in_flight_auth_retry_cancellation_does_not_rerun() {
+    use fleet_protocol as fp;
+    use futures::{SinkExt as _, StreamExt as _};
+    use tokio::{sync::oneshot::channel, time::timeout};
+    use tokio_util::codec::Framed;
+    fn assert_traits<T: Send + Sync + Unpin + std::fmt::Debug>() {}
+    assert_traits::<ResumableSubscription>();
+    let (t2, unauth) = (Duration::from_secs(2), fp::GoodbyeReason::Unauthorized);
+    for use_spawn in [false, true] {
+        let (d, mut opts) = (Arc::new(FakeDaemon::start()), quick());
+        opts.spawn = use_spawn.then(Default::default);
+        let (c, flt) = (d.connector(), SubscriptionFilter::default());
+        let (sub, first) =
+            tokio::join!(ResumableSubscription::connect(&c, flt, None, opts), async {
+                let mut f = d.accept().await;
+                f.accept_subscribe(1, 10).await;
+                f
+            });
+        let (mut sub, accepts, sd) = (sub.unwrap(), Arc::new(AtomicUsize::new(0)), Arc::clone(&d));
+        std::fs::write(&d.paths.token, "bad\n").unwrap();
+        let ((in_tx, in_rx), (rel_tx, rel_rx), sa) = (channel(), channel(), Arc::clone(&accepts));
+        let srv = tokio::spawn(async move {
+            let s1 = sd.accept_stream().await;
+            sa.fetch_add(1, Ordering::SeqCst);
+            let _ = Fake::accept(s1, &Script::default()).await;
+            let s2 = sd.accept_stream().await;
+            sa.fetch_add(1, Ordering::SeqCst);
+            let mut io = Framed::new(s2, fp::ServerCodec::pre_auth(fp::Codec::MessagePack));
+            let Some(Ok(Ok(fp::ClientMessage::Hello(h)))) = io.next().await else {
+                panic!("Hello")
+            };
+            io.codec_mut().set_codec(h.codec);
+            let (nonce, server_protocol) = (fp::Nonce::random(), ProtocolRange::CURRENT);
+            io.send(fp::ServerMessage::Challenge(fp::Challenge {
+                nonce,
+                server_protocol,
+            }))
+            .await
+            .unwrap();
+            let msg = io.next().await;
+            assert!(matches!(msg, Some(Ok(Ok(fp::ClientMessage::Auth(_))))));
+            let _ = in_tx.send(());
+            let _ = rel_rx.await;
+            let _ = io.send(fp::ServerMessage::Goodbye { reason: unauth }).await;
+            let s3 = sd.accept_stream().await;
+            sa.fetch_add(1, Ordering::SeqCst);
+            let _ = Fake::accept(s3, &Script::default()).await;
+        });
+        drop(first);
+        {
+            let fut = sub.next();
+            tokio::pin!(fut);
+            tokio::select! { _ = &mut fut => panic!(), r = timeout(t2, in_rx) => r.unwrap().unwrap() }
+        }
+        assert_eq!(accepts.load(Ordering::SeqCst), 2, "spawn={use_spawn}");
+        let _ = rel_tx.send(());
+        let item = timeout(t2, sub.next()).await.expect("end");
+        let err = sub.error();
+        assert!(item.is_none() && matches!(err, Some(ClientError::Rejected(r)) if *r == unauth));
+        assert!(sub.next().await.is_none() && accepts.load(Ordering::SeqCst) == 2);
+        srv.abort();
+    }
+}
