@@ -251,6 +251,17 @@ impl FileVault {
         use fleet_core::win_fs::{
             ChainedError, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
         };
+        if let Err(err) =
+            crate::win_fs::recover_move_aside_in(dir, ".fleet-move-old-vault-", is_valid_vault_leaf)
+        {
+            tracing::warn!(
+                step = "recover_move_aside",
+                kind = ?err.kind(),
+                error = %err,
+                "vault startup recovery failed"
+            );
+            return Err(unavailable());
+        }
         if let Err(err) = crate::win_fs::sweep_private_staging_leftovers_in(dir) {
             let cleanup_kind = err
                 .get_ref()
@@ -535,6 +546,12 @@ fn unlink_win_child(
 }
 
 #[cfg(windows)]
+fn is_valid_vault_leaf(leaf: &str) -> bool {
+    super::sealed::is_header_id(leaf)
+        || (leaf.len() == 64 && leaf.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+#[cfg(windows)]
 impl Vault for FileVault {
     fn put(&self, id: &str, value: &Secret) -> Result<(), SecretError> {
         let (lim, raw) = (entry_limit(id), value.expose());
@@ -548,7 +565,7 @@ impl Vault for FileVault {
             crate::win_fs::StagedPrivateFile::create_temp_in(&dir).map_err(|_| unavailable())?;
         s.write_all(raw.as_bytes())
             .and_then(|()| s.sync_all())
-            .and_then(|()| s.publish_into(&dir, dst.as_ref(), true))
+            .and_then(|()| s.publish_into_recoverable(&dir, dst.as_ref()))
             .map_err(|_| unavailable())
     }
     fn get(&self, id: &str) -> Result<Option<Secret>, SecretError> {
@@ -1005,6 +1022,7 @@ mod tests {
         };
 
         // While the staged handle stays open after rename, `get` waits on the shared lock.
+        // This check uses a 120 ms receive timeout because the reader does not signal lock entry.
         if let Ok(early) = read_rx.recv_timeout(Duration::from_millis(120)) {
             let shown = early
                 .as_ref()
@@ -1105,6 +1123,48 @@ mod tests {
             );
         }
         std::fs::remove_dir(&junc).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_vault_move_aside_recovery_and_refusals() {
+        let root = crate::test_tempdir::tempdir().unwrap();
+        let paths = crate::config::Paths::new(root.path());
+        let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
+        let (dir_path, vault) = (&paths.secrets, FileVault::open(&paths.secrets).unwrap());
+        let (leaf, h1, h2) = (FileVault::filename("entry"), "0".repeat(32), "f".repeat(32));
+        let aside1 = dir_path.join(format!(".fleet-move-old-vault-{leaf}-{h1}"));
+        let aside2 = dir_path.join(format!(".fleet-move-old-vault-{leaf}-{h2}"));
+        let stage_as = |id: &str, val: &str, dst: &std::path::Path| {
+            vault.put(id, &Secret::new(val)).unwrap();
+            std::fs::rename(dir_path.join(FileVault::filename(id)), dst).unwrap();
+        };
+        let fail = || assert_eq!(vault.sweep_startup_leftovers(&lock), Err(unavailable()));
+        stage_as("entry", "old-secret", &aside1);
+        let raw_dir = crate::win_fs::open_existing_private_dir(dir_path).unwrap();
+        let sw_err = crate::win_fs::sweep_private_staging_leftovers_in(&raw_dir).unwrap_err();
+        assert!(sw_err.kind() == std::io::ErrorKind::PermissionDenied && aside1.exists());
+        drop(raw_dir);
+        vault.sweep_startup_leftovers(&lock).unwrap();
+        assert!(!aside1.exists() && vault.get("entry").unwrap().unwrap().expose() == "old-secret");
+        vault.put("entry", &Secret::new("live-secret")).unwrap();
+        stage_as("other", "aside-secret", &aside1);
+        vault.sweep_startup_leftovers(&lock).unwrap();
+        assert!(!aside1.exists() && vault.get("entry").unwrap().unwrap().expose() == "live-secret");
+        stage_as("d1", "v1", &aside1);
+        stage_as("d2", "v2", &aside2);
+        fail();
+        assert!(aside1.exists() && aside2.exists());
+        let _ = (std::fs::remove_file(&aside1), std::fs::remove_file(&aside2));
+        let bad = dir_path.join(format!(".fleet-move-old-vault-badleaf-{h1}"));
+        stage_as("d3", "v3", &bad);
+        fail();
+        assert!(bad.exists() && std::fs::remove_file(&bad).is_ok());
+        let jt = root.path().join("target-dir");
+        std::fs::create_dir(&jt).unwrap();
+        crate::win_fs::create_test_junction(&aside1, &jt);
+        fail();
+        assert!(aside1.symlink_metadata().is_ok() && std::fs::remove_dir(&aside1).is_ok());
     }
 
     #[cfg(unix)]
