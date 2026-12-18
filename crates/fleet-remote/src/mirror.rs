@@ -31,7 +31,7 @@ use fleet_relay::{
 use tokio::{
     sync::{OnceCell, mpsc, watch},
     task::JoinHandle,
-    time::Instant,
+    time::{Instant, timeout_at},
 };
 
 use crate::{
@@ -234,12 +234,7 @@ impl Mirror {
         &self,
         request: Transcript,
     ) -> Result<Arc<Prepared>, RemoteError> {
-        tokio::time::timeout(READ_TIMEOUT, self.read_transcript(request))
-            .await
-            .unwrap_or_else(|_| Err(unavailable()))
-    }
-
-    async fn read_transcript(&self, request: Transcript) -> Result<Arc<Prepared>, RemoteError> {
+        let deadline = Instant::now() + READ_TIMEOUT;
         let empty = || Arc::new(Prepared::new(projection::page(Vec::new(), None)));
         let Some(id) = request.chat else {
             return Ok(empty());
@@ -262,7 +257,11 @@ impl Mirror {
         let mut limit = TRANSCRIPT_BATCH;
         let answer = loop {
             let count = limit + u32::from(before.is_some());
-            match client.transcript_before(id, before.clone(), count).await {
+            let read = client.transcript_before(id, before.clone(), count);
+            let Ok(result) = timeout_at(deadline, read).await else {
+                break None;
+            };
+            match result {
                 Ok(mut page) => {
                     if let Some(order) = request.before
                         && page.items.pop().and_then(|item| item.order) != Some(order)
@@ -285,7 +284,9 @@ impl Mirror {
                 Err(_) => break None,
             }
         };
-        let row = match client.get_session(id).await {
+        let check = || deadline.max(Instant::now() + Duration::from_secs(1));
+        let read = client.get_session(id);
+        let row = match timeout_at(check(), read).await.map_err(|_| unavailable())? {
             Ok(row) => row,
             Err(error) if error.is_not_found() => return Ok(empty()),
             Err(_) => return Err(unavailable()),
@@ -303,7 +304,8 @@ impl Mirror {
         {
             return Ok(empty());
         }
-        match client.get_worktree_base(tree).await {
+        let base = client.get_worktree_base(tree);
+        match timeout_at(check(), base).await.map_err(|_| unavailable())? {
             Ok(base) if base.worktree == tree => {}
             Err(error) if error.is_not_found() => return Ok(empty()),
             _ => return Err(unavailable()),

@@ -40,6 +40,7 @@ pub(super) struct Data {
     missing_transcript: bool,
     oversized_transcript: bool,
     stall_transcript: bool,
+    hide_on_stall: bool,
     drop_tree_on_session: bool,
     detail_states: Vec<Session>,
     during_load: Vec<EventBody>,
@@ -374,6 +375,10 @@ async fn serve_daemon(
                     },
                     RequestBody::GetTranscript { session, page, before: Some(cursor) } => {
                         if std::mem::take(&mut data.lock().unwrap().stall_transcript) {
+                            if std::mem::take(&mut data.lock().unwrap().hide_on_stall) {
+                                let mut data = data.lock().unwrap();
+                                data.sessions.iter_mut().find(|row| row.id == session).unwrap().hidden = true;
+                            }
                             tokio::time::pause();
                             tokio::time::advance(Duration::from_secs(6)).await;
                             tokio::time::resume();
@@ -1377,6 +1382,14 @@ async fn hosted_transcript_bounds_and_exclusive_order() {
         )
         .await;
     error_code(result, "remote_snapshot_unavailable");
+    let unknown = ask(&rpc, "ipc.invoke", page_request(10)).await.unwrap();
+    daemon.data.lock().unwrap().hide_on_stall = true;
+    daemon.data.lock().unwrap().stall_transcript = true;
+    let timeout = RequestTimeout::After(Duration::from_secs(8));
+    let call = rpc.request("ipc.invoke", page_request(1), timeout);
+    let hidden = call.await.unwrap();
+    let bytes = |page: &Value| fleet_relay::codec::write(page).unwrap();
+    assert_eq!(bytes(&hidden), bytes(&unknown));
     finish(host, root).await;
 }
 
