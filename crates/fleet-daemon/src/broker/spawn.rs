@@ -1,6 +1,8 @@
 //! `fleet_delegate`: accepting a delegation, admission, and launching the
 //! child session.
 
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -21,6 +23,7 @@ use fleet_store::broker_delivery::{
 use fleet_store::slot_reservation::SlotReservationProof;
 use fleet_store::{StoreError, WriteCmd};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -162,7 +165,59 @@ fn first_line(text: &str, max: usize) -> CompactString {
         .unwrap_or_default()
 }
 
+fn prompt_under(path: &Path, real: &Path, root: &Path) -> bool {
+    let Ok(canonical) = root.canonicalize() else {
+        return false;
+    };
+    real.starts_with(&canonical)
+        && (path == real
+            || path
+                .strip_prefix(root)
+                .is_ok_and(|suffix| canonical.join(suffix) == real))
+}
+
 impl Inner {
+    async fn read_prompt_file(
+        &self,
+        parent: &Session,
+        path: &str,
+        max: usize,
+    ) -> Result<String, ToolError> {
+        use fleet_core::attachment::paths::{checked_path, open_regular};
+
+        let unreadable = || ToolError::invalid("prompt_file_unreadable");
+        let path = PathBuf::from(path);
+        if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+            return Err(unreadable());
+        }
+        let home = self.deps.paths.home.clone();
+        let cwd = parent.cwd.clone();
+        let owner = parent.worktree_id.or(parent.checkout);
+        let index = Arc::clone(&self.worktrees);
+        index
+            .wait_for_reference_index()
+            .await
+            .map_err(|_| unreadable())?;
+        tokio::task::spawn_blocking(move || {
+            let real = checked_path(&path, &home).ok()?;
+            let checkout = index.reference_checkout(&cwd, owner, &cwd).ok()?;
+            if !prompt_under(&path, &real, checkout.as_deref().unwrap_or(&cwd))
+                && !prompt_under(&path, &real, &std::env::temp_dir())
+            {
+                return None;
+            }
+            index.reference_checkout(&real, owner, &cwd).ok()?;
+            let file = open_regular(&real).ok()?;
+            let mut text = String::new();
+            file.take(max as u64 + 1).read_to_string(&mut text).ok()?;
+            (text.len() <= max && !text.trim().is_empty()).then_some(text)
+        })
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(unreadable)
+    }
+
     // ---- the tool --------------------------------------------------------------
 
     pub(super) async fn tool_delegate(
@@ -209,7 +264,18 @@ impl Inner {
         }
         let if_busy = args.if_busy.unwrap_or_default();
         let caps = Caps::of(&limits);
-        let plan = self.plan(&parent, &processes, &args, caps.prompt).await?;
+        let prompt = match (&args.prompt, &args.prompt_file) {
+            (Some(text), None) => prompt_text(text, "prompt", caps.prompt)?,
+            (None, Some(path)) => self.read_prompt_file(&parent, path, caps.prompt).await?,
+            _ => return Err(ToolError::invalid("supply exactly one prompt source")),
+        };
+        let prompt_sha256 = data_encoding::HEXLOWER.encode(&Sha256::digest(prompt.as_bytes()));
+        if let Some(expected) = &args.expect_prompt_sha256
+            && !expected.eq_ignore_ascii_case(&prompt_sha256)
+        {
+            return Err(ToolError::invalid("prompt_sha256_mismatch"));
+        }
+        let plan = self.plan(&parent, &processes, &args, prompt).await?;
         // Kept with the job: its launch checks the planned mode against the
         // parent's authority again (the spawn may wait in its tree's queue).
         let authority = crate::reach::QueuedAuthority {
@@ -336,6 +402,8 @@ impl Inner {
             "ok": true,
             "delegate": child,
             "title": plan.title,
+            "prompt_sha256": prompt_sha256,
+            "prompt_bytes": plan.prompt.len(),
             "generation": 1,
             "depth": depth,
             "harness": harness_label(plan.harness.kind),
@@ -461,10 +529,8 @@ impl Inner {
         parent: &Session,
         processes: &crate::reach::HarnessProcesses,
         args: &DelegateArgs,
-        max_prompt: usize,
+        prompt: String,
     ) -> Result<LaunchPlan, ToolError> {
-        let prompt = prompt_text(&args.prompt, "prompt", max_prompt)?;
-
         // Agent family, agent, model: inherit the parent's within a family.
         let kind: HarnessKind = args.harness.map_or(parent.harness.kind, Into::into);
         let Some(driver) = self.drivers.get(kind) else {
@@ -772,6 +838,7 @@ impl Inner {
                 .map(CompactString::from),
             title,
             prompt,
+            file_prompt: args.prompt_file.is_some(),
             permission_lowered,
         })
     }

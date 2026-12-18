@@ -748,6 +748,11 @@ well: `fleet_delegate {model?, reasoning_effort?}` (alias `effort`) and
 (see [references/delegation.md](references/delegation.md)). A level the agent or model
 refuses is rejected up front with the accepted ones named.
 
+For `fleet_delegate`, supply exactly one of `prompt` or `prompt_file`.
+Use an absolute file path in your checkout or the system temp folder.
+Fleet preserves file bytes and trims inline text. Use `expect_prompt_sha256`
+to check either source. The receipt includes `prompt_sha256` and `prompt_bytes`.
+
 `fleet_session_set {session, speed: "normal" | "fast" | "ultrafast"}` sets Codex
 inference speed independently of reasoning effort. It is persisted and applies before
 the next turn (including resume), never during one. `fleet_session_create` also accepts

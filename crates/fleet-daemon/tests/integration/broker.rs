@@ -1141,6 +1141,163 @@ async fn a_delegate_runs_reports_once_and_its_answer_is_pulled() {
     assert_eq!(events.notice_turns(root.id).len(), 1);
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_preserves_bytes() {
+    use sha2::{Digest, Sha256};
+
+    let rig = rig(limits()).await;
+    let root = rig.root(FAST).await;
+    let path = rig.source.join("task");
+    let text = "  first\r\nsecond λ\t\r\n";
+    std::fs::write(&path, text).unwrap();
+    let hash = data_encoding::HEXLOWER.encode(&Sha256::digest(text.as_bytes()));
+    let args = json!({"prompt_file": path, "expect_prompt_sha256": hash.to_ascii_uppercase()});
+    let (out, failed) = rig.host_call(root.id, "fleet_delegate", args).await;
+    assert!(!failed, "{out}");
+    assert_eq!(out["prompt_sha256"], hash);
+    assert_eq!(out["prompt_bytes"], text.len());
+    let child = id_of(&out, "delegate");
+    rig.reported(root.id, child).await;
+    assert_eq!(rig.user_texts(child).await, [text]);
+    let replies = rig.texts(child, Role::Assistant).await;
+    assert_eq!(replies, [format!("echo: {text}")]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrong_hash_starts_nothing() {
+    let rig = rig(limits()).await;
+    let root = rig.root(FAST).await;
+    let path = rig.source.join("task");
+    std::fs::write(&path, "task").unwrap();
+    for args in [
+        json!({"prompt": "task", "expect_prompt_sha256": "0".repeat(64)}),
+        json!({"prompt": "task", "expect_prompt_sha256": "bad"}),
+        #[cfg(unix)]
+        json!({"prompt_file": path, "expect_prompt_sha256": "0".repeat(64)}),
+    ] {
+        let (out, _) = rig.host_call(root.id, "fleet_delegate", args).await;
+        assert_eq!(out["error"]["code"], "invalid_request");
+        let message = out["error"]["message"].as_str().unwrap();
+        assert!(message.contains("prompt_sha256_mismatch"));
+    }
+    let filter = SessionFilter {
+        parent: Some(root.id),
+        ..SessionFilter::default()
+    };
+    let children = rig
+        .kernel
+        .sessions
+        .list(filter, PageRequest::first(1))
+        .await
+        .unwrap();
+    assert!(children.items.is_empty());
+    assert!(rig.delegations(root.id).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exclusive_prompt_source() {
+    let rig = rig(limits()).await;
+    let root = rig.root(FAST).await;
+    let both = json!({"prompt": "task", "prompt_file": "task"});
+    for args in [both, json!({})] {
+        let (out, _) = rig.host_call(root.id, "fleet_delegate", args).await;
+        assert_eq!(out["error"]["code"], "invalid_request");
+        let message = out["error"]["message"].as_str().unwrap();
+        assert!(message.contains("exactly one"));
+    }
+    assert!(rig.delegations(root.id).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn receipt_matches_prompt() {
+    let rig = rig(limits()).await;
+    let root = rig.root(FAST).await;
+    let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let args = json!({"message": "  abc\n", "expect_prompt_sha256": hash});
+    let (out, _) = rig.host_call(root.id, "fleet_delegate", args).await;
+    assert_eq!(out["prompt_sha256"], hash);
+    assert_eq!(out["prompt_bytes"], 3);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prompt_file_boundary() {
+    use std::os::unix::fs::symlink;
+
+    let rig = rig(limits()).await;
+    let root = rig.root(FAST).await;
+    rig.set_limits(&[("max_prompt_bytes", Some(1024))]).await;
+    let dir = &rig.source;
+    let protected = rig.home.join("task");
+    std::fs::write(&protected, "private text").unwrap();
+    std::fs::write(dir.join("task"), "task").unwrap();
+    std::fs::write(dir.join("large"), "x".repeat(1025)).unwrap();
+    std::fs::write(dir.join("blank"), " \r\n").unwrap();
+    std::fs::write(dir.join("binary"), [0xff]).unwrap();
+    symlink(dir, dir.join("link")).unwrap();
+    symlink(dir.join("task"), dir.join("leaf")).unwrap();
+    let fifo = dir.join("fifo");
+    let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(status.success());
+    for path in [
+        Path::new("/etc/hosts").canonicalize().unwrap(),
+        protected,
+        PathBuf::from("task"),
+        dir.join("../src/task"),
+        dir.join("link/task"),
+        dir.join("leaf"),
+        fifo,
+        dir.clone(),
+        dir.join("large"),
+        dir.join("blank"),
+        dir.join("binary"),
+    ] {
+        let args = json!({"prompt_file": path});
+        let (out, _) = rig.host_call(root.id, "fleet_delegate", args).await;
+        assert_eq!(
+            out["error"]["code"],
+            "invalid_request",
+            "{}",
+            path.display()
+        );
+        let message = out["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("prompt_file_unreadable"),
+            "{}",
+            path.display()
+        );
+        assert!(!message.contains("private text"));
+    }
+    assert!(rig.delegations(root.id).await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_merge_keeps_file_prompt() {
+    let rig = rig(Limits {
+        max_tree_concurrency: 1,
+        ..limits()
+    })
+    .await;
+    let root = rig.root(FAST).await;
+    let hold = json!({"prompt": held_prompt("hold"), "agent": FAST});
+    let (hog, _) = rig.host_call(root.id, "fleet_delegate", hold).await;
+    let path = rig.source.join("task");
+    std::fs::write(&path, "task\n").unwrap();
+    let args = json!({"prompt_file": path});
+    let (out, _) = rig.host_call(root.id, "fleet_delegate", args).await;
+    assert_eq!(out["status"], "queued");
+    assert_eq!(out["prompt_bytes"], 5);
+    let child = id_of(&out, "delegate");
+    let args = json!({"delegate": child, "message": "more"});
+    let (out, _) = rig.host_call(root.id, "fleet_delegate_message", args).await;
+    assert_eq!(out["error"]["code"], "conflict");
+    rig.release_turn(id_of(&hog, "delegate")).await;
+    rig.reported(root.id, child).await;
+    assert_eq!(rig.user_texts(child).await, ["task\n"]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn arguments_in_both_spellings_and_prefixed_names_work_and_errors_are_clear() {
     let rig = rig(limits()).await;

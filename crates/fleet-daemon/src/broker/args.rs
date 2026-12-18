@@ -169,7 +169,12 @@ pub(crate) struct DelegateArgs {
     /// conversation and none of your context, so include everything it needs:
     /// goal, relevant file paths, constraints, and what to report back.
     #[serde(alias = "message")]
-    pub(crate) prompt: String,
+    pub(crate) prompt: Option<String>,
+    /// Absolute path to a nonblank UTF-8 file in your checkout or the system temp folder.
+    /// Fleet preserves all bytes. Do not use links, `..` or protected stores.
+    pub(crate) prompt_file: Option<String>,
+    /// SHA-256 of the file bytes or trimmed inline prompt (64 hex digits, either case).
+    pub(crate) expect_prompt_sha256: Option<String>,
     /// Short label for the task (at most 80 characters), shown in completion
     /// notices and in the UI. Defaults to the first line of the prompt.
     #[serde(default, alias = "task_name", alias = "title", alias = "name")]
@@ -479,9 +484,7 @@ mod tests {
     fn null_arguments_are_an_empty_object() {
         let a: DelegatesArgs = parse(serde_json::Value::Null).unwrap();
         assert!(a.under.is_none());
-        let err = parse::<DelegateArgs>(serde_json::Value::Null).unwrap_err();
-        assert_eq!(err.code, "invalid_request");
-        assert!(err.message.contains("prompt"), "{}", err.message);
+        assert!(parse::<DelegateArgs>(serde_json::Value::Null).is_ok());
     }
 
     #[test]

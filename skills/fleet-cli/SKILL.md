@@ -1624,7 +1624,9 @@ Every live session gets eleven tools injected by the daemon (`fleet_delegate`,
 `fleet_delegate_output`, `fleet_delegates`, `fleet_delegate_message`,
 `fleet_delegate_stop`, `fleet_send_message`, `fleet_sessions`, `fleet_get_base_branch`,
 `fleet_set_base_branch`, `fleet_session_usage`, `fleet_send_focused_response`; see the `fleet-mcp`
-skill). The CLI is how a human or supervising agent *observes* that:
+skill). The `fleet_delegate` tool takes `prompt` or `prompt_file`, not both.
+Use `expect_prompt_sha256` to check the prompt before launch. These arguments apply only to MCP.
+The CLI is how a human or supervising agent *observes* that:
 
 Automatic delegate retries are off by default. To enable them, set `[daemon].delegate_retries` to `true`. Fleet tracks the known limits of automatic delegate retries as follow-up work.
 
