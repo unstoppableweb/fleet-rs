@@ -9154,18 +9154,21 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
 - **Delegate prompt.** `fleet_delegate` takes exactly one of `prompt` (alias
   `message`) or `prompt_file`. The broker trims inline text. It reads a file
   once before admission on a blocking worker. The absolute path must resolve
-  inside the caller's checkout or the system temp folder. Without a checkout,
-  only the temp folder applies. A trusted root alias can cause refusal in one
-  direction: the broker accepts the canonical path for an alias root, but can
-  refuse the alias path for a canonical root. The broker rejects `..`, links
-  below either root, other checkouts, protected stores and Fleet state outside
-  the caller's checkout. It uses the attachment policy and requires a secure
-  open of a regular file. It reads at most `max_prompt_bytes` plus one byte.
+  inside the caller's checkout or the daemon's temp folder (`TMPDIR` or the system default).
+  A directory-only session uses its innermost attached checkout.
+  The broker refuses file prompts from directory-only sessions inside an owned checkout.
+  Without a checkout, only the temp folder applies. The checkout root must be canonical.
+  Only the temp root permits an alias: the broker accepts its canonical path but can
+  refuse an alias for a canonical root. The broker rejects `..`, links below either root,
+  other checkouts and protected stores. The reference policy applies inside the caller's
+  own Fleet worktree. Fleet state outside that checkout stays protected.
+  The broker requires a secure open of a regular file.
+  It reads at most `max_prompt_bytes` plus one byte.
   It accepts nonblank UTF-8 up to the limit (default 65,536 bytes). Only file
   prompts have a byte guarantee. Fleet passes literal file text to the adapter
   with CRLF intact and no reference expansion.
-  The child transcript includes the prompt for either source. If `description`
-  is absent or blank, the title is the first nonblank line of an inline prompt
+  For both sources, the child transcript, live item events and answer excerpt can show the prompt.
+  If `description` is absent or blank, the title is the first nonblank line of an inline prompt
   or `prompt file ` plus the first 12 hex digits of the file's SHA-256 digest.
   The broker checks `expect_prompt_sha256` against the prompt before admission.
   Each receipt gives `prompt_sha256` and `prompt_bytes` for the file bytes or

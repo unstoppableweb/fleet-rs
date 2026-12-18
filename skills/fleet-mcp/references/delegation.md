@@ -83,12 +83,15 @@ errors                 -> {"ok":false,"error":{"code":"invalid_request","message
 `fleet_delegate`
 - Supply exactly one of `prompt` (alias `message`) or `prompt_file`. The delegate starts
   with an **empty conversation**. Include the goal, paths, constraints and expected report.
-  The child transcript includes the prompt for either source. Fleet trims inline text.
-  The limit for either source is `max_prompt_bytes` (default 64 KiB).
-- `prompt_file`: absolute path to a regular file in your checkout or the system temp folder.
-  Without a checkout, use only the temp folder. Use the canonical path. A trusted root
-  alias can cause refusal in one direction: Fleet accepts the canonical path for an alias
-  root, but can refuse the alias path for a canonical root. Use nonblank UTF-8. Fleet sends
+  For both sources, the child transcript, live item events and answer excerpt can show the prompt.
+  Fleet trims inline text. The limit for either source is `max_prompt_bytes` (default 64 KiB).
+- `prompt_file`: absolute path to a regular file in your checkout or the daemon's temp folder.
+  The daemon uses `TMPDIR` or the system default. A directory-only session uses its
+  innermost attached checkout. Fleet refuses file prompts from directory-only sessions
+  inside an owned checkout. Without a checkout, use only the temp folder.
+  The reference policy applies inside your own Fleet worktree.
+  The checkout root must be canonical. Only the temp root permits an alias: Fleet accepts
+  its canonical path but can refuse an alias for a canonical root. Use nonblank UTF-8. Fleet sends
   file text to the adapter without reference expansion. Only file prompts preserve all
   bytes, including CRLF. Do not use `..`, links, other checkouts, protected stores or
   Fleet state outside your checkout. A file error returns

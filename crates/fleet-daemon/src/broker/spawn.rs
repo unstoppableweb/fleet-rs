@@ -165,7 +165,8 @@ fn first_line(text: &str, max: usize) -> CompactString {
         .unwrap_or_default()
 }
 
-fn prompt_under(path: &Path, real: &Path, root: &Path) -> bool {
+fn prompt_under_temp(path: &Path, real: &Path) -> bool {
+    let root = std::env::temp_dir();
     let Ok(canonical) = root.canonicalize() else {
         return false;
     };
@@ -202,11 +203,12 @@ impl Inner {
             let location = SourceLocation::resolve(&path).ok()?;
             let checkout = index.reference_checkout(&cwd, owner, &cwd).ok()?;
             let real = location.path();
-            if !checkout
-                .as_deref()
-                .is_some_and(|root| prompt_under(&path, real, root))
-                && !prompt_under(&path, real, &std::env::temp_dir())
-            {
+            let in_checkout = checkout.as_deref().is_some_and(|root| {
+                path == real
+                    && real.starts_with(root)
+                    && root.canonicalize().is_ok_and(|canonical| canonical == root)
+            });
+            if !in_checkout && !prompt_under_temp(&path, real) {
                 return None;
             }
             let allowed = index.reference_checkout(real, owner, &cwd).ok()?;

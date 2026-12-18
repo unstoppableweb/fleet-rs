@@ -1264,6 +1264,26 @@ async fn file_without_checkout_only_temp() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn file_checkout_root_must_be_canonical() {
+    let (rig, root) = file_caller(drivers()).await;
+    let path = root.cwd.join("README");
+    let target = root.cwd.with_file_name("target");
+    let temp = std::env::temp_dir().canonicalize().unwrap();
+    assert_eq!(root.cwd.canonicalize().unwrap(), root.cwd);
+    assert!(!target.starts_with(temp));
+    let args = json!({"prompt_file": path});
+    let (_, child) = rig.delegate_row(root.id, args).await;
+    rig.reported(root.id, child.id).await;
+    assert_eq!(rig.user_texts(child.id).await, ["hello\n"]);
+
+    std::fs::rename(&root.cwd, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &root.cwd).unwrap();
+    assert_eq!(root.cwd.canonicalize().unwrap(), target);
+    refuse_file(&rig, root.id, &target.join("README")).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn file_refuses_other_checkouts() {
     let rig = rig(limits()).await;
     let root = rig.root(FAST).await;
@@ -1410,6 +1430,28 @@ async fn prompt_file_boundary() {
         assert!(!message.contains("private text"));
     }
     assert!(rig.delegations(root.id).await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_prompt_refuses_settings_edit() {
+    let rig = rig(limits()).await;
+    rig.set_limits(&[("max_tree_concurrency", Some(1))]).await;
+    let root = rig.root(FAST).await;
+    let (_, busy) = delegate(&rig, root.id, &held_prompt("wait"), FAST).await;
+    let args = json!({"prompt_file": root.cwd.join("README"), "model": "fake-fast"});
+    let (out, _) = rig.host_call(root.id, "fleet_delegate", args).await;
+    assert_eq!(out["status"], "queued");
+    assert_eq!(out["model"], "fake-fast");
+    let child = id_of(&out, "delegate");
+    let edit = json!({"delegate": child, "message": "more", "model": "fake-deep"});
+    let (reply, _) = rig.host_call(root.id, "fleet_delegate_message", edit).await;
+    assert_eq!(reply["error"]["code"], "conflict");
+    let record = rig.delegation(root.id, child).await;
+    assert_eq!(record.status, DelegationStatus::Queued);
+    rig.release_turn(busy).await;
+    rig.reported(root.id, child).await;
+    assert_eq!(rig.session(child).await.model.as_deref(), Some("fake-fast"));
 }
 
 #[cfg(unix)]
