@@ -9287,7 +9287,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     lets a deep or wide tree run in a small `max_live_sessions`: a tree pins its
     root and the (at most `max_tree_concurrency`) turns it is running, not one
     session per waiting parent. A delegate holding its own background tasks
-    still cannot be parked or evicted (§7); the background timeout bounds that hold.
+    still cannot be parked or evicted (§7). The timeout limits only the delegation wait.
   - *Retry wait.* The daemon can retry a delegate turn after a short wait if a
     retryable failure includes a provider retry hint. It allows up to five
     retries. A new turn from the person in the delegate session ends the wait.

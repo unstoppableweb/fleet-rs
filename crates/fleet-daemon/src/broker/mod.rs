@@ -839,6 +839,18 @@ impl SessionHooks for Hooks {
             .is_some_and(|inner| inner.state.lock().runs.contains_key(&session))
     }
 
+    fn holds_followup(&self, session: SessionId, life: Option<(i64, i64)>) -> bool {
+        self.0.upgrade().is_some_and(|inner| {
+            let state = inner.state.lock();
+            let run = state.runs.get(&session);
+            if inner.delivery.get().is_none() {
+                return run.is_some_and(|run| !run.settling);
+            }
+            run.and_then(state::Run::installed_timed_wait)
+                .is_some_and(|(end, _)| life == Some((end.key.incarnation, end.turn.life)))
+        })
+    }
+
     fn protect_idle_wait(&self, session: SessionId, life: (i64, i64)) -> Option<bool> {
         let inner = self.0.upgrade()?;
         let state = &mut *inner.state.lock();

@@ -1429,6 +1429,16 @@ impl Inner {
                 verdict,
                 SettlementCommit::Unresolved | SettlementCommit::Refused
             ) {
+                use fleet_store::broker_delivery::{GenerationState, generation as lookup};
+                let store = &inner.deps.store;
+                if record.reason.as_deref() == Some("background_wait_timeout")
+                    && let Ok(Some(row)) = store.read(move |db| lookup(db, generation)).await
+                    && row.state == GenerationState::Settled
+                    && row.record.status == DelegationStatus::Stopped
+                    && row.record.reason.as_deref() == Some("stale_owner_released")
+                {
+                    return;
+                }
                 tracing::error!(
                     ?generation,
                     ?operation,
@@ -1540,6 +1550,35 @@ impl Inner {
                 SettlementCommit::Unresolved
             }
             Err(_) => SettlementCommit::Unresolved,
+        }
+    }
+
+    pub(super) async fn finish_wait_stop(self: Arc<Self>, owner: OwnerSnapshot, row: Generation) {
+        let id = GenerationId::from(&row.record);
+        let finish = |st: &mut State| {
+            let run = st.runs.get_mut(&id.child)?;
+            let wait = run.background_wait.as_ref()?;
+            let mut proof = wait.proof?;
+            proof.key.revision = proof.key.revision.checked_add(1)?;
+            if GenerationId::from(&run.rec) != id
+                || wait.phase != ExpiryPhase::Applying
+                || wait.epoch != run.background_epoch
+                || wait.proof != run.owned_wait
+                || (proof.key, Some(proof.turn)) != (owner.key, owner.turn)
+                || proof.evidence != EndEvidence::Waiting(owner.wait?)
+            {
+                return None;
+            }
+            let waiters = std::mem::take(&mut run.settlement_waiters);
+            let settled = self.finish_settlement(st, row.record, SettlementState::Committed);
+            Some((settled, waiters))
+        };
+        let apply = self.reconcile_settlement_report_with(id, row.report, finish);
+        if let Some((settled, waiters)) = apply.await {
+            self.follow(settled);
+            for waiter in waiters {
+                let _ = waiter.send(true);
+            }
         }
     }
 

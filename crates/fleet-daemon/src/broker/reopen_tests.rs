@@ -18758,6 +18758,57 @@ async fn expiry_followup_before_apply() {
     rig.kernel.shutdown().await;
 }
 
+#[tokio::test]
+async fn native_after_expiry_can_park() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    let inner = rig.inner();
+    let (ready, apply) = inner.gates.settlement_receipt_ready.arm(child);
+    expire_background(&rig, child);
+    tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+    apply.send(()).unwrap();
+    let removed = || async { (!inner.state.lock().runs.contains_key(&child)).then_some(()) };
+    wait_for("expired run removal", removed).await;
+    let turn = native_start(&rig, child).await;
+    native_end(&rig, child, turn).await;
+    rig.actor_idle(child).await;
+    clear_background(&rig, child).await;
+    rig.kernel.sessions.park(child).await.unwrap();
+    assert_eq!(rig.state(child).await, SessionState::Parked);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn expiry_park_stop_resume() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    clear_background(&rig, child).await;
+    let (settling, settle) = rig.inner().persist.before_settle.arm(child);
+    expire_background(&rig, child);
+    tokio::time::timeout(WAIT, settling).await.unwrap().unwrap();
+    rig.kernel.sessions.park(child).await.unwrap();
+    let removed = || async { (!rig.kernel.sessions.is_live(child)).then_some(()) };
+    wait_for("the parked actor to unregister", removed).await;
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = crate::ctx::Caller::Person;
+    let stop = RequestBody::StopSession {
+        id: child,
+        scope: StopScope::Session,
+    };
+    rig.kernel.handle(&ctx, stop).await.unwrap();
+    settle.send(()).unwrap();
+    rig.resume(child).await;
+    assert!(!rig.inner().state.lock().runs.contains_key(&child));
+    let result = record(&rig, root, child).await;
+    assert_eq!(result.results.len(), 1);
+    assert_eq!(result.results[0].status, DelegationStatus::Stopped);
+    rig.kernel.shutdown().await;
+}
+
 const RETRY_ANSWER: &str = "Retry this delegate after settlement.";
 const EXPIRED_ANSWER: &str = "the wait expired; start a new delegate";
 

@@ -9705,8 +9705,12 @@ impl Actor {
         }
         // Set before publishing Idle or awaiting anything: the task set may
         // clear before the broker consumes this turn's completion hook.
-        self.background_followup =
-            delegate && background && matches!(outcome, TurnOutcome::Completed);
+        let hooks = self.env.hooks();
+        self.background_followup = delegate
+            && background
+            && matches!(outcome, TurnOutcome::Completed)
+            && (owned.is_some() && source == TurnEndSource::Provider
+                || hooks.is_some_and(|hook| hook.holds_followup(self.id, self.live.writer_life)));
         self.live
             .background
             .store(background || self.background_followup, Ordering::Release);
