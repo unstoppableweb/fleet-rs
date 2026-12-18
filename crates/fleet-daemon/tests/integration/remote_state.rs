@@ -5,7 +5,7 @@
 )]
 use crate::test_tempdir as tempfile;
 
-use fleet_core::remote::RemoteState;
+use fleet_core::remote::{MessagingChange, MessagingChannel, RemoteMessaging, RemoteState};
 use fleet_daemon::{DaemonConfig, DriverRegistry, Paths, ctx::RequestCtx};
 use fleet_proc::Supervisor;
 use fleet_protocol::{RequestBody, ResponseBody};
@@ -49,6 +49,123 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 use tokio_util::sync::CancellationToken;
+
+#[tokio::test]
+async fn messaging_defaults_have_no_targets() {
+    use MessagingChannel::{Discord, Slack, Telegram};
+
+    let rig = Rig::new(Origin::production()).await;
+    let settings = rig.remote.get_remote_messaging();
+    assert!(settings.master);
+    for channel in [Slack, Telegram, Discord] {
+        let target = &settings.channels[&channel];
+        assert!(!target.enabled);
+        assert_eq!(target.worktree, None);
+        assert_eq!(target.model, None);
+    }
+    rig.canopy.shutdown().await;
+}
+
+#[test]
+fn messaging_needs_master_channel_and_worktree() {
+    let mut settings = RemoteMessaging::default();
+    let channel = MessagingChannel::Telegram;
+    settings.channels.get_mut(&channel).unwrap().enabled = true;
+    assert!(!settings.active(channel));
+    settings.channels.get_mut(&channel).unwrap().worktree = Some(fleet_core::WorktreeId::new());
+    assert!(settings.active(channel));
+    settings.master = false;
+    assert!(!settings.active(channel));
+}
+
+#[test]
+fn messaging_master_leaves_channels_off() {
+    let mut settings = RemoteMessaging::default();
+    let channel = MessagingChannel::Discord;
+    settings.channels.get_mut(&channel).unwrap().worktree = Some(fleet_core::WorktreeId::new());
+    for enabled in [false, true] {
+        settings.apply(MessagingChange::Master { enabled });
+        assert_eq!(settings.master, enabled);
+        assert!(!settings.active(channel));
+        assert!(!settings.channels[&channel].enabled);
+    }
+}
+
+async fn messaging(paths: &Paths, canopy_origin: Origin, body: RequestBody) -> RemoteMessaging {
+    let kernel = fleet_daemon::test_support::open(
+        paths.clone(),
+        DaemonConfig {
+            canopy_origin,
+            ..DaemonConfig::default()
+        },
+        DriverRegistry::new(),
+        Supervisor::new(),
+    )
+    .await
+    .expect("open messaging test kernel");
+    let mut events = kernel
+        .bus()
+        .subscribe(
+            SubscriptionFilter {
+                include_catalogs: true,
+                ..SubscriptionFilter::default()
+            },
+            None,
+        )
+        .expect("subscribe to catalog changes");
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = fleet_daemon::ctx::Caller::Person;
+    let write = matches!(body, RequestBody::SetRemoteMessaging(_));
+    let reply = kernel
+        .handle(&ctx, body)
+        .await
+        .expect("call messaging method");
+    let ResponseBody::RemoteMessaging(settings) = reply else {
+        panic!("expected messaging settings")
+    };
+    if write {
+        kernel.deps.catalogs.flush_now();
+        next_remote_notice(&mut events, "messaging settings").await;
+    }
+    kernel.shutdown().await;
+    settings
+}
+
+#[tokio::test]
+async fn messaging_survives_store_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(temp.path().join("fleet"));
+    let channel = MessagingChannel::Slack;
+    let worktree = Some(fleet_core::WorktreeId::new());
+    let change = RequestBody::SetRemoteMessaging(MessagingChange::Channel {
+        channel,
+        enabled: Some(true),
+        worktree,
+        model: Some("small".into()),
+    });
+    let origin = Origin::production();
+    let saved = messaging(&paths, origin.clone(), change).await;
+    let settings = messaging(&paths, origin, RequestBody::GetRemoteMessaging).await;
+    assert!(settings.active(channel));
+    assert_eq!(settings.channels[&channel].worktree, worktree);
+    assert_eq!(settings.channels[&channel].model.as_deref(), Some("small"));
+    assert_eq!(settings, saved);
+}
+
+#[tokio::test]
+async fn messaging_get_uses_only_the_daemon_origin() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(temp.path().join("fleet"));
+    let first = Origin::parse("http://127.0.0.1:8101").unwrap();
+    let second = Origin::parse("http://127.0.0.1:8102").unwrap();
+    let change = RequestBody::SetRemoteMessaging(MessagingChange::Master { enabled: false });
+    let saved = messaging(&paths, first.clone(), change).await;
+    assert!(!saved.master);
+    let get = RequestBody::GetRemoteMessaging;
+    let other = messaging(&paths, second, get.clone()).await;
+    assert_eq!(other, RemoteMessaging::default());
+    assert_eq!(messaging(&paths, first, get).await, saved);
+}
 
 #[tokio::test]
 async fn disabled_snapshot_is_available_without_a_network_or_keychain() {

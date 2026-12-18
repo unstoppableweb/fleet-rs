@@ -1123,6 +1123,13 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
             args: serde_json::json!({"scope": "tree"}),
         },
         RequestBody::ListSessionMcpServers,
+        RequestBody::GetRemoteMessaging,
+        RequestBody::SetRemoteMessaging(fleet_core::remote::MessagingChange::Channel {
+            channel: fleet_core::remote::MessagingChannel::Slack,
+            enabled: Some(true),
+            worktree: Some(worktree_id()),
+            model: Some("small".into()),
+        }),
     ]
 }
 
@@ -1854,6 +1861,7 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
                 readiness: McpReadiness::Configured,
             }],
         }),
+        ResponseBody::RemoteMessaging(fleet_core::remote::RemoteMessaging::default()),
     ]
 }
 

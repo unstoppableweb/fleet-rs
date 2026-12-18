@@ -11331,6 +11331,9 @@ It sends a device update when the name changes.
 
 - `remote.settings/<origin key>` stores `{enabled, name}`.
   The default name is `<hostname> (fleet)`.
+- `remote.messaging/<origin key>` stores a master switch (on by default) and
+  Slack, Telegram and Discord settings (off, no worktree or model by default).
+  A channel needs the master switch, its own switch and a worktree.
 - `remote.identity/<origin key>` stores a stable install UUID and public identity data.
 - `remote.devices/<origin key>` stores public device pins.
   Each pin records its ID, name, platform, kind, public key and pairing time.
@@ -11383,6 +11386,9 @@ The state never contains the link or its secret.
 States are `off`, `signed_out`, `connecting`, `online` and `error`.
 An error carries a public `reason` and optional `detail`.
 Devices include their kind. Sessions include the device name, kind and start time.
+`get_remote_messaging` and `set_remote_messaging` return the origin's messaging
+settings. A change applies to the master switch or one channel. Omitted fields
+keep their values. Only the person can call these two methods.
 `set_remote_control`, `open_remote_pairing`, `close_remote_pairing`,
 `decide_remote_pairing`, `remove_remote_device` and `disconnect_remote_session`
 are person-only methods.

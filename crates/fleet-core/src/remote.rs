@@ -12,6 +12,86 @@ use serde::{Deserialize, Serialize};
 
 use crate::Timestamp;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessagingChannel {
+    Slack,
+    Telegram,
+    Discord,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelSettings {
+    pub enabled: bool,
+    pub worktree: Option<crate::WorktreeId>,
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteMessaging {
+    pub master: bool,
+    pub channels: std::collections::BTreeMap<MessagingChannel, ChannelSettings>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+pub enum MessagingChange {
+    Master {
+        enabled: bool,
+    },
+    Channel {
+        channel: MessagingChannel,
+        enabled: Option<bool>,
+        worktree: Option<crate::WorktreeId>,
+        model: Option<String>,
+    },
+}
+
+impl Default for RemoteMessaging {
+    fn default() -> Self {
+        use MessagingChannel::{Discord, Slack, Telegram};
+        Self {
+            master: true,
+            channels: [Slack, Telegram, Discord]
+                .map(|channel| (channel, ChannelSettings::default()))
+                .into(),
+        }
+    }
+}
+
+impl RemoteMessaging {
+    pub fn active(&self, channel: MessagingChannel) -> bool {
+        self.master
+            && self
+                .channels
+                .get(&channel)
+                .is_some_and(|target| target.enabled && target.worktree.is_some())
+    }
+
+    pub fn apply(&mut self, change: MessagingChange) {
+        match change {
+            MessagingChange::Master { enabled } => self.master = enabled,
+            MessagingChange::Channel {
+                channel,
+                enabled,
+                worktree,
+                model,
+            } => {
+                let target = self.channels.entry(channel).or_default();
+                if let Some(enabled) = enabled {
+                    target.enabled = enabled;
+                }
+                if worktree.is_some() {
+                    target.worktree = worktree;
+                }
+                if model.is_some() {
+                    target.model = model;
+                }
+            }
+        }
+    }
+}
+
 /// Remote Control as `get_remote_control` reports it, from memory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteControl {

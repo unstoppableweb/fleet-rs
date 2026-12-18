@@ -2043,6 +2043,8 @@ fn golden_json_requests() {
             matches!(
                 body,
                 RequestBody::GetRemoteControl
+                    | RequestBody::GetRemoteMessaging
+                    | RequestBody::SetRemoteMessaging(_)
                     | RequestBody::SetRemoteControl { .. }
                     | RequestBody::DecideRemotePairing { .. }
                     | RequestBody::RemoveRemoteDevice { .. }
@@ -2099,6 +2101,10 @@ fn golden_json_requests() {
                 acp_binding_id + 5
             } else if matches!(&body, RequestBody::ListSessionMcpServers) {
                 acp_binding_id + 6
+            } else if matches!(&body, RequestBody::GetRemoteMessaging) {
+                acp_binding_id + 7
+            } else if matches!(&body, RequestBody::SetRemoteMessaging(_)) {
+                acp_binding_id + 8
             } else if matches!(&body, RequestBody::GetSessionUsage { .. }) {
                 token_usage_id
             } else if matches!(&body, RequestBody::RefreshCanopyAccount) {

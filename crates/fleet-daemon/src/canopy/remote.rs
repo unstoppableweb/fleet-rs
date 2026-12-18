@@ -15,9 +15,9 @@ use fleet_canopy::{CanopyError, Origin};
 use fleet_core::{
     Timestamp,
     remote::{
-        AdmitRefusal, LeaseEnd, MintFailure, PairingOutcome, PairingRequest, PinRecord,
-        RemoteControl, RemoteDevice, RemoteErrorReason, RemoteKind, RemotePairing,
-        RemotePairingLink, RemotePairingRequest, RemoteSession, RemoteState,
+        AdmitRefusal, LeaseEnd, MessagingChange, MintFailure, PairingOutcome, PairingRequest,
+        PinRecord, RemoteControl, RemoteDevice, RemoteErrorReason, RemoteKind, RemoteMessaging,
+        RemotePairing, RemotePairingLink, RemotePairingRequest, RemoteSession, RemoteState,
     },
 };
 use fleet_harness::endpoint::Secret;
@@ -214,6 +214,7 @@ struct LiveSession {
 }
 struct Inner {
     settings: Settings,
+    messaging: RemoteMessaging,
     identity: Option<(PublicIdentity, Zeroizing<Vec<u8>>)>,
     pins: Vec<PinRecord>,
     // Per (account, device): a pairing and a removal of one account never
@@ -274,6 +275,9 @@ impl RemoteService {
                 enabled: false,
                 name: format!("{hostname} (fleet)"),
             });
+        let messaging = load(&store, format!("remote.messaging/{}", origin.key()))
+            .await?
+            .unwrap_or_default();
         let pins: Vec<PinRecord> =
             load::<Vec<StoredPin>>(&store, format!("remote.devices/{}", origin.key()))
                 .await?
@@ -294,6 +298,7 @@ impl RemoteService {
             name: watch::channel(settings.name.clone()).0,
             inner: Mutex::new(Inner {
                 settings,
+                messaging,
                 identity: None,
                 pins,
                 removal_epochs: HashMap::new(),
@@ -344,6 +349,27 @@ impl RemoteService {
             self.tasks.close();
         }
         self.tasks.wait().await;
+    }
+
+    pub fn get_remote_messaging(&self) -> RemoteMessaging {
+        self.inner.lock().messaging.clone()
+    }
+
+    async fn set_remote_messaging(
+        self: &Arc<Self>,
+        change: MessagingChange,
+    ) -> ServiceResult<RemoteMessaging> {
+        let owner = Arc::clone(self);
+        self.finish(async move {
+            let _commit = owner.commit.lock().await;
+            let mut settings = owner.get_remote_messaging();
+            settings.apply(change);
+            owner.save("messaging", &settings).await?;
+            owner.inner.lock().messaging.clone_from(&settings);
+            owner.announce();
+            Ok(settings)
+        })
+        .await
     }
 
     /// Changes settings; the durable operation survives cancellation of its caller.
@@ -1528,6 +1554,17 @@ pub(crate) async fn handle(
             return Ok(ResponseBody::Ok);
         }
         RequestBody::GetRemoteControl => service.get_remote_control(),
+        RequestBody::GetRemoteMessaging => {
+            return Ok(ResponseBody::RemoteMessaging(
+                service.get_remote_messaging(),
+            ));
+        }
+        RequestBody::SetRemoteMessaging(change) => {
+            return service
+                .set_remote_messaging(change)
+                .await
+                .map(ResponseBody::RemoteMessaging);
+        }
         RequestBody::SetRemoteControl { enabled, name } => {
             service.set_remote_control(enabled, name).await?
         }
