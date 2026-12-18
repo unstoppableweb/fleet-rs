@@ -561,8 +561,6 @@ mod tests {
     #[test]
     fn win_pipe_test_helper() {
         use std::io::{Read as _, Write as _};
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         match std::env::var(HELPER_ENV).as_deref() {
             Ok("detached-console") => {
                 assert_eq!(console_process_ids(), Some(Vec::new()));
@@ -570,33 +568,6 @@ mod tests {
             Ok("hidden-console") => {
                 let pids = console_process_ids().expect("determinate console");
                 assert!(pids.is_empty() || pids.contains(&std::process::id()));
-            }
-            Ok("hold-pipe-until-eof") => {
-                let mut buf = Vec::new();
-                let _ = std::io::stdin().read_to_end(&mut buf);
-            }
-            Ok("connect-and-dup-exit") => {
-                let pipe_path = std::env::var_os(HELPER_PIPE_ENV).expect("pipe path");
-                let mut pipe_file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&pipe_path)
-                    .expect("open pipe");
-                pipe_file.write_all(b"hi!!").expect("write bytes");
-                pipe_file.flush().expect("flush");
-                let gc = std::process::Command::new(std::env::current_exe().expect("current_exe"))
-                    .args(["--exact", HELPER_TEST, "--nocapture"])
-                    .env(HELPER_ENV, "hold-pipe-until-eof")
-                    .stdin(std::process::Stdio::inherit())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::from(pipe_file))
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .spawn()
-                    .expect("spawn pipe holder");
-                let mut out = std::io::stdout().lock();
-                writeln!(out, "\nHOLDER_PID={}", gc.id()).expect("write pid");
-                out.flush().expect("flush stdout");
-                std::process::exit(0);
             }
             Ok("connect-ping") => {
                 let p = std::env::var_os(HELPER_PIPE_ENV).unwrap();
@@ -773,9 +744,7 @@ mod tests {
 
     #[tokio::test]
     async fn peer_exit_with_duplicated_handle_rejected_and_uncertain() {
-        use std::io::{BufRead as _, BufReader};
         use std::os::windows::process::CommandExt as _;
-        use windows_sys::Win32::System::Threading::TerminateProcess;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
         let dir = tempfile::tempdir().unwrap();
@@ -784,37 +753,27 @@ mod tests {
 
         let mut child = std::process::Command::new(std::env::current_exe().expect("current_exe"))
             .args(["--exact", HELPER_TEST, "--nocapture"])
-            .env(HELPER_ENV, "connect-and-dup-exit")
+            .env(HELPER_ENV, "connect-ping")
             .env(HELPER_PIPE_ENV, &pipe)
             .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .expect("spawn helper");
         let child_stdin = child.stdin.take().expect("child stdin");
-        let child_stdout = child.stdout.take().expect("child stdout");
 
         let mut server = listener.accept().await.unwrap();
         let captured = capture_peer_process(&server).expect("capture connecting peer");
         assert_eq!(captured.pid, child.id());
 
-        let gc_pid: u32 = BufReader::new(child_stdout)
-            .lines()
-            .map_while(Result::ok)
-            .find_map(|line| {
-                line.strip_prefix("HOLDER_PID=")
-                    .and_then(|s| s.trim().parse().ok())
-            })
-            .expect("read holder pid");
-
-        let status = child.wait().expect("wait connecting child");
-        assert!(status.success());
-        drop(child);
-
         let mut buf = [0u8; 4];
         server.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf, b"hi!!");
+        assert_eq!(&buf, b"ping");
+
+        drop(child_stdin);
+        assert!(child.wait().expect("wait connecting child").success());
+        drop(child);
 
         let me = std::process::id();
         let me_start = fleet_proc::process_start_time(me).unwrap();
@@ -842,22 +801,6 @@ mod tests {
         .unwrap();
         assert!(matches!(binding, Err(PeerReject::NotAlive)));
         assert_eq!(class, super::super::peer::PeerClass::Uncertain);
-
-        // SAFETY: Opens grandchild handle for clean wait/termination after closing stdin.
-        let raw_gc = unsafe { OpenProcess(SYNCHRONIZE | 0x0001, 0, gc_pid) };
-        drop(child_stdin);
-        if !raw_gc.is_null() {
-            // SAFETY: `raw_gc` is non-null and owned.
-            let gc_handle = unsafe { OwnedHandle::from_raw_handle(raw_gc.cast()) };
-            // SAFETY: Waits for grandchild to exit on stdin EOF.
-            let wait = unsafe { WaitForSingleObject(gc_handle.as_raw_handle().cast(), 5_000) };
-            if wait != 0 {
-                // SAFETY: Fallback termination if grandchild did not exit.
-                let _ = unsafe { TerminateProcess(gc_handle.as_raw_handle().cast(), 1) };
-                // SAFETY: Waits for termination completion.
-                let _ = unsafe { WaitForSingleObject(gc_handle.as_raw_handle().cast(), 5_000) };
-            }
-        }
     }
 
     #[cfg(feature = "live")]

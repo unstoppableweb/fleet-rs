@@ -13,6 +13,7 @@ use fleet_protocol::{
     ProtocolRange, ServerCodec, ServerMessage, Welcome,
 };
 use futures::StreamExt as _;
+use tokio::time::Instant;
 use tokio_util::codec::FramedRead;
 
 use super::peer::PeerClass;
@@ -73,11 +74,18 @@ impl HandshakeError {
     }
 }
 
+fn remaining_budget(d: Instant) -> Result<Duration, HandshakeError> {
+    let rem = d.checked_duration_since(Instant::now());
+    rem.filter(|r| !r.is_zero()).ok_or(HandshakeError::Timeout)
+}
+
 /// Reads the next client message, mapping every failure to a rejection.
-async fn next_message(
+pub(super) async fn next_message(
     reader: &mut FramedRead<StreamReadHalf, ServerCodec>,
     codec: Codec,
+    deadline: Instant,
 ) -> Result<ClientMessage, HandshakeError> {
+    let _ = remaining_budget(deadline)?;
     match reader.next().await {
         None => Err(HandshakeError::Closed),
         Some(Ok(Ok(msg))) => Ok(msg),
@@ -97,16 +105,21 @@ async fn next_message(
 
 /// Runs the handshake under `timeout`. On success the caller must raise the
 /// reader's frame limit to the full maximum.
-pub(super) async fn run(
+pub(super) async fn run_until(
     shared: &Shared,
     peer: PeerClass,
     reader: &mut FramedRead<StreamReadHalf, ServerCodec>,
     writer: &mut StreamWriteHalf,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<Accepted, HandshakeError> {
-    tokio::time::timeout(timeout, exchange(shared, peer, reader, writer, timeout))
-        .await
-        .map_err(|_| HandshakeError::Timeout)?
+    use HandshakeError as E;
+    let _ = remaining_budget(deadline)?;
+    let fut = exchange(shared, peer, reader, writer, deadline);
+    match tokio::time::timeout_at(deadline, fut).await {
+        Ok(Err(E::Io(e))) if e.kind() == io::ErrorKind::TimedOut => Err(E::Timeout),
+        Ok(res) => res,
+        Err(_) => Err(E::Timeout),
+    }
 }
 
 async fn exchange(
@@ -114,12 +127,12 @@ async fn exchange(
     peer: PeerClass,
     reader: &mut FramedRead<StreamReadHalf, ServerCodec>,
     writer: &mut StreamWriteHalf,
-    write_timeout: Duration,
+    deadline: Instant,
 ) -> Result<Accepted, HandshakeError> {
     // Until the Hello names a codec, answer in the default.
     let mut codec = Codec::MessagePack;
 
-    let ClientMessage::Hello(hello) = next_message(reader, codec).await? else {
+    let ClientMessage::Hello(hello) = next_message(reader, codec, deadline).await? else {
         return Err(HandshakeError::rejected(
             GoodbyeReason::ProtocolViolation,
             "expected Hello",
@@ -141,13 +154,13 @@ async fn exchange(
         nonce,
         server_protocol: ProtocolRange::CURRENT,
     });
-    write_message(writer, codec, &challenge, write_timeout).await?;
+    write_message(writer, codec, &challenge, remaining_budget(deadline)?).await?;
 
     let ClientMessage::Auth(Auth {
         proof,
         session,
         remote,
-    }) = next_message(reader, codec).await?
+    }) = next_message(reader, codec, deadline).await?
     else {
         return Err(HandshakeError::rejected(
             GoodbyeReason::ProtocolViolation,
@@ -210,7 +223,7 @@ async fn exchange(
         daemon: shared.kernel.info().clone(),
         manifest: Manifest::current(),
     });
-    write_message(writer, codec, &welcome, write_timeout).await?;
+    write_message(writer, codec, &welcome, remaining_budget(deadline)?).await?;
     Ok(Accepted {
         caller: policy_caller(&lifecycle_caller, hello.client.kind),
         hello,
@@ -301,9 +314,18 @@ pub(super) fn caller_of(
 }
 
 /// Best-effort rejection notice.
-pub(super) async fn say_goodbye(writer: &mut StreamWriteHalf, codec: Codec, reason: GoodbyeReason) {
+pub(super) async fn say_goodbye_until(
+    writer: &mut StreamWriteHalf,
+    codec: Codec,
+    reason: GoodbyeReason,
+    deadline: Option<Instant>,
+) {
+    let Ok(rem) = deadline.map(remaining_budget).transpose() else {
+        return;
+    };
+    let limit = rem.map_or(GOODBYE_WRITE, |r| r.min(GOODBYE_WRITE));
     let msg = ServerMessage::Goodbye { reason };
-    if let Err(error) = write_message(writer, codec, &msg, GOODBYE_WRITE).await {
+    if let Err(error) = write_message(writer, codec, &msg, limit).await {
         tracing::debug!(%error, "could not deliver goodbye");
     }
 }

@@ -991,19 +991,31 @@ mod imp {
     }
 
     // Ancestry liveness and identity use kernel handle or thread state.
+    pub(super) fn classify_parent_info(
+        info: Option<(u64, u32, bool)>,
+        cur_start: u64,
+    ) -> super::StepResult {
+        use super::StepResult::{Gone, Incomplete, Live};
+        match info {
+            None => Incomplete,
+            Some((start, _, _)) if start == 0 || start > cur_start => Incomplete,
+            Some((_, _, false)) => Gone,
+            Some((start, parent, true)) => Live(start, parent),
+        }
+    }
+
     pub(super) fn step_parent_from_snapshot(
         ppid: u32,
         cur_start: u64,
         snapshot: &mut ProcessSnapshot,
     ) -> super::StepResult {
-        use super::StepResult::{AccessDenied, Gone, Incomplete, Live};
+        use super::StepResult::{AccessDenied, Gone};
         let Some(entries) = snapshot.get_or_query() else {
             return AccessDenied;
         };
         match entries.get(&ppid).copied() {
             None => Gone,
-            Some((start, _)) if start > cur_start => Incomplete,
-            Some((start, parent)) => Live(start, parent),
+            Some((start, parent)) => classify_parent_info(Some((start, parent, true)), cur_start),
         }
     }
 
@@ -1012,7 +1024,7 @@ mod imp {
         cur_start: u64,
         snapshot: &mut ProcessSnapshot,
     ) -> super::StepResult {
-        use super::StepResult::{Gone, Incomplete, Live};
+        use super::StepResult::{Gone, Incomplete};
         let info = match open_process(ppid, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE) {
             Ok(h) => read_handle_info(ppid, h.as_handle()),
             Err(ERROR_INVALID_PARAMETER) => return Gone,
@@ -1021,12 +1033,7 @@ mod imp {
             }
             Err(_) => return Incomplete,
         };
-        match info {
-            None => Incomplete,
-            Some((_, _, false)) => Gone,
-            Some((start, _, true)) if start > cur_start => Incomplete,
-            Some((start, parent, true)) => Live(start, parent),
-        }
+        classify_parent_info(info, cur_start)
     }
 
     pub(super) fn walk_current(max_depth: usize) -> Option<(u64, super::ParentChain)> {
@@ -1428,6 +1435,9 @@ mod tests {
             StepResult::AccessDenied
         ));
         let mut live_snap = imp::ProcessSnapshot::default();
+        let rev = imp::step_parent(pid, cst - 1, &mut live_snap);
+        let gone = imp::step_parent(pid, cst, &mut live_snap);
+        assert!(matches!((rev, gone), (Incomplete, Gone)));
         assert!(matches!(
             imp::step_parent_from_snapshot(pid, u64::MAX, &mut live_snap),
             StepResult::Gone
@@ -1474,6 +1484,17 @@ mod tests {
         // SAFETY: `GetCurrentProcess` pseudo-handle is valid for the process lifetime.
         let cur = unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess().cast()) };
         assert!(walk_parent_chain_from_handle(me.wrapping_add(4), cur, 4).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exited_parent_reversed_creation_time_is_incomplete() {
+        use StepResult::{Gone as G, Incomplete as I, Live as L};
+        let cls = |info| imp::classify_parent_info(info, 500);
+        assert!(matches!((cls(None), cls(Some((0, 4, false)))), (I, I)));
+        let (r1, r2) = (cls(Some((600, 4, false))), cls(Some((600, 4, true))));
+        let (r3, r4) = (cls(Some((400, 4, false))), cls(Some((400, 4, true))));
+        assert!(matches!((r1, r2, r3, r4), (I, I, G, L(400, 4))));
     }
 
     #[cfg(windows)]
