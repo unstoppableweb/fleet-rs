@@ -1039,8 +1039,8 @@ async fn resumable_backoff_cancellation_keeps_unauthorized_budget() {
             ..ConnectOptions::new(ClientKind::Remote, "remote-test")
         },
     );
-    let mut rejected = false;
-    let (res, acc) = tokio::join!(rconn.connect_detailed(&mut rejected), async {
+    let (mut retries, mut rejected) = (0, false);
+    let (res, acc) = tokio::join!(rconn.connect_detailed(&mut retries, &mut rejected), async {
         Fake::accept(rd.accept_stream().await, &Script::default()).await
     });
     assert!(acc.is_err() && matches!(res, Err(ClientError::Rejected(Unauthorized))) && !rejected);
@@ -1184,6 +1184,101 @@ async fn resumable_in_flight_auth_retry_cancellation_does_not_rerun() {
         let err = sub.error();
         assert!(item.is_none() && matches!(err, Some(ClientError::Rejected(r)) if *r == unauth));
         assert!(sub.next().await.is_none() && accepts.load(Ordering::SeqCst) == 2);
+        srv.abort();
+    }
+}
+
+#[tokio::test]
+async fn resumable_retry_eof_subscribe_and_pre_challenge() {
+    use fleet_protocol::{self as fp, Challenge, ClientMessage as Cm, ServerMessage as Sm};
+    use futures::{SinkExt as _, StreamExt as _};
+    use tokio::{sync::oneshot::channel, time::timeout};
+    let (t2, mut bad) = (Duration::from_secs(2), Script::default());
+    bad.token = b"other".to_vec();
+    let is_ev = |it: Option<SubscriptionItem>| matches!(it, Some(SubscriptionItem::Event(_)));
+    for mode in 0u8..5 {
+        let (dm, ac) = (Arc::new(FakeDaemon::start()), Arc::new(AtomicUsize::new(0)));
+        let (mut op, cn, flt) = (quick(), dm.connector(), SubscriptionFilter::default());
+        op.spawn = matches!(mode, 1 | 4).then(Default::default);
+        let (sub, first) =
+            tokio::join!(ResumableSubscription::connect(&cn, flt, None, op), async {
+                let mut fk = dm.accept().await;
+                fk.accept_subscribe(1, 10).await;
+                fk
+            });
+        let (mut sub, sd, sn, bs) = (sub.unwrap(), Arc::clone(&dm), Arc::clone(&ac), bad.clone());
+        let ((stx, srx), (dtx, drx), (gtx, grx)) = (channel(), channel(), channel());
+        let srv = tokio::spawn(async move {
+            let (s1, _) = (sd.accept_stream().await, sn.fetch_add(1, Ordering::SeqCst));
+            let _ = Fake::accept(s1, &bs).await;
+            let _hold = if matches!(mode, 0 | 1 | 4) {
+                let (s2, _) = (sd.accept_stream().await, sn.fetch_add(1, Ordering::SeqCst));
+                let cd = fp::ServerCodec::pre_auth(fp::Codec::MessagePack);
+                let mut io = tokio_util::codec::Framed::new(s2, cd);
+                let Some(Ok(Ok(Cm::Hello(hl)))) = io.next().await else {
+                    panic!()
+                };
+                if mode == 4 {
+                    let _ = stx.send(());
+                    Some(io)
+                } else {
+                    io.codec_mut().set_codec(hl.codec);
+                    let (nonce, server_protocol) = (fp::Nonce::random(), ProtocolRange::CURRENT);
+                    let ch = Challenge {
+                        nonce,
+                        server_protocol,
+                    };
+                    io.send(Sm::Challenge(ch)).await.unwrap();
+                    assert!(matches!(io.next().await, Some(Ok(Ok(Cm::Auth(_))))));
+                    None
+                }
+            } else {
+                let (mut fk, _) = (sd.accept().await, sn.fetch_add(1, Ordering::SeqCst));
+                let _ = (fk.request().await, stx.send(()));
+                if mode == 2 {
+                    fk.accept_subscribe(2, 11).await;
+                    fk.send(event(2, 12)).await;
+                }
+                let _ = (drx.await, drop(fk), gtx.send(()));
+                None
+            };
+            if mode != 4 {
+                let (s3, _) = (sd.accept_stream().await, sn.fetch_add(1, Ordering::SeqCst));
+                let _ = Fake::accept(s3, &bs).await;
+            }
+            if matches!(mode, 2 | 4) {
+                let (mut fk, _) = (sd.accept().await, sn.fetch_add(1, Ordering::SeqCst));
+                fk.accept_subscribe(3, 12).await;
+                fk.send(event(3, 13)).await;
+                std::future::pending::<()>().await;
+            }
+        });
+        drop(first);
+        let got = || ac.load(Ordering::SeqCst);
+        if mode >= 2 {
+            {
+                let ft = sub.next();
+                tokio::pin!(ft);
+                tokio::select! { _ = &mut ft => panic!(), ok = timeout(t2, srx) => ok.unwrap().unwrap() }
+            }
+            assert!(sub.client().is_none() && got() == 2);
+        }
+        let mut dtx = Some(dtx);
+        if mode == 3 {
+            let _ = dtx.take().unwrap().send(());
+            timeout(t2, grx).await.unwrap().unwrap();
+        }
+        let item = timeout(t2, sub.next()).await.unwrap();
+        let disc = matches!(sub.error(), Some(ClientError::Disconnected(_)));
+        match mode {
+            2 => {
+                assert!(is_ev(item) && sub.client().is_some() && got() == 2);
+                let _ = dtx.take().unwrap().send(());
+                assert!(is_ev(timeout(t2, sub.next()).await.unwrap()) && got() == 4);
+            }
+            4 => assert!(is_ev(item) && got() == 3),
+            _ => assert!(item.is_none() && disc && got() == 2, "mode={mode}"),
+        }
         srv.abort();
     }
 }

@@ -75,7 +75,7 @@ impl Connector {
     /// Connects to a running daemon. [`ClientError::NotRunning`] if there is
     /// none.
     pub async fn connect(&self) -> Result<Client> {
-        self.connect_detailed(&mut false).await
+        self.connect_detailed(&mut 0, &mut false).await
     }
 
     #[cfg_attr(
@@ -86,12 +86,17 @@ impl Connector {
             reason = "matches the Unix async signature while non-Unix transport is unimplemented"
         )
     )]
-    pub(crate) async fn connect_detailed(&self, token_auth_rejected: &mut bool) -> Result<Client> {
+    pub(crate) async fn connect_detailed(
+        &self,
+        retries: &mut u8,
+        token_auth_rejected: &mut bool,
+    ) -> Result<Client> {
         *token_auth_rejected = false;
         #[cfg(windows)]
         {
             let deadline = tokio::time::Instant::now() + self.inner.options.handshake_timeout;
-            self.connect_until(deadline, token_auth_rejected).await
+            self.connect_until_detailed(deadline, retries, token_auth_rejected)
+                .await
         }
         #[cfg(not(windows))]
         {
@@ -119,13 +124,14 @@ impl Connector {
                     token.as_deref(),
                     &self.inner.options,
                     Some(self.clone()),
+                    retries,
                     token_auth_rejected,
                 )
                 .await
             }
             #[cfg(not(unix))]
             {
-                let _ = token;
+                let _ = (token, retries);
                 Err(ClientError::io(
                     format!("connect {}", discovery.socket.display()),
                     std::io::Error::new(
@@ -157,9 +163,10 @@ impl Connector {
     }
 
     #[cfg(windows)]
-    pub(crate) async fn connect_until(
+    pub(crate) async fn connect_until_detailed(
         &self,
         deadline: tokio::time::Instant,
+        unauthorized_retries: &mut u8,
         token_auth_rejected: &mut bool,
     ) -> Result<Client> {
         *token_auth_rejected = false;
@@ -182,6 +189,7 @@ impl Connector {
             &self.inner.options,
             Some(self.clone()),
             Some((server_pid, server_handle)),
+            unauthorized_retries,
             token_auth_rejected,
         )
         .await
@@ -415,6 +423,7 @@ impl Client {
             None,
             #[cfg(windows)]
             None,
+            &mut 0,
             &mut false,
         )
         .await
@@ -426,14 +435,16 @@ impl Client {
         options: &ConnectOptions,
         connector: Option<Connector>,
         #[cfg(windows)] server: Option<(u32, std::os::windows::io::OwnedHandle)>,
+        retries: &mut u8,
         token_auth_rejected: &mut bool,
     ) -> Result<Self>
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let limit = options.handshake_timeout;
+        let run = handshake(io, token, options, retries, token_auth_rejected);
         let (framed, welcome) =
-            tokio::time::timeout(limit, handshake(io, token, options, token_auth_rejected))
+            tokio::time::timeout(limit, run)
                 .await
                 .map_err(|_| ClientError::Timeout {
                     method: "handshake",
@@ -1137,6 +1148,7 @@ async fn handshake<T>(
     io: T,
     token: Option<&[u8]>,
     options: &ConnectOptions,
+    unauthorized_retries: &mut u8,
     token_auth_rejected: &mut bool,
 ) -> Result<(Framed<T, ClientCodec>, Welcome)>
 where
@@ -1177,6 +1189,12 @@ where
             session: *credential.session(),
             proof: Proof::compute(credential.secret(), &challenge.nonce),
         });
+    let uses_token = token.is_some()
+        && options.remote.is_none()
+        && options.client.kind != fleet_protocol::ClientKind::Remote;
+    if uses_token && *unauthorized_retries == crate::spawn::MAX_UNAUTHORIZED_RETRIES {
+        *unauthorized_retries = crate::spawn::MAX_UNAUTHORIZED_RETRIES + 1;
+    }
     framed
         .send(ClientMessage::Auth(Auth {
             proof: token.map_or(Proof::ZERO, |token| Proof::compute(token, &challenge.nonce)),
@@ -1195,11 +1213,7 @@ where
                 GoodbyeReason::Unauthorized,
             ));
         }
-        Err(error @ ClientError::Rejected(GoodbyeReason::Unauthorized))
-            if token.is_some()
-                && options.remote.is_none()
-                && options.client.kind != fleet_protocol::ClientKind::Remote =>
-        {
+        Err(error @ ClientError::Rejected(GoodbyeReason::Unauthorized)) if uses_token => {
             *token_auth_rejected = true;
             return Err(error);
         }

@@ -60,6 +60,8 @@ pub struct ResumableSubscription {
     current: Option<Subscription>,
     /// Connection of the last subscription, reused if still up.
     client: Option<Client>,
+    /// Authenticated replacement connection awaiting `Subscribe`.
+    connecting: Option<Client>,
     /// Where to resume; `None` = subscribe live from the head.
     cursor: Option<Cursor>,
     /// A notice owed to the consumer once the new subscription is live.
@@ -97,6 +99,7 @@ impl ResumableSubscription {
             filter,
             options,
             client: Some(first.client().clone()),
+            connecting: None,
             cursor: Some(first.last_cursor()),
             current: Some(first),
             owed: None,
@@ -179,7 +182,9 @@ impl ResumableSubscription {
     }
 
     async fn resubscribe(&mut self) -> bool {
-        if self.unauthorized_retries > crate::spawn::MAX_UNAUTHORIZED_RETRIES {
+        if self.unauthorized_retries > crate::spawn::MAX_UNAUTHORIZED_RETRIES
+            && self.connecting.is_none()
+        {
             self.error = Some(ClientError::Rejected(GoodbyeReason::Unauthorized));
             return false;
         }
@@ -192,6 +197,7 @@ impl ResumableSubscription {
                     if !same_client {
                         self.clients += 1;
                     }
+                    self.connecting = None;
                     self.client = Some(sub.client().clone());
                     self.cursor = Some(sub.last_cursor());
                     self.current = Some(sub);
@@ -205,15 +211,12 @@ impl ResumableSubscription {
                     let exhausted = self.options.max_attempts.is_some_and(|max| attempts >= max);
                     let is_unauth =
                         matches!(error, ClientError::Rejected(GoodbyeReason::Unauthorized));
-                    if !is_unauth {
-                        self.unauthorized_retries = self
-                            .unauthorized_retries
-                            .min(crate::spawn::MAX_UNAUTHORIZED_RETRIES);
-                    }
+                    let spent = self.unauthorized_retries > crate::spawn::MAX_UNAUTHORIZED_RETRIES
+                        && self.connecting.is_none();
                     let unauth_stop = is_unauth
                         && (!token_auth_rejected
                             || self.unauthorized_retries >= crate::spawn::MAX_UNAUTHORIZED_RETRIES);
-                    if is_fatal(&error) || unauth_stop || exhausted {
+                    if is_fatal(&error) || spent || unauth_stop || exhausted {
                         self.error = Some(error);
                         return false;
                     }
@@ -231,8 +234,9 @@ impl ResumableSubscription {
     /// A new subscription, and whether it runs on the client it had (still
     /// connected) rather than a new one.
     async fn attempt(&mut self, token_auth_rejected: &mut bool) -> Result<(Subscription, bool)> {
-        let (client, same_client) = match &self.client {
-            Some(client) if client.is_connected() => (client.clone(), true),
+        let (client, same_client) = match (&self.client, &self.connecting) {
+            (Some(client), _) if client.is_connected() => (client.clone(), true),
+            (_, Some(client)) => (client.clone(), false),
             _ => match &self.options.spawn {
                 Some(spawn) => (
                     crate::spawn::connect_or_spawn_detailed(
@@ -245,19 +249,21 @@ impl ResumableSubscription {
                     false,
                 ),
                 None => (
-                    crate::spawn::run_auth_attempt(
-                        &mut self.unauthorized_retries,
-                        self.connector.connect_detailed(token_auth_rejected),
-                    )
-                    .await?,
+                    self.connector
+                        .connect_detailed(&mut self.unauthorized_retries, token_auth_rejected)
+                        .await?,
                     false,
                 ),
             },
         };
-        Ok((
-            client.subscribe(self.filter.clone(), self.cursor).await?,
-            same_client,
-        ))
+        if !same_client {
+            self.connecting = Some(client.clone());
+        }
+        let res = client.subscribe(self.filter.clone(), self.cursor).await;
+        if res.is_err() && !same_client {
+            self.connecting = None;
+        }
+        Ok((res?, same_client))
     }
 }
 
