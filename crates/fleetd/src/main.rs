@@ -232,7 +232,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         tokio::spawn(recheck_leftovers(std::sync::Arc::clone(&kernel), orphans));
     }
     // Before the server binds: the discovery file carries the MCP endpoint.
-    let listeners = mcp::start(&kernel).await?;
+    let listeners = mcp::start(&kernel, &lock).await?;
     let remote_service = kernel.remote_control();
     let remote_connector = remote::connector(&home, kernel.remote_secret());
     let server = Server::bind_locked(std::sync::Arc::clone(&kernel), server_options, lock)?;

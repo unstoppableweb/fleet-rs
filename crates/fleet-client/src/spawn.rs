@@ -749,6 +749,10 @@ async fn connect_or_spawn_inner(
         .await
         {
             Err(_) => return Err(timeout_error()),
+            #[cfg(windows)]
+            Ok(Err(ClientError::Timeout { .. })) if Instant::now() >= deadline => {
+                return Err(timeout_error());
+            }
             Ok(Ok(client)) => return Ok(client),
             Ok(Err(error)) if *unauthorized_retries > MAX_UNAUTHORIZED_RETRIES => {
                 return Err(error);
@@ -760,6 +764,7 @@ async fn connect_or_spawn_inner(
             #[cfg(windows)]
             Ok(Err(error))
                 if error.is_outdated_discovery()
+                    || matches!(&error, ClientError::Timeout { .. })
                     || matches!(
                         &error,
                         ClientError::Io { source, .. } if source.raw_os_error() == Some(32)
@@ -801,6 +806,10 @@ async fn connect_or_spawn_inner(
         .await
         {
             Err(_) => return Err(timeout_error()),
+            #[cfg(windows)]
+            Ok(Err(ClientError::Timeout { .. })) if Instant::now() >= deadline => {
+                return Err(timeout_error());
+            }
             Ok(Ok(client)) => return Ok(client),
             Ok(Err(error))
                 if should_retry_connect(&error, *token_auth_rejected, unauthorized_retries) => {}
