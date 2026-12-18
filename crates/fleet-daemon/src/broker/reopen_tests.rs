@@ -686,6 +686,7 @@ async fn check_mail_receipt(restart: Option<bool>) {
         rig.kernel.sessions.park(root).await.unwrap();
         Box::pin(rig.resume(root)).await;
     }
+    drain_broker_events(inner).await;
     send.send(()).unwrap();
 
     let mut attempt = retry_dispatch(&mut attempts).await;
