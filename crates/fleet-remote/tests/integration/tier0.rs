@@ -41,6 +41,7 @@ pub(super) struct Data {
     oversized_transcript: bool,
     stall_transcript: bool,
     hide_on_stall: bool,
+    fail_session: Option<tokio::sync::oneshot::Receiver<()>>,
     drop_tree_on_session: bool,
     detail_states: Vec<Session>,
     during_load: Vec<EventBody>,
@@ -419,6 +420,15 @@ async fn serve_daemon(
                     _ => panic!("mirror used a method outside its read set"),
                 };
                 let mut response = Response::ok(request.id, body);
+                if let Ok(ResponseBody::Session(row)) = &response.result {
+                    let hold = data.lock().unwrap().fail_session.take();
+                    if let Some(hold) = hold {
+                        if row.hidden { seq += 1; io.send(envelope(EventBody::SessionUpserted(row.clone()), seq)).await.unwrap(); }
+                        let _ = hold.await;
+                        let error = fleet_protocol::ProtoError::internal("session unavailable");
+                        response = Response::err(request.id, error);
+                    }
+                }
                 if matches!(&response.result, Ok(ResponseBody::Transcript(_)))
                     && (data.lock().unwrap().oversized_transcript
                         || serde_json::to_vec(&response).is_ok_and(|bytes| bytes.len() > fleet_protocol::MAX_FRAME_LEN)) {
@@ -1222,6 +1232,24 @@ async fn hosted_transcript_scope_and_wire() {
     daemon.data.lock().unwrap().missing_transcript = true;
     let page = ask(&rpc, "ipc.invoke", page_request(1)).await.unwrap();
     assert_eq!(fleet_relay::codec::write(&page).unwrap(), empty);
+    daemon.data.lock().unwrap().fail_session = Some(tokio::sync::oneshot::channel().1);
+    let result = ask(&rpc, "ipc.invoke", page_request(2)).await;
+    error_code(result, "remote_snapshot_unavailable");
+    let (release, hold) = tokio::sync::oneshot::channel();
+    daemon.data.lock().unwrap().sessions[1].hidden = true;
+    daemon.data.lock().unwrap().fail_session = Some(hold);
+    let (page, ()) = tokio::join!(ask(&rpc, "ipc.invoke", page_request(2)), async {
+        let chat = id::<SessionId>("ses", 2).to_string();
+        for _ in 0..100 {
+            let view = snapshot(&rpc, json!({"includeChatSummaries": true})).await;
+            let rows = view["chatSummaries"].as_array().unwrap();
+            if !rows.iter().any(|row| row["chatId"] == chat) {
+                return release.send(()).unwrap();
+            }
+        }
+        panic!("chat is still visible");
+    });
+    assert_eq!(fleet_relay::codec::write(&page.unwrap()).unwrap(), empty);
     daemon.data.lock().unwrap().drop_tree_on_session = true;
     let page = ask(&rpc, "ipc.invoke", page_request(1)).await.unwrap();
     assert_eq!(fleet_relay::codec::write(&page).unwrap(), empty);

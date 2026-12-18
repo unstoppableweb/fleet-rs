@@ -285,11 +285,16 @@ impl Mirror {
             }
         };
         let check = || deadline.max(Instant::now() + Duration::from_secs(1));
+        #[expect(clippy::match_bool, reason = "Both scope outcomes are explicit.")]
+        let fail = || match lock(&self.state).view.as_ref().is_some_and(visible) {
+            true => Err(unavailable()),
+            false => Ok(empty()),
+        };
         let read = client.get_session(id);
-        let row = match timeout_at(check(), read).await.map_err(|_| unavailable())? {
-            Ok(row) => row,
-            Err(error) if error.is_not_found() => return Ok(empty()),
-            Err(_) => return Err(unavailable()),
+        let row = match timeout_at(check(), read).await {
+            Ok(Ok(row)) => row,
+            Ok(Err(error)) if error.is_not_found() => return Ok(empty()),
+            _ => return fail(),
         };
         let Some(tree) = row.worktree_id else {
             return Ok(empty());
@@ -305,10 +310,10 @@ impl Mirror {
             return Ok(empty());
         }
         let base = client.get_worktree_base(tree);
-        match timeout_at(check(), base).await.map_err(|_| unavailable())? {
-            Ok(base) if base.worktree == tree => {}
-            Err(error) if error.is_not_found() => return Ok(empty()),
-            _ => return Err(unavailable()),
+        match timeout_at(check(), base).await {
+            Ok(Ok(base)) if base.worktree == tree => {}
+            Ok(Err(error)) if error.is_not_found() => return Ok(empty()),
+            _ => return fail(),
         }
         if !lock(&self.state).view.as_ref().is_some_and(visible) {
             return Ok(empty());

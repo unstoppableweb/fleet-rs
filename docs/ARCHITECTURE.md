@@ -11412,7 +11412,11 @@ The host checks the cursor first. A bad cursor gets the error
 The chat must pass the snapshot summary scope before and after the read.
 The mirror checks the session row and its worktree on its own connection. An
 unknown, hidden, child or out-of-scope chat gets the same empty page.
-The host may still return a page if the read overlaps worktree removal.
+A page read that overlaps a worktree removal or a hide can return.
+The hosted read checks the session and the worktree against the daemon and then
+the mirror view in sequence; a chat that is not visible in the mirror view when
+the read fails gets the empty page; a hide or removal that lands inside the
+sequence can still return a page.
 The hosted read follows the daemon's worktree index until the daemon refreshes it.
 
 The host requests at most 8 items plus the cursor item with `get_transcript`.
