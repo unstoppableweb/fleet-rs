@@ -630,6 +630,11 @@ fn poll_child_exit(
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) type WaitHook = ([tokio::sync::Notify; 4], std::sync::atomic::AtomicBool);
+#[cfg(test)]
+tokio::task_local! { pub(crate) static WAIT_HOOK: std::sync::Arc<WaitHook>; }
+
 #[cfg(windows)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpawnedPidCheck {
@@ -663,6 +668,13 @@ async fn check_spawned_server_pid(
         timeout_error,
     )
     .await?;
+    #[cfg(all(test, windows))]
+    if let Ok(h) = WAIT_HOOK.try_with(std::sync::Arc::clone)
+        && h.1.swap(false, std::sync::atomic::Ordering::AcqRel)
+    {
+        h.0[2].notify_one();
+        h.0[3].notified().await;
+    }
     if daemon_is_locked_until(paths, deadline, timeout_error).await? {
         if exited.is_some() {
             *other_daemon_holds_lock = true;
@@ -844,6 +856,8 @@ pub(crate) async fn wait_for_daemon(
     budget: &mut AuthBudget,
     timeout_error: impl Fn() -> ClientError,
 ) -> Result<Client> {
+    #[cfg(test)]
+    let _ = WAIT_HOOK.try_with(|h| h.0[0].notify_one());
     let mut delay = POLL_START;
     let mut exited: Option<(ExitStatus, Instant)> = None;
     let mut other_daemon_holds_lock = false;
@@ -882,12 +896,25 @@ pub(crate) async fn wait_for_daemon(
                     deadline,
                     &timeout_error,
                 )
-                .await?
+                .await
                 {
-                    SpawnedPidCheck::WaitingForChildExit => pending_client = Some(client),
-                    SpawnedPidCheck::Accept if client.is_connected() => return Ok(client),
-                    SpawnedPidCheck::Accept if budget.spent() => return Err(disc(Some(&client))),
-                    SpawnedPidCheck::Accept => {}
+                    Ok(SpawnedPidCheck::WaitingForChildExit) => {
+                        pending_client = Some(client);
+                        #[cfg(test)]
+                        let _ = WAIT_HOOK.try_with(|h| h.0[1].notify_one());
+                    }
+                    Ok(SpawnedPidCheck::Accept) if client.is_connected() => return Ok(client),
+                    Ok(SpawnedPidCheck::Accept) if !budget.spent() => {}
+                    Ok(SpawnedPidCheck::Accept) => return Err(disc(Some(&client))),
+                    Err(e @ ClientError::ServerIdentity(_)) => {
+                        tokio::task::yield_now().await;
+                        if client.is_connected() {
+                            return Err(e);
+                        } else if budget.spent() {
+                            return Err(disc(Some(&client)));
+                        }
+                    }
+                    Err(e) => return Err(e),
                 }
                 #[cfg(not(windows))]
                 return Ok(client);

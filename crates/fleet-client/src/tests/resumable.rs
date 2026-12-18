@@ -857,6 +857,9 @@ async fn resumable_unauthorized_is_fatal() {
 
     let tok = format!("{}\n", String::from_utf8_lossy(TOKEN));
     for (sess, has_spawn) in [(true, false), (false, false), (false, true)] {
+        #[cfg(windows)]
+        let dm = Arc::new(FakeDaemon::start_private());
+        #[cfg(not(windows))]
         let dm = Arc::new(FakeDaemon::start());
         let mut co = dm.connector().options().clone();
         if sess {
@@ -878,6 +881,17 @@ async fn resumable_unauthorized_is_fatal() {
         } else {
             std::fs::write(&dm.paths.token, "bad\n").unwrap();
         }
+        let disc = std::fs::read(&dm.paths.discovery).unwrap();
+        let _lk = has_spawn.then(|| {
+            std::fs::remove_file(&dm.paths.discovery).unwrap();
+            let lp = dm.paths.run_dir.join("fleetd.lock");
+            #[cfg(windows)]
+            let f = fleet_core::win_ipc_acl::open_private_file(&lp, true).unwrap();
+            #[cfg(not(windows))]
+            let f = std::fs::File::create(&lp).unwrap();
+            f.try_lock().unwrap();
+            f
+        });
         let sn = Arc::clone(&ac);
         let srv = tokio::spawn(async move {
             for _ in 0..3 {
@@ -886,7 +900,17 @@ async fn resumable_unauthorized_is_fatal() {
             }
         });
         drop(first);
-        assert!(timeout(t2, sub.next()).await.unwrap().is_none());
+        let hk = Arc::new(crate::spawn::WaitHook::default());
+        let nxt = crate::spawn::WAIT_HOOK.scope(Arc::clone(&hk), sub.next());
+        let (item, ()) = tokio::join!(timeout(t2, nxt), async {
+            if has_spawn {
+                hk.0[0].notified().await;
+                let tmp = dm.paths.discovery.with_extension("tmp");
+                std::fs::write(&tmp, &disc).unwrap();
+                std::fs::rename(&tmp, &dm.paths.discovery).unwrap();
+            }
+        });
+        assert!(item.unwrap().is_none());
         let se = matches!(
             sub.error(),
             Some(ClientError::SessionCredentialOnlyRejected(Unauthorized))
@@ -910,11 +934,13 @@ async fn wait_for_daemon_reuses_client_across_child_exit_and_stops_on_drop() {
         token: b"other".to_vec(),
         ..Script::default()
     };
-    for drop_live in [false, true] {
+    for mode in 0u8..4 {
+        let drop_live = mode > 0;
         let dm = Arc::new(FakeDaemon::start_private());
         let lp = dm.paths.run_dir.join("fleetd.lock");
         let lock = fleet_core::win_ipc_acl::open_private_file(&lp, true).unwrap();
         lock.try_lock().unwrap();
+        let mut lock = Some(lock);
         let mut cmd = Command::new("sort.exe");
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -924,13 +950,15 @@ async fn wait_for_daemon_reuses_client_across_child_exit_and_stops_on_drop() {
         let (ac, sd, bs) = (Arc::new(AtomicUsize::new(0)), Arc::clone(&dm), bad.clone());
         let ((atx, arx), (rtx, rrx), sa) = (channel(), channel(), Arc::clone(&ac));
         let srv = tokio::spawn(async move {
-            let (s1, _) = (sd.accept_stream().await, sa.fetch_add(1, Ordering::SeqCst));
-            let _ = Fake::accept(s1, &bs).await;
+            if mode != 3 {
+                let (s1, _) = (sd.accept_stream().await, sa.fetch_add(1, Ordering::SeqCst));
+                let _ = Fake::accept(s1, &bs).await;
+            }
             let (f2, _) = (sd.accept().await, sa.fetch_add(1, Ordering::SeqCst));
-            let _ = atx.send(());
             let _hold = if drop_live {
                 let _ = rrx.await;
                 drop(f2);
+                let _ = atx.send(());
                 None
             } else {
                 Some(f2)
@@ -941,24 +969,27 @@ async fn wait_for_daemon_reuses_client_across_child_exit_and_stops_on_drop() {
         let (cn, sp, mut bd) = (
             dm.connector(),
             crate::SpawnOptions::default(),
-            crate::spawn::AuthBudget::new(1),
+            crate::spawn::AuthBudget::new(u8::from(mode != 3)),
         );
         let dl = tokio::time::Instant::now() + Duration::from_secs(10);
+        let hk = Arc::new(crate::spawn::WaitHook::default());
         let fut =
             crate::spawn::wait_for_daemon(&cn, &mut ch, &sp, dl, &mut bd, || spawn_timeout_err(t2));
-        let mut wf = Box::pin(fut);
-        tokio::select! { _ = &mut wf => panic!("early"), ok = timeout(t2, arx) => ok.unwrap().unwrap() }
-        tokio::time::pause();
-        for _ in 0..2 {
-            tokio::select! { _ = &mut wf => panic!("ended"), () = tokio::time::advance(Duration::from_millis(40)) => {} }
-        }
-        tokio::time::resume();
-        assert_eq!(ac.load(Ordering::SeqCst), 2, "drop_live={drop_live}");
+        let mut wf = Box::pin(crate::spawn::WAIT_HOOK.scope(Arc::clone(&hk), fut));
+        tokio::select! { _ = &mut wf => panic!("early {mode}"), () = hk.0[1].notified() => {} }
+        hk.1.store(mode >= 2, Ordering::Release);
+        tokio::select! { _ = &mut wf => panic!("wait {mode}"), () = hk.0[1 + usize::from(mode >= 2)].notified() => {} }
         if drop_live {
             let _ = rtx.send(());
+            timeout(t2, arx).await.unwrap().unwrap();
+            if mode >= 2 {
+                drop(lock.take());
+                hk.0[3].notify_one();
+            }
+            let res = timeout(t2, &mut wf).await.unwrap();
             let ok = matches!(
-                timeout(t2, &mut wf).await.unwrap(),
-                Err(ClientError::Disconnected(_))
+                (mode, &res),
+                (3, Err(ClientError::Rejected(_))) | (1 | 2, Err(ClientError::Disconnected(_)))
             );
             assert!(ok && ac.load(Ordering::SeqCst) == 2);
         } else {
