@@ -1,0 +1,12 @@
+{
+  "source": "Canopy security.ts hostedDelegationSigningBytes; Node Ed25519 with fixed seed 07 repeated 32 times",
+  "seedHex": "0707070707070707070707070707070707070707070707070707070707070707",
+  "signingHex": "63616e6f70792d686f737465642d64656c65676174696f6e2d76320000002000000000000000000000000000000000000000000000000000000000000000000000018bcfe5680000000005736c61636b",
+  "delegation": {
+    "rootPublicKey": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+    "sessionPublicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "expiresAt": 1700000000000,
+    "signature": "zDpsFfWp_cxjV0NmTCWXE6eQCV6pci4NlYHaVWS9ZjDq5_TKiy940YQR38IlkphymuT53RcR9inTh0Hta1KYAA",
+    "firstPartyClient": "slack"
+  }
+}
