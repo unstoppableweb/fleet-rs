@@ -497,6 +497,7 @@ impl Inner {
             self.deps.config.delegate_retries
         };
         let eligible = enabled
+            && (capacity.is_none() || run.retry_sender.is_some())
             && pending.is_some()
             && !ev.closing
             && matches!(ev.outcome, TurnOutcome::Failed { .. })
@@ -545,6 +546,10 @@ impl Inner {
         } else {
             wait
         };
+        let mut sender = run.retry_sender.take().filter(|_| capacity.is_some());
+        if let Some(sender) = &mut sender {
+            sender.followups.clear();
+        }
         let retry_wait = retry_turn.then(|| RetryWait {
             capacity,
             id: wait,
@@ -708,7 +713,7 @@ impl Inner {
                         from: parent,
                         text: RETRY_TEXT.into(),
                         restart: None,
-                        authority: None,
+                        authority: sender,
                     })),
                     false,
                 );
@@ -1510,12 +1515,12 @@ impl Inner {
                 verdict,
                 SettlementCommit::Committed { .. } | SettlementCommit::ClosedBeforeAdmission
             );
-            if exhausted && confirmed {
+            let post_exhausted = async {
                 let message = format!("{RETRY_EXHAUSTED_TEXT} ({CAPACITY_COUNT})");
                 inner
                     .capacity_notice(child, RETRY_EXHAUSTED_CODE, message)
                     .await;
-            }
+            };
             #[cfg(test)]
             inner.gates.settlement_receipt_ready.pause(child).await;
             let finish = |st: &mut State, state| {
@@ -1548,6 +1553,9 @@ impl Inner {
             }
             #[cfg(test)]
             inner.gates.settlement_published.pause(child).await;
+            if exhausted && confirmed {
+                post_exhausted.await;
+            }
         });
     }
 

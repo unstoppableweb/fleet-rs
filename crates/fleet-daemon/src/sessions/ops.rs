@@ -867,6 +867,7 @@ impl Env {
         let mut plan = plan;
         let pending = session.handoff.as_ref().and_then(|h| h.pending.as_ref());
         plan.hand_off = pending.is_some()
+            && !matches!(&plan.dispatch_fence, Some(fence) if fence.capacity_retry)
             && super::handoff::may_hand_off(
                 &provenance,
                 options.is_some_and(|o| o.if_state.is_some()),

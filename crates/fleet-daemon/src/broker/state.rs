@@ -205,6 +205,7 @@ pub(crate) struct ResumeJob {
 
 #[derive(Clone)]
 pub(super) struct CapacitySettings {
+    pub(super) harness: HarnessRef,
     pub(super) model: Option<CompactString>,
     pub(super) effort: Option<CompactString>,
 }
@@ -334,6 +335,7 @@ pub(crate) struct Run {
     pub(super) reopen_revision: u64,
     pub(super) turn: Option<TurnStamp>,
     pub(super) retries: u8,
+    pub(super) retry_sender: Option<QueuedAuthority>,
     pub(super) pending_retry: Option<(TurnStamp, Option<CapacitySettings>)>,
     pub(super) retry_wait: Option<RetryWait>,
     pub(super) submitting: Option<TurnStamp>,
@@ -450,6 +452,7 @@ impl Run {
             reopen_revision: 0,
             turn: None,
             retries: 0,
+            retry_sender: None,
             pending_retry: None,
             retry_wait: None,
             submitting: None,
@@ -1644,6 +1647,7 @@ impl State {
             return;
         };
         if run.reservation.take().is_some() {
+            run.retry_sender = None;
             let root = run.rec.root;
             if let Some(tree) = self.trees.get_mut(&root) {
                 tree.running = tree.running.saturating_sub(1);
@@ -1737,6 +1741,7 @@ impl State {
                     match &job {
                         Job::Wake { .. } => run.wake_queued = false,
                         Job::Spawn(j) => {
+                            run.retry_sender.clone_from(&j.authority);
                             tree.spawning.insert(
                                 j.child,
                                 Spawning {

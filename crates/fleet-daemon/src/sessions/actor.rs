@@ -3293,6 +3293,7 @@ impl Actor {
         // A pending harness handoff: the caller parks this harness and the
         // open that follows applies it (nothing is sent here).
         let handoff_pending = hands_off
+            && !matches!(&additions.dispatch_fence, Some(fence) if fence.capacity_retry)
             && !steering
             && self
                 .live
@@ -9971,7 +9972,8 @@ impl Actor {
                 background,
             };
             if let Some((model, effort)) = capacity {
-                hooks.capacity_turn_ended(event, model, effort);
+                let harness = self.live.row.lock().harness.clone();
+                hooks.capacity_turn_ended(event, harness, model, effort);
             } else {
                 hooks.turn_ended(event);
             }

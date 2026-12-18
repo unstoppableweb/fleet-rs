@@ -1506,6 +1506,7 @@ impl Inner {
                 return;
             };
             let first = run.rec.status == DelegationStatus::Queued;
+            run.retry_sender.clone_from(&authority);
             run.rec.status = DelegationStatus::Running;
             run.rec.phase = DelegationPhase::Starting;
             self.publish_run_update(&mut st, child);
@@ -1553,6 +1554,7 @@ impl Inner {
                 self.reserved_start_guard(child, reservation.clone(), authority_guard, false);
             let owner = Arc::downgrade(&self);
             let dispatch_fence = Some(Arc::new(FollowupDispatch {
+                capacity_retry: retry.as_ref().is_some_and(|wait| wait.capacity.is_some()),
                 retry_cancel: retry.as_ref().map(|retry| retry.cancel.clone()),
                 owner: owner.clone(),
                 attempt,
@@ -1576,7 +1578,10 @@ impl Inner {
                     }
                     if let Some(expected) = capacity {
                         let row = inner.sessions.get(child).await?;
-                        if row.model != expected.model || row.reasoning_effort != expected.effort {
+                        if row.harness != expected.harness
+                            || row.model != expected.model
+                            || row.reasoning_effort != expected.effort
+                        {
                             return Err(ServiceError::conflict("capacity retry settings changed"));
                         }
                     }

@@ -13118,6 +13118,7 @@ async fn cutover_followup_persistent_receiver_read_error_expires_without_a_reope
 async fn cutover_followup_reopen_deadline_settles_without_sending() {
     const PROMPT: &str = "follow up during a stalled reopen";
 
+    capacity_case(false, true).await;
     tokio::time::timeout(WAIT, async {
         let (rig, parent, child, send) = cutover_followup_on_stale_stopped_row(PROMPT).await;
         let inner = rig.inner();
@@ -17170,10 +17171,17 @@ async fn refuse_capacity(rig: &Rig, attempt: DispatchAttempt) -> SessionId {
 
 #[tokio::test]
 async fn codex_capacity_retries_five_times_by_default() {
+    for change in [false, true] {
+        capacity_case(change, false).await;
+    }
+}
+
+async fn capacity_case(change: bool, reopen: bool) {
     let (rig, mut attempts) =
         retry_rig_with_option(1, DaemonConfig::default().delegate_retries).await;
+    let mode = change.then_some(PermissionMode::FullAccess);
     let parent = rig
-        .root_with_harness(HarnessKind::Codex, "fake:chunks=1")
+        .root_with_mode(HarnessKind::Codex, "fake:chunks=1", mode)
         .await;
     let agent = "fake:chunks=1,steer=1,dispatch_gate=1,capacity=1";
     let (out, child) = tokio::join!(
@@ -17185,6 +17193,24 @@ async fn codex_capacity_retries_five_times_by_default() {
         async { refuse_capacity(&rig, retry_dispatch(&mut attempts).await).await },
     );
     assert_eq!(out["delegate"], child.to_string());
+    let inner = rig.inner();
+    if change {
+        assert_retry_wait(&rig, parent, child).await;
+        let (sending, send) = inner.gates.resume_sending.arm(child);
+        let (finished, _) = inner.gates.resume_finished.arm(child);
+        advance_retry_step(1, child).await;
+        tokio::time::timeout(WAIT, sending).await.unwrap().unwrap();
+        narrow_peer(&rig, parent).await;
+        park_for_handoff(&rig, child).await;
+        *rig.probe.fail_open.lock() = Some(child);
+        send.send(()).unwrap();
+        tokio::time::timeout(WAIT, finished).await.unwrap().unwrap();
+        assert_eq!(*rig.probe.fail_open.lock(), Some(child));
+        let row = rig.kernel.sessions.get(child).await.unwrap();
+        assert!(row.handoff.unwrap().pending.is_some());
+        return rig.kernel.shutdown().await;
+    }
+    let settlement = reopen.then(|| inner.persist.before_settle.arm(child));
     let mut expected = Vec::new();
     for (number, base) in (1..=5).zip([60, 120, 300, 600, 600]) {
         assert_retry_wait(&rig, parent, child).await;
@@ -17196,6 +17222,21 @@ async fn codex_capacity_retries_five_times_by_default() {
         assert_eq!(retry.session, child);
         assert_retry_input(&retry);
         refuse_capacity(&rig, retry).await;
+    }
+    if let Some((settling, commit)) = settlement {
+        tokio::time::timeout(WAIT, settling).await.unwrap().unwrap();
+        rig.kernel.sessions.park(child).await.unwrap();
+        write_stopped_row(&rig, child).await;
+        let (loading, release) = inner.gates.load.arm(child);
+        let (opening, _) = inner.gates.reopen_before_begin.arm(child);
+        tokio::join!(rig.resume(child), async {
+            tokio::time::timeout(WAIT, loading).await.unwrap().unwrap();
+            commit.send(()).unwrap();
+            release.send(()).unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(10), opening).await;
+            assert!(matches!(result, Ok(Ok(()))));
+        });
+        return rig.kernel.shutdown().await;
     }
     let record = retry_record(&rig, parent, child).await;
     assert_eq!(record.status, DelegationStatus::Failed);

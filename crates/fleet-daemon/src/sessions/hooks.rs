@@ -398,6 +398,7 @@ pub trait SessionHooks: Send + Sync + 'static {
     fn capacity_turn_ended(
         &self,
         event: TurnEnd,
+        _harness: fleet_core::model::HarnessRef,
         _model: Option<compact_str::CompactString>,
         _effort: Option<compact_str::CompactString>,
     ) {

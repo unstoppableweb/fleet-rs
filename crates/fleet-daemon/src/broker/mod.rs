@@ -156,6 +156,7 @@ pub use state::ResumeAttempt;
 use state::{GrantedJob, Job, State};
 
 pub(crate) struct FollowupDispatch {
+    pub(crate) capacity_retry: bool,
     pub(crate) retry_cancel: Option<tokio_util::sync::CancellationToken>,
     owner: Weak<Inner>,
     pub(crate) attempt: ResumeAttempt,
@@ -736,11 +737,16 @@ impl SessionHooks for Hooks {
     fn capacity_turn_ended(
         &self,
         event: TurnEnd,
+        harness: fleet_core::model::HarnessRef,
         model: Option<compact_str::CompactString>,
         effort: Option<compact_str::CompactString>,
     ) {
         if let Some(inner) = self.0.upgrade() {
-            let settings = state::CapacitySettings { model, effort };
+            let settings = state::CapacitySettings {
+                harness,
+                model,
+                effort,
+            };
             let stamp = inner.stamp_retry(&event, Some(settings));
             let _ = inner.events.send(HookEvent::Turn(event, stamp));
         }
