@@ -11,8 +11,7 @@ use fleet_store::{StoreError, WriteCmd};
 use uuid::Uuid;
 
 use super::{
-    Actor, CallError, CloseExpiredWait, CloseMode, ClosePolicy, Dispatch, Live, StartFailed,
-    StartOutcome, TurnEndSource,
+    Actor, CallError, Dispatch, ExpireWait, Live, StartFailed, StartOutcome, TurnEndSource,
 };
 use crate::error::{ServiceError, ServiceResult};
 use crate::sessions::OwnedEnd;
@@ -74,14 +73,19 @@ fn dispatch_transport(live: &Live) -> Option<DispatchTransport> {
 }
 
 impl Actor {
-    pub(super) async fn close_expired_wait(&mut self, command: CloseExpiredWait) {
-        let CloseExpiredWait {
-            mut proof,
+    pub(super) async fn expire_wait(&mut self, command: ExpireWait) {
+        let ExpireWait {
+            proof,
             operation,
             confirming,
             committed,
             reply,
         } = command;
+        let Some(proof) = proof else {
+            self.release_wait_guard();
+            let _ = reply.send(Ok(()));
+            return;
+        };
         if self
             .live
             .writer_life
@@ -95,17 +99,13 @@ impl Actor {
             let _ = reply.send(Err(ServiceError::conflict("background_wait_blocked").into()));
             return;
         }
-        let Some(revision) = proof.key.revision.checked_add(1) else {
-            let _ = reply.send(Err(ServiceError::conflict("owner_epoch_exhausted").into()));
-            return;
-        };
         let expire = Write::EndOwner(Box::new(EndOwner {
             operation,
             session: self.id,
             owner: proof.key,
             turn: proof.turn,
             evidence: proof.evidence,
-            disposition: EndDisposition::ExpireWait(dispatch_transport(&self.live)),
+            disposition: EndDisposition::FailReleasedWait,
         }));
         if let Err(error) = self
             .env
@@ -122,40 +122,19 @@ impl Actor {
         }
         #[cfg(test)]
         self.env.before_expiry_projection.pause(self.id).await;
-        proof.key.revision = revision;
-        self.expired_wait = Some(Box::new(proof));
         committed();
+        self.release_wait_guard();
         #[cfg(test)]
         self.env.background_expiry_committed.pause(self.id).await;
-        self.close(
-            CloseMode::Stop,
-            ClosePolicy::BackgroundWait,
-            reply,
-            None,
-            None,
-        )
-        .await;
+        let _ = reply.send(Ok(()));
     }
 
-    pub(super) async fn confirm_expired_wait_close(&self, proof: OwnedEnd) -> bool {
-        let write = self
-            .env
-            .store()
-            .write(WriteCmd::BrokerDelivery(Box::new(Write::EndOwner(
-                Box::new(EndOwner {
-                    operation: Uuid::now_v7(),
-                    session: self.id,
-                    owner: proof.key,
-                    turn: proof.turn,
-                    evidence: proof.evidence,
-                    disposition: EndDisposition::ConfirmExpiredWaitClose,
-                }),
-            ))));
-        match write.await {
-            Ok(_) => true,
-            Err(error) => {
-                tracing::warn!(session = %self.id, %error, "background_wait_close_unconfirmed");
-                false
+    fn release_wait_guard(&mut self) {
+        if self.turn.is_none() && std::mem::take(&mut self.background_followup) {
+            let held = !self.live.row.lock().background.is_empty();
+            self.live.background.store(held, super::Ordering::Release);
+            if !held {
+                self.env.admission.maybe_victim();
             }
         }
     }

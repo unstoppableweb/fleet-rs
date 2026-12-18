@@ -120,6 +120,10 @@ fn line(e: &NoticeEntry) -> String {
         );
         if let Some(reason) = &e.reason {
             let _ = write!(s, " ({reason})");
+            // Only wait expiry sets this reason in the broker.
+            if e.status == DelegationStatus::Failed && reason == "background_wait_timeout" {
+                s.push_str("; background wait timed out after 1 hour; the session continues");
+            }
         }
         s
     };

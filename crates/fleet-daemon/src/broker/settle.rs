@@ -854,8 +854,6 @@ impl Inner {
                     waiting.phase = ExpiryPhase::Checking;
                 }
             } else {
-                // Reserve settlement before stopping: its session-end hook must
-                // not replace the timeout reason or start a later generation.
                 run.settling = true;
                 run.background_wait = None;
             }
@@ -878,8 +876,11 @@ impl Inner {
                 inner.gates.background_checked.signal(child);
                 return;
             }
-            if let Err(error) = inner.sessions.stop(child).await {
-                tracing::warn!(%child, %error, "stopping a delegate after its background wait expired failed");
+            let release = inner
+                .sessions
+                .expire_wait(child, None, Uuid::now_v7(), false, || {});
+            if let Err(error) = release.await {
+                tracing::warn!(%child, %error, "could not release the background wait");
             }
             inner.settle_and_follow(
                 child,
@@ -954,7 +955,7 @@ impl Inner {
                         };
                         if let Err(error) = self
                             .sessions
-                            .close_expired_wait(child, proof, operation, expiring, projection)
+                            .expire_wait(child, Some(proof), operation, expiring, projection)
                             .await
                         {
                             let active = error.message == "background_wait_blocked";
@@ -964,7 +965,9 @@ impl Inner {
                                 refusal = Some(active);
                                 continue 'check;
                             }
-                            tracing::debug!(session = %child, %error, "background_wait_close_unconfirmed");
+                            tracing::debug!(session = %child, %error, "wait_expiry_unknown");
+                        } else {
+                            break 'check expired;
                         }
                     }
                     Ok(_) => break 'observe (None, false),

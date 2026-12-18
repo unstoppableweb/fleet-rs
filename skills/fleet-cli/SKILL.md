@@ -1663,8 +1663,8 @@ follow-up turn ends without background work (or other delegates) left. The deadl
 for a background wait is one hour. A native turn can delay expiry. Stop can end the
 wait sooner. The periodic idle scan protects up to eight timed waits across the
 daemon. Capacity eviction and explicit Park can still close the session. A person send without steering
-returns `Conflict` while a protected delegate runs a native turn. A confirmed timeout
-fails the run with `background_wait_timeout`. After the one-hour deadline, a confirmed
+returns `Conflict` while a protected delegate runs a native turn. Only the wait fails with `background_wait_timeout`.
+After settlement the live session accepts input and follow-ups. After the one-hour deadline, a confirmed
 timeout replaces an uncommitted saved success. It does not replace a committed result,
 an owned follow-up that won, or a Stop that won. Only Claude reports background work.
 Codex and ACP keep settling at turn end. If a request says

@@ -1464,17 +1464,17 @@ impl SessionManager {
             .await
     }
 
-    pub(crate) async fn close_expired_wait(
+    pub(crate) async fn expire_wait(
         &self,
         id: SessionId,
-        proof: OwnedEnd,
+        proof: Option<OwnedEnd>,
         operation: uuid::Uuid,
         confirming: bool,
         committed: impl FnOnce() + Send + 'static,
     ) -> ServiceResult<()> {
         self.env
             .live_command(id, "end expired background wait", None, |reply| {
-                Command::CloseExpiredWait(Box::new(actor::CloseExpiredWait {
+                Command::ExpireWait(Box::new(actor::ExpireWait {
                     proof,
                     operation,
                     confirming,

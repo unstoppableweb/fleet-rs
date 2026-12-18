@@ -17796,7 +17796,7 @@ async fn cutover_idle_scan_preserves_the_live_background_timeout() {
         (
             0,
             SessionState::Idle,
-            SessionState::Stopped,
+            SessionState::Idle,
             Some("background_wait_timeout"),
             1
         ),
@@ -17819,7 +17819,7 @@ async fn cutover_idle_scan_preserves_the_live_background_timeout() {
         })
         .await
         .unwrap();
-    assert_eq!(confirmed, 1);
+    assert_eq!(confirmed, 0);
     assert_eq!(rig.state(root).await, SessionState::Idle);
     rig.inner().deliver_now(root).await.unwrap();
     wait_for("one timeout report", || async {
@@ -18550,7 +18550,7 @@ async fn cutover_idle_wait_park_releases_an_exact_grant_without_a_reader() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cutover_background_expiry_commits_the_exact_timeout_before_close() {
+async fn cutover_background_expiry_commits_the_exact_wait_once() {
     use fleet_store::broker_delivery::{OwnerPhase, owner_snapshot};
 
     tokio::time::timeout(WAIT, async {
@@ -18573,7 +18573,7 @@ async fn cutover_background_expiry_commits_the_exact_timeout_before_close() {
             .await
             .unwrap()
             .unwrap();
-        let (closing, continue_close) = inner.gates.end.arm(child);
+        let (closing, continue_close) = inner.sessions.background_expiry_commit_gate().arm(child);
         let (settling, commit_settlement) = inner.persist.before_settle.arm(child);
         let (projecting, finish_projection) = inner.persist.receipt.before_projection.arm(child);
         inner.background_expired(child, generation, epoch);
@@ -18593,7 +18593,7 @@ async fn cutover_background_expiry_commits_the_exact_timeout_before_close() {
             })
             .await
             .unwrap();
-        assert_eq!(decisions, 1, "close overtook the durable timeout decision");
+        assert_eq!(decisions, 1);
         assert_eq!(owner.turn, previous.turn);
         assert_eq!(owner.wait, previous.wait);
         assert_eq!(owner.key.revision, previous.key.revision + 1);
@@ -18604,7 +18604,7 @@ async fn cutover_background_expiry_commits_the_exact_timeout_before_close() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(closed.phase, OwnerPhase::WaitClosed);
+        assert_eq!(closed.phase, OwnerPhase::WaitExpiring);
         let mut ctx = RequestCtx::internal();
         ctx.caller = crate::ctx::Caller::Person;
         let resume = || async {
@@ -18616,7 +18616,7 @@ async fn cutover_background_expiry_commits_the_exact_timeout_before_close() {
                 .unwrap_err()
                 .message
         };
-        assert_eq!(resume().await, EXPIRED_ANSWER, "close is committed");
+        assert_eq!(resume().await, EXPIRED_ANSWER);
         commit_settlement.send(()).unwrap();
         projecting.await.unwrap();
         let settled_owner = store
@@ -18634,7 +18634,8 @@ async fn cutover_background_expiry_commits_the_exact_timeout_before_close() {
             .unwrap()
             .unwrap();
         assert_ne!(legacy.reason.as_deref(), Some("background_wait_timeout"));
-        assert_eq!(resume().await, EXPIRED_ANSWER, "settlement is committed");
+        let check = store.read(move |conn| fleet_store::broker_delivery::wait_expired(conn, child));
+        assert!(!check.await.unwrap());
         finish_projection.send(()).unwrap();
         wait_for("exact background timeout settled", || async {
             rig.delegation_settled(root, child).await.then_some(())
@@ -18658,6 +18659,77 @@ async fn cutover_background_expiry_commits_the_exact_timeout_before_close() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn background_timeout_fails_wait_without_stopping_session() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    expire_background(&rig, child);
+    wait_for("background timeout settlement", || async {
+        rig.delegation_settled(root, child).await.then_some(())
+    })
+    .await;
+    assert_eq!(rig.state(child).await, SessionState::Idle);
+    let result = rig
+        .tool(root, "fleet_delegate_output", json!({"delegate": child}))
+        .await;
+    assert_eq!(result["result_status"], "failed");
+    assert_eq!(result["reason"], "background_wait_timeout");
+    rig.inner().deliver_now(root).await.unwrap();
+    wait_for("timeout report", || async {
+        (rig.mentions(root, child).await == 1).then_some(())
+    })
+    .await;
+    let notice = rig.user_texts(root).await.concat();
+    assert!(notice.contains("timed out") && notice.contains("session continues"));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn background_timeout_allows_fresh_input_and_followup() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    expire_background(&rig, child);
+    wait_for("background timeout settlement", || async {
+        rig.delegation_settled(root, child).await.then_some(())
+    })
+    .await;
+    let input = "!background clear\nfresh input";
+    let turn = rig
+        .kernel
+        .sessions
+        .send_turn(&RequestCtx::internal(), child, TurnInput::text(input))
+        .await
+        .expect("the child accepts fresh input");
+    rig.turn_ended(child, turn).await;
+    rig.actor_idle(child).await;
+    let page = rig
+        .kernel
+        .sessions
+        .transcript(child, PageRequest::default())
+        .await
+        .unwrap();
+    let answer = page
+        .items
+        .iter()
+        .filter(|item| item.turn == Some(turn))
+        .find_map(super::read::message_text);
+    assert_eq!(answer, Some(format!("echo: {input}")));
+    let followup = expiry_follow_up(&rig, root, child).await.unwrap();
+    assert_eq!(followup["generation"], 2);
+    let result = wait_for("follow-up answer", || async {
+        let result = record(&rig, root, child).await;
+        (result.generation == 2 && result.status.is_terminal()).then_some(result)
+    })
+    .await;
+    assert_eq!(result.status, DelegationStatus::Completed);
+    assert_eq!(result.latest_result().unwrap().excerpt, "echo: continue");
+    rig.kernel.shutdown().await;
 }
 
 const EXPIRED_ANSWER: &str = "the wait expired; start a new delegate";
@@ -18952,6 +19024,11 @@ async fn seed_stopped_wait(rig: &Rig, root: SessionId, expired: bool) -> Session
     let child = start_background(rig, root).await;
     if expired {
         expire_background(rig, child);
+        wait_for("timeout report", || async {
+            rig.queued(root).first().copied()
+        })
+        .await;
+        rig.kernel.sessions.stop(child).await.unwrap();
     } else {
         rig.kernel.sessions.stop(child).await.unwrap();
     }
@@ -19035,7 +19112,23 @@ async fn expiry_answers_plain_stop_stays_reopenable() {
 }
 
 async fn seed_receipt_matched_stopped_wait(rig: &Rig, root: SessionId) -> SessionId {
+    use fleet_store::WriteCmd::BrokerDelivery;
+    use fleet_store::broker_delivery::{EndDisposition, Write};
+
     let child = start_background(rig, root).await;
+    let inner = rig.inner();
+    inner.state.lock().runs.get_mut(&child).unwrap().settling = true;
+    let store = &inner.deps.store;
+    store.write(expiry_write(rig, child, false)).await.unwrap();
+    rig.kernel.sessions.stop(child).await.unwrap();
+    if let BrokerDelivery(mut close) = expiry_write(rig, child, false)
+        && let Write::EndOwner(end) = close.as_mut()
+    {
+        end.owner.revision += 1;
+        end.disposition = EndDisposition::ConfirmExpiredWaitClose;
+        store.write(BrokerDelivery(close)).await.unwrap();
+    }
+    inner.state.lock().runs.get_mut(&child).unwrap().settling = false;
     expire_background(rig, child);
     let sessions = &rig.kernel.sessions;
     wait_for("owned timeout settles and the child closes", || async {
@@ -19761,7 +19854,7 @@ async fn expiry_gate_person_send_undoes_wake(check_timer: Option<UndoTimer>) {
             (
                 1,
                 SessionState::Idle,
-                SessionState::Stopped,
+                SessionState::Idle,
                 Some("background_wait_timeout"),
                 1
             ),
@@ -20077,7 +20170,7 @@ async fn assert_due_timeout(rig: &Rig, root: SessionId, child: SessionId) {
     .expect("the due wait must settle after the blocker ends");
     assert_eq!(result.reason.as_deref(), Some("background_wait_timeout"));
     assert_eq!(result.results.len(), 1);
-    assert_eq!(rig.state(child).await, SessionState::Stopped);
+    assert_eq!(rig.state(child).await, SessionState::Idle);
     let confirmed: u32 = rig
         .inner()
         .deps
@@ -20092,7 +20185,7 @@ async fn assert_due_timeout(rig: &Rig, root: SessionId, child: SessionId) {
         })
         .await
         .unwrap();
-    assert_eq!(confirmed, 1);
+    assert_eq!(confirmed, 0);
     rig.inner().deliver_now(root).await.unwrap();
     wait_for("one timeout report", || async {
         (rig.mentions(root, child).await == 1).then_some(())
@@ -20243,9 +20336,16 @@ async fn cutover_background_expiry_restart_requires_proof_for_the_recorded_actor
         let (id, epoch) = {
             let state = inner.state.lock();
             let run = &state.runs[&child];
-            (GenerationId::from(&run.rec), run.background_wait.as_ref().unwrap().epoch)
+            (
+                GenerationId::from(&run.rec),
+                run.background_wait.as_ref().unwrap().epoch,
+            )
         };
-        let (committed, close) = rig.kernel.sessions.background_expiry_commit_gate().arm(child);
+        let (committed, close) = rig
+            .kernel
+            .sessions
+            .background_expiry_commit_gate()
+            .arm(child);
         inner.background_expired(child, id.generation, epoch);
         committed.await.unwrap();
         for transport_missing in [false, true] {
@@ -20253,31 +20353,53 @@ async fn cutover_background_expiry_restart_requires_proof_for_the_recorded_actor
             let paths = Paths::new(crash.path());
             {
                 let db = rusqlite::Connection::open_with_flags(
-                    Paths::new(&rig.home).db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-                ).unwrap();
-                db.execute("VACUUM INTO ?1", [paths.db.to_str().unwrap()]).unwrap();
+                    Paths::new(&rig.home).db,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap();
+                db.execute("VACUUM INTO ?1", [paths.db.to_str().unwrap()])
+                    .unwrap();
                 if transport_missing {
                     let copy = rusqlite::Connection::open(&paths.db).unwrap();
-                    assert_eq!(copy.execute(
-                        "UPDATE broker_delivery_owner_operations SET outcome = json_set(outcome, '$.transport', NULL)
-                         WHERE session_id = ?1 AND kind = 'expire_wait'", [child.as_uuid()],
-                    ).unwrap(), 1);
+                    assert_eq!(
+                        copy.execute(
+                            "UPDATE broker_delivery_owner_operations
+                         SET outcome = json_remove(outcome, '$.released_only', '$.transport')
+                         WHERE session_id = ?1 AND kind = 'expire_wait'",
+                            [child.as_uuid()],
+                        )
+                        .unwrap(),
+                        1
+                    );
                 }
             }
             let instance = crate::server::InstanceLock::acquire(&paths).await.unwrap();
             let kernel = Kernel::open_after_sweep(
-                paths, DaemonConfig {
+                paths,
+                DaemonConfig {
                     vault_keys: crate::secrets::sealed::VaultKeys::Ephemeral,
                     limits: rig.limits.into(),
                     ..DaemonConfig::default()
                 },
                 DriverRegistry::new().with(Arc::new(ControlledFake::default())),
-                Supervisor::new(), crate::endpoints::RoutingConfig::default(),
-                &fleet_proc::SweepReport::default(), &instance,
-            ).await.unwrap();
-            let (owner, result) = kernel.deps.store.read(move |conn| {
-                Ok((owner_snapshot(conn, child)?.unwrap(), generation(conn, id)?.unwrap()))
-            }).await.unwrap();
+                Supervisor::new(),
+                crate::endpoints::RoutingConfig::default(),
+                &fleet_proc::SweepReport::default(),
+                &instance,
+            )
+            .await
+            .unwrap();
+            let (owner, result) = kernel
+                .deps
+                .store
+                .read(move |conn| {
+                    Ok((
+                        owner_snapshot(conn, child)?.unwrap(),
+                        generation(conn, id)?.unwrap(),
+                    ))
+                })
+                .await
+                .unwrap();
             if transport_missing {
                 assert_eq!(owner.phase, OwnerPhase::WaitExpiring);
                 assert_eq!(result.state, GenerationState::Active);
@@ -20285,7 +20407,18 @@ async fn cutover_background_expiry_restart_requires_proof_for_the_recorded_actor
             } else {
                 assert_eq!(owner.phase, OwnerPhase::Idle);
                 assert_eq!(result.state, GenerationState::Settled);
-                assert_eq!(result.record.reason.as_deref(), Some("background_wait_timeout"));
+                assert_eq!(
+                    result.record.reason.as_deref(),
+                    Some("background_wait_timeout")
+                );
+                assert!(
+                    !kernel
+                        .deps
+                        .store
+                        .read(move |conn| fleet_store::broker_delivery::wait_expired(conn, child))
+                        .await
+                        .unwrap()
+                );
                 assert_eq!(result.record.results.len(), 1);
                 assert!(result.report);
             }
@@ -20294,9 +20427,12 @@ async fn cutover_background_expiry_restart_requires_proof_for_the_recorded_actor
         close.send(()).unwrap();
         wait_for("original expires after the restart snapshots", || async {
             rig.delegation_settled(root, child).await.then_some(())
-        }).await;
+        })
+        .await;
         rig.kernel.shutdown().await;
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -20324,7 +20460,16 @@ async fn cutover_background_expiry_cannot_settle_from_an_unconfirmed_close() {
             )
         };
         let (closing, release_close) = rig.probe.close_without_exit.arm(child);
-        inner.background_expired(child, id.generation, epoch);
+        assert_eq!(epoch, inner.state.lock().runs[&child].background_epoch);
+        inner
+            .deps
+            .store
+            .write(expiry_write(&rig, child, false))
+            .await
+            .unwrap();
+        inner.state.lock().runs.get_mut(&child).unwrap().settling = true;
+        let sessions = Arc::clone(&rig.kernel.sessions);
+        let stop = tokio::spawn(async move { sessions.stop(child).await });
         closing.await.unwrap();
         let store = &inner.deps.store;
         let decided = store
@@ -20339,12 +20484,13 @@ async fn cutover_background_expiry_cannot_settle_from_an_unconfirmed_close() {
             .await
             .unwrap();
         release_close.send(()).unwrap();
+        let _ = stop.await.unwrap();
         wait_for(
             "the unconfirmed actor left without proving cessation",
             || async { (!rig.kernel.sessions.has_slot(child)).then_some(()) },
         )
         .await;
-        assert_eq!(
+        assert_ne!(
             rig.state(child).await,
             SessionState::Failed {
                 reason: "background_wait_timeout".into()
@@ -20369,7 +20515,7 @@ async fn cutover_background_expiry_cannot_settle_from_an_unconfirmed_close() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn background_timeout_stops_session_even_after_tasks_clear() {
+async fn background_timeout_keeps_session_with_or_without_tasks() {
     for clear in [false, true] {
         let rig = Rig::new().await;
         *rig.inner().background_wait_limit.lock() = Duration::from_secs(1);
@@ -20386,7 +20532,7 @@ async fn background_timeout_stops_session_even_after_tasks_clear() {
         })
         .await
         .expect("background wait must expire even if no follow-up ever starts");
-        assert_eq!(rig.state(child).await, SessionState::Stopped);
+        assert_eq!(rig.state(child).await, SessionState::Idle);
         let page = rig
             .kernel
             .broker

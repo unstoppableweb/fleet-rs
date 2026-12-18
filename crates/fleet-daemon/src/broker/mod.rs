@@ -28,8 +28,8 @@
 //! parent hear about it. Notices therefore travel one level up at a time.
 //! A completed turn with live harness background work also keeps its generation
 //! running/idle until a follow-up ends without work. Clearing the task set alone
-//! does not settle it. A one-hour wait bounds a missing follow-up: expiry stops
-//! the session and fails the run with `background_wait_timeout`.
+//! does not settle it. After one hour the wait fails with `background_wait_timeout`.
+//! The session continues.
 //!
 //! # Where state lives
 //!

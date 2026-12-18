@@ -272,7 +272,6 @@ pub(super) enum ClosePolicy {
     /// `Interrupted`.
     Force,
     ReportDelivery,
-    BackgroundWait,
     /// Daemon shutdown. Carries whether the actor was busy when shutdown
     /// began, before lifecycle commands could reach it. Like `Force`, a
     /// running turn is interrupted first (bounded by
@@ -472,8 +471,8 @@ pub(super) enum FlushScope {
     Accounts,
 }
 
-pub(super) struct CloseExpiredWait {
-    pub(super) proof: OwnedEnd,
+pub(super) struct ExpireWait {
+    pub(super) proof: Option<OwnedEnd>,
     pub(super) operation: uuid::Uuid,
     pub(super) confirming: bool,
     pub(super) committed: Box<dyn FnOnce() + Send>,
@@ -495,7 +494,7 @@ pub(super) enum Command {
         claim: Arc<dyn Fn() -> bool + Send + Sync>,
         reply: Reply<()>,
     },
-    CloseExpiredWait(Box<CloseExpiredWait>),
+    ExpireWait(Box<ExpireWait>),
     Interrupt {
         reply: Reply<()>,
         /// Interrupted because an ancestor was (a tree interrupt): say so.
@@ -1439,7 +1438,6 @@ pub(super) struct Actor {
     provider_turn: Option<TurnId>,
     closed_uncharged: Option<TurnId>,
     closing_owned_end: Option<Box<OwnedEnd>>,
-    expired_wait: Option<Box<OwnedEnd>>,
     report_steer: Option<Box<PendingReportSteer>>,
     unresolved_report_turn: Option<TurnId>,
     /// Fleet's records of inputs sent and not yet proven taken (tentative),
@@ -1714,7 +1712,6 @@ impl Actor {
             provider_turn: None,
             closed_uncharged: None,
             closing_owned_end: None,
-            expired_wait: None,
             report_steer: None,
             unresolved_report_turn: None,
             echoes_owed: Vec::new(),
@@ -2237,16 +2234,8 @@ impl Actor {
                 .closing
                 .as_ref()
                 .is_some_and(|c| c.policy == ClosePolicy::Handoff);
-            let expiring_wait = self
-                .closing
-                .as_ref()
-                .is_some_and(|closing| closing.policy == ClosePolicy::BackgroundWait);
             let result = if !managed_reaped {
                 Err(managed_stdio_exit_error())
-            } else if expiring_wait && self.expired_wait.is_some() {
-                Err(ServiceError::unavailable(
-                    "background_wait_close_unconfirmed",
-                ))
             } else if self.failed.is_some() && handoff_park {
                 // Fixed words for a handoff park; the reason goes to the log.
                 Err(ServiceError::unavailable(
@@ -2411,7 +2400,7 @@ impl Actor {
                 | Command::EndReportWait { reply, .. } => {
                     let _ = reply.send(Err(CallError::Gone));
                 }
-                Command::CloseExpiredWait(command) => {
+                Command::ExpireWait(command) => {
                     let _ = command.reply.send(Err(CallError::Gone));
                 }
                 Command::HandoffPark(c) => {
@@ -2679,8 +2668,8 @@ impl Actor {
                     self.closing_ancestor = false;
                 }
             }
-            Command::CloseExpiredWait(command) => {
-                Box::pin(self.close_expired_wait(*command)).await;
+            Command::ExpireWait(command) => {
+                Box::pin(self.expire_wait(*command)).await;
             }
             Command::HandoffPark(c) => {
                 let HandoffParkCmd {
@@ -10982,12 +10971,6 @@ impl Actor {
         if confirmed && let Some(turn) = self.provider_turn {
             Box::pin(self.write_provider_fence(turn, true)).await;
         }
-        if confirmed && let Some(proof) = self.expired_wait.as_deref().copied() {
-            let expiry = Box::pin(self.confirm_expired_wait_close(proof)).await;
-            if expiry {
-                self.expired_wait = None;
-            }
-        }
         if self.report_steer.is_some() {
             Box::pin(self.finish_report_steer(steer::Verdict::Unresolved)).await;
         }
@@ -11150,9 +11133,6 @@ impl Actor {
         let report_wait = self.closing_report_wait()
             || (!confirmed && open_turn.is_some() && open_turn == self.unresolved_report_turn);
         let terminal = match requested {
-            _ if self.expired_wait.is_some() => SessionState::Failed {
-                reason: "background_wait_timeout".into(),
-            },
             _ if report_wait => SessionState::Failed {
                 reason: "resume_failed".into(),
             },
@@ -11185,12 +11165,10 @@ impl Actor {
             }
         })
         .await;
-        let failure_turn = (teardown_only
-            && self.expired_wait.is_none()
-            && !report_wait
-            && matches!(terminal, SessionState::Failed { .. }))
-        .then_some(self.history_checkpoint)
-        .flatten();
+        let failure_turn =
+            (teardown_only && !report_wait && matches!(terminal, SessionState::Failed { .. }))
+                .then_some(self.history_checkpoint)
+                .flatten();
         let terminal_committed = self
             .transition_acknowledged(terminal.clone(), None, true, failure_turn)
             .await;
