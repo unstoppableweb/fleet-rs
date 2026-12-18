@@ -673,9 +673,12 @@ fn first_party_reply(
     let [request] = args.as_slice() else {
         return Err(channel_unavailable());
     };
-    let Some(command_id @ Value::String(_)) = request.get("commandId") else {
+    let Some(command_id @ Value::String(id)) = request.get("commandId") else {
         return Err(channel_unavailable());
     };
+    if !(1..=256).contains(&id.encode_utf16().take(257).count()) {
+        return Err(channel_unavailable());
+    }
     let reason = match client {
         FirstPartyClient::Slack => "This computer isn't listening for Slack mentions yet.",
         FirstPartyClient::Telegram => "This computer isn't listening for Telegram messages yet.",
@@ -685,6 +688,22 @@ fn first_party_reply(
         | FirstPartyClient::Linear
         | FirstPartyClient::BotTriggers => return Err(channel_unavailable()),
     };
+    let target = request.get("worktreeId").and_then(Value::as_str);
+    let kind = request.get("command").and_then(|body| body.get("type"));
+    let valid = matches!(request, Value::Object(fields) if fields.len() == 5)
+        && request.get("schemaVersion") == Some(&Value::Number(1.0))
+        && request.get("projectId").and_then(Value::as_str) == Some("app-advisor")
+        && kind.and_then(Value::as_str) == Some("chat.send_message")
+        && matches!(
+            (client, target),
+            (FirstPartyClient::Slack, Some("slack-conversations"))
+                | (FirstPartyClient::Telegram, Some("telegram-conversations"))
+                | (FirstPartyClient::Discord, Some("discord-conversations"))
+                | (FirstPartyClient::Webhook, Some("webhook-conversations"))
+        );
+    if !valid {
+        return Err(channel_unavailable());
+    }
     Ok(Reply::Value(Value::object([
         ("commandId", command_id.clone()),
         ("revision", Value::Number(0.0)),

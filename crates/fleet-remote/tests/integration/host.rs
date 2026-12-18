@@ -1085,9 +1085,13 @@ async fn first_party_sessions_only_answer_messaging_commands() {
                 .await
                 .unwrap(),
         );
-        let command_id = format!("send-{name}");
-        let command = json!({"channel":"chat:command", "args":[{"commandId": command_id}]});
-        let result = ask(&rpc, "ipc.invoke", command.into()).await;
+        let command_id = "é".repeat(256);
+        let mut command = json!({"channel":"chat:command", "args":[{
+            "schemaVersion":1, "commandId":command_id, "projectId":"app-advisor",
+            "worktreeId":format!("{name}-conversations"),
+            "command":{"type":"chat.send_message", "chatId":"c", "userMessageId":"m", "text":"hi"}
+        }]});
+        let result = ask(&rpc, "ipc.invoke", command.clone().into()).await;
         if let Some(subject) = subject {
             assert_eq!(
                 result.unwrap().to_json(),
@@ -1099,7 +1103,24 @@ async fn first_party_sessions_only_answer_messaging_commands() {
         } else {
             error_code(result, rpc::codes::CHANNEL_UNAVAILABLE);
         }
+        let other = if name == "slack" { "telegram" } else { "slack" };
+        for (field, value) in [
+            ("commandId", json!("x".repeat(257))),
+            ("commandId", json!("")),
+            ("schemaVersion", json!(2)),
+            ("projectId", json!("other")),
+            ("worktreeId", json!(format!("{other}-conversations"))),
+            ("command", json!({"type":"chat.create"})),
+        ] {
+            let mut invalid = command.clone();
+            invalid["args"][0][field] = value;
+            let result = ask(&rpc, "ipc.invoke", invalid.into()).await;
+            error_code(result, rpc::codes::CHANNEL_UNAVAILABLE);
+        }
+        let request = command["args"][0].as_object_mut().unwrap();
+        request.remove("worktreeId");
         for params in [
+            command.into(),
             channel("remote-control:install-id"),
             channel("desktop:session-snapshot"),
             channel("desktop:session-snapshot-invalidate"),
