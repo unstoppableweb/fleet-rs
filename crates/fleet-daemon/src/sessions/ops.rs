@@ -1088,7 +1088,10 @@ impl Env {
             .live(id)
             .map_or(session.permission_mode, |live| live.autonomy().ceiling);
         let preflight_input = Box::new(input.clone());
-        let prepared = if plan.held_first() {
+        let capacity_retry = matches!(&plan.dispatch_fence, Some(fence) if fence.capacity_retry);
+        let prepared = if capacity_retry {
+            PreparedTurn::unchanged(input)
+        } else if plan.held_first() {
             self.prepare_restart_turn(id, input, ceiling)
         } else {
             let receiver = (session.parent.is_none(), false);

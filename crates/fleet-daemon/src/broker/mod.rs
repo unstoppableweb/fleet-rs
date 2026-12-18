@@ -661,6 +661,7 @@ impl SessionHooks for Hooks {
             run.owned_wait = None;
             if person {
                 run.retries = 0;
+                run.retry_sender = None;
             }
             run.submit_turn(turn, None);
         }
@@ -740,12 +741,14 @@ impl SessionHooks for Hooks {
         harness: fleet_core::model::HarnessRef,
         model: Option<compact_str::CompactString>,
         effort: Option<compact_str::CompactString>,
+        speed: fleet_core::SessionSpeed,
     ) {
         if let Some(inner) = self.0.upgrade() {
             let settings = state::CapacitySettings {
                 harness,
                 model,
                 effort,
+                speed,
             };
             let stamp = inner.stamp_retry(&event, Some(settings));
             let _ = inner.events.send(HookEvent::Turn(event, stamp));

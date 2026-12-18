@@ -157,6 +157,15 @@ impl Inner {
                 _ => {}
             }
         }
+        let check_wait = move |st: &State| {
+            if let Some(run) = st.runs.get(&child)
+                && let (Some(retry), Some(wait)) = (&run.retry_wait, run.owned_wait)
+                && wait.evidence == EndEvidence::Waiting(retry.id)
+            {
+                return Err(ServiceError::conflict(super::error::DELEGATE_RETRY_WAIT));
+            }
+            Ok(())
+        };
         // A new model or effort is checked and stored before the message is
         // accepted, so the turn that message starts (now, or when a slot
         // frees) runs with it. If the message is then refused (capacity), the
@@ -177,10 +186,8 @@ impl Inner {
                         let inner = Arc::clone(&inner);
                         let processes = processes.clone();
                         Box::pin(async move {
-                            inner
-                                .check_message_reach(caller, &processes, child)
-                                .await
-                                .map(|_| ())
+                            inner.check_message_reach(caller, &processes, child).await?;
+                            check_wait(&inner.state.lock())
                         })
                     });
                     guard
@@ -235,12 +242,7 @@ impl Inner {
 
         let queued: Result<_, ToolError> = async {
             let (mut st, current) = self.followup_snapshot(child).await?;
-            if let Some(run) = st.runs.get(&child)
-                && let (Some(retry), Some(wait)) = (&run.retry_wait, run.owned_wait)
-                && wait.evidence == EndEvidence::Waiting(retry.id)
-            {
-                return Err(ToolError::new("delegate_retry_wait", "This delegate is waiting to retry a failed turn. Fleet did not send your message. You can send it again after the wait ends.").retryable());
-            }
+            check_wait(&st)?;
             let rec = current.as_ref().unwrap_or(&rec);
             if restart.is_some() && st.runs.contains_key(&child) {
                 return Err(ToolError::conflict(

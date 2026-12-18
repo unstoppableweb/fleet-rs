@@ -1226,6 +1226,7 @@ struct ActiveTurn {
     /// applies to a later turn).
     model: Option<CompactString>,
     effort: Option<CompactString>,
+    speed: fleet_core::SessionSpeed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3292,8 +3293,10 @@ impl Actor {
         }
         // A pending harness handoff: the caller parks this harness and the
         // open that follows applies it (nothing is sent here).
+        let capacity_retry =
+            matches!(&additions.dispatch_fence, Some(fence) if fence.capacity_retry);
         let handoff_pending = hands_off
-            && !matches!(&additions.dispatch_fence, Some(fence) if fence.capacity_retry)
+            && !capacity_retry
             && !steering
             && self
                 .live
@@ -3393,7 +3396,9 @@ impl Actor {
         } else {
             // Check the resolved caller input before broker notices and mail
             // can obscure a local refusal or cause a deferred restart.
-            let prepared = if held_first {
+            let prepared = if capacity_retry {
+                super::PreparedTurn::unchanged(input)
+            } else if held_first {
                 self.env
                     .prepare_restart_turn(self.id, input, self.live.autonomy().ceiling)
             } else {
@@ -8053,11 +8058,12 @@ impl Actor {
             self.mark_usage_turn_started(turn);
         }
         self.last_error = None;
-        let (model, effort) = {
+        let (model, effort, speed) = {
             let applied = self.live.settings.lock();
             (
                 applied.model.as_deref().map(clip_model),
                 applied.effort.clone(),
+                applied.speed,
             )
         };
         self.turn = Some(ActiveTurn {
@@ -8070,6 +8076,7 @@ impl Actor {
             // restart is in the row but not applied yet.
             model,
             effort,
+            speed,
         });
         if accepted {
             self.accept_turn(turn, continuation);
@@ -9808,7 +9815,7 @@ impl Actor {
                     && matches!(outcome, TurnOutcome::Failed { .. })
                     && self.live.row.lock().harness.kind == HarnessKind::Codex
             })
-            .map(|active| (active.model.clone(), active.effort.clone()));
+            .map(|active| (active.model.clone(), active.effort.clone(), active.speed));
         let (shutting_down, hit) = if let Some((resets_at, limit_kind, short_retry_after)) =
             stop_evidence.filter(|(reset, _, short)| !(interrupted && reset.is_none() && *short))
         {
@@ -9971,9 +9978,9 @@ impl Actor {
                 report_wait_close: self.closing_report_wait(),
                 background,
             };
-            if let Some((model, effort)) = capacity {
+            if let Some((model, effort, speed)) = capacity {
                 let harness = self.live.row.lock().harness.clone();
-                hooks.capacity_turn_ended(event, harness, model, effort);
+                hooks.capacity_turn_ended(event, harness, model, effort, speed);
             } else {
                 hooks.turn_ended(event);
             }
@@ -12419,6 +12426,7 @@ mod tests {
             ingest_captured: false,
             model: Some(CompactString::from("model-at-start")),
             effort: None,
+            speed: fleet_core::SessionSpeed::Normal,
         }
     }
 

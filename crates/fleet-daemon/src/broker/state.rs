@@ -203,11 +203,14 @@ pub(crate) struct ResumeJob {
     pub(crate) authority: Option<QueuedAuthority>,
 }
 
+pub(super) type RetrySender = (SessionId, QueuedAuthority);
+
 #[derive(Clone)]
 pub(super) struct CapacitySettings {
     pub(super) harness: HarnessRef,
     pub(super) model: Option<CompactString>,
     pub(super) effort: Option<CompactString>,
+    pub(super) speed: fleet_core::SessionSpeed,
 }
 
 #[derive(Clone)]
@@ -335,8 +338,8 @@ pub(crate) struct Run {
     pub(super) reopen_revision: u64,
     pub(super) turn: Option<TurnStamp>,
     pub(super) retries: u8,
-    pub(super) retry_sender: Option<QueuedAuthority>,
-    pub(super) pending_retry: Option<(TurnStamp, Option<CapacitySettings>)>,
+    pub(super) retry_sender: Option<RetrySender>,
+    pub(super) pending_retry: Option<(TurnStamp, Option<CapacitySettings>, Option<RetrySender>)>,
     pub(super) retry_wait: Option<RetryWait>,
     pub(super) submitting: Option<TurnStamp>,
     pub(super) wait_completion: Option<(TurnStamp, super::settle::Outcome)>,
@@ -571,6 +574,7 @@ impl Run {
         } else {
             self.wait_completion = None;
             self.owned_wait = None;
+            self.retry_sender = None;
         }
     }
 
@@ -1647,7 +1651,9 @@ impl State {
             return;
         };
         if run.reservation.take().is_some() {
-            run.retry_sender = None;
+            if run.wait_completion.is_none() || run.retry_wait.is_some() {
+                run.retry_sender = None;
+            }
             let root = run.rec.root;
             if let Some(tree) = self.trees.get_mut(&root) {
                 tree.running = tree.running.saturating_sub(1);
@@ -1741,7 +1747,7 @@ impl State {
                     match &job {
                         Job::Wake { .. } => run.wake_queued = false,
                         Job::Spawn(j) => {
-                            run.retry_sender.clone_from(&j.authority);
+                            run.retry_sender = j.authority.clone().map(|auth| (j.parent, auth));
                             tree.spawning.insert(
                                 j.child,
                                 Spawning {

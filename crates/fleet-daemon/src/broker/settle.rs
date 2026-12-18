@@ -355,7 +355,8 @@ impl Inner {
         let run = runs.get_mut(&ev.session)?;
         let stamp = run.observed_turn().filter(|stamp| stamp.turn == ev.turn)?;
         if ev.retry && !matches!(away.get(&run.rec.parent), Some(Away::Stopped)) {
-            run.pending_retry = Some((stamp, capacity));
+            let sender = capacity.as_ref().and_then(|_| run.retry_sender.take());
+            run.pending_retry = Some((stamp, capacity, sender));
         }
         Some(stamp)
     }
@@ -489,15 +490,15 @@ impl Inner {
         let root = run.rec.root;
         let parent = run.rec.parent;
         let retries = u32::from(run.retries);
-        let pending = run.pending_retry.as_ref().filter(|(id, _)| *id == stamp);
-        let capacity = pending.and_then(|(_, settings)| settings.clone());
+        let pending = run.pending_retry.as_ref().filter(|(id, ..)| *id == stamp);
+        let capacity = pending.and_then(|(_, settings, _)| settings.clone());
         let enabled = if capacity.is_some() {
             self.deps.config.delegate_capacity_retries
         } else {
             self.deps.config.delegate_retries
         };
         let eligible = enabled
-            && (capacity.is_none() || run.retry_sender.is_some())
+            && (capacity.is_none() || pending.is_some_and(|(_, _, sender)| sender.is_some()))
             && pending.is_some()
             && !ev.closing
             && matches!(ev.outcome, TurnOutcome::Failed { .. })
@@ -538,7 +539,7 @@ impl Inner {
         let Some(run) = st.runs.get_mut(&child) else {
             return;
         };
-        run.pending_retry = None;
+        let sender = run.pending_retry.take().and_then(|(_, _, sender)| sender);
         run.settling = true;
         let wait = Uuid::now_v7();
         let wait = if retry_turn {
@@ -546,7 +547,7 @@ impl Inner {
         } else {
             wait
         };
-        let mut sender = run.retry_sender.take().filter(|_| capacity.is_some());
+        let (from, mut sender) = sender.map_or((parent, None), |(from, auth)| (from, Some(auth)));
         if let Some(sender) = &mut sender {
             sender.followups.clear();
         }
@@ -710,7 +711,7 @@ impl Inner {
                     Job::Resume(Box::new(ResumeJob {
                         retry: Some(retry),
                         child,
-                        from: parent,
+                        from,
                         text: RETRY_TEXT.into(),
                         restart: None,
                         authority: sender,

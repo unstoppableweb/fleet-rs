@@ -401,6 +401,7 @@ pub trait SessionHooks: Send + Sync + 'static {
         _harness: fleet_core::model::HarnessRef,
         _model: Option<compact_str::CompactString>,
         _effort: Option<compact_str::CompactString>,
+        _speed: fleet_core::SessionSpeed,
     ) {
         self.turn_ended(event);
     }

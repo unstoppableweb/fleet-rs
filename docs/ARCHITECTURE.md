@@ -1206,7 +1206,8 @@ daemon restart without a persisted counter or deleted-child records.
     of a person or an agent (`sessions::handoff::may_hand_off`); a
     conditional or scheduled send, a usage-limit retry, a restart
     continuation and a compaction run on the current harness and leave it
-    pending. The actor answers `Reopen` (nothing sent); the send path parks
+    pending. A Codex capacity retry uses the current harness and leaves a queued handoff pending.
+    The actor answers `Reopen` (nothing sent); the send path parks
     the old harness through the existing close path with
     `ClosePolicy::Handoff` (idle only, but also with background work, no
     resume or no in-place park); the cold open then opens the target from a

@@ -1506,7 +1506,7 @@ impl Inner {
                 return;
             };
             let first = run.rec.status == DelegationStatus::Queued;
-            run.retry_sender.clone_from(&authority);
+            run.retry_sender = authority.clone().map(|auth| (from, auth));
             run.rec.status = DelegationStatus::Running;
             run.rec.phase = DelegationPhase::Starting;
             self.publish_run_update(&mut st, child);
@@ -1581,6 +1581,7 @@ impl Inner {
                         if row.harness != expected.harness
                             || row.model != expected.model
                             || row.reasoning_effort != expected.effort
+                            || row.speed != expected.speed
                         {
                             return Err(ServiceError::conflict("capacity retry settings changed"));
                         }
@@ -1724,6 +1725,9 @@ impl Inner {
                     // meanwhile: send it all.
                     if let Some(held) = again {
                         (from, text, authority) = *held;
+                        self.update_scoped_run(child, Some(attempt), |run| {
+                            run.retry_sender = authority.clone().map(|auth| (from, auth));
+                        });
                     }
                     conflicts += 1;
                     if !self.pause_resume_retry(deadline, RESUME_RETRY_PAUSE).await {
