@@ -682,6 +682,20 @@ impl AsRef<File> for PinnedParent {
     }
 }
 
+fn check_component_long_name(file: &File, req: &OsStr, ci: bool) -> io::Result<()> {
+    let fp = handle_final_path(file)?;
+    let leaf = fp
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing final leaf"))?;
+    let ok = if ci {
+        path_eq_ci(Path::new(req), Path::new(leaf))
+    } else {
+        req == leaf
+    };
+    ok.then_some(())
+        .ok_or_else(|| err_k(ErrorKind::InvalidInput, "short filename alias"))
+}
+
 fn walk_dirs_pinned(
     root_w: &[u16],
     dirs: &[OsString],
@@ -702,6 +716,7 @@ fn walk_dirs_pinned(
         ChildDisposition::OpenExisting,
         ChildKind::Directory,
     );
+    let ci = (oa & OBJ_CASE_INSENSITIVE) != 0;
     for (i, comp) in dirs.iter().enumerate() {
         let (acc, share) = if i == last {
             (leaf_acc, leaf_share)
@@ -710,7 +725,9 @@ fn walk_dirs_pinned(
         };
         let cur = pinned.last().ok_or_else(|| io::Error::other("no root"))?;
         // SAFETY: Null security descriptor is always valid for `open_child_raw`.
-        pinned.push(unsafe { open_child_raw(cur, comp, (acc, share, oe, dk, oa), null_mut()) }?);
+        let next = unsafe { open_child_raw(cur, comp, (acc, share, oe, dk, oa), null_mut()) }?;
+        check_component_long_name(&next, comp, ci)?;
+        pinned.push(next);
     }
     Ok(pinned)
 }
@@ -858,7 +875,10 @@ fn walk_existing_prefix_pinned_inner(
             open()
         };
         match res {
-            Ok(next) => pinned.push(next),
+            Ok(next) => {
+                check_component_long_name(&next, &parts[i], true)?;
+                pinned.push(next);
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 let tail = parts.split_off(i);
                 return Ok((pinned, tail));

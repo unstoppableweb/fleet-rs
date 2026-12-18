@@ -392,6 +392,8 @@ pub struct InstanceLock {
     starting: Option<fleet_core::win_fs::StableFileId>,
     #[cfg(windows)]
     pub(super) mcp_token_id: std::sync::OnceLock<fleet_core::win_fs::StableFileId>,
+    #[cfg(windows)]
+    swept_shared_session: bool,
 }
 
 /// Owned handle keeping the Windows instance lock alive across a blocking vault startup sweep.
@@ -422,14 +424,38 @@ impl VaultSweepGuard {
 }
 
 #[cfg(windows)]
+fn pin_run_dir_under(
+    home_h: &std::fs::File,
+    leaf: &std::ffi::OsStr,
+    run_h: &std::fs::File,
+    abs: &Path,
+) -> Result<std::fs::File> {
+    use fleet_core::win_fs as wfs;
+    let e = |err| ServerError::io("pin run dir", abs, err);
+    let sid = |f| wfs::file_identity(f).and_then(|i| i.stable_id()).map_err(e);
+    let (a, s) = (wfs::DIR_READ_ACCESS, wfs::SHARE_NO_DELETE);
+    let (oe, dk) = (
+        wfs::ChildDisposition::OpenExisting,
+        wfs::ChildKind::Directory,
+    );
+    let pin = wfs::open_child_no_follow(home_h, leaf, a, s, oe, dk).map_err(e)?;
+    if sid(&pin)? != sid(run_h)? {
+        let m = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "run dir handle mismatch",
+        );
+        return Err(ServerError::io("validate run dir", abs, m));
+    }
+    Ok(pin)
+}
+
+#[cfg(windows)]
 fn prepare_and_pin_home_and_run(
     abs_home: &Path,
     abs_run: &Path,
 ) -> Result<(fleet_core::win_fs::StableFileId, std::fs::File)> {
     use fleet_core::win_fs::{
-        ChildDisposition, ChildKind, DIR_READ_ACCESS, SHARE_NO_DELETE, file_identity,
-        open_child_no_follow, open_dir_walk_pinned_no_follow,
-        walk_existing_prefix_pinned_no_follow,
+        file_identity, open_dir_walk_pinned_no_follow, walk_existing_prefix_pinned_no_follow,
     };
     let bad = |msg: &'static str| {
         ServerError::io(
@@ -449,25 +475,6 @@ fn prepare_and_pin_home_and_run(
     }
     let Some(run_parent) = abs_run.parent() else {
         return Err(bad("run dir has no parent"));
-    };
-    let pin_run = |home_h: &std::fs::File, run_h: std::fs::File| -> Result<std::fs::File> {
-        let e = |err| ServerError::io("pin run dir", abs_run, err);
-        let first = file_identity(&run_h)
-            .and_then(|i| i.stable_id())
-            .map_err(e)?;
-        let pin = open_child_no_follow(
-            home_h,
-            run_leaf,
-            DIR_READ_ACCESS,
-            SHARE_NO_DELETE,
-            ChildDisposition::OpenExisting,
-            ChildKind::Directory,
-        )
-        .map_err(e)?;
-        if file_identity(&pin).and_then(|i| i.stable_id()).map_err(e)? != first {
-            return Err(bad("run dir handle mismatch"));
-        }
-        Ok(pin)
     };
     let (home_id, run_pin) = match (
         open_dir_walk_pinned_no_follow(abs_home),
@@ -491,7 +498,7 @@ fn prepare_and_pin_home_and_run(
                         crate::win_fs::dir_sharing_err(abs_run, e),
                     )
                 })?;
-            (hid, pin_run(hp.dir(), run_h)?)
+            (hid, pin_run_dir_under(hp.dir(), run_leaf, &run_h, abs_run)?)
         }
         (Err(he), Err(re))
             if he.kind() == std::io::ErrorKind::NotFound
@@ -532,7 +539,8 @@ fn prepare_and_pin_home_and_run(
                     crate::win_fs::dir_sharing_err(abs_run, e),
                 )
             })?;
-            (home_id, pin_run(home_h, run_h)?)
+            let pin = pin_run_dir_under(home_h, run_leaf, &run_h, abs_run)?;
+            (home_id, pin)
         }
         (Ok(_), Err(e)) | (Err(e), Ok(_)) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(bad("run dir does not match home dir"));
@@ -679,8 +687,9 @@ impl InstanceLock {
                 {
                     return Err(ServerError::AlreadyRunning { socket: pipe });
                 }
-                crate::win_fs::sweep_private_staging_leftovers_in(&run_dir_h)
-                    .map_err(|e| ServerError::io("sweep run dir", &run_dir, e))?;
+                let swept_shared_session =
+                    crate::win_fs::sweep_private_staging_leftovers_in(&run_dir_h)
+                        .map_err(|e| ServerError::io("sweep run dir", &run_dir, e))?;
                 if need_write {
                     let pipe_text = pipe.to_string_lossy();
                     let pf = std::ffi::OsStr::new(win_pipe::PIPE_NAME_FILE);
@@ -702,6 +711,7 @@ impl InstanceLock {
                     pipe,
                     starting,
                     mcp_token_id: std::sync::OnceLock::new(),
+                    swept_shared_session,
                 })
             })
             .await
@@ -913,6 +923,8 @@ impl Server {
             &paths.run_dir,
             #[cfg(windows)]
             Some(files.lock.run_dir()),
+            #[cfg(windows)]
+            files.lock.swept_shared_session,
             peer::daemon_session(std::process::id()),
         )
         .map_err(|source| ServerError::Io {
@@ -1139,12 +1151,73 @@ fn accept(shared: &Arc<Shared>, stream: Stream) {
 mod win_tests {
     use super::*;
 
+    fn assert_published_token_eq(read: &str, expected: &str) {
+        assert!(read == expected, "published token mismatch");
+    }
+
     #[test]
     fn verified_run_dir_stays_pinned_against_rename() {
         let d = crate::test_tempdir::tempdir().unwrap();
         let r = d.path().join("run");
         let _pin = prepare_and_pin_home_and_run(d.path(), &r).unwrap();
         assert!(std::fs::rename(&r, d.path().join("run-moved")).is_err());
+        let hh = fleet_core::win_fs::open_dir_walk_no_follow(d.path()).unwrap();
+        let other = crate::win_fs::create_private_dir(&d.path().join("other-run")).unwrap();
+        let mm = pin_run_dir_under(&hh, "run".as_ref(), &other, &r).unwrap_err();
+        assert!(mm.to_string().contains("run dir handle mismatch"), "{mm}");
+        let nested = d.path().join("mid/home");
+        let _ = prepare_and_pin_home_and_run(&nested, &nested.join("run")).unwrap();
+        let _ = crate::win_fs::open_existing_private_dir(&d.path().join("mid")).unwrap();
+        let plain = d.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        let pe = crate::win_fs::create_private_intermediate_dir(&hh, "plain".as_ref()).unwrap_err();
+        let denied = pe.kind() == std::io::ErrorKind::PermissionDenied;
+        assert!(denied && crate::win_fs::open_existing_private_dir(&plain).is_err());
+    }
+
+    #[tokio::test]
+    async fn acquire_busy_foreign_run_dir_retries_and_names_dir() {
+        let d = crate::test_tempdir::tempdir().unwrap();
+        let paths = crate::config::Paths::new(d.path());
+        std::fs::create_dir(&paths.run_dir).unwrap();
+        let busy = fleet_core::win_fs::open_dir_walk_no_follow(&paths.run_dir).unwrap();
+        let t0 = std::time::Instant::now();
+        let msg = InstanceLock::acquire(&paths).await.unwrap_err().to_string();
+        let dt = t0.elapsed();
+        assert!(msg.contains("in use by another process") && msg.contains("run"));
+        assert!(dt >= Duration::from_millis(200) && dt < Duration::from_secs(2));
+        drop(busy);
+        drop(InstanceLock::acquire(&paths).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn interrupted_shared_session_move_sets_shared_unknown() {
+        use std::os::windows::io::AsHandle as _;
+        let d = crate::test_tempdir::tempdir().unwrap();
+        let paths = crate::config::Paths::new(d.path());
+        files::ensure_run_dir(&paths.run_dir).unwrap();
+        let old = paths
+            .run_dir
+            .join(".fleet-move-old-shared-session-0123456789abcdef");
+        std::fs::write(&old, b"4294967289 1\n").unwrap();
+        let info = fleet_protocol::DaemonInfo {
+            pid: std::process::id(),
+            version: "t".into(),
+            started_at: fleet_core::Timestamp::now(),
+            build: None,
+        };
+        let (me, other) = (std::process::id(), u32::MAX - 7);
+        let (_, h) = win_pipe::verify_peer_and_job(me, None).unwrap();
+        for _ in 0..2 {
+            let lock = InstanceLock::acquire(&paths).await.unwrap();
+            let (_l, _f, _t, mut s) = Server::publish_ipc(&paths, &info, None, lock).unwrap();
+            (s.daemon, s.shared_before_started) = (peer::DaemonSession::Leads(other), vec![]);
+            let cls =
+                peer::classify_windows_blocking(Some(me), Some(h.as_handle()), other, false, &s);
+            let rec = std::fs::read_to_string(paths.run_dir.join("shared-session")).unwrap();
+            assert!(!old.exists() && s.shared_unknown && cls == peer::PeerClass::Uncertain);
+            assert!(rec.lines().any(|line| line == "unknown leader"));
+        }
     }
 
     #[tokio::test]
@@ -1162,10 +1235,11 @@ mod win_tests {
         };
         let (_listener, files, token, _sessions) =
             Server::publish_ipc(&paths, &info, None, lock).unwrap();
-        assert!(
-            std::fs::read_to_string(&paths.token).unwrap() == token,
-            "published token mismatch"
-        );
+        assert_published_token_eq(&std::fs::read_to_string(&paths.token).unwrap(), &token);
+        let p = std::panic::catch_unwind(|| assert_published_token_eq("dummy-r", "dummy-e"))
+            .unwrap_err();
+        let t = *p.downcast_ref::<&str>().unwrap();
+        assert!(!t.contains("dummy-r") && !t.contains("dummy-e"));
         let disc: Discovery =
             serde_json::from_slice(&std::fs::read(&paths.discovery).unwrap()).unwrap();
         assert_eq!(disc.socket, pipe);

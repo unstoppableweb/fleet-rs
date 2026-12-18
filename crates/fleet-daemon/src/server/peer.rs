@@ -176,8 +176,27 @@ const SHARED_SESSION_FILE: &str = "shared-session";
 pub(crate) fn sessions_at_start(
     run_dir: &std::path::Path,
     #[cfg(windows)] run_dir_h: Option<&std::fs::File>,
+    #[cfg(windows)] swept_shared_session: bool,
     #[cfg(unix)] daemon: DaemonSession,
     #[cfg(windows)] startup: WinStartup,
+) -> std::io::Result<Sessions> {
+    #[cfg(unix)]
+    {
+        sessions_at_start_with(run_dir, daemon)
+    }
+    #[cfg(windows)]
+    {
+        sessions_at_start_with(run_dir, run_dir_h, swept_shared_session, startup, || {})
+    }
+}
+
+fn sessions_at_start_with(
+    run_dir: &std::path::Path,
+    #[cfg(windows)] run_dir_h: Option<&std::fs::File>,
+    #[cfg(windows)] swept_shared_session: bool,
+    #[cfg(unix)] daemon: DaemonSession,
+    #[cfg(windows)] startup: WinStartup,
+    #[cfg(windows)] before_write: impl FnOnce(),
 ) -> std::io::Result<Sessions> {
     #[cfg(windows)]
     let daemon = startup.0;
@@ -255,6 +274,13 @@ pub(crate) fn sessions_at_start(
             kept.push(line.to_owned());
         }
     }
+    #[cfg(windows)]
+    if swept_shared_session {
+        if !kept.iter().any(|line| line == "unknown leader") {
+            kept.push("unknown leader".to_owned());
+        }
+        damaged = true;
+    }
     if damaged {
         tracing::error!(
             path = %path.display(),
@@ -262,6 +288,8 @@ pub(crate) fn sessions_at_start(
              it, no caller outside fleetd's own tree is treated as the person"
         );
     }
+    #[cfg(windows)]
+    before_write();
     if let DaemonSession::Shares(sid) = daemon {
         let unrecordable = |target: &std::path::Path, why: &str| {
             std::io::Error::other(format!(
@@ -332,9 +360,7 @@ pub(crate) fn sessions_at_start(
             {
                 let _ = error;
                 tracing::warn!("shared-session record update skipped");
-                if kept.is_empty() {
-                    damaged = true;
-                }
+                damaged = true;
             }
             #[cfg(unix)]
             tracing::warn!(%error, path = %path.display(), "cannot rewrite the shared-session record");
@@ -412,12 +438,17 @@ fn write_atomically(
     }
     #[cfg(windows)]
     {
+        let d = run_dir_h.ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing run dir handle")
+        })?;
+        let mode = expected_id.map_or(
+            crate::win_fs::ReplaceMode::CreateOnly,
+            crate::win_fs::ReplaceMode::OnlyId,
+        );
         let sf = SHARED_SESSION_FILE.as_ref();
-        match run_dir_h {
-            Some(d) => super::files::write_atomic_in_dir(d, path, sf, text.as_bytes()).map(|_| ()),
-            None => super::files::write_atomic(path, text.as_bytes(), 0o600),
-        }
-        .map_err(std::io::Error::other)
+        super::files::write_atomic_in_dir_mode(d, path, sf, text.as_bytes(), mode)
+            .map(|_| ())
+            .map_err(std::io::Error::other)
     }
 }
 
@@ -1156,10 +1187,11 @@ mod win_tests {
         let tmp = tempfile::tempdir().unwrap();
         let run_dir = tmp.path().join("run");
         crate::server::files::ensure_run_dir(&run_dir).unwrap();
+        let run_h = crate::win_fs::open_existing_private_dir(&run_dir).unwrap();
         let wk = || Some((ost, vec![(me, me_st)]));
         let ls = |p| (p == cpid).then_some(cst);
         let st_run = resolve_windows_startup(other, false, false, Some(&[other, me, cpid]), wk, ls);
-        let persisted = sessions_at_start(&run_dir, None, st_run).unwrap();
+        let persisted = sessions_at_start(&run_dir, Some(&run_h), false, st_run).unwrap();
         assert_eq!(persisted.shared_console_members, [(me, me_st), (cpid, cst)]);
         let rec = std::fs::read_to_string(run_dir.join(super::SHARED_SESSION_FILE)).unwrap();
         assert!(rec.contains(&format!("{me} {me_st}")) && rec.contains(&format!("{cpid} {cst}")));
@@ -1225,19 +1257,24 @@ mod win_tests {
 
     #[test]
     fn sessions_at_start_treats_untrusted_record_as_unknown() {
-        use std::os::windows::io::AsRawHandle as _;
+        use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
         let tmp = tempfile::tempdir().unwrap();
         let run_dir = tmp.path().join("run");
         crate::server::files::ensure_run_dir(&run_dir).unwrap();
         let run_h = crate::win_fs::open_existing_private_dir(&run_dir).unwrap();
         let rec = run_dir.join(super::SHARED_SESSION_FILE);
+        let (me, other, dead) = (std::process::id(), u32::MAX - 7, b"4294967289 1\n");
+        let (me_st, (_, my_h)) = (
+            process_start_time(me).unwrap(),
+            verify_peer_and_job(me, None).unwrap(),
+        );
+        let mk_st = || WinStartup(DaemonSession::Leads(other), 1, vec![], false);
+        let cls = |s: &Sessions| {
+            classify_windows_blocking(Some(me), Some(my_h.as_handle()), other, false, s)
+        };
         let check = || {
-            let st = WinStartup(DaemonSession::Leads(1), 1, vec![], false);
-            assert!(
-                sessions_at_start(&run_dir, Some(&run_h), st)
-                    .unwrap()
-                    .shared_unknown
-            );
+            let s = sessions_at_start(&run_dir, Some(&run_h), false, mk_st()).unwrap();
+            assert!(s.shared_unknown && cls(&s) == PeerClass::Uncertain);
             assert!(rec.symlink_metadata().is_ok());
         };
         let wr_priv = |b: &[u8]| {
@@ -1250,16 +1287,11 @@ mod win_tests {
             .unwrap()
         };
         // Valid empty private record is removed and leaves shared_unknown false.
-        let _ = wr_priv(b"");
-        let st = WinStartup(DaemonSession::Leads(1), 1, vec![], false);
-        assert!(
-            !sessions_at_start(&run_dir, Some(&run_h), st)
-                .unwrap()
-                .shared_unknown
-        );
-        assert!(!rec.exists());
+        let _ = wr_priv(dead);
+        let ok_s = sessions_at_start(&run_dir, Some(&run_h), false, mk_st()).unwrap();
+        assert!(!ok_s.shared_unknown && cls(&ok_s) == PeerClass::Outside && !rec.exists());
         // Private hard-link fails the link-count check and is kept.
-        let _ = wr_priv(b"");
+        let _ = wr_priv(dead);
         let hl = run_dir.join("shared-hl");
         std::fs::hard_link(&rec, &hl).unwrap();
         check();
@@ -1268,7 +1300,7 @@ mod win_tests {
         std::os::windows::fs::symlink_file(tmp.path().join("missing"), &rec).unwrap();
         check();
         let _ = std::fs::remove_file(&rec);
-        let _ = wr_priv(b"");
+        let _ = wr_priv(dead);
         let sid = fleet_core::win_ipc_acl::current_user_sid_string().unwrap();
         let sddl = format!("(A;;FA;;;{sid})(A;;FR;;;WD)");
         let weak = fleet_core::win_ipc_acl::OwnerOnlySd::from_dacl_body(&sddl).unwrap();
@@ -1285,11 +1317,22 @@ mod win_tests {
         drop(fh);
         check();
         let _ = std::fs::remove_file(&rec);
-        // Swapped private record between read and prune is kept.
-        let old_id = wr_priv(b"");
-        std::fs::remove_file(&rec).unwrap();
-        let _ = wr_priv(b"swapped");
-        assert!(super::write_atomically(&rec, Some(&run_h), Some(old_id), &[]).is_err());
-        assert!(rec.exists());
+        let ld = format!("{me} {me_st}\n4294967289 1\n");
+        for (init, rep) in [(&dead[..], &b"sw-e\n"[..]), (ld.as_bytes(), b"sw-n\n")] {
+            let _ = wr_priv(init);
+            let s = super::sessions_at_start_with(&run_dir, Some(&run_h), false, mk_st(), || {
+                std::fs::remove_file(&rec).unwrap();
+                let _ = wr_priv(rep);
+            })
+            .unwrap();
+            assert!(s.shared_unknown && cls(&s) == PeerClass::Uncertain);
+            assert_eq!(std::fs::read(&rec).unwrap(), rep);
+            let _ = std::fs::remove_file(&rec);
+        }
+        let sh = WinStartup(DaemonSession::Shares(other), 1, vec![(me, me_st)], false);
+        let cr = super::sessions_at_start_with(&run_dir, Some(&run_h), false, sh, || {
+            let _ = wr_priv(b"cc\n");
+        });
+        assert!(cr.is_err() && std::fs::read(&rec).unwrap() == b"cc\n");
     }
 }
