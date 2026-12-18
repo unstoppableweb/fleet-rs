@@ -42,6 +42,36 @@ use crate::ctx::{Caller, Evidence, ProcessIdentity, SessionCaller};
 /// Codex `app-server` or an ACP adapter process.
 pub type Served = Vec<SessionId>;
 
+pub(crate) struct ProbedToolCaller<'a> {
+    credentials: &'a Credentials,
+    session: SessionId,
+    root: ProcessIdentity,
+    generation: u64,
+    binding: u64,
+}
+
+impl ProbedToolCaller<'_> {
+    pub(crate) fn with_authority<T>(
+        self,
+        mcp_epoch: Option<u64>,
+        use_authority: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let inner = self.credentials.inner.lock();
+        let issued = inner.issued.get(&self.session)?;
+        let bound = inner.processes.get(&self.root)?;
+        if let Some(epoch) = mcp_epoch
+            && (bound.len() != 1
+                || inner.served_ever.get(&self.root)?.len() != 1
+                || inner.process_floors.get(&self.root) != Some(&PermissionMode::FullAccess)
+                || !self.credentials.authority_settled(epoch))
+        {
+            return None;
+        }
+        (issued.generation == self.generation && bound.contains(&(self.session, self.binding)))
+            .then(use_authority)
+    }
+}
+
 /// What a session proof turned out to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProofCheck {
@@ -137,10 +167,17 @@ pub(crate) enum Liveness {
     Unknown,
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static DURING_LIVENESS: Box<dyn Fn()>;
+}
+
 /// [`Liveness`] from the OS. A missing start time is `Gone` only when
 /// `kill(pid, 0)` proves the pid absent (`ESRCH`); any other failure to read
 /// it is `Unknown`, never taken for an exit.
 pub(crate) fn os_liveness(identity: ProcessIdentity) -> Liveness {
+    #[cfg(test)]
+    let _ = DURING_LIVENESS.try_with(|check| check());
     #[cfg(any(target_os = "macos", windows))]
     let observation = fleet_proc::process_start_time_and_exit(identity.pid);
     #[cfg(not(any(target_os = "macos", windows)))]
@@ -670,22 +707,11 @@ impl Credentials {
         }
     }
 
-    pub(crate) fn with_run_tool_authority<T>(
+    pub(crate) fn probe_tool_caller(
         &self,
         caller: &Caller,
         generation: u64,
-        use_authority: impl FnOnce() -> T,
-    ) -> Option<T> {
-        self.with_tool_authority(caller, generation, None, use_authority)
-    }
-
-    pub(crate) fn with_tool_authority<T>(
-        &self,
-        caller: &Caller,
-        generation: u64,
-        mcp_epoch: Option<u64>,
-        use_authority: impl FnOnce() -> T,
-    ) -> Option<T> {
+    ) -> Option<ProbedToolCaller<'_>> {
         let Caller::Session(SessionCaller {
             session: Some(session),
             harness: Some(root),
@@ -694,21 +720,22 @@ impl Credentials {
         else {
             return None;
         };
-        let inner = self.inner.lock();
-        let issued = inner.issued.get(session)?;
-        let bound = inner.processes.get(root)?;
-        if let Some(epoch) = mcp_epoch
-            && (bound.len() != 1
-                || inner.served_ever.get(root)?.len() != 1
-                || inner.process_floors.get(root) != Some(&PermissionMode::FullAccess)
-                || !self.authority_settled(epoch))
-        {
-            return None;
-        }
-        (issued.generation == generation
-            && bound.iter().any(|(id, _)| id == session)
-            && (self.probe)(*root) == Liveness::Current)
-            .then(use_authority)
+        let binding = {
+            let inner = self.inner.lock();
+            if inner.issued.get(session)?.generation != generation {
+                return None;
+            }
+            let bound = inner.processes.get(root)?;
+            let (_, binding) = bound.iter().find(|(id, _)| id == session)?;
+            *binding
+        };
+        ((self.probe)(*root) == Liveness::Current).then_some(ProbedToolCaller {
+            credentials: self,
+            session: *session,
+            root: *root,
+            generation,
+            binding,
+        })
     }
 
     fn revoke(&self, session: &SessionId, generation: u64) {
@@ -721,7 +748,7 @@ impl Credentials {
         }
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn try_revoke_for_test(&self, session: SessionId) -> Option<()> {
         let mut inner = self.inner.try_lock()?;
         let Some(issued) = inner.issued.get_mut(&session) else {
@@ -1252,7 +1279,7 @@ mod tests {
     }
 
     #[test]
-    fn run_tool_refuses_unknown_process_liveness() {
+    fn run_tool_requires_current_process_liveness() {
         use crate::ctx::{Caller, Evidence, SessionCaller};
 
         let session = SessionId::new();
@@ -1262,19 +1289,37 @@ mod tests {
             session: Some(session),
             harness: Some(identity),
         });
-        let authorize = |probe| {
+        let authorize = |probe, rebind: bool| {
             let registry = Credentials::with_probe(probe);
             let (_, guard) = registry.issue(session);
-            let _binding = registry.bind_process(
-                identity.pid,
-                identity.start_time,
-                session,
-                PermissionMode::Ask,
-            );
-            registry.with_run_tool_authority(&caller, guard.generation, || ())
+            let bind = || {
+                registry.bind_process(
+                    identity.pid,
+                    identity.start_time,
+                    session,
+                    PermissionMode::Ask,
+                )
+            };
+            let binding = bind();
+            let probed = registry.probe_tool_caller(&caller, guard.generation)?;
+            let _binding = if rebind {
+                drop(binding);
+                bind()
+            } else {
+                binding
+            };
+            let mut called = false;
+            let result = probed.with_authority(None, || {
+                assert!(registry.inner.try_lock().is_none());
+                called = true;
+            });
+            assert_eq!(called, result.is_some());
+            result
         };
-        assert_eq!(authorize(|_| Liveness::Current), Some(()));
-        assert_eq!(authorize(|_| Liveness::Unknown), None);
+        assert_eq!(authorize(|_| Liveness::Current, false), Some(()));
+        assert_eq!(authorize(|_| Liveness::Current, true), None);
+        assert_eq!(authorize(|_| Liveness::Unknown, false), None);
+        assert_eq!(authorize(|_| Liveness::Gone, false), None);
     }
 
     #[test]

@@ -108,6 +108,8 @@ impl super::SessionManager {
             return None;
         };
         let generation = generation?;
+        let credentials = &self.env.deps.credentials;
+        let probed = credentials.probe_tool_caller(caller, generation)?;
         self.env.index.with_live(*id, |live| {
             if !cfg!(any(target_os = "macos", target_os = "linux"))
                 || !live.tool_grant
@@ -128,12 +130,9 @@ impl super::SessionManager {
                 {
                     return None;
                 }
-                self.env.deps.credentials.with_tool_authority(
-                    caller,
-                    generation,
-                    Some(epoch),
-                    || use_caller(*selection, &live.plugins.managed_at_open),
-                )
+                probed.with_authority(Some(epoch), || {
+                    use_caller(*selection, &live.plugins.managed_at_open)
+                })
             })
         })
     }

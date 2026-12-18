@@ -750,6 +750,7 @@ impl SessionManager {
         let id = *caller.session()?;
         let generation = generation?;
         let credentials = &self.env.deps.credentials;
+        let probed = credentials.probe_tool_caller(caller, generation)?;
         self.env.index.with_live(id, |live| {
             if !live.tool_grant || live.credential_generation != Some(generation) {
                 return None;
@@ -758,9 +759,18 @@ impl SessionManager {
                 if !session.state.is_live() {
                     return None;
                 }
-                credentials.with_run_tool_authority(caller, generation, || use_caller(session))
+                probed.with_authority(None, || use_caller(session))
             })
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_tool_locks_free(&self, id: SessionId) {
+        let Err(index::Slot::Live(live)) = self.env.index.try_claim(id) else {
+            panic!("expected a live session");
+        };
+        assert!(live.provisional.try_lock().is_some());
+        assert!(live.row.try_lock().is_some());
     }
 
     #[cfg(test)]

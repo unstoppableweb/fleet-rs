@@ -115,6 +115,33 @@ async fn run_tool_refusal(case: &str) {
         assert_eq!(error.code, ErrorCode::Unauthorized);
     };
     match case {
+        "revoke_during_probe" => {
+            let sessions = Arc::clone(&rig.kernel.sessions);
+            let registry = Arc::clone(credentials);
+            let probe = move || {
+                registry
+                    .try_revoke_for_test(session)
+                    .expect("the liveness probe must not hold the credential lock");
+                let (done, checked) = std::sync::mpsc::channel();
+                let sessions = Arc::clone(&sessions);
+                std::thread::spawn(move || {
+                    sessions.check_tool_locks_free(session);
+                    let _ = done.send(());
+                });
+                checked
+                    .recv_timeout(WAIT)
+                    .expect("the liveness probe must not hold the session locks");
+            };
+            let reply = crate::credentials::DURING_LIVENESS.sync_scope(Box::new(probe), || {
+                rig.kernel
+                    .sessions
+                    .with_tool_caller(&both.caller, Some(generation), |_| {
+                        panic!("a revoked caller must not start the write")
+                    })
+            });
+            assert_eq!(reply, None::<()>);
+            refuse(&both).await;
+        }
         "cross" | "ambiguous" => {
             let other = rig.root().await;
             let _other = credentials.bind_process(pid, start_time, other, Ask);
@@ -256,6 +283,11 @@ async fn run_tool_refuses_exited_root_at_dispatch() {
 #[tokio::test]
 async fn run_tool_refuses_reopen_before_response() {
     run_tool_refusal("reopen_after_dispatch").await;
+}
+
+#[tokio::test]
+async fn run_tool_refuses_revocation_during_unlocked_probe() {
+    run_tool_refusal("revoke_during_probe").await;
 }
 
 #[cfg(unix)]
