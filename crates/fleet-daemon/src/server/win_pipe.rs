@@ -108,29 +108,54 @@ pub(crate) fn read_pipe_name_in_dir(dir: &std::fs::File) -> io::Result<Option<Pa
         .read_to_end(&mut buf)?;
     validate_pipe_path(&buf).map(Some)
 }
+pub(super) fn is_access_denied(err: &io::Error) -> bool {
+    err.raw_os_error() == i32::try_from(ERROR_ACCESS_DENIED).ok()
+}
 /// Listens on a local Windows named pipe for the current user account.
 #[derive(Debug)]
-pub(super) struct WinPipeListener(PathBuf, OwnerOnlySd, Option<NamedPipeServer>);
+pub(super) struct WinPipeListener(PathBuf, OwnerOnlySd, Option<NamedPipeServer>, bool);
 impl WinPipeListener {
     pub(super) fn bind(pipe: PathBuf) -> io::Result<Self> {
         let sd = OwnerOnlySd::for_user_ace("A;;GA")?;
         let next = Some(mk_pipe(&pipe, &sd, true)?);
-        Ok(Self(pipe, sd, next))
+        Ok(Self(pipe, sd, next, false))
+    }
+    pub(super) const fn is_closed(&self) -> bool {
+        self.3
+    }
+    fn ensure_standby(&mut self) -> io::Result<&mut NamedPipeServer> {
+        if self.3 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "named pipe listener closed",
+            ));
+        }
+        if self.2.is_none() {
+            match mk_pipe(&self.0, &self.1, true) {
+                Ok(s) => self.2 = Some(s),
+                Err(err) => {
+                    if is_access_denied(&err) {
+                        self.3 = true;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        self.2.as_mut().ok_or_else(|| io::Error::other("no pipe"))
     }
     pub(super) async fn accept(&mut self) -> io::Result<NamedPipeServer> {
-        let srv = match &mut self.2 {
-            Some(s) => s,
-            None => self.2.insert(mk_pipe(&self.0, &self.1, false)?),
-        };
+        let srv = self.ensure_standby()?;
         if let Err(err) = srv.connect().await {
             self.2 = mk_pipe(&self.0, &self.1, false).ok();
             return Err(err);
         }
-        let conn = self.2.take().ok_or_else(|| io::Error::other("no pipe"))?;
-        if let Err(error) = mk_pipe(&self.0, &self.1, false).map(|r| self.2 = Some(r)) {
-            tracing::debug!(%error, "deferred next named-pipe instance");
+        match mk_pipe(&self.0, &self.1, false) {
+            Ok(r) => self.2.replace(r).ok_or_else(|| io::Error::other("no pipe")),
+            Err(err) => {
+                self.2 = None;
+                Err(err)
+            }
         }
-        Ok(conn)
     }
 }
 fn mk_pipe(pipe: &Path, sd: &OwnerOnlySd, first: bool) -> io::Result<NamedPipeServer> {
@@ -1139,5 +1164,42 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[tokio::test]
+    async fn listener_reacquire_enforces_first_instance() {
+        use std::future::Future as _;
+        use std::task::{Context, Poll, Waker};
+        let pipe = generate_pipe_path();
+        let mut listener = WinPipeListener::bind(pipe.clone()).unwrap();
+        listener.2 = None;
+        let other = WinPipeListener::bind(pipe).unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        let poll = std::pin::pin!(listener.accept()).poll(&mut cx);
+        assert!(matches!(poll, Poll::Ready(Err(ref e)) if e.kind() == K::PermissionDenied));
+        assert!(listener.is_closed());
+        drop(other);
+        assert_eq!(
+            listener.accept().await.unwrap_err().kind(),
+            K::PermissionDenied
+        );
+
+        // Reacquiring an unowned pipe resumes serving with first-instance ownership.
+        let pipe2 = generate_pipe_path();
+        let mut l2 = WinPipeListener::bind(pipe2.clone()).unwrap();
+        l2.2 = None;
+        l2.ensure_standby().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut s, mut b) = (l2.accept().await.unwrap(), [0u8; 2]);
+            s.read_exact(&mut b).await.unwrap();
+            (b, l2.is_closed())
+        });
+        ClientOptions::new()
+            .open(&pipe2)
+            .unwrap()
+            .write_all(b"ok")
+            .await
+            .unwrap();
+        assert_eq!(srv.await.unwrap(), (*b"ok", false));
     }
 }
