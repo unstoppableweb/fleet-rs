@@ -171,12 +171,15 @@ pub(crate) struct DelegateArgs {
     #[serde(alias = "message")]
     pub(crate) prompt: Option<String>,
     /// Absolute path to a nonblank UTF-8 file in your checkout or the system temp folder.
-    /// Fleet preserves all bytes. Do not use links, `..` or protected stores.
+    /// Without a checkout, use only the temp folder. Fleet passes file text to the
+    /// adapter byte for byte. Do not use links, `..` or protected stores.
     pub(crate) prompt_file: Option<String>,
     /// SHA-256 of the file bytes or trimmed inline prompt (64 hex digits, either case).
     pub(crate) expect_prompt_sha256: Option<String>,
     /// Short label for the task (at most 80 characters), shown in completion
-    /// notices and in the UI. Defaults to the first line of the prompt.
+    /// notices and in the UI. For a missing or blank label, Fleet uses the first
+    /// nonblank line of an inline prompt. For a file, it uses `prompt file ` plus
+    /// the first 12 hex digits of the file hash, never the file text.
     #[serde(default, alias = "task_name", alias = "title", alias = "name")]
     pub(crate) description: Option<String>,
     /// Agent family to run the delegate on: `claude`, `codex`, `acp` or

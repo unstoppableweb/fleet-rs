@@ -749,8 +749,9 @@ well: `fleet_delegate {model?, reasoning_effort?}` (alias `effort`) and
 refuses is rejected up front with the accepted ones named.
 
 For `fleet_delegate`, supply exactly one of `prompt` or `prompt_file`.
-Use an absolute file path in your checkout or the system temp folder.
-Fleet preserves file bytes and trims inline text. Use `expect_prompt_sha256`
+Use an absolute file path in your checkout or the system temp folder. Without a
+checkout, use only the temp folder. Fleet passes file bytes to the adapter without
+reference expansion and trims inline text. Use `expect_prompt_sha256`
 to check either source. The receipt includes `prompt_sha256` and `prompt_bytes`.
 
 `fleet_session_set {session, speed: "normal" | "fast" | "ultrafast"}` sets Codex

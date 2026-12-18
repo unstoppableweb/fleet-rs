@@ -183,7 +183,7 @@ impl Inner {
         path: &str,
         max: usize,
     ) -> Result<String, ToolError> {
-        use fleet_core::attachment::paths::{checked_path, open_regular};
+        use fleet_core::attachment::paths::{SourceLocation, open_regular};
 
         let unreadable = || ToolError::invalid("prompt_file_unreadable");
         let path = PathBuf::from(path);
@@ -199,14 +199,18 @@ impl Inner {
             .await
             .map_err(|_| unreadable())?;
         tokio::task::spawn_blocking(move || {
-            let real = checked_path(&path, &home).ok()?;
+            let location = SourceLocation::resolve(&path).ok()?;
             let checkout = index.reference_checkout(&cwd, owner, &cwd).ok()?;
-            if !prompt_under(&path, &real, checkout.as_deref().unwrap_or(&cwd))
-                && !prompt_under(&path, &real, &std::env::temp_dir())
+            let real = location.path();
+            if !checkout
+                .as_deref()
+                .is_some_and(|root| prompt_under(&path, real, root))
+                && !prompt_under(&path, real, &std::env::temp_dir())
             {
                 return None;
             }
-            index.reference_checkout(&real, owner, &cwd).ok()?;
+            let allowed = index.reference_checkout(real, owner, &cwd).ok()?;
+            let real = location.reference(&home, allowed.as_deref()).ok()??;
             let file = open_regular(&real).ok()?;
             let mut text = String::new();
             file.take(max as u64 + 1).read_to_string(&mut text).ok()?;
@@ -275,7 +279,9 @@ impl Inner {
         {
             return Err(ToolError::invalid("prompt_sha256_mismatch"));
         }
-        let plan = self.plan(&parent, &processes, &args, prompt).await?;
+        let plan = self
+            .plan(&parent, &processes, &args, prompt, &prompt_sha256)
+            .await?;
         // Kept with the job: its launch checks the planned mode against the
         // parent's authority again (the spawn may wait in its tree's queue).
         let authority = crate::reach::QueuedAuthority {
@@ -530,6 +536,7 @@ impl Inner {
         processes: &crate::reach::HarnessProcesses,
         args: &DelegateArgs,
         prompt: String,
+        prompt_sha256: &str,
     ) -> Result<LaunchPlan, ToolError> {
         // Agent family, agent, model: inherit the parent's within a family.
         let kind: HarnessKind = args.harness.map_or(parent.harness.kind, Into::into);
@@ -810,7 +817,13 @@ impl Inner {
             .as_deref()
             .map(|d| first_line(d, MAX_TITLE_CHARS))
             .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| first_line(&prompt, MAX_TITLE_CHARS));
+            .unwrap_or_else(|| {
+                if args.prompt_file.is_some() {
+                    compact_str::format_compact!("prompt file {prompt_sha256:.12}")
+                } else {
+                    first_line(&prompt, MAX_TITLE_CHARS)
+                }
+            });
         Ok(LaunchPlan {
             settings_revision: 0,
             harness,
@@ -1499,6 +1512,11 @@ impl Inner {
                 (Some(reused.worktree.id), None)
             }
         };
+        let mut input = TurnInput::text(plan.prompt.clone())
+            .from_origin(fleet_core::handoff::InputOrigin::Requester);
+        if plan.file_prompt {
+            input.meta.prepend_file_prompt();
+        }
         let req = CreateSession {
             labels: fleet_core::session_labels::SessionLabels::default(),
             select: None,
@@ -1517,10 +1535,7 @@ impl Inner {
             disabled_skills: Vec::new(),
             // The delegate's task: its requester's words (a handoff replays
             // them as `Requester:`).
-            initial_prompt: Some(
-                TurnInput::text(plan.prompt.clone())
-                    .from_origin(fleet_core::handoff::InputOrigin::Requester),
-            ),
+            initial_prompt: Some(input),
         };
         self.sessions
             .create_child_with_guard(

@@ -83,17 +83,25 @@ errors                 -> {"ok":false,"error":{"code":"invalid_request","message
 `fleet_delegate`
 - Supply exactly one of `prompt` (alias `message`) or `prompt_file`. The delegate starts
   with an **empty conversation**. Include the goal, paths, constraints and expected report.
-  Fleet trims inline text. The limit for either source is `max_prompt_bytes` (default 64 KiB).
+  The child transcript includes the prompt for either source. Fleet trims inline text.
+  The limit for either source is `max_prompt_bytes` (default 64 KiB).
 - `prompt_file`: absolute path to a regular file in your checkout or the system temp folder.
-  Use nonblank UTF-8. Fleet preserves all bytes, including CRLF. Do not use `..`, links,
-  Fleet state or protected stores such as `~/.claude` and `~/.codex`. A file error returns
+  Without a checkout, use only the temp folder. Use the canonical path. A trusted root
+  alias can cause refusal in one direction: Fleet accepts the canonical path for an alias
+  root, but can refuse the alias path for a canonical root. Use nonblank UTF-8. Fleet sends
+  file text to the adapter without reference expansion. Only file prompts preserve all
+  bytes, including CRLF. Do not use `..`, links, other checkouts, protected stores or
+  Fleet state outside your checkout. A file error returns
   `invalid_request` with `prompt_file_unreadable`.
 - `expect_prompt_sha256`: 64 hex digits in either case. Fleet checks the file bytes or
   trimmed inline text. A mismatch returns `invalid_request` with `prompt_sha256_mismatch`.
   Neither error starts a delegate. Each receipt gives the SHA-256 digest (`prompt_sha256`)
-  and byte count (`prompt_bytes`) of the initial prompt.
+  and byte count (`prompt_bytes`) of the file bytes or the trimmed inline text as
+  submitted, before reference expansion.
 - `description` (aliases `task_name`, `title`, `name`): label, at most 80 characters, shown in
-  notices and the UI. Defaults to the first line of the prompt.
+  notices and the UI. For a missing or blank label, Fleet uses the first nonblank line
+  of an inline prompt. For a file, it uses `prompt file ` plus the first 12 hex digits
+  of `prompt_sha256`, never the file text.
 - `harness`: `claude`, `codex`, `acp`, `fake`. Omit for your own family. `agent`: an agent
   within the family (an ACP id). `model`: omit to inherit yours when the family is the same.
   A delegate inherits the parent's endpoint only within the same family and only when the
