@@ -1554,13 +1554,14 @@ mod win_tests {
         let run_h = crate::win_fs::open_existing_private_dir(&run_dir).unwrap();
         let rec = run_dir.join(super::SHARED_SESSION_FILE);
         let (me, other, dead) = (std::process::id(), u32::MAX - 7, b"4294967289 1\n");
-        let (me_st, (_, my_h)) = (
+        let (me_st, my_h, no) = (
             process_start_time(me).unwrap(),
-            verify_peer_and_job(me, None).unwrap(),
+            fleet_core::win_ipc_acl::verify_process_same_user_access(me, 0x0010_1000).unwrap(),
+            std::sync::atomic::AtomicBool::new(false),
         );
         let mk_st = || WinStartup(DaemonSession::Leads(other), 1, vec![], false);
         let cls = |s: &Sessions| {
-            classify_windows_blocking(Some(me), Some(my_h.as_handle()), other, false, s)
+            classify_windows_blocking(Some(me), Some(my_h.as_handle()), other, false, s, &no)
         };
         let check = || {
             let s = sessions_at_start(&run_dir, Some(&run_h), false, mk_st()).unwrap();
