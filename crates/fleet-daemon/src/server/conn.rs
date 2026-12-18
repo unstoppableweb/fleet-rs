@@ -98,9 +98,14 @@ fn windows_peer_reject_message(reject: &super::win_pipe::PeerReject) -> &'static
         R::SidMismatch => "rejecting connection: peer belongs to another user (SID mismatch)",
         R::AuthIdMismatch => "rejecting connection: peer token logon session mismatch",
         R::NotAlive => "rejecting connection: peer process exited before verification",
-        R::CreatedAfterAccept { .. } => "rejecting connection: peer process started after accept",
         R::Io { .. } => "rejecting connection: peer verification failed",
     }
+}
+
+#[cfg(windows)]
+fn remaining_handshake_budget(deadline: Instant) -> Option<Duration> {
+    let remaining = deadline.checked_duration_since(Instant::now())?;
+    (!remaining.is_zero()).then_some(remaining)
 }
 
 #[cfg(windows)]
@@ -115,13 +120,6 @@ fn log_windows_peer_reject(peer_pid: Option<u32>, reject: &super::win_pipe::Peer
         }
         R::SidMismatch | R::AuthIdMismatch | R::NotAlive => {
             tracing::warn!(?peer_pid, "{message}");
-        }
-        R::CreatedAfterAccept {
-            pid,
-            created,
-            accepted,
-        } => {
-            tracing::warn!(peer_pid = Some(*pid), created, accepted, "{message}");
         }
         R::Io { pid, error } => {
             tracing::warn!(peer_pid = pid.or(peer_pid), %error, "{message}");
@@ -221,10 +219,10 @@ async fn serve_inner(
                 return;
             }
         };
-        let handshake_start = Instant::now();
+        let handshake_deadline = Instant::now() + opts.handshake_timeout;
         let (read_half, write_half) = tokio::io::split(stream);
         let mut pre_reader = FramedRead::new(read_half, FirstRead);
-        match tokio::time::timeout(opts.handshake_timeout, pre_reader.next()).await {
+        match tokio::time::timeout_at(handshake_deadline, pre_reader.next()).await {
             Ok(None) => {
                 tracing::debug!("handshake: peer closed");
                 return;
@@ -243,7 +241,7 @@ async fn serve_inner(
             pre_reader.map_decoder(|_| ServerCodec::pre_auth(fleet_protocol::Codec::MessagePack));
         let job = shared.kernel.deps.supervisor.outer_job().cloned();
         let sess = shared.sessions.clone();
-        let verified = tokio::task::spawn_blocking(move || {
+        let verify_task = tokio::task::spawn_blocking(move || {
             use std::os::windows::io::AsHandle as _;
             super::win_pipe::verify_captured_peer_binding(
                 dup_pipe.as_handle(),
@@ -259,17 +257,17 @@ async fn serve_inner(
                     &sess,
                 )
             })
-        })
-        .await;
+        });
+        let Ok(verified) = tokio::time::timeout_at(handshake_deadline, verify_task).await else {
+            tracing::info!("handshake timed out");
+            return;
+        };
+        let Some(remaining) = remaining_handshake_budget(handshake_deadline) else {
+            tracing::info!("handshake timed out");
+            return;
+        };
         match verified {
-            Ok(Ok(class)) => (
-                reader,
-                write_half,
-                class,
-                0u32,
-                opts.handshake_timeout
-                    .saturating_sub(handshake_start.elapsed()),
-            ),
+            Ok(Ok(class)) => (reader, write_half, class, 0u32, remaining),
             Ok(Err(reject)) => {
                 log_windows_peer_reject(Some(peer_pid), &reject);
                 return;
@@ -1975,7 +1973,7 @@ mod windows_conn_tests {
     use tokio::net::windows::named_pipe::ClientOptions;
     use tokio_util::codec::{Framed, FramedRead};
 
-    use super::{FirstRead, windows_peer_reject_message};
+    use super::{FirstRead, remaining_handshake_budget, windows_peer_reject_message};
     use crate::server::win_pipe::{
         PeerReject, WinPipeListener, capture_peer_process, duplicate_pipe_handle,
         pipe_path_for_home, verify_captured_peer_binding,
@@ -1992,6 +1990,15 @@ mod windows_conn_tests {
         assert!(access_msg.contains("different user or elevation level"));
         assert!(sid_msg.contains("another user"));
         assert_ne!(access_msg, sid_msg);
+    }
+
+    #[tokio::test]
+    async fn expired_handshake_budget_rejects_before_exchange() {
+        let now = tokio::time::Instant::now();
+        assert_eq!(remaining_handshake_budget(now), None);
+        assert!(remaining_handshake_budget(now + Duration::from_secs(1)).is_some());
+        let res = tokio::time::timeout_at(now, std::future::pending::<()>()).await;
+        assert!(res.is_err());
     }
 
     #[tokio::test]

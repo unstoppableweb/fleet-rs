@@ -872,21 +872,6 @@ mod imp {
         (pbi_pid == expected).then_some((start, ppid, alive))
     }
 
-    fn read_handle_info_limited(expected: u32, h: BorrowedHandle<'_>) -> Option<(u64, u32, bool)> {
-        let start = crate::win_job::process_creation_time(h)
-            .ok()
-            .filter(|&s| s != 0)?;
-        let mut code: u32 = 0;
-        // SAFETY: `h` is a valid process handle with
-        // `PROCESS_QUERY_LIMITED_INFORMATION` and `code` is a valid local.
-        if unsafe { GetExitCodeProcess(h.as_raw_handle().cast(), &raw mut code) } == 0 {
-            return None;
-        }
-        let still_active = u32::from_ne_bytes(STILL_ACTIVE.to_ne_bytes());
-        let (pbi_pid, ppid) = query_basic_info_pids(h)?;
-        (pbi_pid == expected).then_some((start, ppid, code == still_active))
-    }
-
     pub(super) fn parse_system_process_info(bytes: &[u8]) -> Option<HashMap<u32, (u64, u32)>> {
         let min_entry = size_of::<SystemProcessInformationPrefix>();
         if bytes.is_empty() {
@@ -1005,18 +990,19 @@ mod imp {
         }
     }
 
+    // Ancestry liveness and identity use kernel handle or thread state.
     pub(super) fn step_parent_from_snapshot(
         ppid: u32,
         cur_start: u64,
         snapshot: &mut ProcessSnapshot,
     ) -> super::StepResult {
-        use super::StepResult::{AccessDenied, Gone, Live};
+        use super::StepResult::{AccessDenied, Gone, Incomplete, Live};
         let Some(entries) = snapshot.get_or_query() else {
             return AccessDenied;
         };
         match entries.get(&ppid).copied() {
             None => Gone,
-            Some((start, _)) if start > cur_start => Gone,
+            Some((start, _)) if start > cur_start => Incomplete,
             Some((start, parent)) => Live(start, parent),
         }
     }
@@ -1031,24 +1017,14 @@ mod imp {
             Ok(h) => read_handle_info(ppid, h.as_handle()),
             Err(ERROR_INVALID_PARAMETER) => return Gone,
             Err(ERROR_ACCESS_DENIED) => {
-                match open_process(ppid, PROCESS_QUERY_LIMITED_INFORMATION) {
-                    Ok(h) => match read_handle_info_limited(ppid, h.as_handle()) {
-                        Some(info) => Some(info),
-                        None => return step_parent_from_snapshot(ppid, cur_start, snapshot),
-                    },
-                    Err(ERROR_INVALID_PARAMETER) => return Gone,
-                    Err(ERROR_ACCESS_DENIED) => {
-                        return step_parent_from_snapshot(ppid, cur_start, snapshot);
-                    }
-                    Err(_) => return Incomplete,
-                }
+                return step_parent_from_snapshot(ppid, cur_start, snapshot);
             }
             Err(_) => return Incomplete,
         };
         match info {
             None => Incomplete,
-            Some((start, _, _)) if start > cur_start => Gone,
             Some((_, _, false)) => Gone,
+            Some((start, _, true)) if start > cur_start => Incomplete,
             Some((start, parent, true)) => Live(start, parent),
         }
     }
@@ -1080,9 +1056,9 @@ pub enum ParentChainStop {
     Root,
     /// Encountered an unreadable live parent (`ERROR_ACCESS_DENIED`).
     AccessDenied,
-    /// Reached a verified ancestor whose parent is absent, exited, or replaced by a newer process.
+    /// Reached a verified ancestor whose parent is absent or exited.
     ParentGone,
-    /// Stopped early due to identity mismatch, zero start time, equal-time cycle, error, or depth cap.
+    /// Stopped early due to identity mismatch, zero or reversed start time, cycle, error, or depth cap.
     Incomplete,
 }
 
@@ -1119,25 +1095,14 @@ fn walk_with_stepper(
         if pp == 0 || pp == cp {
             return done(chain, S::Root);
         }
-        if let Some(visited_start) = (pp == pid)
-            .then_some(start)
-            .or_else(|| chain.iter().find_map(|&(p, s)| (p == pp).then_some(s)))
-        {
-            return done(
-                chain,
-                if visited_start > cs {
-                    S::ParentGone
-                } else {
-                    S::Incomplete
-                },
-            );
+        if pp == pid || chain.iter().any(|&(p, _)| p == pp) {
+            return done(chain, S::Incomplete);
         }
         match step(pp, cs) {
             StepResult::Live(ps, ppid) if ps != 0 && ps <= cs => {
                 chain.push((pp, ps));
                 (cp, cs, pp) = (pp, ps, ppid);
             }
-            StepResult::Live(ps, _) if ps > cs => return done(chain, S::ParentGone),
             StepResult::Live(..) | StepResult::Incomplete => return done(chain, S::Incomplete),
             StepResult::Gone => return done(chain, S::ParentGone),
             StepResult::AccessDenied => return done(chain, S::AccessDenied),
@@ -1457,6 +1422,16 @@ mod tests {
         assert!(!handle_is_alive(child.as_handle()));
         assert_eq!(live_process_start_time(pid), None);
         assert!(walk_parent_chain_from_handle(pid, child.as_handle(), 8).is_none());
+        let mut unavailable = imp::ProcessSnapshot::from_entries(None);
+        assert!(matches!(
+            imp::step_parent_from_snapshot(pid, u64::MAX, &mut unavailable),
+            StepResult::AccessDenied
+        ));
+        let mut live_snap = imp::ProcessSnapshot::default();
+        assert!(matches!(
+            imp::step_parent_from_snapshot(pid, u64::MAX, &mut live_snap),
+            StepResult::Gone
+        ));
 
         // Closing the child handle via `wait` + `drop` finishes cleanup; the
         // process remains reported non-existent and never live.
@@ -1467,7 +1442,7 @@ mod tests {
 
         let run = |ppid, d, f: fn(u32, u64) -> StepResult| walk_with_stepper(10, 500, ppid, d, f);
         let pc = |chain, stop| ParentChain { chain, stop };
-        assert_eq!(run(20, 4, |_, _| Live(600, 0)).stop, S::ParentGone);
+        assert_eq!(run(20, 4, |_, _| Live(600, 0)).stop, S::Incomplete);
         assert_eq!(run(20, 4, |_, _| Live(0, 0)).stop, S::Incomplete);
         assert_eq!(run(0, 4, |_, _| panic!("no step")).stop, S::Root);
         assert_eq!(run(10, 4, |_, _| panic!("no step")).stop, S::Root);
@@ -1480,12 +1455,12 @@ mod tests {
             30 => Live(300, 20),
             _ => Incomplete,
         };
-        assert_eq!(run(20, 4, descendant_cyc).stop, S::ParentGone);
+        assert_eq!(run(20, 4, descendant_cyc).stop, S::Incomplete);
         let root_descendant_cyc = |p, _| match p {
             20 => Live(400, 10),
             _ => Incomplete,
         };
-        assert_eq!(run(20, 4, root_descendant_cyc).stop, S::ParentGone);
+        assert_eq!(run(20, 4, root_descendant_cyc).stop, S::Incomplete);
         let equal_cyc = |p, _| match p {
             20 => Live(400, 30),
             30 => Live(400, 20),
@@ -1566,7 +1541,7 @@ mod tests {
         let reused = walk_with_stepper(500, 1500, 200, 8, |p, cs| {
             imp::step_parent_from_snapshot(p, cs, &mut reused_snap)
         });
-        assert_eq!(reused.stop, S::ParentGone);
+        assert_eq!(reused.stop, S::Incomplete);
 
         let mut missing_snap = imp::ProcessSnapshot::from_entries(Some(HashMap::new()));
         let missing = walk_with_stepper(500, 1500, 200, 8, |p, cs| {
@@ -1631,7 +1606,7 @@ mod tests {
                     .spawn()
                     .expect("spawn grandchild");
                 let mut out = std::io::stdout().lock();
-                writeln!(out, "GC_PID={}", gc.id()).expect("write grandchild pid");
+                writeln!(out, "\nGC_PID={}", gc.id()).expect("write grandchild pid");
                 out.flush().expect("flush");
                 std::process::exit(0);
             }

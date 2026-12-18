@@ -1011,20 +1011,14 @@ mod win_tests {
 
     use super::{DaemonSession as D, PeerClass as P, Sessions, *};
     use crate::ctx::ProcessIdentity;
-    use crate::server::win_pipe::verify_peer_and_job;
+    use crate::server::win_pipe::process_in_job;
 
     const HELPER_ENV: &str = "FLEET_DAEMON_PEER_TEST_HELPER";
     const HELPER_TEST: &str = "server::peer::win_tests::win_peer_helper";
     #[test]
     fn win_peer_helper() {
-        match std::env::var(HELPER_ENV).as_deref() {
-            Ok("wait-stdin") => {
-                let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
-            }
-            Ok("wait-terminate") => {
-                std::thread::sleep(Duration::from_secs(30));
-            }
-            _ => {}
+        if std::env::var(HELPER_ENV).as_deref() == Ok("wait-stdin") {
+            let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
         }
     }
 
@@ -1085,7 +1079,11 @@ mod win_tests {
         let child = sup.spawn(spec).unwrap();
         let (cpid, cst) = (child.pid(), process_start_time(child.pid()).unwrap());
         let (other, ost, jc) = (u32::MAX - 7, cst.saturating_add(1), Arc::clone(&job));
-        let jh = tokio::task::spawn_blocking(move || verify_peer_and_job(cpid, Some(&jc)));
+        let jh = tokio::task::spawn_blocking(move || {
+            let ph = fleet_core::win_ipc_acl::verify_process_same_user_access(cpid, 0x0010_1000)?;
+            let in_job = process_in_job(ph.as_handle(), Some(&jc))?;
+            Ok::<_, std::io::Error>((in_job, ph))
+        });
         let (in_job, ph) = jh.await.unwrap().unwrap();
         assert!(in_job);
         let tmp = tempfile::tempdir().unwrap();
@@ -1251,15 +1249,16 @@ mod win_tests {
         use std::os::windows::ffi::OsStrExt as _;
         use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
         use std::ptr;
-        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
         use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
         use windows_sys::Win32::System::JobObjects::IsProcessInJob;
         use windows_sys::Win32::System::Threading::{
             CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
             DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
             InitializeProcThreadAttributeList, OpenProcess, PROCESS_CREATE_PROCESS,
-            PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOEXW, STARTUPINFOW,
-            TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+            PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESTDHANDLES,
+            STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute,
+            WaitForSingleObject,
         };
         const PROC_THREAD_ATTRIBUTE_PARENT_PROCESS: usize = 0x0002_0000;
 
@@ -1269,6 +1268,20 @@ mod win_tests {
                 if !self.0.is_null() {
                     // SAFETY: `self.0` was initialized by `InitializeProcThreadAttributeList`.
                     unsafe { DeleteProcThreadAttributeList(self.0) };
+                }
+            }
+        }
+        struct ChildGuard(Option<std::io::PipeWriter>, OwnedHandle);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                drop(self.0.take());
+                let h = self.1.as_raw_handle().cast();
+                // SAFETY: Waits for child exit on stdin EOF, then terminates and reaps if needed.
+                unsafe {
+                    if WaitForSingleObject(h, 5_000) != 0 {
+                        let _ = TerminateProcess(h, 0);
+                        let _ = WaitForSingleObject(h, 5_000);
+                    }
                 }
             }
         }
@@ -1328,7 +1341,7 @@ mod win_tests {
                 .chain(std::iter::once(0))
                 .collect();
 
-        let mut env_pairs = vec![format!("{HELPER_ENV}=wait-terminate")];
+        let mut env_pairs = vec![format!("{HELPER_ENV}=wait-stdin")];
         if let Ok(sysroot) = std::env::var("SYSTEMROOT") {
             env_pairs.push(format!("SYSTEMROOT={sysroot}"));
         }
@@ -1340,9 +1353,17 @@ mod win_tests {
         }
         env_block.push(0);
 
+        let (stdin_read, stdin_write) = std::io::pipe().unwrap();
+        let sr = stdin_read.as_raw_handle().cast();
+        // SAFETY: Marks child stdin read end inheritable; write end stays non-inheritable.
+        let ok = unsafe { SetHandleInformation(sr, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+        assert_ne!(ok, 0);
+
         let mut si = STARTUPINFOEXW {
             StartupInfo: STARTUPINFOW {
                 cb: u32::try_from(size_of::<STARTUPINFOEXW>()).unwrap(),
+                dwFlags: STARTF_USESTDHANDLES,
+                hStdInput: stdin_read.as_raw_handle().cast(),
                 ..Default::default()
             },
             lpAttributeList: list_ptr,
@@ -1355,7 +1376,7 @@ mod win_tests {
                 cmd_w.as_mut_ptr(),
                 ptr::null(),
                 ptr::null(),
-                0,
+                1,
                 EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
                 env_block.as_ptr().cast(),
                 ptr::null(),
@@ -1363,6 +1384,7 @@ mod win_tests {
                 &raw mut pi,
             )
         };
+        drop(stdin_read);
         assert_ne!(
             ok,
             0,
@@ -1373,6 +1395,7 @@ mod win_tests {
         let child_h = unsafe { OwnedHandle::from_raw_handle(pi.hProcess.cast()) };
         // SAFETY: `pi.hThread` is owned and closed on drop.
         let _thread_h = unsafe { OwnedHandle::from_raw_handle(pi.hThread.cast()) };
+        let _child_guard = ChildGuard(Some(stdin_write), child_h);
         let child_pid = pi.dwProcessId;
 
         // SAFETY: Opens a query/sync handle for verification.
@@ -1408,10 +1431,5 @@ mod win_tests {
         let class =
             classify_windows_blocking(Some(child_pid), Some(query_h.as_handle()), me, false, &det);
         assert_eq!(class, P::Uncertain);
-
-        // SAFETY: Terminates and reaps the helper process cleanly.
-        let _ = unsafe { TerminateProcess(child_h.as_raw_handle().cast(), 0) };
-        // SAFETY: Waits for termination completion.
-        let _ = unsafe { WaitForSingleObject(child_h.as_raw_handle().cast(), 5_000) };
     }
 }

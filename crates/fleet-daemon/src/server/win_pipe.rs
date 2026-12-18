@@ -7,8 +7,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::{io, ptr, sync::OnceLock};
 
-#[cfg(test)]
-use fleet_core::win_ipc_acl::verify_process_same_user_access;
 use fleet_core::win_ipc_acl::{
     OwnerOnlySd, current_user_sid_string, encode_wide_nul, verify_pipe_server_same_user,
 };
@@ -34,11 +32,6 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, GetProcessTimes, OpenProcess, OpenProcessToken,
     OpenThreadToken, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
 };
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetSystemTimePreciseAsFileTime(ft: *mut FILETIME);
-}
 
 /// Deterministic Windows named-pipe path: `\\.\pipe\fleetd-<16-hex-sha256(sid || 0 || home)>`.
 pub(crate) fn pipe_path_for_home(home: &Path) -> PathBuf {
@@ -107,6 +100,7 @@ pub(super) fn pipe_client_pid(pipe: &NamedPipeServer) -> io::Result<u32> {
 pub(super) struct CapturedPeer {
     pub(super) pid: u32,
     pub(super) handle: OwnedHandle,
+    pub(super) created: u64,
 }
 
 /// Reason a Windows named-pipe peer failed identity verification.
@@ -114,22 +108,11 @@ pub(super) struct CapturedPeer {
 pub(super) enum PeerReject {
     PidUnavailable(io::Error),
     InvalidPid,
-    AccessDenied {
-        pid: u32,
-        error: io::Error,
-    },
+    AccessDenied { pid: u32, error: io::Error },
     SidMismatch,
     AuthIdMismatch,
     NotAlive,
-    CreatedAfterAccept {
-        pid: u32,
-        created: u64,
-        accepted: u64,
-    },
-    Io {
-        pid: Option<u32>,
-        error: io::Error,
-    },
+    Io { pid: Option<u32>, error: io::Error },
 }
 
 /// Token `TokenUser` SID bytes and `TokenStatistics` `AuthenticationId` LUID.
@@ -137,16 +120,6 @@ pub(super) enum PeerReject {
 pub(super) struct TokenIdentity {
     pub(super) sid: Vec<u8>,
     pub(super) auth_id: (u32, i32),
-}
-
-/// Current UTC system time encoded as a 100-ns `FILETIME` `u64`.
-pub(super) fn current_filetime() -> u64 {
-    let mut ft = MaybeUninit::<FILETIME>::zeroed();
-    // SAFETY: `ft` points to a valid local `FILETIME`.
-    unsafe { GetSystemTimePreciseAsFileTime(ft.as_mut_ptr()) };
-    // SAFETY: `GetSystemTimePreciseAsFileTime` initialized `ft`.
-    let ft = unsafe { ft.assume_init() };
-    (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
 }
 
 fn process_creation_time(handle: BorrowedHandle<'_>) -> io::Result<u64> {
@@ -179,26 +152,9 @@ pub(super) fn handle_is_alive(handle: BorrowedHandle<'_>) -> bool {
     unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) == WAIT_TIMEOUT }
 }
 
-fn check_creation_time(pid: u32, created: u64, accepted: u64) -> Result<(), PeerReject> {
-    if created == 0 {
-        return Err(PeerReject::Io {
-            pid: Some(pid),
-            error: io::Error::other("zero process creation time"),
-        });
-    }
-    if created > accepted {
-        return Err(PeerReject::CreatedAfterAccept {
-            pid,
-            created,
-            accepted,
-        });
-    }
-    Ok(())
-}
-
+// Peer liveness and identity use the pinned kernel handle and token state.
 /// Synchronously captures the peer PID and process handle at accept time.
 pub(super) fn capture_peer_process(pipe: &NamedPipeServer) -> Result<CapturedPeer, PeerReject> {
-    let accepted_at = current_filetime();
     let pid = pipe_client_pid(pipe).map_err(PeerReject::PidUnavailable)?;
     if pid == 0 {
         return Err(PeerReject::InvalidPid);
@@ -220,12 +176,24 @@ pub(super) fn capture_peer_process(pipe: &NamedPipeServer) -> Result<CapturedPee
     }
     // SAFETY: `OpenProcess` succeeded and returned a non-null owned handle.
     let handle = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
+    if !handle_is_alive(handle.as_handle()) {
+        return Err(PeerReject::NotAlive);
+    }
     let created = process_creation_time(handle.as_handle()).map_err(|error| PeerReject::Io {
         pid: Some(pid),
         error,
     })?;
-    check_creation_time(pid, created, accepted_at)?;
-    Ok(CapturedPeer { pid, handle })
+    if created == 0 {
+        return Err(PeerReject::Io {
+            pid: Some(pid),
+            error: io::Error::other("zero process creation time"),
+        });
+    }
+    Ok(CapturedPeer {
+        pid,
+        handle,
+        created,
+    })
 }
 
 pub(super) fn read_token_identity(token: BorrowedHandle<'_>) -> io::Result<TokenIdentity> {
@@ -425,48 +393,29 @@ pub(super) fn verify_captured_peer_binding(
         pid: Some(captured.pid),
         error,
     };
+    if process_creation_time(captured.handle.as_handle()).map_err(io_err)? != captured.created {
+        return Err(io_err(io::Error::other("peer creation time mismatch")));
+    }
     let own = current_process_token_identity().map_err(io_err)?;
     let pipe_tok = pipe_client_token_identity(pipe).map_err(io_err)?;
     let proc_tok = process_token_identity(captured.pid, captured.handle.as_handle())?;
     verify_token_identities(&own, &pipe_tok, &proc_tok)?;
-    let in_job = match job {
-        None => false,
-        Some(job) => {
-            let mut flag = 0i32;
-            // SAFETY: Both handles are valid kernel handles and `flag` is writable.
-            let ok = unsafe {
-                IsProcessInJob(
-                    captured.handle.as_raw_handle().cast(),
-                    job.as_raw_handle().cast(),
-                    &raw mut flag,
-                )
-            };
-            if ok == 0 {
-                return Err(io_err(io::Error::last_os_error()));
-            }
-            flag != 0
-        }
-    };
+    let in_job = process_in_job(captured.handle.as_handle(), job).map_err(io_err)?;
     if !handle_is_alive(captured.handle.as_handle()) {
         return Err(PeerReject::NotAlive);
     }
     Ok(in_job)
 }
 
-/// Verifies `peer_pid` runs under the current user's SID and checks `agents_job` membership.
-#[cfg(test)]
-pub(super) fn verify_peer_and_job(
-    peer_pid: u32,
-    job: Option<&OwnedHandle>,
-) -> io::Result<(bool, OwnedHandle)> {
-    let ph = verify_process_same_user_access(peer_pid, 0x0010_1000)?;
+/// Checks whether process `h` belongs to `job`.
+pub(super) fn process_in_job(h: BorrowedHandle<'_>, job: Option<&OwnedHandle>) -> io::Result<bool> {
     let Some(job) = job else {
-        return Ok((false, ph));
+        return Ok(false);
     };
-    let (mut in_job, p, j) = (0i32, ph.as_raw_handle().cast(), job.as_raw_handle().cast());
+    let (mut in_job, p, j) = (0i32, h.as_raw_handle().cast(), job.as_raw_handle().cast());
     // SAFETY: Both handles are valid kernel handles and `in_job` is writable.
     let ok = unsafe { IsProcessInJob(p, j, &raw mut in_job) } != 0;
-    ok.then_some((in_job != 0, ph))
+    ok.then_some(in_job != 0)
         .ok_or_else(io::Error::last_os_error)
 }
 /// Returns PIDs attached to the current console (`Some(vec![])` only when verified headless).
@@ -600,8 +549,9 @@ mod tests {
         cli.read_exact(&mut resp).await.unwrap();
         let (pid, got) = srv.await.unwrap();
         assert_eq!((pid, &got, &resp), (std::process::id(), b"ping", b"pong"));
-        let res = tokio::task::spawn_blocking(move || verify_peer_and_job(pid, None)).await;
-        assert!(!res.unwrap().unwrap().0);
+        let ph =
+            fleet_core::win_ipc_acl::verify_process_same_user_access(pid, 0x0010_1000).unwrap();
+        assert!(!process_in_job(ph.as_handle(), None).unwrap());
     }
 
     const HELPER_ENV: &str = "FLEET_WIN_PIPE_TEST_HELPER";
@@ -644,9 +594,15 @@ mod tests {
                     .spawn()
                     .expect("spawn pipe holder");
                 let mut out = std::io::stdout().lock();
-                writeln!(out, "HOLDER_PID={}", gc.id()).expect("write pid");
+                writeln!(out, "\nHOLDER_PID={}", gc.id()).expect("write pid");
                 out.flush().expect("flush stdout");
                 std::process::exit(0);
+            }
+            Ok("connect-ping") => {
+                let p = std::env::var_os(HELPER_PIPE_ENV).unwrap();
+                let mut f = OpenOptions::new().read(true).write(true).open(p).unwrap();
+                f.write_all(b"ping").unwrap();
+                let _ = std::io::stdin().read_to_end(&mut Vec::new());
             }
             Ok("probe-open") => {
                 let pipe_path = std::env::var_os(HELPER_PIPE_ENV).expect("pipe path");
@@ -762,34 +718,57 @@ mod tests {
             Err(PeerReject::AuthIdMismatch)
         ));
         assert!(verify_token_identities(&own_id, &own_id, &own_id).is_ok());
-        assert!(matches!(
-            check_creation_time(42, 200, 100),
-            Err(PeerReject::CreatedAfterAccept {
-                pid: 42,
-                created: 200,
-                accepted: 100
-            })
-        ));
-        assert!(check_creation_time(42, 100, 100).is_ok());
 
-        // Same-user live capture and ImpersonateNamedPipeClient token-binding round-trip.
+        // Production binding checks creation-time match and real agents_job (negative + positive).
+        let job = fleet_proc::create_agents_job().unwrap();
+        let j_srv = std::sync::Arc::clone(&job);
         let srv = tokio::spawn(async move {
             let mut s = listener.accept().await.unwrap();
-            let captured = capture_peer_process(&s).unwrap();
+            let mut captured = capture_peer_process(&s).unwrap();
             let mut buf = [0u8; 4];
             s.read_exact(&mut buf).await.unwrap();
+            let j1 = std::sync::Arc::clone(&j_srv);
             let in_job = tokio::task::spawn_blocking(move || {
-                verify_captured_peer_binding(s.as_handle(), &captured, None)
+                captured.created = captured.created.wrapping_add(1);
+                assert!(verify_captured_peer_binding(s.as_handle(), &captured, Some(&j1)).is_err());
+                captured.created = captured.created.wrapping_sub(1);
+                verify_captured_peer_binding(s.as_handle(), &captured, Some(&j1))
             })
             .await
             .unwrap()
             .unwrap();
-            (buf, in_job)
+            let mut s2 = listener.accept().await.unwrap();
+            let c2 = capture_peer_process(&s2).unwrap();
+            let mut b2 = [0u8; 4];
+            s2.read_exact(&mut b2).await.unwrap();
+            let pos = tokio::task::spawn_blocking(move || {
+                verify_captured_peer_binding(s2.as_handle(), &c2, Some(&j_srv))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            (buf, in_job, b2, pos)
         });
         let mut cli = ClientOptions::new().open(&pipe).unwrap();
         cli.write_all(b"ping").await.unwrap();
-        let (buf, in_job) = srv.await.unwrap();
-        assert_eq!((&buf, in_job), (b"ping", false));
+        let sup = fleet_proc::Supervisor::with_outer_job(
+            fleet_proc::SupervisorConfig::default(),
+            std::sync::Arc::clone(&job),
+        );
+        let child = sup
+            .spawn(
+                fleet_proc::SpawnSpec::new(std::env::current_exe().unwrap())
+                    .args(["--exact", HELPER_TEST, "--nocapture"])
+                    .set_env(HELPER_ENV, "connect-ping")
+                    .set_env(HELPER_PIPE_ENV, pipe.to_string_lossy().as_ref())
+                    .stdout(fleet_proc::StdioMode::Null),
+            )
+            .unwrap();
+        let (buf, in_job, b2, pos) = srv.await.unwrap();
+        assert_eq!((&buf, in_job, &b2, pos), (b"ping", false, b"ping", true));
+        drop(cli);
+        child.kill_tree().unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
     }
 
     #[tokio::test]
@@ -881,8 +860,9 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "live")]
     #[tokio::test]
-    #[ignore = "requires FLEET_TEST_OTHER_USER and FLEET_TEST_OTHER_PASSWORD"]
+    #[ignore = "requires FLEET_LIVE_TESTS=1, FLEET_TEST_OTHER_USER, and FLEET_TEST_OTHER_PASSWORD"]
     async fn two_account_pipe_rejected() {
         use std::ffi::{OsStr, c_void};
         use std::os::windows::ffi::OsStrExt as _;
@@ -906,6 +886,10 @@ mod tests {
                 startup_info: *const STARTUPINFOW,
                 process_info: *mut PROCESS_INFORMATION,
             ) -> i32;
+        }
+        if std::env::var("FLEET_LIVE_TESTS").as_deref() != Ok("1") {
+            eprintln!("FLEET_LIVE_TESTS=1 not set; skipping");
+            return;
         }
 
         let user = std::env::var("FLEET_TEST_OTHER_USER").expect("FLEET_TEST_OTHER_USER");
