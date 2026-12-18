@@ -9326,6 +9326,62 @@ async fn cutover_writer_acceptance_makes_the_replacement_wait_for_the_exact_end(
     assert_writer_acceptance_order(true).await;
 }
 
+#[tokio::test]
+async fn mail_writer_commits_while_broker_state_is_locked() {
+    let committed = mail_commit_under_lock().await;
+    assert!(committed, "mail writer waited for broker state");
+}
+
+async fn mail_commit_under_lock() -> bool {
+    use fleet_store::broker_delivery::{acceptance_receipt, generation};
+
+    const MAIL: &str = "queued peer mail";
+
+    tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let parent = rig.root().await;
+        let inner = Arc::clone(rig.inner());
+        let report = commit_test_report(&inner, parent, rig.root().await).await;
+        rig.report(parent, report.child);
+        queue_peer_mail(&rig, parent, MAIL);
+        let (writing, accept) = inner.gates.report_acceptance_writing.arm(parent);
+        let (accepted, resume) = inner.gates.report_acceptance_committed.arm(parent);
+        let path = rig.kernel.deps.paths.db.clone();
+        let check = async move {
+            writing.await.unwrap();
+            let committed = tokio::task::spawn_blocking(move || {
+                let conn = fleet_store::Store::open_read_only(path).unwrap().unwrap();
+                conn.busy_timeout(Duration::ZERO).unwrap();
+                let _state = inner.state.try_lock_for(Duration::from_secs(2)).unwrap();
+                accept.send(()).unwrap();
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(2) {
+                    let row = generation(&conn, report).unwrap().unwrap();
+                    if let Some(operation) = row.accepted_by {
+                        let receipt = acceptance_receipt(&conn, operation).unwrap().unwrap();
+                        return receipt.input.content.iter().any(|block| {
+                            matches!(block, ContentBlock::Text { text } if text.contains(MAIL))
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                false
+            })
+            .await
+            .unwrap();
+            accepted.await.unwrap();
+            resume.send(()).unwrap();
+            committed
+        };
+        let (_, committed) = tokio::join!(Box::pin(rig.send(parent, "read the report")), check);
+        rig.kernel.shutdown().await;
+        committed
+    })
+    .await
+    .unwrap()
+}
+
 async fn assert_writer_acceptance_order(acceptance_first: bool) {
     use fleet_store::broker_delivery::{OwnerPhase, Write, owner_snapshot};
     use fleet_store::{StoreError, WriteCmd};

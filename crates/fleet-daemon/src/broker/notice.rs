@@ -33,8 +33,8 @@
 //! (queued first-in-first-out when the tree is full).
 
 use std::fmt::Write as _;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use fleet_core::event::{ContentBlock, Notice, Provenance, Severity, TurnInput};
@@ -42,6 +42,7 @@ use fleet_core::handoff::InputOrigin;
 use fleet_core::model::{DelegationPhase, DelegationStatus, Session, SessionState};
 use fleet_core::source::{MessageSource, SentSource};
 use fleet_core::{ReservationId, SessionId, TurnId};
+use fleet_store::broker_delivery::cutover::InputCommit;
 use fleet_store::broker_delivery::{GenerationId, WakeReservation, owner_snapshot, steer};
 use fleet_store::slot_reservation::SlotReservationProof;
 
@@ -1718,6 +1719,7 @@ pub struct MailAttempt {
     claim: MailClaimHandle,
     actor: crate::sessions::MailActor,
     id: uuid::Uuid,
+    writer: Arc<OnceLock<uuid::Uuid>>,
 }
 
 impl MailClaimHandle {
@@ -1726,6 +1728,7 @@ impl MailClaimHandle {
             claim: self,
             actor,
             id: uuid::Uuid::now_v7(),
+            writer: Arc::new(OnceLock::new()),
         };
         attempt.observe(super::MailEvidence::Bind);
         attempt
@@ -1734,13 +1737,19 @@ impl MailClaimHandle {
 
 impl MailAttempt {
     pub(crate) fn observe(&self, evidence: super::MailEvidence) {
-        self.claim.inner.state.lock().transition_mail(
-            self.claim.session,
-            self.claim.token,
-            &self.actor,
-            self.id,
-            evidence,
-        );
+        let claim = &self.claim;
+        let mut state = claim.inner.state.lock();
+        let mut transition =
+            |event| state.transition_mail(claim.session, claim.token, &self.actor, self.id, event);
+        if let super::MailEvidence::WriterResult(operation, verdict) = &evidence {
+            match self.writer.get() {
+                Some(winner) if winner == operation => {}
+                None if matches!(verdict, InputCommit::Unresolved) => {}
+                _ => return,
+            }
+            transition(super::MailEvidence::WriterAdmitted(*operation));
+        }
+        transition(evidence);
     }
 
     pub(crate) fn writer_admitted(
@@ -1748,18 +1757,7 @@ impl MailAttempt {
         operation: uuid::Uuid,
         fence: fleet_store::broker_delivery::cutover::InputWriterFence<'_>,
     ) -> bool {
-        let mut state = self.claim.inner.state.lock();
-        let admitted = fence.claim();
-        if admitted {
-            state.transition_mail(
-                self.claim.session,
-                self.claim.token,
-                &self.actor,
-                self.id,
-                super::MailEvidence::WriterAdmitted(operation),
-            );
-        }
-        admitted
+        fence.claim() && self.writer.set(operation).is_ok()
     }
 }
 
