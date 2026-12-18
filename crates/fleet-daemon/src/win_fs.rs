@@ -1344,6 +1344,19 @@ impl StagedIoError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplaceMode {
+    CreateOnly,
+    Any,
+    OnlyId(StableFileId),
+}
+
+impl From<bool> for ReplaceMode {
+    fn from(replace: bool) -> Self {
+        if replace { Self::Any } else { Self::CreateOnly }
+    }
+}
+
 /// Opaque staged private file carrying `O:{sid}D:P(A;;FR;;;OW)` until published via rename.
 #[derive(Debug)]
 pub struct StagedPrivateFile {
@@ -1464,10 +1477,11 @@ impl StagedPrivateFile {
         mut self,
         dst: &File,
         name: &OsStr,
-        replace: bool,
+        replace: impl Into<ReplaceMode>,
         before_rename: impl FnOnce() -> io::Result<()>,
         after_restore: impl FnOnce(&File, wf::HANDLE) -> io::Result<()>,
     ) -> io::Result<()> {
+        let mode = replace.into();
         if let Some(err) = self.prior_io_err() {
             self.published = true;
             return Err(delete_handle_on_error(&self.file, err));
@@ -1499,7 +1513,7 @@ impl StagedPrivateFile {
                 return Err(release_oplock_err(op, err));
             }
             op.release()?;
-            if !replace {
+            if matches!(mode, ReplaceMode::CreateOnly) {
                 return rename_handle_to(&self.file, dst, name, false)
                     .map_err(|e| with_step("publish rename", e));
             }
@@ -1513,8 +1527,12 @@ impl StagedPrivateFile {
             let existing = match retry_sharing(|| open_child_no_follow_raw(dst, name, sp)) {
                 Ok(h) => h,
                 Err(e) if e.kind() == ErrorKind::NotFound => {
-                    return rename_handle_to(&self.file, dst, name, false)
-                        .map_err(|e| with_step("publish rename", e));
+                    return if matches!(mode, ReplaceMode::OnlyId(_)) {
+                        Err(denied("replace target missing"))
+                    } else {
+                        rename_handle_to(&self.file, dst, name, false)
+                            .map_err(|e| with_step("publish rename", e))
+                    };
                 }
                 Err(e) => return Err(with_step("pin existing target", e)),
             };
@@ -1525,6 +1543,11 @@ impl StagedPrivateFile {
                 .map_err(|e| with_step("query existing target identity", e))?;
             if id.is_reparse_point() || id.is_dir() {
                 return Err(denied("replace target is not a regular file"));
+            }
+            if let ReplaceMode::OnlyId(exp) = mode
+                && id.stable_id()? != exp
+            {
+                return Err(denied("replace target id mismatch"));
             }
             if verify_private_handle(&existing, false, true).is_err() {
                 verify_ow_locked_handle(&existing, false, FILE_GENERIC_READ)
@@ -1559,6 +1582,10 @@ impl StagedPrivateFile {
     /// commits `&self.file` with `replace = false`, and unlinks the moved target.
     pub(crate) fn stable_id(&self) -> io::Result<StableFileId> {
         file_identity(&self.file)?.stable_id()
+    }
+
+    pub(crate) fn publish_into_mode(self, d: &File, n: &OsStr, m: ReplaceMode) -> io::Result<()> {
+        self.publish_into_with(d, n, m, || Ok(()), |_, _| Ok(()))
     }
 
     pub fn publish_into(self, dst: &File, name: &OsStr, replace: bool) -> io::Result<()> {
