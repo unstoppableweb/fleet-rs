@@ -872,7 +872,8 @@ mod imp {
         (pbi_pid == expected).then_some((start, ppid, alive))
     }
 
-    pub(super) fn parse_system_process_info(bytes: &[u8]) -> Option<HashMap<u32, (u64, u32)>> {
+    type SnapMap = HashMap<u32, (u64, u32, bool)>;
+    pub(super) fn parse_system_process_info(bytes: &[u8]) -> Option<SnapMap> {
         let min_entry = size_of::<SystemProcessInformationPrefix>();
         if bytes.is_empty() {
             return Some(HashMap::new());
@@ -894,11 +895,12 @@ mod imp {
                         .cast::<SystemProcessInformationPrefix>(),
                 )
             };
-            if entry.number_of_threads > 0 && entry.unique_process_id != 0 {
+            if entry.unique_process_id != 0 {
                 let pid = u32::try_from(entry.unique_process_id).ok()?;
                 let ppid = u32::try_from(entry.inherited_from_unique_process_id).ok()?;
                 let start = u64::try_from(entry.create_time).ok()?;
-                if entries.insert(pid, (start, ppid)).is_some() {
+                let alive = entry.number_of_threads > 0;
+                if entries.insert(pid, (start, ppid, alive)).is_some() {
                     return None;
                 }
             }
@@ -918,7 +920,7 @@ mod imp {
         Some(entries)
     }
 
-    pub(super) fn query_system_process_info() -> Option<HashMap<u32, (u64, u32)>> {
+    pub(super) fn query_system_process_info() -> Option<HashMap<u32, (u64, u32, bool)>> {
         let mut buf_bytes = INITIAL_SYS_INFO_BYTES;
         for _ in 0..MAX_SYS_INFO_ATTEMPTS {
             let words = buf_bytes.div_ceil(size_of::<u64>());
@@ -963,20 +965,20 @@ mod imp {
     pub(super) enum ProcessSnapshot {
         #[default]
         Unloaded,
-        Loaded(HashMap<u32, (u64, u32)>),
+        Loaded(HashMap<u32, (u64, u32, bool)>),
         Unavailable,
     }
 
     impl ProcessSnapshot {
         #[cfg(test)]
-        pub(super) fn from_entries(entries: Option<HashMap<u32, (u64, u32)>>) -> Self {
+        pub(super) fn from_entries(entries: Option<HashMap<u32, (u64, u32, bool)>>) -> Self {
             match entries {
                 Some(map) => Self::Loaded(map),
                 None => Self::Unavailable,
             }
         }
 
-        fn get_or_query(&mut self) -> Option<&HashMap<u32, (u64, u32)>> {
+        fn get_or_query(&mut self) -> Option<&HashMap<u32, (u64, u32, bool)>> {
             if matches!(self, Self::Unloaded) {
                 *self = match query_system_process_info() {
                     Some(map) => Self::Loaded(map),
@@ -1009,14 +1011,11 @@ mod imp {
         cur_start: u64,
         snapshot: &mut ProcessSnapshot,
     ) -> super::StepResult {
-        use super::StepResult::{AccessDenied, Gone};
+        use super::StepResult::AccessDenied;
         let Some(entries) = snapshot.get_or_query() else {
             return AccessDenied;
         };
-        match entries.get(&ppid).copied() {
-            None => Gone,
-            Some((start, parent)) => classify_parent_info(Some((start, parent, true)), cur_start),
-        }
+        classify_parent_info(entries.get(&ppid).copied(), cur_start)
     }
 
     pub(super) fn step_parent(
@@ -1027,6 +1026,7 @@ mod imp {
         use super::StepResult::{Gone, Incomplete};
         let info = match open_process(ppid, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE) {
             Ok(h) => read_handle_info(ppid, h.as_handle()),
+            // `OpenProcess` returns `ERROR_INVALID_PARAMETER` when no kernel process object exists for `ppid`.
             Err(ERROR_INVALID_PARAMETER) => return Gone,
             Err(ERROR_ACCESS_DENIED) => {
                 return step_parent_from_snapshot(ppid, cur_start, snapshot);
@@ -1440,7 +1440,7 @@ mod tests {
         assert!(matches!((rev, gone), (Incomplete, Gone)));
         assert!(matches!(
             imp::step_parent_from_snapshot(pid, u64::MAX, &mut live_snap),
-            StepResult::Gone
+            StepResult::Incomplete
         ));
 
         // Closing the child handle via `wait` + `drop` finishes cleanup; the
@@ -1501,6 +1501,7 @@ mod tests {
     #[test]
     fn windows_system_process_info_fallback_and_current_walk() {
         use ParentChainStop as S;
+        use imp::step_parent_from_snapshot as ss;
         use std::collections::HashMap;
 
         // Build two valid 96-byte entries plus one zero-thread exited entry.
@@ -1528,9 +1529,9 @@ mod tests {
         write_entry(&mut raw[ENTRY_SIZE * 2..ENTRY_SIZE * 3], 0, 8, 500, 4, 0);
 
         let parsed = imp::parse_system_process_info(&raw).expect("valid buffer");
-        assert_eq!(parsed.get(&200), Some(&(1000, 4)));
-        assert_eq!(parsed.get(&4), Some(&(500, 0)));
-        assert_eq!(parsed.get(&300), None);
+        assert_eq!(parsed.get(&200), Some(&(1000, 4, true)));
+        assert_eq!(parsed.get(&4), Some(&(500, 0, true)));
+        assert_eq!(parsed.get(&300), Some(&(900, 4, false)));
 
         // Reject truncated buffer, short stride, and out-of-bounds NextEntryOffset.
         assert!(imp::parse_system_process_info(&raw[..32]).is_none());
@@ -1556,9 +1557,11 @@ mod tests {
         });
         assert_eq!(walked.chain, vec![(200, 1000), (4, 500)]);
         assert_eq!(walked.stop, S::Root);
+        assert!(matches!(ss(300, 1500, &mut snap), StepResult::Gone));
+        assert!(matches!(ss(300, 800, &mut snap), StepResult::Incomplete));
 
         let mut reused_snap =
-            imp::ProcessSnapshot::from_entries(Some(HashMap::from([(200, (2000, 4))])));
+            imp::ProcessSnapshot::from_entries(Some(HashMap::from([(200, (2000, 4, true))])));
         let reused = walk_with_stepper(500, 1500, 200, 8, |p, cs| {
             imp::step_parent_from_snapshot(p, cs, &mut reused_snap)
         });
@@ -1568,7 +1571,7 @@ mod tests {
         let missing = walk_with_stepper(500, 1500, 200, 8, |p, cs| {
             imp::step_parent_from_snapshot(p, cs, &mut missing_snap)
         });
-        assert_eq!(missing.stop, S::ParentGone);
+        assert_eq!(missing.stop, S::Incomplete);
 
         let mut failed_snap = imp::ProcessSnapshot::from_entries(None);
         let failed = walk_with_stepper(500, 1500, 200, 8, |p, cs| {
@@ -1580,8 +1583,8 @@ mod tests {
         let me = std::process::id();
         let me_start = process_start_time(me).expect("own start time");
         let live_entries = imp::query_system_process_info().expect("live system process info");
-        let (snap_start, _) = live_entries.get(&me).copied().expect("own entry");
-        assert_eq!(snap_start, me_start);
+        let (snap_start, _, snap_alive) = live_entries.get(&me).copied().expect("own entry");
+        assert_eq!((snap_start, snap_alive), (me_start, true));
 
         // Live walk of the current process reaches Root or ParentGone.
         let (walk_start, chain) = walk_parent_chain_current(64).expect("walk current");

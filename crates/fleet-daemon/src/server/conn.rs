@@ -105,24 +105,34 @@ fn windows_peer_reject_message(reject: &super::win_pipe::PeerReject) -> &'static
 }
 
 #[cfg(windows)]
-type WinReader = FramedRead<super::StreamReadHalf, ServerCodec>;
+type WinReader = FramedRead<handshake::DeadlineIo<super::StreamReadHalf>, ServerCodec>;
+#[cfg(windows)]
+type WinWriter = handshake::DeadlineIo<super::StreamWriteHalf>;
+#[cfg(windows)]
+fn disconnect_win<D>(r: FramedRead<handshake::DeadlineIo<super::StreamReadHalf>, D>, w: WinWriter) {
+    let _ = r.into_inner().0.unsplit(w.0).disconnect();
+}
 
 #[cfg(windows)]
 async fn win_verify<T: Send + 'static>(
-    (r, w): (WinReader, super::StreamWriteHalf),
+    (r, w): (WinReader, WinWriter),
     guard: ConnGuard,
     deadline: Instant,
     f: impl FnOnce(Arc<std::sync::atomic::AtomicBool>) -> T + Send + 'static,
-) -> Option<(WinReader, super::StreamWriteHalf, ConnGuard, T)> {
+) -> Option<(WinReader, WinWriter, ConnGuard, T)> {
+    if Instant::now() >= deadline {
+        disconnect_win(r, w);
+        return None;
+    }
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = Arc::clone(&cancel);
     let run = move || (guard, (!flag.load(Ordering::Acquire)).then(|| f(flag)));
-    let res = tokio::time::timeout_at(deadline, tokio::task::spawn_blocking(run)).await;
+    let res = handshake::with_deadline(deadline, tokio::task::spawn_blocking(run)).await;
     if let Ok(Ok((g, Some(v)))) = res {
         return Some((r, w, g, v));
     }
     cancel.store(true, Ordering::Release);
-    let _ = r.into_inner().unsplit(w).disconnect();
+    disconnect_win(r, w);
     tracing::info!("handshake timed out or verification failed");
     None
 }
@@ -242,19 +252,21 @@ async fn serve_inner(
             }
         };
         let (read_half, write_half) = tokio::io::split(stream);
+        let read_half = handshake::DeadlineIo(read_half, Some(handshake_deadline));
+        let write_half = handshake::DeadlineIo(write_half, Some(handshake_deadline));
         let mut pre_reader = FramedRead::new(read_half, FirstRead);
-        match tokio::time::timeout_at(handshake_deadline, pre_reader.next()).await {
+        match handshake::with_deadline(handshake_deadline, pre_reader.next()).await {
             Ok(None) => {
                 tracing::debug!("handshake: peer closed");
                 return;
             }
             Ok(Some(Ok(()))) => {}
-            Ok(Some(Err(error))) => {
+            Ok(Some(Err(error))) if error.kind() != std::io::ErrorKind::TimedOut => {
                 tracing::info!(%error, "handshake failed");
                 return;
             }
-            Err(_) => {
-                let _ = pre_reader.into_inner().unsplit(write_half).disconnect();
+            Err(_) | Ok(Some(Err(_))) => {
+                disconnect_win(pre_reader, write_half);
                 tracing::info!("handshake timed out");
                 return;
             }
@@ -301,33 +313,36 @@ async fn serve_inner(
         Arc::from(earlier_run_limit_hint(me, &home))
     });
 
+    let (r, w) = (&mut reader, &mut write_half);
     #[cfg(unix)]
-    let (handshake_deadline, gb) = (Instant::now() + handshake_timeout, None);
+    let hs = handshake::run(&shared, peer, r, w, handshake_timeout).await;
     #[cfg(windows)]
-    let gb = Some(handshake_deadline);
-
-    let accepted = match handshake::run_until(
-        &shared,
-        peer,
-        &mut reader,
-        &mut write_half,
-        handshake_deadline,
-    )
-    .await
-    {
+    let hs = handshake::run_until(&shared, peer, r, w, handshake_deadline).await;
+    let accepted = match hs {
         Ok(accepted) => accepted,
         Err(error) => {
+            #[cfg(unix)]
             if let Some((reason, codec)) = error.goodbye() {
-                handshake::say_goodbye_until(&mut write_half, codec, reason, gb).await;
+                handshake::say_goodbye(&mut write_half, codec, reason).await;
             }
             #[cfg(windows)]
-            let _ = reader.into_inner().unsplit(write_half).disconnect();
+            if match error.goodbye() {
+                Some((r, c)) => !write_half.say_goodbye_until(c, r, handshake_deadline).await,
+                None => true,
+            } {
+                disconnect_win(reader, write_half);
+            }
             match error {
                 HandshakeError::Closed => tracing::debug!("handshake: peer closed"),
                 other => tracing::info!(%other, "handshake failed"),
             }
             return;
         }
+    };
+    #[cfg(windows)]
+    let write_half = {
+        reader.get_mut().1 = None;
+        write_half.0
     };
     reader
         .decoder_mut()
@@ -1995,6 +2010,7 @@ mod windows_conn_tests {
     use tokio::net::windows::named_pipe::ClientOptions;
     use tokio_util::codec::{Framed, FramedRead};
 
+    use super::handshake::DeadlineIo;
     use super::{FirstRead, HandshakeError, win_verify, windows_peer_reject_message};
     use crate::server::win_pipe::{
         PeerReject, WinPipeListener, capture_peer_process, duplicate_pipe_handle,
@@ -2014,22 +2030,70 @@ mod windows_conn_tests {
         assert_ne!(access_msg, sid_msg);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn expired_deadline_rejects_ready_frame_and_caps_goodbye() {
+        use fleet_protocol::{DaemonInfo, Epoch, Manifest, Welcome};
+        use std::io::ErrorKind::TimedOut;
         let dir = tempfile::tempdir().unwrap();
         let pipe = pipe_path_for_home(dir.path());
         let mut lis = WinPipeListener::bind(pipe.clone()).unwrap();
         let mut cli = ClientOptions::new().open(&pipe).unwrap();
         cli.write_all(&[0, 0, 0, 2, b'{', b'}']).await.unwrap();
-        let (rh, mut wh) = tokio::io::split(lis.accept().await.unwrap());
+        let (rh, wh) = tokio::io::split(lis.accept().await.unwrap());
         let (cod, exp) = (Codec::MessagePack, super::Instant::now());
-        let mut rd = FramedRead::new(rh, ServerCodec::pre_auth(cod));
+        let mut rd = FramedRead::new(DeadlineIo(rh, Some(exp)), ServerCodec::pre_auth(cod));
         let res = super::handshake::next_message(&mut rd, cod, exp).await;
         assert!(matches!(res, Err(HandshakeError::Timeout)));
+        rd.read_buffer_mut().extend_from_slice(b"\0\0\0\x02{}");
+        let r2 = super::handshake::next_message(&mut rd, cod, exp).await;
+        assert!(matches!(r2, Err(HandshakeError::Timeout)));
+        let mut wh = DeadlineIo(wh, Some(exp));
         let why = super::GoodbyeReason::Unauthorized;
-        super::handshake::say_goodbye_until(&mut wh, cod, why, Some(exp)).await;
-        let _ = rd.into_inner().unsplit(wh).disconnect();
+        let dm = DaemonInfo {
+            pid: 1,
+            version: "".into(),
+            started_at: fleet_core::Timestamp(0),
+            build: None,
+        };
+        let msg = ServerMessage::Welcome(Welcome {
+            protocol: 1,
+            epoch: Epoch(0),
+            daemon: dm,
+            manifest: Manifest::current(),
+        });
+        let wres = wh.write_message_until(cod, &msg, exp).await;
+        assert!(matches!(wres, Err(HandshakeError::Timeout)));
+        assert!(!wh.say_goodbye_until(cod, why, exp).await);
+        assert_eq!(wh.write(b"x").await.unwrap_err().kind(), TimedOut);
+        let m = super::Arc::new(crate::server::Metrics::default());
+        let ok = win_verify((rd, wh), super::ConnGuard::new(&m), exp, |_| ()).await;
+        assert!(ok.is_none() && m.connections.load(super::Ordering::Relaxed) == 0);
         assert!(matches!(cli.read(&mut [0u8; 1]).await, Ok(0) | Err(_)));
+        let (dl, (mut peer, srv)) = (exp + Duration::from_secs(1), tokio::io::duplex(64));
+        let mut r = FramedRead::new(DeadlineIo(srv, Some(dl)), ServerCodec::pre_auth(cod));
+        let f = tokio::spawn(async move { super::handshake::next_message(&mut r, cod, dl).await });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        peer.write_all(b"\0\0\0\x02{}").await.unwrap();
+        assert!(matches!(f.await.unwrap(), Err(HandshakeError::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn windows_version_mismatch_goodbye_reaches_client() {
+        let (dir, cod) = (tempfile::tempdir().unwrap(), Codec::MessagePack);
+        let pipe = pipe_path_for_home(dir.path());
+        let mut lis = WinPipeListener::bind(pipe.clone()).unwrap();
+        let cp = ClientOptions::new().open(&pipe).unwrap();
+        let mut cli = Framed::new(cp, ClientCodec::new(cod));
+        let (rh, wh) = tokio::io::split(lis.accept().await.unwrap());
+        let dl = super::Instant::now() + Duration::from_secs(5);
+        let mut wh = DeadlineIo(wh, Some(dl));
+        let why = super::GoodbyeReason::VersionMismatch;
+        assert!(wh.say_goodbye_until(cod, why, dl).await);
+        drop((rh, wh));
+        let got = cli.next().await;
+        assert!(matches!(got, Some(Ok(Ok(ServerMessage::Goodbye { reason }))) if reason == why));
+        assert!(cli.next().await.is_none());
     }
 
     #[tokio::test(start_paused = true)]
@@ -2046,10 +2110,11 @@ mod windows_conn_tests {
         let dup = duplicate_pipe_handle(&srv).unwrap();
         let cap = capture_peer_process(&srv).unwrap();
         let (rh, wh) = tokio::io::split(srv);
+        let dl = super::Instant::now() + Duration::from_secs(1);
+        let (rh, wh) = (DeadlineIo(rh, Some(dl)), DeadlineIo(wh, Some(dl)));
         let rd = FramedRead::new(rh, ServerCodec::pre_auth(Codec::MessagePack));
         let m = super::Arc::new(crate::server::Metrics::default());
         let ((stx, srx), (rtx, rrx), (dtx, drx)) = (channel(), channel::<()>(), channel());
-        let dl = super::Instant::now() + Duration::from_secs(1);
         let grd = super::ConnGuard::new(&m);
         let task = tokio::spawn(win_verify((rd, wh), grd, dl, move |flag| {
             let _ = (stx.send(()), rrx.blocking_recv());

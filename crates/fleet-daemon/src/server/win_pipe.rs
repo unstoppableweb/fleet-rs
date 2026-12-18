@@ -573,6 +573,9 @@ mod tests {
                 let p = std::env::var_os(HELPER_PIPE_ENV).unwrap();
                 let mut f = OpenOptions::new().read(true).write(true).open(p).unwrap();
                 f.write_all(b"ping").unwrap();
+                let h = f.as_raw_handle() as usize;
+                let _ = writeln!(io::stdout(), "\nPIPE_HANDLE={h}");
+                let _ = io::stdout().flush();
                 let _ = std::io::stdin().read_to_end(&mut Vec::new());
             }
             Ok("probe-open") => {
@@ -693,8 +696,11 @@ mod tests {
         // Production binding checks creation-time match and real agents_job (negative + positive).
         let job = fleet_proc::create_agents_job().unwrap();
         let j_srv = std::sync::Arc::clone(&job);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let srv = tokio::spawn(async move {
             let mut s = listener.accept().await.unwrap();
+            assert!(listener.2.is_some());
+            let _ = ready_tx.send(());
             let mut captured = capture_peer_process(&s).unwrap();
             let mut buf = [0u8; 4];
             s.read_exact(&mut buf).await.unwrap();
@@ -708,7 +714,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-            let mut s2 = listener.accept().await.unwrap();
+            let s2 = tokio::time::timeout(Duration::from_secs(10), listener.accept());
+            let mut s2 = s2.await.unwrap().unwrap();
             let c2 = capture_peer_process(&s2).unwrap();
             let mut b2 = [0u8; 4];
             s2.read_exact(&mut b2).await.unwrap();
@@ -722,6 +729,7 @@ mod tests {
         });
         let mut cli = ClientOptions::new().open(&pipe).unwrap();
         cli.write_all(b"ping").await.unwrap();
+        ready_rx.await.unwrap();
         let sup = fleet_proc::Supervisor::with_outer_job(
             fleet_proc::SupervisorConfig::default(),
             std::sync::Arc::clone(&job),
@@ -744,6 +752,7 @@ mod tests {
 
     #[tokio::test]
     async fn peer_exit_with_duplicated_handle_rejected_and_uncertain() {
+        use std::io::{BufRead as _, BufReader, Write as _};
         use std::os::windows::process::CommandExt as _;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -756,7 +765,7 @@ mod tests {
             .env(HELPER_ENV, "connect-ping")
             .env(HELPER_PIPE_ENV, &pipe)
             .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
@@ -771,6 +780,17 @@ mod tests {
         server.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"ping");
 
+        let mut ls = BufReader::new(child.stdout.take().unwrap()).lines();
+        let r: usize = ls
+            .find_map(|l| l.ok()?.strip_prefix("PIPE_HANDLE=")?.parse().ok())
+            .unwrap();
+        let (mut d, f) = (ptr::null_mut(), DUPLICATE_SAME_ACCESS);
+        let ch = child.as_raw_handle().cast();
+        // SAFETY: Duplicates the live helper client handle into this process.
+        let ok = unsafe { DuplicateHandle(ch, r as _, GetCurrentProcess(), &raw mut d, 0, 0, f) };
+        assert_ne!(ok, 0, "DuplicateHandle: {}", io::Error::last_os_error());
+        // SAFETY: `d` is an owned handle returned by `DuplicateHandle`.
+        let mut dup_client = unsafe { std::fs::File::from_raw_handle(d.cast()) };
         drop(child_stdin);
         assert!(child.wait().expect("wait connecting child").success());
         drop(child);
@@ -786,7 +806,7 @@ mod tests {
             shared_console_unknown: false,
             shared_before_started: Vec::new(),
         };
-        let (binding, class) = tokio::task::spawn_blocking(move || {
+        let (binding, class, mut server) = tokio::task::spawn_blocking(move || {
             let bind = verify_captured_peer_binding(server.as_handle(), &captured, None);
             let cls = super::super::peer::classify_windows_blocking(
                 Some(captured.pid),
@@ -795,12 +815,14 @@ mod tests {
                 false,
                 &sessions,
             );
-            (bind, cls)
+            (bind, cls, server)
         })
         .await
         .unwrap();
         assert!(matches!(binding, Err(PeerReject::NotAlive)));
         assert_eq!(class, super::super::peer::PeerClass::Uncertain);
+        dup_client.write_all(b"!").unwrap();
+        assert_eq!(server.read_u8().await.unwrap(), b'!');
     }
 
     #[cfg(feature = "live")]
