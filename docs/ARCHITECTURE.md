@@ -9279,14 +9279,17 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     Set the guard at turn end before broker processing. Release it at turn start,
     wait expiry or session close. Show only live tasks.
     Expiry fails the wait once with `background_wait_timeout`. The session continues.
-    A native turn that starts while the expiry settlement is pending can leave the
-    session running until it is stopped.
-    After the wait expires, live background tasks can keep a session slot occupied
-    without a time limit.
+    A parked session stays parked. Resume adds no second result.
+    The actor accepts and settles a native turn that starts while the release-only
+    marker from `FailReleasedWait` is present.
+    If the same tasks stay listed for five minutes from expiry, the actor stops
+    the session through normal close. The close frees the slot and ends the tasks.
+    The notice says “Background tasks remained five minutes after wait expiry.”
+    New work or a change to the task list cancels the stop.
     After the one-hour deadline, a confirmed timeout replaces an uncommitted
     saved success. It does not replace a committed result, an owned follow-up
     that won, or a Stop that won.
-    Block requests until settlement. Then retry the same delegate.
+    The broker refuses follow-ups during expiry. The parent retries at settlement.
     Only a matching legacy close receipt requires a new delegate.
     If the expiry check fails, retry the request.
     A proof refusal does not change the interruption record. If the proof check

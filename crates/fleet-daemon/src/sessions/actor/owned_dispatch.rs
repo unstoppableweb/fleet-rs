@@ -131,7 +131,8 @@ impl Actor {
 
     fn release_wait_guard(&mut self) {
         if self.turn.is_none() && std::mem::take(&mut self.background_followup) {
-            let held = !self.live.row.lock().background.is_empty();
+            self.arm_background_grace();
+            let held = self.background_grace.is_some();
             self.live.background.store(held, super::Ordering::Release);
             if !held {
                 self.env.admission.maybe_victim();
@@ -161,20 +162,40 @@ impl Actor {
         .then_some(current.key)
     }
 
-    pub(super) async fn write_provider_fence(&self, turn: TurnId, ended: bool) -> bool {
+    pub(super) async fn write_provider_fence(&mut self, turn: TurnId, ended: bool) -> bool {
+        use fleet_store::broker_delivery::{OwnerPhase, WaitExpiryState, wait_expiry_state};
+
+        if ended && self.provider_unfenced && self.provider_turn == Some(turn) {
+            return true;
+        }
         let Some((incarnation, life)) = self.live.writer_life else {
             return false;
         };
         let session = self.id;
         let store = self.env.store();
         let result = async {
-            let snapshot = store
-                .read(move |conn| owner_snapshot(conn, session))
+            let (snapshot, unfenced) = store
+                .read(move |conn| {
+                    let snapshot = owner_snapshot(conn, session)?;
+                    let unfenced = !ended
+                        && snapshot.is_some_and(|owner| {
+                            owner.phase == OwnerPhase::WaitExpiring
+                                && !owner.reopening
+                                && owner.provider_fence.is_none()
+                        })
+                        && matches!(wait_expiry_state(conn, session)?, WaitExpiryState::Marked)
+                        && owner_snapshot(conn, session)? == snapshot;
+                    Ok((snapshot, unfenced))
+                })
                 .await?;
             let current =
                 snapshot.ok_or_else(|| StoreError::Refused("turn_owner_missing".into()))?;
             if (current.key.incarnation, current.key.life) != (incarnation, Some(life)) {
                 return Err(StoreError::Refused("actor_life_stale".into()));
+            }
+            if unfenced {
+                self.provider_unfenced = true;
+                return Ok(());
             }
             let update = if ended {
                 ProviderFenceUpdate::End

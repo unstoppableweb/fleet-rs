@@ -677,7 +677,7 @@ pub(crate) struct NoticeEntry {
     pub(crate) generation: u32,
     pub(crate) status: DelegationStatus,
     pub(crate) title: CompactString,
-    pub(crate) reason: Option<CompactString>,
+    pub(crate) reason: Option<(CompactString, bool)>,
     pub(crate) timing: ReportTiming,
     pub(crate) busy_steer_at: Option<Instant>,
     /// Whether it may be a notice turn of its own (see [`Hold`]).

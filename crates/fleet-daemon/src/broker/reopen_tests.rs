@@ -18938,6 +18938,85 @@ async fn expiry_park_stop_resume() {
 }
 
 #[tokio::test]
+async fn native_pair_while_marked() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    clear_background(&rig, child).await;
+    let (settling, settle) = rig.inner().persist.before_settle.arm(child);
+    expire_background(&rig, child);
+    tokio::time::timeout(WAIT, settling).await.unwrap().unwrap();
+    let phase = retry_owner(&rig, child).await.phase;
+    assert_eq!(
+        phase,
+        fleet_store::broker_delivery::OwnerPhase::WaitExpiring
+    );
+    let turn = native_start(&rig, child).await;
+    native_end(&rig, child, turn).await;
+    rig.actor_idle(child).await;
+    assert_eq!(rig.state(child).await, SessionState::Idle);
+    settle.send(()).unwrap();
+    check_timeout(&rig, root, child).await;
+    assert_eq!(retry_owner(&rig, child).await.provider_fence, None);
+    rig.person_writes(child, "continue").await;
+    rig.kernel.shutdown().await;
+}
+
+async fn check_timeout(rig: &Rig, root: SessionId, child: SessionId) {
+    wait_for("expired run removal", || async {
+        (!rig.inner().state.lock().runs.contains_key(&child)).then_some(())
+    })
+    .await;
+    let result = record(rig, root, child).await;
+    assert_eq!(result.reason.as_deref(), Some("background_wait_timeout"));
+    assert_eq!(result.results.len(), 1);
+}
+
+async fn expired_tasks() -> (Rig, SessionId, SessionId) {
+    let rig = Rig::with(Limits {
+        max_live_sessions: 2,
+        idle_park_after: Duration::from_hours(1),
+        ..quiet()
+    })
+    .await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    expire_background(&rig, child);
+    check_timeout(&rig, root, child).await;
+    (rig, root, child)
+}
+
+#[tokio::test]
+async fn expired_tasks_free_permit() {
+    let (rig, root, child) = expired_tasks().await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(300 - 1)).await;
+    assert!(rig.kernel.sessions.is_live(child));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+    rig.wait_state(child, &SessionState::Stopped).await;
+    check_timeout(&rig, root, child).await;
+    rig.delegate(root, "fake:chunks=1", "!wait").await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn old_deadline_spares_work() {
+    let (rig, root, child) = expired_tasks().await;
+    clear_background(&rig, child).await;
+    rig.person_writes(child, "!background clear\n!background shell next")
+        .await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(301)).await;
+    tokio::time::resume();
+    check_timeout(&rig, root, child).await;
+    rig.actor_idle(child).await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn release_skips_later_wait() {
     let rig = Rig::new().await;
     enable_cutover(&rig).await;
@@ -19011,6 +19090,27 @@ async fn expiry_follow_up(
             None,
         )
         .await
+}
+
+#[tokio::test]
+async fn notice_requires_release() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let args = json!({"prompt": "!fail background_wait_timeout", "agent": "fake:chunks=1"});
+    let response = rig.tool(root, "fleet_delegate", args).await;
+    let child = response["delegate"].as_str().unwrap().parse().unwrap();
+    wait_for("failure report", || async {
+        rig.inner().deliver_now(root).await;
+        (rig.mentions(root, child).await == 1).then_some(())
+    })
+    .await;
+    let notice = rig.user_texts(root).await.concat();
+    assert!(notice.contains(&format!(
+        "({child}) finished: failed (background_wait_timeout)"
+    )));
+    assert!(!notice.contains("session continues"));
+    rig.kernel.shutdown().await;
 }
 
 #[tokio::test]

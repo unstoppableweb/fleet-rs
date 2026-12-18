@@ -1802,6 +1802,14 @@ impl Inner {
                 .remove(&(generation.child, generation.generation));
         }
         if let Some(mut entry) = entry {
+            if entry.status == DelegationStatus::Failed
+                && let Some((reason, released)) = &mut entry.reason
+                && reason.as_str() == "background_wait_timeout"
+                && let Some(run) = st.runs.get(&generation.child)
+                && GenerationId::from(&run.rec) == generation
+            {
+                *released = matches!(run.timed_wait(), Some(super::state::WaitView::Applying));
+            }
             let now = tokio::time::Instant::now().into_std();
             if entry.hold == Hold::No {
                 let limits = self.limits();
@@ -2012,7 +2020,7 @@ impl Inner {
                     generation,
                     status,
                     title: record.description.clone(),
-                    reason: record.reason.clone(),
+                    reason: record.reason.clone().map(|reason| (reason, false)),
                     timing: ReportTiming::Queued(self.deps.clock.now()),
                     busy_steer_at,
                     hold,
@@ -2768,7 +2776,7 @@ fn recovered_entry(rec: &Delegation, result: &DelegationResult) -> NoticeEntry {
         generation: result.generation,
         status: result.status,
         title: rec.description.clone(),
-        reason: result.reason.clone(),
+        reason: result.reason.clone().map(|reason| (reason, false)),
         timing: ReportTiming::Recovered(result.finished_at),
         busy_steer_at: None,
         hold: Hold::ForPerson,

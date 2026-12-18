@@ -1439,6 +1439,7 @@ pub(super) struct Actor {
     installed_reservation: Option<Box<broker_delivery::InputOwner>>,
     owned_turn: Option<Box<OwnedTurn>>,
     provider_turn: Option<TurnId>,
+    provider_unfenced: bool,
     closed_uncharged: Option<TurnId>,
     closing_owned_end: Option<Box<OwnedEnd>>,
     report_steer: Option<Box<PendingReportSteer>>,
@@ -1480,6 +1481,8 @@ pub(super) struct Actor {
     handoff_run: Option<Box<HandoffRun>>,
     /// Keep the delegate live across task clear, before its native follow-up starts.
     background_followup: bool,
+    background_grace: Option<Box<BackgroundGrace>>,
+    reclaiming: bool,
     /// Restart timestamp carried by a start that has not announced its turn.
     pending_restart_continuation: Option<(TurnId, Timestamp)>,
     /// Accepted restart continuation still in flight, used by shutdown capture.
@@ -1630,6 +1633,18 @@ pub(super) struct Actor {
     flush_interval: Duration,
 }
 
+struct BackgroundGrace {
+    at: Instant,
+    tokens: Vec<Option<ItemId>>,
+    notified: bool,
+}
+
+impl BackgroundGrace {
+    fn matches(&self, tasks: &[BackgroundTask]) -> bool {
+        tasks.iter().map(|task| &task.token).eq(&self.tokens)
+    }
+}
+
 struct ModelChoiceRetry {
     at: Instant,
     update: ChoiceUpdate,
@@ -1713,6 +1728,7 @@ impl Actor {
                 .map(Box::new),
             owned_turn: None,
             provider_turn: None,
+            provider_unfenced: false,
             closed_uncharged: None,
             closing_owned_end: None,
             report_steer: None,
@@ -1744,6 +1760,8 @@ impl Actor {
             buffered_history_checkpoint: false,
             handoff_run: None,
             background_followup: false,
+            background_grace: None,
+            reclaiming: false,
             pending_restart_continuation: None,
             restart_turn: None,
             restart_marker: Change::Keep,
@@ -1845,8 +1863,19 @@ impl Actor {
             let exit_deadline = self.closing.as_ref().and_then(|c| c.deadline);
             let flush_deadline = self.pending.deadline();
             let name_retry = self.name_retry.map(|(at, _)| at);
+            let grace_at = self.background_grace.as_ref().map(|grace| grace.at);
             tokio::select! {
                 biased;
+                () = sleep_until_opt(grace_at), if self.live.phase() == Phase::Idle => {
+                    self.reclaiming = true;
+                    let (reply, _unused) = oneshot::channel();
+                    let stop = self.close(CloseMode::Stop, ClosePolicy::Force, reply, None, None);
+                    Box::pin(stop).await;
+                    self.reclaiming = false;
+                    if let Some(grace) = &mut self.background_grace {
+                        grace.at = Instant::now() + Duration::from_secs(1);
+                    }
+                }
                 () = sleep_until_opt(self.report_steer.as_ref().map(|steer| steer.deadline)) => {
                     Box::pin(self.finish_report_steer(steer::Verdict::Unresolved)).await;
                 }
@@ -4575,6 +4604,7 @@ impl Actor {
                     committed_input = Some(input.clone());
                 }
                 self.owned_turn = Some(Box::new(owner));
+                self.background_grace = None;
                 if delegated
                     && owner.key.reservation.is_none()
                     && let Some(hooks) = self.env.hooks()
@@ -7218,6 +7248,30 @@ impl Actor {
             None
         };
         let history = self.env.source_uses.invalidate(self.id).await;
+        if self.reclaiming {
+            if self.apply_queued_events().await.is_err()
+                || !self.live.idle_without_input()
+                || self.provider_turn.is_some()
+            {
+                return;
+            }
+            let Some(grace) = &mut self.background_grace else {
+                return;
+            };
+            let live = self.env.index.live(self.id);
+            if live.is_none_or(|live| !Arc::ptr_eq(&live, &self.live))
+                || !grace.matches(&self.live.row.lock().background)
+            {
+                self.background_grace = None;
+                return;
+            }
+            if !std::mem::replace(&mut grace.notified, true) {
+                self.emit_ancestor_notice(
+                    "background_wait_timeout",
+                    "Background tasks remained five minutes after wait expiry.",
+                );
+            }
+        }
         if reach.is_some_and(|at| !self.env.deps.credentials.authority_settled(at)) {
             let _ = reply.send(Err(crate::credentials::authority_unsettled().into()));
             return;
@@ -9569,6 +9623,7 @@ impl Actor {
                 return;
             }
             self.provider_turn = None;
+            self.provider_unfenced = false;
             self.stream.resolve_observed_start(turn);
             if !self.has_turn(turn) {
                 self.emitter.emit(EventKind::TurnEnded {
@@ -10885,6 +10940,17 @@ impl Actor {
         }
     }
 
+    fn arm_background_grace(&mut self) {
+        let row = self.live.row.lock();
+        self.background_grace = (!row.background.is_empty()).then(|| {
+            Box::new(BackgroundGrace {
+                at: Instant::now() + Duration::from_mins(5),
+                tokens: row.background.iter().map(|task| task.token).collect(),
+                notified: false,
+            })
+        });
+    }
+
     /// The harness replaced its set of background tasks: keep it on the row
     /// and tell clients, unless it did not change. The set is the live
     /// agent's and is not persisted (the store strips it). Parking is blocked
@@ -10917,6 +10983,11 @@ impl Actor {
             row.clone()
         };
         let held = !snapshot.background.is_empty() || self.background_followup;
+        if let Some(grace) = &self.background_grace
+            && !grace.matches(&snapshot.background)
+        {
+            self.background_grace = None;
+        }
         let was = self.live.background.swap(held, Ordering::AcqRel);
         if was && !held {
             // Possibly an eviction victim again.

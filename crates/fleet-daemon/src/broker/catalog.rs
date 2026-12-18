@@ -166,7 +166,9 @@ arrives as a new message to you (several finishing together are batched into one
 `fleet_delegate_output` to read its answer. You can end your turn after starting delegates: you will be \
 woken by their notices. A completed turn with reported background tasks keeps the same run active \
 and delays its finished notice until a follow-up turn ends without work left. Stop can end the wait \
-early. After one hour only the wait fails. The session continues. Only Claude currently reports these tasks; \
+early. The deadline is one hour. A native turn can delay expiry. Only the wait fails at expiry. \
+If the same tasks stay listed for five more minutes, Fleet stops the session and its tasks. \
+Only Claude currently reports these tasks. \
 Codex and ACP keep their existing turn-end behavior.
 
 Choose `model` and `reasoning_effort` (thinking effort) when the task needs more or less than the default: \

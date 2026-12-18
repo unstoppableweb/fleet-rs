@@ -102,7 +102,8 @@ pub(super) enum Delivery {
 /// Whether the delegate was cut off by the daemon going down (it did not
 /// finish, fail or get stopped by anyone: it can simply be continued).
 fn restarted(e: &NoticeEntry) -> bool {
-    e.status == DelegationStatus::Stopped && e.reason.as_deref() == Some(DAEMON_RESTARTED)
+    e.status == DelegationStatus::Stopped
+        && matches!(&e.reason, Some((reason, _)) if reason == DAEMON_RESTARTED)
 }
 
 /// One notice as a line of text.
@@ -119,10 +120,9 @@ fn line(e: &NoticeEntry) -> String {
             e.child,
             e.status.as_str()
         );
-        if let Some(reason) = &e.reason {
+        if let Some((reason, released)) = &e.reason {
             let _ = write!(s, " ({reason})");
-            // Only wait expiry sets this reason in the broker.
-            if e.status == DelegationStatus::Failed && reason == "background_wait_timeout" {
+            if *released {
                 s.push_str("; background wait timed out after 1 hour; the session continues");
             }
         }
@@ -2147,7 +2147,7 @@ mod tests {
     #[test]
     fn reasons_and_runs_are_shown_and_batches_are_bounded() {
         let mut e = entry("t", DelegationStatus::Stopped, 3);
-        e.reason = Some("ancestor_stopped".into());
+        e.reason = Some(("ancestor_stopped".into(), false));
         let text = notice_text(&[e]);
         assert!(
             text.contains("finished: stopped (ancestor_stopped), run 3;"),
@@ -2169,7 +2169,7 @@ mod tests {
     #[test]
     fn a_delegate_cut_off_by_a_restart_is_not_reported_as_finished() {
         let mut e = entry("review", DelegationStatus::Stopped, 2);
-        e.reason = Some(DAEMON_RESTARTED.into());
+        e.reason = Some((DAEMON_RESTARTED.into(), false));
         let text = notice_text(std::slice::from_ref(&e));
         assert!(text.contains("was interrupted before it finished: the daemon restarted"));
         assert!(text.contains(", run 2;"), "{text}");
