@@ -687,15 +687,22 @@ async fn check_mail_receipt(restart: Option<bool>) {
         Box::pin(rig.resume(root)).await;
     }
     drain_broker_events(inner).await;
+    let (dispatching, dispatch) = rig.kernel.sessions.dispatch_pause().arm(root);
     send.send(()).unwrap();
+    mail_step("the input is ready", dispatching).await.unwrap();
+    let committed = inner.state.lock().mail_input_committed(root);
+    assert_eq!(committed, restart.is_some());
+    dispatch.send(()).unwrap();
 
     let mut attempt = retry_dispatch(&mut attempts).await;
     if restart == Some(false) {
+        let first = sample().unwrap().1;
         let echo = attempt.input.echo_id();
         let refused = Err(HarnessError::AuthorityChanged);
         attempt.reply.send(refused).unwrap();
         attempt = retry_dispatch(&mut attempts).await;
         assert_eq!(attempt.input.echo_id(), echo);
+        assert_ne!(sample().unwrap().1, first);
     }
     let pending = sample();
     assert!(pending.is_some());
@@ -9327,6 +9334,34 @@ async fn cutover_writer_acceptance_makes_the_replacement_wait_for_the_exact_end(
 }
 
 #[tokio::test]
+async fn mail_cancelled_caller_keeps_queued_mail() {
+    let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
+    let parent = Box::pin(rig.root_with("fake:dispatch_gate=1")).await;
+    let inner = rig.inner();
+    let report = commit_test_report(inner, parent, Box::pin(rig.root()).await).await;
+    rig.report(parent, report.child);
+    queue_peer_mail(&rig, parent, "queued mail");
+    let (writing, release) = inner.gates.report_acceptance_writing.arm(parent);
+    let ctx = RequestCtx::internal();
+    let input = TurnInput::text("cancel this input");
+    let send = Box::pin(rig.kernel.sessions.send_turn(&ctx, parent, input));
+    let (result, ()) = tokio::join!(tokio::time::timeout(WAIT, send), async {
+        mail_step("the writer starts", writing).await.unwrap();
+        assert!(!inner.state.lock().mail_input_committed(parent));
+        ctx.cancel.cancel();
+        release.send(()).unwrap();
+    });
+    assert!(attempts.try_recv().is_err());
+    assert!(result.unwrap().unwrap_err().not_sent);
+    let store = &inner.deps.store;
+    assert!(accepted_test_report(store, report).await.is_none());
+    assert_eq!(mail_queue(&rig, parent), ["queued mail"]);
+    let carrier = prepare_mail_carrier(&rig, parent);
+    assert!(carrier.claim.unwrap().mail_claim().is_some());
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
 async fn mail_writer_commits_while_broker_state_is_locked() {
     let committed = mail_commit_under_lock().await;
     assert!(committed, "mail writer waited for broker state");
@@ -9348,6 +9383,7 @@ async fn mail_commit_under_lock() -> bool {
         let (writing, accept) = inner.gates.report_acceptance_writing.arm(parent);
         let (accepted, resume) = inner.gates.report_acceptance_committed.arm(parent);
         let path = rig.kernel.deps.paths.db.clone();
+        let state = &rig.inner().state;
         let check = async move {
             writing.await.unwrap();
             let committed = tokio::task::spawn_blocking(move || {
@@ -9371,6 +9407,7 @@ async fn mail_commit_under_lock() -> bool {
             .await
             .unwrap();
             accepted.await.unwrap();
+            assert!(state.lock().mail_input_committed(parent));
             resume.send(()).unwrap();
             committed
         };

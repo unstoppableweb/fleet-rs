@@ -2265,6 +2265,14 @@ mod tests {
     use super::*;
 
     impl State {
+        pub(in crate::broker) fn mail_input_committed(&self, session: SessionId) -> bool {
+            match self.mail_claims[&session].phase {
+                MailPhase::Held => false,
+                MailPhase::InputCommitted => true,
+                _ => panic!("expected a held or committed mail claim"),
+            }
+        }
+
         pub(in crate::broker) fn mail_submission(
             &self,
             session: SessionId,
