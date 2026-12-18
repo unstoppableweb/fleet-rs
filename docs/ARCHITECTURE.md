@@ -11369,6 +11369,13 @@ The host verifies it at both handshake stages and checks it on each request.
 Expiry closes the session. Removal closes every session attributed to the root.
 Desktop and mobile controllers are refused.
 
+The signed v2 delegation binds `firstPartyClient` to the session. After hello,
+Slack, Telegram, Discord and webhook receive a `rejected` reply to `chat:command`
+with the command ID, revision zero and the client's fixed unavailable reason.
+All other calls, including `pair.revoke`, and all calls from webhook-workflow,
+linear and bot-triggers get `remote_channel_unavailable`. First-party sessions
+cannot read hosted data, activate the mirror or receive stale pushes.
+
 **Public methods and state.** `get_remote_control` is a read.
 It returns `enabled`, `name`, `state`, `devices`, `sessions` and `pairing`.
 Pairing contains `pending` and an optional `link_expires_at`.

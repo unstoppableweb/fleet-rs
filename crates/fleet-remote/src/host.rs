@@ -13,7 +13,7 @@ use fleet_core::remote::{
 use fleet_relay::{
     DeviceInfo, DeviceKind, Platform,
     codec::Value,
-    delegation::{self, HOSTED_DELEGATION_MAX_MS},
+    delegation::{self, FirstPartyClient, HOSTED_DELEGATION_MAX_MS},
     handshake::{AuthRequest, Authorizer, DelegatedGrant, DelegationClaim, Grant, Purpose},
     manager::{self, IncomingSession, ManagerOptions},
     relay::{self, RelayError, RelayOptions, RelayStatus, RelayToken, TokenSource},
@@ -145,6 +145,7 @@ impl<E: HostEnv> EnvAuthorizer<E> {
                     root_device: fleet_relay::DeviceId::parse(&root.device_id).ok()?,
                     root_key: claim.root_public_key,
                     expires_at_ms: claim.expires_at_ms,
+                    first_party_client: claim.first_party_client,
                 })
             }
             DelegationClaim::Absent => {
@@ -311,6 +312,7 @@ fn serve<E: HostEnv>(
         kind: grant.kind,
         peer,
         expires_at_ms,
+        first_party_client: grant.delegated.and_then(|grant| grant.first_party_client),
         transcript: incoming.transcript,
         public_key,
         sas: incoming.sas,
@@ -429,6 +431,7 @@ struct HostHandler<E> {
     peer: String,
     public_key: String,
     expires_at_ms: Option<u64>,
+    first_party_client: Option<FirstPartyClient>,
     transcript: [u8; 32],
     sas: String,
     lease: Option<Arc<dyn Lease>>,
@@ -491,6 +494,7 @@ impl<E: HostEnv> HostHandler<E> {
 
     fn push_eligible(&self) -> bool {
         self.purpose == Purpose::Control
+            && self.first_party_client.is_none()
             && self.compatible.load(Ordering::Relaxed) == 1
             && (self.kind == DeviceKind::Browser
                 || (self.kind == DeviceKind::Hosted && self.expires_at_ms.is_some()))
@@ -601,6 +605,9 @@ impl<E: HostEnv> HostHandler<E> {
                 "The remote protocol versions do not match.",
             ));
         }
+        if let Some(client) = self.first_party_client {
+            return first_party_reply(client, &method, &params);
+        }
         match method.as_str() {
             "ipc.invoke" => self.invoke(&params).await,
             "pair.revoke" if matches!(&params, Value::Object(entries) if entries.is_empty()) => {
@@ -648,6 +655,42 @@ fn refused() -> RemoteError {
 
 fn app_version() -> String {
     format!("fleet {}", env!("CARGO_PKG_VERSION"))
+}
+
+fn first_party_reply(
+    client: FirstPartyClient,
+    method: &str,
+    params: &Value,
+) -> Result<Reply, RemoteError> {
+    if method != "ipc.invoke"
+        || params.get("channel").and_then(Value::as_str) != Some("chat:command")
+    {
+        return Err(channel_unavailable());
+    }
+    let Some(Value::Array(args)) = params.get("args") else {
+        return Err(channel_unavailable());
+    };
+    let [request] = args.as_slice() else {
+        return Err(channel_unavailable());
+    };
+    let Some(command_id @ Value::String(_)) = request.get("commandId") else {
+        return Err(channel_unavailable());
+    };
+    let reason = match client {
+        FirstPartyClient::Slack => "This computer isn't listening for Slack mentions yet.",
+        FirstPartyClient::Telegram => "This computer isn't listening for Telegram messages yet.",
+        FirstPartyClient::Discord => "This computer isn't listening for Discord messages yet.",
+        FirstPartyClient::Webhook => "This computer isn't listening for webhook messages yet.",
+        FirstPartyClient::WebhookWorkflow
+        | FirstPartyClient::Linear
+        | FirstPartyClient::BotTriggers => return Err(channel_unavailable()),
+    };
+    Ok(Reply::Value(Value::object([
+        ("commandId", command_id.clone()),
+        ("revision", Value::Number(0.0)),
+        ("outcome", Value::from("rejected")),
+        ("reason", Value::from(reason)),
+    ])))
 }
 
 fn channel_unavailable() -> RemoteError {

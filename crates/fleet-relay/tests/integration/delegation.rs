@@ -5,7 +5,7 @@
 
 use fleet_relay::{
     Identity, PublicKey, b64,
-    delegation::{self, DelegationClaim},
+    delegation::{self, DelegationClaim, FirstPartyClient},
 };
 use serde_json::{Value, json};
 
@@ -20,7 +20,7 @@ fn canopy_signing_bytes_and_fixed_seed_signature() {
     let DelegationClaim::Valid(claim) = claim else {
         panic!("invalid vector")
     };
-    let bytes = delegation::signing_bytes(&claim.session_public_key, claim.expires_at_ms);
+    let bytes = delegation::signing_bytes(&claim.session_public_key, claim.expires_at_ms, None);
     // This literal comes from Canopy's remote-control-contract.test.ts.
     let mut expected = b"canopy-hosted-delegation-v1\0\0\0\x20".to_vec();
     expected.extend_from_slice(&[0; 32]);
@@ -56,6 +56,27 @@ fn canopy_signing_bytes_and_fixed_seed_signature() {
 }
 
 #[test]
+fn the_signed_v2_delegation_binds_the_client() {
+    let mut wire = vector()["delegation"].clone();
+    wire["firstPartyClient"] = json!("slack");
+    let DelegationClaim::Valid(mut claim) = serde_json::from_value(wire.clone()).unwrap() else {
+        panic!("expected a first-party claim")
+    };
+    assert_eq!(serde_json::to_value(claim).unwrap(), wire);
+    assert!(!delegation::verify_signature(&claim));
+    let mut bytes = b"canopy-hosted-delegation-v2\0\0\0\x20".to_vec();
+    bytes.extend_from_slice(&[0; 32]);
+    bytes.extend_from_slice(&[0, 0, 1, 0x8b, 0xcf, 0xe5, 0x68, 0]);
+    bytes.extend_from_slice(b"\0\0\0\x05slack");
+    let root = Identity::from_pkcs8(&Identity::generate_pkcs8().unwrap()).unwrap();
+    claim.root_public_key = *root.public_key();
+    claim.signature = root.sign(&bytes);
+    assert!(delegation::verify_signature(&claim));
+    claim.first_party_client = Some(FirstPartyClient::Discord);
+    assert!(!delegation::verify_signature(&claim));
+}
+
+#[test]
 fn rejects_every_malformed_present_claim() {
     let valid = vector()["delegation"].clone();
     let mut cases = vec![
@@ -81,7 +102,14 @@ fn rejects_every_malformed_present_claim() {
     }
     let mut extra = valid.clone();
     extra["extra"] = json!(true);
+    cases.push(extra.clone());
+    extra["firstPartyClient"] = json!("slack");
     cases.push(extra);
+    for client in [json!("unknown"), Value::Null, json!({"slack": null})] {
+        let mut malformed = valid.clone();
+        malformed["firstPartyClient"] = client;
+        cases.push(malformed);
+    }
     for (field, length) in [
         ("rootPublicKey", 32),
         ("sessionPublicKey", 32),
