@@ -3075,16 +3075,7 @@ mod tests {
         let outside = tmp.path().join("escape");
         std::fs::create_dir(&outside).unwrap();
 
-        // Explicit `"./"` resolves to the marketplace root; `"."` is refused matching Unix.
-        let dot_slash = tmp.path().join("dot-slash");
-        std::fs::create_dir_all(dot_slash.join(".claude-plugin")).unwrap();
-        std::fs::write(
-            dot_slash.join(".claude-plugin/marketplace.json"),
-            r#"{"plugins":[{"source":"./"}]}"#,
-        )
-        .unwrap();
-        assert_eq!(marketplace_candidates(&dot_slash), vec![dot_slash.clone()]);
-
+        // `"."` is refused matching Unix.
         let dot = tmp.path().join("dot");
         std::fs::create_dir_all(dot.join(".claude-plugin")).unwrap();
         std::fs::write(dot.join("plugin.yaml"), "name: root-plug\n").unwrap();

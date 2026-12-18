@@ -1373,6 +1373,8 @@ impl StagedPrivateFile {
             op.release()?;
             drop(pinned_target);
             retry_publish_rename(|attempt| {
+                #[cfg(test)]
+                notify_retry(attempt);
                 if attempt > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     verify_private_handle(dst, true, true)
@@ -4827,23 +4829,60 @@ mod tests {
         init.sync_all().unwrap();
         init.publish_into(&ph, target_name, true).unwrap();
 
-        // Persistent hold without FILE_SHARE_DELETE exhausts the retry bound and leaves target intact.
-        let held = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(wfs::FILE_SHARE_READ | wfs::FILE_SHARE_WRITE)
-            .open(&target_path)
-            .unwrap();
+        let open_no_del = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(wfs::FILE_SHARE_READ | wfs::FILE_SHARE_WRITE)
+                .open(&target_path)
+                .unwrap()
+        };
+        let held = std::rc::Rc::new(std::cell::RefCell::new(Some(open_no_del())));
+        let (held_h, seen) = (
+            std::rc::Rc::clone(&held),
+            std::rc::Rc::new(std::cell::Cell::new(0usize)),
+        );
+        let seen_h = std::rc::Rc::clone(&seen);
+        RETRY_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |n| {
+                seen_h.set(n + 1);
+                if n == 1 {
+                    let _ = held_h.borrow_mut().take();
+                }
+            }));
+        });
+        let mut s1 = StagedPrivateFile::create_temp_in(&ph).unwrap();
+        s1.write_all(b"updated").unwrap();
+        s1.sync_all().unwrap();
+        let pub_res = s1.publish_into(&ph, target_name, true);
+        RETRY_HOOK.with(|h| *h.borrow_mut() = None);
+        drop(held.borrow_mut().take());
+        pub_res.unwrap();
+        assert_eq!(seen.get(), 2);
+        assert_eq!(std::fs::read(&target_path).unwrap(), b"updated");
+
+        let held = open_no_del();
+        seen.set(0);
+        let seen_h = std::rc::Rc::clone(&seen);
+        RETRY_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(move |n| seen_h.set(n + 1))));
         let mut s2 = StagedPrivateFile::create_temp_in(&ph).unwrap();
         s2.write_all(b"never-published").unwrap();
         s2.sync_all().unwrap();
         let err = s2.publish_into(&ph, target_name, true).unwrap_err();
+        RETRY_HOOK.with(|h| *h.borrow_mut() = None);
         drop(held);
+        assert_eq!(seen.get(), 10);
         assert!(err.to_string().contains("publish rename"), "{err}");
         let raw = std::error::Error::source(&err)
             .and_then(|s| s.downcast_ref::<io::Error>())
             .and_then(io::Error::raw_os_error);
         assert!(matches!(raw, Some(5 | 32)), "{err} (raw={raw:?})");
-        assert_eq!(std::fs::read(&target_path).unwrap(), b"initial");
+        assert_eq!(std::fs::read(&target_path).unwrap(), b"updated");
+        assert!(
+            std::fs::read_dir(&pdir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|e| !e.file_name().to_string_lossy().starts_with(".fleet-stage-"))
+        );
     }
 
     #[test]

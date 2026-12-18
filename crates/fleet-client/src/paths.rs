@@ -258,8 +258,13 @@ impl Paths {
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<Option<Discovery>> {
-        let res = read_runtime_file_until(&self.discovery, deadline).await;
-        self.decode_discovery(res)
+        match read_runtime_file_until(&self.discovery, deadline).await {
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(ClientError::Timeout {
+                method: "connect",
+                after: std::time::Duration::ZERO,
+            }),
+            res => self.decode_discovery(res),
+        }
     }
 
     #[cfg(windows)]
@@ -267,8 +272,13 @@ impl Paths {
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<Option<Vec<u8>>> {
-        let res = read_runtime_file_until(&self.token, deadline).await;
-        self.decode_token(res)
+        match read_runtime_file_until(&self.token, deadline).await {
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(ClientError::Timeout {
+                method: "connect",
+                after: std::time::Duration::ZERO,
+            }),
+            res => self.decode_token(res),
+        }
     }
 }
 
@@ -279,18 +289,32 @@ async fn read_runtime_file_until(
 ) -> io::Result<Vec<u8>> {
     const ERROR_SHARING_VIOLATION: i32 = 32;
     let mut delay = std::time::Duration::from_millis(2);
+    let mut last_sharing: Option<io::Error> = None;
+    let expired = |last: &mut Option<io::Error>| {
+        last.take()
+            .unwrap_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
+    };
     loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(expired(&mut last_sharing));
+        }
         let owned = path.to_path_buf();
-        let res = tokio::task::spawn_blocking(move || std::fs::read(owned))
-            .await
-            .map_err(io::Error::other)?;
+        let read = tokio::task::spawn_blocking(move || std::fs::read(owned));
+        let res = match tokio::time::timeout_at(deadline, read).await {
+            Ok(joined) => joined.map_err(io::Error::other)?,
+            Err(_) => return Err(expired(&mut last_sharing)),
+        };
         match res {
             Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
                     return Err(e);
                 }
+                last_sharing = Some(e);
                 tokio::time::sleep(delay.min(remaining)).await;
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(expired(&mut last_sharing));
+                }
                 delay = (delay * 2).min(std::time::Duration::from_millis(25));
             }
             other => return other,

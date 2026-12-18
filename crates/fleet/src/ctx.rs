@@ -108,34 +108,51 @@ impl Ctx {
         options: &ConnectOptions,
         budget: std::time::Duration,
     ) -> Result<Option<Client>> {
+        let conn = fleet_client::Connector::new(self.paths.clone(), options.clone());
         let (dl, mut delay) = (
             tokio::time::Instant::now() + budget,
             std::time::Duration::from_millis(10),
         );
+        let timeout = || ClientError::Timeout {
+            method: "connect",
+            after: budget,
+        };
+        let mut last_retryable: Option<ClientError> = None;
         loop {
-            let remaining = dl.saturating_duration_since(tokio::time::Instant::now());
-            let mut attempt_opts = options.clone();
-            attempt_opts.handshake_timeout = attempt_opts.handshake_timeout.min(remaining);
-            match Client::connect_with(&self.paths, &attempt_opts).await {
-                Ok(client) => return Ok(Some(client)),
-                Err(ClientError::NotRunning(_)) => return Ok(None),
-                Err(error)
-                    if (error.is_outdated_discovery()
+            match tokio::time::timeout_at(dl, conn.connect_until(dl)).await {
+                Ok(Ok(client)) => return Ok(Some(client)),
+                Ok(Err(ClientError::NotRunning(_))) => return Ok(None),
+                Ok(Err(error))
+                    if error.is_outdated_discovery()
                         || matches!(
                             &error,
                             ClientError::Io { source, .. } if source.raw_os_error() == Some(32)
-                        ))
-                        && tokio::time::Instant::now() < dl =>
+                        ) =>
                 {
+                    if tokio::time::Instant::now() >= dl {
+                        return Err(error).context("could not connect to the fleet daemon");
+                    }
+                    last_retryable = Some(error);
                     let sleep_for =
                         delay.min(dl.saturating_duration_since(tokio::time::Instant::now()));
                     tokio::time::sleep(sleep_for).await;
                     if tokio::time::Instant::now() >= dl {
-                        return Err(error).context("could not connect to the fleet daemon");
+                        let err = last_retryable.take().unwrap_or_else(timeout);
+                        return Err(err).context("could not connect to the fleet daemon");
                     }
                     delay = (delay * 2).min(std::time::Duration::from_millis(100));
                 }
-                Err(error) => return Err(error).context("could not connect to the fleet daemon"),
+                Ok(Err(ClientError::Timeout { .. })) if tokio::time::Instant::now() >= dl => {
+                    let err = last_retryable.take().unwrap_or_else(timeout);
+                    return Err(err).context("could not connect to the fleet daemon");
+                }
+                Ok(Err(error)) => {
+                    return Err(error).context("could not connect to the fleet daemon");
+                }
+                Err(_) => {
+                    let err = last_retryable.take().unwrap_or_else(timeout);
+                    return Err(err).context("could not connect to the fleet daemon");
+                }
             }
         }
     }

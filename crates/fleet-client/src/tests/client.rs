@@ -2577,3 +2577,48 @@ async fn windows_connect_until_bounds_handshake_by_deadline() {
         started.elapsed()
     );
 }
+
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn windows_expired_deadline_stops_before_discovery_and_pipe_open() {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use tokio::net::windows::named_pipe::ServerOptions;
+    let home = tempfile::tempdir().unwrap();
+    let paths = crate::Paths::new(home.path());
+    std::fs::create_dir_all(&paths.run_dir).unwrap();
+    let pid = std::process::id();
+    let pipe = format!(r"\\.\pipe\fleetd-{:016x}", pid ^ 0x5a5a);
+    let _srv = ServerOptions::new().create(&pipe).unwrap();
+    let disc = serde_json::json!({
+        "pid": pid, "started_at": fleet_core::Timestamp(0),
+        "version": "0.1.0", "protocol": fleet_protocol::ProtocolRange::CURRENT, "socket": pipe
+    });
+    std::fs::write(&paths.discovery, disc.to_string()).unwrap();
+    std::fs::write(&paths.token, b"tok\n").unwrap();
+    let now = tokio::time::Instant::now();
+    let conn = crate::Connector::new(paths.clone(), ConnectOptions::default());
+    let is_to = |e| {
+        matches!(
+            e,
+            ClientError::Timeout {
+                method: "connect",
+                ..
+            }
+        )
+    };
+    assert!(is_to(paths.read_discovery_until(now).await.unwrap_err()));
+    let pipe_err = crate::client::connect_named_pipe(pipe.as_ref(), now, Some(pid)).await;
+    assert!(is_to(pipe_err.unwrap_err()) && is_to(conn.connect_until(now).await.unwrap_err()));
+    let mut open = OpenOptions::new();
+    let held = open.read(true).share_mode(0).open(&paths.discovery);
+    let held = held.unwrap();
+    let err = conn.connect_until(now + Duration::from_millis(2)).await;
+    drop(held);
+    let err = err.unwrap_err();
+    assert!(
+        matches!(err, ClientError::Io { ref source, .. } if source.raw_os_error() == Some(32))
+            && now.elapsed() == Duration::from_millis(2),
+        "{err:?}"
+    );
+}

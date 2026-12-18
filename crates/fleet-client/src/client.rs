@@ -150,8 +150,9 @@ impl Connector {
         }
     }
 
+    /// Connects using one absolute deadline across discovery, pipe open, and handshake.
     #[cfg(windows)]
-    pub(crate) async fn connect_until(&self, deadline: tokio::time::Instant) -> Result<Client> {
+    pub async fn connect_until(&self, deadline: tokio::time::Instant) -> Result<Client> {
         let paths = &self.inner.paths;
         let Some(discovery) = paths.read_discovery_until(deadline).await? else {
             return Err(ClientError::NotRunning(paths.socket.clone()));
@@ -162,11 +163,17 @@ impl Connector {
             ));
         }
         let token = self.resolve_token(paths.read_token_until(deadline).await)?;
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let (stream, server_pid, server_handle) =
-            connect_named_pipe(&discovery.socket, remaining, Some(discovery.pid)).await?;
+            connect_named_pipe(&discovery.socket, deadline, Some(discovery.pid)).await?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(ClientError::Timeout {
+                method: "handshake",
+                after: Duration::ZERO,
+            });
+        }
         let mut hs_opts = self.inner.options.clone();
-        hs_opts.handshake_timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
+        hs_opts.handshake_timeout = hs_opts.handshake_timeout.min(remaining);
         Client::start(
             stream,
             token.as_deref(),
@@ -239,9 +246,9 @@ type PipeConn = (
 
 /// Connects to a local Windows named pipe with identification `QoS` and server SID/PID verification.
 #[cfg(windows)]
-async fn connect_named_pipe(
+pub(crate) async fn connect_named_pipe(
     path: &std::path::Path,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
     expected: Option<u32>,
 ) -> Result<PipeConn> {
     use std::io::ErrorKind as K;
@@ -255,13 +262,16 @@ async fn connect_named_pipe(
         ));
     }
     validate_local_pipe_path(path).map_err(|e| ClientError::io("connect local named pipe", e))?;
-    let (dl, mut delay) = (
-        tokio::time::Instant::now() + timeout,
-        Duration::from_millis(5),
-    );
+    let mut delay = Duration::from_millis(5);
     let mut opts = tokio::net::windows::named_pipe::ClientOptions::new();
     opts.security_qos_flags(0x0011_0000); // SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION
     loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ClientError::Timeout {
+                method: "connect",
+                after: Duration::ZERO,
+            });
+        }
         match opts.open(path) {
             Ok(cli) => {
                 let r = fleet_core::win_ipc_acl::verify_pipe_server_same_user(
@@ -278,10 +288,13 @@ async fn connect_named_pipe(
                 return Ok((cli, pid, h));
             }
             Err(e) if e.raw_os_error() == Some(231) => {
-                if tokio::time::Instant::now() >= dl {
+                if tokio::time::Instant::now() >= deadline {
                     return Err(io_err("connect", e));
                 }
-                tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(dl)).await;
+                tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(deadline)).await;
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(io_err("connect", e));
+                }
                 delay = (delay * 2).min(Duration::from_millis(25));
             }
             Err(e) if e.kind() == K::NotFound => return Err(ClientError::NotRunning(path.into())),

@@ -95,7 +95,11 @@ impl FileVault {
         {
             let abs = std::path::absolute(&this.dir).map_err(|_| unavailable())?;
             if let Err(err) = crate::win_fs::create_private_dir_no_tighten(&abs) {
-                let note = if err.kind() == std::io::ErrorKind::PermissionDenied {
+                let note = if err.kind() == std::io::ErrorKind::PermissionDenied
+                    && err.to_string().contains("reparse")
+                {
+                    "vault directory or ancestor is a reparse point; use a real local directory without deleting vault files"
+                } else if err.kind() == std::io::ErrorKind::PermissionDenied {
                     "vault directory ACL or ownership check failed; fix directory permissions or move an empty directory aside without deleting vault files"
                 } else {
                     "failed to open vault directory"
@@ -1012,22 +1016,60 @@ mod tests {
     #[test]
     fn windows_open_warning_keeps_vault_files() {
         let root = tempfile::tempdir().unwrap();
-        let logs = crate::secrets::log_capture::logs();
         let bad = root.path().join("bad");
         std::fs::create_dir(&bad).unwrap();
         grant_everyone_for_test(&bad, true).unwrap();
-        for (path, want) in [
+        let (real, junc) = (root.path().join("real"), root.path().join("junc"));
+        std::fs::create_dir(&real).unwrap();
+        let st = std::os::windows::process::CommandExt::creation_flags(
+            std::process::Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junc)
+                .arg(&real)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+            0x0800_0000,
+        )
+        .status()
+        .unwrap();
+        assert!(st.success());
+        for (path, want, forbid) in [
             (
                 root.path().join("absent/secrets"),
                 "failed to open vault directory",
+                "remove",
             ),
-            (bad, "without deleting vault files"),
+            (bad, "without deleting vault files", "remove"),
+            (junc.clone(), "reparse point", "ACL or ownership"),
         ] {
-            let start = logs.text().len();
-            assert_eq!(FileVault::open(path).unwrap_err(), unavailable());
-            let msg = &logs.text()[start..];
-            assert!(!msg.contains("remove") && msg.contains(want), "{msg}");
+            let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            let w = std::sync::Arc::clone(&buf);
+            let sub = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(move || {
+                    struct W(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+                    impl std::io::Write for W {
+                        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                            self.0.lock().unwrap().extend_from_slice(b);
+                            Ok(b.len())
+                        }
+                        fn flush(&mut self) -> std::io::Result<()> {
+                            Ok(())
+                        }
+                    }
+                    W(std::sync::Arc::clone(&w))
+                })
+                .finish();
+            let res = tracing::subscriber::with_default(sub, || FileVault::open(path));
+            assert_eq!(res.unwrap_err(), unavailable());
+            let msg = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+            assert!(
+                msg.contains("open_vault_dir") && msg.contains(want) && !msg.contains(forbid),
+                "{msg}"
+            );
         }
+        std::fs::remove_dir(&junc).unwrap();
     }
 
     #[cfg(unix)]
