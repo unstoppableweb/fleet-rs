@@ -1196,7 +1196,9 @@ where
             ));
         }
         Err(error @ ClientError::Rejected(GoodbyeReason::Unauthorized))
-            if token.is_some() && options.remote.is_none() =>
+            if token.is_some()
+                && options.remote.is_none()
+                && options.client.kind != fleet_protocol::ClientKind::Remote =>
         {
             *token_auth_rejected = true;
             return Err(error);

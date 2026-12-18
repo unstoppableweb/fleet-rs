@@ -871,6 +871,16 @@ async fn connect_or_spawn_does_not_retry_pre_challenge_unauthorized() {
 async fn resumable_unauthorized_limits_terminal_and_rotation() {
     use fleet_core::session_credential::SessionCredential;
     use fleet_protocol::GoodbyeReason::Unauthorized;
+    let open_lock = |p: &std::path::Path, c| {
+        #[cfg(windows)]
+        {
+            fleet_core::win_ipc_acl::open_private_file(p, c)
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::OpenOptions::new().create(c).write(true).open(p)
+        }
+    };
     let tok = format!("{}\n", String::from_utf8_lossy(TOKEN));
     let zero = |spawn| ResumeOptions {
         initial_backoff: Duration::ZERO,
@@ -901,6 +911,7 @@ async fn resumable_unauthorized_limits_terminal_and_rotation() {
         } else {
             d.connector()
         };
+        let has_spawn = spawn.is_some();
         let (sub, first) = tokio::join!(
             ResumableSubscription::connect(&conn, SubscriptionFilter::default(), None, zero(spawn)),
             async {
@@ -910,6 +921,12 @@ async fn resumable_unauthorized_limits_terminal_and_rotation() {
             }
         );
         let mut sub = sub.unwrap();
+        let dlock = has_spawn.then(|| {
+            std::fs::remove_file(&d.paths.discovery).unwrap();
+            let lock = open_lock(&d.paths.run_dir.join("fleetd.lock"), true).unwrap();
+            lock.try_lock().unwrap();
+            lock
+        });
         if sess {
             std::fs::remove_file(&d.paths.token).unwrap();
         } else {
@@ -918,6 +935,21 @@ async fn resumable_unauthorized_limits_terminal_and_rotation() {
         let (n, sd) = (Arc::new(AtomicUsize::new(0)), Arc::clone(&d));
         let sn = Arc::clone(&n);
         let srv = tokio::spawn(async move {
+            if has_spawn {
+                let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+                while !matches!(
+                    open_lock(&sd.paths.spawn_lock, false).map(|f| f.try_lock()),
+                    Ok(Err(std::fs::TryLockError::WouldBlock))
+                ) {
+                    assert!(tokio::time::Instant::now() < dl, "spawn.lock missed");
+                    tokio::task::yield_now().await;
+                }
+                #[cfg(windows)]
+                let sock = sd.pipe.0.clone();
+                #[cfg(not(windows))]
+                let sock = sd.paths.socket.clone();
+                write_discovery_atomic(&sd.paths.discovery, std::process::id(), sock);
+            }
             for _ in 0..4 {
                 let s = sd.accept_stream().await;
                 sn.fetch_add(1, Ordering::SeqCst);
@@ -944,8 +976,14 @@ async fn resumable_unauthorized_limits_terminal_and_rotation() {
         );
         assert_eq!(n.load(Ordering::SeqCst), want);
         std::fs::write(&d.paths.token, &tok).unwrap();
-        assert!(sub.next().await.is_none());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), sub.next())
+                .await
+                .expect("terminal subscription must return immediately")
+                .is_none()
+        );
         assert_eq!(n.load(Ordering::SeqCst), want);
+        drop(dlock);
         srv.abort();
     }
     let d = FakeDaemon::start();
@@ -978,4 +1016,82 @@ async fn resumable_unauthorized_limits_terminal_and_rotation() {
         live = nl;
     }
     assert_eq!(sub.reconnects(), 2);
+}
+
+#[tokio::test]
+async fn resumable_backoff_cancellation_keeps_unauthorized_budget() {
+    use fleet_protocol::{ClientKind, GoodbyeReason::Unauthorized};
+
+    // ClientKind::Remote with no remote proof does not mark token_auth_rejected.
+    let rd = FakeDaemon::start();
+    std::fs::write(&rd.paths.token, "bad\n").unwrap();
+    let rconn = Connector::new(
+        rd.paths.clone(),
+        ConnectOptions {
+            session_credential: None,
+            session_homes: Vec::new(),
+            session_homes_unknown: false,
+            ..ConnectOptions::new(ClientKind::Remote, "remote-test")
+        },
+    );
+    let mut rejected = false;
+    let (res, acc) = tokio::join!(rconn.connect_detailed(&mut rejected), async {
+        Fake::accept(rd.accept_stream().await, &Script::default()).await
+    });
+    assert!(acc.is_err() && matches!(res, Err(ClientError::Rejected(Unauthorized))) && !rejected);
+
+    // Dropping next() during backoff keeps the spent Unauthorized retry budget.
+    let d = Arc::new(FakeDaemon::start());
+    let opts = ResumeOptions {
+        initial_backoff: Duration::from_secs(10),
+        max_backoff: Duration::from_secs(10),
+        max_attempts: None,
+        spawn: None,
+    };
+    let conn = d.connector();
+    let (sub, first) = tokio::join!(
+        ResumableSubscription::connect(&conn, SubscriptionFilter::default(), None, opts),
+        async {
+            let mut f = d.accept().await;
+            f.accept_subscribe(1, 10).await;
+            f
+        }
+    );
+    let mut sub = sub.unwrap();
+    std::fs::write(&d.paths.token, "bad\n").unwrap();
+    let (n, sd, (tx, rx)) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::clone(&d),
+        tokio::sync::oneshot::channel(),
+    );
+    let sn = Arc::clone(&n);
+    let srv = tokio::spawn(async move {
+        let mut tx = Some(tx);
+        for _ in 0..4 {
+            let s = sd.accept_stream().await;
+            sn.fetch_add(1, Ordering::SeqCst);
+            let _ = Fake::accept(s, &Script::default()).await;
+            if let Some(tx) = tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    });
+    drop(first);
+    {
+        let next_fut = sub.next();
+        tokio::pin!(next_fut);
+        tokio::select! { _ = &mut next_fut => panic!("remains in backoff"), _ = rx => {} }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut next_fut)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(n.load(Ordering::SeqCst), 1);
+    let item = tokio::time::timeout(Duration::from_secs(2), sub.next())
+        .await
+        .expect("second next uses remaining budget");
+    assert!(item.is_none() && matches!(sub.error(), Some(ClientError::Rejected(Unauthorized))));
+    assert_eq!(n.load(Ordering::SeqCst), 2);
+    srv.abort();
 }

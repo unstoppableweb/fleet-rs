@@ -66,6 +66,7 @@ pub struct ResumableSubscription {
     owed: Option<SnapshotReason>,
     reconnects: u64,
     clients: u64,
+    unauthorized_retries: u8,
     error: Option<ClientError>,
 }
 
@@ -101,6 +102,7 @@ impl ResumableSubscription {
             owed: None,
             reconnects: 0,
             clients: 0,
+            unauthorized_retries: 0,
             error: None,
         }
     }
@@ -179,13 +181,9 @@ impl ResumableSubscription {
     async fn resubscribe(&mut self) -> bool {
         let mut backoff = self.options.initial_backoff;
         let mut attempts = 0u32;
-        let mut unauthorized_retries = 0u8;
         loop {
             let mut token_auth_rejected = false;
-            match self
-                .attempt(&mut unauthorized_retries, &mut token_auth_rejected)
-                .await
-            {
+            match self.attempt(&mut token_auth_rejected).await {
                 Ok((sub, same_client)) => {
                     if !same_client {
                         self.clients += 1;
@@ -194,6 +192,7 @@ impl ResumableSubscription {
                     self.cursor = Some(sub.last_cursor());
                     self.current = Some(sub);
                     self.reconnects += 1;
+                    self.unauthorized_retries = 0;
                     tracing::debug!(reconnects = self.reconnects, "subscription re-established");
                     return true;
                 }
@@ -204,13 +203,13 @@ impl ResumableSubscription {
                         matches!(error, ClientError::Rejected(GoodbyeReason::Unauthorized));
                     let unauth_stop = is_unauth
                         && (!token_auth_rejected
-                            || unauthorized_retries >= crate::spawn::MAX_UNAUTHORIZED_RETRIES);
+                            || self.unauthorized_retries >= crate::spawn::MAX_UNAUTHORIZED_RETRIES);
                     if is_fatal(&error) || unauth_stop || exhausted {
                         self.error = Some(error);
                         return false;
                     }
                     if is_unauth {
-                        unauthorized_retries += 1;
+                        self.unauthorized_retries += 1;
                     }
                     tracing::debug!(%error, attempts, ?backoff, "reconnect failed; will retry");
                     tokio::time::sleep(backoff).await;
@@ -222,11 +221,7 @@ impl ResumableSubscription {
 
     /// A new subscription, and whether it runs on the client it had (still
     /// connected) rather than a new one.
-    async fn attempt(
-        &self,
-        unauthorized_retries: &mut u8,
-        token_auth_rejected: &mut bool,
-    ) -> Result<(Subscription, bool)> {
+    async fn attempt(&mut self, token_auth_rejected: &mut bool) -> Result<(Subscription, bool)> {
         let (client, same_client) = match &self.client {
             Some(client) if client.is_connected() => (client.clone(), true),
             _ => match &self.options.spawn {
@@ -234,7 +229,7 @@ impl ResumableSubscription {
                     crate::spawn::connect_or_spawn_detailed(
                         &self.connector,
                         spawn,
-                        unauthorized_retries,
+                        &mut self.unauthorized_retries,
                         token_auth_rejected,
                     )
                     .await?,
