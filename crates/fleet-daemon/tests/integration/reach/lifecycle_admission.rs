@@ -394,6 +394,8 @@ async fn challenge(stream: UnixStream, kind: ClientKind) -> (Socket, Nonce) {
             version: "0".into(),
         },
         features: Vec::new(),
+        client_nonce: None,
+        session: None,
     }))
     .await
     .unwrap();

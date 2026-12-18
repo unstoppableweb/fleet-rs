@@ -282,6 +282,11 @@ async fn serve_daemon(
     io.send(ServerMessage::Challenge(fleet_protocol::Challenge {
         nonce,
         server_protocol: ProtocolRange::CURRENT,
+        daemon_pid: None,
+        instance_id: None,
+        server_proof: None,
+        session_server_proof: None,
+        remote_server_proof: None,
     }))
     .await
     .unwrap();

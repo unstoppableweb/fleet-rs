@@ -418,12 +418,19 @@ impl Client {
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let limit = options.handshake_timeout;
-        let (framed, welcome) = tokio::time::timeout(limit, handshake(io, token, options))
-            .await
-            .map_err(|_| ClientError::Timeout {
-                method: "handshake",
-                after: limit,
-            })??;
+        #[cfg(windows)]
+        let expected_pid = server.as_ref().map(|(pid, _)| *pid);
+        #[cfg(not(windows))]
+        let expected_pid = None;
+        let (framed, welcome) = tokio::time::timeout(
+            limit,
+            handshake(io, token, options, connector.as_ref(), expected_pid),
+        )
+        .await
+        .map_err(|_| ClientError::Timeout {
+            method: "handshake",
+            after: limit,
+        })??;
         #[cfg(windows)]
         if let Some((expected_pid, _)) = &server
             && welcome.daemon.pid != *expected_pid
@@ -1116,12 +1123,108 @@ impl Drop for Forget<'_> {
     }
 }
 
+pub(crate) struct ChallengeCheck<'a> {
+    pub(crate) strict: bool,
+    pub(crate) client_nonce: &'a fleet_protocol::Nonce,
+    pub(crate) challenge: &'a fleet_protocol::Challenge,
+    pub(crate) expected_pid: Option<u32>,
+    pub(crate) token: Option<&'a [u8]>,
+    pub(crate) session_credential: Option<&'a fleet_core::session_credential::SessionCredential>,
+    pub(crate) is_session_home: bool,
+    pub(crate) remote: Option<&'a fleet_protocol::RemoteSecret>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ChallengeCheckOutcome {
+    Ok,
+    TokenProofMismatch,
+    IdentityMismatch(String),
+}
+
+pub(crate) fn verify_challenge_proofs(check: &ChallengeCheck<'_>) -> ChallengeCheckOutcome {
+    let ch = check.challenge;
+    let mismatch = |msg: &str| ChallengeCheckOutcome::IdentityMismatch(msg.into());
+    if ch.daemon_pid == Some(0) {
+        return mismatch("challenge reported daemon pid 0");
+    }
+    if let Some(expected) = check.expected_pid
+        && ch.daemon_pid != Some(expected)
+    {
+        return ChallengeCheckOutcome::IdentityMismatch(format!(
+            "challenge daemon pid {:?} does not match expected pid {expected}",
+            ch.daemon_pid
+        ));
+    }
+    if check.strict {
+        if ch.daemon_pid.is_none() {
+            return mismatch("challenge missing daemon pid");
+        }
+        if ch.instance_id.is_none() {
+            return mismatch("challenge missing instance id");
+        }
+        if check.token.is_none() && check.session_credential.is_none() && check.remote.is_none() {
+            return mismatch("no credential available to verify challenge proof");
+        }
+    }
+    if let Some(remote) = check.remote
+        && (check.strict || ch.remote_server_proof.is_some())
+    {
+        let (Some(pid), Some(proof)) = (ch.daemon_pid, ch.remote_server_proof.as_ref()) else {
+            return mismatch("challenge missing remote server proof or daemon pid");
+        };
+        if !remote.verify_server_proof(check.client_nonce, &ch.nonce, pid, proof) {
+            return mismatch("invalid challenge remote server proof");
+        }
+    }
+    if let Some(cred) = check.session_credential
+        && ((check.strict && (check.token.is_none() || check.is_session_home))
+            || ch.session_server_proof.is_some())
+    {
+        let (Some(pid), Some(proof)) = (ch.daemon_pid, ch.session_server_proof.as_ref()) else {
+            return mismatch("challenge missing session server proof or daemon pid");
+        };
+        if !fleet_protocol::verify_server_session_proof(
+            cred.secret(),
+            check.client_nonce,
+            &ch.nonce,
+            pid,
+            proof,
+        ) {
+            return mismatch("invalid challenge session server proof");
+        }
+    }
+    if let Some(token) = check.token
+        && (check.strict || ch.server_proof.is_some())
+    {
+        let (Some(pid), Some(inst), Some(proof)) = (
+            ch.daemon_pid,
+            ch.instance_id.as_ref(),
+            ch.server_proof.as_ref(),
+        ) else {
+            return mismatch("challenge missing server proof, daemon pid, or instance id");
+        };
+        if !fleet_protocol::verify_server_token_proof(
+            token,
+            check.client_nonce,
+            &ch.nonce,
+            pid,
+            inst,
+            proof,
+        ) {
+            return ChallengeCheckOutcome::TokenProofMismatch;
+        }
+    }
+    ChallengeCheckOutcome::Ok
+}
+
 /// `Hello` -> `Challenge` -> `Auth` -> `Welcome`, with the 64 KiB pre-auth
 /// frame cap. Any decode failure before `Welcome` is fatal.
 async fn handshake<T>(
     io: T,
     token: Option<&[u8]>,
     options: &ConnectOptions,
+    connector: Option<&Connector>,
+    expected_pid: Option<u32>,
 ) -> Result<(Framed<T, ClientCodec>, Welcome)>
 where
     T: AsyncRead + AsyncWrite + Unpin,
@@ -1131,12 +1234,15 @@ where
     if options.remote.is_some() {
         client.kind = fleet_protocol::ClientKind::Remote;
     }
+    let client_nonce = fleet_protocol::Nonce::random();
     framed
         .send(ClientMessage::Hello(Hello {
             protocol: ProtocolRange::CURRENT,
             codec: options.codec,
             client,
             features: options.features.clone(),
+            client_nonce: Some(client_nonce),
+            session: options.session_credential.as_ref().map(|c| *c.session()),
         }))
         .await?;
 
@@ -1152,6 +1258,40 @@ where
             client: ProtocolRange::CURRENT,
             daemon: challenge.server_protocol,
         });
+    }
+
+    let check = ChallengeCheck {
+        strict: cfg!(windows),
+        client_nonce: &client_nonce,
+        challenge: &challenge,
+        expected_pid,
+        token,
+        session_credential: options.session_credential.as_ref(),
+        is_session_home: connector.is_some_and(Connector::is_session_home),
+        remote: options.remote.as_ref().map(|r| r.secret.as_ref()),
+    };
+    match verify_challenge_proofs(&check) {
+        ChallengeCheckOutcome::Ok => {}
+        ChallengeCheckOutcome::IdentityMismatch(detail) => {
+            return Err(ClientError::ServerIdentity(detail));
+        }
+        ChallengeCheckOutcome::TokenProofMismatch => {
+            if let (Some(old_token), Some(conn)) = (token, connector) {
+                #[cfg(windows)]
+                let reread = conn
+                    .paths()
+                    .read_token_until(tokio::time::Instant::now() + options.handshake_timeout)
+                    .await;
+                #[cfg(not(windows))]
+                let reread = conn.paths().read_token();
+                if matches!(reread, Ok(Some(ref current)) if current.as_slice() != old_token) {
+                    return Err(ClientError::Rejected(GoodbyeReason::Unauthorized));
+                }
+            }
+            return Err(ClientError::ServerIdentity(
+                "invalid challenge server proof".into(),
+            ));
+        }
     }
 
     let session = options
@@ -1191,6 +1331,14 @@ where
                 max: welcome.protocol,
             },
         });
+    }
+    if let Some(challenge_pid) = challenge.daemon_pid
+        && welcome.daemon.pid != challenge_pid
+    {
+        return Err(ClientError::ServerIdentity(format!(
+            "welcome daemon pid {} does not match challenge pid {challenge_pid}",
+            welcome.daemon.pid
+        )));
     }
     Ok((framed, welcome))
 }

@@ -275,7 +275,11 @@ async fn json_codec_can_be_selected() {
 #[tokio::test]
 async fn wrong_token_is_rejected_as_unauthorized() {
     let (a, b) = tokio::io::duplex(64 * 1024);
-    let script = Script::default();
+    let script = Script {
+        token: b"not-the-token".to_vec(),
+        reject_auth: true,
+        ..Script::default()
+    };
     let server = tokio::spawn(async move { Fake::accept(b, &script).await.err() });
     let error = Client::handshake_over(a, b"not-the-token", &ConnectOptions::default())
         .await
@@ -2506,4 +2510,238 @@ async fn pins_and_pinned_listings_require_the_pins_feature() {
     )
     .await;
     call.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn challenge_proof_failure_returns_server_identity_without_sending_auth() {
+    use fleet_core::session_credential::SessionCredential;
+    use fleet_protocol::{
+        Challenge, ClientMessage, Codec, Nonce, Proof, ProtocolRange, ServerCodec,
+    };
+    use futures::{SinkExt as _, StreamExt as _};
+    use tokio_util::codec::Framed;
+
+    let cred = SessionCredential::new(
+        SessionId::new(),
+        [0x5a; fleet_core::session_credential::SESSION_SECRET_LEN],
+    );
+    let remote = std::sync::Arc::new(fleet_protocol::RemoteSecret::generate());
+    let inst = Nonce([0x77; 32]);
+    let pid = 4242_u32;
+
+    for case in ["missing_token", "bad_token", "bad_session", "bad_remote"] {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let mut opts = ConnectOptions::default();
+        if case == "bad_session" {
+            opts.session_credential = Some(cred.clone());
+        } else if case == "bad_remote" {
+            opts = opts.remote(std::sync::Arc::clone(&remote), None);
+        }
+        let sid = *cred.session();
+        let server = tokio::spawn(async move {
+            let mut io = Framed::new(b, ServerCodec::pre_auth(Codec::MessagePack));
+            let Some(Ok(Ok(ClientMessage::Hello(hello)))) = io.next().await else {
+                panic!("expected Hello ({case})");
+            };
+            io.codec_mut().set_codec(hello.codec);
+            let cn = hello.client_nonce.expect("client sends client_nonce");
+            if case == "bad_session" {
+                assert_eq!(hello.session, Some(sid));
+            }
+            let nonce = Nonce::random();
+            let ok_tok = fleet_protocol::server_token_proof(TOKEN, &cn, &nonce, pid, &inst);
+            let empty = Challenge {
+                nonce,
+                server_protocol: ProtocolRange::CURRENT,
+                daemon_pid: None,
+                instance_id: None,
+                server_proof: None,
+                session_server_proof: None,
+                remote_server_proof: None,
+            };
+            let base = Challenge {
+                daemon_pid: Some(pid),
+                instance_id: Some(inst),
+                server_proof: Some(ok_tok),
+                ..empty.clone()
+            };
+            let ch = match case {
+                "missing_token" => empty,
+                "bad_token" => Challenge {
+                    server_proof: Some(Proof([0xff; 32])),
+                    ..base
+                },
+                "bad_session" => Challenge {
+                    session_server_proof: Some(Proof([0xee; 32])),
+                    ..base
+                },
+                _ => Challenge {
+                    remote_server_proof: Some(Proof([0xdd; 32])),
+                    ..base
+                },
+            };
+            io.send(ServerMessage::Challenge(ch)).await.unwrap();
+            io.next().await
+        });
+
+        let err = Client::handshake_over(a, TOKEN, &opts)
+            .await
+            .expect_err(case);
+        if cfg!(windows) || case != "missing_token" {
+            assert!(
+                matches!(err, ClientError::ServerIdentity(_)),
+                "{case}: {err:?}"
+            );
+            assert!(
+                server.await.unwrap().is_none(),
+                "{case}: server must observe EOF and zero Auth"
+            );
+        } else {
+            let _ = server.await.unwrap();
+        }
+    }
+}
+
+#[test]
+fn verify_challenge_proofs_enforces_strict_and_rollout_modes() {
+    use crate::client::{ChallengeCheck, ChallengeCheckOutcome, verify_challenge_proofs};
+    use fleet_core::session_credential::SessionCredential;
+    use fleet_protocol::{Challenge, Nonce, Proof, ProtocolRange, RemoteSecret};
+
+    let (cn, sn, inst, pid) = (
+        Nonce([0x11; 32]),
+        Nonce([0x22; 32]),
+        Nonce([0x33; 32]),
+        4242,
+    );
+    let cred = SessionCredential::new(
+        SessionId::new(),
+        [0x44; fleet_core::session_credential::SESSION_SECRET_LEN],
+    );
+    let remote = RemoteSecret::generate();
+    let empty = Challenge {
+        nonce: sn,
+        server_protocol: ProtocolRange::CURRENT,
+        daemon_pid: None,
+        instance_id: None,
+        server_proof: None,
+        session_server_proof: None,
+        remote_server_proof: None,
+    };
+    let full = Challenge {
+        daemon_pid: Some(pid),
+        instance_id: Some(inst),
+        server_proof: Some(fleet_protocol::server_token_proof(
+            TOKEN, &cn, &sn, pid, &inst,
+        )),
+        session_server_proof: Some(fleet_protocol::server_session_proof(
+            cred.secret(),
+            &cn,
+            &sn,
+            pid,
+        )),
+        remote_server_proof: Some(remote.server_proof(&cn, &sn, pid)),
+        ..empty.clone()
+    };
+    let base = ChallengeCheck {
+        strict: true,
+        client_nonce: &cn,
+        challenge: &empty,
+        expected_pid: Some(pid),
+        token: Some(TOKEN),
+        session_credential: None,
+        is_session_home: false,
+        remote: None,
+    };
+    assert!(matches!(
+        verify_challenge_proofs(&base),
+        ChallengeCheckOutcome::IdentityMismatch(_)
+    ));
+    assert_eq!(
+        verify_challenge_proofs(&ChallengeCheck {
+            challenge: &full,
+            session_credential: Some(&cred),
+            is_session_home: true,
+            remote: Some(&remote),
+            ..base
+        }),
+        ChallengeCheckOutcome::Ok
+    );
+    assert_eq!(
+        verify_challenge_proofs(&ChallengeCheck {
+            challenge: &Challenge {
+                server_proof: Some(Proof([0xaa; 32])),
+                ..full.clone()
+            },
+            ..base
+        }),
+        ChallengeCheckOutcome::TokenProofMismatch
+    );
+    let no_sess = Challenge {
+        session_server_proof: None,
+        ..full.clone()
+    };
+    assert!(matches!(
+        verify_challenge_proofs(&ChallengeCheck {
+            challenge: &no_sess,
+            session_credential: Some(&cred),
+            is_session_home: true,
+            ..base
+        }),
+        ChallengeCheckOutcome::IdentityMismatch(_)
+    ));
+    assert!(matches!(
+        verify_challenge_proofs(&ChallengeCheck {
+            challenge: &no_sess,
+            token: None,
+            session_credential: Some(&cred),
+            ..base
+        }),
+        ChallengeCheckOutcome::IdentityMismatch(_)
+    ));
+    assert_eq!(
+        verify_challenge_proofs(&ChallengeCheck {
+            challenge: &no_sess,
+            session_credential: Some(&cred),
+            is_session_home: false,
+            ..base
+        }),
+        ChallengeCheckOutcome::Ok
+    );
+    let rollout = ChallengeCheck {
+        strict: false,
+        expected_pid: None,
+        ..base
+    };
+    assert_eq!(verify_challenge_proofs(&rollout), ChallengeCheckOutcome::Ok);
+    assert_eq!(
+        verify_challenge_proofs(&ChallengeCheck {
+            challenge: &no_sess,
+            token: None,
+            session_credential: Some(&cred),
+            ..rollout
+        }),
+        ChallengeCheckOutcome::Ok
+    );
+    assert_eq!(
+        verify_challenge_proofs(&ChallengeCheck {
+            challenge: &Challenge {
+                server_proof: Some(Proof([0xbb; 32])),
+                ..full.clone()
+            },
+            ..rollout
+        }),
+        ChallengeCheckOutcome::TokenProofMismatch
+    );
+    assert!(matches!(
+        verify_challenge_proofs(&ChallengeCheck {
+            challenge: &Challenge {
+                session_server_proof: Some(Proof([0xcc; 32])),
+                ..full
+            },
+            session_credential: Some(&cred),
+            ..rollout
+        }),
+        ChallengeCheckOutcome::IdentityMismatch(_)
+    ));
 }

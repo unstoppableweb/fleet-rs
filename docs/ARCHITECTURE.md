@@ -3074,10 +3074,13 @@ that harness is gone or at its usage limit and costs no model call.
     and no wall-clock reliance — establishes `Outside`, while `ParentGone`
     under any current or prior shared console, `ERROR_ACCESS_DENIED` hops,
     reversed-clock or reused parents, incomplete walks, and indeterminate or
-    agent-started daemon sessions fail closed to `Uncertain`; Windows clients
-    verify the server's `TokenUser` SID, discovery PID, and
-    `Welcome.daemon.pid`, matching Unix same-UID parity while wire-protocol
-    mutual proof in `Welcome` remains a tracked follow-up),
+    agent-started daemon sessions fail closed to `Uncertain`; clients send a
+    random `Hello.client_nonce` and verify the daemon's domain-separated
+    `Challenge` server proofs (`server_proof`, `session_server_proof`,
+    `remote_server_proof`) before sending `Auth`, required on Windows alongside
+    server `TokenUser` SID, discovery PID, `Challenge.daemon_pid`, and
+    `Welcome.daemon.pid`, and verified whenever present on Unix while
+    pre-upgrade daemons omit the new fields),
     `server::peer::classify` decides:
     - **InProcess:** the daemon itself. Tests are the person; the external
       HTTP MCP bridge is `Unverified`.

@@ -670,6 +670,36 @@ impl Credentials {
         }
     }
 
+    /// Computes the server-side session proof when `session` is inherited or currently issued.
+    #[must_use]
+    pub fn prove_session(
+        &self,
+        session: SessionId,
+        client_nonce: &Nonce,
+        server_nonce: &Nonce,
+        daemon_pid: u32,
+    ) -> Option<fleet_protocol::Proof> {
+        if let Some(inherited) = &self.inherited
+            && *inherited.session() == session
+        {
+            return Some(fleet_protocol::server_session_proof(
+                inherited.secret(),
+                client_nonce,
+                server_nonce,
+                daemon_pid,
+            ));
+        }
+        let inner = self.inner.lock();
+        inner.issued.get(&session).map(|issued| {
+            fleet_protocol::server_session_proof(
+                &issued.secret,
+                client_nonce,
+                server_nonce,
+                daemon_pid,
+            )
+        })
+    }
+
     pub(crate) fn with_run_tool_authority<T>(
         &self,
         caller: &Caller,

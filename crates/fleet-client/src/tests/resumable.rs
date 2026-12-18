@@ -404,7 +404,14 @@ async fn connect_or_spawn_fails_immediately_on_unauthorized_and_marks_server_ide
                 s.connect().await.unwrap();
                 s
             };
-            Fake::accept(s, &Script::default()).await
+            let script = Script {
+                token: b"wrong-token".to_vec(),
+                reject_auth: true,
+                #[cfg(windows)]
+                daemon_pid: Some(std::process::id()),
+                ..Script::default()
+            };
+            Fake::accept(s, &script).await
         }
     );
     assert!(acc.is_err());
@@ -488,6 +495,7 @@ async fn connector_rejects_remote_unc_pipe_paths() {
     // Welcome PID mismatch fails with ServerIdentity.
     let bad = Script {
         daemon_pid: Some(real_pid.wrapping_add(8)),
+        challenge_pid: Some(real_pid),
         ..Script::default()
     };
     let (res, _fake) = tokio::join!(conn.connect(), daemon.accept_with(&bad));
@@ -577,6 +585,7 @@ async fn resumable_reconnect_stops_after_one_attempt_on_welcome_pid_mismatch() {
 
     let bad = Script {
         daemon_pid: Some(std::process::id().wrapping_add(8)),
+        challenge_pid: Some(std::process::id()),
         ..Script::default()
     };
     let reconnect_attempts = Arc::new(AtomicUsize::new(0));
@@ -656,7 +665,13 @@ async fn connect_or_spawn_wait_loop_fails_fast_on_persistent_unauthorized() {
             }
             counter.fetch_add(1, Ordering::SeqCst);
             let next = mk_pipe(&pipe_path, false);
-            let _ = Fake::accept(srv, &Script::default()).await;
+            let script = Script {
+                token: b"wrong-token".to_vec(),
+                reject_auth: true,
+                daemon_pid: Some(std::process::id()),
+                ..Script::default()
+            };
+            let _ = Fake::accept(srv, &script).await;
             srv = next;
         }
     });
@@ -782,4 +797,122 @@ async fn connector_omits_rejected_pipe_path_from_connection_diagnostic() {
         !rendered.chars().any(char::is_control),
         "control characters in diagnostic: {rendered:?}"
     );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn stale_token_rotation_retries_once_without_sending_auth_and_unchanged_fails_identity() {
+    use fleet_protocol::{
+        Challenge, ClientMessage, Codec, Nonce, ProtocolRange, ServerCodec, ServerMessage,
+    };
+    use futures::{SinkExt as _, StreamExt as _};
+    use tokio_util::codec::Framed;
+
+    let (daemon, pid, new_tok) = (
+        FakeDaemon::start_private(),
+        std::process::id(),
+        b"token-after-rotation",
+    );
+    let (mut sub, first) = start(&daemon, 10).await;
+
+    // Case 1: token rotates on disk before Challenge during reconnect; attempt 1
+    // sends zero Auth, returns Unauthorized, and reconnect succeeds on attempt 2.
+    let (pipe_path, tok_path) = (daemon.pipe.0.clone(), daemon.paths.token.clone());
+    let next1 = daemon.pipe.1.lock().await.take().unwrap();
+    let (auth1_tx, auth1_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        next1.connect().await.unwrap();
+        let next2 = mk_pipe(&pipe_path, false);
+        let mut io = Framed::new(next1, ServerCodec::pre_auth(Codec::MessagePack));
+        let Some(Ok(Ok(ClientMessage::Hello(hello)))) = io.next().await else {
+            panic!("expected Hello");
+        };
+        io.codec_mut().set_codec(hello.codec);
+        let cn = hello.client_nonce.expect("client sends client_nonce");
+        std::fs::write(&tok_path, "token-after-rotation\n").unwrap();
+        let (nonce, inst) = (Nonce::random(), Nonce::random());
+        io.send(ServerMessage::Challenge(Challenge {
+            nonce,
+            server_protocol: ProtocolRange::CURRENT,
+            daemon_pid: Some(pid),
+            instance_id: Some(inst),
+            server_proof: Some(fleet_protocol::server_token_proof(
+                new_tok, &cn, &nonce, pid, &inst,
+            )),
+            session_server_proof: None,
+            remote_server_proof: None,
+        }))
+        .await
+        .unwrap();
+        let _ = auth1_tx.send(io.next().await.is_some());
+        drop(io);
+
+        next2.connect().await.unwrap();
+        let script = Script {
+            token: new_tok.to_vec(),
+            daemon_pid: Some(pid),
+            ..Script::default()
+        };
+        let mut fake = Fake::accept(next2, &script).await.expect("retry handshake");
+        fake.accept_subscribe(2, 10).await;
+        fake.send(event(2, 11)).await;
+        fake
+    });
+
+    drop(first);
+    let item = tokio::time::timeout(Duration::from_secs(3), sub.next())
+        .await
+        .expect("rotated token retry timed out");
+    assert!(matches!(item, Some(SubscriptionItem::Event(e)) if e.cursor.seq == 11));
+    assert!(!auth1_rx.await.unwrap(), "attempt 1 must send zero Auth");
+    let _fake2 = server.await.unwrap();
+
+    // Case 2: unchanged token on disk fails ServerIdentity with zero Auth and zero retries.
+    let daemon2 = FakeDaemon::start_private();
+    let (mut sub2, first2) = start(&daemon2, 10).await;
+    let pipe_path2 = daemon2.pipe.0.clone();
+    let next2 = daemon2.pipe.1.lock().await.take().unwrap();
+    let attempts2 = Arc::new(AtomicUsize::new(0));
+    let attempts2_c = Arc::clone(&attempts2);
+    let (auth2_tx, auth2_rx) = tokio::sync::oneshot::channel();
+    let server2 = tokio::spawn(async move {
+        next2.connect().await.unwrap();
+        attempts2_c.fetch_add(1, Ordering::SeqCst);
+        let _spare = mk_pipe(&pipe_path2, false);
+        let mut io = Framed::new(next2, ServerCodec::pre_auth(Codec::MessagePack));
+        let Some(Ok(Ok(ClientMessage::Hello(hello)))) = io.next().await else {
+            panic!("expected Hello");
+        };
+        io.codec_mut().set_codec(hello.codec);
+        let cn = hello.client_nonce.expect("client sends client_nonce");
+        let (nonce, inst) = (Nonce::random(), Nonce::random());
+        io.send(ServerMessage::Challenge(Challenge {
+            nonce,
+            server_protocol: ProtocolRange::CURRENT,
+            daemon_pid: Some(pid),
+            instance_id: Some(inst),
+            server_proof: Some(fleet_protocol::server_token_proof(
+                b"other-token",
+                &cn,
+                &nonce,
+                pid,
+                &inst,
+            )),
+            session_server_proof: None,
+            remote_server_proof: None,
+        }))
+        .await
+        .unwrap();
+        let _ = auth2_tx.send(io.next().await.is_some());
+    });
+
+    drop(first2);
+    let item2 = tokio::time::timeout(Duration::from_secs(3), sub2.next())
+        .await
+        .expect("unchanged token must stop immediately");
+    server2.await.unwrap();
+    assert!(item2.is_none());
+    assert!(matches!(sub2.error(), Some(ClientError::ServerIdentity(_))));
+    assert!(!auth2_rx.await.unwrap(), "must send zero Auth");
+    assert_eq!(attempts2.load(Ordering::SeqCst), 1);
 }
