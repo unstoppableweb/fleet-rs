@@ -1210,6 +1210,7 @@ impl Env {
                     usage_stop: None,
                     riders: Vec::new(),
                     delivery: None,
+                    mail: None,
                     announce_failure: true,
                     confirm_startup_effort,
                     scheduled: false,
