@@ -224,7 +224,6 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), S
             || b.iter().any(|&c| matches!(c, 0 | b'/' | b'\\' | b':'))
             || fleet_core::win_fs::is_reserved_device_name(&leaf.to_string_lossy())
             || crate::win_fs::is_reserved_prefix(leaf)
-            || crate::win_fs::is_8dot3_short_alias(leaf)
     };
     if path.file_name().is_none_or(bad_leaf) {
         return Err(inv("invalid leaf file name"));
@@ -336,10 +335,6 @@ mod tests {
                 missing.join("CON"),
                 missing.join("ads:stream"),
                 missing.join(".fleet-stage-reserved"),
-                missing.join("FLEETS~1"),
-                missing.join("FLEETM~1"),
-                missing.join("FLEET-~1"),
-                missing.join("FL1A2B~1.TMP"),
                 PathBuf::from(format!(r"\\?\{}", path.display())),
                 PathBuf::from(format!(r"\\.\{}", path.display())),
                 PathBuf::from(r"\\?\C:\foo"),
@@ -430,7 +425,17 @@ mod tests {
         let lp = paths.run_dir.join(LOCK_FILE);
         tokio::task::spawn_blocking(move || {
             let f = fleet_core::win_ipc_acl::open_private_file(&lp, false).unwrap();
-            f.lock().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                match f.try_lock() {
+                    Ok(()) => break,
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        assert!(std::time::Instant::now() < deadline, "lock wait timed out");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(std::fs::TryLockError::Error(e)) => panic!("lock error: {e}"),
+                }
+            }
             assert!(!marker.exists());
         })
         .await
@@ -534,5 +539,22 @@ mod tests {
             }
         }
         fs::remove_file(&stage_path).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_atomic_allows_literal_tilde_and_rejects_leaf_alias() {
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let dir = base.path().join("run");
+        let _ = crate::win_fs::create_private_dir(&dir).unwrap();
+        let literal = dir.join("notes~1.txt");
+        write_atomic(&literal, b"ok", 0o600).unwrap();
+        assert_eq!(fs::read(&literal).unwrap(), b"ok");
+        assert_eq!(
+            crate::win_fs::check_existing_leaf("NOTES~1.TXT".as_ref(), "notes-long.txt".as_ref())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 }

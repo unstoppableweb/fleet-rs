@@ -258,27 +258,6 @@ mod tests {
         let lock_verb = InstanceLock::acquire(&Paths::new(&verb)).await.unwrap();
         assert_eq!(pipe, lock_verb.pipe_path());
         drop(lock_verb);
-        let rel_tmp = crate::test_tempdir::tempdir().unwrap();
-        let abs_home = std::path::absolute(rel_tmp.path()).unwrap();
-        let cwd = std::path::absolute(std::env::current_dir().unwrap()).unwrap();
-        let (mut cc, mut ac) = (
-            cwd.components().peekable(),
-            abs_home.components().peekable(),
-        );
-        if cc.peek() == ac.peek() {
-            while cc.peek().is_some() && cc.peek() == ac.peek() {
-                let _ = (cc.next(), ac.next());
-            }
-            let mut rel_home: PathBuf = cc.map(|_| "..").collect();
-            rel_home.extend(ac);
-            assert!(!rel_home.is_absolute());
-            let l_rel = InstanceLock::acquire(&Paths::new(&rel_home)).await.unwrap();
-            let rel_pipe = l_rel.pipe_path().to_path_buf();
-            drop(l_rel);
-            let l_abs = InstanceLock::acquire(&Paths::new(&abs_home)).await.unwrap();
-            assert_eq!(rel_pipe, l_abs.pipe_path());
-            drop(l_abs);
-        }
 
         // Strict pipe-name validation rejects malformed, uppercase, short, and traversal values.
         for bad in [
@@ -405,5 +384,40 @@ mod tests {
         assert_eq!((pid, &got, &resp), (std::process::id(), b"ping", b"pong"));
         let res = tokio::task::spawn_blocking(move || verify_peer_and_job(pid, None)).await;
         assert!(!res.unwrap().unwrap().0);
+    }
+
+    #[tokio::test]
+    async fn relative_home_matches_absolute_pipe_name() {
+        use std::os::windows::process::CommandExt as _;
+        const CHILD_ENV: &str = "FLEET_TEST_REL_HOME_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let rel_home = PathBuf::from("rel-home");
+            assert!(!rel_home.is_absolute());
+            let abs_home = std::path::absolute(&rel_home).unwrap();
+            let l_rel = InstanceLock::acquire(&Paths::new(&rel_home)).await.unwrap();
+            let rel_pipe = l_rel.pipe_path().to_path_buf();
+            drop(l_rel);
+            let l_abs = InstanceLock::acquire(&Paths::new(&abs_home)).await.unwrap();
+            assert_eq!(rel_pipe, l_abs.pipe_path());
+            return;
+        }
+        let work = crate::test_tempdir::tempdir().unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "server::win_pipe::tests::relative_home_matches_absolute_pipe_name",
+                "--exact",
+                "--nocapture",
+            ])
+            .current_dir(work.path())
+            .env(CHILD_ENV, "1")
+            .creation_flags(0x0800_0000)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "child failed: {}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

@@ -548,8 +548,10 @@ impl DaclRollbackGuard<'_> {
 
 impl Drop for DaclRollbackGuard<'_> {
     fn drop(&mut self) {
-        if self.2 {
-            let _ = apply_protected_dacl(self.0.as_handle(), self.1);
+        if self.2
+            && let Err(err) = apply_protected_dacl(self.0.as_handle(), self.1)
+        {
+            tracing::error!(error = %err, "failed to restore directory DACL during rollback");
         }
     }
 }
@@ -655,27 +657,24 @@ fn create_private_child_dir_checked(
         if file_identity(&rw)?.stable_id()? != initial {
             return Err(denied("directory changed during ACL update"));
         }
+        let final_ro =
+            reopen_dir_handle_no_follow(&rw, FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE, s)?;
+        verify_private_handle(&final_ro, true, true)?;
+        if file_identity(&final_ro)?.stable_id()? != initial {
+            return Err(denied("directory id changed"));
+        }
         #[cfg(test)]
         if FAIL_HANDOFF.with(|f| f.replace(false)) {
             return Err(io::Error::other("post-update check failed"));
         }
-        let meta = reopen_dir_handle_no_follow(&rw, FILE_READ_ATTRIBUTES | SYNCHRONIZE, s)?;
-        if file_identity(&meta)?.stable_id()? != initial {
-            return Err(denied("directory id changed"));
-        }
-        Ok(meta)
+        Ok(final_ro)
     })();
-    let meta = match post {
-        Ok(meta) => meta,
+    let final_ro = match post {
+        Ok(final_ro) => final_ro,
         Err(err) => return Err(guard.rollback_with(err)),
     };
     guard.commit();
     drop((g2, rw));
-    let final_ro = retry_sharing(|| open_existing_private_child_dir(parent, name))?;
-    if file_identity(&final_ro)?.stable_id()? != initial {
-        return Err(denied("directory changed after ACL update"));
-    }
-    drop(meta);
     Ok(final_ro)
 }
 
@@ -1199,26 +1198,15 @@ pub(crate) fn is_reserved_prefix(name: &OsStr) -> bool {
         .any(|p| b.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p)))
 }
 
-pub(crate) fn is_8dot3_short_alias(name: &OsStr) -> bool {
-    let b = name.as_encoded_bytes();
-    if b.is_empty() || !b.is_ascii() {
-        return false;
+pub(crate) fn check_existing_leaf(requested: &OsStr, actual: &OsStr) -> io::Result<()> {
+    reject_reserved_prefix(actual)?;
+    if !fleet_core::win_fs::path_eq_ci(Path::new(requested), Path::new(actual)) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "short filename alias",
+        ));
     }
-    let (stem, ext) = match b.iter().position(|&c| c == b'.') {
-        Some(dot) => (&b[..dot], Some(&b[dot + 1..])),
-        None => (b, None),
-    };
-    if stem.is_empty() || stem.len() > 8 {
-        return false;
-    }
-    if let Some(ext) = ext
-        && (ext.is_empty() || ext.len() > 3 || ext.contains(&b'.'))
-    {
-        return false;
-    }
-    stem.iter().rposition(|&c| c == b'~').is_some_and(|t| {
-        t > 0 && t + 1 < stem.len() && stem[t + 1..].iter().all(u8::is_ascii_digit)
-    })
+    Ok(())
 }
 
 pub(crate) fn long_leaf_name_from_handle(file: &File) -> io::Result<OsString> {
@@ -1258,7 +1246,7 @@ pub(crate) fn reject_existing_reserved_alias(dir: &File, name: &OsStr) -> io::Re
     match open_child_attrs_allow_reparse(dir, name) {
         Ok(existing) => {
             let long_leaf = long_leaf_name_from_handle(&existing)?;
-            reject_reserved_prefix(&long_leaf)
+            check_existing_leaf(name, &long_leaf)
         }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
@@ -1436,7 +1424,7 @@ impl StagedPrivateFile {
                     Ok(existing) => {
                         let long_leaf = long_leaf_name_from_handle(&existing)
                             .map_err(|e| with_step("query existing target name", e))?;
-                        reject_reserved_prefix(&long_leaf)?;
+                        check_existing_leaf(name, &long_leaf)?;
                         let id = file_identity(&existing)
                             .map_err(|e| with_step("query existing target identity", e))?;
                         if id.is_reparse_point() || id.is_dir() {
@@ -1464,7 +1452,7 @@ impl StagedPrivateFile {
                     .map_err(|e| with_step("recheck existing target", e))?;
                 let cur_leaf = long_leaf_name_from_handle(&cur)
                     .map_err(|e| with_step("recheck existing target name", e))?;
-                reject_reserved_prefix(&cur_leaf)?;
+                check_existing_leaf(name, &cur_leaf)?;
                 let cur_id = file_identity(&cur)
                     .map_err(|e| with_step("recheck existing target identity", e))?;
                 let cur_sid = cur_id
@@ -5062,6 +5050,49 @@ mod tests {
         AFTER_TIGHTEN_DACL.with(|s| *s.borrow_mut() = Some(hook));
         let _ = create_private_dir(&dp).unwrap();
         assert!(saw.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn dacl_rollback_guard_logs_unwind_error_and_chains_explicit_error() {
+        let root = tempfile::tempdir().unwrap();
+        let dp = root.path().join("d");
+        let ro = create_private_dir(&dp).unwrap();
+        let sd = owner_only_sd(true).unwrap();
+        let log_path = root.path().join("unwind.log");
+        let sub = tracing_subscriber::fmt()
+            .with_writer(std::fs::File::create(&log_path).unwrap())
+            .with_ansi(false)
+            .finish();
+        let guard = DaclRollbackGuard(&ro, sd.raw_descriptor(), true);
+        tracing::subscriber::with_default(sub, || drop(guard));
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log.contains("failed to restore directory DACL during rollback"),
+            "{log}"
+        );
+        let err = DaclRollbackGuard(&ro, sd.raw_descriptor(), true)
+            .rollback_with(denied("post-update failed"));
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(
+            cleanup_err(&err).map(io::Error::kind),
+            Some(ErrorKind::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn check_existing_leaf_rejects_alias_and_allows_case_match() {
+        let os = OsStr::new;
+        check_existing_leaf(os("notes~1.txt"), os("NOTES~1.TXT")).unwrap();
+        for (req, act) in [
+            ("FLEETS~1", ".fleet-stage-1"),
+            ("NOTES~1.TXT", "notes-long.txt"),
+            (".fleet-stage-1", ".fleet-stage-1"),
+        ] {
+            assert_eq!(
+                check_existing_leaf(os(req), os(act)).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
     }
 
     #[test]
