@@ -296,7 +296,9 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   owner-only `$FLEET_HOME/run/pipe-name` and publishes it in `run/daemon.json`;
   startup fails when a stored pipe name is already held. On Windows, an empty
   user-owned `$FLEET_HOME` directory with no untrusted write or permission ACEs
-  is tightened to an owner-only protected DACL. A non-empty directory
+  is tightened to an owner-only protected DACL. Tightening uses exclusive
+  directory access briefly; close shells or windows open in that directory if
+  startup reports a sharing error. A non-empty directory
   granting foreign access is refused.
   An unknown shared-session state makes every otherwise-outside caller
   unverified. Status gives the file paths. **If you are an agent:**
@@ -1632,7 +1634,9 @@ Every live session gets eleven tools injected by the daemon (`fleet_delegate`,
 `fleet_delegate_output`, `fleet_delegates`, `fleet_delegate_message`,
 `fleet_delegate_stop`, `fleet_send_message`, `fleet_sessions`, `fleet_get_base_branch`,
 `fleet_set_base_branch`, `fleet_session_usage`, `fleet_send_focused_response`; see the `fleet-mcp`
-skill). The CLI is how a human or supervising agent *observes* that:
+skill). The `fleet_delegate` tool takes `prompt` or `prompt_file`, not both.
+Use `expect_prompt_sha256` to check the prompt before launch. These arguments apply only to MCP.
+The CLI is how a human or supervising agent *observes* that:
 
 Automatic delegate retries are off by default. To enable them, set `[daemon].delegate_retries` to `true`. Fleet tracks the known limits of automatic delegate retries as follow-up work.
 
