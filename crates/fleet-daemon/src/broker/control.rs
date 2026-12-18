@@ -168,8 +168,7 @@ impl Inner {
         }
         // A new model or effort is checked and stored before the message is
         // accepted, so the turn that message starts (now, or when a slot
-        // frees) runs with it. If the message is then refused (capacity), the
-        // settings stay changed: they are idempotent and a retry repeats them.
+        // frees) runs with it.
         let settings = match (
             setting(args.model.as_deref()),
             setting(args.reasoning_effort.as_deref()),
@@ -439,6 +438,22 @@ impl Inner {
             Ok(queued) => queued,
             Err(error) => {
                 self.discard_held_followup(followup_id).await?;
+                if error.code == "delegate_retry_wait"
+                    && let (Some(old), Some(applied)) = (row, settings)
+                    && let Some(current) = self
+                        .deps
+                        .store
+                        .read(move |conn| fleet_store::sessions::get(conn, child))
+                        .await?
+                    && current.model == applied.model
+                    && current.reasoning_effort == applied.effort
+                {
+                    let model = old.model.map_or(Change::Reset, Change::Set);
+                    let effort = old.reasoning_effort.map_or(Change::Reset, Change::Set);
+                    self.sessions
+                        .update_settings(child, model, effort, None, None)
+                        .await?;
+                }
                 return Err(error);
             }
         };

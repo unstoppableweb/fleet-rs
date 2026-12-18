@@ -17500,6 +17500,12 @@ async fn stop_during_delegate_retry_wait_reports_stopped_once() {
 const CAPACITY: &str = "Selected model is at capacity. Please try a different model.";
 
 async fn refuse_capacity(rig: &Rig, attempt: DispatchAttempt) -> SessionId {
+    let (child, turn) = start_capacity_turn(rig, attempt).await;
+    end_capacity_turn(rig, child, turn).await;
+    child
+}
+
+async fn start_capacity_turn(rig: &Rig, attempt: DispatchAttempt) -> (SessionId, TurnId) {
     let child = attempt.session;
     let turn = attempt.turn;
     attempt.reply.send(Ok(())).unwrap();
@@ -17507,13 +17513,16 @@ async fn refuse_capacity(rig: &Rig, attempt: DispatchAttempt) -> SessionId {
         rig.kernel.sessions.in_native_wait(child).then_some(())
     })
     .await;
+    (child, turn)
+}
+
+async fn end_capacity_turn(rig: &Rig, child: SessionId, turn: TurnId) {
     rig.probe
         .sink(child)
         .send(HarnessEvent::CapacityHint { turn })
         .await
         .unwrap();
     rig.end_person_send_turn(child, turn).await;
-    child
 }
 
 async fn capacity_delegate(
@@ -17748,6 +17757,56 @@ async fn capacity_retry_keeps_settings_after_refusal() {
 }
 
 #[tokio::test]
+async fn capacity_wait_restores_settings_of_refused_followup() {
+    let (rig, mut attempts) = retry_rig_with_option(1, false).await;
+    let parent = rig.root_with_harness(HarnessKind::Codex, "fake:").await;
+    let args = json!({
+        "agent": "fake:chunks=1,steer=1,dispatch_gate=1",
+        "prompt": format!("!wait\n!fail-retry {CAPACITY}"),
+        "model": "fake-deep",
+        "reasoning_effort": "low",
+    });
+    let (_, (child, turn)) = tokio::join!(rig.tool(parent, "fleet_delegate", args), async {
+        start_capacity_turn(&rig, retry_dispatch(&mut attempts).await).await
+    });
+    let sessions = &rig.kernel.sessions;
+    let host = rig.kernel.broker.tool_host(parent);
+    let args = json!({"delegate": child, "message": "continue", "reasoning_effort": "high"});
+    let followup = host.call(ToolCallCtx::default(), "fleet_delegate_message", args);
+    tokio::pin!(followup);
+    wait_for("the follow-up effort", async || {
+        let row = sessions.get(child).await.unwrap();
+        if row.reasoning_effort.as_deref() == Some("high") {
+            return Some(());
+        }
+        assert!(futures::poll!(followup.as_mut()).is_pending());
+        None
+    })
+    .await;
+    end_capacity_turn(&rig, child, turn).await;
+    assert_retry_wait(&rig, parent, child).await;
+    let refused = followup.await;
+    let out: Value = serde_json::from_str(&refused.text).unwrap();
+    assert!(refused.is_error);
+    assert_eq!(out["error"]["code"], "delegate_retry_wait");
+    let row = rig
+        .inner()
+        .deps
+        .store
+        .read(move |conn| fleet_store::sessions::get(conn, child))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.reasoning_effort.as_deref(), Some("low"));
+    advance_retry_step(1, child).await;
+    let retry = retry_dispatch(&mut attempts).await;
+    assert_eq!(retry.session, child);
+    assert_retry_input(&retry);
+    retry.reply.send(Ok(())).unwrap();
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn capacity_retry_refuses_changed_speed() {
     use fleet_core::{Change::Keep, SessionSpeed};
 
@@ -17790,10 +17849,16 @@ async fn capacity_retry_refuses_edited_route() {
     check_capacity_route(RouteChange::Edit).await;
 }
 
+#[tokio::test]
+async fn capacity_retry_refuses_route_edited_in_turn() {
+    check_capacity_route(RouteChange::EditInTurn).await;
+}
+
 enum RouteChange {
     Assign,
     Keep,
     Edit,
+    EditInTurn,
 }
 
 async fn check_capacity_route(change: RouteChange) {
@@ -17836,7 +17901,12 @@ async fn check_capacity_route(change: RouteChange) {
             let message = format!("!wait\n!fail-retry {CAPACITY}");
             let args = json!({"delegate": child, "message": message});
             rig.tool(parent, "fleet_delegate_message", args).await;
-            refuse_capacity(&rig, retry_dispatch(&mut attempts).await).await;
+            let attempt = retry_dispatch(&mut attempts).await;
+            if matches!(change, RouteChange::EditInTurn) {
+                profile.base_url = "http://127.0.0.1:2".into();
+                endpoints.put(profile.clone()).await.unwrap();
+            }
+            refuse_capacity(&rig, attempt).await;
             let record = retry_record(&rig, parent, child).await;
             assert_eq!(record.status, DelegationStatus::Running);
             assert_eq!(sessions.get(child).await.unwrap().endpoint, Some(id));
@@ -17856,7 +17926,7 @@ async fn check_capacity_route(change: RouteChange) {
                 profile.base_url = "http://127.0.0.1:2".into();
                 endpoints.put(profile).await.unwrap();
             }
-            RouteChange::Keep => {}
+            RouteChange::Keep | RouteChange::EditInTurn => {}
         }
         let probe = fail_open.then_some(child);
         *rig.probe.fail_open.lock() = probe;

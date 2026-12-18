@@ -326,11 +326,22 @@ pub struct Prepared {
     base: ResolvedEndpoint,
 }
 
+fn profile_route_digest(profile: &EndpointProfile) -> u64 {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+    let mut hasher = DefaultHasher::new();
+    (profile.api, profile.via, &profile.base_url).hash(&mut hasher);
+    hasher.finish()
+}
+
 impl Prepared {
     /// The profile id (recorded on the session).
     #[must_use]
     pub fn id(&self) -> EndpointId {
         self.profile.id
+    }
+
+    pub(crate) fn route_digest(&self) -> u64 {
+        profile_route_digest(&self.profile)
     }
 
     pub(crate) fn gateway_credential_env(&self) -> Option<&str> {
@@ -1518,11 +1529,8 @@ impl EndpointService {
     }
 
     pub(crate) async fn route_digest(&self, id: Option<EndpointId>) -> Option<u64> {
-        use std::hash::{DefaultHasher, Hash as _, Hasher as _};
         let profile = self.get_for_use(id?).await.ok()?;
-        let mut hasher = DefaultHasher::new();
-        (profile.api, profile.via, profile.base_url).hash(&mut hasher);
-        Some(hasher.finish())
+        Some(profile_route_digest(&profile))
     }
 
     pub(crate) async fn inherited_endpoint(

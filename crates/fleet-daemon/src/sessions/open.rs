@@ -598,6 +598,9 @@ async fn open_session_inner(
         .as_ref()
         .is_some_and(|tools| tools.http.is_some());
     // Read before the profile is consumed by the activation.
+    let route_digest = endpoint
+        .as_ref()
+        .map(crate::endpoints::Prepared::route_digest);
     let endpoint_models = endpoint
         .as_ref()
         .map(crate::endpoints::Prepared::model_map)
@@ -1355,6 +1358,7 @@ async fn open_session_inner(
         plugin_state,
         endpoint_models,
     );
+    live.route_digest = route_digest;
     live.writer_life = actor_owner.and_then(|owner| Some((owner.incarnation, owner.life?)));
     live.fleet_tools = fleet_tools;
     live.tool_grant = tools_given;

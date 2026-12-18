@@ -217,6 +217,9 @@ Set `[daemon].delegate_capacity_retries` to `false` to disable these retries.
 The separate HTTP switch, `[daemon].delegate_retries`, defaults to `false`.
 
 While a delegate waits to retry, Fleet refuses new parent follow-ups with the retryable error `delegate_retry_wait`. Fleet leaves the follow-up unsent. You can send it again after the wait ends.
+During the wait, Fleet reports plain peer messages as accepted and queued.
+These messages and all previously queued peer mail stay queued after the wait ends.
+Fleet delivers them at the next event that wakes the session, not at the end of the wait. Fleet gives no delivery time.
 
 An accepted follow-up can return `followup_id`. If a delegate enters a retry wait with an accepted follow-up still pending, Fleet records a `followup_requires_new_request` notice in the sender's transcript. The notice is available on the next transcript read or refresh. A daemon restart before admission produces a notice with the same code. The notice gives the follow-up ID and target. Match the tool reply's `followup_id` to the notice item's `id`. Send a new request if the work is still needed.
 
