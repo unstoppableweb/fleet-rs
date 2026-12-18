@@ -546,18 +546,23 @@ fn reap(mut child: Child) {
         });
 }
 
-/// Allows at most one retry after `Rejected(Unauthorized)` during startup wait loops
-/// for a concurrent token file replacement, then fails fast on persistent rejections.
-const MAX_UNAUTHORIZED_RETRIES: u8 = 1;
+/// Allows at most one retry after a post-`Auth` token `Unauthorized` rejection
+/// during startup wait loops, then returns the rejection.
+pub(crate) const MAX_UNAUTHORIZED_RETRIES: u8 = 1;
 
-fn should_retry_connect(error: &ClientError, unauthorized_retries: &mut u8) -> bool {
+fn should_retry_connect(
+    error: &ClientError,
+    token_auth_rejected: bool,
+    unauthorized_retries: &mut u8,
+) -> bool {
     if error.is_retryable_connect() {
         return true;
     }
     if matches!(
         error,
         ClientError::Rejected(fleet_protocol::GoodbyeReason::Unauthorized)
-    ) && *unauthorized_retries < MAX_UNAUTHORIZED_RETRIES
+    ) && token_auth_rejected
+        && *unauthorized_retries < MAX_UNAUTHORIZED_RETRIES
     {
         *unauthorized_retries += 1;
         return true;
@@ -656,16 +661,20 @@ async fn check_spawned_server_pid(
     )))
 }
 
-async fn connect_before(connector: &Connector, deadline: Instant) -> Result<Client> {
+async fn connect_before(
+    connector: &Connector,
+    deadline: Instant,
+    token_auth_rejected: &mut bool,
+) -> Result<Client> {
     #[cfg(windows)]
     {
         let limit = deadline.min(Instant::now() + connector.options().handshake_timeout);
-        connector.connect_until(limit).await
+        connector.connect_until(limit, token_auth_rejected).await
     }
     #[cfg(not(windows))]
     {
         let _ = deadline;
-        connector.connect().await
+        connector.connect_detailed(token_auth_rejected).await
     }
 }
 
@@ -673,14 +682,38 @@ pub(crate) async fn connect_or_spawn(
     connector: &Connector,
     spawn: &SpawnOptions,
 ) -> Result<Client> {
-    let mut result = connect_or_spawn_inner(connector, spawn).await;
+    connect_or_spawn_detailed(connector, spawn, &mut 0, &mut false).await
+}
+
+pub(crate) async fn connect_or_spawn_detailed(
+    connector: &Connector,
+    spawn: &SpawnOptions,
+    unauthorized_retries: &mut u8,
+    token_auth_rejected: &mut bool,
+) -> Result<Client> {
+    *token_auth_rejected = false;
+    let mut result =
+        connect_or_spawn_inner(connector, spawn, unauthorized_retries, token_auth_rejected).await;
+    if !matches!(
+        result,
+        Err(ClientError::Rejected(
+            fleet_protocol::GoodbyeReason::Unauthorized
+        ))
+    ) {
+        *token_auth_rejected = false;
+    }
     if let Err(ClientError::Spawn(SpawnError::Timeout { log, .. })) = &mut result {
         *log = read_tail_bounded(stderr_path(connector.paths())).await;
     }
     result
 }
 
-async fn connect_or_spawn_inner(connector: &Connector, spawn: &SpawnOptions) -> Result<Client> {
+async fn connect_or_spawn_inner(
+    connector: &Connector,
+    spawn: &SpawnOptions,
+    unauthorized_retries: &mut u8,
+    token_auth_rejected: &mut bool,
+) -> Result<Client> {
     let paths = connector.paths();
     let deadline = Instant::now() + spawn.timeout;
     let timeout_error = || {
@@ -696,7 +729,12 @@ async fn connect_or_spawn_inner(connector: &Connector, spawn: &SpawnOptions) -> 
         expect(clippy::never_loop, reason = "Windows retries outdated discovery")
     )]
     loop {
-        match tokio::time::timeout_at(deadline, connect_before(connector, deadline)).await {
+        match tokio::time::timeout_at(
+            deadline,
+            connect_before(connector, deadline, token_auth_rejected),
+        )
+        .await
+        {
             Err(_) => return Err(timeout_error()),
             Ok(Ok(client)) => return Ok(client),
             Ok(Err(ClientError::NotRunning(path))) if connector.is_session_home() => {
@@ -723,7 +761,6 @@ async fn connect_or_spawn_inner(connector: &Connector, spawn: &SpawnOptions) -> 
 
     // Serialize spawners; whoever waits keeps an eye out for the daemon.
     let mut delay = POLL_START;
-    let mut unauthorized_retries = 0u8;
     let lock = loop {
         #[cfg(windows)]
         if Instant::now() >= deadline {
@@ -736,10 +773,16 @@ async fn connect_or_spawn_inner(connector: &Connector, spawn: &SpawnOptions) -> 
         if let Some(lock) = acquired {
             break lock;
         }
-        match tokio::time::timeout_at(deadline, connect_before(connector, deadline)).await {
+        match tokio::time::timeout_at(
+            deadline,
+            connect_before(connector, deadline, token_auth_rejected),
+        )
+        .await
+        {
             Err(_) => return Err(timeout_error()),
             Ok(Ok(client)) => return Ok(client),
-            Ok(Err(error)) if should_retry_connect(&error, &mut unauthorized_retries) => {}
+            Ok(Err(error))
+                if should_retry_connect(&error, *token_auth_rejected, unauthorized_retries) => {}
             Ok(Err(error)) => return Err(error),
         }
         if Instant::now() >= deadline {
@@ -750,10 +793,16 @@ async fn connect_or_spawn_inner(connector: &Connector, spawn: &SpawnOptions) -> 
     };
 
     // The previous holder may have finished the job.
-    match tokio::time::timeout_at(deadline, connect_before(connector, deadline)).await {
+    match tokio::time::timeout_at(
+        deadline,
+        connect_before(connector, deadline, token_auth_rejected),
+    )
+    .await
+    {
         Err(_) => return Err(timeout_error()),
         Ok(Ok(client)) => return Ok(client),
-        Ok(Err(error)) if should_retry_connect(&error, &mut unauthorized_retries) => {}
+        Ok(Err(error))
+            if should_retry_connect(&error, *token_auth_rejected, unauthorized_retries) => {}
         Ok(Err(error)) => return Err(error),
     }
     if Instant::now() >= deadline {
@@ -768,7 +817,8 @@ async fn connect_or_spawn_inner(connector: &Connector, spawn: &SpawnOptions) -> 
         &mut child,
         spawn,
         deadline,
-        &mut unauthorized_retries,
+        unauthorized_retries,
+        token_auth_rejected,
         timeout_error,
     )
     .await;
@@ -789,13 +839,19 @@ async fn wait_for_daemon(
     spawn: &SpawnOptions,
     deadline: Instant,
     unauthorized_retries: &mut u8,
+    token_auth_rejected: &mut bool,
     timeout_error: impl Fn() -> ClientError,
 ) -> Result<Client> {
     let mut delay = POLL_START;
     let mut exited: Option<(ExitStatus, Instant)> = None;
     let mut other_daemon_holds_lock = false;
     loop {
-        match tokio::time::timeout_at(deadline, connect_before(connector, deadline)).await {
+        match tokio::time::timeout_at(
+            deadline,
+            connect_before(connector, deadline, token_auth_rejected),
+        )
+        .await
+        {
             Err(_) => return Err(timeout_error()),
             Ok(Ok(client)) => {
                 #[cfg(windows)]
@@ -818,7 +874,8 @@ async fn wait_for_daemon(
                 #[cfg(not(windows))]
                 return Ok(client);
             }
-            Ok(Err(error)) if should_retry_connect(&error, unauthorized_retries) => {}
+            Ok(Err(error))
+                if should_retry_connect(&error, *token_auth_rejected, unauthorized_retries) => {}
             Ok(Err(error)) => return Err(error),
         }
         if Instant::now() >= deadline {
@@ -1161,21 +1218,27 @@ mod tests {
 
         let mut retries = 0u8;
         let not_running = ClientError::NotRunning(PathBuf::from("pipe"));
-        assert!(should_retry_connect(&not_running, &mut retries));
+        assert!(should_retry_connect(&not_running, false, &mut retries));
         assert_eq!(retries, 0);
 
         let unauth = ClientError::Rejected(Unauthorized);
-        assert!(should_retry_connect(&unauth, &mut retries));
+        assert!(!should_retry_connect(&unauth, false, &mut retries));
+        assert_eq!(retries, 0);
+        assert!(should_retry_connect(&unauth, true, &mut retries));
         assert_eq!(retries, 1);
-        assert!(!should_retry_connect(&unauth, &mut retries));
+        assert!(!should_retry_connect(&unauth, true, &mut retries));
 
         let mut cred_retries = 0u8;
         let session_only = ClientError::SessionCredentialOnlyRejected(Unauthorized);
-        assert!(!should_retry_connect(&session_only, &mut cred_retries));
+        assert!(!should_retry_connect(
+            &session_only,
+            false,
+            &mut cred_retries
+        ));
         assert_eq!(cred_retries, 0);
 
         let id_err = ClientError::ServerIdentity("mismatch".into());
-        assert!(!should_retry_connect(&id_err, &mut cred_retries));
+        assert!(!should_retry_connect(&id_err, false, &mut cred_retries));
         assert!(id_err.to_string().contains("mismatch"));
 
         #[cfg(windows)]
@@ -1186,7 +1249,11 @@ mod tests {
             );
             assert!(!plain_aborted.is_outdated_discovery());
             assert!(!plain_aborted.is_retryable_connect());
-            assert!(!should_retry_connect(&plain_aborted, &mut cred_retries));
+            assert!(!should_retry_connect(
+                &plain_aborted,
+                false,
+                &mut cred_retries
+            ));
             assert!(!id_err.is_outdated_discovery());
         }
     }

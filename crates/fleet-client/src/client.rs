@@ -74,6 +74,10 @@ impl Connector {
 
     /// Connects to a running daemon. [`ClientError::NotRunning`] if there is
     /// none.
+    pub async fn connect(&self) -> Result<Client> {
+        self.connect_detailed(&mut false).await
+    }
+
     #[cfg_attr(
         not(any(unix, windows)),
         expect(
@@ -82,11 +86,12 @@ impl Connector {
             reason = "matches the Unix async signature while non-Unix transport is unimplemented"
         )
     )]
-    pub async fn connect(&self) -> Result<Client> {
+    pub(crate) async fn connect_detailed(&self, token_auth_rejected: &mut bool) -> Result<Client> {
+        *token_auth_rejected = false;
         #[cfg(windows)]
         {
             let deadline = tokio::time::Instant::now() + self.inner.options.handshake_timeout;
-            self.connect_until(deadline).await
+            self.connect_until(deadline, token_auth_rejected).await
         }
         #[cfg(not(windows))]
         {
@@ -114,6 +119,7 @@ impl Connector {
                     token.as_deref(),
                     &self.inner.options,
                     Some(self.clone()),
+                    token_auth_rejected,
                 )
                 .await
             }
@@ -151,7 +157,12 @@ impl Connector {
     }
 
     #[cfg(windows)]
-    pub(crate) async fn connect_until(&self, deadline: tokio::time::Instant) -> Result<Client> {
+    pub(crate) async fn connect_until(
+        &self,
+        deadline: tokio::time::Instant,
+        token_auth_rejected: &mut bool,
+    ) -> Result<Client> {
+        *token_auth_rejected = false;
         let paths = &self.inner.paths;
         let Some(discovery) = paths.read_discovery_until(deadline).await? else {
             return Err(ClientError::NotRunning(paths.socket.clone()));
@@ -171,6 +182,7 @@ impl Connector {
             &self.inner.options,
             Some(self.clone()),
             Some((server_pid, server_handle)),
+            token_auth_rejected,
         )
         .await
     }
@@ -403,6 +415,7 @@ impl Client {
             None,
             #[cfg(windows)]
             None,
+            &mut false,
         )
         .await
     }
@@ -413,17 +426,19 @@ impl Client {
         options: &ConnectOptions,
         connector: Option<Connector>,
         #[cfg(windows)] server: Option<(u32, std::os::windows::io::OwnedHandle)>,
+        token_auth_rejected: &mut bool,
     ) -> Result<Self>
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let limit = options.handshake_timeout;
-        let (framed, welcome) = tokio::time::timeout(limit, handshake(io, token, options))
-            .await
-            .map_err(|_| ClientError::Timeout {
-                method: "handshake",
-                after: limit,
-            })??;
+        let (framed, welcome) =
+            tokio::time::timeout(limit, handshake(io, token, options, token_auth_rejected))
+                .await
+                .map_err(|_| ClientError::Timeout {
+                    method: "handshake",
+                    after: limit,
+                })??;
         #[cfg(windows)]
         if let Some((expected_pid, _)) = &server
             && welcome.daemon.pid != *expected_pid
@@ -1122,6 +1137,7 @@ async fn handshake<T>(
     io: T,
     token: Option<&[u8]>,
     options: &ConnectOptions,
+    token_auth_rejected: &mut bool,
 ) -> Result<(Framed<T, ClientCodec>, Welcome)>
 where
     T: AsyncRead + AsyncWrite + Unpin,
@@ -1178,6 +1194,12 @@ where
             return Err(ClientError::SessionCredentialOnlyRejected(
                 GoodbyeReason::Unauthorized,
             ));
+        }
+        Err(error @ ClientError::Rejected(GoodbyeReason::Unauthorized))
+            if token.is_some() && options.remote.is_none() =>
+        {
+            *token_auth_rejected = true;
+            return Err(error);
         }
         Err(error) => return Err(error),
         Ok(ServerMessage::Welcome(welcome)) => welcome,

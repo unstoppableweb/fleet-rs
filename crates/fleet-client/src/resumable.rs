@@ -108,8 +108,7 @@ impl ResumableSubscription {
     /// The next item. Reconnects (with backoff) as needed; `None` only when
     /// reconnecting has been given up on.
     pub async fn next(&mut self) -> Option<SubscriptionItem> {
-        #[cfg(windows)]
-        if matches!(self.error, Some(ClientError::ServerIdentity(_))) {
+        if self.error.is_some() {
             return None;
         }
         loop {
@@ -180,8 +179,13 @@ impl ResumableSubscription {
     async fn resubscribe(&mut self) -> bool {
         let mut backoff = self.options.initial_backoff;
         let mut attempts = 0u32;
+        let mut unauthorized_retries = 0u8;
         loop {
-            match self.attempt().await {
+            let mut token_auth_rejected = false;
+            match self
+                .attempt(&mut unauthorized_retries, &mut token_auth_rejected)
+                .await
+            {
                 Ok((sub, same_client)) => {
                     if !same_client {
                         self.clients += 1;
@@ -196,9 +200,17 @@ impl ResumableSubscription {
                 Err(error) => {
                     attempts += 1;
                     let exhausted = self.options.max_attempts.is_some_and(|max| attempts >= max);
-                    if is_fatal(&error) || exhausted {
+                    let is_unauth =
+                        matches!(error, ClientError::Rejected(GoodbyeReason::Unauthorized));
+                    let unauth_stop = is_unauth
+                        && (!token_auth_rejected
+                            || unauthorized_retries >= crate::spawn::MAX_UNAUTHORIZED_RETRIES);
+                    if is_fatal(&error) || unauth_stop || exhausted {
                         self.error = Some(error);
                         return false;
+                    }
+                    if is_unauth {
+                        unauthorized_retries += 1;
                     }
                     tracing::debug!(%error, attempts, ?backoff, "reconnect failed; will retry");
                     tokio::time::sleep(backoff).await;
@@ -210,12 +222,28 @@ impl ResumableSubscription {
 
     /// A new subscription, and whether it runs on the client it had (still
     /// connected) rather than a new one.
-    async fn attempt(&self) -> Result<(Subscription, bool)> {
+    async fn attempt(
+        &self,
+        unauthorized_retries: &mut u8,
+        token_auth_rejected: &mut bool,
+    ) -> Result<(Subscription, bool)> {
         let (client, same_client) = match &self.client {
             Some(client) if client.is_connected() => (client.clone(), true),
             _ => match &self.options.spawn {
-                Some(spawn) => (self.connector.connect_or_spawn(spawn).await?, false),
-                None => (self.connector.connect().await?, false),
+                Some(spawn) => (
+                    crate::spawn::connect_or_spawn_detailed(
+                        &self.connector,
+                        spawn,
+                        unauthorized_retries,
+                        token_auth_rejected,
+                    )
+                    .await?,
+                    false,
+                ),
+                None => (
+                    self.connector.connect_detailed(token_auth_rejected).await?,
+                    false,
+                ),
             },
         };
         Ok((
@@ -232,15 +260,13 @@ pub(crate) fn is_fatal(error: &ClientError) -> bool {
         | ClientError::Unsupported { .. }
         | ClientError::NamedForceUnsupported
         | ClientError::SelectUnsupported
+        | ClientError::ServerIdentity(_)
+        | ClientError::SessionCredentialOnlyRejected(_)
         | ClientError::Spawn(SpawnError::NotFound { .. } | SpawnError::Launch { .. }) => true,
-        #[cfg(windows)]
-        ClientError::ServerIdentity(_) => true,
-        ClientError::Rejected(reason) | ClientError::SessionCredentialOnlyRejected(reason) => {
-            matches!(
-                reason,
-                GoodbyeReason::VersionMismatch | GoodbyeReason::ProtocolViolation
-            )
-        }
+        ClientError::Rejected(reason) => matches!(
+            reason,
+            GoodbyeReason::VersionMismatch | GoodbyeReason::ProtocolViolation
+        ),
         ClientError::Daemon(e) => {
             matches!(e.code, ErrorCode::InvalidRequest | ErrorCode::Unsupported)
         }

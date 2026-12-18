@@ -2,15 +2,13 @@
 //! Windows named pipe (the client reconnects by itself, so it needs a
 //! discoverable daemon).
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::Duration;
 #[cfg(windows)]
-use std::{
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-    },
-};
+use std::{path::PathBuf, sync::atomic::AtomicU64};
 
 use fleet_core::Timestamp;
 use fleet_protocol::{
@@ -145,6 +143,29 @@ impl FakeDaemon {
         }
     }
 
+    async fn accept_stream(&self) -> Stream {
+        let wait = Duration::from_secs(5);
+        #[cfg(unix)]
+        {
+            tokio::time::timeout(wait, self.listener.accept())
+                .await
+                .expect("timeout")
+                .unwrap()
+                .0
+        }
+        #[cfg(windows)]
+        {
+            let mut g = self.pipe.1.lock().await;
+            let server = g.take().unwrap_or_else(|| mk_pipe(&self.pipe.0, false));
+            tokio::time::timeout(wait, server.connect())
+                .await
+                .expect("timeout")
+                .unwrap();
+            *g = Some(mk_pipe(&self.pipe.0, false));
+            server
+        }
+    }
+
     async fn accept(&self) -> Fake<Stream> {
         #[cfg(windows)]
         let s = Script {
@@ -157,25 +178,9 @@ impl FakeDaemon {
     }
 
     async fn accept_with(&self, script: &Script) -> Fake<Stream> {
-        let wait = Duration::from_secs(5);
-        #[cfg(unix)]
-        let stream = tokio::time::timeout(wait, self.listener.accept())
+        Fake::accept(self.accept_stream().await, script)
             .await
-            .expect("client connect timeout")
-            .unwrap()
-            .0;
-        #[cfg(windows)]
-        let stream = {
-            let mut g = self.pipe.1.lock().await;
-            let server = g.take().unwrap_or_else(|| mk_pipe(&self.pipe.0, false));
-            tokio::time::timeout(wait, server.connect())
-                .await
-                .expect("connect timeout")
-                .unwrap();
-            *g = Some(mk_pipe(&self.pipe.0, false));
-            server
-        };
-        Fake::accept(stream, script).await.expect("handshake")
+            .expect("handshake")
     }
 
     fn connector(&self) -> Connector {
@@ -381,10 +386,12 @@ async fn gives_up_after_max_attempts_and_says_why() {
 async fn connect_or_spawn_fails_immediately_on_unauthorized_and_marks_server_identity_fatal() {
     use fleet_protocol::GoodbyeReason::Unauthorized;
     let ab = std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "aborted");
-    #[cfg(windows)]
     assert!(crate::resumable::is_fatal(&ClientError::ServerIdentity(
         "x".into()
     )));
+    assert!(crate::resumable::is_fatal(
+        &ClientError::SessionCredentialOnlyRejected(Unauthorized)
+    ));
     assert!(!crate::resumable::is_fatal(&ClientError::io("v", ab)));
     let daemon = FakeDaemon::start();
     std::fs::write(&daemon.paths.token, "wrong-token\n").unwrap();
@@ -782,4 +789,193 @@ async fn connector_omits_rejected_pipe_path_from_connection_diagnostic() {
         !rendered.chars().any(char::is_control),
         "control characters in diagnostic: {rendered:?}"
     );
+}
+
+#[tokio::test]
+async fn connect_or_spawn_does_not_retry_pre_challenge_unauthorized() {
+    use fleet_protocol::{
+        ClientMessage, Codec, GoodbyeReason::Unauthorized, ServerCodec, ServerMessage,
+    };
+    use futures::{SinkExt as _, StreamExt as _};
+    let open_lock = |p: &std::path::Path, c| {
+        #[cfg(windows)]
+        {
+            fleet_core::win_ipc_acl::open_private_file(p, c)
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::OpenOptions::new().create(c).write(true).open(p)
+        }
+    };
+    #[cfg(windows)]
+    let daemon = Arc::new(FakeDaemon::start_private());
+    #[cfg(not(windows))]
+    let daemon = Arc::new(FakeDaemon::start());
+    std::fs::remove_file(&daemon.paths.discovery).unwrap();
+    let dlock = open_lock(&daemon.paths.run_dir.join("fleetd.lock"), true).unwrap();
+    dlock.try_lock().unwrap();
+    let (accepts, sd) = (Arc::new(AtomicUsize::new(0)), Arc::clone(&daemon));
+    let sa = Arc::clone(&accepts);
+    let srv = tokio::spawn(async move {
+        let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !matches!(
+            open_lock(&sd.paths.spawn_lock, false).map(|f| f.try_lock()),
+            Ok(Err(std::fs::TryLockError::WouldBlock))
+        ) {
+            assert!(tokio::time::Instant::now() < dl, "spawn.lock missed");
+            tokio::task::yield_now().await;
+        }
+        #[cfg(windows)]
+        let sock = sd.pipe.0.clone();
+        #[cfg(not(windows))]
+        let sock = sd.paths.socket.clone();
+        write_discovery_atomic(&sd.paths.discovery, std::process::id(), sock);
+        for _ in 0..3 {
+            let mut io = tokio_util::codec::Framed::new(
+                sd.accept_stream().await,
+                ServerCodec::pre_auth(Codec::MessagePack),
+            );
+            sa.fetch_add(1, Ordering::SeqCst);
+            let Some(Ok(Ok(ClientMessage::Hello(h)))) = io.next().await else {
+                panic!("Hello");
+            };
+            io.codec_mut().set_codec(h.codec);
+            io.send(ServerMessage::Goodbye {
+                reason: Unauthorized,
+            })
+            .await
+            .unwrap();
+        }
+    });
+    let opts = crate::SpawnOptions {
+        timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        daemon.connector().connect_or_spawn(&opts),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    drop(dlock);
+    srv.abort();
+    assert!(
+        matches!(err, ClientError::Rejected(Unauthorized)),
+        "{err:?}"
+    );
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn resumable_unauthorized_limits_terminal_and_rotation() {
+    use fleet_core::session_credential::SessionCredential;
+    use fleet_protocol::GoodbyeReason::Unauthorized;
+    let tok = format!("{}\n", String::from_utf8_lossy(TOKEN));
+    let zero = |spawn| ResumeOptions {
+        initial_backoff: Duration::ZERO,
+        max_backoff: Duration::ZERO,
+        max_attempts: None,
+        spawn,
+    };
+    let sp = Some(crate::SpawnOptions {
+        timeout: Duration::from_secs(5),
+        ..Default::default()
+    });
+    for (sess, spawn, want) in [(true, None, 1), (false, None, 2), (false, sp, 2)] {
+        #[cfg(windows)]
+        let d = Arc::new(FakeDaemon::start_private());
+        #[cfg(not(windows))]
+        let d = Arc::new(FakeDaemon::start());
+        let conn = if sess {
+            let c = SessionCredential::generate(fleet_core::SessionId::new());
+            Connector::new(
+                d.paths.clone(),
+                ConnectOptions {
+                    session_credential: Some(c),
+                    session_homes: Vec::new(),
+                    session_homes_unknown: false,
+                    ..ConnectOptions::default()
+                },
+            )
+        } else {
+            d.connector()
+        };
+        let (sub, first) = tokio::join!(
+            ResumableSubscription::connect(&conn, SubscriptionFilter::default(), None, zero(spawn)),
+            async {
+                let mut f = d.accept().await;
+                f.accept_subscribe(1, 10).await;
+                f
+            }
+        );
+        let mut sub = sub.unwrap();
+        if sess {
+            std::fs::remove_file(&d.paths.token).unwrap();
+        } else {
+            std::fs::write(&d.paths.token, "bad\n").unwrap();
+        }
+        let (n, sd) = (Arc::new(AtomicUsize::new(0)), Arc::clone(&d));
+        let sn = Arc::clone(&n);
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let s = sd.accept_stream().await;
+                sn.fetch_add(1, Ordering::SeqCst);
+                let _ = Fake::accept(s, &Script::default()).await;
+            }
+        });
+        drop(first);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), sub.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            matches!(
+                sub.error(),
+                Some(ClientError::SessionCredentialOnlyRejected(Unauthorized))
+            ),
+            sess
+        );
+        assert_eq!(
+            matches!(sub.error(), Some(ClientError::Rejected(Unauthorized))),
+            !sess
+        );
+        assert_eq!(n.load(Ordering::SeqCst), want);
+        std::fs::write(&d.paths.token, &tok).unwrap();
+        assert!(sub.next().await.is_none());
+        assert_eq!(n.load(Ordering::SeqCst), want);
+        srv.abort();
+    }
+    let d = FakeDaemon::start();
+    let conn = d.connector();
+    let (sub, mut live) = tokio::join!(
+        ResumableSubscription::connect(&conn, SubscriptionFilter::default(), None, zero(None)),
+        async {
+            let mut f = d.accept().await;
+            f.accept_subscribe(1, 10).await;
+            f
+        }
+    );
+    let mut sub = sub.unwrap();
+    for seq in [11u64, 12u64] {
+        std::fs::write(&d.paths.token, format!("rot-{seq}\n")).unwrap();
+        drop(live);
+        let (item, nl) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(2), sub.next()),
+            async {
+                let s1 = d.accept_stream().await;
+                std::fs::write(&d.paths.token, &tok).unwrap();
+                assert!(Fake::accept(s1, &Script::default()).await.is_err());
+                let mut f = d.accept().await;
+                f.accept_subscribe(seq, seq - 1).await;
+                f.send(event(seq, seq)).await;
+                f
+            }
+        );
+        assert!(matches!(item.unwrap(), Some(SubscriptionItem::Event(e)) if e.cursor.seq == seq));
+        live = nl;
+    }
+    assert_eq!(sub.reconnects(), 2);
 }
