@@ -30,6 +30,32 @@ use crate::handshake::DaemonInfo;
 use crate::page::Page;
 use crate::routing::{AccountProxy, AccountProxyResult, EndpointInfo, EndpointTest, SessionRoute};
 
+/// Coarse readiness of a permitted managed MCP server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpReadiness {
+    /// All static secret slots have values.
+    Configured,
+    /// At least one static secret slot is unset.
+    NeedsValue,
+}
+
+/// One permitted managed MCP server in a session-scoped list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMcpServer {
+    /// Catalog name.
+    pub name: fleet_core::mcp_servers::McpServerName,
+    /// Static readiness only. This does not promise liveness.
+    pub readiness: McpReadiness,
+}
+
+/// Session-scoped managed MCP server list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMcpServers {
+    /// Permitted servers, sorted by name.
+    pub servers: Vec<SessionMcpServer>,
+}
+
 /// A thread-level compaction does not have a Fleet turn identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactThreadResult {
@@ -849,6 +875,10 @@ pub enum ResponseBody {
     DispatchRepairOutcome(DispatchRepairOutcome),
     /// Durable session totals and a bounded page of turn usage.
     SessionUsage(SessionUsage),
+    /// The broker's JSON result, including any tool error.
+    ToolResult { text: String, is_error: bool },
+    /// Answer to `list_session_mcp_servers`.
+    SessionMcpServers(SessionMcpServers),
     /// Answer to `list_harnesses`.
     Harnesses(Vec<HarnessInfo>),
     /// Answer to `list_endpoints`.

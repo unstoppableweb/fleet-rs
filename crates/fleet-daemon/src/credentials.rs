@@ -36,7 +36,7 @@ use fleet_proc::{StartTime, process_start_time};
 use fleet_protocol::{Nonce, SessionProof};
 use parking_lot::Mutex;
 
-use crate::ctx::ProcessIdentity;
+use crate::ctx::{Caller, Evidence, ProcessIdentity, SessionCaller};
 
 /// The sessions one harness process serves: one for Claude, several for a
 /// Codex `app-server` or an ACP adapter process.
@@ -46,7 +46,7 @@ pub type Served = Vec<SessionId>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProofCheck {
     /// A live credential of this daemon.
-    Valid(SessionId),
+    Valid(SessionId, u64),
     /// The credential this daemon inherited from the agent that started it
     /// (another home only; see the module docs).
     Inherited,
@@ -130,7 +130,7 @@ impl Drop for ColdLowering {
 pub(crate) enum Liveness {
     /// The pid runs, with this start time: the same process.
     Current,
-    /// Proven gone: no such pid, or the pid now names a later process.
+    /// Proven gone: the process exited, or its PID names a later process.
     Gone,
     /// The lookup failed (the platform could not say). Nothing is concluded:
     /// its history is kept, and it is authorized as `plan` meanwhile.
@@ -141,9 +141,20 @@ pub(crate) enum Liveness {
 /// `kill(pid, 0)` proves the pid absent (`ESRCH`); any other failure to read
 /// it is `Unknown`, never taken for an exit.
 pub(crate) fn os_liveness(identity: ProcessIdentity) -> Liveness {
-    match process_start_time(identity.pid) {
-        Some(start_time) if start_time == identity.start_time => Liveness::Current,
-        Some(_) => Liveness::Gone,
+    #[cfg(any(target_os = "macos", windows))]
+    let observation = fleet_proc::process_start_time_and_exit(identity.pid);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let observation = process_start_time(identity.pid).map(|start| (start, false));
+    match observation {
+        Some((start, exited)) if start != identity.start_time || exited => Liveness::Gone,
+        #[cfg(target_os = "linux")]
+        Some(_) => match fleet_proc::process_is_zombie(identity.pid) {
+            Some(true) => Liveness::Gone,
+            Some(false) => Liveness::Current,
+            None => Liveness::Unknown,
+        },
+        #[cfg(not(target_os = "linux"))]
+        Some(_) => Liveness::Current,
         None => {
             #[cfg(unix)]
             {
@@ -645,16 +656,59 @@ impl Credentials {
         {
             return ProofCheck::Inherited;
         }
-        let secret = self
+        let issued = self
             .inner
             .lock()
             .issued
             .get(&proof.session)
-            .map(|issued| issued.secret);
-        match secret {
-            Some(secret) if proof.proof.verify(&secret, nonce) => ProofCheck::Valid(proof.session),
+            .map(|issued| (issued.secret, issued.generation));
+        match issued {
+            Some((secret, generation)) if proof.proof.verify(&secret, nonce) => {
+                ProofCheck::Valid(proof.session, generation)
+            }
             _ => ProofCheck::Unknown,
         }
+    }
+
+    pub(crate) fn with_run_tool_authority<T>(
+        &self,
+        caller: &Caller,
+        generation: u64,
+        use_authority: impl FnOnce() -> T,
+    ) -> Option<T> {
+        self.with_tool_authority(caller, generation, None, use_authority)
+    }
+
+    pub(crate) fn with_tool_authority<T>(
+        &self,
+        caller: &Caller,
+        generation: u64,
+        mcp_epoch: Option<u64>,
+        use_authority: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let Caller::Session(SessionCaller {
+            session: Some(session),
+            harness: Some(root),
+            evidence: Evidence::Both,
+        }) = caller
+        else {
+            return None;
+        };
+        let inner = self.inner.lock();
+        let issued = inner.issued.get(session)?;
+        let bound = inner.processes.get(root)?;
+        if let Some(epoch) = mcp_epoch
+            && (bound.len() != 1
+                || inner.served_ever.get(root)?.len() != 1
+                || inner.process_floors.get(root) != Some(&PermissionMode::FullAccess)
+                || !self.authority_settled(epoch))
+        {
+            return None;
+        }
+        (issued.generation == generation
+            && bound.iter().any(|(id, _)| id == session)
+            && (self.probe)(*root) == Liveness::Current)
+            .then(use_authority)
     }
 
     fn revoke(&self, session: &SessionId, generation: u64) {
@@ -665,6 +719,17 @@ impl Credentials {
             issued.wipe();
             drop(inner.issued.remove(session));
         }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn try_revoke_for_test(&self, session: SessionId) -> Option<()> {
+        let mut inner = self.inner.try_lock()?;
+        let Some(issued) = inner.issued.get_mut(&session) else {
+            panic!("missing credential");
+        };
+        issued.wipe();
+        drop(inner.issued.remove(&session));
+        Some(())
     }
 
     fn unbind(&self, identity: ProcessIdentity, session: &SessionId, generation: u64) {
@@ -726,7 +791,7 @@ impl Credentials {
 pub struct CredentialGuard {
     registry: Weak<Credentials>,
     session: SessionId,
-    generation: u64,
+    pub(crate) generation: u64,
 }
 
 impl Drop for CredentialGuard {
@@ -794,7 +859,7 @@ mod tests {
         let (credential, guard) = registry.issue(session);
         assert_eq!(
             registry.check(&proof(&credential, &nonce), &nonce),
-            ProofCheck::Valid(session)
+            ProofCheck::Valid(session, guard.generation)
         );
         // A reopen issues a new credential; the old open's guard must not
         // revoke it.
@@ -802,7 +867,7 @@ mod tests {
         drop(guard);
         assert_eq!(
             registry.check(&proof(&again, &nonce), &nonce),
-            ProofCheck::Valid(session)
+            ProofCheck::Valid(session, newer.generation)
         );
         assert_eq!(
             registry.check(&proof(&credential, &nonce), &nonce),
@@ -1184,6 +1249,32 @@ mod tests {
         FAKE_LIVENESS.store(0, SeqCst);
         child.kill().expect("kill child process");
         child.wait().expect("wait for child process");
+    }
+
+    #[test]
+    fn run_tool_refuses_unknown_process_liveness() {
+        use crate::ctx::{Caller, Evidence, SessionCaller};
+
+        let session = SessionId::new();
+        let identity = current_process();
+        let caller = Caller::Session(SessionCaller {
+            evidence: Evidence::Both,
+            session: Some(session),
+            harness: Some(identity),
+        });
+        let authorize = |probe| {
+            let registry = Credentials::with_probe(probe);
+            let (_, guard) = registry.issue(session);
+            let _binding = registry.bind_process(
+                identity.pid,
+                identity.start_time,
+                session,
+                PermissionMode::Ask,
+            );
+            registry.with_run_tool_authority(&caller, guard.generation, || ())
+        };
+        assert_eq!(authorize(|_| Liveness::Current), Some(()));
+        assert_eq!(authorize(|_| Liveness::Unknown), None);
     }
 
     #[test]

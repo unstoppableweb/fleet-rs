@@ -1118,6 +1118,11 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
         RequestBody::DiscardStagedUploads {
             session: session_id(),
         },
+        RequestBody::RunTool {
+            name: "fleet_sessions".into(),
+            args: serde_json::json!({"scope": "tree"}),
+        },
+        RequestBody::ListSessionMcpServers,
     ]
 }
 
@@ -1329,6 +1334,7 @@ pub(crate) fn plugin_entry() -> fleet_core::plugins::PluginEntry {
                 transport: "stdio".into(),
             }],
             hooks: 0,
+            extension: None,
         },
         warnings: vec!["a warning".into()],
         added_at: T0,
@@ -1838,6 +1844,16 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
                 seq: 17,
             },
         },
+        ResponseBody::ToolResult {
+            text: r#"{"ok":true,"sessions":[],"next_cursor":null}"#.into(),
+            is_error: false,
+        },
+        ResponseBody::SessionMcpServers(SessionMcpServers {
+            servers: vec![SessionMcpServer {
+                name: "docs".parse().unwrap(),
+                readiness: McpReadiness::Configured,
+            }],
+        }),
     ]
 }
 

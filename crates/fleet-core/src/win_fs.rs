@@ -33,6 +33,12 @@ pub const SHARE_READ: u32 = 0x0001;
 pub const SHARE_WRITE: u32 = 0x0002;
 pub const SHARE_NO_DELETE: u32 = SHARE_READ | SHARE_WRITE;
 pub const SHARE_ALL: u32 = 0x0007;
+pub const DRIVE_REMOVABLE: u32 = 2;
+pub const DRIVE_FIXED: u32 = 3;
+pub const DRIVE_REMOTE: u32 = 4;
+pub const DRIVE_RAMDISK: u32 = 6;
+pub const FILE_DEVICE_DISK: u32 = 0x0000_0007;
+pub const FILE_REMOTE_DEVICE: u32 = 0x0000_0010;
 const FILE_OPEN: u32 = 1;
 const FILE_CREATE: u32 = 2;
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
@@ -93,6 +99,11 @@ struct FileRenameInfoHead {
     file_name_length: u32,
     file_name: [u16; 1],
 }
+#[repr(C)]
+struct FileFsDeviceInfo {
+    device_type: u32,
+    characteristics: u32,
+}
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -106,6 +117,7 @@ unsafe extern "system" {
         f: u32,
         t: H,
     ) -> H;
+    fn GetDriveTypeW(root: *const u16) -> u32;
     fn GetFileInformationByHandle(f: H, i: *mut [u32; 13]) -> i32;
     fn GetFileInformationByHandleEx(f: H, class: i32, buf: H, len: u32) -> i32;
     fn GetFinalPathNameByHandleW(f: H, s: *mut u16, cap: u32, flags: u32) -> u32;
@@ -130,6 +142,7 @@ unsafe extern "system" {
         ea: H,
         el: u32,
     ) -> i32;
+    fn NtQueryVolumeInformationFile(h: H, io: *mut Iosb, info: H, len: u32, cls: u32) -> i32;
     fn NtSetInformationFile(h: H, io: *mut Iosb, info: H, len: u32, cls: u32) -> i32;
     fn RtlNtStatusToDosError(status: i32) -> u32;
 }
@@ -142,6 +155,55 @@ unsafe extern "system" {
 
 fn err_k(kind: ErrorKind, msg: &'static str) -> io::Error {
     io::Error::new(kind, msg)
+}
+
+/// Returns whether a Win32 `GetDriveTypeW` value identifies a local disk drive.
+#[must_use]
+pub const fn is_local_drive_type(drive_type: u32) -> bool {
+    matches!(drive_type, DRIVE_REMOVABLE | DRIVE_FIXED | DRIVE_RAMDISK)
+}
+
+/// Returns whether `FileFsDeviceInformation` fields describe a local disk device.
+#[must_use]
+pub const fn is_local_disk_device_info(device_type: u32, characteristics: u32) -> bool {
+    device_type == FILE_DEVICE_DISK && (characteristics & FILE_REMOTE_DEVICE) == 0
+}
+
+/// Checks `drive` via `GetDriveTypeW` and rejects non-local drive letters before open.
+pub fn ensure_local_drive_letter(drive: u8) -> io::Result<()> {
+    if !drive.is_ascii_alphabetic() {
+        return Err(err_k(ErrorKind::InvalidInput, "invalid drive letter"));
+    }
+    let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: `root` is a NUL-terminated UTF-16 drive root path.
+    let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+    if is_local_drive_type(kind) {
+        Ok(())
+    } else {
+        Err(err_k(ErrorKind::PermissionDenied, "non-local drive"))
+    }
+}
+
+/// Queries `FileFsDeviceInformation` on `file` and rejects remote or non-disk volumes.
+pub fn ensure_handle_on_local_disk(file: &File) -> io::Result<()> {
+    let mut iosb: Iosb = [0; 2];
+    let mut info = FileFsDeviceInfo {
+        device_type: 0,
+        characteristics: 0,
+    };
+    let len = u32::try_from(size_of::<FileFsDeviceInfo>()).unwrap_or(0);
+    let h = file.as_raw_handle();
+    // SAFETY: `file` owns a valid handle and `info` matches `FILE_FS_DEVICE_INFORMATION`.
+    let st =
+        unsafe { NtQueryVolumeInformationFile(h, &raw mut iosb, (&raw mut info).cast(), len, 4) };
+    if st < 0 {
+        return Err(ntstatus_to_io_error(st));
+    }
+    if is_local_disk_device_info(info.device_type, info.characteristics) {
+        Ok(())
+    } else {
+        Err(err_k(ErrorKind::PermissionDenied, "non-local volume"))
+    }
 }
 
 /// Handle-level identity backed by 128-bit `FileIdInfo` and `BY_HANDLE_FILE_INFORMATION`.
@@ -720,6 +782,25 @@ pub fn walk_existing_prefix_pinned_no_follow(
 /// Like [`walk_existing_prefix_pinned_no_follow`], calling `on_retry` on sharing retries.
 pub fn walk_existing_prefix_pinned_no_follow_with(
     path: &Path,
+    on_retry: impl FnMut(usize),
+) -> io::Result<(Vec<File>, Vec<OsString>)> {
+    walk_existing_prefix_pinned_inner(path, true, on_retry)
+}
+
+/// Like [`walk_existing_prefix_pinned_no_follow`], with one attempt per component.
+///
+/// # Errors
+/// Fails on root-only/relative/device paths, any reparse point (`PermissionDenied`),
+/// non-directory ancestors (`NotADirectory`), sharing violations, or OS errors.
+pub fn walk_existing_prefix_pinned_no_follow_no_retry(
+    path: &Path,
+) -> io::Result<(Vec<File>, Vec<OsString>)> {
+    walk_existing_prefix_pinned_inner(path, false, |_| {})
+}
+
+fn walk_existing_prefix_pinned_inner(
+    path: &Path,
+    retry: bool,
     mut on_retry: impl FnMut(usize),
 ) -> io::Result<(Vec<File>, Vec<OsString>)> {
     let (root_w, mut parts) = parse_walk_path(path)?;
@@ -736,11 +817,14 @@ pub fn walk_existing_prefix_pinned_no_follow_with(
     for i in 0..parent_count {
         let spec = (mid, SHARE_NO_DELETE, oe, dk, OBJ_CASE_INSENSITIVE);
         let cur = pinned.last().ok_or_else(|| io::Error::other("no root"))?;
-        match retry_sharing_with(
-            // SAFETY: Null security descriptor is always valid for `open_child_raw`.
-            || unsafe { open_child_raw(cur, &parts[i], spec, null_mut()) },
-            &mut on_retry,
-        ) {
+        // SAFETY: Null security descriptor is always valid for `open_child_raw`.
+        let open = || unsafe { open_child_raw(cur, &parts[i], spec, null_mut()) };
+        let res = if retry {
+            retry_sharing_with(open, &mut on_retry)
+        } else {
+            open()
+        };
+        match res {
             Ok(next) => pinned.push(next),
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 let tail = parts.split_off(i);
@@ -1297,7 +1381,7 @@ pub fn home_pipe_server_pid(home: &Path) -> Option<u32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs::OpenOptions;
     use std::io::{Read as _, Seek as _, SeekFrom};
     use std::os::windows::fs::OpenOptionsExt as _;
@@ -1329,7 +1413,7 @@ mod tests {
         fn SetKernelObjectSecurity(h: H, info: u32, sd: H) -> i32;
     }
 
-    fn create_ntfs_junction(junction: &Path, target: &Path) -> io::Result<()> {
+    pub(crate) fn create_ntfs_junction(junction: &Path, target: &Path) -> io::Result<()> {
         std::fs::create_dir(junction)?;
         let print = strip_verbatim(&target.canonicalize()?.to_string_lossy());
         let sub = format!(r"\??\{print}");
@@ -2172,5 +2256,45 @@ mod tests {
             assert_eq!(strip_prefix_ci(Path::new(p), Path::new(rt)), None);
             assert!(!path_starts_with_ci(Path::new(p), Path::new(rt)));
         }
+    }
+
+    #[test]
+    fn local_drive_and_volume_device_checks() {
+        for (drive_type, expected) in [
+            (0, false),
+            (1, false),
+            (DRIVE_REMOVABLE, true),
+            (DRIVE_FIXED, true),
+            (DRIVE_REMOTE, false),
+            (5, false),
+            (DRIVE_RAMDISK, true),
+        ] {
+            assert_eq!(is_local_drive_type(drive_type), expected, "{drive_type}");
+        }
+        assert!(is_local_disk_device_info(FILE_DEVICE_DISK, 0));
+        assert!(!is_local_disk_device_info(
+            FILE_DEVICE_DISK,
+            FILE_REMOTE_DEVICE
+        ));
+        assert!(!is_local_disk_device_info(0x14, 0));
+        assert!(!is_local_disk_device_info(0x14, FILE_REMOTE_DEVICE));
+
+        let root = tempfile::tempdir().unwrap();
+        let file_path = root.path().join("local.txt");
+        std::fs::write(&file_path, b"ok").unwrap();
+        let drive = match std::path::absolute(&file_path).unwrap().components().next() {
+            Some(std::path::Component::Prefix(p)) => match p.kind() {
+                std::path::Prefix::Disk(d) | std::path::Prefix::VerbatimDisk(d) => d,
+                other => panic!("unexpected prefix: {other:?}"),
+            },
+            other => panic!("unexpected component: {other:?}"),
+        };
+        ensure_local_drive_letter(drive).unwrap();
+        assert_eq!(
+            ensure_local_drive_letter(b'1').unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        let f = File::open(&file_path).unwrap();
+        ensure_handle_on_local_disk(&f).unwrap();
     }
 }

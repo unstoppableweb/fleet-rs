@@ -233,6 +233,34 @@ project   a repository fleet knows (it keeps its own bare mirror)
 - Modes (`--mode`): `ask` (default), `accept-edits`, `plan`, `full-access`. fleet
   never raises a session above the mode it was created with.
 
+## Run a Fleet tool
+
+Use `fleet run tool <tool-name> [<arguments>]` from a live local session with Fleet tools.
+The call needs the session credential in the environment of the process that runs it. Claude and Codex sessions get it. ACP agent sessions do not, so `fleet run tool` fails there. Fleet prints `Unauthorized: run tool requires a live local session with a matching credential and process tree` to stderr and returns exit `1`, also with `--json`. If the agent lists the Fleet MCP tools, use those tools instead.
+Pass one JSON object, or pass `-` to read the object from stdin.
+If you omit the arguments, Fleet uses `{}`.
+The read tools are `fleet_sessions`, `fleet_delegates`, `fleet_delegate_output`,
+`fleet_session_usage`, and `fleet_get_base_branch`.
+Fleet refuses all other tools. It does not start the daemon or fall back to MCP.
+A successful result is printed to stdout as JSON.
+A tool error without `--json` is printed to stderr as the error message, with exit `1`. With `--json`, the tool error result is printed to stdout as JSON, with exit `1`.
+Invalid CLI syntax returns exit `2`. A failure before the call (for example the daemon is not running, or the input is larger than the limit) prints a message to stderr and returns exit `1`.
+
+## List permitted managed MCP servers
+
+Run `fleet run mcp` without arguments in a live local Claude session on macOS or Linux.
+It needs Fleet tools, a dedicated process, matching session evidence and an effective `full-access` mode.
+Fleet lists only selected user-defined stdio servers with absolute commands and an exact operator rule in `[[mcp_servers.cli_read]]`.
+The rule, current server and session open must agree on the revision. No rule means an empty list.
+Do not change the rules yourself. Selection and server hints do not grant permission.
+
+Success returns exit `0` and JSON on stdout, with or without `--json`:
+`{"servers":[{"name":"docs","readiness":"configured"}]}`.
+`needs_value` means an unset slot. `configured` does not guarantee that the server runs.
+Fleet starts no server and calls no tool. Native MCP delivery stays the same.
+`refused` means the caller lacks permission. `unavailable` includes an absent or older daemon and a timeout.
+Both errors use stderr and exit `1`. Extra arguments return exit `2`.
+
 ## Tracked worktree base
 
 `fleet wt base <wt>` reads `{worktree, base_branch, effective_base}` (`--json`):
@@ -255,8 +283,9 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 ## Ground rules
 
 - Every command starts the daemon if it is not running, except
-  `fleet daemon status` (exit 3 when down) and `fleet daemon stop`. `fleet daemon start`
-  starts it explicitly (`--foreground` keeps it in your terminal; on Windows,
+  `fleet run tool`, `fleet run mcp`, `fleet daemon status` (exit 3 when down) and `fleet daemon stop`.
+  `fleet daemon start` starts it explicitly (`--foreground` keeps it in your
+  terminal; on Windows,
   `fleet` wires the foreground launcher with scoped Ctrl+C handling and `u8`
   exit-code forwarding—codes `0`–`255` pass through and other non-zero exit
   codes map to `1`—while full `fleetd.exe` startup remains blocked until
@@ -279,7 +308,10 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   returns an error and releases the starting lock for a retry. The default
   readiness budget is five minutes; a timeout fails
   with "fleetd did not become ready" and leaves the daemon working. Another
-  attempt waits for it without relaunching. `$FLEET_SPAWN_TIMEOUT` (whole seconds,
+  attempt waits for it without relaunching. During startup wait loops, a
+  token-based `Unauthorized` rejection retries once before failing, and a
+  session-credential-only `Unauthorized` rejection fails immediately without
+  retrying. `$FLEET_SPAWN_TIMEOUT` (whole seconds,
   1–86400) overrides the budget. `run/starting.json` is advisory startup progress,
   valid only while `run/fleetd.lock` is held. Only regular, non-symlink
   markers up to 4 KiB are read without blocking; special files, unreadable or
@@ -354,8 +386,9 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   starts, or restarts, the daemon of any root in that chain. If it is down,
   commands fail with "the person must start fleet", and `fleet daemon start
   --foreground` and `fleet daemon restart` refuse before stopping anything.
-  Ask the person; do not start it yourself. A daemon in another root
-  (`FLEET_HOME=$(mktemp -d)` for experiments) still starts as usual, and it
+  Ask the person; do not start it yourself. Neither `fleet run tool` nor `fleet run mcp` starts a daemon,
+  even in another root. Other commands keep their usual startup behavior in
+  another root (`FLEET_HOME=$(mktemp -d)` for experiments). That daemon
   stays in your session: it takes you for its person and its agents for
   agents. fleetd knows which session a command comes from (its process tree,
   plus the credential), whatever `--home` or the token file say.
@@ -406,6 +439,9 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   first-turn permission check still applies.
 - Data root: `--home DIR` or `$FLEET_HOME` (default `~/.fleet`). The daemon and its
   socket are per data root. A different root is a different, independent fleet.
+  `fleet run tool` and `fleet run mcp` select one root in this order: `--home`, `$FLEET_HOME`,
+  the first nonempty path in `$FLEET_SESSION_HOME`, then `~/.fleet`.
+  The marker `?` means the session path list is unavailable.
   Unix socket paths have a length limit: keep the root short (`/tmp/fl-x`).
 - `--json` works on every command: one JSON value on stdout, or JSON lines for
   streams (`fleet watch`, `--wait`, `session attach`). Prefer it when you parse.
@@ -417,12 +453,13 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   an active turn (`details.feature` says which; see "Conditional sends and steering").
   Unrelated `Unsupported` errors, including a stopped session that cannot resume or
   unsupported attachments, retain exit 1 even with `--if-state`/`--steer`.
-- Errors are one line on stderr, `fleet: <context>: <daemon message>`, even with
-  `--json`. Nothing machine-readable is printed on stdout for a failure. The one
-  exception is a refused conditional send or steer (exit 4 or 5) under `--json`: stderr
+- Most errors use one line on stderr, `fleet: <context>: <daemon message>`, even with
+  `--json`. For a refused conditional send or steer (exit 4 or 5) under `--json`, stderr
   then carries a JSON error object with `code` `state_mismatch` or `unsupported_feature`,
   and stdout stays empty. Other failures keep their usual text. Busy sends remain
   `Conflict`, exit 1, with commands to steer or wait.
+  With `fleet run tool --json`, Fleet prints broker tool errors as JSON to stdout and returns exit `1`.
+  Request errors, including `Unauthorized`, use stderr even with `--json`.
 - Account sign-in is the person's decision. fleetd refuses `fleet canopy login`,
   `fleet canopy logout`, `fleet canopy open` and `fleet mcp-server login` from an agent
   session (see "Person-only commands"): ask the person to run them; never route around
@@ -1845,7 +1882,9 @@ It shows public OAuth auth state and readiness and never prints a secret value.
 Add stdio servers with `--command`, optional repeatable `--arg` and `--env`
 slots. Add streamable HTTP servers with `--url`, optional repeatable `--header`
 slots and bearer or OAuth auth. A slot name without `=ref` is created unset;
-references must use `env:`, `file:` or `keychain:`. `--bearer` creates an unset
+references must use `env:`, `file:` or `keychain:`. `file:` paths accept
+`file:/...` or `file:~/...` on Unix, and `file:C:\...`, `file:~\...` or
+`file:~/...` on Windows. `--bearer` creates an unset
 bearer slot; on `add`, `--bearer-stdin` reads the bearer from one stdin line and
 stores it in fleet's vault in the same step. URLs cannot contain userinfo or a query. OAuth options configure
 scopes, client id and an optional loopback callback. With no `--scope`, sign-in asks
@@ -2118,7 +2157,9 @@ Always stop the daemon you started.
 - Never write into `~/.fleet`, `~/.claude`, `~/.codex` or an attached checkout by hand;
   go through fleet commands.
 - Secrets are references (`env:NAME`, `file:PATH`, `keychain:SERVICE/ACCOUNT`); never paste
-  a key into a command line, a config or a transcript.
+  a key into a command line, a config or a transcript. `file:` paths accept
+  `file:/...` or `file:~/...` on Unix, and `file:C:\...`, `file:~\...` or
+  `file:~/...` on Windows.
 - Builds: ferric is off by default. With `[agents.build] enabled = true`, the
   ferric cargo shim is first on the agent's `PATH`. Ferric sets
   `CARGO_BUILD_JOBS`. Fleet sets `CARGO_INCREMENTAL=0` unless

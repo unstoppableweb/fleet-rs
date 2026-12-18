@@ -617,6 +617,13 @@ pub enum RequestBody {
     },
 
     // -- sessions ----------------------------------------------------------
+    /// Call an available Fleet tool as the authenticated local session.
+    RunTool {
+        name: String,
+        args: serde_json::Value,
+    },
+    /// Lists managed MCP servers permitted to the authenticated Claude session.
+    ListSessionMcpServers,
     /// Answered with `Sessions`.
     ListSessions {
         /// Server-side filter.
@@ -1927,6 +1934,8 @@ impl RequestBody {
         "repair_acp_binding",
         "acp_fences",
         "discard_staged_uploads",
+        "run_tool",
+        "list_session_mcp_servers",
     ];
 
     /// Whether `method` names a request this build knows.
@@ -1960,6 +1969,8 @@ impl RequestBody {
             Self::AttachWorktree { .. } => "attach_worktree",
             Self::AttachWorktrees { .. } => "attach_worktrees",
             Self::DetachWorktree { .. } => "detach_worktree",
+            Self::RunTool { .. } => "run_tool",
+            Self::ListSessionMcpServers => "list_session_mcp_servers",
             Self::ListSessions { .. } => "list_sessions",
             Self::GetSession { .. } => "get_session",
             Self::GetSessionUsage { .. } => "get_session_usage",

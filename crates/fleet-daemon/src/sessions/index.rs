@@ -239,8 +239,11 @@ pub(super) struct Live {
     pub(super) generation: Generation,
     pub(super) writer_life: Option<(i64, i64)>,
     pub(super) worktree: Option<WorktreeId>,
-    /// Its harness was given the fleet tools at the open (`OpenGrant::tools`).
+    /// Its harness can send focused responses.
     pub(super) fleet_tools: bool,
+    /// The broker granted Fleet tools for this open.
+    pub(super) tool_grant: bool,
+    pub(super) credential_generation: Option<u64>,
     tx: mpsc::Sender<Command>,
     pub(super) handle: Arc<dyn HarnessSession>,
     /// Process identities served by this open and the current floor callbacks
@@ -419,6 +422,15 @@ impl Live {
         self.process_bindings.identities()
     }
 
+    pub(super) fn dedicated_root(&self, root: crate::ctx::ProcessIdentity) -> bool {
+        let state = self.process_bindings.state.lock();
+        state.active
+            && !state.pooled
+            && !state.unresolved
+            && state.identities.len() == 1
+            && state.identities.contains_key(&root)
+    }
+
     pub(super) fn bound_harness_process(&self, pid: u32) -> Option<crate::ctx::ProcessIdentity> {
         let bindings = self.process_bindings.state.lock();
         let mut matching = bindings
@@ -480,6 +492,8 @@ impl Live {
             writer_life: None,
             worktree: session.worktree_id,
             fleet_tools: false,
+            tool_grant: false,
+            credential_generation: None,
             tx,
             handle,
             process_bindings,
@@ -521,11 +535,14 @@ impl Live {
     /// The row a read shows: the stored one while a handoff's target is not
     /// committed yet, else the live one.
     pub(super) fn shown_row(&self) -> Session {
-        self.provisional
-            .lock()
-            .as_deref()
-            .cloned()
-            .unwrap_or_else(|| self.row.lock().clone())
+        self.with_shown_row(Session::clone)
+    }
+
+    pub(super) fn with_shown_row<T>(&self, use_row: impl FnOnce(&Session) -> T) -> T {
+        match self.provisional.lock().as_deref() {
+            Some(row) => use_row(row),
+            None => use_row(&self.row.lock()),
+        }
     }
 
     /// Whether this session may be parked right now without losing work (the
@@ -614,7 +631,7 @@ impl std::fmt::Debug for Live {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct Generation(Arc<()>);
+pub(crate) struct Generation(pub(super) Arc<Notify>);
 
 impl PartialEq for Generation {
     fn eq(&self, other: &Self) -> bool {
@@ -743,13 +760,24 @@ impl Index {
         }
     }
 
+    pub(super) fn with_live<T>(
+        &self,
+        id: SessionId,
+        use_live: impl FnOnce(&Live) -> Option<T>,
+    ) -> Option<T> {
+        match self.map.read().get(&id) {
+            Some(Slot::Live(live)) => use_live(live),
+            _ => None,
+        }
+    }
+
     /// Reserves `id` for an operation that must be the only one touching it.
     pub(super) fn try_claim(&self, id: SessionId) -> Result<Generation, Slot> {
         use std::collections::hash_map::Entry;
         match self.map.write().entry(id) {
             Entry::Occupied(e) => Err(e.get().clone()),
             Entry::Vacant(e) => {
-                let generation = Generation(Arc::new(()));
+                let generation = Generation(Arc::new(Notify::new()));
                 e.insert(Slot::Opening(generation.clone()));
                 self.claims.lock().entry(id).or_default().0 += 1;
                 Ok(generation)
@@ -801,6 +829,7 @@ impl Index {
         }
         map.remove(&live.id);
         drop(map);
+        live.generation.0.notify_waiters();
         self.slot_changed.notify_waiters();
     }
 

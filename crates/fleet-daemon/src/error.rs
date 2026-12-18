@@ -49,6 +49,13 @@ pub struct ServiceError {
 }
 
 impl ServiceError {
+    pub(crate) fn run_tool_unauthorized() -> Self {
+        Self::new(
+            ErrorCode::Unauthorized,
+            "run tool requires a live local session with a matching credential and process tree",
+        )
+    }
+
     /// Builds an error with `code`.
     #[must_use]
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {

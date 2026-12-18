@@ -30,7 +30,7 @@ mod builtin;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use compact_str::CompactString;
@@ -38,18 +38,19 @@ use data_encoding::HEXLOWER;
 use fleet_core::mcp_servers::{McpServerName, McpServerUsage};
 use fleet_core::model::{HarnessKind, HarnessRef};
 use fleet_core::plugins::{
-    CatalogEffect, MAX_MARKETPLACE_PLUGINS, MAX_USAGE_SESSIONS, MarketplacePreview, PluginEntry,
-    PluginInventory, PluginLayoutKind, PluginMcpServer, PluginMember, PluginPatch, PluginPreview,
-    PluginSelection, PluginSource, PluginUpdate, PluginUsage, SelectionRecord, SkippedPlugin,
+    CatalogEffect, EXTENSION_WARNING_PREFIX, MAX_MARKETPLACE_PLUGINS, MAX_USAGE_SESSIONS,
+    MarketplacePreview, PluginEntry, PluginExtension, PluginInventory, PluginLayoutKind,
+    PluginMcpServer, PluginMember, PluginPatch, PluginPreview, PluginSelection, PluginSource,
+    PluginUpdate, PluginUsage, SelectionRecord, SkippedPlugin,
 };
 use fleet_core::{ProjectId, SessionId, Timestamp};
 use fleet_git::{GitCall, GitRunner, Priority};
 use fleet_harness::{McpServerSpec, McpTransport as SpecTransport, PluginSet};
 use fleet_plugins::{
     EffectiveError, EffectivePlugin, FileMap, FileMapLimits, GcReport, Layout, LinkFarm, McpServer,
-    McpTransport, Plugin, PluginError, PluginRef, PluginStore, ProjectionError, ReadDirOptions,
-    RootId, build_effective, build_effective_for_agents_dir, declared_mcp_servers, detect_layouts,
-    read_dir, stub_root,
+    McpTransport, Plugin, PluginError, PluginRef, PluginStore, ProjectionError, RootId,
+    build_effective, build_effective_for_agents_dir, declared_mcp_servers, detect_layouts,
+    read_catalog_dir, strip_extension_files, stub_root, validate_extension,
 };
 use fleet_protocol::event::Catalog;
 use fleet_store::{SelectionScope, Store, WriteCmd};
@@ -229,6 +230,7 @@ pub struct PluginService {
     catalog_lock: AsyncMutex<()>,
     /// Serializes read-modify-write of stored selections.
     selection_lock: Arc<AsyncMutex<()>>,
+    sessions: OnceLock<Weak<crate::sessions::SessionManager>>,
     /// Where catalog and project-default changes are announced.
     catalogs: CatalogEvents,
 }
@@ -271,6 +273,7 @@ impl PluginService {
             memo: Mutex::new(HashMap::new()),
             catalog_lock: AsyncMutex::new(()),
             selection_lock: Arc::new(AsyncMutex::new(())),
+            sessions: OnceLock::new(),
             catalogs,
         };
         // Refresh before restoring sessions; record bumps enabled selections
@@ -312,6 +315,16 @@ impl PluginService {
     #[must_use]
     pub(crate) fn selection_lock(&self) -> Arc<AsyncMutex<()>> {
         Arc::clone(&self.selection_lock)
+    }
+
+    pub(crate) fn register_sessions(&self, sessions: Weak<crate::sessions::SessionManager>) {
+        let _ = self.sessions.set(sessions);
+    }
+
+    pub(crate) fn invalidate_mcp_list(&self, id: SessionId) {
+        if let Some(sessions) = self.sessions.get().and_then(Weak::upgrade) {
+            sessions.invalidate_mcp_list(id);
+        }
     }
 
     /// Catalog lock for the atomic importer migration. Catalog mutations take
@@ -637,6 +650,7 @@ impl PluginService {
             }
             record.generation += 1;
             let session = SessionId::from_uuid(uuid::Uuid::from_bytes(id));
+            self.invalidate_mcp_list(session);
             affected.push(session);
             writes.push(WriteCmd::PutPluginSelection {
                 scope: SelectionScope::Session(session),
@@ -676,6 +690,7 @@ impl PluginService {
                 "session" => {
                     record.generation += 1;
                     let session = SessionId::from_uuid(uuid::Uuid::from_bytes(id));
+                    self.invalidate_mcp_list(session);
                     change.affected_sessions.push(session);
                     SelectionScope::Session(session)
                 }
@@ -1224,6 +1239,7 @@ impl PluginService {
         session: SessionId,
         record: SelectionRecord,
     ) -> ServiceResult<()> {
+        self.invalidate_mcp_list(session);
         self.db
             .write(WriteCmd::PutPluginSelection {
                 scope: SelectionScope::Session(session),
@@ -1888,13 +1904,14 @@ struct Inspected {
     files: FileMap,
     parsed: Plugin,
     mcp: Vec<McpServer>,
+    extension: bool,
     warnings: Vec<String>,
 }
 
 /// Reads `dir` as a plugin: layout, manifest, inventory, MCP declarations.
 /// Stores nothing. `label` names the directory in error messages.
 fn inspect_blocking(dir: &Path, label: &str) -> ServiceResult<Inspected> {
-    let files = read_dir(dir, &ReadDirOptions::default())
+    let (mut files, problem) = read_catalog_dir(dir)
         .map_err(|e| ServiceError::invalid(format!("reading {label}: {e}")))?;
     let layouts = detect_layouts(&files);
     // Same preference as `Plugin::detect`: Claude, Codex, Source, Antigravity.
@@ -1919,6 +1936,14 @@ fn inspect_blocking(dir: &Path, label: &str) -> ServiceResult<Inspected> {
         )));
     }
     let mut warnings = parsed.warnings.clone();
+    let extension = match problem.map_or_else(|| validate_extension(&files, name), Err) {
+        Ok(present) => present,
+        Err(error) => {
+            strip_extension_files(&mut files);
+            warnings.push(format!("{EXTENSION_WARNING_PREFIX}{error}"));
+            false
+        }
+    };
     let mcp = match declared_mcp_servers(&files, layout) {
         Ok(servers) => servers,
         Err(e) => {
@@ -1930,6 +1955,7 @@ fn inspect_blocking(dir: &Path, label: &str) -> ServiceResult<Inspected> {
         files,
         parsed,
         mcp,
+        extension,
         warnings,
     })
 }
@@ -2014,6 +2040,10 @@ fn entry_of(inspected: &Inspected, source: PluginSource, plugin: &PluginRef) -> 
             })
             .collect(),
         hooks: u32::try_from(parsed.hooks.len()).unwrap_or(u32::MAX),
+        extension: inspected.extension.then(|| PluginExtension {
+            id: parsed.manifest.name.as_str().into(),
+            executable: true,
+        }),
     };
     PluginEntry {
         builtin: false,
@@ -2389,6 +2419,352 @@ fn read_marketplace_json(file: std::fs::File) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod extension {
+        use super::*;
+
+        const COMPONENT: &[u8] = b"\0asm\x0d\0\x01\0";
+        const TOOL: &str = r#"
+            [[tools]]
+            name = "add_item"
+            description = "Add an item."
+            input_schema = { type = "object" }
+        "#;
+        const TAB: &str = r#"
+            [[tabs]]
+            id = "checklist"
+            title = "Checklist"
+        "#;
+
+        fn fixture() -> (tempfile::TempDir, PathBuf, PluginStore) {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("checklist");
+            for folder in [".claude-plugin", ".antigravity-plugin", "skills/example"] {
+                std::fs::create_dir_all(dir.join(folder)).unwrap();
+            }
+            for marker in [
+                ".claude-plugin/plugin.json",
+                ".antigravity-plugin/plugin.json",
+            ] {
+                std::fs::write(dir.join(marker), r#"{"name":"checklist"}"#).unwrap();
+            }
+            std::fs::write(
+                dir.join("skills/example/SKILL.md"),
+                "---\nname: example\ndescription: An example.\n---\nUse this skill.\n",
+            )
+            .unwrap();
+            let store = PluginStore::open(tmp.path().join("store")).unwrap();
+            (tmp, dir, store)
+        }
+
+        fn manifest(dir: &Path, body: &str) {
+            std::fs::write(dir.join("fleet-extension.toml"), body).unwrap();
+        }
+
+        fn source(dir: &Path) -> PluginSource {
+            PluginSource::Path {
+                path: dir.to_path_buf(),
+                root: None,
+            }
+        }
+
+        fn assert_omitted(files: &FileMap) {
+            assert!(!files.contains_key("fleet-extension.toml"));
+            assert!(!files.contains_key("extension.wasm"));
+            assert!(files.contains_key("skills/example/SKILL.md"));
+        }
+
+        fn assert_refused(entry: &PluginEntry, code: &str) {
+            let warnings: Vec<_> = entry
+                .warnings
+                .iter()
+                .filter(|warning| warning.starts_with("extension ignored ["))
+                .collect();
+            assert_eq!(warnings.len(), 1, "expected {code}");
+            assert!(warnings[0].starts_with(&format!("extension ignored [{code}]: ")));
+            assert!(warnings[0].is_ascii() && warnings[0].len() <= 128);
+            assert!(
+                serde_json::to_value(&entry.inventory)
+                    .unwrap()
+                    .get("extension")
+                    .is_none()
+            );
+            assert_eq!(entry.inventory.skills[0].name, "example");
+        }
+
+        #[test]
+        fn ingest_keeps_component_name_without_exact_manifest() {
+            let (_tmp, dir, store) = fixture();
+            let assets = [
+                ("extension.wasm", "asset"),
+                ("Fleet-Extension.toml", "metadata"),
+            ];
+            for (path, contents) in assets {
+                std::fs::write(dir.join(path), contents).unwrap();
+            }
+            let entry = ingest_blocking(&store, &dir, "checklist", source(&dir)).unwrap();
+            assert!(entry.warnings.is_empty(), "{:?}", entry.warnings);
+            assert!(entry.inventory.extension.is_none());
+            let stored = store.read_root(&plugin_ref(&entry).unwrap()).unwrap();
+            for (path, contents) in assets {
+                assert_eq!(&stored[path][..], contents.as_bytes());
+            }
+        }
+
+        #[test]
+        fn ingest_keeps_component_directory_without_manifest() {
+            let (_tmp, dir, store) = fixture();
+            let asset = "Extension.wasm/assets/data.txt";
+            std::fs::create_dir_all(dir.join("Extension.wasm/assets")).unwrap();
+            std::fs::write(dir.join(asset), "asset").unwrap();
+            let entry = ingest_blocking(&store, &dir, "checklist", source(&dir)).unwrap();
+            assert!(entry.warnings.is_empty(), "{:?}", entry.warnings);
+            assert!(entry.inventory.extension.is_none());
+            let stored = store.read_root(&plugin_ref(&entry).unwrap()).unwrap();
+            assert_eq!(&stored[asset][..], b"asset");
+        }
+
+        #[test]
+        fn effective_root_keeps_stored_assets_without_manifest() {
+            for path in ["extension.wasm", "Extension.wasm/assets/data.txt"] {
+                let (_tmp, dir, store) = fixture();
+                let asset = dir.join(path);
+                std::fs::create_dir_all(asset.parent().unwrap()).unwrap();
+                std::fs::write(asset, "asset").unwrap();
+                let root = store.ingest_dir(&dir).unwrap();
+                let built =
+                    build_effective(&store, &root, Layout::Claude, &BTreeSet::new()).unwrap();
+                let effective = store.read_root(&built.plugin).unwrap();
+                assert_eq!(
+                    effective.get(path).map(bytes::Bytes::as_ref),
+                    Some(b"asset".as_slice())
+                );
+                assert!(built.warnings.is_empty(), "{:?}", built.warnings);
+            }
+        }
+
+        #[test]
+        fn a_mixed_plugin_keeps_its_extension_out_of_harness_roots() {
+            let (_tmp, dir, store) = fixture();
+            manifest(
+                &dir,
+                &format!("api = '0.1'\ngrants = ['tools', 'ui.session_panel']\n{TOOL}{TAB}"),
+            );
+            std::fs::write(dir.join("extension.wasm"), COMPONENT).unwrap();
+            let entry = ingest_blocking(&store, &dir, "checklist", source(&dir)).unwrap();
+            let root = plugin_ref(&entry).unwrap();
+            for layout in [Layout::Claude, Layout::Codex, Layout::Agy] {
+                let built = if layout == Layout::Agy {
+                    build_effective_for_agents_dir(&store, &root, layout, &BTreeSet::new())
+                } else {
+                    build_effective(&store, &root, layout, &BTreeSet::new())
+                }
+                .unwrap();
+                assert_omitted(&store.read_root(&built.plugin).unwrap());
+            }
+            let files = store.read_root(&root).unwrap();
+            assert!(files.contains_key("fleet-extension.toml"));
+            assert_eq!(&files["extension.wasm"][..], COMPONENT);
+            assert_eq!(
+                serde_json::to_value(&entry.inventory).unwrap()["extension"],
+                serde_json::json!({"id": "checklist", "executable": true}),
+            );
+        }
+
+        #[test]
+        fn a_duplicate_tool_refuses_only_the_extension() {
+            let (_tmp, dir, store) = fixture();
+            manifest(&dir, &format!("api = '0.1'\n{TOOL}{TOOL}"));
+            std::fs::write(dir.join("extension.wasm"), COMPONENT).unwrap();
+            let (inspected, root) = preview_blocking(&dir, "checklist").unwrap();
+            assert_refused(
+                &entry_of(&inspected, source(&dir), &root),
+                "duplicate_tool_id",
+            );
+            assert!(!store.contains(&root));
+            let added = ingest_blocking(&store, &dir, "checklist", source(&dir)).unwrap();
+            assert_eq!(added.name, "checklist");
+            assert_eq!(added.root, root.id().to_hex());
+            assert_omitted(&store.read_root(&root).unwrap());
+        }
+
+        #[test]
+        fn component_size_limit_refuses_only_the_extension() {
+            let (_tmp, dir, store) = fixture();
+            manifest(&dir, "api = '0.1'");
+            let path = dir.join("extension.wasm");
+            std::fs::write(&path, COMPONENT).unwrap();
+            let component = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            component.set_len(16 * 1024 * 1024 + 1).unwrap();
+            let added = ingest_blocking(&store, &dir, "checklist", source(&dir))
+                .expect("the ordinary plugin is published");
+            assert_refused(&added, "component_too_large");
+            assert_omitted(&store.read_root(&plugin_ref(&added).unwrap()).unwrap());
+            component.set_len(16 * 1024 * 1024).unwrap();
+            let (inspected, root) = preview_blocking(&dir, "checklist").unwrap();
+            let entry = entry_of(&inspected, source(&dir), &root);
+            assert_eq!(
+                serde_json::to_value(entry.inventory).unwrap()["extension"]["executable"],
+                true
+            );
+        }
+
+        #[test]
+        fn manifest_size_limit_is_inclusive() {
+            let (_tmp, dir, _store) = fixture();
+            std::fs::write(dir.join("extension.wasm"), COMPONENT).unwrap();
+            let header = "api = '0.1'\n";
+            let mut body = format!("{header}{}", " ".repeat(1024 * 1024 - header.len()));
+            manifest(&dir, &body);
+            let (files, problem) = read_catalog_dir(&dir).unwrap();
+            assert!(problem.is_none());
+            assert!(validate_extension(&files, "checklist").unwrap());
+
+            body.push(' ');
+            manifest(&dir, &body);
+            let warning = "[manifest_too_large]: The extension manifest is larger than 1048576 bytes and is ignored.";
+            let (files, problem) = read_catalog_dir(&dir).unwrap();
+            assert_eq!(
+                problem.map(|error| error.to_string()).as_deref(),
+                Some(warning)
+            );
+            assert_omitted(&files);
+            let options = fleet_plugins::ReadDirOptions::default();
+            let full = fleet_plugins::read_dir(&dir, &options).unwrap();
+            assert_eq!(
+                validate_extension(&full, "checklist")
+                    .unwrap_err()
+                    .to_string(),
+                warning
+            );
+        }
+
+        #[test]
+        fn manifest_nesting_is_bounded() {
+            let (_tmp, dir, _store) = fixture();
+            std::fs::write(dir.join("extension.wasm"), COMPONENT).unwrap();
+            let header = "api = '0.1'\n[[tools]]\nname = 'item'\ndescription = 'Item'\n";
+            let schema = "[tools.input_schema]\ntype = 'object'\n";
+            for depth in [2, 28] {
+                let keys = "item.".repeat(depth);
+                let inline = "{item = ".repeat(depth);
+                for body in [
+                    format!("{schema}[tools.input_schema.{keys}leaf]\nvalue = true"),
+                    format!("{schema}[[tools.input_schema.{keys}leaf]]\nvalue = true"),
+                    format!("{schema}{keys}leaf = true"),
+                    format!(
+                        "input_schema = {{type = 'object', item = {inline}true{}}}",
+                        "}".repeat(depth)
+                    ),
+                    format!(
+                        "{schema}item = {}true{}",
+                        "[".repeat(depth),
+                        "]".repeat(depth)
+                    ),
+                ] {
+                    let contents = format!("{header}{body}\n");
+                    assert!(contents.len() < 1024 * 1024);
+                    manifest(&dir, &contents);
+                    let (inspected, root) = preview_blocking(&dir, "checklist").unwrap();
+                    let entry = entry_of(&inspected, source(&dir), &root);
+                    if depth == 2 {
+                        assert!(entry.inventory.extension.is_some(), "{body}");
+                    } else {
+                        assert_refused(&entry, "invalid_manifest");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn schema_table_checks_use_its_fields() {
+            let (_tmp, dir, _store) = fixture();
+            std::fs::write(dir.join("extension.wasm"), COMPONENT).unwrap();
+            for value in ["nan", "1979-05-27"] {
+                let tool = TOOL.replace(
+                    "type = \"object\"",
+                    &format!("type = 'object', properties = {{ item = {{ default = {value} }} }}"),
+                );
+                manifest(&dir, &format!("api = '0.1'\n{tool}"));
+                let (inspected, root) = preview_blocking(&dir, "checklist").unwrap();
+                assert_refused(&entry_of(&inspected, source(&dir), &root), "invalid_schema");
+            }
+        }
+
+        #[test]
+        fn manifest_limits_and_field_types_are_checked() {
+            let (_tmp, dir, _store) = fixture();
+            let path = dir.join("extension.wasm");
+            std::fs::write(&path, COMPONENT).unwrap();
+            let schema = |size: usize| {
+                format!(
+                    "[[tools]]\nname = 'a'\ndescription = 'A'\ninput_schema = {{ type = 'object', title = '{}' }}",
+                    "a".repeat(size - 28)
+                )
+            };
+            for (code, body) in [
+                ("unknown_grant", "grants = ['unknown']".into()),
+                ("invalid_manifest", "component = '../other.wasm'".into()),
+                (
+                    "invalid_tool_name",
+                    TOOL.replace("add_item", &"a".repeat(25)),
+                ),
+                ("invalid_tab_id", TAB.replace("checklist", "../tab")),
+                ("duplicate_tab_id", TAB.repeat(2)),
+                ("too_many_tabs", TAB.repeat(5)),
+                ("too_many_tools", TOOL.repeat(33)),
+                ("invalid_schema", TOOL.replace("object", "array")),
+                ("schema_too_large", schema(16 * 1024 + 1)),
+            ] {
+                manifest(&dir, &format!("api = '0.1'\n{body}"));
+                let (inspected, root) = preview_blocking(&dir, "checklist").unwrap();
+                assert_refused(&entry_of(&inspected, source(&dir), &root), code);
+            }
+            for (code, body, bytes) in [
+                ("unsupported_api", "api = '0.2'", COMPONENT),
+                (
+                    "invalid_component",
+                    "api = '0.1'",
+                    b"\0asm\x01\0\0\0".as_slice(),
+                ),
+            ] {
+                manifest(&dir, body);
+                std::fs::write(&path, bytes).unwrap();
+                let (inspected, root) = preview_blocking(&dir, "checklist").unwrap();
+                assert_refused(&entry_of(&inspected, source(&dir), &root), code);
+            }
+            let (_missing_tmp, missing, _missing_store) = fixture();
+            manifest(&missing, "api = '0.1'");
+            let (inspected, root) = preview_blocking(&missing, "checklist").unwrap();
+            assert_refused(
+                &entry_of(&inspected, source(&missing), &root),
+                "component_missing",
+            );
+
+            std::fs::write(&path, COMPONENT).unwrap();
+            manifest(&dir, &format!("api = '0.1'\n{}", schema(16 * 1024)));
+            let (inspected, root) = preview_blocking(&dir, "checklist").unwrap();
+            let entry = entry_of(&inspected, source(&dir), &root);
+            assert_eq!(
+                serde_json::to_value(entry.inventory).unwrap()["extension"]["executable"],
+                true
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn an_unsafe_component_entry_refuses_only_the_extension() {
+            let (tmp, dir, store) = fixture();
+            manifest(&dir, "api = '0.1'");
+            let target = tmp.path().join("component");
+            std::fs::write(&target, COMPONENT).unwrap();
+            std::os::unix::fs::symlink(target, dir.join("extension.wasm")).unwrap();
+            let added = ingest_blocking(&store, &dir, "checklist", source(&dir))
+                .expect("the ordinary plugin is published");
+            assert_refused(&added, "unsafe_path");
+            assert_omitted(&store.read_root(&plugin_ref(&added).unwrap()).unwrap());
+        }
+    }
 
     #[test]
     fn names_are_validated() {

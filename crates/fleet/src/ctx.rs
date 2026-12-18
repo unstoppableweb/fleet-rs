@@ -17,8 +17,12 @@ pub(crate) struct Ctx {
 impl Ctx {
     pub(crate) fn new(cli: &Cli) -> Self {
         let home = cli.home.as_deref().filter(|p| !p.as_os_str().is_empty());
+        let session_home = (home.is_none()
+            && matches!(cli.command, crate::cli::Command::Run { .. }))
+        .then(fleet_core::session_credential::session_homes_from_env)
+        .and_then(|homes| homes.into_iter().next());
         Self {
-            paths: Paths::resolve(home),
+            paths: Paths::resolve(home.or(session_home.as_deref())),
             json: cli.json,
             spawn: SpawnOptions {
                 fleetd_bin: cli.fleetd.clone().filter(|p| !p.as_os_str().is_empty()),
@@ -115,17 +119,19 @@ impl Ctx {
             match Client::connect_with(&self.paths, &attempt_opts).await {
                 Ok(client) => return Ok(Some(client)),
                 Err(ClientError::NotRunning(_)) => return Ok(None),
-                Err(ClientError::Io { source, context })
-                    if (source.kind() == std::io::ErrorKind::ConnectionAborted
-                        || source.raw_os_error() == Some(32))
+                Err(error)
+                    if (error.is_outdated_discovery()
+                        || matches!(
+                            &error,
+                            ClientError::Io { source, .. } if source.raw_os_error() == Some(32)
+                        ))
                         && tokio::time::Instant::now() < dl =>
                 {
                     let sleep_for =
                         delay.min(dl.saturating_duration_since(tokio::time::Instant::now()));
                     tokio::time::sleep(sleep_for).await;
                     if tokio::time::Instant::now() >= dl {
-                        return Err(ClientError::Io { context, source })
-                            .context("could not connect to the fleet daemon");
+                        return Err(error).context("could not connect to the fleet daemon");
                     }
                     delay = (delay * 2).min(std::time::Duration::from_millis(100));
                 }

@@ -141,3 +141,5 @@ expression: "lines.join(\"\\n\")"
 {"type":"request","data":{"id":135,"body":{"method":"repair_acp_binding","params":{"id":"ses_0000000000000000000000030c"}}}}
 {"type":"request","data":{"id":136,"body":{"method":"acp_fences","params":{}}}}
 {"type":"request","data":{"id":139,"body":{"method":"discard_staged_uploads","params":{"session":"ses_0000000000000000000000030c"}}}}
+{"type":"request","data":{"id":140,"body":{"method":"run_tool","params":{"name":"fleet_sessions","args":{"scope":"tree"}}}}}
+{"type":"request","data":{"id":141,"body":{"method":"list_session_mcp_servers"}}}

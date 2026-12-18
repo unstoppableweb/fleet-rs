@@ -156,6 +156,11 @@ impl Connector {
         let Some(discovery) = paths.read_discovery_until(deadline).await? else {
             return Err(ClientError::NotRunning(paths.socket.clone()));
         };
+        if discovery.pid == 0 {
+            return Err(ClientError::ServerIdentity(
+                "invalid discovery daemon pid 0".into(),
+            ));
+        }
         let token = self.resolve_token(paths.read_token_until(deadline).await)?;
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let (stream, server_pid, server_handle) =
@@ -179,23 +184,50 @@ impl Connector {
     }
 }
 
-/// Validates that the discovery file specifies a local Windows named-pipe path.
+/// Validates that the discovery file specifies a local `fleetd` Windows named-pipe path.
 #[cfg(windows)]
 pub(crate) fn validate_local_pipe_path(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
-    const PFX: &[u8] = br"\\.\pipe\";
-    let invalid = |m| std::io::Error::new(std::io::ErrorKind::InvalidInput, m);
-    let u: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if u.contains(&0) {
+    const PIPE_PREFIX: &[u8] = br"\\.\pipe\";
+    const NAME_PREFIX: &[u8] = b"fleetd-";
+    const MIN_HEX_LEN: usize = 16;
+    const MAX_HEX_LEN: usize = 64;
+
+    let invalid = |msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
         return Err(invalid("named pipe path contains embedded NUL"));
     }
-    let ok = u.len() > PFX.len()
-        && u[..PFX.len()]
+    let Some((prefix, rest)) = wide.split_at_checked(PIPE_PREFIX.len()) else {
+        return Err(invalid(
+            r"expected local named pipe path under \\.\pipe\fleetd-<hex>",
+        ));
+    };
+    let prefix_ok = prefix
+        .iter()
+        .zip(PIPE_PREFIX)
+        .all(|(&a, &e)| u8::try_from(a).is_ok_and(|b| b.to_ascii_lowercase() == e));
+    if !prefix_ok {
+        return Err(invalid(
+            r"expected local named pipe path under \\.\pipe\fleetd-<hex>",
+        ));
+    }
+    let Some((name_prefix, suffix)) = rest.split_at_checked(NAME_PREFIX.len()) else {
+        return Err(invalid(
+            r"expected local named pipe path under \\.\pipe\fleetd-<hex>",
+        ));
+    };
+    let name_ok = name_prefix
+        .iter()
+        .zip(NAME_PREFIX)
+        .all(|(&a, &e)| u8::try_from(a).is_ok_and(|b| b == e));
+    let hex_ok = (MIN_HEX_LEN..=MAX_HEX_LEN).contains(&suffix.len())
+        && suffix
             .iter()
-            .zip(PFX)
-            .all(|(&a, &e)| u8::try_from(a).is_ok_and(|b| b.to_ascii_lowercase() == e));
-    ok.then_some(())
-        .ok_or_else(|| invalid(r"expected local named pipe path under \\.\pipe\"))
+            .all(|&c| u8::try_from(c).is_ok_and(|b| b.is_ascii_hexdigit()));
+    (name_ok && hex_ok)
+        .then_some(())
+        .ok_or_else(|| invalid(r"expected local named pipe path under \\.\pipe\fleetd-<hex>"))
 }
 
 #[cfg(windows)]
@@ -217,7 +249,12 @@ async fn connect_named_pipe(
     let io_err = |op, err| ClientError::io(format!("{op} {}", path.display()), err);
     let id_err =
         |e: std::io::Error| ClientError::ServerIdentity(format!("{}: {e}", path.display()));
-    validate_local_pipe_path(path).map_err(|e| io_err("connect", e))?;
+    if expected == Some(0) {
+        return Err(ClientError::ServerIdentity(
+            "invalid expected daemon pid 0".into(),
+        ));
+    }
+    validate_local_pipe_path(path).map_err(|e| ClientError::io("connect local named pipe", e))?;
     let (dl, mut delay) = (
         tokio::time::Instant::now() + timeout,
         Duration::from_millis(5),

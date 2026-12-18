@@ -626,7 +626,7 @@ async fn read_attached(
     let mut by_path = Vec::new();
     let mut images = Vec::new();
     for (path, meta) in attachments::attached(input) {
-        match attachments::read_inline_image(session, input, path, meta, true).await? {
+        match attachments::read_inline_image(session, input, &path, meta, true).await? {
             Some(image) => images.push(image),
             None => by_path.push(path),
         }

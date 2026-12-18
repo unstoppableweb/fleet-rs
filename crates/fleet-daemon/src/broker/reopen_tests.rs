@@ -53,6 +53,336 @@ use crate::{DaemonConfig, DriverRegistry, Kernel, Paths};
 const LONG: &str = "fake:chunks=200,interval_ms=100";
 const WAIT: Duration = Duration::from_secs(30);
 
+async fn run_tool_refusal(case: &str) {
+    use crate::ctx::{Caller, Evidence, ProcessIdentity, SessionCaller};
+    use fleet_core::model::PermissionMode::Ask;
+    use fleet_protocol::ErrorCode;
+
+    let rig = Rig::new().await;
+    let session = rig.root().await;
+    let credentials = &rig.kernel.deps.credentials;
+    let mut root = (case == "root_exit").then(|| {
+        #[cfg(not(windows))]
+        let mut child = tokio::process::Command::new("sh");
+        #[cfg(not(windows))]
+        child.args(["-c", "read -r ignored"]);
+        #[cfg(windows)]
+        let mut child = tokio::process::Command::new("cmd.exe");
+        #[cfg(windows)]
+        child
+            .args(["/D", "/C", "set /P fleet_test_root="])
+            .creation_flags(0x0800_0000);
+        child
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    });
+    let pid = root
+        .as_ref()
+        .map_or_else(std::process::id, |child| child.id().unwrap());
+    let start_time = fleet_proc::process_start_time(pid).unwrap();
+    let identity = ProcessIdentity { pid, start_time };
+    let binding = credentials.bind_process(pid, start_time, session, Ask);
+    let generation = rig.kernel.sessions.run_tool_generation(session).unwrap();
+    let ctx = |evidence, session| RequestCtx {
+        tool_credential_generation: (evidence != Evidence::Tree).then_some(generation),
+        caller: Caller::Session(SessionCaller {
+            evidence,
+            session,
+            harness: (evidence != Evidence::Credential).then_some(identity),
+        }),
+        ..RequestCtx::internal()
+    };
+    let both = ctx(Evidence::Both, Some(session));
+    let call = async |ctx: &RequestCtx, name: &str| {
+        let request = RequestBody::RunTool {
+            name: name.into(),
+            args: json!({"scope":"tree"}),
+        };
+        rig.kernel.handle(ctx, request).await
+    };
+    let accepted = call(&both, "fleet_sessions").await.unwrap();
+    assert!(matches!(
+        accepted,
+        ResponseBody::ToolResult {
+            is_error: false,
+            ..
+        }
+    ));
+    let refuse = async |ctx: &RequestCtx| {
+        let error = call(ctx, "fleet_sessions").await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unauthorized);
+    };
+    match case {
+        "cross" | "ambiguous" => {
+            let other = rig.root().await;
+            let _other = credentials.bind_process(pid, start_time, other, Ask);
+            if case == "cross" {
+                drop(binding);
+                refuse(&both).await;
+            } else {
+                refuse(&ctx(Evidence::Tree, None)).await;
+            }
+        }
+        "stale" => {
+            let _reopened = credentials.issue(session);
+            refuse(&both).await;
+        }
+        "reopen_at_dispatch" | "reopen_after_dispatch" | "unbind" | "root_exit" => {
+            let gates = &rig.inner().gates;
+            let gate = match case {
+                "reopen_after_dispatch" => &gates.run_tool_response,
+                _ => &gates.run_tool_dispatch,
+            };
+            let (reached, release) = gate.arm(session);
+            let entries = gates.run_tool_entries.load(Ordering::Relaxed);
+            let (result, ()) = tokio::join!(call(&both, "fleet_sessions"), async {
+                tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+                match case {
+                    "unbind" => drop(binding),
+                    "root_exit" => {
+                        let root = root.as_mut().unwrap();
+                        drop(root.stdin.take());
+                        tokio::time::timeout(WAIT, async {
+                            while fleet_proc::process_is_zombie(pid) != Some(true) {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                        })
+                        .await
+                        .expect("root must exit before dispatch");
+                        assert_eq!(fleet_proc::process_start_time(pid), Some(start_time));
+                    }
+                    _ => {
+                        rig.kernel.sessions.park(session).await.unwrap();
+                        rig.resume(session).await;
+                    }
+                }
+                assert_eq!(rig.kernel.sessions.fleet_tools(session), Some(true));
+                release.send(()).unwrap();
+            });
+            if let Some(root) = root.as_mut() {
+                tokio::time::timeout(WAIT, root.wait())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            assert_eq!(
+                gates.run_tool_entries.load(Ordering::Relaxed) - entries,
+                usize::from(case == "reopen_after_dispatch"),
+                "read tool entries for {case}",
+            );
+            assert_eq!(result.unwrap_err().code, ErrorCode::Unauthorized);
+        }
+        "single" => {
+            for evidence in [Evidence::Tree, Evidence::Credential] {
+                refuse(&ctx(evidence, Some(session))).await;
+            }
+        }
+        #[cfg(unix)]
+        "queued" | "goodbye" | "queued_valid" => {
+            let revoke = case != "queued_valid";
+            let reply = Box::pin(crate::server::queued_run_tool_response_for_test(
+                Arc::clone(&rig.kernel),
+                both,
+                revoke,
+                case == "goodbye",
+            ))
+            .await
+            .expect("receive the queued RunTool reply");
+            assert_eq!(reply.id, 42);
+            if revoke {
+                assert_eq!(reply.result.unwrap_err().code, ErrorCode::Unauthorized);
+            } else {
+                assert_eq!(reply.result.unwrap(), accepted);
+            }
+        }
+        "approval" => {
+            let reply = call(&both, "respond_approval").await.unwrap();
+            assert!(
+                matches!(reply, ResponseBody::ToolResult { is_error: true, text } if text.contains("not available through run tool yet"))
+            );
+            let request = RequestBody::RespondApproval {
+                session,
+                request: fleet_core::RequestId::new(),
+                decision: fleet_core::event::Decision::Cancelled,
+            };
+            assert_eq!(
+                rig.kernel.handle(&both, request).await.unwrap_err().code,
+                ErrorCode::Unauthorized
+            );
+        }
+        _ => unreachable!(),
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_tool_refuses_cross_session_evidence() {
+    run_tool_refusal("cross").await;
+}
+
+#[tokio::test]
+async fn run_tool_refuses_ambiguous_caller() {
+    run_tool_refusal("ambiguous").await;
+}
+
+#[tokio::test]
+async fn run_tool_refuses_tree_only_and_credential_only() {
+    run_tool_refusal("single").await;
+}
+
+#[tokio::test]
+async fn run_tool_refuses_stale_authority_after_reopen() {
+    run_tool_refusal("stale").await;
+}
+
+#[tokio::test]
+async fn run_tool_refuses_reopen_at_dispatch() {
+    run_tool_refusal("reopen_at_dispatch").await;
+}
+
+#[tokio::test]
+async fn run_tool_refuses_lost_process_at_dispatch() {
+    run_tool_refusal("unbind").await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[tokio::test]
+async fn run_tool_refuses_exited_root_at_dispatch() {
+    run_tool_refusal("root_exit").await;
+}
+
+#[tokio::test]
+async fn run_tool_refuses_reopen_before_response() {
+    run_tool_refusal("reopen_after_dispatch").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_tool_refuses_revoked_queued_reply() {
+    run_tool_refusal("queued").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_tool_refuses_revoked_goodbye_reply() {
+    run_tool_refusal("goodbye").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_tool_delivers_valid_queued_reply() {
+    run_tool_refusal("queued_valid").await;
+}
+
+#[tokio::test]
+async fn run_tool_caller_cannot_approve_its_own_session() {
+    run_tool_refusal("approval").await;
+}
+
+#[tokio::test]
+async fn run_tool_requires_the_broker_grant_on_an_older_codex_thread() {
+    use crate::ctx::{Caller, Evidence, ProcessIdentity, SessionCaller};
+    use fleet_protocol::ErrorCode;
+
+    let rig = Rig::new().await;
+    let kernel = &rig.kernel;
+    let store = &kernel.deps.store;
+    let session = rig
+        .root_with_harness(HarnessKind::Codex, "fake:chunks=1")
+        .await;
+    let pid = std::process::id();
+    let start_time = fleet_proc::process_start_time(pid).unwrap();
+    for granted in [true, false] {
+        kernel.sessions.park(session).await.unwrap();
+        let mut row = kernel.sessions.get(session).await.unwrap();
+        row.native.extra = json!({"dynamic_tools": ["fleet_delegate"]});
+        store
+            .write(fleet_store::WriteCmd::UpsertSession(row))
+            .await
+            .unwrap();
+        *rig.probe.without_tool_grant.lock() = !granted;
+        rig.resume(session).await;
+        assert_eq!(kernel.sessions.fleet_tools(session), Some(false));
+        let credentials = &kernel.deps.credentials;
+        let _binding = credentials.bind_process(pid, start_time, session, PermissionMode::Ask);
+        let ctx = RequestCtx {
+            caller: Caller::Session(SessionCaller {
+                session: Some(session),
+                evidence: Evidence::Both,
+                harness: Some(ProcessIdentity { pid, start_time }),
+            }),
+            tool_credential_generation: kernel.sessions.run_tool_generation(session),
+            ..RequestCtx::internal()
+        };
+        let request = RequestBody::RunTool {
+            name: "fleet_sessions".into(),
+            args: json!({"scope": "tree"}),
+        };
+        let result = Box::pin(kernel.handle(&ctx, request)).await;
+        if granted {
+            match result.expect("admit the granted Codex thread") {
+                ResponseBody::ToolResult { is_error, .. } => assert!(!is_error),
+                other => panic!("expected tool result, got {other:?}"),
+            }
+        } else {
+            assert_eq!(result.unwrap_err().code, ErrorCode::Unauthorized);
+        }
+    }
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_tool_dispatches_every_allowed_read_tool() {
+    use crate::ctx::{Caller, Evidence, ProcessIdentity, SessionCaller};
+    use fleet_core::model::PermissionMode::Ask;
+
+    let rig = Rig::new().await;
+    let session = rig.root().await;
+    let pid = std::process::id();
+    let start_time = fleet_proc::process_start_time(pid).unwrap();
+    let _binding = rig
+        .kernel
+        .deps
+        .credentials
+        .bind_process(pid, start_time, session, Ask);
+    let ctx = RequestCtx {
+        caller: Caller::Session(SessionCaller {
+            evidence: Evidence::Both,
+            session: Some(session),
+            harness: Some(ProcessIdentity { pid, start_time }),
+        }),
+        tool_credential_generation: rig.kernel.sessions.run_tool_generation(session),
+        ..RequestCtx::internal()
+    };
+    let child = rig.delegate(session, "fake:chunks=1", "!wait").await;
+    for (name, args, field) in [
+        ("fleet_sessions", json!({"scope": "tree"}), "sessions"),
+        ("fleet_delegates", json!({}), "delegates"),
+        (
+            "fleet_delegate_output",
+            json!({"delegate": child}),
+            "delegate",
+        ),
+        ("fleet_session_usage", json!({}), "recorded_turns"),
+        ("fleet_get_base_branch", json!({}), "worktree"),
+    ] {
+        let request = RequestBody::RunTool {
+            name: name.into(),
+            args,
+        };
+        let result = Box::pin(rig.kernel.handle(&ctx, request)).await.unwrap();
+        let ResponseBody::ToolResult { is_error, text } = result else {
+            panic!("expected a tool result for {name}");
+        };
+        assert!(!is_error, "{name}: {text}");
+        let output: Value = serde_json::from_str(&text).unwrap();
+        assert!(output.get(field).is_some(), "{name} did not return {field}");
+    }
+    rig.kernel.shutdown().await;
+}
+
 #[tokio::test]
 async fn cutover_provider_start_is_fenced_until_its_exact_end() {
     use fleet_core::event::{EventKind, Provenance, TurnOutcome};
@@ -699,6 +1029,217 @@ async fn a_turn_after_shutdown_opens_no_mail_claim() {
     );
     assert_eq!(rig.inner().state.lock().mail[&root].len(), 1);
     Box::pin(mail_step("the mail rig shuts down", rig.kernel.shutdown())).await;
+}
+
+#[tokio::test]
+async fn a_carrier_claim_cancels_the_mail_timer() {
+    for carrier in [true, false] {
+        let (rig, root, mut attempts) = Box::pin(gated_mail_rig()).await;
+        let inner = rig.inner();
+        let (finished, _signal) = inner.gates.mail_finished.arm(root);
+        let (timer_exited, _signal) = inner.gates.mail_timer_exited.arm(root);
+        queue_peer_mail(&rig, root, "!wait");
+        inner.spawn_mail(root, false);
+        let attempt = retry_dispatch(&mut attempts).await;
+        queue_peer_mail(&rig, root, "rider");
+        attempt.reply.send(Ok(())).unwrap();
+        mail_step("the worker exits", finished).await.unwrap();
+        assert!(
+            has_mail_timer(&rig, root),
+            "a waiting message arms the mail timer"
+        );
+        let claim = if carrier {
+            prepare_mail_carrier(&rig, root).claim
+        } else {
+            queue_peer_mail(&rig, root, "restored rider");
+            None
+        };
+        let exited = tokio::time::timeout(Duration::from_secs(5), timer_exited).await;
+        assert!(matches!(exited, Ok(Ok(()))), "the mail timer exits");
+        if carrier {
+            claim.unwrap().restore_after_unknown_dispatch();
+        }
+        Box::pin(rig.kernel.shutdown()).await;
+    }
+}
+
+#[tokio::test]
+async fn an_empty_mail_queue_releases_broker_interest() {
+    let (rig, root, mut attempts) = Box::pin(mail_timer_rig()).await;
+    let inner = rig.inner();
+    let (finished, _signal) = inner.gates.mail_finished.arm(root);
+    queue_peer_mail(&rig, root, "!wait");
+    inner.spawn_mail(root, false);
+    let first = retry_dispatch(&mut attempts).await;
+    queue_peer_mail(&rig, root, "!wait");
+    first.reply.send(Ok(())).unwrap();
+    mail_step("the worker exits", finished).await.unwrap();
+    assert!(
+        has_mail_timer(&rig, root),
+        "a waiting message arms the mail timer"
+    );
+
+    let (finished, _signal) = inner.gates.mail_finished.arm(root);
+    inner.gates.skip_mail_turn_end.arm(root);
+    let end = rig.end_person_send_turn(root, first.turn);
+    Box::pin(mail_step("the sent turn ends", end)).await;
+    let last = retry_dispatch(&mut attempts).await;
+    last.reply.send(Ok(())).unwrap();
+    mail_step("the worker exits", finished).await.unwrap();
+    assert!(
+        !has_mail_timer(&rig, root),
+        "an empty mail queue clears the timer"
+    );
+    assert!(
+        !inner.interest.contains(root),
+        "an empty mail queue releases broker interest"
+    );
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
+async fn queued_mail_moves_after_a_sent_turn_ends_without_a_wake() {
+    Box::pin(mail_moves_without_wake(false, false)).await;
+}
+
+#[tokio::test]
+async fn the_mail_timer_starts_on_the_actor_that_sent_the_head() {
+    Box::pin(mail_moves_without_wake(true, true)).await;
+}
+
+#[tokio::test]
+async fn the_mail_timer_keeps_its_actor_during_a_refused_close() {
+    let rig = Box::pin(Rig::new()).await;
+    let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
+    let root = Box::pin(rig.root()).await;
+    let sessions = &rig.kernel.sessions;
+    let actor = sessions.mail_actor(root).unwrap();
+    let (closing, release) = rig.probe.close_without_exit.arm(root);
+    *refusal.lock() = Some(root);
+    let check = async {
+        mail_step("the close starts", closing).await.unwrap();
+        let same = sessions.mail_actor(root).as_ref() == Some(&actor);
+        release.send(()).unwrap();
+        same
+    };
+    let (park, same) = tokio::join!(Box::pin(sessions.park(root)), check);
+    assert!(park.is_err(), "the harness refuses the close");
+    assert!(same, "a closing actor keeps its generation");
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
+async fn the_mail_timer_exits_when_its_actor_parks_during_a_read() {
+    let (rig, root, mut attempts) = Box::pin(mail_timer_rig()).await;
+    let inner = rig.inner();
+    let (reading, _hold) = inner.gates.mail_timer_read.arm(root);
+    let (exited, _signal) = inner.gates.mail_timer_exited.arm(root);
+    let (finished, _signal) = inner.gates.mail_finished.arm(root);
+    queue_peer_mail(&rig, root, "!wait");
+    inner.spawn_mail(root, false);
+    let first = retry_dispatch(&mut attempts).await;
+    queue_peer_mail(&rig, root, "next head");
+    first.reply.send(Ok(())).unwrap();
+    mail_step("the worker exits", finished).await.unwrap();
+    inner.gates.skip_mail_turn_end.arm(root);
+    let end = rig.end_person_send_turn(root, first.turn);
+    Box::pin(mail_step("the sent turn ends", end)).await;
+    mail_step("the timer checks the fence", reading)
+        .await
+        .unwrap();
+    assert!(has_mail_timer(&rig, root), "the mail timer is active");
+    let sessions = &rig.kernel.sessions;
+    let actor = sessions.mail_actor(root).unwrap();
+    let wakes = Arc::new(TimerWakes(AtomicUsize::new(0)));
+    let waker = std::task::Waker::from(Arc::clone(&wakes));
+    let mut ended = std::pin::pin!(sessions.mail_actor_ended(root, &actor));
+    let status = ended
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(&waker));
+    assert!(status.is_pending(), "the timer waits for its actor");
+    let other = Box::pin(mail_step("another actor opens", rig.root())).await;
+    assert!(sessions.is_live(other), "the other actor is live");
+    let count = wakes.0.load(Ordering::Relaxed);
+    assert_eq!(count, 0, "another actor does not wake the mail timer");
+    let park = rig.kernel.sessions.park(root);
+    Box::pin(mail_step("the actor parks", park)).await.unwrap();
+    let exit = tokio::time::timeout(Duration::from_secs(5), exited).await;
+    assert!(matches!(exit, Ok(Ok(()))), "the mail timer exits on park");
+    assert!(!has_mail_timer(&rig, root), "park clears the mail wait");
+    assert_eq!(mail_queue(&rig, root), ["next head"]);
+    let count = wakes.0.load(Ordering::Relaxed);
+    assert_eq!(count, 1, "the actor park wakes its mail timer once");
+    Box::pin(mail_step("the mail rig shuts down", rig.kernel.shutdown())).await;
+}
+
+struct TimerWakes(AtomicUsize);
+
+impl std::task::Wake for TimerWakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn has_mail_timer(rig: &Rig, root: SessionId) -> bool {
+    rig.inner().state.lock().mail_waits.contains_key(&root)
+}
+
+async fn mail_timer_rig() -> (
+    Rig,
+    SessionId,
+    tokio::sync::mpsc::UnboundedReceiver<DispatchAttempt>,
+) {
+    let rig = Box::pin(mail_step("the mail rig opens", Rig::new())).await;
+    let (dispatch, attempts) = tokio::sync::mpsc::unbounded_channel();
+    *rig.probe.dispatch.lock() = Some(dispatch);
+    mail_step("cutover starts", enable_cutover(&rig)).await;
+    let root = rig.root_with("fake:chunks=1,steer=1,dispatch_gate=1");
+    let root = mail_step("the recipient opens", root).await;
+    (rig, root, attempts)
+}
+
+async fn mail_moves_without_wake(skip_event: bool, restart: bool) {
+    let (rig, root, mut attempts) = Box::pin(mail_timer_rig()).await;
+    let sessions = &rig.kernel.sessions;
+    let previous = sessions.mail_actor(root);
+    if restart {
+        use fleet_core::Change::{Keep, Set};
+        let settings = sessions.update_settings(root, Set("fake-deep".into()), Keep, None, None);
+        Box::pin(settings).await.unwrap();
+    }
+    let inner = rig.inner();
+    queue_peer_mail(&rig, root, "!wait");
+    inner.spawn_mail(root, false);
+    let first = retry_dispatch(&mut attempts).await;
+    queue_peer_mail(&rig, root, "next head");
+    first.reply.send(Ok(())).unwrap();
+    wait_for("the first head is consumed", || async {
+        let state = inner.state.lock();
+        (state.mail.get(&root)?.front()?.text == "next head").then_some(())
+    })
+    .await;
+    if restart {
+        let actor = sessions.mail_actor(root);
+        let state = inner.state.lock();
+        let timer_actor = state.mail_waits.get(&root).map(|(life, _)| life);
+        assert!(
+            actor != previous && timer_actor == actor.as_ref(),
+            "the replacement actor owns the mail timer"
+        );
+    }
+    let check = if skip_event {
+        inner.gates.skip_mail_turn_end.arm(root);
+        "the timer starts the next head"
+    } else {
+        inner.gates.skip_mail_end_wake.arm(root);
+        "the next head dispatches"
+    };
+    let end = rig.end_person_send_turn(root, first.turn);
+    Box::pin(mail_step("the sent turn ends", end)).await;
+    let next = tokio::time::timeout(Duration::from_secs(10), attempts.recv()).await;
+    assert!(matches!(next, Ok(Some(_))), "{check}");
+    next.unwrap().unwrap().reply.send(Ok(())).unwrap();
+    mail_step("the mail rig shuts down", rig.kernel.shutdown()).await;
 }
 
 #[tokio::test]
@@ -2214,6 +2755,7 @@ struct ControlledFake {
     refuse_open_auth: Mutex<Option<SessionId>>,
     refuse_restore_auth: Mutex<Option<SessionId>>,
     advertise_speed: Mutex<bool>,
+    without_tool_grant: Mutex<bool>,
     fail_peer_steer: Arc<Mutex<Option<SessionId>>>,
     dispatch: Mutex<Option<tokio::sync::mpsc::UnboundedSender<DispatchAttempt>>>,
     report_steer: Mutex<Option<tokio::sync::mpsc::UnboundedSender<ReportSteerAttempt>>>,
@@ -2231,6 +2773,7 @@ impl HarnessDriver for ControlledFake {
     fn capabilities(&self, agent: Option<&str>) -> fleet_core::Capabilities {
         let mut caps = self.driver.capabilities(agent);
         caps.speed |= *self.advertise_speed.lock();
+        caps.in_band_tools &= !*self.without_tool_grant.lock();
         caps
     }
     async fn models(&self, agent: Option<&str>) -> Vec<fleet_core::capabilities::ModelInfo> {
@@ -2368,6 +2911,7 @@ impl HarnessDriver for ControlledFake {
                 interrupt: Arc::clone(&self.interrupt),
                 retry_failures: AtomicUsize::new(retry_failures),
                 close_without_exit,
+                close_pause: Arc::clone(&self.close_without_exit),
                 session,
                 close_refusal,
                 panic_on_park,
@@ -2408,6 +2952,7 @@ struct GatedHarness {
     interrupt: InterruptProbe,
     retry_failures: AtomicUsize,
     close_without_exit: Option<(SessionId, Arc<crate::test_gate::Gate>)>,
+    close_pause: Arc<crate::test_gate::Gate>,
     session: SessionId,
     close_refusal: Option<Arc<Mutex<Option<SessionId>>>>,
     panic_on_park: bool,
@@ -2532,9 +3077,12 @@ impl HarnessSession for GatedHarness {
         &self,
         mode: fleet_harness::CloseMode,
     ) -> Result<fleet_core::model::NativeRef, HarnessError> {
-        if let Some(refusal) = &self.close_refusal
-            && refusal.lock().take_if(|id| *id == self.session).is_some()
-        {
+        let refused = self
+            .close_refusal
+            .as_ref()
+            .is_some_and(|refusal| refusal.lock().take_if(|id| *id == self.session).is_some());
+        if refused {
+            self.close_pause.pause(self.session).await;
             return Err(HarnessError::Unavailable("close not accepted".into()));
         }
         assert!(
@@ -3172,6 +3720,7 @@ async fn a_transcript_gap_is_visible_in_progress_and_saved_answers() {
                 offset: None,
                 limit: None,
             },
+            None,
         )
     };
     let progress = read().await.unwrap();
@@ -10047,6 +10596,7 @@ async fn cutover_inspects_exact_overflow_generations_across_split_batches() {
                             "status": "delivery", "limit": 7, "cursor": cursor,
                         }))
                         .unwrap(),
+                        None,
                     )
                     .await
                     .unwrap()
@@ -10100,6 +10650,7 @@ async fn cutover_inspects_exact_overflow_generations_across_split_batches() {
                         offset: None,
                         limit: None,
                     },
+                    None,
                 )
                 .await
                 .unwrap();

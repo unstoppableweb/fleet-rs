@@ -3165,6 +3165,25 @@ that harness is gone or at its usage limit and costs no model call.
     disagrees with (a session the peer's harness process does not serve), and
     an unknown or revoked one, make the caller `Unverified`. A valid
     credential from Outside is a credential-only `Session` (floor `plan`).
+  - `fleet run tool` uses one socket request for the read-only Fleet tools.
+    The CLI selects one root in this order: `--home`, `$FLEET_HOME`, the first
+    nonempty path in `$FLEET_SESSION_HOME` (unless the list is `?`), then `~/.fleet`.
+    It connects only to the daemon for that root. It never starts a daemon or falls back to MCP.
+    The daemon requires a live local session with Fleet tools enabled.
+    The peer's process tree and session credential must identify the same session.
+    The daemon checks the process binding and the credential generation again when the broker admits the call.
+    Fleet binds a tool call to the calling process. For a pooled root, Fleet does not bind the call to the session of the credential.
+    The request cannot select a caller. Native MCP delivery does not change.
+  - `fleet run mcp` uses the same root and one additive `Read` method,
+    `list_session_mcp_servers`, without caller or server parameters. Only a
+    live, identified Claude session on macOS or Linux with Fleet tools and
+    a dedicated process can list. Both proofs must match the current open.
+    The effective permission floor must be `full_access`. This does not
+    expand the permissions of `run_tool` or Remote Control.
+    The daemon checks the caller, floor, selection and deadline again before
+    the first response byte, including during shutdown drain. A selection or
+    catalog write invalidates pending lists for affected sessions under the
+    selection lock. A list has five seconds or the shorter request deadline.
   - *Daemons started inside a session* (an agent's test daemon in another
     `FLEET_HOME`) keep the credential they inherited. `FLEET_SESSION_HOME` is
     an OS path list: the issuing daemon's root, then every root above it. A
@@ -7555,6 +7574,9 @@ repair and that dispatch-block repair cannot clear the native fence.
 
 **Custom ACP agents.** An agent with `permission_modes = ["full_access"]` opens, and retries a cold close, only in Full Access.
 Other modes are refused before launch. The agent must advertise steering to use `fleet session steer`.
+Set `require_model = true` in `[[acp.custom]]` to check the model for each
+prompt. The key defaults to false. Fleet refuses the prompt if the setter
+fails or the agent reports a different model.
 
 **ri preset (`ri`).** Setting `[ri].binary` registers the built-in ri
 preset unless a custom agent already uses the `ri` ID. When an ACP request
@@ -8148,9 +8170,9 @@ A process-free daemon config test checks that omitting `telemetry` adds
     `session` and a `candidate` with the exact saved pair and revision.
     A refused send has no started-turn payload. Both skills describe the
     fields and when to retry.
-  Every other ACP agent (`require_model` false, the default) gets its model
-  and effort at open and a warning when they do not take, as before. A
-  session that names none keeps the agent's default.
+  An unguarded ACP agent gets its model and effort at open. Fleet warns if
+  a setting fails to apply. A session that names neither keeps the agent's
+  defaults.
   `session/load` of an unknown id succeeds with an empty session, so a
   restored session is first looked up in `session/list` (no `cwd` filter,
   `nextCursor` followed up to 64 pages; past that it is restored unchecked
@@ -8575,6 +8597,9 @@ Provider processes do not inherit the source of a gateway `env:NAME` reference.
 The filter preserves explicit assignments, including a generated route bearer
 with the same name. The daemon can still read the variable. A same-user agent that independently reads
 a `0600` secret file is outside this boundary.
+
+The session MCP list (§10a) reads static readiness only. It does not resolve
+slots, request sign-in, or register a gateway route.
 
 Managed MCP server slots (§10a) use the same `env:`, `file:` and `keychain:`
 references, plus `stored` values held by fleet. The `file:` resolver refuses
@@ -9379,6 +9404,13 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     refused with a retryable `capacity_exceeded`. That bound and the tree's
     `max_tree_queue` stay refusal points on purpose: they bound the memory a
     flood of accepted work can hold, which waiting longer cannot.
+
+    After a send of queued mail succeeds, a waiting message arms one timer for
+    that actor life. An active timer takes priority over idle wakes. The timer
+    checks a store snapshot before it claims the next head. The timer treats a
+    success result from the session API as the signal to claim the next head.
+    When the durable write that accepts a report-carrying carrier or worker
+    returns `Unresolved`, no `delivery_unknown` notice is sent for its mail.
   - *Notices* are batched `Limits.notice_quiet` (750 ms) after the latest,
     `notice_cap` (2.5 s) after the first. Idle parent: a turn with
     `Provenance::DelegateNotice{child}`; busy: normally delivered when its turn ends,
@@ -10306,6 +10338,24 @@ manifest name; re-adding replaces the entry and marks sessions that enabled it
 pending. A new spelling of an existing name is rejected when only the letter
 case differs. The stored root is pinned `catalog:<name>`.
 
+**Extension manifest.** A plugin can provide one executable member. Its ID is
+the plugin name. Add, update, and marketplace inspection validate the root files
+`fleet-extension.toml` and `extension.wasm` before publishing the stored root.
+A root file named exactly `fleet-extension.toml` opts in to extension handling.
+Preview applies the same checks. The manifest accepts `api = "0.1"`, tool names,
+descriptions and object input schemas, tab IDs and titles, and the grants `tools`
+and `ui.session_panel`. Extension and tab IDs take up to 20 ASCII bytes. Tool names
+take up to 24. A manifest can declare up to 32 tools and four tabs. Each input
+schema can use up to 16 KiB of compact JSON. The component cap is 16 MiB.
+The manifest cap is 1048576 bytes.
+
+If the member fails validation, Fleet adds one fixed warning to the catalog
+entry and leaves the rest of the plugin usable. The rejected files are excluded
+from the stored root. Valid files stay in the stored root and are excluded from
+harness projections. A valid member appears as `inventory.extension` with its ID
+and `executable: true`. The catalog checks the component header. It does not run
+the component. `wit/fleet-extension.wit` defines the guest interface.
+
 The catalog uses the existing Claude, Codex or source layout when a plugin
 also has an Antigravity manifest. Native-only Antigravity plugins list skills
 that pass the copy projection, including a sole case-variant `SKILL.md`, but do not offer
@@ -10426,8 +10476,8 @@ harness config file: the daemon hands them to the harness as
 `SessionSpec.mcp_servers` (`plugin-<plugin>--<server>` keys; `${CLAUDE_PLUGIN_ROOT}`
 is the plugin as authored, i.e. the stored root, so a skill toggle does not look
 like a change of the MCP set; secrets only in memory/env as for every other MCP
-server). The stored (catalog) root is a verbatim copy of the source, MCP files
-included, inside the 0700 data root; harnesses are only ever pointed at
+server). The stored (catalog) root includes MCP files and omits rejected
+extension files. It lives in the 0700 data root. Harnesses load
 effective roots.
 
 Codex's `features.plugins` follows the effective plugin roots, not the applied
@@ -10614,6 +10664,34 @@ the check route registration runs). Stored rows are read with the older rules,
 so a row saved before a rule existed still loads.
 Commands, arguments and URLs are configuration and are shown; credential
 values never enter the record.
+
+`fleet run mcp` lists at most 64 permitted names from the stored session
+selection, not current project defaults. It starts no server and asks for
+no tool schemas. It returns only `name` and `readiness`, sorted by name.
+`needs_value` means a slot is unset. `configured` does not promise that
+references resolve or the server runs. Native delivery does not change.
+
+The operator can add this rule to `config.toml` before starting fleetd:
+
+```toml
+[[mcp_servers.cli_read]]
+server = "docs"
+revision = 3
+tool = "search"
+```
+
+Each rule names one read-only tool. Use it only for a tool the operator
+permits with every valid argument object. Tool names contain 1 to 128 ASCII
+letters, digits, dots, underscores or hyphens. No wildcards apply. This
+command lists servers only. It cannot invoke a tool. At least one rule must
+match the selected user-defined stdio server and its current revision.
+That revision must also match the one at Claude open. The command path
+must be absolute. No rule means no visible server. Selection, permission
+mode, sign-in, and server hints never grant access by themselves.
+Restart fleetd after rule changes. An edited or recreated server needs a
+matching revision and a new session open. Before a rollback, remove these
+rules. A daemon without `cli_read` support rejects a configuration that
+contains them.
 
 Each environment variable, HTTP header, bearer credential and OAuth client
 secret is a `SecretSlot`: `unset`, a person-managed `ref(SecretRef)` (`env:`,
@@ -11277,12 +11355,25 @@ are person-only methods.
 Each change emits `catalog_changed{remote_control}` so clients can read the state again.
 There is no MCP tool for these methods.
 
-**Served channels and limits.** The host answers protocol version 1022 (O21).
-It advertises `controllerProfiles`, `pairingProof`, `hostedDelegation` and `pairRevoke`.
+**Served channels and limits.** The host answers protocol version 29, the web
+controller floor for UUID worktree identities. Raise this number only when the
+matching feature is served. A browser or hosted controller at a different
+version is served when the host has the features that its kind needs and the
+controller's minimum version is at or below both its own version and the host's.
+The host advertises `controllerProfiles`, `pairingProof`, `hostedDelegation` and `pairRevoke`.
 It serves `session.hello`, pairing and `pair.revoke`.
 The `remote-control:install-id` channel returns `{installId}`.
 Tier 0 serves `desktop:session-snapshot`, snapshot invalidation and the stale push.
-The snapshot lists projects and worktrees. Each worktree row has `setupPhase`:
+The snapshot lists projects and worktrees. The only worktree ID on output is
+the stored lowercase UUID: `localId` on the worktree and `worktreeLocalId` on
+its chat summaries. The slug is `displayName`; `label` is separate. The
+`worktreeLocalId` filter accepts UUIDs only in canonical lowercase form. It
+refuses uppercase spellings. It also accepts Fleet's
+`wt_` form as input. It never resolves a name. An unknown ID and an ID in
+another project give the same empty worktree and summary lists. A malformed
+ID gets `remote_channel_unavailable`.
+
+Each worktree row has `setupPhase`:
 `git-pending` while fleet creates the checkout, `running-teardown` while it
 removes it, and `idle` in every other state (Canopy's `PortalWorktreeSetupPhase`).
 The host reads fleet through `fleet-client` with a per-run proof in `Auth.remote`.

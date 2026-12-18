@@ -273,6 +273,7 @@ pub(crate) struct McpServersSection {
     /// Let local agent sessions start, wait for, finish and cancel OAuth
     /// sign-in (default false: the person's alone).
     pub(crate) agent_sign_in: bool,
+    cli_read: Vec<fleet_daemon::policy::McpCliReadGrant>,
 }
 
 /// `[canopy]`: the validated Canopy web origin.
@@ -418,6 +419,8 @@ pub(crate) struct CustomAgent {
     #[serde(default)]
     pub(crate) display_name: Option<String>,
     permission_modes: Option<Vec<PermissionMode>>,
+    #[serde(default)]
+    require_model: bool,
     required_account_proxy: Option<RequiredAccountProxy>,
 }
 
@@ -530,6 +533,7 @@ impl FileConfig {
             antigravity_auto_resume: self.antigravity.auto_resume,
             agent_grants: fleet_daemon::policy::AgentGrants {
                 mcp_sign_in: self.mcp_servers.agent_sign_in,
+                mcp_cli_read: self.mcp_servers.cli_read.clone(),
             },
             ..self.daemon.clone()
         }
@@ -842,6 +846,7 @@ fn build_acp(
         if let Some(modes) = &custom.permission_modes {
             agent.permission_modes.clone_from(modes);
         }
+        agent.require_model = custom.require_model;
         if let Some(proxy) = &custom.required_account_proxy {
             agent.required_account_proxy = Some((proxy.api, proxy.default_profile.clone()));
             agent = agent.endpoint_mapping(proxy.mapping());
@@ -1089,6 +1094,27 @@ mod tests {
         FileConfig::parse(text, Path::new("test.toml"))
     }
 
+    #[test]
+    fn custom_agent_uses_configured_model_guard() {
+        let home = tempfile::tempdir().unwrap();
+        let custom = "[acp]\nagents = []\n[[acp.custom]]\nid = 'custom'\ncommand = 'bridge'\n";
+        for (setting, required) in [
+            ("require_model = true", true),
+            ("require_model = false", false),
+            ("", false),
+        ] {
+            let cfg = parse(&format!("{custom}{setting}")).expect("custom model guard parses");
+            let driver = build_acp(&cfg, home.path(), &Supervisor::new())
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                driver.confirms_settings(Some("custom")),
+                required,
+                "{setting}"
+            );
+        }
+    }
+
     const CUSTOM: &str = "[[account_proxy]]\nname='cpa'\nurl='http://127.0.0.1:1'\n\
         [[acp.custom]]\nid='custom'\ncommand='python3'\npermission_modes=['full_access']\n\
         required_account_proxy={api='anthropic',default_profile='cpa-claude',base_url_env='ROUTE_URL',bearer_env='ROUTE_TOKEN'}\n";
@@ -1233,6 +1259,35 @@ for line in sys.stdin:
             codex_initialize_timeout(default, Some("18446744073709551615")),
             default
         );
+    }
+
+    #[test]
+    fn run_mcp_rules_are_exact_and_opt_in() {
+        assert_eq!(
+            parse("").unwrap().daemon_config().agent_grants.mcp_cli_read,
+            []
+        );
+        let rule = "[[mcp_servers.cli_read]]\nserver = 'docs'\nrevision = 3\ntool = 'search.v2'";
+        let cfg = parse(rule).unwrap().daemon_config().agent_grants;
+        assert_eq!(cfg.mcp_cli_read.len(), 1);
+        let grant = &cfg.mcp_cli_read[0];
+        assert_eq!(grant.server.as_str(), "docs");
+        assert_eq!(grant.revision.get(), 3);
+        assert_eq!(grant.tool, "search.v2");
+        for invalid in [
+            rule.replace("docs", "*"),
+            rule.replace("docs", "plugin-one"),
+            rule.replace('3', "0"),
+            rule.replace('3', "-1"),
+            rule.replace("search.v2", ""),
+            rule.replace("search.v2", "search*"),
+            rule.replace("search.v2", &"a".repeat(129)),
+            rule.replace("tool", "hint"),
+            format!("{rule}\nextra = true"),
+            rule.replace("mcp_servers.cli_read", "daemon.mcp_cli_read"),
+        ] {
+            assert!(parse(&invalid).is_err());
+        }
     }
 
     #[test]

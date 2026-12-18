@@ -166,6 +166,10 @@ server. Sign-out and every other person-only action stay the person's, and the H
 endpoint and Remote Control are still refused. Never turn the setting on yourself.
 Claude loads updated managed stdio MCP configuration at its next open. Until then, it keeps the running servers after catalog removal, credential clearing, or a per-session disable.
 Claude skips managed HTTP MCP servers at every open, including after an OAuth token refresh.
+The separate CLI command `fleet run mcp` lists permitted managed stdio names and static readiness only.
+It requires an identified, dedicated local Claude session on macOS or Linux with Fleet tools and full access.
+The session selection and revision at open must match an operator rule and the current catalog revision.
+No rule means an empty list. Server hints do not grant access. The list starts no server and adds no MCP tool.
 
 Autonomy limits apply to these tools too. An agent may send to, steer, schedule a send for,
 or change the settings or endpoint of another session (`fleet_session_send`,
@@ -856,6 +860,9 @@ Every result is bounded; nothing is unbounded text.
   (default 2000, at most 20000) with a note. A page also has a total size budget, so a
   full page of long items shrinks the text of each. Codex todo updates can include the
   provider's explanation; these are not proposed plans.
+  Attached file blocks render as `[attachment NAME (KIND, SIZE) PATH]`: literal `file://` URIs
+  decode to Unix, Windows drive, or UNC host paths, and unparsed URIs fall back to the raw URI
+  text.
 - Waiting tools: `timeout_s` defaults to 60 and is capped at 600. Replies are cut at
   8000 characters; approval input previews at 600.
 - Read-only views also exist as resources: `fleet://status`, `fleet://projects`,
