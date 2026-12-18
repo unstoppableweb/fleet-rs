@@ -19489,9 +19489,12 @@ async fn refused_wake_allows_next_send(parked: bool, replay: bool, reopened: boo
         native_end(&rig, child, turn).await;
         restore.send(()).unwrap();
         wait_for("the wake slot is released", || async {
-            inner.state.lock().runs[&child]
-                .reservation
-                .is_none()
+            inner
+                .state
+                .lock()
+                .runs
+                .get(&child)
+                .is_none_or(|run| run.reservation.is_none())
                 .then_some(())
         })
         .await;
