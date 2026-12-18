@@ -185,11 +185,23 @@ pub(crate) fn sessions_at_start(
     // This marker means the record may omit a shared session.
     #[cfg(unix)]
     let marker = path.with_extension("unknown");
-    let text = match std::fs::read(&path) {
+    #[cfg(unix)]
+    let read_res = match std::fs::read(&path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    #[cfg(windows)]
+    let read_res = match run_dir_h {
+        Some(dir) => crate::win_fs::read_private_child_in_dir(dir, SHARED_SESSION_FILE),
+        None => crate::win_fs::open_existing_private_dir(run_dir)
+            .and_then(|d| crate::win_fs::read_private_child_in_dir(&d, SHARED_SESSION_FILE)),
+    };
+    let text = match read_res {
         // Lossy, so the readable lines still count; a damaged one makes the
         // record unknown below.
-        Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        Ok(Some(bytes)) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+        Ok(None) => Some(String::new()),
         Err(error) => {
             tracing::error!(
                 %error,
@@ -344,9 +356,21 @@ fn write_atomically(
     lines: &[String],
 ) -> std::io::Result<()> {
     if lines.is_empty() {
+        #[cfg(unix)]
         return match std::fs::remove_file(path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
+        };
+        #[cfg(windows)]
+        return match run_dir_h {
+            Some(d) => crate::win_fs::delete_private_child_in_dir(d, SHARED_SESSION_FILE, None),
+            None => path
+                .parent()
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent"))
+                .and_then(crate::win_fs::open_existing_private_dir)
+                .and_then(|d| {
+                    crate::win_fs::delete_private_child_in_dir(&d, SHARED_SESSION_FILE, None)
+                }),
         };
     }
     let mut text = lines.join("\n");
@@ -361,7 +385,7 @@ fn write_atomically(
     {
         let sf = SHARED_SESSION_FILE.as_ref();
         match run_dir_h {
-            Some(d) => super::files::write_atomic_in_dir(d, path, sf, text.as_bytes()),
+            Some(d) => super::files::write_atomic_in_dir(d, path, sf, text.as_bytes()).map(|_| ()),
             None => super::files::write_atomic(path, text.as_bytes(), 0o600),
         }
         .map_err(std::io::Error::other)
@@ -1168,5 +1192,48 @@ mod win_tests {
         let _ = tokio::time::timeout(Duration::from_secs(5), child.wait())
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn sessions_at_start_treats_untrusted_record_as_unknown() {
+        use std::os::windows::io::AsRawHandle as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let run_dir = tmp.path().join("run");
+        crate::server::files::ensure_run_dir(&run_dir).unwrap();
+        let run_h = crate::win_fs::open_existing_private_dir(&run_dir).unwrap();
+        let rec = run_dir.join(super::SHARED_SESSION_FILE);
+        let check = || {
+            let st = WinStartup(DaemonSession::Leads(1), 1, vec![], false);
+            assert!(
+                sessions_at_start(&run_dir, Some(&run_h), st)
+                    .unwrap()
+                    .shared_unknown
+            );
+        };
+        std::fs::write(&rec, b"").unwrap();
+        let hl = run_dir.join("shared-hl");
+        std::fs::hard_link(&rec, &hl).unwrap();
+        check();
+        let _ = (std::fs::remove_file(&hl), std::fs::remove_file(&rec));
+        if std::os::windows::fs::symlink_file(tmp.path().join("missing"), &rec).is_ok() {
+            check();
+            let _ = std::fs::remove_file(&rec);
+        }
+        std::fs::write(&rec, b"").unwrap();
+        let sid = fleet_core::win_ipc_acl::current_user_sid_string().unwrap();
+        let sddl = format!("(A;;FA;;;{sid})(A;;FR;;;WD)");
+        let weak = fleet_core::win_ipc_acl::OwnerOnlySd::from_dacl_body(&sddl).unwrap();
+        let fh = fleet_core::win_fs::open_file_walk_no_follow(&rec, 0x0006_0080, 7).unwrap();
+        // SAFETY: `fh` has `WRITE_DAC` and `weak` holds a valid self-relative SD.
+        let ok = unsafe {
+            windows_sys::Win32::Security::SetKernelObjectSecurity(
+                fh.as_raw_handle().cast(),
+                4,
+                weak.raw_descriptor().cast(),
+            )
+        };
+        assert_ne!(ok, 0);
+        drop(fh);
+        check();
     }
 }

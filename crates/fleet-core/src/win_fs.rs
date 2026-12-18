@@ -776,6 +776,30 @@ pub fn retry_sharing_with<T>(
     op()
 }
 
+/// Retries an operation on Windows `ERROR_SHARING_VIOLATION` (32) until `deadline`.
+pub fn retry_sharing_until<T>(
+    deadline: std::time::Instant,
+    mut op: impl FnMut() -> io::Result<T>,
+    mut on_retry: impl FnMut(usize),
+) -> io::Result<T> {
+    let mut step = 0usize;
+    loop {
+        match op() {
+            Err(e) if e.raw_os_error() == Some(32) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(e);
+                }
+                step += 1;
+                on_retry(step);
+                let d = std::time::Duration::from_millis((1u64 << step.min(4)).min(16));
+                std::thread::sleep(d.min(deadline - now));
+            }
+            res => return res,
+        }
+    }
+}
+
 /// Walks existing parent components from root without following reparse points, pinning every
 /// opened ancestor handle with `SHARE_NO_DELETE`, and returning `(pinned_ancestors, tail)`.
 ///

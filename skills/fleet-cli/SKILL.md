@@ -296,7 +296,9 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   owner-only `$FLEET_HOME/run/pipe-name` and publishes it in `run/daemon.json`;
   startup fails when a stored pipe name is already held. On Windows, an empty
   user-owned `$FLEET_HOME` directory with no untrusted write or permission ACEs
-  is tightened to an owner-only protected DACL. A non-empty directory
+  is tightened to an owner-only protected DACL. Tightening uses exclusive
+  directory access briefly; close shells or windows open in that directory if
+  startup reports a sharing error. A non-empty directory
   granting foreign access is refused.
   An unknown shared-session state makes every otherwise-outside caller
   unverified. Status gives the file paths. **If you are an agent:**

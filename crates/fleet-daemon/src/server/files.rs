@@ -4,9 +4,11 @@
 //! Everything here is startup/shutdown-only, so it uses plain `std::fs` (a
 //! handful of tiny syscalls) rather than bouncing through `spawn_blocking`.
 
+#[cfg(any(unix, test))]
+use std::fs;
+use std::fs::File;
 #[cfg(unix)]
 use std::fs::OpenOptions;
-use std::fs::{self, File};
 use std::io::{self, Write as _};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
@@ -43,7 +45,7 @@ pub(super) fn ensure_run_dir(dir: &Path) -> Result<(), ServerError> {
 }
 
 /// Creates `dir` (and parents) with a protected owner-only DACL on Windows.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub(super) fn ensure_run_dir(dir: &Path) -> Result<(), ServerError> {
     std::path::absolute(dir)
         .and_then(|abs| crate::win_fs::create_private_dir(&abs))
@@ -236,7 +238,7 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), S
         return Err(inv("invalid leaf file name"));
     }
     let parent_dir = crate::win_fs::open_existing_private_dir(parent).map_err(err)?;
-    write_atomic_in_dir(&parent_dir, path, leaf, bytes)
+    write_atomic_in_dir(&parent_dir, path, leaf, bytes).map(|_| ())
 }
 
 #[cfg(windows)]
@@ -245,13 +247,15 @@ pub(super) fn write_atomic_in_dir(
     path: &Path,
     leaf: &std::ffi::OsStr,
     bytes: &[u8],
-) -> Result<(), ServerError> {
+) -> Result<fleet_core::win_fs::StableFileId, ServerError> {
     let err = |e| ServerError::io("write file", path, e);
     crate::win_fs::reject_existing_reserved_alias(dir, leaf).map_err(err)?;
     let mut staged = crate::win_fs::StagedPrivateFile::create_temp_in(dir).map_err(err)?;
     staged.write_all(bytes).map_err(err)?;
     staged.sync_all().map_err(err)?;
-    staged.publish_into(dir, leaf, true).map_err(err)
+    let id = staged.stable_id().map_err(err)?;
+    staged.publish_into(dir, leaf, true).map_err(err)?;
+    Ok(id)
 }
 
 /// A fresh 256-bit token as 64 lowercase hex characters.
@@ -275,22 +279,32 @@ pub(super) struct FilesGuard {
     pub(super) socket: PathBuf,
     pub(super) discovery: PathBuf,
     pub(super) mcp_token: PathBuf,
+    #[cfg(windows)]
+    pub(super) discovery_id: Option<fleet_core::win_fs::StableFileId>,
     pub(super) lock: super::InstanceLock,
 }
 
 impl Drop for FilesGuard {
     fn drop(&mut self) {
         #[cfg(unix)]
-        let paths = [&self.socket, &self.discovery, &self.mcp_token];
-        // On Windows `self.socket` is a kernel named pipe (`\\.\pipe\...`), not
-        // a filesystem path.
-        #[cfg(windows)]
-        let paths = [&self.discovery, &self.mcp_token];
-        for path in paths {
+        for path in [&self.socket, &self.discovery, &self.mcp_token] {
             if let Err(e) = fs::remove_file(path)
                 && e.kind() != io::ErrorKind::NotFound
             {
                 tracing::warn!(path = %path.display(), error = %e, "failed to remove runtime file");
+            }
+        }
+        #[cfg(windows)]
+        {
+            let run_dir = self.lock.run_dir();
+            if let Some(id) = self.discovery_id
+                && let Err(e) =
+                    crate::win_fs::delete_private_child_in_dir(run_dir, "daemon.json", Some(id))
+            {
+                tracing::warn!(path = %self.discovery.display(), error = %e, "failed to remove runtime file");
+            }
+            if let Err(e) = crate::win_fs::delete_private_child_in_dir(run_dir, "mcp.token", None) {
+                tracing::warn!(path = %self.mcp_token.display(), error = %e, "failed to remove runtime file");
             }
         }
     }
@@ -556,5 +570,26 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn files_guard_skips_swapped_discovery_file() {
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let paths = Paths::new(base.path());
+        let lock = InstanceLock::acquire(&paths).await.unwrap();
+        let (d, l) = (&paths.discovery, "daemon.json".as_ref());
+        let id = write_atomic_in_dir(lock.run_dir(), d, l, b"orig").unwrap();
+        let guard = FilesGuard {
+            socket: lock.pipe_path().to_path_buf(),
+            discovery: d.clone(),
+            mcp_token: paths.mcp_token.clone(),
+            discovery_id: Some(id),
+            lock,
+        };
+        fs::remove_file(d).unwrap();
+        write_atomic(d, b"swapped", 0o600).unwrap();
+        drop(guard);
+        assert!(d.exists());
     }
 }
