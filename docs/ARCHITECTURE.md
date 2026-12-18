@@ -11417,6 +11417,8 @@ The hosted read checks the session and the worktree against the daemon and then
 the mirror view in sequence; a chat that is not visible in the mirror view when
 the read fails gets the empty page; a hide or removal that lands inside the
 sequence can still return a page.
+During a reload, a chat that was hidden just before can take longer to answer
+than an unknown chat; the page bytes are equal.
 The hosted read follows the daemon's worktree index until the daemon refreshes it.
 
 The host requests at most 8 items plus the cursor item with `get_transcript`.
