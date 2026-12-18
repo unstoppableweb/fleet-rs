@@ -754,7 +754,16 @@ mod tests {
     async fn peer_exit_with_duplicated_handle_rejected_and_uncertain() {
         use std::io::{BufRead as _, BufReader, Write as _};
         use std::os::windows::process::CommandExt as _;
+        use std::process::{Child, ChildStdin};
+        use tokio::time::timeout;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        struct ChildGuard(Option<ChildStdin>, Option<Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.take();
+                let _ = self.1.take().map(|mut c| (c.kill(), c.wait()));
+            }
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let pipe = pipe_path_for_home(dir.path());
@@ -770,30 +779,34 @@ mod tests {
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .expect("spawn helper");
-        let child_stdin = child.stdin.take().expect("child stdin");
+        let lim = Duration::from_secs(10);
+        let mut cg = ChildGuard(child.stdin.take(), Some(child));
 
-        let mut server = listener.accept().await.unwrap();
+        let mut server = timeout(lim, listener.accept()).await.unwrap().unwrap();
         let captured = capture_peer_process(&server).expect("capture connecting peer");
-        assert_eq!(captured.pid, child.id());
+        assert_eq!(captured.pid, cg.1.as_ref().unwrap().id());
 
         let mut buf = [0u8; 4];
-        server.read_exact(&mut buf).await.unwrap();
+        let rx = server.read_exact(&mut buf);
+        timeout(lim, rx).await.unwrap().unwrap();
         assert_eq!(&buf, b"ping");
 
-        let mut ls = BufReader::new(child.stdout.take().unwrap()).lines();
-        let r: usize = ls
-            .find_map(|l| l.ok()?.strip_prefix("PIPE_HANDLE=")?.parse().ok())
-            .unwrap();
+        let mut ls = BufReader::new(cg.1.as_mut().unwrap().stdout.take().unwrap()).lines();
+        let read_h = move || {
+            let h = ls.find_map(|l| l.ok()?.strip_prefix("PIPE_HANDLE=")?.parse().ok())?;
+            Some((h, ls))
+        };
+        let tk = tokio::task::spawn_blocking(read_h);
+        let (r, _out): (usize, _) = timeout(lim, tk).await.unwrap().unwrap().unwrap();
         let (mut d, f) = (ptr::null_mut(), DUPLICATE_SAME_ACCESS);
-        let ch = child.as_raw_handle().cast();
+        let ch = cg.1.as_ref().unwrap().as_raw_handle().cast();
         // SAFETY: Duplicates the live helper client handle into this process.
         let ok = unsafe { DuplicateHandle(ch, r as _, GetCurrentProcess(), &raw mut d, 0, 0, f) };
         assert_ne!(ok, 0, "DuplicateHandle: {}", io::Error::last_os_error());
         // SAFETY: `d` is an owned handle returned by `DuplicateHandle`.
         let mut dup_client = unsafe { std::fs::File::from_raw_handle(d.cast()) };
-        drop(child_stdin);
-        assert!(child.wait().expect("wait connecting child").success());
-        drop(child);
+        drop(cg.0.take());
+        assert!(cg.1.take().unwrap().wait().unwrap().success());
 
         let me = std::process::id();
         let me_start = fleet_proc::process_start_time(me).unwrap();

@@ -961,37 +961,6 @@ mod imp {
         None
     }
 
-    #[derive(Default)]
-    pub(super) enum ProcessSnapshot {
-        #[default]
-        Unloaded,
-        Loaded(HashMap<u32, (u64, u32, bool)>),
-        Unavailable,
-    }
-
-    impl ProcessSnapshot {
-        #[cfg(test)]
-        pub(super) fn from_entries(entries: Option<HashMap<u32, (u64, u32, bool)>>) -> Self {
-            match entries {
-                Some(map) => Self::Loaded(map),
-                None => Self::Unavailable,
-            }
-        }
-
-        fn get_or_query(&mut self) -> Option<&HashMap<u32, (u64, u32, bool)>> {
-            if matches!(self, Self::Unloaded) {
-                *self = match query_system_process_info() {
-                    Some(map) => Self::Loaded(map),
-                    None => Self::Unavailable,
-                };
-            }
-            match self {
-                Self::Loaded(map) => Some(map),
-                Self::Unloaded | Self::Unavailable => None,
-            }
-        }
-    }
-
     // Ancestry liveness and identity use kernel handle or thread state.
     pub(super) fn classify_parent_info(
         info: Option<(u64, u32, bool)>,
@@ -1006,30 +975,30 @@ mod imp {
         }
     }
 
-    pub(super) fn step_parent_from_snapshot(
+    pub(super) fn step_parent_from_entries(
         ppid: u32,
         cur_start: u64,
-        snapshot: &mut ProcessSnapshot,
+        entries: Option<&SnapMap>,
     ) -> super::StepResult {
-        use super::StepResult::AccessDenied;
-        let Some(entries) = snapshot.get_or_query() else {
+        use super::StepResult::{AccessDenied, Incomplete, Live};
+        let Some(entries) = entries else {
             return AccessDenied;
         };
-        classify_parent_info(entries.get(&ppid).copied(), cur_start)
+        match entries.get(&ppid).copied() {
+            Some((start, parent, true)) if start != 0 && start <= cur_start => Live(start, parent),
+            _ => Incomplete,
+        }
     }
 
-    pub(super) fn step_parent(
-        ppid: u32,
-        cur_start: u64,
-        snapshot: &mut ProcessSnapshot,
-    ) -> super::StepResult {
+    pub(super) fn step_parent(ppid: u32, cur_start: u64) -> super::StepResult {
         use super::StepResult::{Gone, Incomplete};
         let info = match open_process(ppid, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE) {
             Ok(h) => read_handle_info(ppid, h.as_handle()),
             // `OpenProcess` returns `ERROR_INVALID_PARAMETER` when no kernel process object exists for `ppid`.
             Err(ERROR_INVALID_PARAMETER) => return Gone,
             Err(ERROR_ACCESS_DENIED) => {
-                return step_parent_from_snapshot(ppid, cur_start, snapshot);
+                let s = query_system_process_info();
+                return step_parent_from_entries(ppid, cur_start, s.as_ref());
             }
             Err(_) => return Incomplete,
         };
@@ -1144,12 +1113,9 @@ pub fn walk_parent_chain_from_handle(
     if !alive {
         return None;
     }
-    let mut snapshot = imp::ProcessSnapshot::default();
     Some((
         start,
-        walk_with_stepper(pid, start, ppid, max_depth, |p, cs| {
-            imp::step_parent(p, cs, &mut snapshot)
-        }),
+        walk_with_stepper(pid, start, ppid, max_depth, imp::step_parent),
     ))
 }
 
@@ -1429,18 +1395,16 @@ mod tests {
         assert!(!handle_is_alive(child.as_handle()));
         assert_eq!(live_process_start_time(pid), None);
         assert!(walk_parent_chain_from_handle(pid, child.as_handle(), 8).is_none());
-        let mut unavailable = imp::ProcessSnapshot::from_entries(None);
         assert!(matches!(
-            imp::step_parent_from_snapshot(pid, u64::MAX, &mut unavailable),
+            imp::step_parent_from_entries(pid, u64::MAX, None),
             StepResult::AccessDenied
         ));
-        let mut live_snap = imp::ProcessSnapshot::default();
-        let rev = imp::step_parent(pid, cst - 1, &mut live_snap);
-        let gone = imp::step_parent(pid, cst, &mut live_snap);
+        let (rev, gone) = (imp::step_parent(pid, cst - 1), imp::step_parent(pid, cst));
         assert!(matches!((rev, gone), (Incomplete, Gone)));
+        let live = imp::query_system_process_info();
         assert!(matches!(
-            imp::step_parent_from_snapshot(pid, u64::MAX, &mut live_snap),
-            StepResult::Incomplete
+            imp::step_parent_from_entries(pid, u64::MAX, live.as_ref()),
+            Incomplete
         ));
 
         // Closing the child handle via `wait` + `drop` finishes cleanup; the
@@ -1501,7 +1465,7 @@ mod tests {
     #[test]
     fn windows_system_process_info_fallback_and_current_walk() {
         use ParentChainStop as S;
-        use imp::step_parent_from_snapshot as ss;
+        use imp::step_parent_from_entries as ss;
         use std::collections::HashMap;
 
         // Build two valid 96-byte entries plus one zero-thread exited entry.
@@ -1551,32 +1515,22 @@ mod tests {
         write_entry(&mut dup_pid[ENTRY_SIZE..ENTRY_SIZE * 2], 0, 1, 1001, 200, 4);
         assert!(imp::parse_system_process_info(&dup_pid).is_none());
 
-        let mut snap = imp::ProcessSnapshot::from_entries(Some(parsed));
-        let walked = walk_with_stepper(500, 1500, 200, 8, |p, cs| {
-            imp::step_parent_from_snapshot(p, cs, &mut snap)
-        });
+        let p = Some(&parsed);
+        let walked = walk_with_stepper(500, 1500, 200, 8, |pid, cs| ss(pid, cs, p));
         assert_eq!(walked.chain, vec![(200, 1000), (4, 500)]);
         assert_eq!(walked.stop, S::Root);
-        assert!(matches!(ss(300, 1500, &mut snap), StepResult::Gone));
-        assert!(matches!(ss(300, 800, &mut snap), StepResult::Incomplete));
+        assert!(matches!(ss(300, 1500, p), StepResult::Incomplete));
+        assert!(matches!(ss(300, 800, p), StepResult::Incomplete));
 
-        let mut reused_snap =
-            imp::ProcessSnapshot::from_entries(Some(HashMap::from([(200, (2000, 4, true))])));
-        let reused = walk_with_stepper(500, 1500, 200, 8, |p, cs| {
-            imp::step_parent_from_snapshot(p, cs, &mut reused_snap)
-        });
+        let reused_map = HashMap::from([(200, (2000, 4, true))]);
+        let reused = walk_with_stepper(500, 1500, 200, 8, |p, cs| ss(p, cs, Some(&reused_map)));
         assert_eq!(reused.stop, S::Incomplete);
 
-        let mut missing_snap = imp::ProcessSnapshot::from_entries(Some(HashMap::new()));
-        let missing = walk_with_stepper(500, 1500, 200, 8, |p, cs| {
-            imp::step_parent_from_snapshot(p, cs, &mut missing_snap)
-        });
+        let empty = HashMap::new();
+        let missing = walk_with_stepper(500, 1500, 200, 8, |p, cs| ss(p, cs, Some(&empty)));
         assert_eq!(missing.stop, S::Incomplete);
 
-        let mut failed_snap = imp::ProcessSnapshot::from_entries(None);
-        let failed = walk_with_stepper(500, 1500, 200, 8, |p, cs| {
-            imp::step_parent_from_snapshot(p, cs, &mut failed_snap)
-        });
+        let failed = walk_with_stepper(500, 1500, 200, 8, |p, cs| ss(p, cs, None));
         assert_eq!(failed.stop, S::AccessDenied);
 
         // Live query includes this process with matching creation time.
@@ -1660,7 +1614,6 @@ mod tests {
 
         let status = parent.wait().expect("wait parent");
         assert!(status.success());
-        drop(parent);
 
         // SAFETY: `OpenProcess` returns null or an owned process handle for `gc_pid`.
         let raw_gc = unsafe {
@@ -1678,6 +1631,9 @@ mod tests {
             walk_parent_chain_from_handle(gc_pid, gc_handle.as_handle(), 16).expect("walk gc");
         assert_eq!(walked.chain, Vec::<(u32, u64)>::new());
         assert_eq!(walked.stop, ParentChainStop::ParentGone);
+        drop(parent);
+        let absent = imp::step_parent(0x7fff_fff0, u64::MAX);
+        assert!(matches!(absent, StepResult::Gone));
 
         drop(parent_stdin);
         // SAFETY: `gc_handle` is a valid process handle with `SYNCHRONIZE` and `PROCESS_TERMINATE`.

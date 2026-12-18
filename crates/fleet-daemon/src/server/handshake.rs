@@ -140,9 +140,18 @@ impl<W: AsyncWrite + Unpin> DeadlineIo<W> {
     }
     pub(super) async fn say_goodbye_until(&mut self, c: Codec, r: Gr, d: Instant) -> bool {
         let cap = d.min(Instant::now() + GOODBYE_WRITE);
-        self.1 = Some(cap);
+        let mut buf = bytes::BytesMut::with_capacity(256);
         let m = Sm::Goodbye { reason: r };
-        self.write_message_until(c, &m, cap).await.is_ok()
+        let enc = fleet_protocol::encode_message_into;
+        if Instant::now() >= cap
+            || enc(&mut buf, c, &m, fleet_protocol::MAX_FRAME_LEN).is_err()
+            || Instant::now() >= cap
+        {
+            return false;
+        }
+        self.1 = Some(cap);
+        let slp = tokio::time::sleep_until(cap);
+        tokio::select! { biased; () = slp => false, res = self.write_all(&buf) => res.is_ok() }
     }
 }
 #[cfg(windows)]
@@ -216,13 +225,10 @@ pub(super) async fn run(
     tokio::time::timeout(to, fut).await.map_err(|_| Timeout)?
 }
 
-async fn exchange(
-    shared: &Shared,
-    peer: PeerClass,
+pub(super) async fn read_hello(
     reader: &mut FramedRead<HsRead, ServerCodec>,
-    writer: &mut HsWrite,
     deadline: HsLimit,
-) -> Result<Accepted, HandshakeError> {
+) -> HsRes<(Hello, u32)> {
     // Until the Hello names a codec, answer in the default.
     let mut codec = Codec::MessagePack;
 
@@ -242,6 +248,18 @@ async fn exchange(
             codec,
         ));
     };
+    Ok((hello, protocol))
+}
+
+async fn exchange(
+    shared: &Shared,
+    peer: PeerClass,
+    reader: &mut FramedRead<HsRead, ServerCodec>,
+    writer: &mut HsWrite,
+    deadline: HsLimit,
+) -> Result<Accepted, HandshakeError> {
+    let (hello, protocol) = read_hello(reader, deadline).await?;
+    let codec = hello.codec;
 
     let nonce = Nonce::random();
     let challenge = ServerMessage::Challenge(Challenge {
