@@ -121,7 +121,14 @@ impl Ctx {
         loop {
             match tokio::time::timeout_at(dl, conn.connect_until(dl)).await {
                 Ok(Ok(client)) => return Ok(Some(client)),
-                Ok(Err(ClientError::NotRunning(_))) => return Ok(None),
+                Ok(Err(ClientError::NotRunning(_))) => {
+                    if tokio::time::Instant::now() >= dl
+                        && let Some(err) = last_retryable.take()
+                    {
+                        return Err(err).context("could not connect to the fleet daemon");
+                    }
+                    return Ok(None);
+                }
                 Ok(Err(error))
                     if error.is_outdated_discovery()
                         || matches!(
@@ -133,9 +140,7 @@ impl Ctx {
                         return Err(error).context("could not connect to the fleet daemon");
                     }
                     last_retryable = Some(error);
-                    let sleep_for =
-                        delay.min(dl.saturating_duration_since(tokio::time::Instant::now()));
-                    tokio::time::sleep(sleep_for).await;
+                    tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(dl)).await;
                     if tokio::time::Instant::now() >= dl {
                         let err = last_retryable.take().unwrap_or_else(timeout);
                         return Err(err).context("could not connect to the fleet daemon");

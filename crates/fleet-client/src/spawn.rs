@@ -710,6 +710,7 @@ async fn connect_or_spawn_inner(connector: &Connector, spawn: &SpawnOptions) -> 
             #[cfg(windows)]
             Ok(Err(error))
                 if error.is_outdated_discovery()
+                    || matches!(&error, ClientError::Timeout { .. })
                     || matches!(
                         &error,
                         ClientError::Io { source, .. } if source.raw_os_error() == Some(32)

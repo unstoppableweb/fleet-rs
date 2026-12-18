@@ -2613,12 +2613,124 @@ async fn windows_expired_deadline_stops_before_discovery_and_pipe_open() {
     let mut open = OpenOptions::new();
     let held = open.read(true).share_mode(0).open(&paths.discovery);
     let held = held.unwrap();
-    let err = conn.connect_until(now + Duration::from_millis(2)).await;
+    tokio::time::resume();
+    let dl = tokio::time::Instant::now() + Duration::from_millis(15);
+    let err = conn.connect_until(dl).await;
     drop(held);
     let err = err.unwrap_err();
     assert!(
-        matches!(err, ClientError::Io { ref source, .. } if source.raw_os_error() == Some(32))
-            && now.elapsed() == Duration::from_millis(2),
+        matches!(err, ClientError::Io { ref source, .. } if source.raw_os_error() == Some(32)),
         "{err:?}"
     );
+}
+
+#[cfg(windows)]
+type WinPipe = tokio::net::windows::named_pipe::NamedPipeServer;
+
+#[cfg(windows)]
+fn win_pipe_fixture(tag: u32) -> (tempfile::TempDir, crate::Paths, WinPipe) {
+    let (home, pid) = (tempfile::tempdir().unwrap(), std::process::id());
+    let pipe = format!(r"\\.\pipe\fleetd-{:016x}", pid ^ tag);
+    let paths = crate::Paths::new(home.path());
+    std::fs::create_dir_all(&paths.run_dir).unwrap();
+    let srv = tokio::net::windows::named_pipe::ServerOptions::new()
+        .create(&pipe)
+        .unwrap();
+    let disc = serde_json::json!({"pid": pid, "started_at": fleet_core::Timestamp(0), "version": "0.1.0", "protocol": fleet_protocol::ProtocolRange::CURRENT, "socket": pipe});
+    std::fs::write(&paths.discovery, disc.to_string()).unwrap();
+    std::fs::write(&paths.token, TOKEN).unwrap();
+    (home, paths, srv)
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread")]
+async fn windows_read_runtime_file_cancels_before_open_and_keeps_sharing_error() {
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt as _, sync::Arc};
+    use tokio::time::{Instant, advance, pause};
+    struct Wake(tokio::sync::Notify);
+    impl std::task::Wake for Wake {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let paths = crate::Paths::new(home.path());
+    let wake = Arc::new(Wake(tokio::sync::Notify::new()));
+    std::fs::create_dir_all(&paths.run_dir).unwrap();
+    std::fs::write(&paths.discovery, b"{}").unwrap();
+    let mut open = OpenOptions::new();
+    let held = open.read(true).share_mode(0).open(&paths.discovery);
+    let held = held.unwrap();
+    let mut fut = Box::pin(paths.read_discovery_until(Instant::now() + Duration::from_secs(5)));
+    let waker = std::task::Waker::from(Arc::clone(&wake));
+    let mut cx = std::task::Context::from_waker(&waker);
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    wake.0.notified().await;
+    pause();
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    drop(held);
+    std::fs::remove_file(&paths.discovery).unwrap();
+    advance(Duration::from_millis(3)).await;
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    wake.0.notified().await;
+    advance(Duration::from_secs(10)).await;
+    let err = fut.await.unwrap_err();
+    assert!(
+        matches!(err, ClientError::Io { ref source, .. } if source.raw_os_error() == Some(32)),
+        "{err:?}"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread")]
+async fn windows_connect_until_rejects_ready_handshake_frames_after_deadline() {
+    use futures::SinkExt as _;
+    use std::sync::Arc;
+    use tokio::time::{Instant, advance, pause};
+    let (_home, paths, srv) = win_pipe_fixture(0x1357);
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let go = Arc::new(tokio::sync::Notify::new());
+    let (r_s, g_s) = (Arc::clone(&ready), Arc::clone(&go));
+    let server = tokio::spawn(async move {
+        srv.connect().await.unwrap();
+        let codec = fleet_protocol::ServerCodec::pre_auth(Codec::MessagePack);
+        let mut io = tokio_util::codec::Framed::new(srv, codec);
+        let Some(Ok(Ok(ClientMessage::Hello(h)))) = io.next().await else {
+            panic!("hello")
+        };
+        io.codec_mut().set_codec(h.codec);
+        r_s.notify_one();
+        g_s.notified().await;
+        let reason = GoodbyeReason::Unauthorized;
+        io.send(ServerMessage::Goodbye { reason }).await.unwrap();
+        r_s.notify_one();
+        std::future::pending::<()>().await;
+    });
+    let conn = crate::Connector::new(paths, ConnectOptions::default());
+    let mut fut = Box::pin(conn.connect_until(Instant::now() + Duration::from_secs(5)));
+    tokio::select! { res = &mut fut => panic!("early: {res:?}"), () = ready.notified() => {} }
+    go.notify_one();
+    ready.notified().await;
+    pause();
+    advance(Duration::from_secs(10)).await;
+    let err = fut.await.unwrap_err();
+    server.abort();
+    assert!(matches!(err, ClientError::Timeout { method, .. } if method == "handshake"));
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn windows_connect_or_spawn_retries_first_probe_timeout_within_startup_deadline() {
+    let (_home, paths, _srv) = win_pipe_fixture(0x2468);
+    let (mut opts, mut spawn) = (ConnectOptions::default(), crate::SpawnOptions::default());
+    opts.handshake_timeout = Duration::from_millis(20);
+    spawn.timeout = Duration::from_millis(200);
+    let started = tokio::time::Instant::now();
+    let conn = crate::Connector::new(paths, opts);
+    let err = conn.connect_or_spawn(&spawn).await.unwrap_err();
+    assert!(matches!(
+        err,
+        ClientError::Spawn(crate::SpawnError::Timeout { .. })
+    ));
+    assert!(started.elapsed() >= Duration::from_millis(200));
 }

@@ -287,7 +287,26 @@ async fn read_runtime_file_until(
     path: &Path,
     deadline: tokio::time::Instant,
 ) -> io::Result<Vec<u8>> {
+    use std::os::windows::io::AsRawHandle as _;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use windows_sys::Win32::System::IO::CancelSynchronousIo;
     const ERROR_SHARING_VIOLATION: i32 = 32;
+    struct CancelGuard(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+    impl Drop for CancelGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+            if let Some(handle) = self.1.take() {
+                // SAFETY: Each worker is a dedicated single-operation thread; `JoinHandle`
+                // keeps the OS thread handle valid until `CancelSynchronousIo` returns.
+                unsafe {
+                    let _ = CancelSynchronousIo(handle.as_raw_handle().cast());
+                }
+            }
+        }
+    }
     let mut delay = std::time::Duration::from_millis(2);
     let mut last_sharing: Option<io::Error> = None;
     let expired = |last: &mut Option<io::Error>| {
@@ -298,20 +317,27 @@ async fn read_runtime_file_until(
         if tokio::time::Instant::now() >= deadline {
             return Err(expired(&mut last_sharing));
         }
-        let owned = path.to_path_buf();
-        let read = tokio::task::spawn_blocking(move || std::fs::read(owned));
-        let res = match tokio::time::timeout_at(deadline, read).await {
-            Ok(joined) => joined.map_err(io::Error::other)?,
-            Err(_) => return Err(expired(&mut last_sharing)),
+        let (owned, cancelled) = (path.to_path_buf(), Arc::new(AtomicBool::new(false)));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let c = Arc::clone(&cancelled);
+        let handle = std::thread::spawn(move || {
+            if c.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = tx.send(std::fs::read(owned));
+        });
+        let mut guard = CancelGuard(cancelled, Some(handle));
+        let Ok(Ok(res)) = tokio::time::timeout_at(deadline, rx).await else {
+            return Err(expired(&mut last_sharing));
         };
+        let _ = guard.1.take();
+        if tokio::time::Instant::now() >= deadline {
+            return Err(expired(&mut last_sharing));
+        }
         match res {
             Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    return Err(e);
-                }
                 last_sharing = Some(e);
-                tokio::time::sleep(delay.min(remaining)).await;
+                tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(deadline)).await;
                 if tokio::time::Instant::now() >= deadline {
                     return Err(expired(&mut last_sharing));
                 }
