@@ -2551,31 +2551,35 @@ async fn windows_connect_until_cancels_on_sharing_violation() {
 }
 
 #[cfg(windows)]
-#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[tokio::test(flavor = "current_thread")]
 async fn windows_connect_until_bounds_handshake_by_deadline() {
     use tokio::net::windows::named_pipe::ServerOptions;
     let home = tempfile::tempdir().unwrap();
     let paths = crate::Paths::new(home.path());
     std::fs::create_dir_all(&paths.run_dir).unwrap();
     let pipe = format!(r"\\.\pipe\fleetd-{:016x}", std::process::id());
-    let _srv = ServerOptions::new().create(&pipe).unwrap();
+    let srv = ServerOptions::new().create(&pipe).unwrap();
     let disc = serde_json::json!({
         "pid": std::process::id(), "started_at": fleet_core::Timestamp(0),
         "version": "0.1.0", "protocol": fleet_protocol::ProtocolRange::CURRENT, "socket": pipe
     });
     std::fs::write(&paths.discovery, disc.to_string()).unwrap();
     std::fs::write(&paths.token, b"tok\n").unwrap();
-    let started = tokio::time::Instant::now();
-    let err = crate::Connector::new(paths, ConnectOptions::default())
-        .connect_until(started + Duration::from_millis(50))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, ClientError::Timeout { .. })
-            && started.elapsed() <= Duration::from_millis(100),
-        "err={err:?} elapsed={:?}",
-        started.elapsed()
-    );
+    let (acc_tx, acc_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        srv.connect().await.unwrap();
+        let _ = acc_tx.send(());
+        std::future::pending::<()>().await;
+    });
+    let conn = crate::Connector::new(paths, ConnectOptions::default());
+    let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut fut = Box::pin(conn.connect_until(dl));
+    tokio::select! { res = &mut fut => panic!("early: {res:?}"), _ = acc_rx => {} }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    let err = fut.await.unwrap_err();
+    server.abort();
+    assert!(matches!(err, ClientError::Timeout { method, .. } if method == "handshake"));
 }
 
 #[cfg(windows)]
@@ -2645,9 +2649,9 @@ fn win_pipe_fixture(tag: u32) -> (tempfile::TempDir, crate::Paths, WinPipe) {
 #[cfg(windows)]
 #[tokio::test(flavor = "current_thread")]
 async fn windows_read_runtime_file_cancels_before_open_and_keeps_sharing_error() {
-    use crate::paths::{read_runtime_file_with as read_with, run_worker_read as worker};
+    use crate::paths::{read_file_checked, read_runtime_file_with as read_with};
     use std::io::{Error, ErrorKind};
-    use std::sync::{Arc, Mutex, atomic::AtomicU8, mpsc};
+    use std::sync::{Arc, Mutex, atomic::AtomicUsize, atomic::Ordering::Relaxed, mpsc};
     use tokio::time::{Instant, advance, pause, resume};
     struct Wake(tokio::sync::Notify);
     impl std::task::Wake for Wake {
@@ -2655,21 +2659,43 @@ async fn windows_read_runtime_file_cancels_before_open_and_keeps_sharing_error()
             self.0.notify_one();
         }
     }
-    let (p, dl0) = (std::path::Path::new("x"), std::time::Instant::now());
+    let dir = tempfile::tempdir().unwrap();
+    let (p, real) = (dir.path().join("no"), dir.path().join("f"));
     let s5 = Duration::from_secs(5);
-    let e0 = read_with(p, Instant::now(), |_| panic!("opened")).await;
+    let e0 = read_with(&p, Instant::now(), |_, _| panic!("opened")).await;
     assert_eq!(e0.unwrap_err().kind(), ErrorKind::TimedOut);
-    assert!(worker(dl0 + s5, &AtomicU8::new(3), || panic!("opened")).is_none());
-    assert!(worker(dl0, &AtomicU8::new(0), || panic!("opened")).is_none());
+    std::fs::write(&real, b"x").unwrap();
+    let n = AtomicUsize::new(0);
+    let er = read_file_checked(&real, &|| n.fetch_add(1, Relaxed) == 0);
+    assert_eq!(er.unwrap_err().kind(), ErrorKind::TimedOut);
     let wake = Arc::new(Wake(tokio::sync::Notify::new()));
     let (tx, rx) = mpsc::channel();
     let rx = Arc::new(Mutex::new(rx));
     let mk = || {
         let (r, dl) = (Arc::clone(&rx), Instant::now() + s5);
-        Box::pin(read_with(p, dl, move |_| r.lock().unwrap().recv().unwrap()))
+        Box::pin(read_with(&p, dl, move |_, _| {
+            r.lock().unwrap().recv().unwrap()
+        }))
     };
     let waker = std::task::Waker::from(Arc::clone(&wake));
     let mut cx = std::task::Context::from_waker(&waker);
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let r0 = Arc::clone(&rx);
+    let mut f0 = Box::pin(read_with(&p, Instant::now() + s5, move |path, active| {
+        ev_tx.send(None).unwrap();
+        let _ = r0.lock().unwrap().recv();
+        let r = read_file_checked(path, active);
+        let _ = ev_tx.send(r.as_ref().err().map(Error::kind));
+        r
+    }));
+    let mut ncx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(f0.as_mut().poll(&mut ncx).is_pending() && ev_rx.recv().unwrap().is_none());
+    pause();
+    advance(Duration::from_secs(10)).await;
+    assert_eq!(f0.await.unwrap_err().kind(), ErrorKind::TimedOut);
+    resume();
+    tx.send(Ok(Vec::new())).unwrap();
+    assert_eq!(ev_rx.recv().unwrap(), Some(ErrorKind::TimedOut));
     let mut fut = mk();
     assert!(fut.as_mut().poll(&mut cx).is_pending());
     tx.send(Err(Error::from_raw_os_error(32))).unwrap();
@@ -2736,44 +2762,50 @@ async fn windows_connect_until_rejects_ready_handshake_frames_after_deadline() {
 async fn windows_connect_or_spawn_retries_first_probe_timeout_within_startup_deadline() {
     use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering::Relaxed};
     use tokio::net::windows::named_pipe::ServerOptions;
-    let (_home, paths, mut next) = win_pipe_fixture(0x2468);
+    let (_home, paths, s1) = win_pipe_fixture(0x2468);
     let pipe = paths.read_discovery().unwrap().unwrap().socket;
     let accepted = Arc::new(AtomicUsize::new(0));
     let acc = Arc::clone(&accepted);
     let srv = tokio::spawn(async move {
-        let mut open = Vec::new();
-        while next.connect().await.is_ok() {
-            acc.fetch_add(1, Relaxed);
-            open.push(next);
-            next = ServerOptions::new().create(&pipe).unwrap();
-        }
+        s1.connect().await.unwrap();
+        acc.fetch_add(1, Relaxed);
+        let s2 = ServerOptions::new().create(&pipe).unwrap();
+        s2.connect().await.unwrap();
+        acc.fetch_add(1, Relaxed);
+        let script = Script {
+            daemon_pid: Some(std::process::id()),
+            ..Script::default()
+        };
+        let _fake = Fake::accept(s2, &script).await.unwrap();
+        std::future::pending::<()>().await;
     });
     let (mut opts, mut spawn) = (ConnectOptions::default(), crate::SpawnOptions::default());
-    opts.handshake_timeout = Duration::from_millis(20);
-    spawn.timeout = Duration::from_millis(200);
-    let started = tokio::time::Instant::now();
+    opts.handshake_timeout = Duration::from_millis(150);
+    spawn.timeout = Duration::from_secs(5);
     let conn = crate::Connector::new(paths, opts);
-    let err = conn.connect_or_spawn(&spawn).await.unwrap_err();
+    let _client = conn.connect_or_spawn(&spawn).await.unwrap();
     srv.abort();
-    assert!(accepted.load(Relaxed) >= 2);
-    assert!(matches!(
-        err,
-        ClientError::Spawn(crate::SpawnError::Timeout { .. })
-    ));
-    assert!(started.elapsed() >= Duration::from_millis(200));
+    assert_eq!(accepted.load(Relaxed), 2);
 }
 
 #[cfg(windows)]
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn windows_handshake_write_stops_after_deadline() {
+    use std::io::ErrorKind::BrokenPipe;
     use std::pin::Pin;
     use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering};
     use std::task::{Context as C, Poll, Waker};
     use tokio::io::ReadBuf as R;
     type P<T> = Poll<std::io::Result<T>>;
-    struct GatedWriteIo(Arc<AtomicUsize>);
+    struct GatedWriteIo(Arc<AtomicUsize>, Option<tokio::time::Instant>);
     impl tokio::io::AsyncRead for GatedWriteIo {
         fn poll_read(self: Pin<&mut Self>, _: &mut C<'_>, _: &mut R<'_>) -> P<()> {
+            if let Some(dl) = self.1 {
+                while tokio::time::Instant::now() < dl {
+                    std::thread::sleep(dl.saturating_duration_since(tokio::time::Instant::now()));
+                }
+                return Poll::Ready(Err(BrokenPipe.into()));
+            }
             Poll::Pending
         }
     }
@@ -2794,7 +2826,7 @@ async fn windows_handshake_write_stops_after_deadline() {
     }
     let (state, opts) = (Arc::new(AtomicUsize::new(0)), ConnectOptions::default());
     let dl = Some(tokio::time::Instant::now() + Duration::from_millis(50));
-    let io = GatedWriteIo(Arc::clone(&state));
+    let io = GatedWriteIo(Arc::clone(&state), None);
     let mut fut = Box::pin(Client::start(io, Some(TOKEN), &opts, None, dl, None));
     let mut cx = C::from_waker(Waker::noop());
     assert!(fut.as_mut().poll(&mut cx).is_pending());
@@ -2802,4 +2834,9 @@ async fn windows_handshake_write_stops_after_deadline() {
     state.store(1, Ordering::Release);
     assert!(matches!(fut.await, Err(ClientError::Timeout { method, .. }) if method == "handshake"));
     assert_eq!(state.load(Ordering::Relaxed), 1);
+    tokio::time::resume();
+    let dl2 = tokio::time::Instant::now() + Duration::from_millis(150);
+    let io2 = GatedWriteIo(Arc::new(AtomicUsize::new(1)), Some(dl2));
+    let e2 = Client::start(io2, Some(TOKEN), &opts, None, Some(dl2), None).await;
+    assert!(matches!(e2, Err(ClientError::Io { source, .. }) if source.kind() == BrokenPipe));
 }

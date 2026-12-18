@@ -293,6 +293,12 @@ pub(crate) async fn connect_named_pipe(
                 }
                 delay = (delay * 2).min(Duration::from_millis(25));
             }
+            Err(e) if e.kind() == K::NotFound && tokio::time::Instant::now() >= deadline => {
+                return Err(ClientError::Timeout {
+                    method: "connect",
+                    after: Duration::ZERO,
+                });
+            }
             Err(e) if e.kind() == K::NotFound => return Err(ClientError::NotRunning(path.into())),
             Err(e) if e.kind() == K::PermissionDenied => return Err(id_err(e)),
             Err(e) => return Err(io_err("connect", e)),
@@ -434,7 +440,10 @@ impl Client {
         let (framed, welcome) = if let Some(dl) = deadline {
             match tokio::time::timeout_at(dl, handshake(io, token, options)).await {
                 Ok(Ok(out)) if tokio::time::Instant::now() < dl => out,
-                Ok(Err(e)) if tokio::time::Instant::now() < dl => return Err(e),
+                Ok(Err(e)) if !matches!(&e, ClientError::Io { source, .. } if source.kind() == io::ErrorKind::TimedOut && tokio::time::Instant::now() >= dl) =>
+                {
+                    return Err(e);
+                }
                 _ => return Err(handshake_timeout(Duration::ZERO)),
             }
         } else {
@@ -1266,8 +1275,14 @@ where
         Some(Ok(Err(failure))) => Err(ClientError::Protocol(format!(
             "undecodable message during the handshake: {failure}"
         ))),
-        Some(Ok(Ok(ServerMessage::Goodbye { reason }))) => Err(ClientError::Rejected(reason)),
-        Some(Ok(Ok(message))) => Ok(message),
+        Some(Ok(Ok(message))) => {
+            let io = framed.get_ref();
+            io.check().map_err(|e| ClientError::io("handshake", e))?;
+            match message {
+                ServerMessage::Goodbye { reason } => Err(ClientError::Rejected(reason)),
+                other => Ok(other),
+            }
+        }
     }
 }
 

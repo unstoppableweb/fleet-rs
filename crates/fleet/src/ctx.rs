@@ -122,9 +122,8 @@ impl Ctx {
             match tokio::time::timeout_at(dl, conn.connect_until(dl)).await {
                 Ok(Ok(client)) => return Ok(Some(client)),
                 Ok(Err(ClientError::NotRunning(_))) => {
-                    if tokio::time::Instant::now() >= dl
-                        && let Some(err) = last_retryable.take()
-                    {
+                    if tokio::time::Instant::now() >= dl {
+                        let err = last_retryable.take().unwrap_or_else(timeout);
                         return Err(err).context("could not connect to the fleet daemon");
                     }
                     return Ok(None);
@@ -192,8 +191,8 @@ mod tests {
             version: "0.1.0".into(),
             protocol: fleet_protocol::ProtocolRange::CURRENT,
             socket: std::path::PathBuf::from(format!(
-                r"\\.\pipe\fleet-absent-ctx-{}",
-                std::process::id()
+                r"\\.\pipe\fleetd-{:016x}",
+                std::process::id() ^ 0x9999
             )),
             mcp_http: None,
         };
@@ -206,6 +205,16 @@ mod tests {
 
         let mut short_opts = Ctx::options();
         short_opts.handshake_timeout = Duration::from_millis(25);
+        let e0 = ctx.running_client_with(&short_opts, Duration::ZERO).await;
+        let e0 = e0.unwrap_err();
+        assert!(matches!(
+            e0.downcast_ref(),
+            Some(ClientError::Timeout { .. })
+        ));
+        let live = ctx
+            .running_client_with(&short_opts, Duration::from_secs(1))
+            .await;
+        assert!(live.unwrap().is_none());
 
         let mut open = OpenOptions::new();
         let held = open.read(true).share_mode(0).open(&ctx.paths.discovery);
