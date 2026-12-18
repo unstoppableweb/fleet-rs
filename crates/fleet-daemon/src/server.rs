@@ -575,13 +575,6 @@ impl InstanceLock {
     }
 
     /// Writes the HTTP MCP token file and records its Windows file id for cleanup.
-    #[cfg_attr(
-        unix,
-        expect(
-            clippy::unused_self,
-            reason = "Windows records the published file id on self"
-        )
-    )]
     pub fn write_mcp_token(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         #[cfg(unix)]
         files::write_atomic(path, bytes, 0o600)?;
