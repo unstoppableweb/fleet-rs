@@ -322,7 +322,8 @@ Create and change things:
   `permission_modes = ["full_access"]` support only
   `permission_mode: "full_access"`. Fleet uses that mode when the field is
   omitted, subject to the caller's permission floor.
-  See `fleet_harnesses` for each ACP agent's permission modes.
+  Use `fleet harnesses --json` where CLI access is available to inspect
+  each ACP agent's permission modes.
   If the agent lists one mode, an explicit request for a different mode
   returns `InvalidRequest` without launching the agent.
 
