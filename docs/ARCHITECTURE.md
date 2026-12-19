@@ -7963,6 +7963,9 @@ A process-free daemon config test checks that omitting `telemetry` adds
   advertise `session.select`. The daemon requires an exact match in the agent
   and endpoint catalog. An unknown or empty catalog does not permit a choice.
   Fleet refuses the choice if the agent requires a model guard.
+  The new-session picker lists extra choices from the selected route in
+  `list_harnesses`. Default sends no choice. A route with no learned choices
+  has no extra dropdown. The picker does not start a catalog read for it.
   Fleet stores the request in the session row. A fork does not copy the extra
   select choice. A handoff clears it.
   A select open admits peer work before Fleet sets the permission mode.

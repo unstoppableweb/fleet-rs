@@ -563,6 +563,7 @@ pub struct NewSession {
     pub harness: HarnessRef,
     /// The route selected by the picker, if the catalog is route-specific.
     pub route: NewSessionRoute,
+    pub select: Option<Box<fleet_core::capabilities::SelectChoice>>,
     /// Model id; `None` is the harness default.
     pub model: Option<CompactString>,
     /// Reasoning effort; `None` is the model's default.
@@ -1512,6 +1513,7 @@ impl Bridge {
             worktree,
             harness,
             route: NewSessionRoute::Default,
+            select: None,
             model: None,
             reasoning_effort: None,
             permission_mode: None,
@@ -1595,6 +1597,7 @@ mod tests {
             worktree,
             harness: HarnessRef::new(fleet_core::model::HarnessKind::Fake),
             route: NewSessionRoute::Default,
+            select: None,
             model: None,
             reasoning_effort: None,
             permission_mode: None,

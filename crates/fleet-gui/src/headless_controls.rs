@@ -795,6 +795,72 @@ fn check_new_session_entry_points(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<()> {
+    let mut app = HeadlessApp::demo(4, ThemeMode::Dark)?;
+    app.select_worktree();
+    let worktree = app
+        .with_state(|state, _| state.model.selected_worktree())
+        .context("demo worktree")?;
+    let endpoint = fleet_core::EndpointId::new();
+    let cold = fleet_core::EndpointId::new();
+    let catalog = |route| -> Result<Update> {
+        let list = serde_json::from_value(serde_json::json!([{
+            "kind": "acp", "capabilities": {}, "agents": [{
+                "id": "ri", "display_name": "Ri",
+                "capabilities": {"model_select": true, "permission_modes": ["full_access"]},
+                "select_options": [{"id": "native", "name": "Native model",
+                    "values": [{"id": "local", "name": "Local"}]}],
+                "routed_catalogs": {"shared_models": true, "default_endpoint": route,
+                    "routes": [{"endpoint": endpoint, "reasoning_effort": false,
+                        "select_options": [{"id": "review", "name": "Review model",
+                            "default_value": "quick", "values": [
+                                {"id": "quick", "name": "Swift"},
+                                {"id": "deep", "name": "Thorough"}
+                            ]}]}]}
+            }]
+        }]))?;
+        let catalog = crate::model::HarnessCatalog::from_list(list, true);
+        Ok(Update::Harnesses(Box::new(catalog)))
+    };
+    app.push(&mut vec![catalog(endpoint)?]);
+    app.settle();
+    app.open_overlay(OverlayRequest::NewSession(worktree));
+    app.click_at(1200., 176.);
+    app.press("escape")?;
+    assert!(app.has_overlay(), "second model dropdown did not open");
+    for (keys, expected, route) in [
+        ("enter", None, endpoint),
+        ("down enter", Some("quick"), endpoint),
+        ("down down enter", Some("deep"), endpoint),
+        ("down enter", None, cold),
+    ] {
+        if !app.has_overlay() {
+            app.open_overlay(OverlayRequest::NewSession(worktree));
+        }
+        if route != cold {
+            app.click_at(1200., 176.);
+            app.press(keys)?;
+        }
+        if route == cold {
+            app.push(&mut vec![catalog(cold)?]);
+            app.settle();
+        }
+        app.click_at(1286., if route == cold { 254. } else { 306. });
+        let sent = app.with_state(|state, _| std::mem::take(&mut state.sent));
+        let [Action::CreateSession(choice)] = sent.as_slice() else {
+            panic!("expected one session request at the visible Start button");
+        };
+        let request = fleet_protocol::CreateSession::from(choice.clone());
+        assert_eq!(request.endpoint, Some(route));
+        assert_eq!(request.model, None);
+        assert_eq!(
+            request.select.map(|pair| (pair.id, pair.value)),
+            expected.map(|value| ("review".to_owned(), value.to_owned()))
+        );
+    }
+    Ok(())
+}
+
 /// Where the stale-daemon notice's "Restart daemon" button and the
 /// confirmation's primary sit, and the sidebar header's "+" and the menu's
 /// "Import from Canopy" row (logical pixels; read off the shots).
@@ -926,6 +992,7 @@ fn check_daemon_notice_and_projects_menu(dir: &Path) -> Result<()> {
 ///
 /// See [`HeadlessApp::new`] and [`HeadlessApp::screenshot`].
 pub fn render_control_shots(dir: &Path) -> Result<Vec<PathBuf>> {
+    check_second_model_dropdown_sends_only_the_selected_route_choice()?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let mut app = HeadlessApp::demo(80, ThemeMode::Dark)?;
     let mut written = Vec::new();
