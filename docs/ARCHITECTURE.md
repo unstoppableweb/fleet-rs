@@ -7549,6 +7549,7 @@ repair and that dispatch-block repair cannot clear the native fence.
 
 **Custom ACP agents.** An agent with `permission_modes = ["full_access"]` opens, and retries a cold close, only in Full Access.
 Other modes are refused before launch. The agent must advertise steering to use `fleet session steer`.
+If an ACP agent lists exactly one mode, create refuses an explicit request for a different mode.
 Set `require_model = true` in `[[acp.custom]]` to check the model for each
 prompt. The key defaults to false. Fleet refuses the prompt if the setter
 fails or the agent reports a different model.
