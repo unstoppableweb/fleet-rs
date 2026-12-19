@@ -114,8 +114,30 @@ pub(crate) fn read_pipe_name_in_dir(dir: &std::fs::File) -> io::Result<Option<Pa
         .read_to_end(&mut buf)?;
     validate_pipe_path(&buf).map(Some)
 }
-pub(super) fn is_access_denied(err: &io::Error) -> bool {
+fn is_access_denied(err: &io::Error) -> bool {
     err.raw_os_error() == i32::try_from(ERROR_ACCESS_DENIED).ok()
+}
+
+/// Initialization step where [`WinPipeListener::bind`] failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BindStage {
+    Descriptor,
+    AnchorCreate,
+    AnchorSelfConnect,
+    AnchorDisconnect,
+    StandbyCreate,
+}
+/// Error returned by [`WinPipeListener::bind`], retaining the failing stage.
+#[derive(Debug)]
+pub(super) struct BindError(pub(super) BindStage, pub(super) io::Error);
+impl BindError {
+    pub(super) fn is_first_instance_denied(&self) -> bool {
+        self.0 == BindStage::AnchorCreate && is_access_denied(&self.1)
+    }
+    #[cfg(test)]
+    pub(super) fn kind(&self) -> io::ErrorKind {
+        self.1.kind()
+    }
 }
 
 /// Listens on a local Windows named pipe for the current user account.
@@ -131,11 +153,14 @@ pub(super) struct WinPipeListener {
     _anchor: OwnedHandle,
 }
 
+pub(super) type BindResult = Result<WinPipeListener, BindError>;
+
 impl WinPipeListener {
-    pub(super) fn bind(pipe: PathBuf) -> io::Result<Self> {
-        let sd = OwnerOnlySd::for_user_ace("A;;GA")?;
+    pub(super) fn bind(pipe: PathBuf) -> BindResult {
+        use BindStage as S;
+        let sd = OwnerOnlySd::for_user_ace("A;;GA").map_err(|e| BindError(S::Descriptor, e))?;
         let anchor = bind_anchor(&pipe, &sd)?;
-        let standby = Some(mk_pipe(&pipe, &sd)?);
+        let standby = Some(mk_pipe(&pipe, &sd).map_err(|e| BindError(S::StandbyCreate, e))?);
         Ok(Self {
             pipe,
             sd,
@@ -171,8 +196,9 @@ impl WinPipeListener {
     }
 }
 
-fn bind_anchor(pipe: &Path, sd: &OwnerOnlySd) -> io::Result<OwnedHandle> {
-    let wide = encode_wide_nul(pipe.as_os_str())?;
+fn bind_anchor(pipe: &Path, sd: &OwnerOnlySd) -> Result<OwnedHandle, BindError> {
+    use BindStage as S;
+    let wide = encode_wide_nul(pipe.as_os_str()).map_err(|e| BindError(S::AnchorCreate, e))?;
     let mut sa = SECURITY_ATTRIBUTES {
         nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
         lpSecurityDescriptor: sd.raw_descriptor(),
@@ -195,7 +221,7 @@ fn bind_anchor(pipe: &Path, sd: &OwnerOnlySd) -> io::Result<OwnedHandle> {
         )
     };
     if raw == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
+        return Err(BindError(S::AnchorCreate, io::Error::last_os_error()));
     }
     // SAFETY: `CreateNamedPipeW` returned a fresh valid handle.
     let anchor = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
@@ -215,7 +241,7 @@ fn bind_anchor(pipe: &Path, sd: &OwnerOnlySd) -> io::Result<OwnedHandle> {
     if cli_raw == INVALID_HANDLE_VALUE {
         let err = io::Error::last_os_error();
         if err.raw_os_error() != i32::try_from(ERROR_PIPE_BUSY).ok() {
-            return Err(err);
+            return Err(BindError(S::AnchorSelfConnect, err));
         }
     } else {
         // SAFETY: `CreateFileW` returned a fresh valid client handle; drop closes it.
@@ -223,7 +249,7 @@ fn bind_anchor(pipe: &Path, sd: &OwnerOnlySd) -> io::Result<OwnedHandle> {
     }
     // SAFETY: `anchor` is a valid named-pipe server handle owned by this frame.
     if unsafe { DisconnectNamedPipe(anchor.as_raw_handle().cast()) } == 0 {
-        return Err(io::Error::last_os_error());
+        return Err(BindError(S::AnchorDisconnect, io::Error::last_os_error()));
     }
     Ok(anchor)
 }

@@ -854,6 +854,23 @@ impl Server {
         mcp_http: Option<&fleet_protocol::McpHttpInfo>,
         lock: InstanceLock,
     ) -> Result<(Listener, FilesGuard, String, peer::Sessions)> {
+        Self::publish_ipc_with(
+            paths,
+            info,
+            mcp_http,
+            lock,
+            #[cfg(windows)]
+            win_pipe::WinPipeListener::bind,
+        )
+    }
+
+    fn publish_ipc_with(
+        paths: &crate::config::Paths,
+        info: &fleet_protocol::DaemonInfo,
+        mcp_http: Option<&fleet_protocol::McpHttpInfo>,
+        lock: InstanceLock,
+        #[cfg(windows)] mut bind_pipe: impl FnMut(PathBuf) -> win_pipe::BindResult,
+    ) -> Result<(Listener, FilesGuard, String, peer::Sessions)> {
         #[cfg(unix)]
         if paths.socket.exists() {
             // We hold the lock and the probe found nobody listening.
@@ -881,11 +898,11 @@ impl Server {
         let (socket_buf, listener, lock) = {
             let mut lock = lock;
             let mut socket_buf = lock.pipe_path().to_path_buf();
-            let listener = match win_pipe::WinPipeListener::bind(socket_buf.clone()) {
+            let listener = match bind_pipe(socket_buf.clone()) {
                 Ok(l) => l,
-                Err(e) if win_pipe::is_access_denied(&e) => {
+                Err(e) if e.is_first_instance_denied() => {
                     tracing::warn!(
-                        "stored named pipe in run/pipe-name is held by another account; rotating pipe name"
+                        "first-instance named pipe creation from run/pipe-name was denied; rotating pipe name"
                     );
                     let fresh = win_pipe::generate_pipe_path();
                     let pf = std::ffi::OsStr::new(win_pipe::PIPE_NAME_FILE);
@@ -897,15 +914,15 @@ impl Server {
                     )?;
                     socket_buf = fresh;
                     lock.pipe.clone_from(&socket_buf);
-                    win_pipe::WinPipeListener::bind(socket_buf.clone()).map_err(|e2| {
-                        ServerError::io("bind named pipe from run/pipe-name", &socket_buf, e2)
+                    bind_pipe(socket_buf.clone()).map_err(|e2| {
+                        ServerError::io("bind named pipe from run/pipe-name", &socket_buf, e2.1)
                     })?
                 }
                 Err(e) => {
                     return Err(ServerError::io(
                         "bind named pipe from run/pipe-name",
                         &socket_buf,
-                        e,
+                        e.1,
                     ));
                 }
             };
@@ -1390,5 +1407,47 @@ mod win_tests {
         let disc: Discovery =
             serde_json::from_slice(&std::fs::read(&p1.discovery).unwrap()).unwrap();
         assert_eq!(disc.socket, files.socket);
+    }
+
+    #[tokio::test]
+    async fn bind_rotation_only_runs_for_first_instance_anchor_denial() {
+        use win_pipe::{BindError, BindStage as S};
+        let d = crate::test_tempdir::tempdir().unwrap();
+        let p = crate::config::Paths::new(d.path());
+        let info = fleet_protocol::DaemonInfo {
+            pid: std::process::id(),
+            version: "test".into(),
+            started_at: fleet_core::Timestamp::now(),
+            build: None,
+        };
+        let cur = InstanceLock::acquire(&p).await.unwrap().pipe.clone();
+        let read = || std::fs::read(&p.pipe_name).unwrap();
+        let e5 = |st| BindError(st, std::io::Error::from_raw_os_error(5));
+        let s = [
+            S::Descriptor,
+            S::AnchorSelfConnect,
+            S::AnchorDisconnect,
+            S::StandbyCreate,
+        ];
+        for stage in s {
+            let (lock, mut calls) = (InstanceLock::acquire(&p).await.unwrap(), 0usize);
+            let err = Server::publish_ipc_with(&p, &info, None, lock, |_| {
+                calls += 1;
+                Err(e5(stage))
+            })
+            .unwrap_err();
+            assert!(matches!(err, ServerError::Io { .. }) && calls == 1);
+            assert_eq!(read(), cur.to_string_lossy().as_bytes());
+        }
+        let (lock, mut calls) = (InstanceLock::acquire(&p).await.unwrap(), 0usize);
+        let (_l, f, _t, _s) = Server::publish_ipc_with(&p, &info, None, lock, |pipe| {
+            calls += 1;
+            match calls {
+                1 => Err(e5(S::AnchorCreate)),
+                _ => win_pipe::WinPipeListener::bind(pipe),
+            }
+        })
+        .unwrap();
+        assert!(calls == 2 && f.socket != cur && read() == f.socket.to_string_lossy().as_bytes());
     }
 }
