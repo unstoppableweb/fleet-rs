@@ -139,6 +139,39 @@ fn spec(agent: &str) -> SessionSpec {
     spec
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_shell_inherits_only_its_session_identity() {
+    use fleet_core::session_credential::SessionCredential;
+
+    let single = mock("mock")
+        .max_sessions_per_process(1)
+        .env("FLEET_SESSION_ID", "stale");
+    let shared = mock("shared").max_sessions_per_process(2);
+    let (driver, _sup) = driver(vec![single, shared]);
+    for _ in 0..2 {
+        let mut spec = spec("mock");
+        let prompt = format!("shell-identity:{}", spec.session);
+        spec.env.push(("FLEET_SESSION_CREDENTIAL".into(), None));
+        spec.env
+            .push(("FLEET_SESSION_HOME".into(), Some("probe-home".into())));
+        spec.credential = Some(SessionCredential::new(spec.session, [0; 32]));
+        let (session, mut stream) = open_spec(&driver, spec).await.unwrap();
+        let events = run_turn(&session, &mut stream, &prompt).await;
+        assert_eq!(assistant_texts(&events), ["", "identity matches"]);
+        session.close(CloseMode::Park).await.unwrap();
+    }
+    let mut spec = spec("shared");
+    spec.credential = Some(SessionCredential::new(spec.session, [0; 32]));
+    spec.env.push(("FLEET_SESSION_CREDENTIAL".into(), None));
+    spec.env.push(("FLEET_SESSION_ID".into(), None));
+    let (session, mut stream) = open_spec(&driver, spec).await.unwrap();
+    let events = run_turn(&session, &mut stream, "shell-identity:shared").await;
+    assert_eq!(assistant_texts(&events), ["", "identity matches"]);
+    session.close(CloseMode::Park).await.unwrap();
+    driver.shutdown().await;
+}
+
 async fn open(driver: &AcpDriver, agent: &str) -> (Session, EventStream) {
     open_spec(driver, spec(agent)).await.expect("open")
 }

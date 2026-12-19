@@ -518,6 +518,7 @@ fn valid_proxy_mapping(mapping: &EndpointEnvMapping, windows: bool, env_key: Opt
                         let folded = windows.then(|| name.to_ascii_uppercase());
                         let key = folded.as_deref().unwrap_or(name);
                         !reserved_var(key)
+                            && key != "FLEET_SESSION_ID"
                             && !matches!(key, SESSION_HOME_ENV | SESSION_CREDENTIAL_ENV)
                     }
             };
@@ -1018,6 +1019,7 @@ impl HarnessDriver for AcpDriver {
                     },
                     spec.launch_check().as_ref(),
                     Some(spec.session),
+                    spec.credential.as_ref(),
                 )
                 .await?;
             let conn = slot.connection();

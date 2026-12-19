@@ -1816,6 +1816,29 @@ async fn script(
             )?;
             notify(cx, id, chunk("switched"))?;
         }
+        #[cfg(unix)]
+        probe if probe.starts_with("shell-identity:") => {
+            let check = r#"
+                if test "$1" = shared; then
+                    test -z "${FLEET_SESSION_ID+x}" &&
+                    test -z "${FLEET_SESSION_CREDENTIAL+x}"
+                    exit $?
+                fi
+                test "$FLEET_SESSION_ID" = "$1" &&
+                test "$FLEET_SESSION_HOME" = probe-home &&
+                test "$FLEET_SESSION_CREDENTIAL" = "$1.$(printf %064d 0)"
+            "#;
+            let status = tokio::process::Command::new("/bin/sh")
+                .args(["-c", check, "probe", &probe["shell-identity:".len()..]])
+                .status()
+                .await;
+            let reply = if status.is_ok_and(|exit| exit.success()) {
+                "identity matches"
+            } else {
+                "identity mismatch"
+            };
+            notify(cx, id, chunk(reply))?;
+        }
         env if env.starts_with("env:") => {
             let report: Vec<String> = env["env:".len()..]
                 .split(',')
