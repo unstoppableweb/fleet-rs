@@ -5,7 +5,7 @@
 
 use fleet_relay::{
     Identity, PublicKey, b64,
-    delegation::{self, DelegationClaim},
+    delegation::{self, DelegationClaim, FirstPartyClient, HostedDelegation},
 };
 use serde_json::{Value, json};
 
@@ -13,19 +13,17 @@ fn vector() -> Value {
     serde_json::from_str(include_str!("../fixtures/canopy/delegation.json")).unwrap()
 }
 
-#[test]
-fn canopy_signing_bytes_and_fixed_seed_signature() {
-    let vector = vector();
+fn check_vector(vector: &Value) -> HostedDelegation {
     let claim: DelegationClaim = serde_json::from_value(vector["delegation"].clone()).unwrap();
     let DelegationClaim::Valid(claim) = claim else {
         panic!("invalid vector")
     };
-    let bytes = delegation::signing_bytes(&claim.session_public_key, claim.expires_at_ms);
-    // This literal comes from Canopy's remote-control-contract.test.ts.
-    let mut expected = b"canopy-hosted-delegation-v1\0\0\0\x20".to_vec();
-    expected.extend_from_slice(&[0; 32]);
-    expected.extend_from_slice(&[0, 0, 1, 0x8b, 0xcf, 0xe5, 0x68, 0]);
-    assert_eq!(bytes, expected);
+    assert_eq!(serde_json::to_value(claim).unwrap(), vector["delegation"]);
+    let bytes = delegation::signing_bytes(
+        &claim.session_public_key,
+        claim.expires_at_ms,
+        claim.first_party_client,
+    );
     let hex = vector["signingHex"].as_str().unwrap();
     let from_node: Vec<_> = hex
         .as_bytes()
@@ -44,6 +42,18 @@ fn canopy_signing_bytes_and_fixed_seed_signature() {
     assert_eq!(*root.public_key(), claim.root_public_key);
     assert_eq!(root.sign(&bytes), claim.signature);
     assert!(delegation::verify_signature(&claim));
+    claim
+}
+
+#[test]
+fn canopy_signing_bytes_and_fixed_seed_signature() {
+    let claim = check_vector(&vector());
+    let bytes = delegation::signing_bytes(&claim.session_public_key, claim.expires_at_ms, None);
+    // This literal comes from Canopy's remote-control-contract.test.ts.
+    let mut expected = b"canopy-hosted-delegation-v1\0\0\0\x20".to_vec();
+    expected.extend_from_slice(&[0; 32]);
+    expected.extend_from_slice(&[0, 0, 1, 0x8b, 0xcf, 0xe5, 0x68, 0]);
+    assert_eq!(bytes, expected);
     let mut bad = claim;
     bad.signature[0] ^= 1;
     assert!(!delegation::verify_signature(&bad));
@@ -53,6 +63,22 @@ fn canopy_signing_bytes_and_fixed_seed_signature() {
     bad = claim;
     bad.expires_at_ms += 1;
     assert!(!delegation::verify_signature(&bad));
+}
+
+#[test]
+fn the_signed_v2_delegation_binds_the_client() {
+    let mut v1 = check_vector(&vector());
+    let fixture = include_str!("../fixtures/canopy/delegation-v2.json");
+    let mut v2 = check_vector(&serde_json::from_str(fixture).unwrap());
+    assert_eq!(v2.first_party_client, Some(FirstPartyClient::Slack));
+    assert_eq!(v2.session_public_key, v1.session_public_key);
+    assert_eq!(v2.expires_at_ms, v1.expires_at_ms);
+    v2.first_party_client = Some(FirstPartyClient::Discord);
+    assert!(!delegation::verify_signature(&v2));
+    v2.first_party_client = None;
+    assert!(!delegation::verify_signature(&v2));
+    v1.first_party_client = Some(FirstPartyClient::Slack);
+    assert!(!delegation::verify_signature(&v1));
 }
 
 #[test]
@@ -81,7 +107,14 @@ fn rejects_every_malformed_present_claim() {
     }
     let mut extra = valid.clone();
     extra["extra"] = json!(true);
+    cases.push(extra.clone());
+    extra["firstPartyClient"] = json!("slack");
     cases.push(extra);
+    for client in [json!("unknown"), Value::Null, json!({"slack": null})] {
+        let mut malformed = valid.clone();
+        malformed["firstPartyClient"] = client;
+        cases.push(malformed);
+    }
     for (field, length) in [
         ("rootPublicKey", 32),
         ("sessionPublicKey", 32),

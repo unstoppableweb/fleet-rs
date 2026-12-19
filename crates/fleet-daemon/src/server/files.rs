@@ -4,9 +4,11 @@
 //! Everything here is startup/shutdown-only, so it uses plain `std::fs` (a
 //! handful of tiny syscalls) rather than bouncing through `spawn_blocking`.
 
+#[cfg(any(unix, test))]
+use std::fs;
+use std::fs::File;
 #[cfg(unix)]
 use std::fs::OpenOptions;
-use std::fs::{self, File};
 use std::io::{self, Write as _};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
@@ -43,7 +45,7 @@ pub(super) fn ensure_run_dir(dir: &Path) -> Result<(), ServerError> {
 }
 
 /// Creates `dir` (and parents) with a protected owner-only DACL on Windows.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub(super) fn ensure_run_dir(dir: &Path) -> Result<(), ServerError> {
     std::path::absolute(dir)
         .and_then(|abs| crate::win_fs::create_private_dir(&abs))
@@ -54,7 +56,11 @@ pub(super) fn ensure_run_dir(dir: &Path) -> Result<(), ServerError> {
 /// Takes the exclusive, advisory single-instance lock for `dir`. The lock is
 /// released when the returned file is dropped (or the process dies), so a
 /// crashed daemon never leaves a stale lock behind.
-pub(super) async fn acquire_lock(dir: &Path, socket: &Path) -> Result<File, ServerError> {
+pub(super) async fn acquire_lock(
+    #[cfg(windows)] dir_h: &File,
+    dir: &Path,
+    socket: &Path,
+) -> Result<File, ServerError> {
     let path = dir.join(LOCK_FILE);
     #[cfg(unix)]
     let file = OpenOptions::new()
@@ -65,7 +71,7 @@ pub(super) async fn acquire_lock(dir: &Path, socket: &Path) -> Result<File, Serv
         .open(&path)
         .map_err(|e| ServerError::io("open lock file", &path, e))?;
     #[cfg(windows)]
-    let file = fleet_core::win_ipc_acl::open_private_file(&path, true)
+    let file = fleet_core::win_ipc_acl::open_private_file_in_dir(dir_h, LOCK_FILE.as_ref(), true)
         .map_err(|e| ServerError::io("open lock file", &path, e))?;
     // Clients briefly take this lock to observe whether an owner exists.
     // A probe must not reject the actual starter. Keep the retry bounded for
@@ -111,16 +117,6 @@ pub(super) async fn socket_is_live(path: &Path) -> bool {
         // Connect did not complete: someone owns it and is not serving.
         Err(_elapsed) => true,
     }
-}
-
-/// Whether a same-user server is accepting connections on the Windows named pipe at `path`.
-#[cfg(windows)]
-pub(super) async fn socket_is_live(path: &Path) -> Result<bool, ServerError> {
-    let p = path.to_owned();
-    tokio::task::spawn_blocking(move || super::win_pipe::probe_pipe_is_live(&p))
-        .await
-        .unwrap_or_else(|e| Err(io::Error::other(e)))
-        .map_err(|e| ServerError::io("probe named pipe", path, e))
 }
 
 /// Removes a leftover socket file (refuses to delete anything that is not a
@@ -242,10 +238,35 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), S
         return Err(inv("invalid leaf file name"));
     }
     let parent_dir = crate::win_fs::open_existing_private_dir(parent).map_err(err)?;
-    let mut staged = crate::win_fs::StagedPrivateFile::create_temp_in(&parent_dir).map_err(err)?;
+    write_atomic_in_dir(&parent_dir, path, leaf, bytes).map(|_| ())
+}
+
+#[cfg(windows)]
+pub(super) fn write_atomic_in_dir(
+    d: &File,
+    p: &Path,
+    l: &std::ffi::OsStr,
+    b: &[u8],
+) -> Result<fleet_core::win_fs::StableFileId, ServerError> {
+    write_atomic_in_dir_mode(d, p, l, b, crate::win_fs::ReplaceMode::Any)
+}
+
+#[cfg(windows)]
+pub(super) fn write_atomic_in_dir_mode(
+    dir: &File,
+    path: &Path,
+    leaf: &std::ffi::OsStr,
+    bytes: &[u8],
+    mode: crate::win_fs::ReplaceMode,
+) -> Result<fleet_core::win_fs::StableFileId, ServerError> {
+    let err = |e| ServerError::io("write file", path, e);
+    crate::win_fs::reject_existing_reserved_alias(dir, leaf).map_err(err)?;
+    let mut staged = crate::win_fs::StagedPrivateFile::create_temp_in(dir).map_err(err)?;
     staged.write_all(bytes).map_err(err)?;
     staged.sync_all().map_err(err)?;
-    staged.publish_into(&parent_dir, leaf, true).map_err(err)
+    let id = staged.stable_id().map_err(err)?;
+    staged.publish_into_mode(dir, leaf, mode).map_err(err)?;
+    Ok(id)
 }
 
 /// A fresh 256-bit token as 64 lowercase hex characters.
@@ -269,22 +290,34 @@ pub(super) struct FilesGuard {
     pub(super) socket: PathBuf,
     pub(super) discovery: PathBuf,
     pub(super) mcp_token: PathBuf,
+    #[cfg(windows)]
+    pub(super) discovery_id: Option<fleet_core::win_fs::StableFileId>,
     pub(super) lock: super::InstanceLock,
 }
 
 impl Drop for FilesGuard {
     fn drop(&mut self) {
         #[cfg(unix)]
-        let paths = [&self.socket, &self.discovery, &self.mcp_token];
-        // On Windows `self.socket` is a kernel named pipe (`\\.\pipe\...`), not
-        // a filesystem path.
-        #[cfg(windows)]
-        let paths = [&self.discovery, &self.mcp_token];
-        for path in paths {
+        for path in [&self.socket, &self.discovery, &self.mcp_token] {
             if let Err(e) = fs::remove_file(path)
                 && e.kind() != io::ErrorKind::NotFound
             {
                 tracing::warn!(path = %path.display(), error = %e, "failed to remove runtime file");
+            }
+        }
+        #[cfg(windows)]
+        {
+            let run_dir = self.lock.run_dir();
+            if let Some(id) = self.discovery_id
+                && let Err(e) =
+                    crate::win_fs::delete_private_child_in_dir(run_dir, "daemon.json", id)
+            {
+                tracing::warn!(path = %self.discovery.display(), error = %e, "failed to remove runtime file");
+            }
+            if let Some(&id) = self.lock.mcp_token_id.get()
+                && let Err(e) = crate::win_fs::delete_private_child_in_dir(run_dir, "mcp.token", id)
+            {
+                tracing::warn!(path = %self.mcp_token.display(), error = %e, "failed to remove runtime file");
             }
         }
     }
@@ -412,20 +445,29 @@ mod tests {
             .await
             .expect_err("lock stays held while blocking sweep runs");
         assert!(matches!(blocked, ServerError::AlreadyRunning { .. }));
+        let marker = paths.run_dir.join("starting.json");
+        write_atomic(&marker, b"{\"state\":\"starting\"}", 0o600).unwrap();
+        assert!(marker.exists());
         let _ = release_tx.send(());
-        let mut acquired = None;
-        for _ in 0..40 {
-            if let Ok(lock) = InstanceLock::acquire(&paths).await {
-                acquired = Some(lock);
-                break;
+        let lp = paths.run_dir.join(LOCK_FILE);
+        tokio::task::spawn_blocking(move || {
+            let f = fleet_core::win_ipc_acl::open_private_file(&lp, false).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                match f.try_lock() {
+                    Ok(()) => break,
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        assert!(std::time::Instant::now() < deadline, "lock wait timed out");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(std::fs::TryLockError::Error(e)) => panic!("lock error: {e}"),
+                }
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert!(
-            acquired.is_some(),
-            "lock releases after blocking sweep ends"
-        );
-        drop(acquired);
+            assert!(!marker.exists());
+        })
+        .await
+        .unwrap();
+        drop(InstanceLock::acquire(&paths).await.unwrap());
 
         // Mismatched `home` and `run_dir` must fail closed before locking or sweeping.
         let other = crate::test_tempdir::tempdir().expect("other tempdir");
@@ -438,5 +480,177 @@ mod tests {
             matches!(mismatch_err, ServerError::Io { ref source, .. } if source.kind() == io::ErrorKind::PermissionDenied),
             "{mismatch_err}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_atomic_refuses_ancestor_junction_and_short_alias_reserved_entry() {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStringExt as _;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetShortPathNameW(long: *const u16, short: *mut u16, len: u32) -> u32;
+        }
+
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let target = base.path().join("target");
+        let target_sub = target.join("sub");
+        let _ = crate::win_fs::create_private_dir(&target).unwrap();
+        let _ = crate::win_fs::create_private_dir(&target_sub).unwrap();
+
+        let junc = base.path().join("junc");
+        crate::win_fs::create_test_junction(&junc, &target);
+
+        // `write_atomic` refuses direct and nested paths under an NTFS ancestor junction.
+        for bad in [
+            junc.join("daemon.json"),
+            junc.join("sub").join("daemon.json"),
+        ] {
+            let err = write_atomic(&bad, b"payload", 0o600).unwrap_err();
+            assert!(
+                matches!(err, ServerError::Io { ref source, .. } if source.kind() == io::ErrorKind::PermissionDenied),
+                "{}: {err}",
+                bad.display()
+            );
+        }
+        assert!(!target.join("daemon.json").exists());
+        assert!(!target_sub.join("daemon.json").exists());
+        fs::remove_dir(&junc).unwrap();
+
+        // Reserved staging entry long-name check and 8.3 short alias refusal.
+        let stage_path = target.join(".fleet-stage-short-alias-test");
+        fs::write(&stage_path, b"in-flight-data").unwrap();
+        let target_h = crate::win_fs::open_existing_private_dir(&target).unwrap();
+        assert_eq!(
+            crate::win_fs::reject_existing_reserved_alias(
+                &target_h,
+                OsStr::new(".fleet-stage-short-alias-test"),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        // If this volume generates NTFS 8.3 short names, verify the actual short alias is refused
+        // by both `write_atomic` and `StagedPrivateFile::publish_into`.
+        let long_w = fleet_core::win_ipc_acl::encode_wide_nul(stage_path.as_os_str()).unwrap();
+        let mut short_buf = vec![0u16; 512];
+        // SAFETY: `long_w` is NUL-terminated UTF-16 and `short_buf` is writable.
+        let n = unsafe {
+            GetShortPathNameW(
+                long_w.as_ptr(),
+                short_buf.as_mut_ptr(),
+                u32::try_from(short_buf.len()).unwrap(),
+            )
+        };
+        if n > 0 && (n as usize) < short_buf.len() {
+            let short_path = PathBuf::from(std::ffi::OsString::from_wide(&short_buf[..n as usize]));
+            if let Some(short_leaf) = short_path.file_name()
+                && short_leaf != OsStr::new(".fleet-stage-short-alias-test")
+            {
+                let err = write_atomic(&target.join(short_leaf), b"overwrite", 0o600).unwrap_err();
+                assert!(
+                    matches!(err, ServerError::Io { ref source, .. } if source.kind() == io::ErrorKind::InvalidInput),
+                    "{}: {err}",
+                    short_leaf.to_string_lossy()
+                );
+                let mut stg = crate::win_fs::StagedPrivateFile::create_temp_in(&target_h).unwrap();
+                stg.write_all(b"overwrite").unwrap();
+                assert_eq!(
+                    stg.publish_into(&target_h, short_leaf, true)
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::InvalidInput
+                );
+                assert_eq!(fs::read(&stage_path).unwrap(), b"in-flight-data");
+            }
+        }
+        fs::remove_file(&stage_path).unwrap();
+
+        let (ld, ll) = (
+            target.join("long-ancestor-alias-dir"),
+            "long-regular-file-name.txt",
+        );
+        let _ = crate::win_fs::create_private_dir(&ld).unwrap();
+        let lf = ld.join(ll);
+        write_atomic(&lf, b"keep-long", 0o600).unwrap();
+        let w = fleet_core::win_ipc_acl::encode_wide_nul(lf.as_os_str()).unwrap();
+        // SAFETY: `w` is NUL-terminated UTF-16 and `short_buf` is writable.
+        let n2 = unsafe { GetShortPathNameW(w.as_ptr(), short_buf.as_mut_ptr(), 512) } as usize;
+        let inv = |e: ServerError| matches!(e, ServerError::Io { ref source, .. } if source.kind() == io::ErrorKind::InvalidInput);
+        if n2 > 0 && n2 < short_buf.len() {
+            let sp = PathBuf::from(std::ffi::OsString::from_wide(&short_buf[..n2]));
+            if let Some(sd) = sp.parent().filter(|p| p.file_name() != ld.file_name()) {
+                let wk = fleet_core::win_fs::open_dir_walk_no_follow(sd).unwrap_err();
+                assert_eq!(wk.kind(), io::ErrorKind::InvalidInput);
+                assert!(inv(
+                    write_atomic(&sd.join("a.txt"), b"x", 0o600).unwrap_err()
+                ));
+            }
+            if let Some(sf) = sp.file_name().filter(|f| *f != OsStr::new(ll)) {
+                assert!(inv(write_atomic(&ld.join(sf), b"bad", 0o600).unwrap_err()));
+                assert_eq!(fs::read(&lf).unwrap(), b"keep-long");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_atomic_allows_literal_tilde_and_rejects_leaf_alias() {
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let dir = base.path().join("run");
+        let _ = crate::win_fs::create_private_dir(&dir).unwrap();
+        let literal = dir.join("notes~1.txt");
+        write_atomic(&literal, b"ok", 0o600).unwrap();
+        assert_eq!(fs::read(&literal).unwrap(), b"ok");
+        assert_eq!(
+            crate::win_fs::check_existing_leaf("NOTES~1.TXT".as_ref(), "notes-long.txt".as_ref())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn files_guard_skips_swapped_discovery_file() {
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let paths = Paths::new(base.path());
+        let (d, l) = (&paths.discovery, "daemon.json".as_ref());
+        let st = paths.run_dir.join("starting.json");
+        let lock0 = InstanceLock::acquire(&paths).await.unwrap();
+        assert!(st.exists());
+        lock0.startup_complete();
+        let id0 = write_atomic_in_dir(lock0.run_dir(), d, l, b"orig").unwrap();
+        lock0.write_mcp_token(&paths.mcp_token, b"m1").unwrap();
+        drop(FilesGuard {
+            socket: lock0.pipe_path().to_path_buf(),
+            discovery: d.clone(),
+            mcp_token: paths.mcp_token.clone(),
+            discovery_id: Some(id0),
+            lock: lock0,
+        });
+        assert!(!st.exists() && !d.exists() && !paths.mcp_token.exists());
+        let lock = InstanceLock::acquire(&paths).await.unwrap();
+        fs::remove_file(&st).unwrap();
+        write_atomic(&st, b"sw-start", 0o600).unwrap();
+        lock.startup_complete();
+        let id = write_atomic_in_dir(lock.run_dir(), d, l, b"orig").unwrap();
+        lock.write_mcp_token(&paths.mcp_token, b"m1").unwrap();
+        let guard = FilesGuard {
+            socket: lock.pipe_path().to_path_buf(),
+            discovery: d.clone(),
+            mcp_token: paths.mcp_token.clone(),
+            discovery_id: Some(id),
+            lock,
+        };
+        fs::remove_file(d).unwrap();
+        write_atomic(d, b"swapped", 0o600).unwrap();
+        fs::remove_file(&paths.mcp_token).unwrap();
+        write_atomic(&paths.mcp_token, b"m2", 0o600).unwrap();
+        drop(guard);
+        assert!(st.exists());
+        assert!(d.exists());
+        assert!(paths.mcp_token.exists());
     }
 }

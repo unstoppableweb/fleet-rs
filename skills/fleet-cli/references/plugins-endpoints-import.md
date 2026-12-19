@@ -28,11 +28,15 @@ fleet plugin rm ud-rust                                # also removes it from ev
   `--only` cannot be combined. `--rev` and `--subdir` apply to git sources only.
 - A git source is cloned each time (preview, then add, fetches twice).
 - Discovery prefers agent-plugins source roots over generated copies. An explicit
-  Claude marketplace list supplies the roots if no source roots exist and limits
-  additional native Antigravity plugins to listed paths. Without a list, discovery
-  checks for native plugins at the top level and under `plugins/`. A matching
-  generated Claude copy with a native manifest does not replace its authored
-  source. A standalone plugin is read from its root, not its manifest folder.
+  Claude marketplace list supplies the roots if no source roots exist, limits
+  additional native Antigravity plugins to listed paths, and suppresses fallback
+  discovery even when no listed entry matches. Marketplace source paths use
+  forward slashes; an empty or `./` source refers to the marketplace root, and
+  Windows rejects drive prefixes, colons, backslashes, and leading slashes.
+  Without a list, discovery checks for native plugins at the top level and under
+  `plugins/`. A matching generated Claude copy with a native manifest does not
+  replace its authored source. A standalone plugin is read from its root, not
+  its manifest folder.
 - Preview shows candidates with duplicate manifest names as skipped. Name checks
   ignore ASCII letter case, including checks against the catalog and the reserved
   `fleet-tools` name. Add refuses an ambiguous selection and

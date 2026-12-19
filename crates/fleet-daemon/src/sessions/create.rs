@@ -272,11 +272,16 @@ impl Env {
     ) -> ServiceResult<(Arc<dyn HarnessDriver>, Option<SendGuard>)> {
         let driver = self.driver_for(req.harness.kind)?;
         endpoint::resolve_agent(&mut req.harness, &*driver);
+        let requested_mode = req.permission_mode;
         let mode = &mut req.permission_mode;
-        let full_access_only = req.harness.kind == HarnessKind::Acp && {
-            let caps = driver.capabilities(req.harness.agent.as_deref());
-            caps.permission_modes.as_slice() == [PermissionMode::FullAccess]
+        let permission_modes = if req.harness.kind == HarnessKind::Acp {
+            driver
+                .capabilities(req.harness.agent.as_deref())
+                .permission_modes
+        } else {
+            Vec::new()
         };
+        let full_access_only = permission_modes.as_slice() == [PermissionMode::FullAccess];
         if full_access_only {
             mode.get_or_insert(PermissionMode::FullAccess);
         }
@@ -308,6 +313,14 @@ impl Env {
         }
         if full_access_only && *mode != Some(PermissionMode::FullAccess) {
             return Err(ServiceError::invalid("ACP agent requires Full Access"));
+        }
+        if permission_modes.len() == 1
+            && requested_mode.is_some_and(|requested| !permission_modes.contains(&requested))
+        {
+            return Err(ServiceError::invalid(format!(
+                "ACP agent requires {:?}",
+                permission_modes[0]
+            )));
         }
         crate::endpoints::check_agent_launch(
             &self.deps.config,
@@ -1210,6 +1223,7 @@ impl Env {
                     usage_stop: None,
                     riders: Vec::new(),
                     delivery: None,
+                    mail: None,
                     announce_failure: true,
                     confirm_startup_effort,
                     scheduled: false,
@@ -1513,6 +1527,62 @@ impl Drop for InflightGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn single_mode_acp_rejects_unlisted_mode_at_create() {
+        use crate::{DaemonConfig, DriverRegistry, Paths, test_support, test_tempdir};
+        use fleet_harness_acp::{AcpAgentConfig, AcpDriver, AcpDriverConfig};
+        use fleet_harness_claude::{ClaudeConfig, ClaudeDriver};
+        use fleet_harness_codex::{CodexConfig, CodexDriver};
+        use fleet_proc::Supervisor;
+        use fleet_protocol::ErrorCode;
+
+        let dir = test_tempdir::tempdir().unwrap();
+        let supervisor = Supervisor::new();
+        let agent = |name| AcpAgentConfig::new(name, "/bin/sh").args(["-c", "exit 1"]);
+        let acp = AcpDriverConfig::new()
+            .agent(agent("single"))
+            .agent(agent("multi").permission_modes(vec![PermissionMode::Ask, PermissionMode::Plan]))
+            .agent(agent("empty").permission_modes(Vec::new()))
+            .supervisor(supervisor.clone());
+        let claude = ClaudeDriver::new(ClaudeConfig::default(), supervisor.clone());
+        let drivers = DriverRegistry::new()
+            .with(Arc::new(AcpDriver::new(acp)))
+            .with(Arc::new(claude))
+            .with(Arc::new(CodexDriver::new(CodexConfig::default())));
+        let paths = Paths::new(dir.path().join("home"));
+        let kernel = test_support::open(paths, DaemonConfig::default(), drivers, supervisor)
+            .await
+            .unwrap();
+        let request = |kind, agent: Option<&str>| {
+            serde_json::from_value::<CreateSession>(serde_json::json!({
+                "harness": HarnessRef { kind, agent: agent.map(Into::into) },
+                "cwd": dir.path(), "permission_mode": "full_access", "no_endpoint": true,
+            }))
+            .unwrap()
+        };
+        let ctx = RequestCtx::internal();
+        let result = kernel
+            .sessions
+            .create(&ctx, request(HarnessKind::Acp, Some("single")))
+            .await;
+        assert_eq!(result.unwrap_err().code, ErrorCode::InvalidRequest);
+        assert_eq!(kernel.deps.supervisor.spawned_total(), 0);
+
+        let env = &kernel.sessions.env;
+        for (kind, agent) in [
+            (HarnessKind::Acp, Some("multi")),
+            (HarnessKind::Acp, Some("empty")),
+            (HarnessKind::Claude, None),
+            (HarnessKind::Codex, None),
+        ] {
+            let mut req = request(kind, agent);
+            let verdict = env.standalone_driver(&ctx, &mut req, None).await;
+            assert!(verdict.is_ok(), "{kind:?} {agent:?}");
+        }
+        kernel.shutdown().await;
+    }
 
     #[tokio::test]
     async fn keyed_create_checks_mode_at_each_attempt() {

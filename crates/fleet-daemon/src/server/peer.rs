@@ -175,8 +175,28 @@ const SHARED_SESSION_FILE: &str = "shared-session";
 /// that qualifies as Outside becomes Uncertain.
 pub(crate) fn sessions_at_start(
     run_dir: &std::path::Path,
+    #[cfg(windows)] run_dir_h: Option<&std::fs::File>,
+    #[cfg(windows)] swept_shared_session: bool,
     #[cfg(unix)] daemon: DaemonSession,
     #[cfg(windows)] startup: WinStartup,
+) -> std::io::Result<Sessions> {
+    #[cfg(unix)]
+    {
+        sessions_at_start_with(run_dir, daemon)
+    }
+    #[cfg(windows)]
+    {
+        sessions_at_start_with(run_dir, run_dir_h, swept_shared_session, startup, || {})
+    }
+}
+
+fn sessions_at_start_with(
+    run_dir: &std::path::Path,
+    #[cfg(windows)] run_dir_h: Option<&std::fs::File>,
+    #[cfg(windows)] swept_shared_session: bool,
+    #[cfg(unix)] daemon: DaemonSession,
+    #[cfg(windows)] startup: WinStartup,
+    #[cfg(windows)] before_write: impl FnOnce(),
 ) -> std::io::Result<Sessions> {
     #[cfg(windows)]
     let daemon = startup.0;
@@ -184,11 +204,31 @@ pub(crate) fn sessions_at_start(
     // This marker means the record may omit a shared session.
     #[cfg(unix)]
     let marker = path.with_extension("unknown");
-    let text = match std::fs::read(&path) {
+    #[cfg(unix)]
+    let read_res = match std::fs::read(&path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    #[cfg(windows)]
+    let mut read_id = None;
+    #[cfg(windows)]
+    let read_res = match run_dir_h {
+        Some(dir) => crate::win_fs::read_private_child_in_dir(dir, SHARED_SESSION_FILE),
+        None => crate::win_fs::open_existing_private_dir(run_dir)
+            .and_then(|d| crate::win_fs::read_private_child_in_dir(&d, SHARED_SESSION_FILE)),
+    }
+    .map(|opt| {
+        opt.map(|(id, b)| {
+            read_id = Some(id);
+            b
+        })
+    });
+    let text = match read_res {
         // Lossy, so the readable lines still count; a damaged one makes the
         // record unknown below.
-        Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        Ok(Some(bytes)) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+        Ok(None) => Some(String::new()),
         Err(error) => {
             tracing::error!(
                 %error,
@@ -234,6 +274,13 @@ pub(crate) fn sessions_at_start(
             kept.push(line.to_owned());
         }
     }
+    #[cfg(windows)]
+    if swept_shared_session {
+        if !kept.iter().any(|line| line == "unknown leader") {
+            kept.push("unknown leader".to_owned());
+        }
+        damaged = true;
+    }
     if damaged {
         tracing::error!(
             path = %path.display(),
@@ -241,6 +288,8 @@ pub(crate) fn sessions_at_start(
              it, no caller outside fleetd's own tree is treated as the person"
         );
     }
+    #[cfg(windows)]
+    before_write();
     if let DaemonSession::Shares(sid) = daemon {
         let unrecordable = |target: &std::path::Path, why: &str| {
             std::io::Error::other(format!(
@@ -283,12 +332,39 @@ pub(crate) fn sessions_at_start(
                 kept.push(format!("{pid} {started}"));
             }
         }
-        write_atomically(target, &kept).map_err(|e| unrecordable(target, &e.to_string()))?;
-    } else if text.is_some()
-        && let Err(error) = write_atomically(&path, &kept)
-    {
-        // Only pruning failed: every live entry is still in the old record.
-        tracing::warn!(%error, path = %path.display(), "cannot rewrite the shared-session record");
+        write_atomically(
+            target,
+            #[cfg(windows)]
+            run_dir_h,
+            #[cfg(windows)]
+            read_id,
+            &kept,
+        )
+        .map_err(|e| unrecordable(target, &e.to_string()))?;
+    } else if text.is_some() {
+        #[cfg(windows)]
+        let skip = kept.is_empty() && read_id.is_none();
+        #[cfg(unix)]
+        let skip = false;
+        if !skip
+            && let Err(error) = write_atomically(
+                &path,
+                #[cfg(windows)]
+                run_dir_h,
+                #[cfg(windows)]
+                read_id,
+                &kept,
+            )
+        {
+            #[cfg(windows)]
+            {
+                let _ = error;
+                tracing::warn!("shared-session record update skipped");
+                damaged = true;
+            }
+            #[cfg(unix)]
+            tracing::warn!(%error, path = %path.display(), "cannot rewrite the shared-session record");
+        }
     }
     #[cfg(unix)]
     let damaged = damaged
@@ -326,12 +402,31 @@ fn shared_record_stays(
 
 /// Replaces `path` with `lines` (temporary file and rename, so a crash never
 /// leaves a torn record); removes it when there are none.
-fn write_atomically(path: &std::path::Path, lines: &[String]) -> std::io::Result<()> {
+fn write_atomically(
+    path: &std::path::Path,
+    #[cfg(windows)] run_dir_h: Option<&std::fs::File>,
+    #[cfg(windows)] expected_id: Option<fleet_core::win_fs::StableFileId>,
+    lines: &[String],
+) -> std::io::Result<()> {
     if lines.is_empty() {
+        #[cfg(unix)]
         return match std::fs::remove_file(path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
         };
+        #[cfg(windows)]
+        {
+            let Some(id) = expected_id else {
+                return Ok(());
+            };
+            return match run_dir_h {
+                Some(d) => crate::win_fs::delete_private_child_in_dir(d, SHARED_SESSION_FILE, id),
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "missing run dir handle",
+                )),
+            };
+        }
     }
     let mut text = lines.join("\n");
     text.push('\n');
@@ -343,7 +438,17 @@ fn write_atomically(path: &std::path::Path, lines: &[String]) -> std::io::Result
     }
     #[cfg(windows)]
     {
-        super::files::write_atomic(path, text.as_bytes(), 0o600).map_err(std::io::Error::other)
+        let d = run_dir_h.ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing run dir handle")
+        })?;
+        let mode = expected_id.map_or(
+            crate::win_fs::ReplaceMode::CreateOnly,
+            crate::win_fs::ReplaceMode::OnlyId,
+        );
+        let sf = SHARED_SESSION_FILE.as_ref();
+        super::files::write_atomic_in_dir_mode(d, path, sf, text.as_bytes(), mode)
+            .map(|_| ())
+            .map_err(std::io::Error::other)
     }
 }
 
@@ -470,8 +575,10 @@ pub(crate) fn classify_windows_blocking(
     me: u32,
     in_agents_job: bool,
     sessions: &Sessions,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> PeerClass {
-    let Some(peer) = peer.filter(|&pid| pid != 0) else {
+    let stop = || cancel.load(std::sync::atomic::Ordering::Acquire);
+    let Some(peer) = peer.filter(|&pid| pid != 0 && !stop()) else {
         return PeerClass::Uncertain;
     };
     if peer == me {
@@ -480,7 +587,8 @@ pub(crate) fn classify_windows_blocking(
     let Some(h) = peer_handle else {
         return PeerClass::Uncertain;
     };
-    let Some((st, walked)) = fleet_proc::walk_parent_chain_from_handle(peer, h, MAX_WALK) else {
+    let walk = fleet_proc::walk_parent_chain_from_handle_cancel(peer, h, MAX_WALK, cancel);
+    let Some((st, walked)) = walk.filter(|_| !stop()) else {
         return PeerClass::Uncertain;
     };
     let in_con = if matches!(sessions.daemon, DaemonSession::Shares(_)) {
@@ -488,14 +596,15 @@ pub(crate) fn classify_windows_blocking(
     } else {
         Some(false)
     };
-    let alive = || fleet_proc::handle_is_alive(h);
+    let alive = || !stop() && fleet_proc::handle_is_alive(h);
+    let start_of = |p| (!stop()).then(|| process_start_time(p)).flatten();
     classify_with_walk(
         (peer, st),
         (me, in_agents_job, in_con),
         &walked,
         sessions,
         alive,
-        process_start_time,
+        start_of,
     )
 }
 
@@ -518,6 +627,9 @@ fn classify_with_walk(
         .iter()
         .position(|&(p, s)| p == me && s == sessions.me_start)
     {
+        if !in_agents_job {
+            return P::Uncertain;
+        }
         let (pid, start_time) = if pos == 0 {
             (peer, started)
         } else {
@@ -1008,7 +1120,7 @@ mod win_tests {
 
     use super::{DaemonSession as D, PeerClass as P, Sessions, *};
     use crate::ctx::ProcessIdentity;
-    use crate::server::win_pipe::verify_peer_and_job;
+    use crate::server::win_pipe::process_in_job;
 
     const HELPER_ENV: &str = "FLEET_DAEMON_PEER_TEST_HELPER";
     const HELPER_TEST: &str = "server::peer::win_tests::win_peer_helper";
@@ -1033,7 +1145,8 @@ mod win_tests {
             shared_before_started: prev,
         };
         let det = mk(D::Leads(me), me_st, vec![], vec![], false);
-        let c0 = |p| classify_windows_blocking(p, None, me, false, &det);
+        let no = std::sync::atomic::AtomicBool::new(false);
+        let c0 = |p| classify_windows_blocking(p, None, me, false, &det, &no);
         assert_eq!(c0(Some(me)), P::InProcess);
         assert_eq!((c0(None), c0(Some(0))), (P::Uncertain, P::Uncertain));
 
@@ -1076,16 +1189,21 @@ mod win_tests {
         let child = sup.spawn(spec).unwrap();
         let (cpid, cst) = (child.pid(), process_start_time(child.pid()).unwrap());
         let (other, ost, jc) = (u32::MAX - 7, cst.saturating_add(1), Arc::clone(&job));
-        let jh = tokio::task::spawn_blocking(move || verify_peer_and_job(cpid, Some(&jc)));
+        let jh = tokio::task::spawn_blocking(move || {
+            let ph = fleet_core::win_ipc_acl::verify_process_same_user_access(cpid, 0x0010_1000)?;
+            let in_job = process_in_job(ph.as_handle(), Some(&jc))?;
+            Ok::<_, std::io::Error>((in_job, ph))
+        });
         let (in_job, ph) = jh.await.unwrap().unwrap();
         assert!(in_job);
         let tmp = tempfile::tempdir().unwrap();
         let run_dir = tmp.path().join("run");
         crate::server::files::ensure_run_dir(&run_dir).unwrap();
+        let run_h = crate::win_fs::open_existing_private_dir(&run_dir).unwrap();
         let wk = || Some((ost, vec![(me, me_st)]));
         let ls = |p| (p == cpid).then_some(cst);
         let st_run = resolve_windows_startup(other, false, false, Some(&[other, me, cpid]), wk, ls);
-        let persisted = sessions_at_start(&run_dir, st_run).unwrap();
+        let persisted = sessions_at_start(&run_dir, Some(&run_h), false, st_run).unwrap();
         assert_eq!(persisted.shared_console_members, [(me, me_st), (cpid, cst)]);
         let rec = std::fs::read_to_string(run_dir.join(super::SHARED_SESSION_FILE)).unwrap();
         assert!(rec.contains(&format!("{me} {me_st}")) && rec.contains(&format!("{cpid} {cst}")));
@@ -1102,7 +1220,7 @@ mod win_tests {
         let punk = mk(D::Leads(other), ost, vec![], vec![], true);
         let stale = mk(D::Leads(other), ost, vec![], vec![(me, 1)], false);
         let bh = ph.as_handle();
-        let live = |m, j, s: &Sessions| classify_windows_blocking(Some(cpid), Some(bh), m, j, s);
+        let live = |m, j, s| classify_windows_blocking(Some(cpid), Some(bh), m, j, s, &no);
         let root = Some(ProcessIdentity {
             pid: cpid,
             start_time: cst,
@@ -1147,5 +1265,365 @@ mod win_tests {
         let _ = tokio::time::timeout(Duration::from_secs(5), child.wait())
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn classify_with_walk_requires_job_for_daemon_ancestor() {
+        let det = Sessions {
+            daemon: D::Leads(100),
+            shared_before: Vec::new(),
+            shared_unknown: false,
+            me_start: 1000,
+            shared_console_members: Vec::new(),
+            shared_console_unknown: false,
+            shared_before_started: Vec::new(),
+        };
+        let direct = ParentChain {
+            chain: vec![(100, 1000)],
+            stop: S::Root,
+        };
+        assert_eq!(
+            classify_with_walk(
+                (200, 2000),
+                (100, false, Some(false)),
+                &direct,
+                &det,
+                || true,
+                |_| None
+            ),
+            P::Uncertain
+        );
+        assert_eq!(
+            classify_with_walk(
+                (200, 2000),
+                (100, true, Some(false)),
+                &direct,
+                &det,
+                || true,
+                |_| None
+            ),
+            P::Agent {
+                root: Some(ProcessIdentity {
+                    pid: 200,
+                    start_time: 2000,
+                }),
+            }
+        );
+        let nested = ParentChain {
+            chain: vec![(250, 2500), (100, 1000)],
+            stop: S::Root,
+        };
+        assert_eq!(
+            classify_with_walk(
+                (300, 3000),
+                (100, false, Some(false)),
+                &nested,
+                &det,
+                || true,
+                |p| (p == 250).then_some(2500),
+            ),
+            P::Uncertain
+        );
+        assert_eq!(
+            classify_with_walk(
+                (300, 3000),
+                (100, true, Some(false)),
+                &nested,
+                &det,
+                || true,
+                |p| (p == 250).then_some(2500),
+            ),
+            P::Agent {
+                root: Some(ProcessIdentity {
+                    pid: 250,
+                    start_time: 2500,
+                }),
+            }
+        );
+        assert_eq!(
+            classify_with_walk(
+                (300, 3000),
+                (100, true, Some(false)),
+                &nested,
+                &det,
+                || true,
+                |_| Some(9999),
+            ),
+            P::Uncertain
+        );
+    }
+
+    #[test]
+    fn parent_process_attribute_without_job_is_uncertain() {
+        use std::ffi::{OsStr, c_void};
+        use std::mem::size_of;
+        use std::os::windows::ffi::OsStrExt as _;
+        use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+        use std::ptr;
+        use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+        use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+        use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+        use windows_sys::Win32::System::Threading::{
+            CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+            DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+            InitializeProcThreadAttributeList, OpenProcess, PROCESS_CREATE_PROCESS,
+            PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESTDHANDLES,
+            STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute,
+            WaitForSingleObject,
+        };
+        const PROC_THREAD_ATTRIBUTE_PARENT_PROCESS: usize = 0x0002_0000;
+
+        struct AttrListGuard(*mut c_void);
+        impl Drop for AttrListGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: `self.0` was initialized by `InitializeProcThreadAttributeList`.
+                    unsafe { DeleteProcThreadAttributeList(self.0) };
+                }
+            }
+        }
+        struct ChildGuard(Option<std::io::PipeWriter>, OwnedHandle);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                drop(self.0.take());
+                let h = self.1.as_raw_handle().cast();
+                // SAFETY: Waits for child exit on stdin EOF, then terminates and reaps if needed.
+                unsafe {
+                    if WaitForSingleObject(h, 5_000) != 0 {
+                        let _ = TerminateProcess(h, 0);
+                        let _ = WaitForSingleObject(h, 5_000);
+                    }
+                }
+            }
+        }
+
+        let me = std::process::id();
+        let me_st = process_start_time(me).unwrap();
+        let det = Sessions {
+            daemon: D::Leads(me),
+            shared_before: Vec::new(),
+            shared_unknown: false,
+            me_start: me_st,
+            shared_console_members: Vec::new(),
+            shared_console_unknown: false,
+            shared_before_started: Vec::new(),
+        };
+
+        // SAFETY: Opens current process with `PROCESS_CREATE_PROCESS` for parent-process attribute.
+        let parent_raw_h = unsafe { OpenProcess(PROCESS_CREATE_PROCESS, 0, me) };
+        assert!(
+            !parent_raw_h.is_null(),
+            "open self with PROCESS_CREATE_PROCESS"
+        );
+        // SAFETY: `parent_raw_h` is non-null and owned.
+        let parent_h = unsafe { OwnedHandle::from_raw_handle(parent_raw_h.cast()) };
+
+        let mut list_size = 0usize;
+        // SAFETY: Queries required byte size for a single-attribute list.
+        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &raw mut list_size) };
+        assert!(list_size > 0);
+        let mut list_buf = vec![0usize; list_size.div_ceil(size_of::<usize>())];
+        let list_ptr: *mut c_void = list_buf.as_mut_ptr().cast();
+        // SAFETY: `list_buf` is pointer-aligned and at least `list_size` bytes.
+        let init_ok =
+            unsafe { InitializeProcThreadAttributeList(list_ptr, 1, 0, &raw mut list_size) };
+        assert_ne!(init_ok, 0);
+        let _attr_guard = AttrListGuard(list_ptr);
+
+        let mut parent_value: HANDLE = parent_h.as_raw_handle().cast();
+        // SAFETY: `parent_value` stays live until after `CreateProcessW` returns.
+        let update_ok = unsafe {
+            UpdateProcThreadAttribute(
+                list_ptr,
+                0,
+                PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
+                (&raw mut parent_value).cast(),
+                size_of::<HANDLE>(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(update_ok, 0);
+
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut cmd_w: Vec<u16> =
+            OsStr::new(&format!("\"{}\" --exact {HELPER_TEST}", exe.display()))
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+
+        let mut env_pairs = vec![format!("{HELPER_ENV}=wait-stdin")];
+        if let Ok(sysroot) = std::env::var("SYSTEMROOT") {
+            env_pairs.push(format!("SYSTEMROOT={sysroot}"));
+        }
+        env_pairs.sort_by_key(|entry| entry.to_ascii_uppercase());
+        let mut env_block: Vec<u16> = Vec::new();
+        for entry in env_pairs {
+            env_block.extend(OsStr::new(&entry).encode_wide());
+            env_block.push(0);
+        }
+        env_block.push(0);
+
+        let (stdin_read, stdin_write) = std::io::pipe().unwrap();
+        let sr = stdin_read.as_raw_handle().cast();
+        // SAFETY: Marks child stdin read end inheritable; write end stays non-inheritable.
+        let ok = unsafe { SetHandleInformation(sr, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+        assert_ne!(ok, 0);
+
+        let mut si = STARTUPINFOEXW {
+            StartupInfo: STARTUPINFOW {
+                cb: u32::try_from(size_of::<STARTUPINFOEXW>()).unwrap(),
+                dwFlags: STARTF_USESTDHANDLES,
+                hStdInput: stdin_read.as_raw_handle().cast(),
+                ..Default::default()
+            },
+            lpAttributeList: list_ptr,
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        // SAFETY: All pointers and structures remain valid for `CreateProcessW`.
+        let ok = unsafe {
+            CreateProcessW(
+                ptr::null(),
+                cmd_w.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                1,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                env_block.as_ptr().cast(),
+                ptr::null(),
+                (&raw mut si).cast(),
+                &raw mut pi,
+            )
+        };
+        drop(stdin_read);
+        assert_ne!(
+            ok,
+            0,
+            "CreateProcessW failed: {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: `CreateProcessW` succeeded and returned owned process and thread handles.
+        let child_h = unsafe { OwnedHandle::from_raw_handle(pi.hProcess.cast()) };
+        // SAFETY: `pi.hThread` is owned and closed on drop.
+        let _thread_h = unsafe { OwnedHandle::from_raw_handle(pi.hThread.cast()) };
+        let _child_guard = ChildGuard(Some(stdin_write), child_h);
+        let child_pid = pi.dwProcessId;
+
+        // SAFETY: Opens a query/sync handle for verification.
+        let raw_q = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                0,
+                child_pid,
+            )
+        };
+        assert!(!raw_q.is_null());
+        // SAFETY: `raw_q` is non-null and owned.
+        let query_h = unsafe { OwnedHandle::from_raw_handle(raw_q.cast()) };
+
+        let job = fleet_proc::create_agents_job().unwrap();
+        let mut in_job = 0i32;
+        // SAFETY: Both handles are valid kernel handles and `in_job` is writable.
+        let job_ok = unsafe {
+            IsProcessInJob(
+                query_h.as_raw_handle().cast(),
+                job.as_raw_handle().cast(),
+                &raw mut in_job,
+            )
+        };
+        assert_ne!(job_ok, 0);
+        assert_eq!(in_job, 0);
+
+        let (_, walked) =
+            fleet_proc::walk_parent_chain_from_handle(child_pid, query_h.as_handle(), 16)
+                .expect("walk non-job child");
+        assert!(walked.chain.contains(&(me, me_st)));
+
+        let no = std::sync::atomic::AtomicBool::new(false);
+        let h = query_h.as_handle();
+        let class = classify_windows_blocking(Some(child_pid), Some(h), me, false, &det, &no);
+        assert_eq!(class, P::Uncertain);
+    }
+
+    #[test]
+    fn sessions_at_start_treats_untrusted_record_as_unknown() {
+        use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+        let tmp = tempfile::tempdir().unwrap();
+        let run_dir = tmp.path().join("run");
+        crate::server::files::ensure_run_dir(&run_dir).unwrap();
+        let run_h = crate::win_fs::open_existing_private_dir(&run_dir).unwrap();
+        let rec = run_dir.join(super::SHARED_SESSION_FILE);
+        let (me, other, dead) = (std::process::id(), u32::MAX - 7, b"4294967289 1\n");
+        let (me_st, my_h, no) = (
+            process_start_time(me).unwrap(),
+            fleet_core::win_ipc_acl::verify_process_same_user_access(me, 0x0010_1000).unwrap(),
+            std::sync::atomic::AtomicBool::new(false),
+        );
+        let mk_st = || WinStartup(DaemonSession::Leads(other), 1, vec![], false);
+        let cls = |s: &Sessions| {
+            classify_windows_blocking(Some(me), Some(my_h.as_handle()), other, false, s, &no)
+        };
+        let check = || {
+            let s = sessions_at_start(&run_dir, Some(&run_h), false, mk_st()).unwrap();
+            assert!(s.shared_unknown && cls(&s) == PeerClass::Uncertain);
+            assert!(rec.symlink_metadata().is_ok());
+        };
+        let wr_priv = |b: &[u8]| {
+            crate::server::files::write_atomic_in_dir(
+                &run_h,
+                &rec,
+                super::SHARED_SESSION_FILE.as_ref(),
+                b,
+            )
+            .unwrap()
+        };
+        // Valid empty private record is removed and leaves shared_unknown false.
+        let _ = wr_priv(dead);
+        let ok_s = sessions_at_start(&run_dir, Some(&run_h), false, mk_st()).unwrap();
+        assert!(!ok_s.shared_unknown && cls(&ok_s) == PeerClass::Outside && !rec.exists());
+        // Private hard-link fails the link-count check and is kept.
+        let _ = wr_priv(dead);
+        let hl = run_dir.join("shared-hl");
+        std::fs::hard_link(&rec, &hl).unwrap();
+        check();
+        let _ = (std::fs::remove_file(&hl), std::fs::remove_file(&rec));
+        // Broken symlink fails loudly if symlink creation is unavailable and is kept.
+        std::os::windows::fs::symlink_file(tmp.path().join("missing"), &rec).unwrap();
+        check();
+        let _ = std::fs::remove_file(&rec);
+        let _ = wr_priv(dead);
+        let sid = fleet_core::win_ipc_acl::current_user_sid_string().unwrap();
+        let sddl = format!("(A;;FA;;;{sid})(A;;FR;;;WD)");
+        let weak = fleet_core::win_ipc_acl::OwnerOnlySd::from_dacl_body(&sddl).unwrap();
+        let fh = fleet_core::win_fs::open_file_walk_no_follow(&rec, 0x0006_0080, 7).unwrap();
+        // SAFETY: `fh` has `WRITE_DAC` and `weak` holds a valid self-relative SD.
+        let ok = unsafe {
+            windows_sys::Win32::Security::SetKernelObjectSecurity(
+                fh.as_raw_handle().cast(),
+                4,
+                weak.raw_descriptor().cast(),
+            )
+        };
+        assert_ne!(ok, 0);
+        drop(fh);
+        check();
+        let _ = std::fs::remove_file(&rec);
+        let ld = format!("{me} {me_st}\n4294967289 1\n");
+        for (init, rep) in [(&dead[..], &b"sw-e\n"[..]), (ld.as_bytes(), b"sw-n\n")] {
+            let _ = wr_priv(init);
+            let s = super::sessions_at_start_with(&run_dir, Some(&run_h), false, mk_st(), || {
+                std::fs::remove_file(&rec).unwrap();
+                let _ = wr_priv(rep);
+            })
+            .unwrap();
+            assert!(s.shared_unknown && cls(&s) == PeerClass::Uncertain);
+            assert_eq!(std::fs::read(&rec).unwrap(), rep);
+            let _ = std::fs::remove_file(&rec);
+        }
+        let sh = WinStartup(DaemonSession::Shares(other), 1, vec![(me, me_st)], false);
+        let cr = super::sessions_at_start_with(&run_dir, Some(&run_h), false, sh, || {
+            let _ = wr_priv(b"cc\n");
+        });
+        assert!(cr.is_err() && std::fs::read(&rec).unwrap() == b"cc\n");
     }
 }

@@ -326,6 +326,10 @@ Create and change things:
   `permission_modes = ["full_access"]` support only
   `permission_mode: "full_access"`. Fleet uses that mode when the field is
   omitted, subject to the caller's permission floor.
+  Use `fleet harnesses --json` where CLI access is available to inspect
+  each ACP agent's permission modes.
+  If the agent lists one mode, an explicit request for a different mode
+  returns `InvalidRequest` without launching the agent.
 
   To enable the ri preset, set `[ri].binary` to the absolute path of the ri
   executable and restart `fleetd`. Fleet launches the preset from that path and
@@ -747,6 +751,12 @@ well: `fleet_delegate {model?, reasoning_effort?}` (alias `effort`) and
 `fleet_delegate_message {model?, reasoning_effort?}` to change a delegate for its next run
 (see [references/delegation.md](references/delegation.md)). A level the agent or model
 refuses is rejected up front with the accepted ones named.
+
+For `fleet_delegate`, supply exactly one of `prompt` or `prompt_file`.
+Use an absolute file path in your checkout or the system temp folder. Without a
+checkout, use only the temp folder. Fleet passes file bytes to the adapter without
+reference expansion and trims inline text. Use `expect_prompt_sha256`
+to check either source. The receipt includes `prompt_sha256` and `prompt_bytes`.
 
 `fleet_session_set {session, speed: "normal" | "fast" | "ultrafast"}` sets Codex
 inference speed independently of reasoning effort. It is persisted and applies before

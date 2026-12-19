@@ -1010,8 +1010,15 @@ impl Kernel {
         let vault = tokio::task::spawn_blocking(move || {
             let vault = FileVault::open(vault_dir)?;
             #[cfg(windows)]
-            if let Some(guard) = vault_sweep_lock {
-                vault.sweep_with_guard(&guard)?;
+            if let Some(guard) = vault_sweep_lock
+                && let Err(err) = vault.sweep_with_guard(&guard)
+            {
+                tracing::warn!(
+                    step = "vault_startup_sweep",
+                    error = %err,
+                    "MCP vault startup sweep failed"
+                );
+                return Err(err);
             }
             Ok::<_, crate::secrets::SecretError>(vault)
         })
@@ -1586,6 +1593,8 @@ impl Kernel {
             .map(|caller| (self.reach.as_ref(), caller));
         match body {
             body @ (R::GetRemoteControl
+            | R::GetRemoteMessaging
+            | R::SetRemoteMessaging(_)
             | R::SetRemoteControl { .. }
             | R::OpenRemotePairing
             | R::CloseRemotePairing

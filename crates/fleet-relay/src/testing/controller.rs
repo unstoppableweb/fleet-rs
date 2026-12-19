@@ -198,13 +198,24 @@ impl Controller {
         session_public_key: PublicKey,
         expires_at_ms: u64,
     ) -> crate::delegation::HostedDelegation {
+        self.delegate_for(session_public_key, expires_at_ms, None)
+    }
+
+    pub fn delegate_for(
+        &self,
+        session_public_key: PublicKey,
+        expires_at_ms: u64,
+        first_party_client: Option<crate::delegation::FirstPartyClient>,
+    ) -> crate::delegation::HostedDelegation {
         crate::delegation::HostedDelegation {
             root_public_key: *self.public_key(),
             session_public_key,
             expires_at_ms,
+            first_party_client,
             signature: self.identity.sign(&crate::delegation::signing_bytes(
                 &session_public_key,
                 expires_at_ms,
+                first_party_client,
             )),
         }
     }

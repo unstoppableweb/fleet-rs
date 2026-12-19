@@ -3007,14 +3007,22 @@ that harness is gone or at its usage limit and costs no model call.
 ## 4. Wire protocol (`fleet-protocol`)
 
 - Transport: Unix domain socket `$FLEET_HOME/run/fleetd.sock` (0700 dir);
-  Windows named pipe `\\.\pipe\fleetd-<16-hex>` with an owner-only protected
-  DACL and mutual `TokenUser` SID checks on accept and connect (plus
-  `discovery.pid` server-PID verification on discovered connects, matching
-  Unix same-user trust parity; transport trait; in-memory pair for tests).
+  Windows named pipe `\\.\pipe\fleetd-<32-hex>` (random 128-bit per-home name
+  stored in owner-only `$FLEET_HOME/run/pipe-name` and published in
+  `daemon.json`; startup refuses when a stored pipe name is already held) with
+  an owner-only protected DACL and mutual `TokenUser` SID checks on accept and
+  connect (plus a `discovery.pid` check on discovered
+  connects, matching Unix same-user trust parity; transport trait; in-memory
+  pair for tests).
 - Discovery: `$FLEET_HOME/run/daemon.json` `{pid, started_at, protocol:
   {min,max}, build, socket, mcp_http?}`; auth token in `$FLEET_HOME/run/token`
   (0600 on Unix; owner-only protected DACL on Windows for the run dir and
-  private files, plus file-based startup/instance locks).
+  private files, plus file-based startup/instance locks). On Windows, async
+  client discovery and token reads retry `ERROR_SHARING_VIOLATION` (OS error
+  32) on a dedicated cancellable worker thread (`CancelSynchronousIo`) with
+  `timeout_at` and `sleep_until` within the absolute connection deadline, and
+  `fleet` `Ctx::running_client` retries OS error 32
+  alongside `ConnectionAborted` within its 3-second budget.
 - Handshake: client `Hello{protocol range, codec, client_kind}` → server
   `Challenge{nonce}` → client `Auth{proof: hmac_sha256(token, nonce),
   session?: {session, proof: hmac_sha256(session secret, nonce)}}` → server
@@ -3066,21 +3074,25 @@ that harness is gone or at its usage limit and costs no model call.
     Every non-read remote request, and every remote refusal, is audited
     with its device and kind.
   - *Process tree (authority).* From the peer pid (`LOCAL_PEERPID` /
-    `SO_PEERCRED` on Unix; `GetNamedPipeClientProcessId` with a pinned peer
-    handle on Windows, where `agents_job` Job Object membership establishes
-    `Agent` and a complete handle-pinned `NtQueryInformationProcess` ancestry
-    walk to a kernel root — or `ParentGone` only when the daemon is detached
-    (`Leads`) with no current or prior shared console (`shared-session` empty)
-    and no wall-clock reliance — establishes `Outside`, while `ParentGone`
-    under any current or prior shared console, `ERROR_ACCESS_DENIED` hops,
-    reversed-clock or reused parents, incomplete walks, and indeterminate or
-    agent-started daemon sessions fail closed to `Uncertain`; clients send a
-    random `Hello.client_nonce` and verify the daemon's domain-separated
-    `Challenge` server proofs (`server_proof`, `session_server_proof`,
-    `remote_server_proof`) before sending `Auth`, required on Windows alongside
-    server `TokenUser` SID, discovery PID, `Challenge.daemon_pid`, and
-    `Welcome.daemon.pid`, and verified whenever present on Unix while
-    pre-upgrade daemons omit the new fields),
+    `SO_PEERCRED` on Unix; on Windows, `GetNamedPipeClientProcessId` with a
+    pinned peer handle captured at accept and verified alive after the first
+    client read via `ImpersonateNamedPipeClient` `TokenUser` SID and
+    `TokenStatistics` `AuthenticationId`, where `agents_job` Job Object
+    membership is required for `Agent` and a handle-pinned
+    `NtQueryInformationProcess` ancestry walk to a
+    kernel root, or `ParentGone` from an absent or exited parent only when the
+    daemon is detached (`Leads`) with no current or prior shared console
+    (`shared-session` empty), establishes `Outside`, while `ParentGone` under
+    a shared console, `ERROR_ACCESS_DENIED` ancestors (no snapshot fallback),
+    reversed-clock or cyclic walks (`Incomplete`), non-job processes claiming
+    the daemon as parent, and indeterminate or agent-started daemon sessions
+    fail closed to `Uncertain`; clients send a random `Hello.client_nonce` and
+    verify the daemon's domain-separated `Challenge` server proofs
+    (`server_proof`, `session_server_proof`, `remote_server_proof`) before
+    sending `Auth`, required on Windows alongside server `TokenUser` SID,
+    discovery PID, `Challenge.daemon_pid`, and `Welcome.daemon.pid`, and
+    verified whenever present on Unix while pre-upgrade daemons omit the new
+    fields),
     `server::peer::classify` decides:
     - **InProcess:** the daemon itself. Tests are the person; the external
       HTTP MCP bridge is `Unverified`.
@@ -4158,7 +4170,10 @@ that harness is gone or at its usage limit and costs no model call.
   replacement target identity before setting `O:{sid}D:P(A;;FA;;;{sid})`
   under an `RWH` oplock while holding `SHARE_NONE`, re-verifying the staged
   handle, dropping the target handle, and renaming into `dst`. Flushing runs
-  before the target probe.
+  before the target probe. On Win32 errors `5` (`ERROR_ACCESS_DENIED`) and `32`
+  (`ERROR_SHARING_VIOLATION`), the publish rename retries up to 10 attempts at
+  5 ms spacing, re-verifying `dst` and any replacement target's `StableFileId`
+  before each retry.
   Starting when `O:{sid}D:P(A;;FA;;;{sid})` is set (for attribute-only opens
   that do not break an oplock) and between oplock release and rename, only the
   same user or a principal with backup/restore or take-ownership privilege can
@@ -4195,11 +4210,19 @@ that harness is gone or at its usage limit and costs no model call.
   or has not run.
   Callers reopen without following links and verify again after a move. On
   Windows, `server/files.rs` and `secrets/vault.rs` write through
-  `StagedPrivateFile`; `server.rs` (`InstanceLock::acquire`) sweeps `run_dir`
-  `.fleet-stage-*` and `.fleet-move-*` leftovers after lock acquisition, and
-  `secrets/vault.rs` (`sweep_startup_leftovers`) sweeps vault leftovers under
-  an owned `InstanceLock` for the same data root. Private move helpers remain
-  unwired for the attachments follow-up.
+  `StagedPrivateFile`; `server/files.rs::write_atomic` checks the original path
+  before `std::path::absolute`, rejecting missing, empty, or prefix-only
+  parents, drive-relative paths, verbatim or device namespace prefixes across
+  slash and backslash spellings, `..`, trailing `.`, spaces, or separators,
+  colons, reserved device names, and `.fleet-stage-`/`.fleet-move-` prefixes.
+  `server.rs` (`InstanceLock::acquire`) sweeps `run_dir` `.fleet-stage-*` and
+  `.fleet-move-*` leftovers after lock acquisition, and `secrets/vault.rs`
+  (`sweep_startup_leftovers`) sweeps vault leftovers under an owned
+  `InstanceLock` for the same data root. On Windows, `FileVault::open` requires
+  a protected owner-only DACL on `$FLEET_HOME/secrets` without tightening an
+  existing directory; if `$FLEET_HOME/secrets` fails that check, inspect and fix
+  its ACL or back up existing entries before moving aside an empty unprotected
+  directory. Private move helpers remain unwired for the attachments follow-up.
 
 ## 5. Persistence (`fleet-store`)
 
@@ -6882,9 +6905,14 @@ its answer must belong to the same sole active prompt.
 For Antigravity, a turn with an active `run_command` times out after 60 minutes
 without turn progress. The timer counts only time outside approval waits.
 Fleet requests cancellation, fails the turn, and marks the unfinished tool
-call failed. Fleet retires the adapter when its lease is released and preserves
-the existing process-exit checks. Running the command again requires a new
-request.
+call failed. Fleet retires the adapter and releases its wire slot
+before reporting exit so the pool can reap the idle process. Without
+a confirmed native close, Fleet waits for that process to exit.
+A silent peer can use the whole wire drain budget before forced
+shutdown starts. Fleet uses the remaining teardown budget for reap
+up to the shutdown cutoff. The local end and cancel do not
+release the broker owner. If exit remains unconfirmed, the owner
+stays fenced. Running the command again requires a new request.
 
 A `/compact` prompt has 120 seconds to reply by default. The actor checks
 its queued replies before enforcing the deadline. If there is no reply,
@@ -7562,6 +7590,7 @@ repair and that dispatch-block repair cannot clear the native fence.
 
 **Custom ACP agents.** An agent with `permission_modes = ["full_access"]` opens, and retries a cold close, only in Full Access.
 Other modes are refused before launch. The agent must advertise steering to use `fleet session steer`.
+If an ACP agent lists exactly one mode, create refuses an explicit request for a different mode.
 Set `require_model = true` in `[[acp.custom]]` to check the model for each
 prompt. The key defaults to false. Fleet refuses the prompt if the setter
 fails or the agent reports a different model.
@@ -9154,6 +9183,29 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   A scheduled send cut short this way by shutdown stays pending. A later ancestor
   opt-out does not move a live descendant: it keeps its route until it ends
   or the person stops it. Routing for other harnesses is unchanged.
+- **Delegate prompt.** `fleet_delegate` takes exactly one of `prompt` (alias
+  `message`) or `prompt_file`. The broker trims inline text. It reads a file
+  once before admission on a blocking worker. The absolute path must resolve
+  inside the caller's checkout or the daemon's temp folder (`TMPDIR` or the system default).
+  A directory-only session uses its innermost attached checkout.
+  The broker refuses file prompts from directory-only sessions inside an owned checkout.
+  Without a checkout, only the temp folder applies. The checkout root must be canonical.
+  Only the temp root permits an alias: the broker accepts its canonical path but can
+  refuse an alias for a canonical root. The broker rejects `..`, links below either root,
+  other checkouts and protected stores. The reference policy applies inside the caller's
+  own Fleet worktree. Fleet state outside that checkout stays protected.
+  The broker requires a secure open of a regular file.
+  It reads at most `max_prompt_bytes` plus one byte.
+  It accepts nonblank UTF-8 up to the limit (default 65,536 bytes). Only file
+  prompts have a byte guarantee. Fleet passes literal file text to the adapter
+  with CRLF intact and no reference expansion.
+  For both sources, the child transcript, live item events and answer excerpt can show the prompt.
+  If `description` is absent or blank, the title is the first nonblank line of an inline prompt
+  or `prompt file ` plus the first 12 hex digits of the file's SHA-256 digest.
+  The broker checks `expect_prompt_sha256` against the prompt before admission.
+  Each receipt gives `prompt_sha256` and `prompt_bytes` for the file bytes or
+  the trimmed inline text as submitted, before reference expansion. A follow-up
+  cannot merge into a queued file prompt (`conflict`). This keeps the file hash valid.
 - **Model and thinking effort.** `fleet_delegate` takes `model` and
   `reasoning_effort` (aliases `effort`, `thinking_effort`), and
   `fleet_delegate_message` takes both to change a delegate from its next run
@@ -11292,6 +11344,12 @@ It sends a device update when the name changes.
 
 - `remote.settings/<origin key>` stores `{enabled, name}`.
   The default name is `<hostname> (fleet)`.
+- `remote.messaging/<origin key>` stores a master switch (on by default) and
+  Slack, Telegram and Discord settings (off, no worktree or model by default).
+  A channel needs the master switch, its own switch and a worktree.
+  Missing channels default to off. The daemon settings store keeps distinct
+  unknown channel keys and unknown fields on each channel. Unknown channels
+  never activate. Requests can name only the three supported channels.
 - `remote.identity/<origin key>` stores a stable install UUID and public identity data.
 - `remote.devices/<origin key>` stores public device pins.
   Each pin records its ID, name, platform, kind, public key and pairing time.
@@ -11330,6 +11388,13 @@ The host verifies it at both handshake stages and checks it on each request.
 Expiry closes the session. Removal closes every session attributed to the root.
 Desktop and mobile controllers are refused.
 
+The signed v2 delegation binds `firstPartyClient` to the session. After hello,
+Slack, Telegram, Discord and webhook receive a `rejected` reply to `chat:command`
+with the command ID, revision zero and the client's fixed unavailable reason.
+All other calls, including `pair.revoke`, and all calls from webhook-workflow,
+linear and bot-triggers get `remote_channel_unavailable`. First-party sessions
+cannot read hosted data, activate the mirror or receive stale pushes.
+
 **Public methods and state.** `get_remote_control` is a read.
 It returns `enabled`, `name`, `state`, `devices`, `sessions` and `pairing`.
 Pairing contains `pending` and an optional `link_expires_at`.
@@ -11337,6 +11402,11 @@ The state never contains the link or its secret.
 States are `off`, `signed_out`, `connecting`, `online` and `error`.
 An error carries a public `reason` and optional `detail`.
 Devices include their kind. Sessions include the device name, kind and start time.
+`get_remote_messaging` and `set_remote_messaging` return the origin's messaging
+settings. A change applies to the master switch or one channel. Omitted fields
+keep their values. A null worktree or model clears that field. The daemon trims
+the model and accepts 1 to 256 UTF-8 bytes. Unchanged settings cause no write
+or catalog event. Only the person can call these two methods.
 `set_remote_control`, `open_remote_pairing`, `close_remote_pairing`,
 `decide_remote_pairing`, `remove_remote_device` and `disconnect_remote_session`
 are person-only methods.
@@ -11352,6 +11422,9 @@ The host advertises `controllerProfiles`, `pairingProof`, `hostedDelegation` and
 It serves `session.hello`, pairing and `pair.revoke`.
 The `remote-control:install-id` channel returns `{installId}`.
 Tier 0 serves `desktop:session-snapshot`, snapshot invalidation and the stale push.
+For a hosted wait, the controller reads the snapshot again on each stale
+push; the host has no wait channel and holds no answer slot while the
+controller waits for a turn to start or end.
 The snapshot lists projects and worktrees. The only worktree ID on output is
 the stored lowercase UUID: `localId` on the worktree and `worktreeLocalId` on
 its chat summaries. The slug is `displayName`; `label` is separate. The
@@ -11395,7 +11468,7 @@ From the session row: `scope: "worktree"`, `workspaceLocalId`,
 `availableModels` and `lastMessageAt` (the row's `last_active_at`). The
 `title` is the session's title, which can hold up to 60 characters of the
 first line of its first prompt: allowed, because the controller is the
-owner's own paired client and later slices send transcripts anyway. From
+owner's own paired client. From
 the detail reader (below): `pendingQuestions` (one entry per open question
 request: its `requestId`, `answered: false` and one placeholder question with
 no options; the prompt text is not sent),
@@ -11405,6 +11478,50 @@ no options; the prompt text is not sent),
 `complete`). A session whose worktree row is not in the view starts no work
 and has no entry. A request with `standaloneChatLocalId` gets no summaries:
 fleet has no standalone chats.
+
+**Hosted transcript pages.** The hosted Tasks client lists tasks and chats
+and selects one chat from `desktop:session-snapshot`. Only a delegated hosted
+controller can invoke `chat:get-transcript-page`. Its one argument contains
+`projectId`, `worktreeId`, `chatId` and optional `before` and `transcriptRevision`.
+The host checks the cursor first. A bad cursor gets the error
+`Reload the chat.` without a code. A new tool call starts at the newest page.
+The chat must pass the snapshot summary scope before and after the read.
+The mirror checks the session row and its worktree on its own connection. An
+unknown, hidden, child or out-of-scope chat gets the same empty page.
+A page read that overlaps a worktree removal or a hide can return.
+The hosted read checks the session and the worktree against the daemon and then
+the mirror view in sequence; a chat that is not visible in the mirror view when
+the read fails gets the empty page; a hide or removal that lands inside the
+sequence can still return a page.
+During a reload, a chat that was hidden just before can take longer to answer
+than an unknown chat; the page bytes are equal.
+The hosted read follows the daemon's worktree index until the daemon refreshes it.
+
+The host requests at most 8 items plus the cursor item with `get_transcript`.
+A single raw transcript row over the daemon frame limit can make the page unavailable.
+The page is unavailable if the newest eligible item and the cursor item,
+when present, exceed the 8 MiB daemon frame limit together.
+If the cursor ordinal is absent and earlier rows exceed the frame limit,
+the host may report an unavailable page instead of an empty page.
+The cursor item must exist and is excluded from the result. The reply has
+`messages` in ascending order, `transcriptRevision: 1` and, if more rows
+remain, `before` equal to the oldest item order consumed. The revision is
+constant. Each new item has a higher order, a body update keeps the
+item ID and order, and only session deletion removes the rows. An ordinal
+selects a position, not a chat. Each call checks the full scope.
+
+Each message contains its item `id`, `role`, `timestamp` in milliseconds
+(zero if unknown) and one text block. Only top-level user and assistant
+text is included. A top-level `ItemBody::FocusedResponse` is shown as assistant
+text without its label. The host does not project tool inputs or results, file
+or environment data, paths, attachments, reasoning, or system messages.
+Message text is not scrubbed and may itself contain sensitive information.
+The host cuts text at a UTF-8 boundary within 16 KiB including the visible
+`[text cut at 16384 bytes]` marker. The encoded page limit is 256 KiB.
+When the host cuts text, it also sets `textTruncated: true` on the message
+alongside `blocks`. It omits the field when the text fits.
+The host keeps whole messages for the next page when the byte budget is
+full. The mirror does not cache transcript text.
 
 **Detail reader.** The row counts open questions but does not name them,
 and it does not carry the user item that started a turn. Only
@@ -11484,7 +11601,7 @@ read is applied, or at the change's time + 5 s, whichever is first. Another
 change's push can still show such a row before its detail.
 
 The remote caller gate refuses every daemon change in this phase.
-Transcripts, writes and task creation remain for later phases.
+Writes and task creation are not served.
 Every other channel returns `remote_channel_unavailable`.
 Every request checks the controller's current authorization first. A refusal
 answers `remote_controller_refused`, sends `session.ended` (`revoked` for a

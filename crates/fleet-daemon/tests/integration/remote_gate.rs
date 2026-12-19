@@ -204,6 +204,45 @@ fn remote(secret: &RemoteSecret, nonce: &Nonce) -> RemoteProof {
 }
 
 #[tokio::test]
+async fn messaging_requires_the_person() {
+    use fleet_core::remote::MessagingChange;
+    use fleet_daemon::ctx::{Caller, Evidence, RemoteCaller, RequestCtx, SessionCaller};
+
+    let daemon = Daemon::start().await;
+    let remote = |kind, delegated| {
+        Caller::Remote(RemoteCaller {
+            controller: Some(RemoteController {
+                kind,
+                delegated,
+                ..controller()
+            }),
+        })
+    };
+    for caller in [
+        remote(RemoteKind::Browser, false),
+        Caller::Session(SessionCaller {
+            session: Some(SessionId::new()),
+            harness: None,
+            evidence: Evidence::Credential,
+        }),
+        remote(RemoteKind::Hosted, true),
+    ] {
+        let mut ctx = RequestCtx::internal();
+        ctx.caller = caller;
+        for body in [
+            RequestBody::GetRemoteMessaging,
+            RequestBody::SetRemoteMessaging(MessagingChange::Master { enabled: false }),
+        ] {
+            let method = body.method();
+            let error = daemon.kernel.handle(&ctx, body).await.expect_err(method);
+            assert_eq!(error.code, ErrorCode::Unauthorized, "{method}");
+            assert!(error.message.contains("only the person"), "{method}");
+        }
+    }
+    daemon.finish().await;
+}
+
+#[tokio::test]
 async fn remote_proof_overrides_in_process_identity_and_every_mutation_is_refused() {
     let daemon = Daemon::start().await;
     let secret = daemon.kernel.remote_secret();

@@ -1262,6 +1262,8 @@ const PERSON_ONLY: &[(&str, fleet_daemon::policy::PersonOnly)] = {
         ("set_canopy_telemetry", AccountBinding),
         ("set_canopy_ingest", AccountBinding),
         ("set_remote_control", AccountBinding),
+        ("get_remote_messaging", AccountBinding),
+        ("set_remote_messaging", AccountBinding),
         ("decide_remote_pairing", AccountBinding),
         ("remove_remote_device", AccountBinding),
         ("disconnect_remote_session", AccountBinding),

@@ -23,6 +23,7 @@ pub(crate) struct PromptKey {
 
 pub(crate) struct ProcessPrompts {
     id: SessionId,
+    exit: tokio::sync::Notify,
     reattachable: AtomicBool,
     prompts: Mutex<Option<HashMap<Arc<str>, HashSet<PromptKey>>>>,
 }
@@ -31,6 +32,7 @@ impl ProcessPrompts {
     pub(crate) fn new(reattachable: bool) -> Arc<Self> {
         let process = Arc::new(Self {
             id: SessionId::new(),
+            exit: tokio::sync::Notify::new(),
             reattachable: AtomicBool::new(false),
             prompts: Mutex::new(Some(HashMap::new())),
         });
@@ -70,7 +72,15 @@ impl ProcessPrompts {
 
     pub(crate) fn exited(&self) {
         self.prompts.lock().take();
+        self.exit.notify_waiters();
         PROCESSES.lock().remove(&self.id);
+    }
+
+    pub(crate) async fn wait_for_exit(&self) {
+        let exited = self.exit.notified();
+        if self.prompts.lock().is_some() {
+            exited.await;
+        }
     }
 
     pub(crate) fn close_route(&self, session: &str, route: u64) {

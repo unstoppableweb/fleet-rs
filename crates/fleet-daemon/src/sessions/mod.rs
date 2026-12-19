@@ -128,6 +128,7 @@ pub use hooks::{
     OpenGrant, PreparedTurn, Reopen, ReopenId, SessionEnd, SessionHooks, SharedHooks, TurnClaim,
     TurnEnd, TurnEndSource, TurnFrom, TurnRider, UsageLimitHit,
 };
+pub(crate) use index::Generation as MailActor;
 use open::OpenRequest;
 pub use read::{OpenSnapshot, SessionDetail};
 use tabs::RowPatch;
@@ -749,17 +750,33 @@ impl SessionManager {
         let id = *caller.session()?;
         let generation = generation?;
         let credentials = &self.env.deps.credentials;
-        self.env.index.with_live(id, |live| {
-            if !live.tool_grant || live.credential_generation != Some(generation) {
-                return None;
-            }
-            live.with_shown_row(|session| {
-                if !session.state.is_live() {
-                    return None;
+        let mut use_caller = Some(use_caller);
+        credentials.with_tool_probe(caller, generation, |probed| {
+            self.env.index.try_with_live(id, |live| {
+                if !live.tool_grant || live.credential_generation != Some(generation) {
+                    return Ok(None);
                 }
-                credentials.with_run_tool_authority(caller, generation, || use_caller(session))
+                live.try_with_shown_row(|session| {
+                    if !session.state.is_live() {
+                        return Ok(None);
+                    }
+                    probed
+                        .try_with_authority(None, || use_caller.take().map(|apply| apply(session)))
+                })
             })
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_tool_row_for_test(&self, id: SessionId, held: impl FnOnce()) {
+        let live = self.env.index.live(id).unwrap();
+        let _row = live.row.lock();
+        held();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_tool_locks_free(&self, id: SessionId) {
+        self.env.index.check_tool_locks_free(id);
     }
 
     #[cfg(test)]
@@ -933,6 +950,33 @@ impl SessionManager {
             .map(|(turn, _, life)| (turn, life))
     }
 
+    pub(crate) async fn send_queued_mail(
+        &self,
+        ctx: &RequestCtx,
+        id: SessionId,
+        input: TurnInput,
+        provenance: Provenance,
+        guard: crate::reach::SendGuard,
+        mail: crate::broker::MailClaimHandle,
+    ) -> ServiceResult<(TurnId, ActorLife)> {
+        let origin = OpenOrigin::from_turn(&ctx.caller, &provenance);
+        self.env
+            .send_turn_inner(
+                id,
+                input,
+                provenance,
+                OpenRequest::new(&create::wait_of(ctx), &ctx.cancel, origin),
+                None,
+                ops::TurnPlan {
+                    guard: Some(guard),
+                    mail: Some(mail),
+                    ..ops::TurnPlan::default()
+                },
+            )
+            .await
+            .map(|(turn, _, life)| (turn, life))
+    }
+
     pub async fn send_turn_with_options(
         &self,
         ctx: &RequestCtx,
@@ -1067,6 +1111,7 @@ impl SessionManager {
                     usage_stop,
                     riders: Vec::new(),
                     delivery: None,
+                    mail: None,
                     restart_continuation: None,
                     turn: Some(turn),
                     held_first,
@@ -2144,15 +2189,16 @@ impl SessionManager {
         })
     }
 
-    pub(crate) fn accepts_idle_mail(&self, id: SessionId, allow_pending: bool) -> bool {
-        self.env.index.live(id).is_some_and(|live| {
+    pub(crate) fn idle_mail_actor(&self, id: SessionId, allow_pending: bool) -> Option<MailActor> {
+        self.env.index.live(id).and_then(|live| {
             let row = live.row.lock();
             let phase = live.phase();
             // An idle row can precede actor readiness. Let wakes use the actor queue.
-            !row.hidden
+            (!row.hidden
                 && row.state == SessionState::Idle
                 && (phase == index::Phase::Idle
-                    || (allow_pending && phase != index::Phase::Closing))
+                    || (allow_pending && phase != index::Phase::Closing)))
+                .then(|| live.generation.clone())
         })
     }
 

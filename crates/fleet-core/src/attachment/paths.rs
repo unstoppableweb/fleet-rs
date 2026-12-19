@@ -881,6 +881,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn file_refuses_swapped_parent() -> io::Result<()> {
+        let base = tempfile::tempdir()?;
+        let parent = tempfile::tempdir_in(base.path())?;
+        let other = tempfile::tempdir()?;
+        let path = parent.path().join("task");
+        fs::write(&path, "first")?;
+        fs::write(other.path().join("task"), "second")?;
+        let real = checked_path(&path, other.path())?;
+        drop(parent);
+        std::os::unix::fs::symlink(other.path(), real.parent().unwrap())?;
+        assert!(open_regular(&real).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn traversal_needs_search_but_not_read_access_to_the_parent() -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir()?;
