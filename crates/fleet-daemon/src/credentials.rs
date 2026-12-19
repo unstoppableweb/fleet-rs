@@ -229,6 +229,7 @@ pub(crate) fn os_liveness(identity: ProcessIdentity) -> Liveness {
     }
 }
 
+/// The lowest authority and latest binding generation for one process identity.
 #[derive(Debug)]
 struct ProcessFloor {
     mode: PermissionMode,
@@ -244,8 +245,8 @@ struct Inner {
     /// with the generation of the binding, so a guard from an earlier open
     /// cannot remove a later binding.
     processes: HashMap<ProcessIdentity, Vec<(SessionId, u64)>>,
-    /// Lowest floor of every session each process identity has served. Unlike
-    /// `processes`, this survives session unbinding while the process lives.
+    /// Both the sticky floor and `last_binding` survive unbinding until the
+    /// process exits, even when `processes` has no active binding.
     process_floors: HashMap<ProcessIdentity, ProcessFloor>,
     /// Every distinct session each process identity has served. It shares the
     /// floor's lifetime so approvals remain tied to the process across reopens.
@@ -444,6 +445,8 @@ impl Credentials {
         guard
     }
 
+    /// Registers a binding without probing. Sweep after releasing the session lock.
+    #[must_use]
     pub(crate) fn register_process(
         self: &Arc<Self>,
         identity: ProcessIdentity,
@@ -503,6 +506,8 @@ impl Credentials {
         Some(served)
     }
 
+    /// Probes without the lock, then checks the binding generation again.
+    /// Only a confirmed exit can remove a previously recorded generation.
     fn probed_process(
         &self,
         identity: ProcessIdentity,
@@ -510,10 +515,10 @@ impl Credentials {
         let binding = self.inner.lock().last_binding(identity);
         let status = (self.probe)(identity);
         let mut inner = self.inner.lock();
-        if let Some(current) = inner.last_binding(identity)
-            && Some(current) != binding
-        {
-            return (inner, Liveness::Unknown);
+        match inner.last_binding(identity) {
+            None if binding.is_some() => return (inner, Liveness::Gone),
+            Some(current) if Some(current) != binding => return (inner, Liveness::Unknown),
+            _ => {}
         }
         if status == Liveness::Gone {
             inner.prune(identity);
@@ -594,6 +599,7 @@ impl Credentials {
 
     /// Snapshots liveness and the sticky floor together, without a second OS
     /// probe that could mistake an exit between checks for unknown authority.
+    /// A confirmed exit returns `(Gone, None)` because it removes the floor.
     pub(crate) fn queued_process_floor(
         &self,
         identity: ProcessIdentity,
@@ -819,7 +825,8 @@ impl Credentials {
     /// longer run (their pid is gone or names a later process), so history
     /// does not pile up as harness processes come and go. A live process with
     /// no sessions (an idle pooled one) keeps its floor. The OS is asked with
-    /// the lock released, and an entry is removed only if it is still unbound.
+    /// the lock released. Remove an entry only if it is still unbound and
+    /// has not been rebound since the snapshot.
     pub(crate) fn sweep_exited(&self) {
         let mut candidates: Vec<_> = {
             let inner = self.inner.lock();
@@ -992,7 +999,10 @@ mod tests {
             during_probe(Liveness::Current, query, lower),
             (Liveness::Current, Some(Plan))
         );
-        assert_eq!(during_probe(Liveness::Gone, query, || {}).0, Liveness::Gone);
+        assert_eq!(
+            during_probe(Liveness::Gone, query, || {}),
+            (Liveness::Gone, None)
+        );
         assert_eq!(registry.recorded_floor(identity), None);
     }
 
@@ -1022,18 +1032,24 @@ mod tests {
         );
         assert_eq!(result.0, Liveness::Unknown);
         assert_eq!(registry.recorded_floor(identity), Some(PermissionMode::Ask));
+    }
 
+    #[test]
+    fn process_probes_respect_a_concurrent_confirmed_exit() {
+        use Liveness::{Current, Gone, Unknown};
+
+        let registry = Credentials::new();
+        let identity = current_process();
         let sweep = || {
-            super::DURING_LIVENESS
-                .sync_scope(Box::new(|| Liveness::Gone), || registry.sweep_exited());
+            super::DURING_LIVENESS.sync_scope(Box::new(|| Gone), || registry.sweep_exited());
             assert_eq!(registry.recorded_floor(identity), None);
         };
-        let result = during_probe(
-            Liveness::Gone,
-            || registry.queued_process_floor(identity),
-            sweep,
-        );
-        assert_eq!(result.0, Liveness::Gone);
+        let results = [Current, Unknown, Gone].map(|answer| {
+            drop(registry.register_process(identity, SessionId::new(), PermissionMode::Ask));
+            assert_eq!(registry.recorded_floor(identity), Some(PermissionMode::Ask));
+            during_probe(answer, || registry.queued_process_floor(identity), sweep)
+        });
+        assert_eq!(results, [(Gone, None); 3]);
     }
 
     fn proof(credential: &SessionCredential, nonce: &Nonce) -> SessionProof {
@@ -1445,7 +1461,16 @@ mod tests {
 
     #[test]
     fn run_tool_requires_current_process_liveness() {
+        use Change::{DropNewer, DropOlder, Keep, Replace};
+
         use crate::ctx::{Caller, Evidence, SessionCaller};
+
+        enum Change {
+            Keep,
+            Replace,
+            DropOlder,
+            DropNewer,
+        }
 
         let session = SessionId::new();
         let identity = current_process();
@@ -1454,7 +1479,7 @@ mod tests {
             session: Some(session),
             harness: Some(identity),
         });
-        let authorize = |probe, rebind: bool, overlap: bool| {
+        let authorize = |probe, change| {
             let registry = Credentials::with_probe(probe);
             let (_, guard) = registry.issue(session);
             let bind = || {
@@ -1466,14 +1491,17 @@ mod tests {
                 )
             };
             let mut binding = Some(bind());
-            let _newer = overlap.then(bind);
+            let mut newer = matches!(change, DropOlder | DropNewer).then(bind);
             let mut called = false;
             let result = registry.with_tool_probe(&caller, guard.generation, |probed| {
-                if rebind || overlap {
-                    drop(binding.take());
-                }
-                if rebind {
-                    binding = Some(bind());
+                match change {
+                    Keep => {}
+                    Replace => {
+                        drop(binding.take());
+                        binding = Some(bind());
+                    }
+                    DropOlder => drop(binding.take()),
+                    DropNewer => drop(newer.take()),
                 }
                 probed.try_with_authority(None, || {
                     assert!(registry.inner.try_lock().is_none());
@@ -1484,11 +1512,12 @@ mod tests {
             assert_eq!(called, result.is_some());
             result
         };
-        assert_eq!(authorize(|_| Liveness::Current, false, false), Some(()));
-        assert_eq!(authorize(|_| Liveness::Current, true, false), None);
-        assert_eq!(authorize(|_| Liveness::Current, false, true), Some(()));
-        assert_eq!(authorize(|_| Liveness::Unknown, false, false), None);
-        assert_eq!(authorize(|_| Liveness::Gone, false, false), None);
+        assert_eq!(authorize(|_| Liveness::Current, Keep), Some(()));
+        assert_eq!(authorize(|_| Liveness::Current, Replace), None);
+        assert_eq!(authorize(|_| Liveness::Current, DropOlder), Some(()));
+        assert_eq!(authorize(|_| Liveness::Current, DropNewer), Some(()));
+        assert_eq!(authorize(|_| Liveness::Unknown, Keep), None);
+        assert_eq!(authorize(|_| Liveness::Gone, Keep), None);
     }
 
     #[test]
