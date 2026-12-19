@@ -692,10 +692,6 @@ impl Credentials {
         })
     }
 
-    pub(crate) fn invalidate_authority(&self) {
-        self.floor_lowered();
-    }
-
     /// Advances the authority generation: an autonomy floor was lowered.
     pub(crate) fn floor_lowered(&self) {
         self.generation.advance(AUTHORITY_STEP);

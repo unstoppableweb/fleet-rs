@@ -11398,7 +11398,9 @@ Only signed Slack sessions can send text to `slack-conversations`. `fleetd` call
 directly, outside the remote method list. It checks the worktree in the store, starts Codex at
 `Ask` with the owner's model and checks live host authority and the `Ask` ceiling again at send.
 Text has remote source and system provenance. `remote.slack/<origin key>` maps each signed-in
-account's threads to its own sessions across starts. Loss of access invalidates pending input.
+account's worktree and thread pairs to sessions across starts. Previous targets count toward the cap.
+The adapter checks host access at submission without changing local authority. Loss of access
+discards new unsent chats. Accepted commands still count as sent if the reply is cancelled.
 Pairing and first-party calls take an answer slot only when the reply is ready.
 One lock protects the map, the last 256 successful command IDs for the current account and limits:
 three active sessions, 4,000 characters per message and one message per two seconds. Replies carry

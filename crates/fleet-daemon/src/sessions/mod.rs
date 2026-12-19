@@ -954,6 +954,29 @@ impl SessionManager {
             .map(|(turn, _, life)| (turn, life))
     }
 
+    pub(crate) async fn send_checked(
+        &self,
+        ctx: &RequestCtx,
+        id: SessionId,
+        input: TurnInput,
+        guard: crate::reach::SendGuard,
+        check: crate::reach::CommitCheck,
+    ) -> ServiceResult<()> {
+        let provenance = ctx.caller.provenance();
+        let origin = OpenOrigin::from_turn(&ctx.caller, &provenance);
+        let plan = ops::TurnPlan {
+            guard: Some(guard),
+            commit_check: Some(check),
+            ..ops::TurnPlan::default()
+        };
+        let wait = create::wait_of(ctx);
+        let request = OpenRequest::new(&wait, &ctx.cancel, origin);
+        self.env
+            .send_turn_inner(id, input, provenance, request, None, plan)
+            .await?;
+        Ok(())
+    }
+
     pub(crate) async fn send_queued_mail(
         &self,
         ctx: &RequestCtx,
@@ -1111,6 +1134,7 @@ impl SessionManager {
                 Some(options),
                 ops::TurnPlan {
                     guard,
+                    commit_check: None,
                     dispatch_fence: None,
                     usage_stop,
                     riders: Vec::new(),

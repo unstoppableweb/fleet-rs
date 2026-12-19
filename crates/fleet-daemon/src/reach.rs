@@ -105,6 +105,7 @@ impl QueuedAuthority {
 
 /// Rechecks authorization immediately before each attempt to start a turn.
 pub type SendGuard = Arc<dyn Fn() -> BoxFuture<'static, ServiceResult<()>> + Send + Sync>;
+pub(crate) type CommitCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Shared authority checks for socket requests and scheduled delivery.
 #[derive(Debug)]

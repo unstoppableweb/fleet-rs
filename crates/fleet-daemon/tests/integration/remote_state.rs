@@ -2461,6 +2461,10 @@ async fn kernel_dispatch_and_restart_keep_identity_and_pins_in_the_shared_sealed
         .unwrap();
     assert_eq!(answer.await.unwrap(), PairingOutcome::Approved);
     let pin = remote.pinned(&controller.device_id).unwrap();
+    let before = kernel.deps.credentials.authority_generation();
+    let extra = remote.admit(&pin.device_id, &pin.public_key, pin.kind);
+    drop(extra.unwrap());
+    assert!(kernel.deps.credentials.authority_settled(before));
     let lease = remote
         .admit(&pin.device_id, &pin.public_key, pin.kind)
         .unwrap();
@@ -2475,7 +2479,7 @@ async fn kernel_dispatch_and_restart_keep_identity_and_pins_in_the_shared_sealed
         .await
         .unwrap();
     assert_eq!(lease.ended().await, LeaseEnd::Disconnected);
-    assert!(!kernel.deps.credentials.authority_settled(before));
+    assert!(kernel.deps.credentials.authority_settled(before));
     kernel.shutdown().await;
     let kernel = open().await.unwrap();
     let restored = kernel.remote_control();
@@ -2494,7 +2498,7 @@ async fn kernel_dispatch_and_restart_keep_identity_and_pins_in_the_shared_sealed
         .await
         .unwrap();
     assert!(restored.pinned(&pin.device_id).is_none());
-    assert!(!kernel.deps.credentials.authority_settled(before));
+    assert!(kernel.deps.credentials.authority_settled(before));
     kernel.shutdown().await;
 }
 

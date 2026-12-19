@@ -320,6 +320,7 @@ fn serve<E: HostEnv>(
         asked: AtomicBool::new(false),
         compatible: AtomicU8::new(0),
         revoked: AtomicBool::new(false),
+        closed: AtomicBool::new(false),
         revoking: AtomicBool::new(false),
         stopping: AtomicBool::new(false),
         eligibility_changes: watch::channel(()).0,
@@ -413,6 +414,7 @@ fn serve<E: HostEnv>(
                 _ = changes.changed(), if eligibility.active => { dirty = true; },
             }
         };
+        handler.closed.store(true, Ordering::Release);
         drop(eligibility);
         if let Some(reason) = reason {
             let _ = rpc
@@ -438,6 +440,7 @@ struct HostHandler<E> {
     asked: AtomicBool,
     compatible: AtomicU8,
     revoked: AtomicBool,
+    closed: AtomicBool,
     // A `pair.revoke` waits for the daemon: its reply must go out before a
     // refusal of another request can close the session.
     revoking: AtomicBool,
@@ -464,7 +467,8 @@ impl<E: HostEnv> HostHandler<E> {
     }
 
     fn still_authorized(&self) -> bool {
-        !self.revoked.load(Ordering::Relaxed)
+        !self.revoked.load(Ordering::Acquire)
+            && !self.closed.load(Ordering::Acquire)
             && self
                 .lease
                 .as_ref()
@@ -622,7 +626,7 @@ impl<E: HostEnv> HostHandler<E> {
                     ));
                 };
                 self.revoking.store(true, Ordering::Relaxed);
-                self.revoked.store(true, Ordering::Relaxed);
+                self.revoked.store(true, Ordering::Release);
                 self.eligibility_changes.send_replace(());
                 let revoked = self.env.revoke(lease.as_ref()).await;
                 // On success the RPC closes the session after this reply. On

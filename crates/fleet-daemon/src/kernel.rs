@@ -1142,7 +1142,6 @@ impl Kernel {
             .attach_turn_signal_tap(sessions.turn_signal_tap());
         deps.canopy.attach_ingest_tap(sessions.ingest_tap());
         let remote = deps.canopy.remote_control();
-        let _ = remote.credentials.set(Arc::clone(&deps.credentials));
         let _ = remote.sessions.set(Arc::downgrade(&sessions));
         deps.mcp_servers
             .register_sessions(Arc::downgrade(&sessions));

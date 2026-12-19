@@ -1436,7 +1436,7 @@ async fn open_session_inner(
             let row = classify_scheduled_send(DeliveryEvidence::Reopen);
             (
                 Err(CallError::Reopen.into_service(live.id).not_sent()),
-                (row == DeliveryOutcome::Restartable).then_some(turn),
+                (row == DeliveryOutcome::Restartable).then_some(*turn),
             )
         }
         Err(_) => (
