@@ -144,6 +144,12 @@ impl HeadlessApp {
         expect(on == 1, "Down, Enter, Enter turns on the first project")?;
         self.press("escape escape")?;
         expect(!self.has_overlay(), "Escape twice closes the Filter menu")?;
+        self.press("enter")?;
+        expect(
+            self.has_overlay(),
+            "Escape gives the Filter button the keyboard back",
+        )?;
+        self.press("escape")?;
         self.filter(NavFilter::clear_filters);
         Ok(())
     }

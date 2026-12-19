@@ -426,9 +426,20 @@ impl Workspace {
                 (e.into(), Placement::SidebarHeaderRight, focus)
             }
             OverlayRequest::NavFilter { at } => {
+                // The Filter button (or the field) had the keyboard: Escape,
+                // Clear filters and a click away give it back.
+                let restore = window.focused(cx);
                 let e = cx.new(|cx| NavFilterMenu::new(state, at, cx));
                 let focus = e.focus_handle(cx);
-                self.track(&e, cx);
+                let sub = cx.subscribe_in(&e, window, |this, _, _: &DismissEvent, window, cx| {
+                    this.close_overlay_with(FocusAfter::Restore, window, cx);
+                });
+                self.overlay = Some(Overlay {
+                    view: e.clone().into(),
+                    placement: Placement::Center,
+                    restore,
+                    _dismiss: sub,
+                });
                 (e.into(), Placement::At(at), focus)
             }
             OverlayRequest::TabMenu { session, at } => {

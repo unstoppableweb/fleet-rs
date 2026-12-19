@@ -111,6 +111,10 @@ pub(super) struct NavState {
     parents: Vec<u32>,
     /// Bumped by every change of the query or the filters.
     pub(super) epoch: u64,
+    /// Whether the last flatten was filtered.
+    pub(super) last_filtered: bool,
+    /// A selection kept, with no row, after the filter cleared.
+    pub(super) hold: Option<NodeKey>,
 }
 
 /// The query as matched: lowercase, without whitespace.

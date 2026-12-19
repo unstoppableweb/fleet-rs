@@ -754,7 +754,7 @@ impl Model {
             .filter(|&id| {
                 let key = NodeKey::Session(id);
                 !self.expansion.contains_key(&key)
-                    && self.is_expanded(key)
+                    && self.tree_expanded(key)
                     && self.child_count(key) > 0
                     && self.busy_below_of(id) == 0
                     && !self.selection_is_delegate_of(id)
@@ -1084,6 +1084,11 @@ impl Model {
         if self.nav.walk_all || self.filtering() {
             return self.nav_expanded(key);
         }
+        self.tree_expanded(key)
+    }
+
+    /// Whether `key` is expanded in the ordinary tree (whatever the filter).
+    fn tree_expanded(&self, key: NodeKey) -> bool {
         self.expansion.get(&key).copied().unwrap_or(match key {
             NodeKey::Project(_) | NodeKey::Unassigned => self.defaults.projects,
             NodeKey::Worktree(_) | NodeKey::Session(_) | NodeKey::Directory(_) => {
@@ -2180,7 +2185,15 @@ impl Model {
         self.index_parents();
         // A filter hides the selected row without choosing another: the
         // page stays, and the row is found again when the filter clears.
-        if self.selection.is_some() && found.is_none() && !filtering {
+        // A session selected while filtering that the restored tree hides
+        // stays selected too, with no row, until it is gone or closed.
+        if mem::replace(&mut self.nav.last_filtered, filtering) && !filtering && found.is_none() {
+            self.nav.hold = self.selection;
+        }
+        let held = self.nav.hold == self.selection
+            && matches!(self.selection, Some(NodeKey::Session(id))
+                if self.sessions.get(&id).is_some_and(|s| !s.hidden));
+        if self.selection.is_some() && found.is_none() && !filtering && !held {
             // The selected node vanished or got hidden: stay near where it was.
             match previous_ix.map(|ix| ix.min(self.rows.len().saturating_sub(1))) {
                 Some(ix) if !self.rows.is_empty() => {

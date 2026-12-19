@@ -68,6 +68,8 @@ pub(crate) struct NavFilterMenu {
     /// Counted when the menu opens and after each change, never per frame.
     options: NavOptions,
     focus: FocusHandle,
+    /// The open filter's values, scrolled to keep the lit one in view.
+    values_scroll: gpui::ScrollHandle,
 }
 
 impl EventEmitter<DismissEvent> for NavFilterMenu {}
@@ -94,6 +96,7 @@ impl NavFilterMenu {
             value: None,
             options,
             focus: cx.focus_handle(),
+            values_scroll: gpui::ScrollHandle::new(),
         }
     }
 
@@ -130,6 +133,9 @@ impl NavFilterMenu {
         if let (Some(section), Some(_)) = (self.open, self.value) {
             let n = self.value_count(section);
             self.value = menu_step(self.value, delta, &vec![true; n]);
+            if let Some(v) = self.value {
+                self.values_scroll.scroll_to_item(v);
+            }
         } else {
             let n = SECTIONS.len() + usize::from(self.any_on(cx));
             self.highlight = menu_step(self.highlight, delta, &vec![true; n]);
@@ -148,6 +154,7 @@ impl NavFilterMenu {
                 let section = SECTIONS[ix].0;
                 self.open = Some(section);
                 self.value = (self.value_count(section) > 0).then_some(0);
+                self.values_scroll.scroll_to_item(0);
                 cx.notify();
             }
             Some(_) => self.clear(cx),
@@ -376,7 +383,9 @@ impl Render for NavFilterMenu {
                 reason = "a menu's rows and sections are far below f32's exact-integer limit"
             )]
             let (count, index, sections) = (rows.len() as f32, index as f32, SECTIONS.len() as f32);
-            let height = 2. * MENU_PADDING + count * MENU_ROW_HEIGHT;
+            // The values scroll inside the window (8px from each edge).
+            let list_max = (viewport.height.as_f32() - 2. * (MENU_EDGE + MENU_PADDING)).max(0.);
+            let height = 2. * MENU_PADDING + (count * MENU_ROW_HEIGHT).min(list_max);
             let menu_height = 2. * MENU_PADDING + sections * MENU_ROW_HEIGHT;
             let room = AsideRoom {
                 menu_left: self.at.x.as_f32(),
@@ -389,11 +398,16 @@ impl Render for NavFilterMenu {
             let top = index * MENU_ROW_HEIGHT;
             let side = AsideSide::fit_right_first_for(room, VALUES_WIDTH, height, top);
             menu = menu.aside(
-                div()
-                    .id("nav-filter-values")
-                    .max_h(px((viewport.height.as_f32() - 2. * MENU_EDGE).max(0.)))
-                    .overflow_y_scroll()
-                    .child(MenuSurface::new(VALUES_WIDTH).children(rows)),
+                MenuSurface::new(VALUES_WIDTH).child(
+                    div()
+                        .id("nav-filter-values")
+                        .flex()
+                        .flex_col()
+                        .max_h(px(list_max))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.values_scroll)
+                        .children(rows),
+                ),
                 side,
             );
         }

@@ -442,7 +442,9 @@ tree shows results:
   change, so clearing the filter shows the tree as it was.
 - **The selection never moves for a filter.** A selected row the filter
   hides stays selected (its page stays) and is found again when the filter
-  clears. A selected pinned copy stands for its node.
+  clears. A session selected in the results that the restored tree hides
+  stays selected, with no row, until it is gone or closed. A selected
+  pinned copy stands for its node.
 - **No pinned section** while filtering: pinned rows are listed at their
   place in the results.
 - A new query or filter scrolls the list to the top.
