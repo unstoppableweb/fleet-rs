@@ -788,7 +788,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn rpc_error_data_is_scrubbed_before_sdk_dispatch() {
-        let token = "synthetic-diagnostic-token";
+        let token = "session.0123456789abcdefcafebabe99887766";
+        let fragment = "89ABCDEFCAFEBABE";
         let bridge =
             Publications::with_credential(Some(fleet_harness::endpoint::Secret::new(token)));
         let (mut sdk, peer) = Channel::duplex();
@@ -802,8 +803,14 @@ mod tests {
                     .unwrap()
                     .is_some()
             );
-            Ok(json!({"jsonrpc":"2.0","id":1,"error":{"code":-32000,
-                "message":token,"data":{"details":[429,{"reason":token}],"retry":true}}})
+            let data = json!({
+                (token):fragment,
+                "details":[429,{(fragment):token}],
+                "retry":true
+            });
+            Ok(json!({"jsonrpc":"2.0","id":1,"error":{
+                "code":-32000,"message":token,"data":data
+            }})
             .to_string())
         })
         .chain(futures::stream::pending());
@@ -822,8 +829,12 @@ mod tests {
             assert_eq!(error.message, "[redacted]");
             assert_eq!(
                 error.data.value(),
-                Some(&json!({"details":[429,{"reason":"[redacted]"}],"retry":true})),
-                "unsafe error data"
+                Some(&json!({
+                    "[redacted]":"[redacted]",
+                    "details":[429,{"[redacted]":"[redacted]"}],
+                    "retry":true
+                })),
+                "unsafe error data keys or values"
             );
             Ok(())
         };

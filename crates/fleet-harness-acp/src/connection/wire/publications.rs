@@ -281,8 +281,10 @@ impl Publications {
                 }
             }
             Value::Object(fields) => {
-                for item in fields.values_mut() {
-                    self.redact_data(item);
+                for (mut key, mut item) in std::mem::take(fields) {
+                    self.redact(&mut key);
+                    self.redact_data(&mut item);
+                    fields.insert(key, item);
                 }
             }
             _ => {}

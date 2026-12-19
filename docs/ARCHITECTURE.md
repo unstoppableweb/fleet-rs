@@ -5780,6 +5780,12 @@ at most four seconds to drain before shutdown, without waiting for the
 idle timer. An unanswered setting still blocks native reuse until a
 reply or confirmed process exit.
 
+ACP scrubs credentials from diagnostics, including RPC error data
+keys and values. Fragment matching requires at least 16 consecutive
+hex characters from the secret, ignoring case and ASCII whitespace.
+Shorter slices and fragments split by non-whitespace separators are
+outside this heuristic.
+
 The daemon's part of `SessionSpec.env` sets `FLEET_SESSION_HOME` (its data
 root) and removes any inherited `FLEET_SESSION_CREDENTIAL`. Both are the same
 for every session, so the pool key does not change. `HarnessSession::os_pid`
