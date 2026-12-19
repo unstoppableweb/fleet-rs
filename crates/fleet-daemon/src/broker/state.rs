@@ -1108,6 +1108,9 @@ impl Notices {
             self.reports.entry(e.key()).or_insert(e.timing);
             if let Some(&i) = queued.get(&e.key()) {
                 let q = &mut self.entries[i];
+                if matches!(e.reason, Some((_, true))) {
+                    q.reason = e.reason;
+                }
                 if q.hold == Hold::No {
                     q.hold = e.hold;
                 }
@@ -1409,6 +1412,7 @@ impl State {
                 self.runs
                     .get(&e.child)
                     .is_some_and(|r| r.rec.generation > e.generation)
+                    || matches!(e.reason, Some((_, true)))
             })
             .map(|e| NoticeEntry {
                 hold: Hold::ForPerson,

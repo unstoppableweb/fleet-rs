@@ -44,6 +44,7 @@ pub enum EndDisposition {
     Wait(Uuid),
     ExpireWait(Option<DispatchTransport>),
     FailReleasedWait,
+    FailParkedWait,
     ConfirmExpiredWaitClose,
     Settle {
         record: Box<Delegation>,
@@ -184,6 +185,7 @@ pub(in crate::broker_delivery) fn apply(
         end.disposition,
         EndDisposition::ExpireWait(_)
             | EndDisposition::FailReleasedWait
+            | EndDisposition::FailParkedWait
             | EndDisposition::ConfirmExpiredWaitClose
     ) {
         return transition_expired_wait(conn, end, &fingerprint);
@@ -530,13 +532,15 @@ fn transition_expired_wait(
     let owner = end.owner;
     let expiry;
     let (kind, outcome, before, after, revision) = match end.disposition {
-        EndDisposition::ExpireWait(_) | EndDisposition::FailReleasedWait => {
+        EndDisposition::ExpireWait(_)
+        | EndDisposition::FailReleasedWait
+        | EndDisposition::FailParkedWait => {
             let revision = owner
                 .revision
                 .checked_add(1)
                 .ok_or_else(|| refused("owner_epoch_exhausted"))?;
             expiry = serde_json::to_string(&WaitExpiry {
-                released_only: matches!(end.disposition, EndDisposition::FailReleasedWait),
+                released_only: !matches!(end.disposition, EndDisposition::ExpireWait(_)),
                 reason: "background_wait_timeout".into(),
                 owner: InputOwner { revision, ..owner },
                 turn: end.turn,
@@ -580,6 +584,8 @@ fn transition_expired_wait(
            AND turn_id = :turn AND turn_life_id = :turn_life AND turn_revision = :turn_revision
            AND wait_id = :wait AND phase = :before AND reopening = 0
            AND provider_fence_id IS NULL AND dispatch_attempt IS NULL AND slot_held = 0
+           AND (NOT :parked OR EXISTS (SELECT 1 FROM sessions
+                                       WHERE id = owning.session_id AND state = 'parked'))
            AND EXISTS (SELECT 1 FROM broker_delivery_generations AS delivery
                        WHERE delivery.child_id = owning.session_id AND delivery.parent_id = :parent
                          AND delivery.generation = :generation AND delivery.state = 'active')",
@@ -598,6 +604,7 @@ fn transition_expired_wait(
         ":turn_revision": end.turn.revision,
         ":wait": wait,
         ":before": before,
+        ":parked": matches!(end.disposition, EndDisposition::FailParkedWait),
         ":after": after,
     })?;
     if changed != 1 {

@@ -1011,7 +1011,7 @@ impl Inner {
                                 owner: proof.key,
                                 turn: proof.turn,
                                 evidence: proof.evidence,
-                                disposition: EndDisposition::FailReleasedWait,
+                                disposition: EndDisposition::FailParkedWait,
                             }));
                             match store.write(WriteCmd::BrokerDelivery(Box::new(end))).await {
                                 Ok(_) => {

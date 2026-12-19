@@ -82,7 +82,7 @@ impl Actor {
             reply,
         } = command;
         let Some(proof) = proof else {
-            self.release_wait_guard();
+            self.release_wait_guard(false);
             let _ = reply.send(Ok(()));
             return;
         };
@@ -123,14 +123,18 @@ impl Actor {
         #[cfg(test)]
         self.env.before_expiry_projection.pause(self.id).await;
         committed();
-        self.release_wait_guard();
+        self.release_wait_guard(true);
         #[cfg(test)]
         self.env.background_expiry_committed.pause(self.id).await;
         let _ = reply.send(Ok(()));
     }
 
-    fn release_wait_guard(&mut self) {
-        if self.turn.is_none() && std::mem::take(&mut self.background_followup) {
+    fn release_wait_guard(&mut self, committed: bool) {
+        if self.turn.is_none()
+            && (std::mem::take(&mut self.background_followup)
+                || committed && !self.live.row.lock().background.is_empty())
+            && self.background_grace.is_none()
+        {
             self.arm_background_grace();
             let held = self.background_grace.is_some();
             self.live.background.store(held, super::Ordering::Release);

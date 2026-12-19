@@ -1641,7 +1641,11 @@ struct BackgroundGrace {
 
 impl BackgroundGrace {
     fn matches(&self, tasks: &[BackgroundTask]) -> bool {
-        tasks.iter().map(|task| &task.token).eq(&self.tokens)
+        tasks.len() == self.tokens.len()
+            && self.tokens.iter().all(|token| {
+                self.tokens.iter().filter(|other| *other == token).count()
+                    == tasks.iter().filter(|task| task.token == *token).count()
+            })
     }
 }
 

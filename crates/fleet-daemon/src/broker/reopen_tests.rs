@@ -18983,6 +18983,15 @@ async fn expired_tasks() -> (Rig, SessionId, SessionId) {
     enable_cutover(&rig).await;
     let root = rig.root().await;
     let child = start_background(&rig, root).await;
+    let turn = native_start(&rig, child).await;
+    let fail = fleet_core::event::TurnOutcome::Failed {
+        message: "native failure".into(),
+        retryable: false,
+    };
+    let sink = rig.probe.sink(child);
+    sink.emit_turn_end(turn, fail, None, false).await.unwrap();
+    rig.turn_ended(child, turn).await;
+    rig.actor_idle(child).await;
     expire_background(&rig, child);
     check_timeout(&rig, root, child).await;
     (rig, root, child)
@@ -18999,6 +19008,37 @@ async fn expired_tasks_free_permit() {
     rig.wait_state(child, &SessionState::Stopped).await;
     check_timeout(&rig, root, child).await;
     rig.delegate(root, "fake:chunks=1", "!wait").await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn reordered_tasks_keep_deadline() {
+    let (rig, root) = delegate_open_fixture(None).await;
+    enable_cutover(&rig).await;
+    let prompt = "!background shell A\n!background shell B";
+    let args = json!({"agent": "fake:chunks=1", "prompt": prompt});
+    let out = rig.tool(root, "fleet_delegate", args).await;
+    let child = out["delegate"].as_str().unwrap().parse().unwrap();
+    background_idle(&rig, root, child).await;
+    expire_background(&rig, child);
+    check_timeout(&rig, root, child).await;
+    let mut tasks = rig.kernel.sessions.get(child).await.unwrap().background;
+    tasks.swap(0, 1);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(299)).await;
+    let work = HarnessEvent::BackgroundWork {
+        tasks,
+        truncated: false,
+    };
+    rig.probe.sink(child).send(work).await.unwrap();
+    wait_for("reordered tasks", || async {
+        let row = rig.kernel.sessions.get(child).await.unwrap();
+        (row.background[0].description == "B").then_some(())
+    })
+    .await;
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+    rig.wait_state(child, &SessionState::Stopped).await;
     rig.kernel.shutdown().await;
 }
 
@@ -19036,8 +19076,7 @@ async fn release_skips_later_wait() {
     rig.kernel.shutdown().await;
 }
 
-#[tokio::test]
-async fn parked_due() {
+async fn parked_wait() -> (Rig, SessionId, SessionId) {
     let rig = Rig::new().await;
     enable_cutover(&rig).await;
     let root = rig.root().await;
@@ -19045,6 +19084,32 @@ async fn parked_due() {
     rig.kernel.sessions.park(child).await.unwrap();
     let removed = || async { (!rig.kernel.sessions.is_live(child)).then_some(()) };
     wait_for("the parked actor to unregister", removed).await;
+    (rig, root, child)
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn parked_stop_beats_expiry() {
+    let (rig, root, child) = parked_wait().await;
+    let gates = &rig.inner().gates;
+    let (expiring, decide) = gates.background_expiring.arm(child);
+    let (checked, _) = gates.background_checked.arm(child);
+    expire_background(&rig, child);
+    tokio::time::timeout(WAIT, expiring).await.unwrap().unwrap();
+    let (_, settle) = gates.end.arm(child);
+    rig.kernel.sessions.stop(child).await.unwrap();
+    decide.send(()).unwrap();
+    tokio::time::timeout(WAIT, checked).await.unwrap().unwrap();
+    settle.send(()).unwrap();
+    wait_for_retry_settlement(&rig, root, child).await;
+    let result = retry_generation(&rig, root, child).await.record;
+    assert_eq!(result.status, DelegationStatus::Stopped);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn parked_due() {
+    let (rig, root, child) = parked_wait().await;
     expire_background(&rig, child);
     wait_for("the parked wait to settle", || async {
         rig.delegation_settled(root, child).await.then_some(())
@@ -19056,6 +19121,11 @@ async fn parked_due() {
     assert_eq!(result.reason.as_deref(), Some("background_wait_timeout"));
     assert!(!rig.inner().state.lock().runs.contains_key(&child));
     assert_eq!(rig.state(child).await, SessionState::Parked);
+    rig.kernel.sessions.stop(root).await.unwrap();
+    rig.resume(root).await;
+    rig.person_writes(root, "what happened?").await;
+    let notice = rig.user_texts(root).await.concat();
+    assert_eq!(notice.matches("the session continues").count(), 1);
     rig.resume(child).await;
     rig.actor_idle(child).await;
     assert_eq!(record(&rig, root, child).await.results.len(), 1);
