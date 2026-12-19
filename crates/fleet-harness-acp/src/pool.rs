@@ -864,6 +864,7 @@ impl PoolInner {
             if !conn.idle_since(epoch) || conn.is_dead() {
                 return;
             }
+            let deadline = conn.drain_deadline(deadline);
             let _ = tokio::time::timeout_at(deadline, async {
                 tokio::join!(
                     conn.settings_fence.drain(),

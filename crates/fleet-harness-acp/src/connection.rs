@@ -20,8 +20,8 @@
 use std::fmt::Write as _;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -268,6 +268,7 @@ pub(crate) struct Connection {
     dead: AtomicBool,
     approval_gate: parking_lot::Mutex<()>,
     seal: watch::Sender<Option<Instant>>,
+    watchdog_drain: OnceLock<Instant>,
     #[cfg(test)]
     shutdown_cutoff_without_bridge: parking_lot::Mutex<Option<Instant>>,
     sessions: AtomicU32,
@@ -474,6 +475,7 @@ impl Connection {
             dead: AtomicBool::new(false),
             approval_gate: parking_lot::Mutex::new(()),
             seal: watch::channel(None).0,
+            watchdog_drain: OnceLock::new(),
             shutdown_cutoff_without_bridge: parking_lot::Mutex::default(),
             sessions: AtomicU32::new(0),
             epoch: AtomicU64::new(0),
@@ -551,6 +553,7 @@ impl Connection {
             dead: AtomicBool::new(false),
             approval_gate: parking_lot::Mutex::new(()),
             seal: watch::channel(None).0,
+            watchdog_drain: OnceLock::new(),
             #[cfg(test)]
             shutdown_cutoff_without_bridge: parking_lot::Mutex::default(),
             sessions: AtomicU32::new(0),
@@ -775,6 +778,18 @@ impl Connection {
     pub(crate) fn control_deadline(&self, deadline: Instant) -> Instant {
         self.shutdown_cutoff()
             .map_or(deadline, |cutoff| deadline.min(cutoff))
+    }
+
+    pub(crate) fn limit_watchdog_drain(&self, deadline: Instant) {
+        if self.sessions.load(Ordering::Acquire) == 1 {
+            let _ = self.watchdog_drain.set(deadline);
+        }
+    }
+
+    pub(crate) fn drain_deadline(&self, deadline: Instant) -> Instant {
+        self.watchdog_drain.get().map_or(deadline, |&limit| {
+            self.control_deadline(deadline.min(limit))
+        })
     }
 
     pub(crate) fn controls_open(&self) -> bool {
@@ -1010,8 +1025,7 @@ impl Task {
             outgoing,
             sdk,
         ));
-        let result =
-            finish_sdk_connection(drain, self.conn.shutdown_started(), self.drain_timeout).await;
+        let result = finish_sdk_connection(drain, &self.conn, self.drain_timeout).await;
         drop(unreplyable);
 
         result
@@ -1101,16 +1115,19 @@ impl Task {
 
 async fn finish_sdk_connection(
     sdk: impl Future<Output = Result<(), agent_client_protocol::Error>>,
-    seal: impl Future<Output = Instant>,
+    conn: &Connection,
     timeout: Duration,
 ) -> Result<(), agent_client_protocol::Error> {
     tokio::pin!(sdk);
     tokio::select! {
         biased;
         result = &mut sdk => result,
-        started = seal => tokio::time::timeout_at(started + timeout, &mut sdk)
-            .await
-            .map_err(|_| agent_client_protocol::Error::new(-32000, "ACP shutdown drain timed out"))?,
+        started = conn.shutdown_started() => {
+            let deadline = conn.drain_deadline(started + timeout);
+            tokio::time::timeout_at(deadline, &mut sdk)
+                .await
+                .map_err(|_| agent_client_protocol::Error::new(-32000, "ACP shutdown drain timed out"))?
+        }
     }
 }
 
@@ -2614,7 +2631,7 @@ pub(crate) mod tests {
             Duration::from_secs(2),
             finish_sdk_connection(
                 Box::pin(wire::drive(peer, claims, None, fatal, writer, sdk)),
-                connection.shutdown_started(),
+                &connection,
                 Duration::from_millis(30),
             ),
         )
@@ -2637,7 +2654,7 @@ pub(crate) mod tests {
         };
         tokio::time::advance(budget).await;
         assert!(
-            finish_sdk_connection(sdk, connection.shutdown_started(), budget)
+            finish_sdk_connection(sdk, &connection, budget)
                 .await
                 .is_err()
         );
