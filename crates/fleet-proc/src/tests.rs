@@ -497,6 +497,7 @@ async fn kill_all_now_kills_every_group_synchronously_and_refuses_new_spawns() {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SpawnPause {
     BeforeStart,
+    Admitted,
     Registration,
     OrphanRecord,
 }
@@ -518,6 +519,28 @@ impl SpawnAdmission {
 #[tokio::test]
 async fn graceful_stop_closes_admission_before_start() {
     assert_stop_closes_admission(false).await;
+}
+
+#[tokio::test]
+async fn graceful_stop_bounds_admission_and_reaps_late_child() {
+    let supervisor = Supervisor::new();
+    let (resume, spawn) = pause_spawn(&supervisor, SpawnPause::Admitted).await;
+    let stopping = supervisor.clone();
+    let shutdown = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(stopping.shutdown_all(quick_ladder()))
+    });
+    let result = tokio::time::timeout(Duration::from_secs(1), shutdown).await;
+    resume.send(()).expect("resume admitted launch");
+    let child = spawn.await.expect("launch task").expect("late child");
+    let report = result
+        .expect("shutdown blocked on admission")
+        .expect("stop task");
+    assert_eq!((report.total, report.failed), (0, 0));
+    let exit = tokio::time::timeout(Duration::from_secs(5), child.reap_notification())
+        .await
+        .expect("late child not reaped");
+    assert_eq!(exit, Some(ExitKind::Signal(9)));
+    assert_eq!(supervisor.live_count(), 0);
 }
 
 #[tokio::test]
@@ -561,7 +584,7 @@ pub(crate) async fn pause_spawn(
         resume: suspended,
     });
     let spawning = supervisor.clone();
-    let spawn = tokio::task::spawn_blocking(move || spawning.spawn(SpawnSpec::new("test-start")));
+    let spawn = tokio::task::spawn_blocking(move || spawning.spawn(SpawnSpec::new("/bin/cat")));
     tokio::time::timeout(Duration::from_secs(5), reached_admission)
         .await
         .unwrap()

@@ -67,23 +67,19 @@ struct Cleanup {
     before_remove: Mutex<Option<tests::Gate>>,
 }
 
-impl Cleanup {
-    fn defer(
-        self: &Arc<Self>,
-        agent: CompactString,
-        helper: Arc<Helper>,
-        finish: impl Future<Output = bool> + Send + 'static,
-    ) {
-        self.agents.lock().insert(agent.clone());
-        let cleanup = self.clone();
-        tokio::spawn(async move {
-            let _helper = helper;
-            if finish.await {
-                cleanup.agents.lock().remove(&agent);
-            } else {
-                tracing::warn!(%agent, "ACP catalog reap unconfirmed; discovery disabled for agent");
-            }
-        });
+struct Quarantine {
+    cleanup: Arc<Cleanup>,
+    agent: CompactString,
+    unreaped: bool,
+}
+
+impl Drop for Quarantine {
+    fn drop(&mut self) {
+        if self.unreaped {
+            tracing::warn!(agent = %self.agent, "ACP catalog reap unconfirmed; discovery disabled for agent");
+        } else {
+            self.cleanup.agents.lock().remove(&self.agent);
+        }
     }
 }
 
@@ -272,14 +268,6 @@ struct Helper {
     _lifetime: TaskTrackerToken,
 }
 
-async fn confirm_reap(child: Child, hold: oneshot::Sender<()>) -> bool {
-    let reaped = child.reap_notification();
-    drop(child);
-    let confirmed = reaped.await.is_some();
-    drop(hold);
-    confirmed
-}
-
 async fn probe(
     agent: Arc<AcpAgentConfig>,
     spawn: impl FnOnce(SpawnSpec) -> Option<Child> + Send + 'static,
@@ -289,9 +277,14 @@ async fn probe(
 ) -> Option<Vec<SelectTemplate>> {
     let deadline = Instant::now() + Duration::from_secs(3);
     let cancel = stop.clone();
-    let id = agent.id.clone();
-    #[cfg(all(test, unix))]
-    let hooks = cleanup.clone();
+    if !cleanup.agents.lock().insert(agent.id.clone()) {
+        return None;
+    }
+    let reservation = Quarantine {
+        cleanup,
+        agent: agent.id.clone(),
+        unreaped: false,
+    };
     let handle = tokio::runtime::Handle::current();
     let (ready, mut setup) = oneshot::channel();
     let lease = helper.clone();
@@ -301,8 +294,9 @@ async fn probe(
         let home = Scratch::create(
             agent.catalog_home.as_deref()?,
             #[cfg(all(test, unix))]
-            &hooks,
+            &reservation.cleanup,
         )?;
+        let mut quarantine = reservation;
         let spec = SpawnSpec::new(agent.catalog_command.as_ref()?)
             .args(&agent.catalog_args)
             .arg("--fleet-catalog-v1")
@@ -313,15 +307,18 @@ async fn probe(
             .stderr(StdioMode::Null)
             .label("acp-catalog");
         #[cfg(all(test, unix))]
-        if let Some(gate) = hooks.before_spawn.lock().take() {
+        if let Some(gate) = quarantine.cleanup.before_spawn.lock().take() {
             gate.pause();
         }
         if ready.is_closed() || cancel.is_cancelled() || Instant::now() >= deadline {
             return None;
         }
-        let (hold, released) = oneshot::channel();
-        ready.send((spawn(spec)?, hold)).ok()?;
-        let _ = released.blocking_recv();
+        let child = spawn(spec)?;
+        quarantine.unreaped = true;
+        let reaped = child.reap_notification();
+        let _ = ready.send(child);
+        quarantine.unreaped = futures::executor::block_on(reaped).is_none();
+        drop(quarantine);
         drop(home);
         Some(())
     };
@@ -332,26 +329,21 @@ async fn probe(
         result = timeout_at(deadline, &mut setup) => result.ok(),
     };
     let Some(started) = started else {
-        cleanup.defer(id, helper, async move {
-            let Ok((child, hold)) = setup.await else {
-                return true;
-            };
-            let _ = child.shutdown(LADDER).await;
-            confirm_reap(child, hold).await
+        tokio::spawn(async move {
+            let _helper = helper;
+            if let Ok(child) = setup.await {
+                let _ = child.shutdown(LADDER).await;
+            }
         });
         return None;
     };
-    let (mut child, hold) = started.ok()?;
+    let mut child = started.ok()?;
     let reply = tokio::select! {
         () = stop.cancelled() => None,
         result = timeout_at(deadline, read(&mut child)) => result.ok().flatten(),
     }
     .filter(|_| !stop.is_cancelled() && Instant::now() < deadline);
-    if child.shutdown(LADDER).await.is_err() {
-        cleanup.defer(id, helper, confirm_reap(child, hold));
-        return None;
-    }
-    drop(hold);
+    child.shutdown(LADDER).await.ok()?;
     reply
 }
 
@@ -680,20 +672,45 @@ mod tests {
         );
     }
 
+    fn paused_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("catalog runtime")
+    }
+
+    #[test]
+    fn deferred_setup_outlives_runtime() {
+        let (_home, agent, catalog) = fixture();
+        let (started, release) = Gate::arm(&catalog.cleanup.before_spawn);
+        paused_runtime().block_on(async {
+            catalog.warm(&agent, Arc::default());
+            until(|| !started.is_empty(), "setup not reached").await;
+            advance(Duration::from_millis(3_001)).await;
+            until(|| catalog.tasks.is_empty(), "setup not deferred").await;
+        });
+        paused_runtime().block_on(async {
+            advance(Duration::from_secs(120)).await;
+            catalog.warm(&agent, Arc::default());
+            assert_eq!(catalog.tasks.len(), 0, "retried during stalled setup");
+            release.send(()).expect("resume expired setup");
+            until(|| catalog.task_count() == 0, "helper did not drain").await;
+            assert_eq!(catalog.supervisor.spawned_total(), 0);
+            catalog.warm(&agent, Arc::default());
+            assert_eq!(catalog.tasks.len(), 1, "no-spawn stranded quarantine");
+            until(|| catalog.task_count() == 0, "retry did not finish").await;
+            assert_eq!(catalog.supervisor.spawned_total(), 1);
+        });
+    }
+
     #[test]
     fn delayed_reap() {
-        let runtime = || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .start_paused(true)
-                .build()
-                .unwrap()
-        };
-        let reaper = runtime();
+        let reaper = paused_runtime();
         let (home, agent, catalog) = fixture();
         let supervisor = catalog.supervisor.clone();
         let handle = reaper.handle().clone();
-        let workers = runtime();
+        let workers = paused_runtime();
         workers.block_on(async {
             let (ready, started) = oneshot::channel();
             catalog.warm_with(&agent, Arc::default(), move |spec| {
@@ -716,7 +733,11 @@ mod tests {
                 1,
                 "home removed before reap"
             );
-            advance(Duration::from_secs(60)).await;
+        });
+        drop(workers);
+        let workers = paused_runtime();
+        workers.block_on(async {
+            advance(Duration::from_secs(120)).await;
             catalog.warm(&agent, Arc::default());
             assert_eq!(catalog.tasks.len(), 0, "restarted before confirmed reap");
         });
@@ -731,14 +752,9 @@ mod tests {
                 "late cleanup missed",
             )
             .await;
-            until(
-                || {
-                    catalog.warm(&agent, Arc::default());
-                    !catalog.tasks.is_empty()
-                },
-                "retry blocked after reap",
-            )
-            .await;
+            until(|| catalog.task_count() == 0, "late helper retained").await;
+            catalog.warm(&agent, Arc::default());
+            assert_eq!(catalog.tasks.len(), 1, "retry blocked after reap");
             until(|| catalog.task_count() == 0, "retry did not finish").await;
             assert_eq!(catalog.supervisor.spawned_total(), 2);
         });

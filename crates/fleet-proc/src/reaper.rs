@@ -447,8 +447,9 @@ fn register_pipes(mut child: RawChild) -> io::Result<(RawChild, Pipes)> {
     match pipes {
         Ok(pipes) => Ok((child, pipes)),
         Err(error) => {
-            // Our own unreaped child, through its own handle.
-            let _ = child.kill();
+            if Gate::new(child.id()).kill_and_close() {
+                let _ = child.kill();
+            }
             let _ = child.wait();
             Err(error)
         }
