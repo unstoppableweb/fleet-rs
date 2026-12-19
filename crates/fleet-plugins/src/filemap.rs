@@ -107,7 +107,7 @@ impl Default for ReadDirOptions {
 pub fn read_dir(root: &Path, options: &ReadDirOptions) -> Result<FileMap, FileMapError> {
     let mut files = FileMap::new();
     let mut total: u64 = 0;
-    walk(root, "", options, &mut files, &mut total, None)?;
+    walk_root(root, options, &mut files, &mut total, None)?;
     Ok(files)
 }
 
@@ -116,9 +116,8 @@ pub fn read_catalog_dir(root: &Path) -> Result<(FileMap, Option<ExtensionError>)
     let mut files = FileMap::new();
     let mut total = 0;
     let mut problem = None;
-    walk(
+    walk_root(
         root,
-        "",
         &ReadDirOptions::default(),
         &mut files,
         &mut total,
@@ -135,6 +134,30 @@ fn io_err(op: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> FileM
     move |source| FileMapError::Io { op, path, source }
 }
 
+fn map_extension_error(component: bool, error: &FileMapError) -> ExtensionError {
+    match error {
+        FileMapError::FileTooLarge { .. } if component => ExtensionError::ComponentTooLarge,
+        FileMapError::FileTooLarge { .. } => ExtensionError::ManifestTooLarge,
+        FileMapError::PluginTooLarge { .. } | FileMapError::TooManyFiles { .. } => {
+            ExtensionError::MemberOverBudget
+        }
+        FileMapError::NotRegular(_) | FileMapError::Path(_) => ExtensionError::UnsafePath,
+        _ => ExtensionError::UnreadableMember,
+    }
+}
+
+#[cfg(not(windows))]
+fn walk_root(
+    root: &Path,
+    options: &ReadDirOptions,
+    files: &mut FileMap,
+    total: &mut u64,
+    extension_problem: Option<&mut Option<ExtensionError>>,
+) -> Result<(), FileMapError> {
+    walk(root, "", options, files, total, extension_problem)
+}
+
+#[cfg(not(windows))]
 fn walk(
     dir: &Path,
     prefix: &str,
@@ -193,6 +216,7 @@ fn walk(
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn read_extension_entry(
     entry: &fs::DirEntry,
     path: &Path,
@@ -215,17 +239,11 @@ fn read_extension_entry(
     if !component {
         limits.max_file_bytes = limits.max_file_bytes.min(MAX_MANIFEST as u64);
     }
-    read_file(entry, path, name, &limits, files, total).map_err(|error| match error {
-        FileMapError::FileTooLarge { .. } if component => ExtensionError::ComponentTooLarge,
-        FileMapError::FileTooLarge { .. } => ExtensionError::ManifestTooLarge,
-        FileMapError::PluginTooLarge { .. } | FileMapError::TooManyFiles { .. } => {
-            ExtensionError::MemberOverBudget
-        }
-        FileMapError::NotRegular(_) | FileMapError::Path(_) => ExtensionError::UnsafePath,
-        _ => ExtensionError::UnreadableMember,
-    })
+    read_file(entry, path, name, &limits, files, total)
+        .map_err(|error| map_extension_error(component, &error))
 }
 
+#[cfg(not(windows))]
 fn read_file(
     entry: &fs::DirEntry,
     path: &Path,
@@ -309,7 +327,245 @@ fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, FileMapError> {
     Ok(bytes)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn is_reparse_err(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        && err
+            .get_ref()
+            .is_some_and(|src| src.to_string() == "reparse point")
+}
+
+#[cfg(windows)]
+fn map_win_open(path: &Path, err: std::io::Error) -> FileMapError {
+    if is_reparse_err(&err) || err.kind() == std::io::ErrorKind::IsADirectory {
+        FileMapError::NotRegular(path.to_path_buf())
+    } else {
+        io_err("open", path)(err)
+    }
+}
+
+#[cfg(windows)]
+fn walk_root(
+    root: &Path,
+    options: &ReadDirOptions,
+    files: &mut FileMap,
+    total: &mut u64,
+    extension_problem: Option<&mut Option<ExtensionError>>,
+) -> Result<(), FileMapError> {
+    let abs = std::path::absolute(root).map_err(io_err("open", root))?;
+    let dir_handle = fleet_core::win_fs::open_dir_walk_no_follow(&abs).map_err(|err| {
+        if is_reparse_err(&err) {
+            FileMapError::NotRegular(root.to_path_buf())
+        } else {
+            io_err("read directory", root)(err)
+        }
+    })?;
+    walk_windows(
+        &dir_handle,
+        root,
+        "",
+        options,
+        files,
+        total,
+        extension_problem,
+    )
+}
+
+#[cfg(windows)]
+fn walk_windows(
+    dir_h: &fs::File,
+    dir: &Path,
+    prefix: &str,
+    opts: &ReadDirOptions,
+    files: &mut FileMap,
+    total: &mut u64,
+    mut extension_problem: Option<&mut Option<ExtensionError>>,
+) -> Result<(), FileMapError> {
+    use fleet_core::win_fs as w;
+
+    let final_dir = w::handle_final_path(dir_h).map_err(io_err("read directory", dir))?;
+    let mut entries = fs::read_dir(&final_dir)
+        .map_err(io_err("read directory", dir))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(io_err("read directory", dir))?;
+    extension_problem = extension_problem.filter(|_| {
+        entries.iter().any(|entry| {
+            entry.file_name() == MANIFEST && !entry.file_type().is_ok_and(|kind| kind.is_dir())
+        })
+    });
+    entries.sort_by_key(|entry| {
+        let name = entry.file_name();
+        let deferred = extension_problem.is_some() && name.to_str().is_some_and(is_extension_file);
+        (deferred, name)
+    });
+    for entry in entries {
+        let os_name = entry.file_name();
+        let path = dir.join(&os_name);
+        let Ok(name) = os_name.clone().into_string() else {
+            return Err(FileMapError::NonUtf8Name(path));
+        };
+        if opts.exclude_names.contains(&name) {
+            continue;
+        }
+        if let Some(problem) = extension_problem.as_deref_mut()
+            && is_extension_file(&name)
+        {
+            if problem.is_none() {
+                *problem = read_win_extension_entry(
+                    dir_h,
+                    &os_name,
+                    &path,
+                    name,
+                    &opts.limits,
+                    files,
+                    total,
+                )
+                .err();
+            }
+            continue;
+        }
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let dir_hint = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        let acc = if dir_hint {
+            w::DIR_READ_ACCESS
+        } else {
+            w::FILE_GENERIC_READ
+        };
+        let child = w::open_child_no_follow(
+            dir_h,
+            &os_name,
+            acc,
+            w::SHARE_ALL,
+            w::ChildDisposition::OpenExisting,
+            w::ChildKind::Any,
+        )
+        .map_err(|err| map_win_open(&path, err))?;
+        let id = w::file_identity(&child).map_err(io_err("stat", &path))?;
+        if id.is_reparse_point() || (id.attributes & 0x0040) != 0 {
+            return Err(FileMapError::NotRegular(path));
+        }
+        if id.is_dir() {
+            let dir_child = if dir_hint {
+                child
+            } else {
+                w::reopen_dir_handle_no_follow(&child, w::DIR_READ_ACCESS, w::SHARE_ALL)
+                    .map_err(|err| map_win_open(&path, err))?
+            };
+            walk_windows(&dir_child, &path, &rel, opts, files, total, None)?;
+        } else {
+            read_win_handle(&child, id.size, &path, rel, &opts.limits, files, total)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_win_extension_entry(
+    dir_h: &fs::File,
+    os_name: &std::ffi::OsStr,
+    path: &Path,
+    name: String,
+    limits: &FileMapLimits,
+    files: &mut FileMap,
+    total: &mut u64,
+) -> Result<(), ExtensionError> {
+    use fleet_core::win_fs as w;
+
+    if !matches!(name.as_str(), MANIFEST | COMPONENT) {
+        return Err(ExtensionError::UnsafePath);
+    }
+    let component = name == COMPONENT;
+    let child = w::open_child_no_follow(
+        dir_h,
+        os_name,
+        w::FILE_GENERIC_READ,
+        w::SHARE_ALL,
+        w::ChildDisposition::OpenExisting,
+        w::ChildKind::Any,
+    )
+    .map_err(|err| map_extension_error(component, &map_win_open(path, err)))?;
+    let id = w::file_identity(&child).map_err(|_| ExtensionError::UnreadableMember)?;
+    if id.is_reparse_point() || id.is_dir() || (id.attributes & 0x0040) != 0 {
+        return Err(ExtensionError::UnsafePath);
+    }
+    let mut limits = *limits;
+    if !component {
+        limits.max_file_bytes = limits.max_file_bytes.min(MAX_MANIFEST as u64);
+    }
+    read_win_handle(&child, id.size, path, name, &limits, files, total)
+        .map_err(|error| map_extension_error(component, &error))
+}
+
+#[cfg(windows)]
+fn read_win_handle(
+    child: &fs::File,
+    size: u64,
+    path: &Path,
+    rel: String,
+    limits: &FileMapLimits,
+    files: &mut FileMap,
+    total: &mut u64,
+) -> Result<(), FileMapError> {
+    use std::io::Read as _;
+
+    let check_size = |sz: u64| {
+        if sz > limits.max_file_bytes {
+            Err(FileMapError::FileTooLarge {
+                path: rel.clone(),
+                size: sz,
+                limit: limits.max_file_bytes,
+            })
+        } else if total.saturating_add(sz) > limits.max_total_bytes {
+            Err(FileMapError::PluginTooLarge {
+                size: total.saturating_add(sz),
+                limit: limits.max_total_bytes,
+            })
+        } else {
+            Ok(())
+        }
+    };
+    check_size(size)?;
+    if files.len() >= limits.max_files {
+        return Err(FileMapError::TooManyFiles {
+            count: files.len() + 1,
+            limit: limits.max_files,
+        });
+    }
+    let cap = limits
+        .max_file_bytes
+        .min(limits.max_total_bytes.saturating_sub(*total));
+    let mut bytes = Vec::new();
+    child
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(io_err("read", path))?;
+    let read = bytes.len() as u64;
+    check_size(read)?;
+    files.insert(RelPath::new(rel)?, Bytes::from(bytes));
+    *total = total.saturating_add(read);
+    Ok(())
+}
+
+#[cfg(all(windows, test))]
+fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, FileMapError> {
+    use fleet_core::win_fs as w;
+    use std::io::Read as _;
+
+    let abs = std::path::absolute(path).map_err(io_err("open", path))?;
+    let file = w::open_file_walk_no_follow(&abs, w::FILE_GENERIC_READ, w::SHARE_ALL)
+        .map_err(|err| map_win_open(path, err))?;
+    let mut bytes = Vec::new();
+    file.take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(io_err("read", path))?;
+    Ok(bytes)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn read_capped(path: &Path, _cap: u64) -> Result<Vec<u8>, FileMapError> {
     Err(io_err("open", path)(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -549,5 +805,49 @@ mod tests {
             read_capped(&fifo, 64),
             Err(FileMapError::NotRegular(_))
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ntfs_junction_is_rejected_by_read_dir() {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        let make_junction = |junc: &Path, target: &Path| {
+            let junc_str = fleet_core::file_uri::strip_verbatim(&junc.to_string_lossy());
+            let target_str = fleet_core::file_uri::strip_verbatim(&target.to_string_lossy());
+            let status = Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J", &junc_str, &target_str])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed: {status}");
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("outside.md"), "outside").unwrap();
+        let junc = root.path().join("linked");
+        make_junction(&junc, outside.path());
+
+        let err = read_dir(root.path(), &ReadDirOptions::default()).unwrap_err();
+        assert!(matches!(err, FileMapError::NotRegular(_)), "{err:?}");
+        let err2 = read_dir(&junc, &ReadDirOptions::default()).unwrap_err();
+        assert!(matches!(err2, FileMapError::NotRegular(_)), "{err2:?}");
+        let err3 = read_capped(&junc.join("outside.md"), 64).unwrap_err();
+        assert!(matches!(err3, FileMapError::NotRegular(_)), "{err3:?}");
+        fs::remove_dir(&junc).unwrap();
+
+        let catalog = tempfile::tempdir().unwrap();
+        write(catalog.path(), "a.md", "A");
+        let ext_junc = catalog.path().join(MANIFEST);
+        make_junction(&ext_junc, outside.path());
+        let (files, problem) = read_catalog_dir(catalog.path()).unwrap();
+        assert_eq!(files.text("a.md"), Some("A"));
+        assert!(matches!(problem, Some(ExtensionError::UnsafePath)));
+        fs::remove_dir(&ext_junc).unwrap();
     }
 }
