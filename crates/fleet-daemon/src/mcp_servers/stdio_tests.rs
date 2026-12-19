@@ -8,7 +8,7 @@ mod one_shot {
     use tokio::time::{Instant, sleep};
 
     const SERVER: &str = r"
-import fcntl, json, os, sys, time
+import fcntl, json, os, signal, sys, time
 case = sys.argv[1]
 marker = os.environ['MARKER']
 assert 'PATH' not in os.environ
@@ -31,11 +31,14 @@ assert init['params']['clientInfo']['name'] and init['params']['capabilities'] =
 version = init['params']['protocolVersion']
 if case == 'bad-init': version = marker
 info = dict(protocolVersion=version, capabilities={'tools':{}}, serverInfo=dict(name='local', version='1'))
+if case == 'missing': del info['serverInfo']
 print(json.dumps(dict(jsonrpc='2.0', id=init['id'], result=info)), flush=True)
 assert 'id' not in receive('notifications/initialized')
 call = receive('tools/call')
 assert case == 'outgoing' or call['params'] == dict(name='read', arguments=dict(count=3))
 reply = dict(jsonrpc='2.0', id=call['id'], result=dict(content=[]))
+if case == 'content': reply['result']['content'] = marker
+if case == 'reap': signal.signal(signal.SIGTERM, lambda *_: open('ready', 'w').close())
 if case == 'exit': sys.exit()
 if case == 'wrong': reply['id'] = init['id']
 if case == 'invalid': reply['jsonrpc'] = marker
@@ -55,10 +58,8 @@ time.sleep(30)
         let mut arguments = serde_json::Map::new();
         arguments.insert("count".into(), json!(3));
         if case == "outgoing" {
-            arguments.insert(
-                "text".into(),
-                Value::String("a".repeat(MAX_MANAGED_MCP_LINE)),
-            );
+            let text = "a".repeat(MAX_MANAGED_MCP_LINE);
+            arguments.insert("text".into(), Value::String(text));
         }
         let call = StdioCall {
             transport: McpTransport::Stdio {
@@ -120,7 +121,8 @@ time.sleep(30)
     #[tokio::test]
     async fn rejects_bad_replies_and_large_frames_without_disclosing_values() {
         for case in [
-            "bad-init", "wrong", "invalid", "garbage", "both", "error", "exit", "huge", "outgoing",
+            "missing", "content", "bad-init", "wrong", "invalid", "garbage", "both", "error",
+            "exit", "huge", "outgoing",
         ] {
             assert_eq!(
                 run(case, None).await.unwrap_err().code,
@@ -131,7 +133,9 @@ time.sleep(30)
     }
 
     #[tokio::test]
-    async fn stop_priority_and_reap_at_both_request_boundaries() {
+    async fn stop_priority_during_requests_and_cleanup() {
+        let error = run("reap", Some("shutdown")).await.unwrap_err();
+        assert_eq!(error.message, "daemon is shutting down");
         for case in ["initialize", "tools/call"] {
             for stop in [
                 "shutdown",
@@ -145,14 +149,12 @@ time.sleep(30)
                     assert_eq!(error.code, ErrorCode::Timeout);
                 } else {
                     assert_eq!(error.code, ErrorCode::Unavailable);
-                    assert_eq!(
-                        error.message,
-                        if stop.contains("shutdown") {
-                            "daemon is shutting down"
-                        } else {
-                            "managed MCP call cancelled"
-                        }
-                    );
+                    let expected = if stop.contains("shutdown") {
+                        "daemon is shutting down"
+                    } else {
+                        "managed MCP call cancelled"
+                    };
+                    assert_eq!(error.message, expected);
                 }
             }
         }

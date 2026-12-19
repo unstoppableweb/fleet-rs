@@ -79,12 +79,11 @@ pub(crate) async fn call_stdio(
             }
         } => result,
     };
-    let result = check().and(result);
     child
         .shutdown(ShutdownLadder::default())
         .await
         .map_err(|_| call_failed())?;
-    result
+    check().and(result)
 }
 
 fn call_failed() -> ServiceError {
@@ -121,13 +120,26 @@ async fn exchange(
         }}),
     )
     .await?;
-    if init["protocolVersion"] != VERSION {
+    if init["protocolVersion"] != VERSION
+        || !init["capabilities"]["tools"].is_object()
+        || !init["serverInfo"]["name"].is_string()
+        || !init["serverInfo"]["version"].is_string()
+    {
         return Err(call_failed());
     }
     request(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await?;
     let mut call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool}});
     call["params"]["arguments"] = Value::Object(arguments);
-    request(call).await
+    let result = request(call).await?;
+    if !result["content"].is_array()
+        || result.get("isError").is_some_and(|flag| !flag.is_boolean())
+        || result
+            .get("structuredContent")
+            .is_some_and(|data| !data.is_object())
+    {
+        return Err(call_failed());
+    }
+    Ok(result)
 }
 
 fn launch(transport: McpTransport, cwd: &Path, excluded: &[String]) -> Option<SpawnSpec> {
