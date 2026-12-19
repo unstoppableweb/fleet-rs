@@ -11746,8 +11746,14 @@ controller code over the stub relay.
   A request that expires before the decision prints `That request expired.`.
   Status shows `link open until <time>` while the window is open.
   Text status never shows a pairing code.
+  `fleet remote messaging [show]` shows the messaging settings for the current Canopy origin.
+  `fleet remote messaging master on|off` changes the master switch without changing channel settings.
+  `fleet remote messaging channel <slack|telegram|discord>` sets one or more options for one channel:
+  `--enabled on|off`, `--worktree ID` or `--clear-worktree`, and `--model MODEL` or `--clear-model`.
+  Omitted fields keep their values. A command cannot set and clear the same field.
   Every remote command accepts `--json`.
-  Status and changes return the full `RemoteControl` object.
+  `fleet remote status` and Remote Control changes return the full `RemoteControl` object.
+  All `fleet remote messaging` commands return the full `RemoteMessaging` object.
   Devices returns an array.
   Pair first returns `{link, expires_at}` as one JSON line.
   It then returns one JSON line per decision: `{request, approved, result: ok | expired}`.
@@ -11756,7 +11762,7 @@ controller code over the stub relay.
   Failures return exit code 1. With `--json`, stdout carries `{error: <message>}`.
   A daemon refusal also carries its `code`.
   An unknown device returns `Remote device not found` with `code: not_found`.
-  Enable, disable, pair, remove and disconnect are person-only commands.
+  Enable, disable, pair, remove, disconnect and messaging are person-only commands.
   Agents may run only status and devices.
   The CLI preserves the daemon's refusal text.
   `fleet watch` opts into catalog changes (§4) unless `--session` narrows it to
