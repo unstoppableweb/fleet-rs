@@ -14,7 +14,7 @@ use fleet_core::{ProjectId, SessionId, Slug, Timestamp};
 use fleet_protocol::{EventBody, Manifest};
 use gpui::{px, size};
 
-use crate::bridge::{Action, ConnState, DaemonSummary, Update};
+use crate::bridge::{Action, Command, ConnState, DaemonSummary, Update};
 use crate::headless::{HeadlessApp, SHOT_SIZE, expect};
 use crate::model::{ExpandDefaults, Model};
 use crate::model::{NodeKey, StateKind};
@@ -868,6 +868,15 @@ fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<
                 app.click_at(1286., 254.);
                 assert!(app.has_overlay(), "Start did not wait for the catalog");
             }
+            app.push(&mut vec![Update::HarnessesFailed]);
+            app.settle();
+            app.with_state(|state, _| state.commands.clear());
+            app.click_at(1286., 254.);
+            assert!(app.has_overlay(), "Start accepted a stale catalog");
+            app.click_at(1300., 298.);
+            let retried = app.with_state(|state, _| state.commands == [Command::ListHarnesses]);
+            assert!(retried, "Retry did not request the harness list");
+            assert!(app.has_overlay(), "Retry closed the picker");
             app.push(&mut vec![catalog(endpoint, [&quick, &deep])?]);
             app.settle();
         }

@@ -629,10 +629,9 @@ pub(super) async fn harnesses(client: Client) -> Option<Update> {
                     .with_handoff(can_handoff),
             )))
         }
-        // The pickers keep what they have; this is not the user's action.
         Err(error) => {
             tracing::debug!(%error, "listing harnesses failed");
-            None
+            Some(Update::HarnessesFailed)
         }
     }
 }

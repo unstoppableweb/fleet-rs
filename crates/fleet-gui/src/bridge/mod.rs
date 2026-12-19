@@ -249,6 +249,7 @@ pub enum Update {
     },
     /// The harnesses the daemon can run, with their models and efforts.
     Harnesses(Box<crate::model::HarnessCatalog>),
+    HarnessesFailed,
     /// Claude's setting sources as the daemon last said them
     /// ([`Command::LoadSettingSources`]): `Ok(None)` from a daemon that
     /// cannot store a choice.
@@ -1438,6 +1439,7 @@ impl Bridge {
             let (mpsc::error::TrySendError::Full(command)
             | mpsc::error::TrySendError::Closed(command)) = error;
             match command {
+                Command::ListHarnesses => self.mailbox.push(Update::HarnessesFailed),
                 Command::UpdateSessionEndpoint { session, .. } => {
                     self.mailbox.push(Update::SessionEndpointSettled {
                         session,

@@ -393,6 +393,7 @@ fn dispatch(command: Command, client: Option<&Client>, mailbox: &Arc<Mailbox>, r
                     result: Err("Not connected to fleetd; try again once it reconnects.".to_owned()),
                 },
             ),
+            Command::ListHarnesses => mailbox.push(Update::HarnessesFailed),
             Command::ListEndpoints => mailbox.push(Update::Endpoints {
                 result: Err("Not connected to fleetd; try again once it reconnects.".to_owned()),
                 details: false,

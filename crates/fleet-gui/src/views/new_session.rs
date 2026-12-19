@@ -20,13 +20,14 @@ use gpui::{
 };
 
 use crate::actions::OVERLAY_CONTEXT;
-use crate::bridge::{Action, NewSession, NewSessionRoute};
+use crate::bridge::{Action, ConnState, NewSession, NewSessionRoute};
 use crate::model::{HarnessCatalog, HarnessEntry, effort_label, family_label, is_antigravity};
 use crate::state::{AppState, NewSessionDefaults};
 use crate::ui::text_input::Cancel;
 use crate::ui::{
     Button, ButtonSize, ButtonVariant, Choice, Dropdown, DropdownEvent, DropdownOption, IconName,
-    InlineNote, MenuItem, MenuSurface, NoteTone, TAB_BAR_HEIGHT, menu_divider, menu_label, space,
+    InlineNote, MenuItem, MenuSurface, NoteTone, Notice, NoticeIntent, TAB_BAR_HEIGHT,
+    menu_divider, menu_label, space,
 };
 
 /// Width of the new-session picker.
@@ -631,11 +632,15 @@ impl Render for NewSessionMenu {
                 Some(label) => div().px(px(space::INLINE)).child(label),
                 None => chips(permission_chips.collect()),
             });
+        let state = self.state.read(cx);
+        let retry = state.harnesses_failed && matches!(state.conn, ConnState::Connected(_));
         let start = div()
             .flex_none()
             .w_full()
             .flex()
-            .justify_end()
+            .flex_col()
+            .items_end()
+            .gap(px(space::INLINE))
             .p(px(space::INLINE))
             .child(
                 Button::new("start-session", "Start session")
@@ -644,7 +649,19 @@ impl Render for NewSessionMenu {
                     .disabled(!startable)
                     .tooltip(disabled)
                     .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
-            );
+            )
+            .when(retry, |footer| {
+                footer.child(
+                    Notice::new(NoticeIntent::Destructive, "Could not load harnesses").trailing(
+                        Button::new("retry-harnesses", "Retry")
+                            .size(ButtonSize::Compact)
+                            .variant(ButtonVariant::Secondary)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, AppState::refresh_harnesses);
+                            })),
+                    ),
+                )
+            });
         let closed = (!closed.is_empty()).then(|| {
             div()
                 .flex()
