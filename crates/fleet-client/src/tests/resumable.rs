@@ -1269,3 +1269,47 @@ async fn wait_for_daemon_reuses_client_across_child_exit_and_stops_on_drop() {
         srv.abort();
     }
 }
+
+#[tokio::test]
+async fn connect_reconnects_once_on_confirmed_token_rotation() {
+    use fleet_protocol::{Challenge, ClientMessage::Hello, Codec, Nonce, ServerCodec};
+    use futures::{SinkExt as _, StreamExt as _};
+    #[cfg(windows)]
+    let daemon = Arc::new(FakeDaemon::start_private());
+    #[cfg(not(windows))]
+    let daemon = Arc::new(FakeDaemon::start());
+    let (pid, nt, sd) = (std::process::id(), b"rotated-token", Arc::clone(&daemon));
+    let srv = tokio::spawn(async move {
+        let cd = ServerCodec::pre_auth(Codec::MessagePack);
+        let mut io = tokio_util::codec::Framed::new(sd.accept_stream().await, cd);
+        let Ok(Ok(Hello(h))) = io.next().await.unwrap() else {
+            unreachable!()
+        };
+        io.codec_mut().set_codec(h.codec);
+        std::fs::write(&sd.paths.token, "rotated-token\n").unwrap();
+        let (cn, nonce, inst) = (h.client_nonce.unwrap(), Nonce::random(), Nonce::random());
+        let sp = fleet_protocol::server_token_proof(nt, &cn, &nonce, pid, &inst);
+        let msg = fleet_protocol::ServerMessage::Challenge(Challenge {
+            nonce,
+            server_protocol: ProtocolRange::CURRENT,
+            daemon_pid: Some(pid),
+            instance_id: Some(inst),
+            server_proof: Some(sp),
+            session_server_proof: None,
+            remote_server_proof: None,
+        });
+        io.send(msg).await.unwrap();
+        assert!(io.next().await.is_none());
+        drop(io);
+        let sc = Script {
+            token: nt.to_vec(),
+            #[cfg(windows)]
+            daemon_pid: Some(pid),
+            ..Script::default()
+        };
+        Fake::accept(sd.accept_stream().await, &sc).await.unwrap()
+    });
+    let r = tokio::time::timeout(Duration::from_secs(3), daemon.connector().connect()).await;
+    assert!(r.unwrap().is_ok());
+    srv.await.unwrap();
+}

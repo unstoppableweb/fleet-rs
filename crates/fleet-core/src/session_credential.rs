@@ -130,6 +130,53 @@ pub fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
     }
 }
 
+/// Cancellable Windows directory-comparison step callback.
+#[cfg(windows)]
+pub type SameDirStep<'a, T> = &'a dyn Fn(&std::path::Path) -> T;
+/// Cancellable Windows directory comparison; returns `None` once `stop()` is true.
+#[cfg(windows)]
+pub fn same_dir_checked_with(
+    a: &std::path::Path,
+    b: &std::path::Path,
+    stop: &dyn Fn() -> bool,
+    meta: SameDirStep<'_, std::io::Result<()>>,
+    id_fn: Option<SameDirStep<'_, Option<Option<crate::win_fs::StableFileId>>>>,
+    canon: Option<SameDirStep<'_, std::io::Result<std::path::PathBuf>>>,
+) -> Option<bool> {
+    use crate::win_fs::{file_identity as fi, open_dir_walk_no_follow as od, path_eq_ci};
+    use std::io::ErrorKind::NotFound as NF;
+    let cn = |p: &std::path::Path| canon.map_or_else(|| std::fs::canonicalize(p), |f| f(p));
+    let id = |p: &std::path::Path| {
+        if let Some(f) = id_fn {
+            return f(p);
+        }
+        let c = (!stop()).then(|| std::fs::canonicalize(p).ok())?;
+        match c.and_then(|c| (!stop()).then(|| od(&c).ok())) {
+            Some(Some(f)) if !stop() => Some(fi(&f).and_then(|i| i.stable_id()).ok()),
+            _ if stop() => None,
+            _ => Some(None),
+        }
+    };
+    let abs = || {
+        let aa = (!stop()).then(|| std::path::absolute(a))?;
+        let ab = (!stop()).then(|| std::path::absolute(b))?;
+        (!stop()).then(|| matches!((aa, ab), (Ok(x), Ok(y)) if path_eq_ci(&x, &y)))
+    };
+    let fb = || match ((!stop()).then(|| cn(a))?, (!stop()).then(|| cn(b))?) {
+        (Ok(x), Ok(y)) => Some(x == y),
+        _ => abs(),
+    };
+    match ((!stop()).then(|| meta(a))?, (!stop()).then(|| meta(b))?) {
+        (Ok(()), Ok(())) => match ((!stop()).then(|| id(a))??, (!stop()).then(|| id(b))??) {
+            (Some(x), Some(y)) => Some(x == y),
+            _ => fb(),
+        },
+        (Err(x), Err(y)) if x.kind() == NF && y.kind() == NF => abs(),
+        (Ok(()), Err(e)) | (Err(e), Ok(())) if e.kind() == NF => Some(false),
+        _ => fb(),
+    }
+}
+
 /// Secret length in bytes.
 pub const SESSION_SECRET_LEN: usize = 32;
 

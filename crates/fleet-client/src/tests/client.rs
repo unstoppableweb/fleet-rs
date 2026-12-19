@@ -3233,4 +3233,20 @@ fn windows_issuer_lookup_timeout_does_not_stall_runtime_drop_and_stops_on_cancel
     let worker_out = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(worker_out, None);
     assert!(!step2_called.load(Ordering::Acquire));
+    // Cancel after `same_dir` starts id/fallback steps stops all subsequent filesystem calls.
+    let (flag, ids) = (AtomicBool::new(false), AtomicUsize::new(0));
+    let id = |_: &std::path::Path| {
+        ids.fetch_add(1, Ordering::AcqRel);
+        flag.store(true, Ordering::Release);
+        Some(None)
+    };
+    let ca = |_: &std::path::Path| {
+        step2_called.store(true, Ordering::Release);
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    };
+    let (p, stop) = (std::path::Path::new, || flag.load(Ordering::Acquire));
+    let f = fleet_core::session_credential::same_dir_checked_with;
+    let out = f(p("a"), p("b"), &stop, &|_| Ok(()), Some(&id), Some(&ca));
+    assert!(out.is_none() && ids.load(Ordering::Acquire) == 1);
+    assert!(!step2_called.load(Ordering::Acquire));
 }

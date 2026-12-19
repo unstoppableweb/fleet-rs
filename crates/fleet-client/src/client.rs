@@ -87,6 +87,27 @@ impl Connector {
         self.connect_detailed(&mut AuthBudget::new(0)).await
     }
 
+    pub(crate) async fn connect_detailed(&self, budget: &mut AuthBudget) -> Result<Client> {
+        let dl = tokio::time::Instant::now() + self.inner.options.handshake_timeout;
+        self.connect_until_detailed(dl, budget).await
+    }
+
+    pub(crate) async fn connect_until_detailed(
+        &self,
+        deadline: tokio::time::Instant,
+        budget: &mut AuthBudget,
+    ) -> Result<Client> {
+        match self.connect_once_detailed(deadline, budget).await {
+            Err(_) if budget.token_rotated && (budget.max == 0 || budget.retries < budget.max) => {
+                budget.retries += u8::from(budget.retries < budget.max);
+                let out = self.connect_once_detailed(deadline, budget).await;
+                budget.token_rotated = false;
+                out
+            }
+            other => other,
+        }
+    }
+
     #[cfg_attr(
         not(any(unix, windows)),
         expect(
@@ -95,15 +116,23 @@ impl Connector {
             reason = "matches the Unix async signature while non-Unix transport is unimplemented"
         )
     )]
-    pub(crate) async fn connect_detailed(&self, budget: &mut AuthBudget) -> Result<Client> {
+    async fn connect_once_detailed(
+        &self,
+        #[cfg(any(unix, windows))] deadline: tokio::time::Instant,
+        #[cfg(not(any(unix, windows)))] _deadline: tokio::time::Instant,
+        budget: &mut AuthBudget,
+    ) -> Result<Client> {
         (budget.rejected, budget.token_rotated) = (false, false);
         #[cfg(windows)]
         {
-            let deadline = tokio::time::Instant::now() + self.inner.options.handshake_timeout;
-            self.connect_until_detailed(deadline, budget).await
+            self.connect_once_until(deadline, budget).await
         }
         #[cfg(not(windows))]
         {
+            #[cfg(unix)]
+            if tokio::time::Instant::now() >= deadline {
+                return Err(handshake_timeout(Duration::ZERO));
+            }
             let paths = &self.inner.paths;
             let Some(discovery) = paths.read_discovery()? else {
                 return Err(ClientError::NotRunning(paths.socket.clone()));
@@ -111,7 +140,9 @@ impl Connector {
             let token = self.resolve_token(paths.read_token())?;
             #[cfg(unix)]
             {
-                let stream = match UnixStream::connect(&discovery.socket).await {
+                let conn =
+                    tokio::time::timeout_at(deadline, UnixStream::connect(&discovery.socket)).await;
+                let stream = match conn.map_err(|_| handshake_timeout(Duration::ZERO))? {
                     Ok(stream) => stream,
                     Err(e) if is_absent(&e) => {
                         return Err(ClientError::NotRunning(discovery.socket));
@@ -128,7 +159,7 @@ impl Connector {
                     token.as_deref(),
                     &self.inner.options,
                     Some(self.clone()),
-                    None,
+                    Some(deadline),
                     budget,
                 )
                 .await
@@ -174,7 +205,7 @@ impl Connector {
     }
 
     #[cfg(windows)]
-    pub(crate) async fn connect_until_detailed(
+    async fn connect_once_until(
         &self,
         deadline: tokio::time::Instant,
         budget: &mut AuthBudget,
@@ -1663,14 +1694,7 @@ pub(crate) fn check_same_dir_cancellable(
     meta: impl Fn(&std::path::Path) -> io::Result<()>,
 ) -> Option<bool> {
     let stop = || cancel.load(Ordering::Acquire);
-    let (a, b) = (
-        (!stop()).then(|| meta(issuer))?,
-        (!stop()).then(|| meta(home))?,
-    );
-    (!stop()).then(|| match (a, b) {
-        (Ok(()), Err(e)) | (Err(e), Ok(())) if e.kind() == io::ErrorKind::NotFound => false,
-        _ => fleet_core::session_credential::same_dir(issuer, home),
-    })
+    fleet_core::session_credential::same_dir_checked_with(issuer, home, &stop, &meta, None, None)
 }
 
 /// Whether `home` is the data root of a daemon above this process (any home
