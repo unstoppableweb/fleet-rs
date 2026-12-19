@@ -190,7 +190,10 @@ fn boot<V: gpui::Render + 'static>(
     mailbox.push(Update::Model(Box::new(model)));
     mailbox.push(Update::Conn(ConnState::Connected(demo_daemon_summary())));
     // What a connected daemon lists: the pickers' models and efforts.
-    mailbox.push(Update::Harnesses(Box::new(demo_harnesses())));
+    mailbox.push(Update::Harnesses(
+        crate::bridge::next_harness_read(),
+        Box::new(demo_harnesses()),
+    ));
     Ok(Booted {
         cx,
         window,

@@ -1373,23 +1373,33 @@ impl Kernel {
             futures::future::join_all(self.drivers.iter().map(|driver| async move {
                 let agents = futures::future::join_all(driver.agents().into_iter().map(
                     |agent| async move {
-                        let routed_catalogs = if let Some(ids) = driver.catalog_routes(&agent.id) {
-                            let harness = fleet_core::model::HarnessRef {
-                                kind: driver.kind(),
-                                agent: Some(agent.id.as_str().into()),
-                            };
-                            let default_endpoint = self
-                                .deps
-                                .endpoints
-                                .default_for(&harness)
-                                .await
-                                .ok()
-                                .flatten();
+                        let harness = HarnessRef {
+                            kind: driver.kind(),
+                            agent: Some(agent.id.as_str().into()),
+                        };
+                        let required = driver.required_account_proxy(Some(&agent.id));
+                        let default_endpoint = self
+                            .deps
+                            .endpoints
+                            .default_for_create(&harness, required)
+                            .await
+                            .ok()
+                            .flatten();
+                        let guarded = driver.confirms_settings(Some(&agent.id));
+                        let selects = |endpoint| {
+                            if guarded {
+                                Vec::new()
+                            } else {
+                                driver.select_options_for_route(Some(&agent.id), endpoint)
+                            }
+                        };
+                        let ids = driver.catalog_routes(&agent.id);
+                        let routed_catalogs = if ids.is_some() || default_endpoint.is_some() {
+                            let ids = ids.unwrap_or_default();
                             let mut routes = Vec::with_capacity(ids.len());
                             for endpoint in ids {
                                 routes.push(RoutedCatalog {
-                                    select_options: driver
-                                        .select_options_for_route(Some(&agent.id), Some(endpoint)),
+                                    select_options: selects(Some(endpoint)),
                                     endpoint,
                                     models: driver
                                         .models_for_route(Some(&agent.id), Some(endpoint))
@@ -1410,7 +1420,7 @@ impl Kernel {
                         let mut capabilities = driver.capabilities(Some(&agent.id));
                         capabilities.reasoning_effort |= agent.antigravity_preset.is_some();
                         HarnessAgentInfo {
-                            select_options: driver.select_options_for_route(Some(&agent.id), None),
+                            select_options: selects(None),
                             capabilities,
                             models: driver.models(Some(&agent.id)).await,
                             effort_levels: effort_levels(driver.effort_levels(Some(&agent.id))),
