@@ -841,6 +841,59 @@ fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<
     let catalog = |route, values, daemon: &DaemonSummary| {
         reply(next_harness_read(), route, values, &current, daemon)
     };
+    let pending = serde_json::from_value(serde_json::json!([{
+        "kind": "acp", "capabilities": {}, "agents": [{
+            "id": "ri", "display_name": "Ri",
+            "capabilities": {"model_select": true, "permission_modes": ["full_access"]},
+            "routed_catalogs": {"shared_models": true, "default_endpoint": endpoint}
+        }]
+    }]))?;
+    let pending = crate::model::HarnessCatalog::from_list(pending, true)
+        .with_routed_select(daemon.select_source(), &current);
+    app.push(&mut vec![Update::Harnesses(
+        next_harness_read(),
+        Box::new(pending),
+    )]);
+    app.settle();
+    app.open_overlay(OverlayRequest::NewSession(worktree));
+    let stale = catalog(endpoint, [&alternate, &quick], &daemon)?;
+    let revision = app.with_state(|state, _| {
+        state.commands.clear();
+        state.harnesses_rev
+    });
+    app.push(&mut vec![Update::Event(EventBody::CatalogChanged(
+        fleet_protocol::Catalog::Harnesses,
+    ))]);
+    app.settle();
+    app.with_state(|state, _| assert_eq!(state.commands, [Command::ListHarnesses(0)]));
+    app.push(&mut vec![stale]);
+    app.settle();
+    assert_eq!(
+        app.with_state(|state, _| state.harnesses_rev),
+        revision,
+        "pre-invalidation reply reached the cold picker"
+    );
+    app.push(&mut vec![catalog(endpoint, [&quick, &deep], &daemon)?]);
+    app.settle();
+    app.click_at(1200., 176.);
+    app.press("down down enter")?;
+    app.click_at(1286., 306.);
+    let sent = app.with_state(|state, _| std::mem::take(&mut state.sent));
+    let [Action::CreateSession(choice)] = sent.as_slice() else {
+        panic!("cold picker did not create exactly one session");
+    };
+    let request = choice
+        .clone()
+        .send_to(daemon.select_source(), &current, CreateSession::from)
+        .context("cold picker lost the connection")?;
+    assert_eq!(request.endpoint, Some(endpoint));
+    let choice = request
+        .select
+        .context("cold dropdown did not send its choice")?;
+    assert_eq!(
+        (choice.id.as_str(), choice.value.as_str()),
+        ("review", "deep")
+    );
     app.push(&mut vec![catalog(endpoint, [&quick, &deep], &daemon)?]);
     app.settle();
     app.open_overlay(OverlayRequest::NewSession(worktree));

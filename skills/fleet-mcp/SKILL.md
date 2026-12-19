@@ -223,7 +223,8 @@ Read-only (safe to call freely):
   For one extra ACP option, pass `select: {id, value}` to `fleet_session_create`.
   MCP does not take select together with an initial prompt.
   Use the exact option ID and value ID from the selected route, not the names.
-  If the list is empty, create a session on that route without `select` first.
+  For custom agents with `catalog_command`, the first read can start discovery.
+  Call `fleet_harnesses` again before creating a session without `select` to learn the route's choices.
   Agents with a model guard do not accept this choice.
   Fleet checks the value before the first prompt. After resume, Fleet cannot promise the value.
   To change or clear the choice, create a new session.

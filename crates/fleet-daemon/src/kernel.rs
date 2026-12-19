@@ -1416,21 +1416,28 @@ impl Kernel {
                             .await
                             .ok()
                             .flatten();
-                        let guarded = driver.confirms_settings(Some(&agent.id));
+                        if !driver.confirms_settings(Some(&agent.id)) {
+                            driver.warm_select_catalog(&agent.id);
+                        }
                         let selects = |endpoint| {
-                            if guarded {
-                                Vec::new()
-                            } else {
-                                driver.select_options_for_route(Some(&agent.id), endpoint)
-                            }
+                            self.deps.endpoints.select_options(
+                                driver.as_ref(),
+                                Some(&agent.id),
+                                endpoint,
+                            )
                         };
                         let ids = driver.catalog_routes(&agent.id);
                         let routed_catalogs = if ids.is_some() || default_endpoint.is_some() {
                             let ids = ids.unwrap_or_default();
+                            let cold = default_endpoint.filter(|id| !ids.contains(id));
                             let mut routes = Vec::with_capacity(ids.len());
-                            for endpoint in ids {
+                            for endpoint in ids.into_iter().chain(cold) {
+                                let select_options = selects(Some(endpoint));
+                                if cold == Some(endpoint) && select_options.is_empty() {
+                                    continue;
+                                }
                                 routes.push(RoutedCatalog {
-                                    select_options: selects(Some(endpoint)),
+                                    select_options,
                                     endpoint,
                                     models: driver
                                         .models_for_route(Some(&agent.id), Some(endpoint))

@@ -20,11 +20,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
-use fleet_core::Timestamp;
+use fleet_core::capabilities::SelectValueInfo;
 use fleet_core::endpoint::{
     EndpointApi, EndpointAuth, EndpointCompat, EndpointProfile, EndpointVia, SecretRef,
 };
 use fleet_core::model::HarnessKind;
+use fleet_core::{EndpointId, Timestamp};
 use fleet_gateway::{ProbeError, probe_get};
 use fleet_protocol::Catalog;
 use fleet_protocol::routing::{
@@ -600,6 +601,36 @@ impl EndpointService {
                 }
             })
             .collect()
+    }
+
+    pub(super) fn proxy_select_values(
+        &self,
+        endpoint: EndpointId,
+        required: Option<EndpointApi>,
+    ) -> Option<Vec<SelectValueInfo>> {
+        let state = self.proxy.lock();
+        let connection = state
+            .config
+            .iter()
+            .chain(&state.stored)
+            .find(|connection| {
+                connection.profiles.iter().any(|(profile, _)| {
+                    profile.id == endpoint && required.is_none_or(|api| profile.api == api)
+                })
+            })?;
+        Some(
+            state
+                .cached(connection)
+                .into_iter()
+                .flat_map(|cache| &cache.models)
+                .filter(|model| !model.id.trim().is_empty())
+                .take(32)
+                .map(|model| SelectValueInfo {
+                    id: model.id.to_string(),
+                    name: model.id.to_string(),
+                })
+                .collect(),
+        )
     }
 
     /// The models of the last ok check of the native harness's default
