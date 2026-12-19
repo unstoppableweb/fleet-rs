@@ -5762,7 +5762,14 @@ pool per session:
 |---|---|---|
 | Claude | the per-session `claude` process env, set after `SessionSpec.env`; inherited by Bash tool shells and stdio MCP servers | exact |
 | Codex | the thread's `config` override `shell_environment_policy.set.FLEET_SESSION_CREDENTIAL` on `thread/start`, resume and fork (redacted in logs) | exact for shells, if Codex honours the override (the fake app-server proves only that it is sent); MCP servers run per pool process → agent, session unknown |
-| ACP | none (pooled, and ACP has no per-session env) | agent, session unknown |
+| ACP | Dedicated adapter only | Exact for inheriting shells |
+
+ACP has no per-session environment channel. Only when the effective
+session limit per process is one and the open has a credential does
+Fleet reserve a dedicated adapter. It sets `FLEET_SESSION_ID` and
+`FLEET_SESSION_CREDENTIAL` at launch and retires the adapter on
+release. Higher limits and opens without credentials use the shared
+pool without either per-session assignment.
 
 The daemon's part of `SessionSpec.env` sets `FLEET_SESSION_HOME` (its data
 root) and removes any inherited `FLEET_SESSION_CREDENTIAL`. Both are the same

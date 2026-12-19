@@ -2,9 +2,9 @@
 //!
 //! Connections are keyed by everything that makes two sessions unable to
 //! share a process: agent id, version, command line, the permission mode the
-//! session opens in, and the *final* environment (inherited daemon variables,
+//! session opens in, and the shared launch environment (daemon env,
 //! static agent env, endpoint routing and per-session edits; hashed because it
-//! can hold credentials).
+//! can hold credentials). Dedicated slots never reuse a process.
 //!
 //! The mode is in the key because the daemon holds an agent process to the
 //! lowest autonomy of every session it has served (ARCHITECTURE section 4,
@@ -35,6 +35,7 @@ use std::time::Duration;
 use compact_str::CompactString;
 use fleet_core::SessionId;
 use fleet_core::model::PermissionMode;
+use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SessionCredential};
 use fleet_harness::endpoint::GatewayEnvBinding;
 use fleet_harness::spi::{OpenCheck, check_admission};
 use fleet_harness::{EventSink, HarnessError, ModelChoiceFence};
@@ -63,6 +64,7 @@ pub(crate) struct PoolKey {
     command: PathBuf,
     args: Vec<String>,
     env_sig: [u8; 32],
+    dedicated: bool,
     pub(crate) routed: bool,
     /// The plugin folder the sessions send, for an agent that reads plugins
     /// from a workspace folder (`agy`): its processes serve one folder only.
@@ -108,6 +110,7 @@ impl PoolKey {
             command: agent.command.clone(),
             args: agent.args.clone(),
             env_sig: hasher.finalize().into(),
+            dedicated: false,
             routed: false,
             plugins: None,
         }
@@ -495,7 +498,9 @@ impl Drop for Slot {
                 && !self.conn.is_draining()
                 && let Some(bucket) = state.bucket_mut(&self.conn.key)
             {
-                if bucket.retained_idle.len() >= MAX_POOLED_CHILDREN_PER_KEY {
+                if self.conn.key.dedicated
+                    || bucket.retained_idle.len() >= MAX_POOLED_CHILDREN_PER_KEY
+                {
                     self.conn.retire();
                 } else {
                     bucket.retained_idle.insert(self.conn.id);
@@ -580,7 +585,7 @@ impl Pool {
         placement: Placement<'_>,
         build_check: Option<&OpenCheck>,
     ) -> Result<Slot, HarnessError> {
-        self.acquire_with_open_id(placement, build_check, None)
+        self.acquire_with_open_id(placement, build_check, None, None)
             .await
     }
 
@@ -589,12 +594,13 @@ impl Pool {
         placement: Placement<'_>,
         build_check: Option<&OpenCheck>,
         open_id: Option<SessionId>,
+        credential: Option<&SessionCredential>,
     ) -> Result<Slot, HarnessError> {
         let Placement {
             agent,
             routed,
             mode,
-            env,
+            mut env,
             inherited,
             plugins,
             native,
@@ -605,6 +611,19 @@ impl Pool {
         let mut key = PoolKey::new(agent, mode, &env, &inherited).with_plugins(plugins);
         key.routed = routed;
         let max = agent.effective_sessions_per_process();
+        if max == 1
+            && let Some(credential) = credential
+        {
+            key.dedicated = true;
+            env.push((
+                "FLEET_SESSION_ID".into(),
+                Some(credential.session().to_string()),
+            ));
+            env.push((
+                SESSION_CREDENTIAL_ENV.into(),
+                Some(credential.to_env_value()),
+            ));
+        }
         let deadline = deadline.min(Instant::now() + inner.config.stall_timeout);
         let settings_deadline = deadline.min(Instant::now() + CONFIRM_BUDGET);
         loop {
@@ -683,11 +702,13 @@ impl Pool {
                 } else {
                     let bucket = state.bucket_mut(&key);
                     let list = if let Some(bucket) = bucket {
-                        if let Some(conn) = bucket.conns.iter().find(|conn| {
-                            conn.removal_generation == removal_generation
-                                && conn.router.eligible(native.is_none())
-                                && conn.try_reserve(max, native)
-                        }) {
+                        if !key.dedicated
+                            && let Some(conn) = bucket.conns.iter().find(|conn| {
+                                conn.removal_generation == removal_generation
+                                    && conn.router.eligible(native.is_none())
+                                    && conn.try_reserve(max, native)
+                            })
+                        {
                             bucket.retained_idle.remove(&conn.id);
                             return Ok(Slot::placed(inner, Arc::clone(conn), native));
                         }
@@ -986,6 +1007,7 @@ mod tests {
                 test_placement(&agent, None),
                 None,
                 Some(SessionId::new()),
+                None,
             ))
             .await;
             assert_eq!(result.is_ok(), ok);
