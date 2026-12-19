@@ -3,6 +3,8 @@
 use std::fmt;
 use std::future::Future;
 use std::io::{self, Result as IoRes};
+#[cfg(windows)]
+use std::os::windows::io::{AsHandle as _, AsRawHandle as _, OwnedHandle};
 use std::pin::Pin;
 use std::sync::{
     Arc,
@@ -190,13 +192,14 @@ impl Connector {
         let token = self.resolve_token(paths.read_token_until(deadline).await)?;
         let (stream, server_pid, server_handle) =
             connect_named_pipe(&discovery.socket, deadline, Some(discovery.pid)).await?;
+        let pipe = stream.as_handle().try_clone_to_owned().ok();
         Client::start_detailed(
             stream,
             token.as_deref(),
             &self.inner.options,
             Some(self.clone()),
             Some(deadline),
-            Some((server_pid, server_handle)),
+            Some((server_pid, server_handle, pipe)),
             budget,
         )
         .await
@@ -465,7 +468,7 @@ impl Client {
             connector,
             deadline,
             #[cfg(windows)]
-            server,
+            server.map(|(p, h)| (p, h, None)),
             &mut AuthBudget::new(0),
         )
         .await
@@ -477,7 +480,7 @@ impl Client {
         options: &ConnectOptions,
         connector: Option<Connector>,
         deadline: Option<tokio::time::Instant>,
-        #[cfg(windows)] server: Option<(u32, std::os::windows::io::OwnedHandle)>,
+        #[cfg(windows)] server: Option<(u32, OwnedHandle, Option<OwnedHandle>)>,
         budget: &mut AuthBudget,
     ) -> Result<Self>
     where
@@ -501,7 +504,7 @@ impl Client {
                 .map_err(|_| handshake_timeout(limit))??
         };
         #[cfg(windows)]
-        if let Some((expected_pid, _)) = &server
+        if let Some((expected_pid, _, _)) = &server
             && welcome.daemon.pid != *expected_pid
         {
             return Err(ClientError::ServerIdentity(format!(
@@ -520,6 +523,11 @@ impl Client {
 
         let (out, queue) = mpsc::channel(options.outbound_queue.max(1));
         let shared = Shared::new(options.codec, out.downgrade());
+        #[cfg(windows)]
+        let server_process = server.map(|(_, h, p)| {
+            *shared.pipe.lock() = p;
+            h
+        });
         tokio::spawn(read_loop(frames, Arc::clone(&shared)));
         tokio::spawn(write_loop(
             write_half,
@@ -547,10 +555,36 @@ impl Client {
                 subscription_queue: options.subscription_queue.max(1),
                 connector,
                 #[cfg(windows)]
-                server_process: server.map(|(_, handle)| handle),
+                server_process,
             }),
             timeout: options.request_timeout,
         })
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn wait_if_pipe_closed(&self, deadline: tokio::time::Instant) -> bool {
+        type V = *mut std::ffi::c_void;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn PeekNamedPipe(h: V, b: V, n: u32, r: *mut u32, a: *mut u32, l: *mut u32) -> i32;
+        }
+        let peek = || {
+            let guard = self.core.shared.pipe.lock();
+            let (raw, np, mut avail) = (guard.as_ref()?.as_raw_handle(), std::ptr::null_mut(), 0);
+            // SAFETY: `guard` holds the duplicated `OwnedHandle` open for the call.
+            let ok = unsafe { PeekNamedPipe(raw, np, 0, np.cast(), &raw mut avail, np.cast()) };
+            let err = io::Error::last_os_error().raw_os_error();
+            let dead = ok == 0 && matches!(err, Some(109 | 233));
+            Some((dead, u32::from(ok != 0) * avail))
+        };
+        if let Some((dead, avail)) = self.is_connected().then(peek).flatten()
+            && (dead || avail > 0)
+        {
+            let lim = deadline.min(tokio::time::Instant::now() + Duration::from_millis(50));
+            let _ = tokio::time::timeout_at(if dead { deadline } else { lim }, self.closed()).await;
+            return dead || matches!(peek(), Some((true, _))) || !self.is_connected();
+        }
+        !self.is_connected()
     }
 
     #[cfg(windows)]

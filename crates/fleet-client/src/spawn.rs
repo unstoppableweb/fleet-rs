@@ -907,8 +907,7 @@ pub(crate) async fn wait_for_daemon(
                     Ok(SpawnedPidCheck::Accept) if !budget.spent() => {}
                     Ok(SpawnedPidCheck::Accept) => return Err(disc(Some(&client))),
                     Err(e @ ClientError::ServerIdentity(_)) => {
-                        tokio::task::yield_now().await;
-                        if client.is_connected() {
+                        if !client.wait_if_pipe_closed(deadline).await {
                             return Err(e);
                         } else if budget.spent() {
                             return Err(disc(Some(&client)));

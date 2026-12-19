@@ -902,15 +902,22 @@ async fn resumable_unauthorized_is_fatal() {
         drop(first);
         let hk = Arc::new(crate::spawn::WaitHook::default());
         let nxt = crate::spawn::WAIT_HOOK.scope(Arc::clone(&hk), sub.next());
-        let (item, ()) = tokio::join!(timeout(t2, nxt), async {
+        let run = async {
+            let r = nxt.await;
+            hk.0[3].notify_one();
+            r
+        };
+        let pub_d = async {
             if has_spawn {
-                hk.0[0].notified().await;
+                tokio::select! { () = hk.0[0].notified() => {}, () = hk.0[3].notified() => panic!("no wait") }
                 let tmp = dm.paths.discovery.with_extension("tmp");
                 std::fs::write(&tmp, &disc).unwrap();
                 std::fs::rename(&tmp, &dm.paths.discovery).unwrap();
             }
-        });
-        assert!(item.unwrap().is_none());
+        };
+        let j = futures::future::join(run, pub_d);
+        let (item, ()) = timeout(t2, j).await.unwrap();
+        assert!(item.is_none());
         let se = matches!(
             sub.error(),
             Some(ClientError::SessionCredentialOnlyRejected(Unauthorized))
@@ -930,6 +937,18 @@ async fn wait_for_daemon_reuses_client_across_child_exit_and_stops_on_drop() {
     use std::process::{Command, Stdio};
     use tokio::{sync::oneshot::channel, time::timeout};
     let t2 = Duration::from_secs(2);
+    let dm0 = FakeDaemon::start_private();
+    let (cn0, dl0) = (dm0.connector(), tokio::time::Instant::now() + t2);
+    let (c0, mut f0) = tokio::join!(cn0.connect(), dm0.accept());
+    let c0 = c0.unwrap();
+    assert!(!c0.wait_if_pipe_closed(dl0).await && c0.is_connected());
+    c0.close();
+    timeout(t2, f0.closed()).await.unwrap();
+    let (c1, f1) = tokio::join!(cn0.connect(), dm0.accept());
+    let c1 = c1.unwrap();
+    f1.io.into_inner().disconnect().unwrap();
+    assert!(c1.is_connected() && c1.wait_if_pipe_closed(dl0).await && !c1.is_connected());
+    drop(c0);
     let bad = Script {
         token: b"other".to_vec(),
         ..Script::default()
