@@ -903,7 +903,7 @@ fn legacy_id(id: &str) -> Option<String> {
 /// The namespaces a daemon before sealing kept as plaintext JSON: the only
 /// ones a plaintext record is sealed in place in. Anywhere else (`mcp-value/`,
 /// `canopy/`, later families) plaintext is an unknown format, refused.
-fn plaintext_before_sealing(id: &str) -> bool {
+pub(super) fn plaintext_before_sealing(id: &str) -> bool {
     id.starts_with("mcp-oauth/") || id.starts_with("mcp-oauth-registration/")
 }
 
@@ -952,14 +952,15 @@ pub(super) fn decode_sealed_payload(body: &str, max_plaintext: usize) -> Option<
 
 /// Validates a non-header vault record's structure without the OS keychain.
 #[cfg(windows)]
-pub(super) fn parse_record_structure(text: &str, max_plaintext: usize) -> bool {
+pub(super) fn parse_record_structure(text: &str, max_plaintext: usize, allow_json: bool) -> bool {
     if let Some(body) = text
         .strip_prefix(SEALED_PREFIX)
         .or_else(|| text.strip_prefix(SEALED_V1_PREFIX))
     {
         return decode_sealed_payload(body, max_plaintext).is_some();
     }
-    text.starts_with('{')
+    allow_json
+        && text.starts_with('{')
         && text.len() <= max_plaintext
         && serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v.is_object())
 }

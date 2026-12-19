@@ -1389,6 +1389,7 @@ impl StagedIoError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VaultSizeClass {
     Standard,
+    StandardJson,
     OAuth,
 }
 
@@ -1633,6 +1634,7 @@ impl StagedPrivateFile {
                     })?;
                     let tag = match class {
                         VaultSizeClass::Standard => "s",
+                        VaultSizeClass::StandardJson => "j",
                         VaultSizeClass::OAuth => "o",
                     };
                     format!(
@@ -2458,6 +2460,9 @@ fn parse_aside_leaf(
     if let Some(rest) = low.strip_prefix("s-").filter(|r| valid_leaf(r)) {
         return Some((rest.to_owned(), VaultSizeClass::Standard));
     }
+    if let Some(rest) = low.strip_prefix("j-").filter(|r| valid_leaf(r)) {
+        return Some((rest.to_owned(), VaultSizeClass::StandardJson));
+    }
     if let Some(rest) = low.strip_prefix("o-").filter(|r| valid_leaf(r)) {
         return Some((rest.to_owned(), VaultSizeClass::OAuth));
     }
@@ -2499,7 +2504,7 @@ fn collect_move_asides_in(
         groups
             .entry(leaf)
             .and_modify(|(c, v)| {
-                if class != VaultSizeClass::OAuth {
+                if class != *c {
                     *c = VaultSizeClass::Standard;
                 }
                 v.push(name.clone());
@@ -2657,7 +2662,52 @@ pub(crate) fn reconcile_asides_before_put_in(
     Ok(())
 }
 
-/// Recovers `<prefix>[s-|o-]<leaf>-<32-hex>` backups and finishes `<del_prefix><leaf>` deletes.
+fn marker_leaf(
+    name: &OsStr,
+    attrs: u32,
+    del_prefix: &str,
+    valid_leaf: &impl Fn(&str) -> bool,
+) -> io::Result<Option<String>> {
+    let (dpb, bad) = (
+        del_prefix.as_bytes(),
+        FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT,
+    );
+    if !name
+        .as_encoded_bytes()
+        .get(..dpb.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(dpb))
+    {
+        return Ok(None);
+    }
+    if (attrs & bad) != 0 {
+        return Err(denied("non-file delete marker"));
+    }
+    name.to_str()
+        .filter(|s| s.is_ascii())
+        .and_then(|s| s.get(del_prefix.len()..))
+        .map(str::to_ascii_lowercase)
+        .filter(|k| valid_leaf(k))
+        .map(Some)
+        .ok_or_else(|| denied("invalid delete marker leaf"))
+}
+
+/// Lists parsed delete-marker leaves inside `dir`, failing closed on invalid markers.
+pub(crate) fn delete_marker_leaves_in(
+    dir: &File,
+    del_prefix: &str,
+    valid_leaf: impl Fn(&str) -> bool,
+) -> io::Result<Vec<String>> {
+    verify_private_handle(dir, true, true)?;
+    let mut leaves = Vec::new();
+    for (name, attrs) in enumerate_dir_children(dir)? {
+        if let Some(key) = marker_leaf(&name, attrs, del_prefix, &valid_leaf)? {
+            leaves.push(key);
+        }
+    }
+    Ok(leaves)
+}
+
+/// Recovers `<prefix>[s-|j-|o-]<leaf>-<32-hex>` backups and finishes `<del_prefix><leaf>` deletes.
 pub(crate) fn recover_move_aside_in(
     dir: &File,
     prefix: &str,
@@ -2669,29 +2719,11 @@ pub(crate) fn recover_move_aside_in(
     let r_acc = FILE_GENERIC_READ | READ_CONTROL;
     let (oe, cf) = (ChildDisposition::OpenExisting, ChildKind::File);
     let mut asides = collect_move_asides_in(dir, prefix, &valid_leaf)?;
-    let (dpb, bad, mut markers) = (
-        del_prefix.as_bytes(),
-        FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT,
-        Vec::new(),
-    );
+    let mut markers = Vec::new();
     for (name, attrs) in enumerate_dir_children(dir)? {
-        let b = name.as_encoded_bytes();
-        if !b
-            .get(..dpb.len())
-            .is_some_and(|p| p.eq_ignore_ascii_case(dpb))
-        {
+        let Some(key) = marker_leaf(&name, attrs, del_prefix, &valid_leaf)? else {
             continue;
-        }
-        if (attrs & bad) != 0 {
-            return Err(denied("non-file delete marker"));
-        }
-        let key = name
-            .to_str()
-            .filter(|s| s.is_ascii())
-            .and_then(|s| s.get(del_prefix.len()..))
-            .map(str::to_ascii_lowercase)
-            .filter(|k| valid_leaf(k))
-            .ok_or_else(|| denied("invalid delete marker leaf"))?;
+        };
         let m = open_child_no_follow(dir, &name, DELETE | m_acc, SHARE_NO_DELETE, oe, cf)?;
         verify_delete_marker_handle(&m)?;
         markers.push((key, m));
