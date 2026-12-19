@@ -2,12 +2,15 @@
 
 use std::ffi::OsStr;
 use std::io::Read as _;
-use std::mem::{MaybeUninit, size_of};
+use std::mem::{ManuallyDrop, MaybeUninit, size_of};
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 #[cfg(test)]
 use std::time::Duration;
-use std::{io, ptr};
+use std::{io, ops::Deref, pin::Pin, ptr};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use fleet_core::win_fs::{
     ChildDisposition, ChildKind, FILE_GENERIC_READ, READ_CONTROL, SHARE_ALL, open_child_no_follow,
@@ -111,19 +114,62 @@ pub(crate) fn read_pipe_name_in_dir(dir: &std::fs::File) -> io::Result<Option<Pa
 pub(super) fn is_access_denied(err: &io::Error) -> bool {
     err.raw_os_error() == i32::try_from(ERROR_ACCESS_DENIED).ok()
 }
+/// Accepted Windows named-pipe handle tracked against its listener's live handle count.
+#[derive(Debug)]
+pub(crate) struct WinPipeStream(ManuallyDrop<NamedPipeServer>, Arc<Mutex<usize>>);
+impl Deref for WinPipeStream {
+    type Target = NamedPipeServer;
+    fn deref(&self) -> &NamedPipeServer {
+        &self.0
+    }
+}
+impl Drop for WinPipeStream {
+    fn drop(&mut self) {
+        let mut count = self.1.lock().unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: `self.0` is dropped once here and not accessed again.
+        unsafe { ManuallyDrop::drop(&mut self.0) };
+        *count = count.saturating_sub(1);
+    }
+}
+type IoPoll<T> = Poll<io::Result<T>>;
+impl AsyncRead for WinPipeStream {
+    fn poll_read(self: Pin<&mut Self>, c: &mut Context<'_>, b: &mut ReadBuf<'_>) -> IoPoll<()> {
+        Pin::new(&mut *self.get_mut().0).poll_read(c, b)
+    }
+}
+impl AsyncWrite for WinPipeStream {
+    fn poll_write(self: Pin<&mut Self>, c: &mut Context<'_>, b: &[u8]) -> IoPoll<usize> {
+        Pin::new(&mut *self.get_mut().0).poll_write(c, b)
+    }
+    fn poll_flush(self: Pin<&mut Self>, c: &mut Context<'_>) -> IoPoll<()> {
+        Pin::new(&mut *self.get_mut().0).poll_flush(c)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, c: &mut Context<'_>) -> IoPoll<()> {
+        Pin::new(&mut *self.get_mut().0).poll_shutdown(c)
+    }
+}
+type Live = Arc<Mutex<usize>>;
 /// Listens on a local Windows named pipe for the current user account.
 #[derive(Debug)]
-pub(super) struct WinPipeListener(PathBuf, OwnerOnlySd, Option<NamedPipeServer>, bool);
+pub(super) struct WinPipeListener(PathBuf, OwnerOnlySd, Option<NamedPipeServer>, bool, Live);
 impl WinPipeListener {
     pub(super) fn bind(pipe: PathBuf) -> io::Result<Self> {
         let sd = OwnerOnlySd::for_user_ace("A;;GA")?;
         let next = Some(mk_pipe(&pipe, &sd, true)?);
-        Ok(Self(pipe, sd, next, false))
+        Ok(Self(pipe, sd, next, false, Arc::new(Mutex::new(0))))
     }
     pub(super) const fn is_closed(&self) -> bool {
         self.3
     }
-    fn ensure_standby(&mut self) -> io::Result<&mut NamedPipeServer> {
+    fn create_standby(&mut self, mark: bool) -> io::Result<NamedPipeServer> {
+        let g = self.4.lock().unwrap_or_else(PoisonError::into_inner);
+        let first = *g == 0;
+        let res = mk_pipe(&self.0, &self.1, first);
+        drop(g);
+        self.3 |= mark && first && res.as_ref().is_err_and(is_access_denied);
+        res
+    }
+    async fn ensure_standby(&mut self) -> io::Result<&mut NamedPipeServer> {
         if self.3 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -131,31 +177,30 @@ impl WinPipeListener {
             ));
         }
         if self.2.is_none() {
-            match mk_pipe(&self.0, &self.1, true) {
-                Ok(s) => self.2 = Some(s),
-                Err(err) => {
-                    if is_access_denied(&err) {
-                        self.3 = true;
-                    }
-                    return Err(err);
+            self.2 = Some(match self.create_standby(false) {
+                Ok(s) => s,
+                Err(e) if is_access_denied(&e) => {
+                    tokio::task::yield_now().await;
+                    self.create_standby(true)?
                 }
-            }
+                Err(e) => return Err(e),
+            });
         }
         self.2.as_mut().ok_or_else(|| io::Error::other("no pipe"))
     }
-    pub(super) async fn accept(&mut self) -> io::Result<NamedPipeServer> {
-        let srv = self.ensure_standby()?;
+    pub(super) async fn accept(&mut self) -> io::Result<WinPipeStream> {
+        let srv = self.ensure_standby().await?;
         if let Err(err) = srv.connect().await {
             self.2 = mk_pipe(&self.0, &self.1, false).ok();
             return Err(err);
         }
-        match mk_pipe(&self.0, &self.1, false) {
-            Ok(r) => self.2.replace(r).ok_or_else(|| io::Error::other("no pipe")),
-            Err(err) => {
-                self.2 = None;
-                Err(err)
-            }
+        let conn = self.2.take().ok_or_else(|| io::Error::other("no pipe"))?;
+        *self.4.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        let stream = WinPipeStream(ManuallyDrop::new(conn), Arc::clone(&self.4));
+        if let Err(error) = self.create_standby(false).map(|r| self.2 = Some(r)) {
+            tracing::debug!(%error, "deferred next named-pipe instance");
         }
+        Ok(stream)
     }
 }
 fn mk_pipe(pipe: &Path, sd: &OwnerOnlySd, first: bool) -> io::Result<NamedPipeServer> {
@@ -1168,15 +1213,14 @@ mod tests {
 
     #[tokio::test]
     async fn listener_reacquire_enforces_first_instance() {
-        use std::future::Future as _;
-        use std::task::{Context, Poll, Waker};
         let pipe = generate_pipe_path();
         let mut listener = WinPipeListener::bind(pipe.clone()).unwrap();
         listener.2 = None;
         let other = WinPipeListener::bind(pipe).unwrap();
-        let mut cx = Context::from_waker(Waker::noop());
-        let poll = std::pin::pin!(listener.accept()).poll(&mut cx);
-        assert!(matches!(poll, Poll::Ready(Err(ref e)) if e.kind() == K::PermissionDenied));
+        assert_eq!(
+            listener.accept().await.unwrap_err().kind(),
+            K::PermissionDenied
+        );
         assert!(listener.is_closed());
         drop(other);
         assert_eq!(
@@ -1188,7 +1232,7 @@ mod tests {
         let pipe2 = generate_pipe_path();
         let mut l2 = WinPipeListener::bind(pipe2.clone()).unwrap();
         l2.2 = None;
-        l2.ensure_standby().unwrap();
+        l2.ensure_standby().await.unwrap();
         let srv = tokio::spawn(async move {
             let (mut s, mut b) = (l2.accept().await.unwrap(), [0u8; 2]);
             s.read_exact(&mut b).await.unwrap();
@@ -1201,5 +1245,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(srv.await.unwrap(), (*b"ok", false));
+
+        // Active accepted handle keeps the pipe owned while standby replenishment retries.
+        let p3 = generate_pipe_path();
+        let mut l3 = WinPipeListener::bind(p3.clone()).unwrap();
+        let c1 = ClientOptions::new().open(&p3).unwrap();
+        let s1 = l3.accept().await.unwrap();
+        l3.2 = None;
+        l3.ensure_standby().await.unwrap();
+        let c2 = ClientOptions::new().open(&p3).unwrap();
+        let s2 = l3.accept().await.unwrap();
+        assert!(!l3.is_closed());
+        drop((s1, s2, c1, c2, l3.2.take()));
+        tokio::task::yield_now().await;
+        let _other2 = WinPipeListener::bind(p3).unwrap();
+        assert!(l3.accept().await.unwrap_err().kind() == K::PermissionDenied && l3.is_closed());
     }
 }

@@ -104,7 +104,7 @@ pub(super) type StreamReadHalf = tokio::net::unix::OwnedReadHalf;
 pub(super) type StreamWriteHalf = tokio::net::unix::OwnedWriteHalf;
 
 #[cfg(windows)]
-pub(super) type Stream = tokio::net::windows::named_pipe::NamedPipeServer;
+pub(super) type Stream = win_pipe::WinPipeStream;
 #[cfg(windows)]
 pub(super) type StreamReadHalf = tokio::io::ReadHalf<Stream>;
 #[cfg(windows)]
