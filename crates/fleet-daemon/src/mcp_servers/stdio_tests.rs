@@ -1,6 +1,26 @@
 use super::*;
 use tokio::io::{DuplexStream, duplex};
 
+#[test]
+fn stops_override_cleanup_failure_which_overrides_success() {
+    let shutdown = CancellationToken::new();
+    let cancel = CancellationToken::new();
+    let failure = |deadline| {
+        let stop = check_call(&shutdown, &cancel, deadline);
+        let cleanup = Err(fleet_proc::ProcError::ShuttingDown);
+        finish_call(stop, cleanup, Ok(json!({"content":[]}))).unwrap_err()
+    };
+    let now = Instant::now();
+    let error = failure(now + DEADLINE);
+    assert_eq!(error.code, fleet_protocol::ErrorCode::Unavailable);
+    assert_eq!(error.message, MANAGED_STDIO_UNAVAILABLE);
+    assert_eq!(failure(now).code, fleet_protocol::ErrorCode::Timeout);
+    cancel.cancel();
+    assert_eq!(failure(now).message, "managed MCP call cancelled");
+    shutdown.cancel();
+    assert_eq!(failure(now).message, "daemon is shutting down");
+}
+
 #[cfg(unix)]
 mod one_shot {
     use super::*;
@@ -32,15 +52,24 @@ version = init['params']['protocolVersion']
 if case == 'bad-init': version = marker
 info = dict(protocolVersion=version, capabilities={'tools':{}}, serverInfo=dict(name='local', version='1'))
 if case == 'missing': del info['serverInfo']
+if case == 'tools': del info['capabilities']['tools']
+if case == 'name': del info['serverInfo']['name']
+if case == 'version': del info['serverInfo']['version']
 print(json.dumps(dict(jsonrpc='2.0', id=init['id'], result=info)), flush=True)
 assert 'id' not in receive('notifications/initialized')
 call = receive('tools/call')
 assert case == 'outgoing' or call['params'] == dict(name='read', arguments=dict(count=3))
 reply = dict(jsonrpc='2.0', id=call['id'], result=dict(content=[]))
-if case == 'ok': reply['result']['content'] = [dict(type='text', text='done')]
-if case == 'block': reply['result']['content'] = [dict(type='text')]
+if case.startswith('{'): reply['result'] = json.loads(case)
+if case == 'method': print(json.dumps(dict(reply, method='ping')), flush=True)
+if case == 'flag': reply['result']['isError'] = marker
+if case == 'object': reply['result']['structuredContent'] = marker
 if case == 'content': reply['result']['content'] = marker
-if case == 'reap': signal.signal(signal.SIGTERM, lambda *_: open('ready', 'w').close())
+def wait_for_stop(*_):
+    open('ready', 'w').close()
+    while not os.path.exists('stopped'): time.sleep(0.005)
+    sys.exit()
+if case == 'reap': signal.signal(signal.SIGTERM, wait_for_stop)
 if case == 'exit': sys.exit()
 if case == 'wrong': reply['id'] = init['id']
 if case == 'invalid': reply['jsonrpc'] = marker
@@ -79,12 +108,13 @@ time.sleep(30)
         let mut result = std::pin::pin!(call_stdio(&supervisor, dir.path(), &excluded, call));
         if let Some(stop) = stop {
             tokio::select! {
-                _ = &mut result => panic!("{case} ended before {stop}"),
+                biased;
                 () = async {
                     while !dir.path().join("ready").exists() {
                         sleep(Duration::from_millis(5)).await;
                     }
-                } => {}
+                } => {},
+                _ = &mut result => panic!("{case} ended before {stop}"),
             }
             if stop.contains("deadline") {
                 tokio::time::pause();
@@ -96,6 +126,9 @@ time.sleep(30)
             }
             if stop.contains("shutdown") {
                 shutdown.cancel();
+            }
+            if case == "reap" {
+                std::fs::write(dir.path().join("stopped"), []).unwrap();
             }
         }
         let result = timeout(Duration::from_secs(10), result).await.unwrap();
@@ -117,17 +150,41 @@ time.sleep(30)
 
     #[tokio::test]
     async fn handshake_calls_once_and_reaps_the_group() {
-        let result = run("ok", None).await.unwrap();
-        assert_eq!(result, json!({"content":[{"type":"text","text":"done"}]}));
+        let result = json!({"isError":false, "structuredContent":{"count":3}, "content":[
+            {"type":"text","text":"done"},
+            {"type":"image","data":"YQ==","mimeType":"image/png"},
+            {"type":"audio","data":"YQ==","mimeType":"audio/wav"},
+            {"type":"resource_link","uri":"test:data","name":"data"},
+            {"type":"resource","resource":{"uri":"test:data","text":"done"}},
+            {"type":"resource","resource":{"uri":"test:data","blob":"YQ=="}}
+        ]});
+        assert_eq!(run(&result.to_string(), None).await.unwrap(), result);
     }
 
     #[tokio::test]
     async fn rejects_bad_replies_and_large_frames_without_disclosing_values() {
         for case in [
-            "block", "missing", "content", "bad-init", "wrong", "invalid", "garbage", "both",
-            "error", "exit", "huge", "outgoing",
+            "missing", "tools", "name", "version", "method", "flag", "object", "content",
+            "bad-init", "wrong", "invalid", "garbage", "both", "error", "exit", "huge", "outgoing",
         ] {
             let error = run(case, None).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unavailable, "{case}");
+        }
+        for block in [
+            json!({"type":"text"}),
+            json!({"type":"image","data":"YQ=="}),
+            json!({"type":"image","mimeType":"image/png"}),
+            json!({"type":"audio","data":"YQ=="}),
+            json!({"type":"audio","mimeType":"audio/wav"}),
+            json!({"type":"resource_link","uri":"test:data"}),
+            json!({"type":"resource_link","name":"data"}),
+            json!({"type":"resource","resource":{"text":"done"}}),
+            json!({"type":"resource","resource":{"blob":"YQ=="}}),
+            json!({"type":"resource","resource":{"uri":"test:data"}}),
+            json!({"type":"unknown"}),
+        ] {
+            let case = json!({"content":[block]}).to_string();
+            let error = run(&case, None).await.unwrap_err();
             assert_eq!(error.code, ErrorCode::Unavailable, "{case}");
         }
     }
