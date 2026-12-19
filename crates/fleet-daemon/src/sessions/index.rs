@@ -432,6 +432,7 @@ impl Live {
         self.process_bindings.identities()
     }
 
+    /// Sample the three modes separately without waiting under the live index.
     pub(super) fn try_autonomy(&self) -> Result<super::settings::Autonomy, ToolBusy> {
         let row = self.row.try_lock().ok_or(ToolBusy)?.permission_mode;
         let applied = self.settings.try_lock().ok_or(ToolBusy)?.mode;
@@ -439,6 +440,7 @@ impl Live {
         Ok(super::settings::Autonomy::of(row, applied, turn))
     }
 
+    /// Check for one dedicated process without waiting for a binding update.
     pub(super) fn try_dedicated_root(
         &self,
         root: crate::ctx::ProcessIdentity,
@@ -558,6 +560,7 @@ impl Live {
         self.with_shown_row(Session::clone)
     }
 
+    /// Pin the visible row without waiting for a handoff or a row edit.
     pub(super) fn try_with_shown_row<T>(
         &self,
         use_row: impl FnOnce(&Session) -> Result<Option<T>, ToolBusy>,
@@ -803,6 +806,7 @@ impl Index {
         assert!(live.row.try_lock().is_some());
     }
 
+    /// Pin the live slot for a synchronous check or return busy during a map write.
     pub(super) fn try_with_live<T>(
         &self,
         id: SessionId,

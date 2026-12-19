@@ -41,6 +41,7 @@ use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
 use super::env::Env;
+use crate::credentials::{ToolBusy, ToolRetry};
 use crate::error::ServiceResult;
 use crate::plugins::{Materialized, PluginLease, SelectionChange, Target};
 
@@ -91,12 +92,13 @@ impl super::SessionManager {
 
     pub(crate) fn with_mcp_caller<T>(
         &self,
+        retry: &mut ToolRetry,
         caller: &crate::ctx::Caller,
         generation: Option<u64>,
         epoch: u64,
+        check_peer: impl FnOnce() -> bool,
         use_caller: impl FnOnce(u64, &[(compact_str::CompactString, u64)]) -> T,
-    ) -> Option<T> {
-        use crate::credentials::ToolBusy;
+    ) -> Result<Option<T>, ToolBusy> {
         use crate::ctx::{Caller, Evidence, SessionCaller};
         use fleet_core::model::PermissionMode::FullAccess;
 
@@ -106,12 +108,16 @@ impl super::SessionManager {
             evidence: Evidence::Both,
         }) = caller
         else {
-            return None;
+            return Ok(None);
         };
-        let generation = generation?;
+        let Some(generation) = generation else {
+            return Ok(None);
+        };
         let credentials = &self.env.deps.credentials;
-        let mut use_caller = Some(use_caller);
-        credentials.with_tool_probe(caller, generation, |probed| {
+        credentials.with_tool_probe(retry, caller, generation, |probed| {
+            if !check_peer() {
+                return Ok(None);
+            }
             self.env.index.try_with_live(*id, |live| {
                 if !cfg!(any(target_os = "macos", target_os = "linux"))
                     || !live.tool_grant
@@ -133,9 +139,7 @@ impl super::SessionManager {
                         return Ok(None);
                     }
                     probed.try_with_authority(Some(epoch), || {
-                        use_caller
-                            .take()
-                            .map(|apply| apply(*selection, &live.plugins.managed_at_open))
+                        Some(use_caller(*selection, &live.plugins.managed_at_open))
                     })
                 })
             })
