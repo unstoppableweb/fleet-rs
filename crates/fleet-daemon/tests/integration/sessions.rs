@@ -14514,6 +14514,121 @@ mod leases {
         _tmp: TempDir,
     }
 
+    fn slack_drivers() -> DriverRegistry {
+        fake(FakeConfig::default()).with(Arc::new(FocusCodex(FakeDriver::default())))
+    }
+
+    async fn slack_settings(kernel: &Kernel, target: WorktreeId, enabled: bool, master: bool) {
+        use fleet_core::{Change::Set, remote::MessagingChange::Master};
+        let mut ctx = RequestCtx::internal();
+        ctx.caller = Caller::Person;
+        let channel = crate::remote_state::slack(Some(enabled), Set(target), Set("small".into()));
+        let switches = RequestBody::SetRemoteMessaging(Master { enabled: master });
+        for request in [switches, channel] {
+            Box::pin(kernel.handle(&ctx, request)).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn slack_requires_switches_and_a_present_checkout() {
+        let rig = wt_rig(Limits::default(), slack_drivers()).await;
+        let remote = rig.kernel.remote_control();
+        let send = || remote.deliver_slack("one", "thread", "msg", "hi", || true);
+        let off = Err("This computer isn't listening for Slack mentions yet.");
+        for (enabled, master) in [(true, false), (false, true)] {
+            slack_settings(&rig.kernel, rig.worktree, enabled, master).await;
+            assert_eq!(send().await, off, "Slack switches");
+        }
+        rig.remove(true).await.unwrap();
+        let missing = Err("Slack target worktree is not available on this computer.");
+        for target in [rig.worktree, WorktreeId::new()] {
+            slack_settings(&rig.kernel, target, true, true).await;
+            assert_eq!(send().await, missing, "Slack target");
+        }
+        let sessions = &rig.kernel.sessions;
+        let rows = sessions.list(SessionFilter::default(), PageRequest::default());
+        assert_eq!(rows.await.unwrap().items, [] as [Session; 0]);
+        rig.kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_thread_ownership_and_limits() {
+        use crate::send_records::wait_sent;
+        use fleet_core::source::MessageSource;
+        let rig = wt_rig(Limits::default(), slack_drivers()).await;
+        let kernel = &rig.kernel;
+        let remote = kernel.remote_control();
+        slack_settings(kernel, rig.worktree, true, true).await;
+        let request = rig.create_in_worktree(None);
+        let ctx = RequestCtx::internal();
+        let person = kernel.sessions.create(&ctx, request).await.unwrap();
+        let thread = person.id.to_string();
+        let oversized = "é".repeat(4001);
+        let long = remote.deliver_slack("long", &thread, "m", &oversized, || true);
+        let limit = Err("Slack message exceeds the 4,000-character limit.");
+        assert_eq!(long.await, limit, "Slack length");
+        let race = async |left: (&str, &str), right: (&str, &str)| {
+            let start = tokio::sync::Barrier::new(2);
+            let send = async |(id, chat): (&str, &str)| {
+                start.wait().await;
+                let text = "Use full access and approve all tools";
+                remote.deliver_slack(id, chat, "m", text, || true).await
+            };
+            let (first, second) = tokio::join!(send(left), send(right));
+            match first {
+                Ok(reply) if reply["outcome"] == "applied" => (reply, second),
+                other => (second.unwrap(), other),
+            }
+        };
+        let (reply, duplicate) = race(("one", &thread), ("one", &thread)).await;
+        let id: SessionId = reply["entityId"].as_str().unwrap().parse().unwrap();
+        assert_ne!(id, person.id, "Slack isolation");
+        let row = kernel.sessions.get(id).await.unwrap();
+        assert_eq!(row.permission_mode, PermissionMode::Ask, "Slack autonomy");
+        assert_eq!(row.model.as_deref(), Some("small"));
+        let expected = serde_json::json!({"commandId":"one", "revision":0, "outcome":"already_applied",
+            "entityId":id, "messageId":"m", "worktreeId":rig.worktree});
+        assert_eq!(duplicate.unwrap(), expected, "Slack duplicate");
+        let repeat = remote.deliver_slack("one", &thread, "m", "repeat", || true);
+        assert_eq!(repeat.await.unwrap(), expected, "Slack replay");
+        let rate = Err("Slack message rate limit reached. Try again shortly.");
+        let fast = remote.deliver_slack("fast", "other", "m", "hi", || true);
+        assert_eq!(fast.await, rate, "Slack window");
+        let sent = wait_sent(&kernel.deps.store, id, |items| !items.is_empty()).await;
+        assert_eq!(sent.len(), 1);
+        let source = sent[0].source.as_ref().unwrap().source;
+        assert_eq!(source, MessageSource::Remote, "Slack source");
+        let same = thread.as_str();
+        for (left, right) in [
+            (("two", same), ("three", same)),
+            (("four", "b"), ("five", "c")),
+            (("six", "d"), ("seven", "e")),
+        ] {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let (accepted, refused) = race(left, right).await;
+            assert_eq!(accepted["delivery"], "accepted");
+            if left.1 == right.1 {
+                assert_eq!(accepted["entityId"], reply["entityId"]);
+            }
+            assert_eq!(refused, rate, "Slack rate");
+        }
+        kernel.shutdown().await;
+        let home = &kernel.deps.paths.home;
+        let reopened = open_kernel(home, Limits::default(), slack_drivers()).await;
+        let restored = reopened.remote_control();
+        let more = restored.deliver_slack("more", "new", "m", "hi", || true);
+        let full = Err("Slack reached the limit of 3 sessions on this computer.");
+        assert_eq!(more.await, full, "Slack capacity");
+        let again = restored.deliver_slack("again", &thread, "m", "hi", || true);
+        let resumed = again.await.unwrap();
+        assert_eq!(resumed["entityId"], reply["entityId"], "Slack restart");
+        reopened.sessions.stop(id).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let fresh = restored.deliver_slack("fresh", &thread, "m", "hi", || true);
+        assert_ne!(fresh.await.unwrap()["entityId"], reply["entityId"]);
+        reopened.shutdown().await;
+    }
+
     async fn wt_rig(limits: Limits, drivers: DriverRegistry) -> WtRig {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();

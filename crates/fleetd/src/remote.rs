@@ -86,6 +86,29 @@ impl Drop for DaemonLease {
 }
 
 impl HostEnv for DaemonHostEnv {
+    async fn deliver_slack(
+        &self,
+        id: &str,
+        command: &fleet_relay::codec::Value,
+        active: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<fleet_relay::codec::Value, &'static str> {
+        use fleet_core::remote::MessagingChannel::Slack;
+        use fleet_relay::codec::Value;
+        let field = |key| command.get(key).and_then(Value::as_str).unwrap_or_default();
+        RemoteService::check_slack_text(field("text"))?;
+        if !self.service.messaging_active(Slack) {
+            return Err("This computer isn't listening for Slack mentions yet.");
+        }
+        if !matches!(command, Value::Object(fields) if fields.len() == 4) {
+            return Err("Invalid Slack message.");
+        }
+        let (chat, message) = (field("chatId"), field("userMessageId"));
+        self.service
+            .deliver_slack(id, chat, message, field("text"), active)
+            .await
+            .map(Into::into)
+    }
+
     fn identity(&self) -> Arc<Identity> {
         Arc::clone(&self.identity)
     }
@@ -778,6 +801,7 @@ mod tests {
 
     #[tokio::test]
     async fn install_id_matches_daemon_and_removal_ends_session_then_refuses_handshake() {
+        use fleet_relay::delegation::FirstPartyClient::Slack;
         let mut rig = Rig::new().await;
         let device = rig.enable().await;
         // The install id is a hosted channel only (Canopy's browser allowlist
@@ -816,10 +840,49 @@ mod tests {
         let state = rig.state().await;
         assert_eq!(state.sessions.len(), 1);
         assert_eq!(state.sessions[0].device, controller.device_id().as_str());
+        let child = Controller::new(&rig.stub, DeviceKind::Hosted)
+            .await
+            .unwrap();
+        let expiry = fleet_core::Timestamp::now().as_millis().unsigned_abs() + 60_000;
+        let claim = controller.delegate_for(*child.public_key(), expiry, Some(Slack));
+        let peer = device.device_id.clone();
+        let incoming = child
+            .connect_raw_with_delegation(peer, Purpose::Control, None, json!(claim))
+            .await
+            .unwrap();
+        let (slack, mut notices) = rpc_session(incoming);
+        let greeting = ask(&slack, "session.hello", hello(child.kind()));
+        greeting.await.unwrap();
+        let mut command = json!({"channel":"chat:command","args":[{"schemaVersion":1,
+            "commandId":"one","projectId":"app-advisor","worktreeId":"slack-conversations",
+            "command":{"type":"chat.send_message","chatId":"thread","userMessageId":"m","text":"hi"}}]});
+        let check = async |params: Value, reason: &str| {
+            let reply = ask(&slack, "ipc.invoke", params).await.unwrap();
+            let expected =
+                json!({"commandId":"one","revision":0,"outcome":"rejected","reason":reason});
+            assert_eq!(reply.to_json(), expected);
+        };
+        let off = "This computer isn't listening for Slack mentions yet.";
+        check(command.clone().into(), off).await;
+        let target = json!({"scope":"channel","channel":"slack","enabled":true,
+            "worktree":fleet_core::WorktreeId::new()});
+        let change = serde_json::from_value(target).unwrap();
+        rig.call(RequestBody::SetRemoteMessaging(change)).await;
+        let missing = "Slack target worktree is not available on this computer.";
+        check(command.clone().into(), missing).await;
+        command["args"][0]["command"]["model"] = json!("other");
+        check(command.into(), "Invalid Slack message.").await;
         rig.call(RequestBody::RemoveRemoteDevice {
             device: controller.device_id().to_string(),
         })
         .await;
+        let notice = tokio::time::timeout(WAIT, notices.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let reason = notice.get("reason").and_then(Value::as_str);
+        assert_eq!(reason, Some("revoked"), "Slack revocation");
+        tokio::time::timeout(WAIT, slack.closed()).await.unwrap();
         let ended = tokio::time::timeout(WAIT, events.recv())
             .await
             .unwrap()

@@ -140,7 +140,7 @@ async fn messaging(paths: &Paths, canopy_origin: Origin, body: RequestBody) -> R
     settings
 }
 
-fn slack(
+pub(crate) fn slack(
     enabled: Option<bool>,
     worktree: Change<WorktreeId>,
     model: Change<String>,
@@ -203,6 +203,13 @@ async fn messaging_keeps_unknown_channels_across_store_reopen() {
         })
         .await
         .unwrap();
+    kernel.shutdown().await;
+    drop(kernel);
+    let kernel = messaging_kernel(&paths, origin.clone()).await;
+    let remote = kernel.remote_control();
+    let reply = remote.deliver_slack("one", "chat", "m", "hi", || true);
+    let off = Err("This computer isn't listening for Slack mentions yet.");
+    assert_eq!(reply.await, off, "Slack unknown channel");
     kernel.shutdown().await;
     drop(kernel);
     let off = RequestBody::SetRemoteMessaging(MessagingChange::Master { enabled: false });
