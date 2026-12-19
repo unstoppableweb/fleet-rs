@@ -576,8 +576,10 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 
 ## Conditional sends and steering
 
-`fleet session send <ses> <text|-> --if-state idle,parked` checks the state and
-acts atomically in the daemon. A mismatch copies no attachments, resumes nothing,
+`fleet session send <ses> <text|-> --if-state idle,parked` checks the state at
+delivery. On a running top-level Antigravity session, Fleet can hold this exact
+pair (either order) until idle. Use `--if-busy reject` for an immediate check.
+A mismatch copies no attachments, resumes nothing,
 and returns `state_mismatch` (exit 4) with `actual_state`. Use this instead of
 `session show` followed by an unconditional send when a stopped session must stay
 stopped. `--if-state` takes a comma-separated list: `starting`, `idle`, `parked`,
@@ -585,7 +587,7 @@ stopped. `--if-state` takes a comma-separated list: `starting`, `idle`, `parked`
 operation; it does not make a starting or failed session sendable. An empty list
 is invalid. A pending accepted turn counts as running even before its first event.
 
-Steering is opt-in. Plain send still refuses an active turn (`Conflict`, exit 1).
+Steering is opt-in. Unless it qualifies for holding, a plain send refuses an active turn (`Conflict`, exit 1).
 `fleet session steer <ses> <text|-> [--attach PATH] [--json]` injects guidance into
 that turn and reports `status: "steered"` when accepted. Claude and Codex support steering.
 For Antigravity ACP, a raw `/compact` prompt is refused with
@@ -1055,8 +1057,13 @@ A held receipt confirms only that Fleet accepted the message for a later send,
 and `fleet session transcript <ses>` shows a `delivery_unknown` notice if Fleet
 later records that outcome.
 
-A key, `--attach`, `--if-state`, `--if-busy reject`, non-text input, a deadline,
-an agent caller, or MCP prevents holding.
+A key, `--attach`, `--steer`, `--if-busy reject`, non-text input, a deadline,
+an agent caller, or MCP prevents holding. So does any `--if-state` other than
+exactly `idle,parked` (either order) on a running session. For example,
+`fleet --json session send <ses> - --if-state idle,parked` can return `held`
+for a board notice. Fleet starts held turns in order after normal completion,
+before taking another send, even with no idle gap. An interrupt cancels the
+held input; it does not expedite delivery.
 
 If you send to an idle delegate that is waiting and its tree has no free slot,
 Fleet queues the send instead of starting a turn. It prints `queued`, the turn

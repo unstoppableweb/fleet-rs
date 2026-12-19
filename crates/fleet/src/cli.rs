@@ -2131,6 +2131,8 @@ pub(crate) enum SessionCommand {
         #[arg(long = "attach", value_name = "PATH")]
         attach: Vec<PathBuf>,
         /// Only send in these states, checked atomically by the daemon.
+        /// Exactly idle,parked permits holding until idle on a running
+        /// top-level Antigravity session. Use --if-busy reject to check now.
         /// Running and awaiting-approval require --steer.
         #[arg(long, value_enum, value_delimiter = ',', num_args = 1)]
         if_state: Option<Vec<StateArg>>,

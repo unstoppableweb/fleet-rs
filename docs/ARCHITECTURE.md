@@ -1635,8 +1635,16 @@ daemon restart without a persisted counter or deleted-child records.
   - *Held person sends.* A client that negotiates held replies can request
     a hold for a plain-text send from a person to a busy top-level Antigravity
     session. MCP sends do not qualify. The send must allow queueing.
-    A primary key, deadline, state condition, attachment, or steer request
-    prevents a hold. A pending handoff or settings change also prevents a hold.
+    A primary key, deadline, attachment, or steer request prevents a hold.
+    A pending handoff or settings change also prevents a hold.
+    The only eligible state condition is exactly `idle,parked` (either order),
+    and only while running, not awaiting approval. This is the board's wake
+    policy: a retry that samples the row between turns can miss every idle
+    boundary. The live actor can accept the input before checking that condition
+    for delivery. It keeps the original options in its FIFO and rechecks them
+    after the matching normal end, before reading another mailbox command.
+    A failed hold still returns the original state mismatch. No board label,
+    prompt inspection, broker identity, interrupt or mid-turn steer is involved.
     Fleet holds no more than 1 MiB of encoded input and 64 messages per daemon
     in a separate pool. After a matching normal turn end, Fleet checks the
     receiver and settings again before it sends the oldest held message.
@@ -3569,7 +3577,8 @@ that harness is gone or at its usage limit and costs no model call.
   `SendTurn { session, input, if_state?, steer? }` adds optional fields (absent =
   legacy send). `fleet-client` gates both options in its common request path,
   including raw/idempotent requests, because an older daemon would ignore them.
-  The live actor checks `if_state` and selects start versus steer before copying
+  Except for the negotiated `idle,parked` hold above (checked at dispatch),
+  the live actor checks `if_state` and selects start versus steer before copying
   attachments or claiming broker notices. A cold session does the same under its
   exclusive index claim, before reopening. Accepted pending turns count as running.
   If a send parks an idle session to apply new plugins or settings, its cold
