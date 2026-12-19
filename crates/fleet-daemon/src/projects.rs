@@ -759,7 +759,7 @@ impl Inner {
             ));
         }
         require_absolute(&path, "seed path")?;
-        let Ok(canon) = tokio::fs::canonicalize(&path).await else {
+        let Ok(canon) = canonicalize_path(&path).await else {
             return Ok(Seeding::Missing(format!(
                 "The local clone at {} does not exist; cloning from the network instead.",
                 path.display()
@@ -773,12 +773,39 @@ impl Inner {
     /// `AttachWorktree`): its mirrors and trash would be offered for
     /// attaching and `git worktree list` run inside them.
     async fn refuse_fleet_dirs(&self, canon: &Path) -> ServiceResult<()> {
-        let dirs = [&self.deps.paths.home, &self.deps.paths.run_dir];
+        Self::refuse_dirs(
+            canon,
+            [
+                self.deps.paths.home.as_path(),
+                self.deps.paths.run_dir.as_path(),
+            ],
+        )
+        .await
+    }
+
+    async fn refuse_dirs(canon: &Path, dirs: [&Path; 2]) -> ServiceResult<()> {
         for dir in dirs {
-            let dir = tokio::fs::canonicalize(dir)
+            #[cfg(windows)]
+            let dir = if let Ok(c) = canonicalize_path(dir).await {
+                c
+            } else {
+                let owned = dir.to_path_buf();
+                let fallback = owned.clone();
+                tokio::task::spawn_blocking(move || {
+                    fleet_core::win_fs::canonicalize_best_effort(&owned)
+                })
                 .await
-                .unwrap_or_else(|_| dir.clone());
-            if canon.starts_with(&dir) {
+                .unwrap_or(fallback)
+            };
+            #[cfg(not(windows))]
+            let dir = canonicalize_path(dir)
+                .await
+                .unwrap_or_else(|_| dir.to_path_buf());
+            #[cfg(windows)]
+            let inside = fleet_core::win_fs::path_starts_with_ci(canon, &dir);
+            #[cfg(not(windows))]
+            let inside = canon.starts_with(&dir);
+            if inside {
                 return Err(ServiceError::invalid(format!(
                     "{} is inside fleet's own data directory; only your own repository can be used",
                     canon.display()
@@ -1387,21 +1414,32 @@ impl Inner {
     /// This operation accepts URLs only. A file URL still names a local
     /// repository, so vet its canonical path just like a seed (including links).
     async fn validate_source_url(&self, url: &str) -> ServiceResult<()> {
-        if let Some((scheme, rest)) = url.split_once("://")
+        Self::validate_source_url_against(
+            url,
+            [
+                self.deps.paths.home.as_path(),
+                self.deps.paths.run_dir.as_path(),
+            ],
+        )
+        .await
+    }
+
+    async fn validate_source_url_against(url: &str, dirs: [&Path; 2]) -> ServiceResult<()> {
+        if let Some((scheme, _)) = url.split_once("://")
             && scheme.eq_ignore_ascii_case("file")
         {
-            let path = rest;
-            // Local file URLs only; percent encoding is intentionally refused
-            // rather than letting git decode a different, unvetted path.
-            if !path.starts_with('/') || path.contains('%') {
+            // Local file URLs only (absolute path, or Windows drive/UNC);
+            // percent encoding is intentionally refused rather than letting
+            // git decode a different, unvetted path.
+            let Some(path) = fleet_core::file_uri::parse_unencoded_local_file_url(url) else {
                 return Err(ServiceError::invalid(
-                    "use an absolute file:// URL without percent encoding",
+                    "use an absolute local file:// URL without percent encoding",
                 ));
-            }
-            let canon = tokio::fs::canonicalize(path)
+            };
+            let canon = canonicalize_path(&path)
                 .await
                 .map_err(|e| ServiceError::invalid(format!("source path: {e}")))?;
-            self.refuse_fleet_dirs(&canon).await?;
+            Self::refuse_dirs(&canon, dirs).await?;
         }
         Ok(())
     }
@@ -1411,7 +1449,7 @@ impl Inner {
     /// `origin` matching a `Remote` source's URL.
     async fn validate_local_repo(&self, project: &Project, path: &Path) -> ServiceResult<PathBuf> {
         require_absolute(path, "local repository path")?;
-        let canon = tokio::fs::canonicalize(path)
+        let canon = canonicalize_path(path)
             .await
             .map_err(|e| ServiceError::invalid(format!("{}: {e}", path.display())))?;
         self.refuse_fleet_dirs(&canon).await?;
@@ -1425,7 +1463,16 @@ impl Inner {
             ProjectSource::Local { path: source } => {
                 fleet_git::attach::common_dir(git, source, Priority::Interactive)
                     .await
-                    .is_ok_and(|c| c == common)
+                    .is_ok_and(|c| {
+                        #[cfg(windows)]
+                        {
+                            fleet_core::win_fs::path_eq_ci(&c, &common)
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            c == common
+                        }
+                    })
             }
             ProjectSource::Remote { url } => {
                 fleet_git::attach::origin_url(git, &canon, Priority::Interactive)
@@ -1685,6 +1732,10 @@ fn validate_source_syntax(url: &str) -> ServiceResult<()> {
     {
         return Err(invalid());
     }
+    #[cfg(windows)]
+    if prefix.len() == 1 && prefix.as_bytes()[0].is_ascii_alphabetic() {
+        return Err(invalid());
+    }
     // Git's transport::address form invokes a remote helper, which can
     // interpret the address differently and bypass the URI checks below.
     if rest.starts_with(':') {
@@ -1841,11 +1892,26 @@ struct Prepared {
     adopt_seed: bool,
 }
 
+async fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        let canon = tokio::fs::canonicalize(path).await?;
+        Ok(canon.to_str().map_or_else(
+            || canon.clone(),
+            |s| PathBuf::from(fleet_core::win_fs::strip_verbatim(s)),
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        tokio::fs::canonicalize(path).await
+    }
+}
+
 async fn prepare(source: ProjectSource) -> ServiceResult<Prepared> {
     match source {
         ProjectSource::Local { path } => {
             require_absolute(&path, "source path")?;
-            let canon = tokio::fs::canonicalize(&path).await.map_err(|e| {
+            let canon = canonicalize_path(&path).await.map_err(|e| {
                 ServiceError::invalid(format!("source path {}: {e}", path.display()))
             })?;
             let is_dir = tokio::fs::metadata(&canon).await.is_ok_and(|m| m.is_dir());
@@ -2277,5 +2343,112 @@ mod tests {
         assert_eq!(f.finish(a, true, Duration::from_secs(60)), 0);
         f.forget(a);
         assert_eq!(f.finish(a, true, Duration::from_secs(60)), 0);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn refuse_fleet_dirs_is_case_insensitive_and_handles_missing_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonicalize_path(tmp.path()).await.unwrap();
+        let (home, run) = (root.join("FleetHome"), root.join(r"FleetHome\RunDir"));
+        std::fs::create_dir_all(&home).unwrap();
+        let up = PathBuf::from(home.to_string_lossy().to_ascii_uppercase()).join(r"MIRRORS\repo");
+        let miss = root.join("MissingFleetHome");
+        let miss_dotdot = home.join(r"..\MissingFleetHome");
+        let lo = PathBuf::from(miss.to_string_lossy().to_ascii_lowercase()).join("sub");
+        assert!(
+            Inner::refuse_dirs(&up, [home.as_path(), run.as_path()])
+                .await
+                .is_err()
+        );
+        assert!(
+            Inner::refuse_dirs(&lo, [miss.as_path(), run.as_path()])
+                .await
+                .is_err()
+        );
+        assert!(
+            Inner::refuse_dirs(&lo, [miss_dotdot.as_path(), run.as_path()])
+                .await
+                .is_err()
+        );
+        assert!(
+            Inner::refuse_dirs(
+                &root.join(r"FleetHomeOther\repo"),
+                [home.as_path(), run.as_path()]
+            )
+            .await
+            .is_ok()
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_canonicalize_and_local_file_urls_enforce_host_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonicalize_path(tmp.path()).await.unwrap();
+        let home = root.join("FleetHome");
+        let run = home.join("RunDir");
+        let repo = root.join("ExternalRepo");
+        let inside = home.join("InsideRepo");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let canon_repo = canonicalize_path(&repo).await.unwrap();
+        assert!(
+            !canon_repo.to_string_lossy().starts_with(r"\\?\"),
+            "verbatim prefix stripped: {}",
+            canon_repo.display()
+        );
+
+        let repo_slash = canon_repo.to_string_lossy().replace('\\', "/");
+        let inside_slash = canonicalize_path(&inside)
+            .await
+            .unwrap()
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .replace('\\', "/");
+        let dirs = [home.as_path(), run.as_path()];
+
+        for ok_url in [
+            format!("file:///{repo_slash}"),
+            format!("file://localhost/{repo_slash}"),
+            "https://host/repo.git".to_owned(),
+        ] {
+            assert!(
+                Inner::validate_source_url_against(&ok_url, dirs)
+                    .await
+                    .is_ok(),
+                "{ok_url}"
+            );
+        }
+
+        for bad_url in [
+            format!("file:///{inside_slash}"),
+            "file:///tmp/posix-repo".to_owned(),
+            format!("file:///{repo_slash}%20encoded"),
+            "file://server/".to_owned(),
+            "file://server/share/../escape".to_owned(),
+            "file:////./pipe/x".to_owned(),
+            "file://localhost//server/share".to_owned(),
+        ] {
+            assert!(
+                Inner::validate_source_url_against(&bad_url, dirs)
+                    .await
+                    .is_err(),
+                "{bad_url}"
+            );
+        }
+
+        for bad_syntax in ["C:repo.git", r"C:\repo.git", "C:/repo.git"] {
+            assert!(
+                validate_source_syntax(bad_syntax).is_err(),
+                "accepted {bad_syntax}"
+            );
+        }
+
+        assert_eq!(
+            fleet_core::file_uri::parse_unencoded_local_file_url("file://server/share/repo"),
+            Some(PathBuf::from(r"\\server\share\repo"))
+        );
     }
 }
