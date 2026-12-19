@@ -171,11 +171,43 @@ impl Drop for PolledLeader {
     }
 }
 
+/// Unowned children whose reaper thread could not be spawned; drained via
+/// nonblocking `try_wait` on later reap paths so callers never block.
+#[cfg(unix)]
+static DEFERRED_UNOWNED_REAPS: parking_lot::Mutex<Vec<std::process::Child>> =
+    parking_lot::Mutex::new(Vec::new());
+
+/// Reaps any already-exited deferred unowned children without blocking.
+#[cfg(unix)]
+fn drain_deferred_unowned_reaps() {
+    let mut deferred = DEFERRED_UNOWNED_REAPS.lock();
+    deferred.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+}
+
+/// Fallback when no reaper thread can be started. Reaps inline only when
+/// `owned` is true (so `SIGKILL` bounds the wait); otherwise parks a still-live
+/// unowned child in `DEFERRED_UNOWNED_REAPS` without blocking the caller.
+#[cfg(unix)]
+fn fallback_reap_dropped_child(
+    slot: &parking_lot::Mutex<Option<std::process::Child>>,
+    owned: bool,
+) {
+    if owned {
+        kill_and_reap(slot, true);
+    } else if let Some(mut child) = slot.lock().take()
+        && matches!(child.try_wait(), Ok(None))
+    {
+        DEFERRED_UNOWNED_REAPS.lock().push(child);
+    }
+}
+
 /// Hands an unreaped child to a short-lived reaper thread so it is never
 /// dropped without eventual reaping, falling back to inline reaping only when
-/// no thread can be spawned. Sends `SIGKILL` only when `owned` is true.
+/// `owned` is true and no thread can be spawned. Sends `SIGKILL` only when
+/// `owned` is true.
 #[cfg(unix)]
 fn reap_dropped_child(child: std::process::Child, owned: bool) {
+    drain_deferred_unowned_reaps();
     // `spawn` drops its closure when it fails: the handle stays here.
     let slot = Arc::new(parking_lot::Mutex::new(Some(child)));
     let for_thread = Arc::clone(&slot);
@@ -183,8 +215,8 @@ fn reap_dropped_child(child: std::process::Child, owned: bool) {
         .name("fleet-proc-reap".into())
         .spawn(move || kill_and_reap(&for_thread, owned));
     if let Err(error) = started {
-        tracing::warn!(%error, "no thread to reap a dropped child; reaping it inline");
-        kill_and_reap(&slot, owned);
+        tracing::warn!(%error, owned, "no thread to reap a dropped child; using fallback");
+        fallback_reap_dropped_child(&slot, owned);
     }
 }
 
@@ -472,8 +504,13 @@ fn registration_cleanup_respects_ownership() {
             let _ = done.send(child_state(pid));
         });
         let observed = finished.recv_timeout(Duration::from_secs(1));
+        if observed.is_err() {
+            drop(stdin);
+            let _ = worker.join();
+            panic!("cleanup blocked on unknown ownership");
+        }
         worker.join().expect("cleanup thread");
-        let observed = observed.expect("cleanup blocked on unknown ownership");
+        let observed = observed.expect("cleanup thread exited before sending state");
         if state == ChildState::Running {
             drop(stdin);
             assert_eq!(observed, ChildState::NotOurs);
@@ -494,7 +531,52 @@ fn registration_cleanup_respects_ownership() {
 }
 
 #[cfg(unix)]
+#[test]
+fn unowned_fallback_does_not_block_and_defers_reap() {
+    use crate::sys::{ChildState, child_state};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("start fixture");
+    let pid = child.id();
+    let stdin = child.stdin.take().expect("hold stdin open");
+    let (done, finished) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let slot = parking_lot::Mutex::new(Some(child));
+        fallback_reap_dropped_child(&slot, false);
+        let _ = done.send(child_state(pid));
+    });
+    let observed = finished.recv_timeout(Duration::from_secs(1));
+    if observed.is_err() {
+        drop(stdin);
+        let _ = worker.join();
+        panic!("unowned fallback blocked on live child");
+    }
+    worker.join().expect("fallback thread");
+    assert_eq!(
+        observed.expect("fallback thread exited before sending state"),
+        ChildState::Running
+    );
+    drop(stdin);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while child_state(pid) != ChildState::NotOurs && Instant::now() < deadline {
+        drain_deferred_unowned_reaps();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        child_state(pid),
+        ChildState::NotOurs,
+        "deferred unowned child must be reaped after exit"
+    );
+}
+
+#[cfg(unix)]
 fn register_pipes(mut child: RawChild) -> io::Result<(RawChild, Pipes)> {
+    drain_deferred_unowned_reaps();
     // Wrapping the pipes registers them with the reactor and can fail; the
     // child must not be left running unwatched when it does.
     let pipes = (|| -> io::Result<Pipes> {
