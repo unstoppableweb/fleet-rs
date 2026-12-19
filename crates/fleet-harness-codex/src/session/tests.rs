@@ -2912,9 +2912,9 @@ async fn patch_shim_uses_selected_binary_with_restricted_environment() {
             .to_owned();
         targets.push((binary, marker, path));
     }
-    let run = |path: &str| {
+    let run = |path: &str, command: &str, input: &[u8]| {
         let mut child = Command::new("/bin/sh")
-            .args(["-c", "exec apply_patch 'patch text'"])
+            .args(["-c", command])
             .env_clear()
             .env("PATH", path)
             .env("HOME", temp.path())
@@ -2923,11 +2923,12 @@ async fn patch_shim_uses_selected_binary_with_restricted_environment() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let _ = child.stdin.take().unwrap().write_all(b"stdin text\n");
+        let _ = child.stdin.take().unwrap().write_all(input);
         child.wait_with_output().unwrap()
     };
+    let with_arg = |path: &str| run(path, "exec apply_patch 'patch text'", b"stdin text\n");
     for (_, marker, path) in &targets {
-        let result = run(path);
+        let result = with_arg(path);
         assert_eq!(
             result.status.code(),
             Some(23),
@@ -2938,6 +2939,29 @@ async fn patch_shim_uses_selected_binary_with_restricted_environment() {
             result.stdout,
             format!("{marker}\n--codex-run-as-apply-patch\npatch text\nstdin text\n").as_bytes()
         );
+        let patch = "*** Begin Patch\n*** Add File: a\n+  $HOME 'é' \\  \n*** End Patch\n\n";
+        let result = run(path, "exec apply_patch", patch.as_bytes());
+        assert!(
+            result.status.code() == Some(23)
+                && result.stdout
+                    == format!("{marker}\n--codex-run-as-apply-patch\n{patch}\n\n").as_bytes(),
+            "shim did not forward stdin as one exact PATCH argument"
+        );
+        for (input, code) in [(b"".as_slice(), 2), (b"bad\xff", 1), (b"a\0b", 1)] {
+            let result = run(path, "exec apply_patch", input);
+            assert_eq!(result.status.code(), Some(code));
+            assert_eq!(result.stdout, b"");
+        }
+        let empty = run(path, "exec apply_patch ''", b"stdin text\n");
+        assert_eq!(
+            empty.stdout,
+            format!("{marker}\n--codex-run-as-apply-patch\n\nstdin text\n").as_bytes()
+        );
+        let extra = run(path, "exec apply_patch one two", b"");
+        assert_eq!(extra.status.code(), Some(2));
+        let oversized = run(path, "exec apply_patch", &vec![b'x'; 131_072]);
+        assert_eq!(oversized.status.code(), Some(1));
+        assert_eq!(oversized.stdout, b"");
         let shim = std::env::split_paths(path)
             .next()
             .unwrap()
@@ -2947,7 +2971,7 @@ async fn patch_shim_uses_selected_binary_with_restricted_environment() {
     assert_ne!(targets[0].2, targets[1].2);
     let (missing, _, path) = &targets[0];
     fs::rename(missing, temp.path().join("moved-codex")).unwrap();
-    let result = run(path);
+    let result = with_arg(path);
     assert!(!result.status.success());
     let error = String::from_utf8_lossy(&result.stderr);
     assert!(error.contains(missing.to_str().unwrap()), "{error}");

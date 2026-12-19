@@ -1373,7 +1373,30 @@ fn publish_patch_shim(root: &std::path::Path, target: &str) -> Result<PathBuf, H
     use std::{fs, io::Write as _, os::unix::fs::PermissionsExt as _};
     use std::{fs::DirBuilder, os::unix::fs::DirBuilderExt as _};
     let quoted = target.replace('\'', "'\\''");
-    let script = format!("#!/bin/sh\nexec '{quoted}' --codex-run-as-apply-patch \"$@\"\n");
+    let script = format!(
+        r#"#!/bin/bash -p
+if [ "$#" -eq 0 ]; then
+    if LC_ALL=C IFS= read -r -d '' -n 131072 patch; then
+        echo 'Error: PATCH exceeds 131071 bytes or contains NUL.' >&2
+        exit 1
+    fi
+    if [ -z "$patch" ]; then
+        echo "Usage: apply_patch 'PATCH'
+       echo 'PATCH' | apply_patch" >&2
+        exit 2
+    fi
+    if ! printf '%s' "$patch" | /usr/bin/iconv -f UTF-8 -t UTF-8 >/dev/null; then
+        echo 'Error: Failed to read PATCH from stdin.' >&2
+        exit 1
+    fi
+    set -- "$patch"
+elif [ "$#" -gt 1 ]; then
+    echo 'Error: apply_patch accepts exactly one argument.' >&2
+    exit 2
+fi
+exec '{quoted}' --codex-run-as-apply-patch "$@"
+"#
+    );
     let dir = root.join(data_encoding::HEXLOWER.encode(&Sha256::digest(script.as_bytes())));
     let destination = dir.join("apply_patch");
     for path in [root, &dir] {
