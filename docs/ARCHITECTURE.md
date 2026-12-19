@@ -3102,6 +3102,10 @@ that harness is gone or at its usage limit and costs no model call.
       environment carries `FLEET_SESSION_CREDENTIAL` or `FLEET_SESSION_HOME`.
       Everything fleetd spawns stays in that session (an orphan, or after
       `setpgid()`) unless it calls `setsid()` itself.
+    - **FailedDescendant:** On Unix, a walk that reaches fleetd rechecks each
+      parent link and process identity in reverse. A failed recheck means
+      `Unverified` with the `plan` lifecycle floor and no managed list access,
+      whether fleetd leads or shares the Unix session.
     - **SharedSession:** fleetd did not lead its session, so it shares its
       caller's, and the peer is a member of that session but not a
       descendant. This happens when an agent started it (a test daemon, which
@@ -3150,16 +3154,17 @@ that harness is gone or at its usage limit and costs no model call.
       walk past 64 links, or a dead session leader (an orphan, such as an
       agent left over from an earlier fleetd) is never the person.
 
-    Lookups work for any user's process: the person's Terminal chain passes
-    through root-owned `login`. So the parent comes from `sysctl
-    kern.proc.pid`, and liveness from reads only, never a signal: the process
+    The walk reads the parent PID and start time from one process record
+    so PID reuse cannot mix two processes in one sample. Linux reads
+    `/proc/<pid>/stat`. macOS tries `proc_pidinfo(PROC_PIDTBSDINFO)` first.
+    If that fails, it reads both fields with one `sysctl kern.proc.pid`,
+    including for root-owned `login`. Liveness uses no signal: the process
     exists and is readably not a zombie (on macOS one per-pid
     `proc_pidinfo(PROC_PIDT_SHORTBSDINFO)`, which has no same-user check). A
     failed read counts as not alive (fail closed). An ancestor that cannot
     be read at all (Linux `hidepid` hides other users' processes) ends the
     walk instead of failing it, because fleetd, this user's process, cannot
-    be above another user's. This costs about 70 syscalls per connection, and
-    nothing per request.
+    be above another user's.
   - *Session credential (attribution).* Each harness open is issued a
     32-byte secret, held only in `credentials::Credentials` and revoked with
     the admission (open failure, park, stop, failure, shutdown). The agent
@@ -3267,7 +3272,7 @@ that harness is gone or at its usage limit and costs no model call.
     every method, and send every person-only method over a real socket.
   - *Opt-in: agent MCP sign-in.* `[mcp_servers] agent_sign_in = true` in
     `config.toml` (off by default) lets a local agent session
-    (`Caller::Session`) through the four methods on
+    with a verified process root and session ID through the four methods on
     `policy::AGENT_MCP_SIGN_IN`: `start_mcp_sign_in`, `wait_mcp_sign_in`,
     `finish_mcp_sign_in` and `cancel_mcp_sign_in` (`fleet mcp-server
     login`). They stay `Person(AccountBinding)` in the table: `enforce` takes

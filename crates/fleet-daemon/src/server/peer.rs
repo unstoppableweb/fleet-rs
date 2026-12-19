@@ -60,6 +60,8 @@ pub(crate) enum PeerClass {
     /// the peer's parent chain (the harness process), when the chain still
     /// reaches fleetd; `None` for an orphan known only by its Unix session.
     Agent { root: Option<ProcessIdentity> },
+    #[cfg(unix)]
+    FailedDescendant,
     /// In the Unix session the daemon only shares (it did not `setsid()`:
     /// started by an agent, or as a shell job), and not its descendant: the
     /// agent that started it or the person's shell, which only a proof can
@@ -544,7 +546,7 @@ pub(super) fn classify_with_peer(
             *accepted = Some(ListPeer(identity, me));
             return PeerClass::Agent { root: Some(root) };
         }
-        Walk::Reached { .. } => return PeerClass::Agent { root: None },
+        Walk::Reached { .. } => return PeerClass::FailedDescendant,
         Walk::Init => {}
         Walk::Failed => return PeerClass::Uncertain,
     }
