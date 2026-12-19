@@ -162,6 +162,14 @@ fn request_relist(
     }
 }
 
+pub(super) fn generation(first: u64, swaps: u64) -> u64 {
+    first + swaps
+}
+
+pub(super) fn next_generation(first: u64, swaps: u64) -> u64 {
+    generation(first, swaps) + 1
+}
+
 /// One connected stretch. `Ok` = the UI is gone; `Err` = reconnect.
 async fn session(
     client: Client,
@@ -186,7 +194,7 @@ async fn session(
     let first = *next_connection;
     let shown = ConnState::Connected(summary(&client, first));
     let result = pump(&mut sub, first, shown, mailbox, inbox, defaults).await;
-    *next_connection += sub.clients() + 1;
+    *next_connection = next_generation(first, sub.clients());
     result
 }
 
@@ -267,18 +275,18 @@ async fn pump(
                 request_relist(sub, &mut resync, &mut relist, defaults);
             }
             _ = ticker.tick() => {
-                tick(sub, first + sub.clients(), mailbox, reads, &mut shown, &mut last_status).await;
+                tick(sub, generation(first, sub.clients()), mailbox, reads, &mut shown, &mut last_status).await;
             }
             () = inbox.refresh.notified() => {
                 request_relist(sub, &mut resync, &mut relist, defaults);
             }
             command = inbox.commands.recv() => match command {
                 Some(Command::RestartDaemon) => {
-                    if restart_daemon(sub.client(), first + sub.clients(), mailbox).await {
+                    if restart_daemon(sub.client(), generation(first, sub.clients()), mailbox).await {
                         return Ok(Exit::Restarted);
                     }
                 }
-                Some(command) => dispatch(command, sub.client(), first + sub.clients(), mailbox, reads),
+                Some(command) => dispatch(command, sub.client(), generation(first, sub.clients()), mailbox, reads),
                 None => return Ok(Exit::UiGone),
             },
             settled = inbox.wanted.next() => match settled {
@@ -415,7 +423,7 @@ fn dispatch(
                     result: Err("Not connected to fleetd; try again once it reconnects.".to_owned()),
                 },
             ),
-            Command::ListHarnesses => mailbox.push(Update::HarnessesFailed),
+            Command::ListHarnesses(seq) => mailbox.push(Update::HarnessesFailed(*seq)),
             Command::ListEndpoints => mailbox.push(Update::Endpoints {
                 result: Err("Not connected to fleetd; try again once it reconnects.".to_owned()),
                 details: false,
@@ -530,8 +538,9 @@ fn dispatch(
             let read = work::project_plugins(client, Arc::clone(&mailbox), project);
             reads.spawn(List::ProjectPlugins, mailbox, read);
         }
-        Command::ListHarnesses => {
-            reads.spawn(List::Harnesses, mailbox, work::harnesses(client, source));
+        Command::ListHarnesses(seq) => {
+            let read = work::harnesses(client, source, seq);
+            reads.spawn(List::Harnesses, mailbox, read);
         }
         Command::LoadSettingSources => {
             let read = work::setting_sources(client, Arc::clone(&mailbox));

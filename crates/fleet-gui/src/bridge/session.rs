@@ -602,7 +602,7 @@ pub(super) async fn update_plugins(
 }
 
 /// Lists the harnesses with their models and efforts for the pickers.
-pub(super) async fn harnesses(client: Client, source: SelectSource) -> Option<Update> {
+pub(super) async fn harnesses(client: Client, source: SelectSource, seq: u64) -> Option<Update> {
     match client.list_harnesses().await {
         Ok(list) => {
             let can_update = client.manifest().serves_method("update_session_settings");
@@ -615,17 +615,18 @@ pub(super) async fn harnesses(client: Client, source: SelectSource) -> Option<Up
             let can_handoff = client
                 .manifest()
                 .has_feature(fleet_protocol::handshake::feature::SESSION_HANDOFF);
-            Some(Update::Harnesses(Box::new(
+            let catalog = Box::new(
                 HarnessCatalog::from_list(list, can_update)
                     .with_routed_select(source, client.manifest())
                     .with_mode_switching(can_set_mode)
                     .with_speed_selection(can_set_speed)
                     .with_handoff(can_handoff),
-            )))
+            );
+            Some(Update::Harnesses(seq, catalog))
         }
         Err(error) => {
             tracing::debug!(%error, "listing harnesses failed");
-            Some(Update::HarnessesFailed)
+            Some(Update::HarnessesFailed(seq))
         }
     }
 }

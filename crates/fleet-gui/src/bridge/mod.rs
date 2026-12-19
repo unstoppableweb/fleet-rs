@@ -263,8 +263,8 @@ pub enum Update {
         selection: PluginSelection,
     },
     /// The harnesses the daemon can run, with their models and efforts.
-    Harnesses(Box<crate::model::HarnessCatalog>),
-    HarnessesFailed,
+    Harnesses(u64, Box<crate::model::HarnessCatalog>),
+    HarnessesFailed(u64),
     /// Claude's setting sources as the daemon last said them
     /// ([`Command::LoadSettingSources`]): `Ok(None)` from a daemon that
     /// cannot store a choice.
@@ -908,7 +908,7 @@ pub enum Command {
     /// Fetch a project's default plugin selection.
     LoadProjectPlugins(ProjectId),
     /// List the harnesses with their models and efforts.
-    ListHarnesses,
+    ListHarnesses(u64),
     /// Read Claude's setting sources (the answer is
     /// [`Update::SettingSources`]).
     LoadSettingSources,
@@ -1156,13 +1156,24 @@ pub enum Command {
     },
 }
 
+pub(crate) fn next_harness_read() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl Command {
+    pub(crate) fn list_harnesses() -> Self {
+        Self::ListHarnesses(next_harness_read())
+    }
+
     /// The copy the headless harness keeps: a save's typed values are
     /// redacted, so no secret outlives its request.
     #[cfg(any(test, feature = "headless"))]
     #[must_use]
     pub fn recorded(&self) -> Self {
         match self {
+            Self::ListHarnesses(_) => Self::ListHarnesses(0),
             Self::SaveMcpServer { id, save } => Self::SaveMcpServer {
                 id: *id,
                 save: Box::new(save.redacted()),
@@ -1444,6 +1455,19 @@ impl Bridge {
         Arc::clone(&self.mailbox)
     }
 
+    #[cfg(feature = "headless")]
+    pub(crate) fn single_slot() -> (Self, mpsc::Receiver<Command>) {
+        let (commands, receiver) = mpsc::channel(1);
+        let bridge = Self {
+            commands,
+            mailbox: Mailbox::new(4),
+            wanted: watch::channel(None).0,
+            refresh: Arc::default(),
+            _task: Task::ready(Ok(())),
+        };
+        (bridge, receiver)
+    }
+
     /// Queues `command`; the UI never blocks on the bridge. A full queue
     /// rejects it: a mutation is reported to the user as failed (never lost
     /// silently), anything else is dropped with a warning (the UI asks again).
@@ -1454,7 +1478,7 @@ impl Bridge {
             let (mpsc::error::TrySendError::Full(command)
             | mpsc::error::TrySendError::Closed(command)) = error;
             match command {
-                Command::ListHarnesses => self.mailbox.push(Update::HarnessesFailed),
+                Command::ListHarnesses(seq) => self.mailbox.push(Update::HarnessesFailed(seq)),
                 Command::UpdateSessionEndpoint { session, .. } => {
                     self.mailbox.push(Update::SessionEndpointSettled {
                         session,
@@ -1552,10 +1576,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_queued_select_requires_the_catalog_connection() {
+    fn a_queued_select_rejects_client_swaps_and_outer_reconnects() {
         let daemon = demo_daemon_summary();
         let mut replacement = daemon.clone();
-        replacement.connection += 1;
+        replacement.connection = live::generation(daemon.connection, 1);
+        let mut outer = daemon.clone();
+        outer.connection = live::next_generation(daemon.connection, 1);
         let choice = fleet_core::capabilities::SelectChoice {
             id: "review".into(),
             value: "deep".into(),
@@ -1569,15 +1595,19 @@ mod tests {
             reasoning_effort: None,
             permission_mode: None,
         };
-        let send = |new: NewSession| {
+        let send = |new: NewSession, active: &DaemonSummary| {
             new.send_to(
-                replacement.select_source(),
+                active.select_source(),
                 &fleet_protocol::Manifest::current(),
                 |request| fleet_protocol::CreateSession::from(request).select,
             )
         };
-        assert!(send(start(&daemon)).is_none(), "sent on a new connection");
-        assert_eq!(send(start(&replacement)), Some(Some(Box::new(choice))));
+        for (old, active) in [(&daemon, &replacement), (&replacement, &outer)] {
+            let stale = send(start(old), active);
+            assert!(stale.is_none(), "sent on a replacement connection");
+            let fresh = send(start(active), active);
+            assert_eq!(fresh, Some(Some(Box::new(choice.clone()))));
+        }
     }
 
     #[test]

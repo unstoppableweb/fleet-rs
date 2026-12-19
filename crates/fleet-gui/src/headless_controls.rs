@@ -14,7 +14,7 @@ use fleet_core::{ProjectId, SessionId, Slug, Timestamp};
 use fleet_protocol::{CreateSession, EventBody, Manifest};
 use gpui::{px, size};
 
-use crate::bridge::{Action, Command, ConnState, DaemonSummary, Update};
+use crate::bridge::{Action, Command, ConnState, DaemonSummary, Update, next_harness_read};
 use crate::headless::{HeadlessApp, SHOT_SIZE, expect};
 use crate::model::{ExpandDefaults, Model};
 use crate::model::{NodeKey, StateKind};
@@ -781,9 +781,10 @@ fn check_new_session_entry_points(dir: &Path) -> Result<()> {
     });
     click_new_session(&mut app);
     expect(app.has_overlay(), "the picker opens before any catalog")?;
-    app.push(&mut vec![Update::Harnesses(Box::new(
-        crate::bridge::demo_harnesses(),
-    ))]);
+    app.push(&mut vec![Update::Harnesses(
+        next_harness_read(),
+        Box::new(crate::bridge::demo_harnesses()),
+    )]);
     app.settle();
     expect(
         app.has_overlay(),
@@ -807,7 +808,7 @@ fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<
     let deep = serde_json::json!({"id": "deep", "name": "Thorough"});
     let alternate = serde_json::json!({"id": "alternate", "name": "Alternate"});
     let mut daemon = crate::bridge::demo_daemon_summary();
-    let catalog = |route, values, manifest: &Manifest, daemon: &DaemonSummary| -> Result<Update> {
+    let reply = |seq, route, values, manifest, daemon: &DaemonSummary| -> Result<Update> {
         let list = serde_json::from_value(serde_json::json!([{
             "kind": "acp", "capabilities": {}, "agents": [{
                 "id": "ri", "display_name": "Ri",
@@ -822,13 +823,14 @@ fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<
         }]))?;
         let catalog = crate::model::HarnessCatalog::from_list(list, true)
             .with_routed_select(daemon.select_source(), manifest);
-        Ok(Update::Harnesses(Box::new(catalog)))
+        Ok(Update::Harnesses(seq, Box::new(catalog)))
     };
     let legacy = Manifest {
         features: vec!["session.select".into()],
         ..Manifest::default()
     };
-    let unfiltered = catalog(endpoint, [&quick, &deep], &legacy, &daemon)?;
+    let seq = next_harness_read();
+    let unfiltered = reply(seq, endpoint, [&quick, &deep], &legacy, &daemon)?;
     app.push(&mut vec![unfiltered]);
     app.settle();
     app.open_overlay(OverlayRequest::NewSession(worktree));
@@ -836,7 +838,9 @@ fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<
     app.press("escape")?;
     assert!(!app.has_overlay(), "unfiltered select choices visible");
     let current = Manifest::current();
-    let catalog = |route, values, daemon: &DaemonSummary| catalog(route, values, &current, daemon);
+    let catalog = |route, values, daemon: &DaemonSummary| {
+        reply(next_harness_read(), route, values, &current, daemon)
+    };
     app.push(&mut vec![catalog(endpoint, [&quick, &deep], &daemon)?]);
     app.settle();
     app.open_overlay(OverlayRequest::NewSession(worktree));
@@ -858,8 +862,27 @@ fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<
             app.press(keys)?;
         }
         if keys == "down enter" && route == endpoint {
-            app.push(&mut vec![Update::HarnessesFailed]);
+            let (bridge, mut receiver) = crate::bridge::Bridge::single_slot();
+            bridge.send(Command::list_harnesses());
+            let Command::ListHarnesses(seq) = receiver.try_recv()? else {
+                panic!("expected a catalog read");
+            };
+            let late = reply(seq, endpoint, [&deep, &quick], &current, &daemon)?;
+            bridge.send(Command::ListPlugins);
+            bridge.send(Command::list_harnesses());
+            let mut failures = Vec::new();
+            bridge.mailbox().take(&mut failures);
+            app.push(&mut failures);
             app.settle();
+            let rev = app.with_state(|state, _| {
+                assert!(state.harnesses_failed, "missing queue failure");
+                state.harnesses_rev
+            });
+            app.push(&mut vec![late]);
+            app.settle();
+            let failed = app.with_state(|state, _| state.harnesses_failed);
+            assert!(failed, "late catalog cleared the queue failure");
+            assert_eq!(app.with_state(|state, _| state.harnesses_rev), rev);
             app.click_at(1286., 306.);
             assert!(app.has_overlay(), "Start accepted a failed refresh");
             let first = if expected.is_some() {
@@ -885,13 +908,13 @@ fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<
                 app.click_at(1286., 254.);
                 assert!(app.has_overlay(), "Start did not wait for the catalog");
             }
-            app.push(&mut vec![Update::HarnessesFailed]);
+            app.push(&mut vec![Update::HarnessesFailed(next_harness_read())]);
             app.settle();
             app.with_state(|state, _| state.commands.clear());
             app.click_at(1286., 254.);
             assert!(app.has_overlay(), "Start accepted a stale catalog");
             app.click_at(1300., 298.);
-            let retried = app.with_state(|state, _| state.commands == [Command::ListHarnesses]);
+            let retried = app.with_state(|state, _| state.commands == [Command::ListHarnesses(0)]);
             assert!(retried, "Retry did not request the harness list");
             assert!(app.has_overlay(), "Retry closed the picker");
             app.push(&mut vec![catalog(endpoint, [&quick, &deep], &daemon)?]);
