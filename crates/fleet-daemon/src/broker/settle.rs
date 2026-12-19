@@ -682,14 +682,10 @@ impl Inner {
                         "Delegate {child} generation {}: {message}",
                         stamp.generation
                     );
-                    if !inner
+                    // Parent retry notices are best-effort once per turn stamp and dropped on write error.
+                    let _ = inner
                         .capacity_notice(recipient, CAPACITY_RETRY_CODE, progress)
-                        .await
-                        && let Some(run) = inner.state.lock().runs.get_mut(&child)
-                        && run.capacity_progress == Some(stamp)
-                    {
-                        run.capacity_progress = None;
-                    }
+                        .await;
                 }
                 inner
                     .capacity_notice(child, CAPACITY_RETRY_CODE, message)

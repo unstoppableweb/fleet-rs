@@ -29,6 +29,10 @@ use super::spawn::launch_ctx;
 use super::state::{Caps, Job, Mail, ResumeJob, Run, State};
 use crate::error::{ServiceError, ServiceResult, UnsentCause};
 
+#[cfg(test)]
+pub(super) static FAIL_DISCARD_HELD: std::sync::LazyLock<crate::test_gate::FailOnce> =
+    std::sync::LazyLock::new(crate::test_gate::FailOnce::default);
+
 /// The refusal of a message to a stopped delegate.
 const STOPPED_DELEGATE: &str =
     "that delegate was stopped and cannot take messages; start a new one with fleet_delegate";
@@ -438,19 +442,22 @@ impl Inner {
         let (delivery, generation, status, phase, launched, pin) = match queued {
             Ok(queued) => queued,
             Err(error) => {
-                self.discard_held_followup(followup_id).await?;
+                let cleanup = self.discard_held_followup(child, followup_id).await;
                 if error.code == "delegate_retry_wait"
                     && let Some(applied) = settings
                     && let Some(previous_settings) = applied.previous
-                {
-                    self.sessions
+                    && let Err(restore_err) = self
+                        .sessions
                         .restore_followup_settings(
                             child,
                             previous_settings,
                             (applied.model, applied.effort),
                         )
-                        .await?;
+                        .await
+                {
+                    tracing::warn!(%child, %restore_err, "could not restore follow-up settings");
                 }
+                cleanup?;
                 return Err(error);
             }
         };
@@ -477,7 +484,7 @@ impl Inner {
         }
         match delivery {
             Delivery::Steer => {
-                self.discard_held_followup(followup_id).await?;
+                self.discard_held_followup(child, followup_id).await?;
                 // The actor checks reach once more right before the harness
                 // takes the steer (see `check_message_reach`).
                 let guard = (restart.is_none()).then(|| {
@@ -575,7 +582,17 @@ impl Inner {
         });
     }
 
-    async fn discard_held_followup(&self, id: Option<uuid::Uuid>) -> Result<(), ToolError> {
+    async fn discard_held_followup(
+        &self,
+        child: SessionId,
+        id: Option<uuid::Uuid>,
+    ) -> Result<(), ToolError> {
+        #[cfg(not(test))]
+        let _ = child;
+        #[cfg(test)]
+        if FAIL_DISCARD_HELD.take(child) {
+            return Err(ToolError::conflict("held follow-up cleanup failed"));
+        }
         if let Some(id) = id {
             self.deps
                 .store

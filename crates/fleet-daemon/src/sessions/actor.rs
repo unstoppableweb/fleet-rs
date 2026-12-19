@@ -2551,7 +2551,7 @@ impl Actor {
             }
             Command::Edit(c) => {
                 let EditCmd {
-                    patch,
+                    mut patch,
                     guard,
                     mode_edit,
                     reply,
@@ -2563,11 +2563,11 @@ impl Actor {
                         // right before the patch is applied.
                         Some(guard) => {
                             match self.env.deps.credentials.settled_check(|| guard()).await {
-                                Ok(_) => self.edit(&patch, mode_edit).await,
+                                Ok(_) => self.edit(&mut patch, mode_edit).await,
                                 Err(e) => Err(CallError::Rejected(e)),
                             }
                         }
-                        None => self.edit(&patch, mode_edit).await,
+                        None => self.edit(&mut patch, mode_edit).await,
                     },
                     Err(e) => Err(CallError::Rejected(e)),
                 };
@@ -2970,12 +2970,12 @@ impl Actor {
     /// `settle_settings` asks for before the next turn.
     async fn edit(
         &mut self,
-        patch: &RowPatch,
+        patch: &mut RowPatch,
         mode_edit: Option<super::index::ModeEditPending>,
     ) -> Result<Session, CallError> {
         {
             let row = self.live.row.lock();
-            if patch.superseded(&row) {
+            if patch.retain_expected(&row) {
                 return Ok(row.clone());
             }
             patch.check_settings(&row, self.live.background_truncated.load(Ordering::Acquire))?;
@@ -3008,7 +3008,8 @@ impl Actor {
                 }
             }
         }
-        let patch = adjusted.as_ref().unwrap_or(patch);
+        let unadjusted = adjusted.is_none();
+        let patch = adjusted.as_mut().unwrap_or(patch);
         let recorded = recorded_attempt(&self.live.row.lock());
         self.approval_mode = patch.permission_mode;
         if patch
@@ -3058,7 +3059,7 @@ impl Actor {
         }
         let (snapshot, changes_model_settings, previous_handoff) = {
             let mut guard = self.live.row.lock();
-            if patch.superseded(&guard) {
+            if patch.retain_expected(&guard) {
                 return Ok(guard.clone());
             }
             patch.check_live_focus(
@@ -3069,7 +3070,7 @@ impl Actor {
             let before = guard.permission_mode;
             let previous_handoff = guard.handoff.clone();
             let previous_pinned = guard.pinned;
-            let changes_model_settings = adjusted.is_none()
+            let changes_model_settings = unadjusted
                 && ((!patch.model.is_keep() && patch.model.value() != guard.model.as_ref())
                     || (!patch.reasoning_effort.is_keep()
                         && patch.reasoning_effort.value() != guard.reasoning_effort.as_ref()));

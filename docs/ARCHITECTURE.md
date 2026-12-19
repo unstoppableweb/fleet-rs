@@ -9323,13 +9323,16 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     The adapter sends the turn ID before the turn ends. The broker keeps the session, model,
     effort and speed. It refuses a retry if the endpoint ID or native sign-in choice changes.
     The capacity retry binds the route choice of the session, not the account behind it.
-    Fleet also requires the failed attempt's effective permission mode and
-    resolved model, including endpoint mapping. If either changes or is
-    unknown, Fleet refuses the retry.
+    Fleet binds the harness, endpoint, route digest, effective permission mode, effort and speed.
+    With `model` set, Fleet also binds the resolved model including endpoint mapping.
+    Fleet refuses retries if the mode or that resolution changes, is empty or is unknown.
+    With `model` unset, Fleet retries on the harness default and cannot detect upstream default model changes.
     Fleet defers child reports and refuses parent follow-ups while the capacity retry is pending.
-    Fleet restores only the fields the refused follow-up changed if they still hold the applied values.
+    Fleet restores each field the refused follow-up changed if it still holds the applied value.
+    Untouched and concurrently edited fields stay intact.
     It waits 60, 120, 300, 600 and 600 s, plus less than 30 s each time.
-    Each retry adds a child notice and a best-effort parent transcript notice: `Delegate <id> generation <n>: Capacity: retry <k>/5 in <seconds> s`.
+    Each retry adds a child notice. Fleet attempts the best-effort parent notice once per failed turn stamp
+    and drops it on transcript write error: `Delegate <id> generation <n>: Capacity: retry <k>/5 in <seconds> s`.
     Fleet logs write errors. Notices do not wake the parent or affect retries. The parent gets one final result on completion or exhaustion
     (`5 retries; 6 tries` after six refusals).
     Stopping only the parent ends its delegates' pending retry waits. Other

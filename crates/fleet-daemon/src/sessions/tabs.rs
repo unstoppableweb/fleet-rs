@@ -109,14 +109,18 @@ impl ValidatedSettings {
 }
 
 impl RowPatch {
-    pub(super) fn superseded(&self, row: &Session) -> bool {
-        self.expected_pair
-            .as_ref()
-            .and_then(|pair| pair.get())
-            .is_some_and(|(model, effort)| {
-                (!self.model.is_keep() && model != &row.model)
-                    || (!self.reasoning_effort.is_keep() && effort != &row.reasoning_effort)
-            })
+    pub(super) fn retain_expected(&mut self, row: &Session) -> bool {
+        let Some((model, effort)) = self.expected_pair.as_ref().and_then(|pair| pair.get()) else {
+            return false;
+        };
+        if !self.model.is_keep() && model != &row.model {
+            self.model = Change::Keep;
+            self.validated_settings = None;
+        }
+        if !self.reasoning_effort.is_keep() && effort != &row.reasoning_effort {
+            self.reasoning_effort = Change::Keep;
+        }
+        self.model.is_keep() && self.reasoning_effort.is_keep()
     }
 
     pub(super) fn check_live_focus(
@@ -573,7 +577,8 @@ impl Env {
     ) -> ServiceResult<Session> {
         patch.refuse_at_shutdown(self.is_closing())?;
         let mut row = self.load(id).await?;
-        if patch.superseded(&row) {
+        let mut patch = patch.clone();
+        if patch.retain_expected(&row) {
             return Ok(row);
         }
         patch.check_settings(&row, false)?;

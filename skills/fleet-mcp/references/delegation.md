@@ -212,17 +212,20 @@ runs. The result echoes the effective `model` / `reasoning_effort` when you pass
 By default, Fleet retries a failed Codex delegate turn if the provider message is exactly:
 `Selected model is at capacity. Please try a different model.` This does not apply to Claude or ACP.
 Fleet keeps the session, model and effort. It waits 60, 120, 300, 600 and 600 s, plus less than 30 s each time.
-Fleet refuses a retry if the failed attempt's effective permission mode or
-resolved model (including endpoint mapping) changes or is unknown.
-Each retry adds a child notice and a best-effort parent transcript notice: `Delegate <id> generation <n>: Capacity: retry <k>/5 in <seconds> s`.
+Fleet binds the harness, endpoint, route digest, effective permission mode, effort and speed.
+With `model` set, Fleet also binds the resolved model including endpoint mapping.
+Fleet refuses retries if the mode or that resolution changes, is empty or is unknown.
+With `model` unset, Fleet retries on the harness default and cannot detect upstream default model changes.
+Each retry adds a child notice. Fleet attempts the best-effort parent notice once per failed turn stamp
+and drops it on transcript write error: `Delegate <id> generation <n>: Capacity: retry <k>/5 in <seconds> s`.
 Fleet logs write errors. Notices do not wake the parent or affect retries. The parent gets one final
 result on completion or exhaustion (`5 retries; 6 tries` after six refusals).
 Set `[daemon].delegate_capacity_retries` to `false` to disable these retries.
 The separate HTTP switch, `[daemon].delegate_retries`, defaults to `false`.
 
 While a delegate waits to retry, Fleet refuses new parent follow-ups with the retryable error `delegate_retry_wait`. Fleet leaves the follow-up unsent. You can send it again after the wait ends.
-Fleet restores only the fields the follow-up changed if they still
-match the values the refused follow-up applied. Concurrent edits take priority.
+Fleet restores each field the refused follow-up changed if it still holds the applied value.
+Untouched and concurrently edited fields stay intact.
 During the wait, Fleet reports plain peer messages as accepted and queued.
 These messages and all previously queued peer mail stay queued after the wait ends.
 Fleet delivers them at the next event that wakes the session, not at the end of the wait. Fleet gives no delivery time.

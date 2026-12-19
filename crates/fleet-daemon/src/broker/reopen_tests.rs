@@ -17818,17 +17818,23 @@ async fn capacity_retry_keeps_settings_after_refusal() {
 #[tokio::test]
 async fn capacity_wait_restores_settings_of_refused_followup() {
     for (edit, park) in [(false, false), (true, false), (true, true)] {
-        check_refused_followup_settings(edit, park).await;
+        check_refused_settings(edit, park, Some("fake-deep"), "delegate_retry_wait").await;
     }
+    check_refused_settings(true, false, None, "delegate_retry_wait").await;
 }
 
-async fn check_refused_followup_settings(edit: bool, park: bool) {
+#[tokio::test]
+async fn capacity_wait_restores_settings_despite_cleanup_failure() {
+    check_refused_settings(false, false, Some("fake-deep"), "conflict").await;
+}
+
+async fn check_refused_settings(edit: bool, park: bool, initial: Option<&str>, code: &str) {
     let (rig, mut attempts) = retry_rig_with_option(1, false).await;
     let parent = rig.root_with_harness(HarnessKind::Codex, "fake:").await;
     let args = json!({
         "agent": "fake:chunks=1,steer=1,dispatch_gate=1",
         "prompt": format!("!wait\n!fail-retry {CAPACITY}"),
-        "model": "fake-deep",
+        "model": initial,
         "reasoning_effort": "low",
     });
     let (_, (child, turn)) = tokio::join!(rig.tool(parent, "fleet_delegate", args), async {
@@ -17838,8 +17844,11 @@ async fn check_refused_followup_settings(edit: bool, park: bool) {
     let host = rig.kernel.broker.tool_host(parent);
     let args = json!({
         "delegate": child, "message": "continue", "model": "fake-fast",
-        "reasoning_effort": (!edit || park).then_some("high")
+        "reasoning_effort": (!edit || park || initial.is_none()).then_some("high")
     });
+    if code == "conflict" {
+        super::control::FAIL_DISCARD_HELD.arm(child);
+    }
     let followup = host.call(ToolCallCtx::default(), "fleet_delegate_message", args);
     tokio::pin!(followup);
     wait_for("the follow-up effort", async || {
@@ -17873,7 +17882,7 @@ async fn check_refused_followup_settings(edit: bool, park: bool) {
     let refused = followup.await;
     let out: Value = serde_json::from_str(&refused.text).unwrap();
     assert!(refused.is_error);
-    assert_eq!(out["error"]["code"], "delegate_retry_wait");
+    assert_eq!(out["error"]["code"], code);
     let row = rig
         .inner()
         .deps
@@ -17884,8 +17893,7 @@ async fn check_refused_followup_settings(edit: bool, park: bool) {
         .unwrap();
     if edit {
         assert_eq!(row.reasoning_effort.as_deref(), Some("medium"));
-        let expected = if park { "fake-fast" } else { "fake-deep" };
-        assert_eq!(row.model.as_deref(), Some(expected));
+        assert_eq!(row.model.as_deref(), initial);
         return rig.kernel.shutdown().await;
     }
     assert_eq!(row.model.as_deref(), Some("fake-deep"));
