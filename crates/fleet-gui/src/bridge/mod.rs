@@ -563,7 +563,7 @@ pub struct NewSession {
     pub harness: HarnessRef,
     /// The route selected by the picker, if the catalog is route-specific.
     pub route: NewSessionRoute,
-    pub select: Option<Box<fleet_core::capabilities::SelectChoice>>,
+    pub select: Option<Box<(DaemonId, fleet_core::capabilities::SelectChoice)>>,
     /// Model id; `None` is the harness default.
     pub model: Option<CompactString>,
     /// Reasoning effort; `None` is the model's default.

@@ -859,6 +859,17 @@ fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<
             app.push(&mut vec![catalog(endpoint, [&deep, &quick])?]);
             app.settle();
             app.press("enter")?;
+            for state in [
+                ConnState::Reconnecting { attempt: 1 },
+                ConnState::Connected(daemon.clone()),
+            ] {
+                app.push(&mut vec![Update::Conn(state)]);
+                app.settle();
+                app.click_at(1286., 254.);
+                assert!(app.has_overlay(), "Start did not wait for the catalog");
+            }
+            app.push(&mut vec![catalog(endpoint, [&quick, &deep])?]);
+            app.settle();
         }
         if route == cold {
             app.push(&mut vec![catalog(cold, [&quick, &deep])?]);
@@ -869,7 +880,14 @@ fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<
         let [Action::CreateSession(choice)] = sent.as_slice() else {
             panic!("expected one session request at the visible Start button");
         };
-        let request = fleet_protocol::CreateSession::from(choice.clone());
+        let source = (daemon.pid, daemon.started_at);
+        let send = |id, manifest| choice.clone().send_to(id, manifest, std::convert::identity);
+        if expected == Some("quick") {
+            let other = (daemon.pid + 1, daemon.started_at);
+            assert!(send(other, &current).is_none(), "sent to another daemon");
+            assert!(send(source, &legacy).is_none(), "sent to a legacy daemon");
+        }
+        let request = send(source, &current).context("matching daemon refused the session")?;
         assert_eq!(request.endpoint, Some(route));
         assert_eq!(request.model, None);
         assert_eq!(

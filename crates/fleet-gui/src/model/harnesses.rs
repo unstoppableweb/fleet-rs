@@ -211,6 +211,7 @@ pub struct HarnessCatalog {
     can_set_speed: bool,
     can_handoff: bool,
     pub(crate) select_daemon: Option<crate::bridge::DaemonId>,
+    pub(crate) awaiting_refresh: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -295,6 +296,7 @@ impl HarnessCatalog {
             can_set_speed: false,
             can_handoff: false,
             select_daemon: None,
+            awaiting_refresh: false,
         }
     }
 
@@ -304,11 +306,14 @@ impl HarnessCatalog {
         daemon: crate::bridge::DaemonId,
         manifest: &fleet_protocol::Manifest,
     ) -> Self {
-        use fleet_protocol::handshake::feature;
-        let supported = manifest.has_feature(feature::SESSION_SELECT)
-            && manifest.has_feature(feature::SESSION_ROUTED_SELECT);
-        self.select_daemon = supported.then_some(daemon);
+        self.select_daemon = Self::supports_select(manifest).then_some(daemon);
         self
+    }
+
+    pub(crate) fn supports_select(manifest: &fleet_protocol::Manifest) -> bool {
+        use fleet_protocol::handshake::feature;
+        manifest.has_feature(feature::SESSION_SELECT)
+            && manifest.has_feature(feature::SESSION_ROUTED_SELECT)
     }
 
     /// Says whether the daemon can change a session's permission mode.

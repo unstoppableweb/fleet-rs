@@ -55,6 +55,7 @@ pub(super) struct NewSessionMenu {
     select_label: Option<SharedString>,
     select_choices: Vec<SelectChoice>,
     select: Option<SelectChoice>,
+    select_daemon: Option<crate::bridge::DaemonId>,
     effort_menu: Entity<Dropdown>,
     /// The chosen model (`None`: the harness default).
     model: Option<SharedString>,
@@ -148,6 +149,7 @@ impl NewSessionMenu {
             select_label: None,
             select_choices: Vec::new(),
             select: None,
+            select_daemon: None,
             effort_menu,
             model: (!defaults.model.is_empty()).then(|| defaults.model.into()),
             endpoint: defaults.endpoint,
@@ -215,7 +217,9 @@ impl NewSessionMenu {
                     });
                 }
             }
+            route_changed |= self.select_daemon != s.harnesses.select_daemon;
             route_changed |= endpoint != self.endpoint;
+            self.select_daemon = s.harnesses.select_daemon;
             if route_changed {
                 self.select = None;
             }
@@ -252,7 +256,7 @@ impl NewSessionMenu {
         let selected = choices
             .iter()
             .position(|choice| Some(choice) == self.select.as_ref());
-        if selected.is_none() {
+        if selected.is_none() && self.state.read(cx).picker_ready() {
             self.select = None;
         }
         self.select_menu.update(cx, |dropdown, cx| {
@@ -285,6 +289,9 @@ impl NewSessionMenu {
     }
 
     fn start(&mut self, cx: &mut Context<'_, Self>) {
+        if !self.state.read(cx).picker_ready() {
+            return;
+        }
         if self
             .state
             .read(cx)
@@ -310,7 +317,7 @@ impl NewSessionMenu {
             worktree: self.worktree,
             harness: self.harness.clone(),
             route,
-            select: self.select.clone().map(Box::new),
+            select: self.select_daemon.zip(self.select.clone()).map(Box::new),
             model: model.clone().map(Into::into),
             reasoning_effort: effort.clone().map(Into::into),
             permission_mode: Some(selected_permission(
@@ -555,7 +562,7 @@ impl Render for NewSessionMenu {
             .read(cx)
             .session_disabled_reason(self.worktree)
             .map(str::to_owned);
-        let startable = disabled.is_none() && {
+        let startable = disabled.is_none() && self.state.read(cx).picker_ready() && {
             let s = self.state.read(cx);
             !s.harnesses.is_loaded()
                 || s.harnesses
@@ -1029,6 +1036,7 @@ mod route_contract {
                 true,
             );
             state.model = Model::from_snapshot(snapshot, ExpandDefaults::default());
+            state.conn = crate::bridge::ConnState::Connected(crate::bridge::demo_daemon_summary());
             state.harnesses = catalog(displayed_endpoint);
             state.new_session.harness = HarnessRef {
                 kind: HarnessKind::Acp,

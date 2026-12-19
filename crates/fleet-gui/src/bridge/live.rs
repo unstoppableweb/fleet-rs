@@ -251,7 +251,7 @@ async fn session(
                 request_relist(&sub, &mut resync, &mut relist, defaults);
             }
             _ = ticker.tick() => {
-                tick(&sub, mailbox, &mut shown, &mut last_status).await;
+                tick(&sub, mailbox, reads, &mut shown, &mut last_status).await;
             }
             () = inbox.refresh.notified() => {
                 request_relist(&sub, &mut resync, &mut relist, defaults);
@@ -688,6 +688,7 @@ fn absorb(item: SubscriptionItem, batch: &mut Vec<Update>) -> bool {
 async fn tick(
     sub: &ResumableSubscription,
     mailbox: &Mailbox,
+    reads: &Reads,
     shown: &mut ConnState,
     last_status: &mut Option<Instant>,
 ) {
@@ -707,6 +708,7 @@ async fn tick(
     // (after a lag) is not: the transcript and refusals stay.
     let connection = sub.clients();
     if needs_summary(shown, connection) {
+        reads.supersede(List::Harnesses);
         *shown = ConnState::Connected(summary(client, connection));
         mailbox.push(Update::Conn(shown.clone()));
     }

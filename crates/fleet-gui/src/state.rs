@@ -686,9 +686,14 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub(crate) fn picker_ready(&self) -> bool {
+        matches!(self.conn, ConnState::Connected(_)) && !self.harnesses.awaiting_refresh
+    }
+
     pub(crate) fn can_offer_select(&self) -> bool {
         matches!(&self.conn, ConnState::Connected(daemon)
-            if self.harnesses.select_daemon == Some((daemon.pid, daemon.started_at)))
+            if !self.harnesses.awaiting_refresh
+                && self.harnesses.select_daemon == Some((daemon.pid, daemon.started_at)))
     }
 
     /// Whether the connected daemon can fork sessions
@@ -1640,6 +1645,7 @@ impl AppState {
         // The harness list comes with every new connection (a restarted
         // daemon may have other agents and models).
         if fresh {
+            self.harnesses.awaiting_refresh = self.harnesses.select_daemon.is_some();
             self.harnesses_due = true;
             // A refusal was about the daemon of the last connection: a new
             // or restarted one may serve Focus Mode, so the toggle tries again.

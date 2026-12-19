@@ -307,6 +307,21 @@ async fn stop_then_hide<T>(
     hide.await.map(drop)
 }
 
+impl NewSession {
+    pub(crate) fn send_to<T>(
+        self,
+        daemon: super::DaemonId,
+        manifest: &fleet_protocol::Manifest,
+        send: impl FnOnce(CreateSession) -> T,
+    ) -> Option<T> {
+        let valid = self
+            .select
+            .as_ref()
+            .is_none_or(|choice| choice.0 == daemon && HarnessCatalog::supports_select(manifest));
+        valid.then(|| send(self.into()))
+    }
+}
+
 impl From<NewSession> for CreateSession {
     fn from(new: NewSession) -> Self {
         let (endpoint, no_endpoint) = match new.route {
@@ -317,7 +332,7 @@ impl From<NewSession> for CreateSession {
         Self {
             mcp_servers: None,
             labels: fleet_core::session_labels::SessionLabels::default(),
-            select: new.select,
+            select: new.select.map(|choice| Box::new(choice.1)),
             harness: new.harness,
             worktree: Some(new.worktree),
             cwd: None,
@@ -343,7 +358,14 @@ async fn run(
 ) -> Result<(), ClientError> {
     match action {
         Action::CreateSession(new) => {
-            let session = client.create_session(new.into()).await?;
+            let source = (client.daemon().pid, client.daemon().started_at);
+            let target = FailureTarget::CreateSession(new.worktree);
+            let send = new.send_to(source, client.manifest(), |req| client.create_session(req));
+            let Some(send) = send else {
+                mailbox.push(target.update("Reopen the session picker to check the model.".into()));
+                return Ok(());
+            };
+            let session = send.await?;
             mailbox.push(Update::SelectSession(session.id));
         }
         Action::SendTurn {
