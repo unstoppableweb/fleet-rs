@@ -2072,6 +2072,58 @@ async fn accepted_stop_waits_for_a_durable_intent_and_retires_after_publication(
 }
 
 #[tokio::test(start_paused = true)]
+async fn watchdog_waits_for_reap_before_exit() {
+    use crate::pool::Pool;
+    use fleet_harness::HarnessEvent::LocalTurnEnd;
+
+    let config = AcpAgentConfig::new(ANTIGRAVITY_ID, "unused");
+    let conn = Connection::in_memory_with_config(STALL, config);
+    let (conn, mut peer) = connect_prompt_peer(conn).await;
+    let up = conn.wait_ready().await.unwrap();
+    let pool = Pool::with_test_connection(Arc::clone(&conn));
+    let mode = PermissionMode::Ask;
+    let cx = up.cx.clone();
+    let (launch, mut events) = launch_in_mode(cx, conn, false, mode);
+    let conn = &launch.conn;
+    let session = attach_on_pool(&launch, &pool).await;
+    session.shared.ready.store(true, Ordering::Release);
+    let turn = TurnId::new();
+    let input = TurnInput::text("ping");
+    session.start_turn(turn, input).await.unwrap();
+    assert_eq!(peer.recv().await["method"], "session/prompt");
+    let native = "synthetic-session";
+    let update = json!({
+        "sessionUpdate": "tool_call", "toolCallId": "call",
+        "title": "shell", "name": "run_command",
+        "status": "in_progress", "rawOutput": "started"
+    });
+    conn.router.route_update(native, update).await;
+    let started = Instant::now();
+    let local = async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if let LocalTurnEnd { turn, .. } = event {
+                break turn;
+            }
+        }
+    };
+    let limit = Duration::from_hours(1);
+    let ended = tokio::time::timeout(limit + STALL, local).await;
+    assert_eq!(ended.unwrap(), turn);
+    assert!(started.elapsed() >= limit);
+    assert_eq!(peer.recv().await["method"], "session/cancel");
+    let held = STALL + STALL / 2;
+    let early = tokio::time::timeout(held, events.recv()).await;
+    assert!(early.is_err(), "watchdog published exit before reap");
+    assert!(conn.is_empty() && conn.is_dead());
+    assert!(conn.prompts.pending(native));
+    conn.prompts.exited();
+    let exit = events.recv().await.unwrap();
+    assert!(matches!(exit, HarnessEvent::Exited { error: None }));
+    assert!(started.elapsed() < limit + STALL * 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn silent_agy_run_command_fails_turn_and_retires_route() {
     use fleet_core::event::ToolStatus;
 

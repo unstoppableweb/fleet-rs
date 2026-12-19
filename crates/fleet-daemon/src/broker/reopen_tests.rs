@@ -8837,6 +8837,65 @@ async fn cutover_committed_dispatch_retries_and_ends_on_its_original_turn() {
 }
 
 #[tokio::test]
+async fn watchdog_local_end_keeps_owner_until_exit() {
+    use fleet_core::event::{EventKind, TurnOutcome};
+    use fleet_protocol::event::{EventBody, SubscriptionFilter};
+
+    tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let sink = rig.probe.sink(root);
+        let mut sub = rig
+            .kernel
+            .bus()
+            .subscribe(SubscriptionFilter::default(), None)
+            .unwrap();
+        let turn = rig.send(root, "!wait").await;
+        restart_event(&mut sub, |body| {
+            matches!(body, EventBody::Session { event, .. }
+                if event.session == root && matches!(event.kind,
+                    EventKind::TurnStarted { turn: id, .. }
+                    if id == turn))
+        })
+        .await;
+        let owner = retry_owner(&rig, root).await;
+        assert!(owner.has_execution_fence());
+        assert_eq!(owner.turn.unwrap().turn, turn);
+        sink.send(HarnessEvent::LocalTurnEnd {
+            turn,
+            outcome: TurnOutcome::Failed {
+                message: "run_command timed out".into(),
+                retryable: false,
+            },
+            usage: None,
+        })
+        .await
+        .unwrap();
+        restart_event(&mut sub, |body| {
+            matches!(body, EventBody::Session { event, .. }
+                if event.session == root && matches!(event.kind,
+                    EventKind::TurnEnded { turn: id, .. }
+                    if id == turn))
+        })
+        .await;
+        rig.actor_idle(root).await;
+        assert_eq!(retry_owner(&rig, root).await, owner);
+        sink.send(HarnessEvent::Exited { error: None })
+            .await
+            .unwrap();
+        sink.closed().await;
+        assert_eq!(rig.state(root).await, SessionState::Parked);
+        assert!(!retry_owner(&rig, root).await.has_execution_fence());
+        rig.resume(root).await;
+        assert_ne!(rig.send(root, "continue").await, turn);
+        rig.kernel.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn cutover_confirmed_exit_releases_an_uncharged_turn() {
     assert_uncharged_exit_owner(true).await;
 }

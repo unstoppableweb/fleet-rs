@@ -6902,9 +6902,14 @@ its answer must belong to the same sole active prompt.
 For Antigravity, a turn with an active `run_command` times out after 60 minutes
 without turn progress. The timer counts only time outside approval waits.
 Fleet requests cancellation, fails the turn, and marks the unfinished tool
-call failed. Fleet retires the adapter when its lease is released and preserves
-the existing process-exit checks. Running the command again requires a new
-request.
+call failed. Fleet retires the adapter and releases its wire slot
+before reporting exit so the pool can reap the idle process. Without
+a confirmed native close, Fleet waits for that process to exit.
+A silent peer can use the whole wire drain budget before forced
+shutdown starts. Allow one more drain interval for reap within the
+existing exit and shutdown cutoffs. The local end and cancel do not
+release the broker owner. If exit remains unconfirmed, the owner
+stays fenced. Running the command again requires a new request.
 
 A `/compact` prompt has 120 seconds to reply by default. The actor checks
 its queued replies before enforcing the deadline. If there is no reply,

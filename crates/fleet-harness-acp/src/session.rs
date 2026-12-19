@@ -8854,13 +8854,14 @@ impl Actor {
             .stall_timeout()
             .min(Duration::from_secs(10));
         let reply_limit = self.tuning.close_timeout.min(Duration::from_secs(5));
+        let end = started + STORE_TIMEOUT + local_limit + reply_limit;
         let mut attempt = None;
         let mut exit_settlement = None;
         if let Some(journal) = &self.shared.journal
             && !self.shared.unresolved_open.load(Ordering::Acquire)
         {
-            let bound = (started + STORE_TIMEOUT + local_limit + reply_limit + STORE_TIMEOUT)
-                .saturating_duration_since(Instant::now());
+            let due = end + STORE_TIMEOUT;
+            let bound = due.saturating_duration_since(Instant::now());
             let deadline = fleet_core::Timestamp(
                 fleet_core::Timestamp::now()
                     .0
@@ -8989,8 +8990,7 @@ impl Actor {
                 .await
                 .unwrap_or(false);
         }
-        let reply_deadline =
-            (Instant::now() + reply_limit).min(started + STORE_TIMEOUT + local_limit + reply_limit);
+        let reply_deadline = (Instant::now() + reply_limit).min(end);
         let mut settled = !native_close;
         let mut close_dispatched = false;
         let mut close_confirmed = false;
@@ -9070,6 +9070,13 @@ impl Actor {
         {
             journal.journal.remember_closed(key, *id);
         }
+        if timed_out && emit && !close_confirmed {
+            self.shared.release_wire();
+            let until = end.min(deadline + local_limit);
+            let until = self.shared.conn.control_deadline(until);
+            let reap = self.shared.conn.prompts.wait_for_exit();
+            let _ = tokio::time::timeout_at(until, reap).await;
+        }
         let committed = attempt.map(|(key, attempt)| {
             let (committed, received) = oneshot::channel();
             let outcome = error.as_ref().map_or(Ok(()), |reason| {
@@ -9078,13 +9085,12 @@ impl Actor {
                     settled,
                 })
             });
+            let commit_by = Instant::now().min(end) + STORE_TIMEOUT;
             *self.shared.acp_exit.lock() = Some(AcpExit {
                 key: key.clone(),
                 attempt,
                 outcome,
-                commit_before: (Instant::now() + STORE_TIMEOUT)
-                    .min(started + STORE_TIMEOUT + local_limit + reply_limit + STORE_TIMEOUT)
-                    .into_std(),
+                commit_before: commit_by.into_std(),
                 committed,
             });
             (received, key, attempt)
