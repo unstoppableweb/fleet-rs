@@ -441,12 +441,11 @@ impl Credentials {
         floor: PermissionMode,
     ) -> ProcessGuard {
         let identity = ProcessIdentity { pid, start_time };
-        let guard = self.register_process(identity, session, floor);
-        self.sweep_exited();
-        guard
+        self.register_process(identity, session, floor)
     }
 
-    /// Registers a binding without probing. Sweep after releasing the session lock.
+    /// Registers a binding without probing; exited history is reclaimed at
+    /// credential issue and unbind.
     #[must_use]
     pub(crate) fn register_process(
         self: &Arc<Self>,

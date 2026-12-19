@@ -106,8 +106,6 @@ impl ProcessBindings {
             .credentials
             .register_process(identity, self.session, floor);
         state.identities.insert(identity, guard);
-        drop(state);
-        self.credentials.sweep_exited();
     }
 
     /// The harness process identities bound to this session (usually one),
