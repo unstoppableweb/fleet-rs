@@ -444,8 +444,12 @@ async fn open_sends_thread_start_with_policy_instructions_and_config() {
     let driver = rig.driver.clone();
     let open = tokio::spawn(async move { driver.open(s, sink).await });
     let mut server = rig.servers.recv().await.unwrap();
-    let params = server.answer_thread_start("th-1").await;
+    let mut params = server.answer_thread_start("th-1").await;
     let session = open.await.unwrap().unwrap();
+    params["config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("shell_environment_policy.set.PATH");
     assert_eq!(
         params,
         json!({
@@ -2840,7 +2844,10 @@ async fn patch_shim_thread_config(cfg: CodexConfig, spec: SessionSpec) -> Value 
 async fn patch_shim_preserves_configured_shell_path() {
     const PATH_KEY: &str = "shell_environment_policy.set.PATH";
     let temp = tempfile::tempdir().unwrap();
-    for (ferric, expected) in [(false, "/thread/bin"), (true, "/ferric/bin:/bin")] {
+    for (ferric, expected) in [
+        (false, "/thread/bin:/opt/homebrew/bin:/usr/local/bin"),
+        (true, "/ferric/bin:/bin:/opt/homebrew/bin:/usr/local/bin"),
+    ] {
         let cfg = CodexConfig {
             binary: "sh".into(),
             patch_bin: Some(temp.path().to_owned()),
@@ -3422,7 +3429,8 @@ async fn ambient_mcp_servers_are_disabled_per_thread() {
     });
     let (sink, _events) = channel(16);
     let driver = rig.driver.clone();
-    let s = spec();
+    let mut s = spec();
+    s.env.push(("PATH".into(), Some("/fixture/bin".into())));
     let open = tokio::spawn(async move { driver.open(s, sink).await });
     let mut server = rig.servers.recv().await.unwrap();
     let read = server.expect("config/read").await;
@@ -3430,7 +3438,7 @@ async fn ambient_mcp_servers_are_disabled_per_thread() {
     server
         .reply(
             &read,
-            json!({"config": {"mcp_servers": {
+            json!({"config": {"shell_environment_policy": {"exclude": ["PATH"]}, "mcp_servers": {
                 "node_repl": {"command": "x", "enabled": true},
                 "off": {"command": "y", "enabled": false},
                 "fleet": {"url": "http://x", "enabled": true},
@@ -3454,7 +3462,8 @@ async fn config_read_failure_does_not_fail_the_open() {
     });
     let (sink, _events) = channel(16);
     let driver = rig.driver.clone();
-    let s = spec();
+    let mut s = spec();
+    s.env.push(("PATH".into(), None));
     let open = tokio::spawn(async move { driver.open(s, sink).await });
     let mut server = rig.servers.recv().await.unwrap();
     let read = server.expect("config/read").await;
@@ -4214,6 +4223,7 @@ async fn explicit_mcp_servers_survive_the_ambient_cleanup() {
     let (sink, _events) = channel(16);
     let driver = rig.driver.clone();
     let mut s = spec();
+    s.env.push(("PATH".into(), None));
     s.mcp_servers = vec![McpServerSpec {
         name: "node_repl".into(),
         transport: McpTransport::Stdio {

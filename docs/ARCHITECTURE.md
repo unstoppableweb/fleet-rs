@@ -5994,7 +5994,7 @@ counts against its original placement key, not against other placement keys.
 After removing or changing every entry that names the variable, restart the
 daemon to restore normal inheritance.
 
-On Unix, if the inherited `PATH` is set and nonempty, Fleet appends `/opt/homebrew/bin` and `/usr/local/bin` to it for Claude, Codex and ACP harness launches. Fleet skips each directory that is already in `PATH`. Explicit launch overrides can still replace or remove `PATH`.
+On Unix, Fleet appends missing `/opt/homebrew/bin` and `/usr/local/bin` entries to the effective nonempty `PATH` for Claude and ACP launches and Codex thread shells. Explicit removals and empty values are preserved. Codex thread overrides require a UTF-8 `PATH` and respect explicit native shell policy when available.
 
 | Daemon environment source or carrier | Does this source add a name to the bound set? | Explicit delivery: what is kept, where, and for whom | Default inheritance **before** removal (not explicit delivery) | Scope in PR 259 |
 |---|---|---|---|---|

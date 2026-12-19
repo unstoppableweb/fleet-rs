@@ -79,7 +79,7 @@ impl EnvPolicy {
         Self::allowlist(SAFE_ENV_ALLOWLIST)
     }
 
-    /// Add the fixed Unix search directories before applying later launch edits.
+    /// Append missing Unix fallback directories to the effective nonempty PATH.
     #[must_use]
     pub fn with_harness_path(self) -> Self {
         let path = match self.ops.iter().rev().find(|op| match op {
@@ -94,8 +94,8 @@ impl EnvPolicy {
             },
         };
         match path.as_deref().and_then(harness_path) {
-            Some(path) => self.set("PATH", path),
-            None => self,
+            Some(normalized) if path.as_ref() != Some(&normalized) => self.set("PATH", normalized),
+            _ => self,
         }
     }
 
