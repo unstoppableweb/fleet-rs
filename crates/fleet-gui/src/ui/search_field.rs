@@ -134,6 +134,7 @@ pub struct SearchFieldButton {
     label: SharedString,
     ghost: bool,
     active: Option<u32>,
+    focused: bool,
     on_click: Option<ClickHandler>,
 }
 
@@ -147,6 +148,7 @@ impl SearchFieldButton {
             label: label.into(),
             ghost: false,
             active: None,
+            focused: false,
             on_click: None,
         }
     }
@@ -165,6 +167,13 @@ impl SearchFieldButton {
         self
     }
 
+    /// It has the keyboard: drawn with the focus line.
+    #[must_use]
+    pub const fn focused(mut self, focused: bool) -> Self {
+        self.focused = focused;
+        self
+    }
+
     /// Runs on a click.
     #[must_use]
     pub fn on_click(
@@ -177,7 +186,7 @@ impl SearchFieldButton {
 }
 
 impl RenderOnce for SearchFieldButton {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = *cx.global::<Theme>();
         let (fill, ink) = match (self.active, self.ghost) {
             (Some(_), _) => (Some(t.fg_primary), t.bg_base),
@@ -189,6 +198,9 @@ impl RenderOnce for SearchFieldButton {
         let mut el = div().id(self.id);
         if let Some(fill) = fill {
             el = el.bg(fill);
+        }
+        if self.focused {
+            el = el.hairline(hairline(window)).border_color(t.line_focus);
         }
         el.relative()
             .flex_none()

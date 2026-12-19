@@ -22,8 +22,9 @@ use gpui::{
 };
 
 use crate::actions::{
-    Activate, CollapseOrParent, ExpandOrChild, MoveRowDown, MoveRowUp, PageDown, PageUp,
-    SIDEBAR_CONTEXT, SelectFirst, SelectLast, SelectNext, SelectPrev,
+    Activate, CollapseOrParent, ExpandOrChild, FocusNavFilter, MoveRowDown, MoveRowUp,
+    NAV_FILTER_CONTEXT, NAV_SEARCH_CONTEXT, OpenNavFilter, PageDown, PageUp, SIDEBAR_CONTEXT,
+    SelectFirst, SelectLast, SelectNext, SelectPrev,
 };
 use crate::bridge::Action;
 use crate::model::nav_filter::{NO_PARENT, sticky_stack};
@@ -115,6 +116,8 @@ pub struct Sidebar {
     pub focus: FocusHandle,
     /// The search field's text (the model owns the query it sets).
     search: Entity<TextInput>,
+    /// The Filter button's keyboard focus (Tab from the field).
+    filter_focus: FocusHandle,
     /// The filter the list was last scrolled to the top for.
     nav_epoch: u64,
     _observe: Subscription,
@@ -171,6 +174,7 @@ impl Sidebar {
             drag: None,
             auto_scroll: None,
             focus: cx.focus_handle(),
+            filter_focus: cx.focus_handle(),
             search,
             nav_epoch: 0,
             _observe: observe,
@@ -182,6 +186,23 @@ impl Sidebar {
     #[cfg(feature = "headless")]
     pub(crate) fn search_input(&self) -> Entity<TextInput> {
         self.search.clone()
+    }
+
+    /// How far the row list is scrolled, in pixels (headless checks).
+    #[cfg(feature = "headless")]
+    pub(crate) fn scroll_top(&self) -> f32 {
+        -self.scroll.0.borrow().base_handle.offset().y.as_f32()
+    }
+
+    /// Where a drag of `key` would drop at `pointer` (headless checks).
+    #[cfg(feature = "headless")]
+    pub(crate) fn drop_target_for(
+        &self,
+        key: NodeKey,
+        pointer: Point<Pixels>,
+        cx: &Context<'_, Self>,
+    ) -> Option<DropTarget> {
+        self.drop_target_at(key, pointer, cx)
     }
 
     /// The cached PR tooltip, also used by the headless sidebar preview.
@@ -259,9 +280,18 @@ impl Sidebar {
             .focused(self.search.focus_handle(cx).is_focused(window))
             .count(count)
             .end(
-                SearchFieldButton::new("nav-filter", IconName::ListFilter, label)
-                    .active(on)
-                    .on_click(cx.listener(|this, _, _, cx| this.open_filter_menu(cx))),
+                div()
+                    .key_context(NAV_FILTER_CONTEXT)
+                    .track_focus(&self.filter_focus)
+                    .on_action(cx.listener(|this, _: &OpenNavFilter, _, cx| {
+                        this.open_filter_menu(cx);
+                    }))
+                    .child(
+                        SearchFieldButton::new("nav-filter", IconName::ListFilter, label)
+                            .active(on)
+                            .focused(self.filter_focus.is_focused(window))
+                            .on_click(cx.listener(|this, _, _, cx| this.open_filter_menu(cx))),
+                    ),
             );
         if has_query {
             field = field.on_clear(cx.listener(|this, _, window, cx| {
@@ -270,6 +300,11 @@ impl Sidebar {
             }));
         }
         div()
+            .key_context(NAV_SEARCH_CONTEXT)
+            .on_action(cx.listener(|this, _: &FocusNavFilter, window, cx| {
+                window.focus(&this.filter_focus, cx);
+                cx.notify();
+            }))
             .flex_none()
             .h(px(SEARCH_ROW_HEIGHT))
             .p(px(8.))
@@ -348,7 +383,9 @@ impl Sidebar {
                     .left_0()
                     .right_0()
                     .h(px(height))
-                    .occlude()
+                    // Clicks land on the pinned rows; the wheel still
+                    // scrolls the list under them.
+                    .block_mouse_except_scroll()
                     .children(pinned),
             )
             .into_any_element()
@@ -473,6 +510,11 @@ impl Sidebar {
             return None;
         }
         let offset = self.scroll.0.borrow().base_handle.offset();
+        // Nothing drops on or under the pinned rows: the rows they cover are
+        // not where the pointer is.
+        if (pointer.y - bounds.top()).as_f32() < self.sticky_bottom(offset.y, cx) {
+            return None;
+        }
         let state = self.state.read(cx);
         let rows = state.model.rows();
         let boundary = row_boundary(pointer.y, bounds.top(), offset.y, rows.len());
@@ -484,6 +526,21 @@ impl Sidebar {
         } else {
             state.model.drop_target(key, boundary)
         }
+    }
+
+    /// Where the pinned rows end, from the top of the list (0 with none).
+    fn sticky_bottom(&self, offset_y: Pixels, cx: &Context<'_, Self>) -> f32 {
+        let model = &self.state.read(cx).model;
+        sticky_stack(
+            model.rows(),
+            model.row_parents(),
+            -offset_y.as_f32(),
+            ROW_HEIGHT,
+            STICKY_ROWS,
+        )
+        .iter()
+        .map(|p| p.top + ROW_HEIGHT)
+        .fold(0.0, f32::max)
     }
 
     fn list_bounds(&self) -> gpui::Bounds<Pixels> {
@@ -1796,62 +1853,10 @@ impl Render for Sidebar {
 
         div()
             .id("sidebar")
-            .key_context(SIDEBAR_CONTEXT)
-            .track_focus(&self.focus)
             .size_full()
             .flex()
             .flex_col()
             .bg(theme.bg_depth)
-            .on_action(cx.listener(|this, _: &SelectNext, _, cx| {
-                this.navigate(cx, |m| m.move_selection(1));
-            }))
-            .on_action(cx.listener(|this, _: &SelectPrev, _, cx| {
-                this.navigate(cx, |m| m.move_selection(-1));
-            }))
-            .on_action(cx.listener(|this, _: &PageDown, _, cx| {
-                this.navigate(cx, |m| m.move_selection(PAGE));
-            }))
-            .on_action(cx.listener(|this, _: &PageUp, _, cx| {
-                this.navigate(cx, |m| m.move_selection(-PAGE));
-            }))
-            .on_action(cx.listener(|this, _: &SelectFirst, _, cx| {
-                this.navigate(cx, Model::select_first);
-            }))
-            .on_action(cx.listener(|this, _: &SelectLast, _, cx| {
-                this.navigate(cx, Model::select_last);
-            }))
-            .on_action(cx.listener(|this, _: &CollapseOrParent, _, cx| {
-                this.navigate(cx, Model::collapse_or_parent);
-            }))
-            .on_action(cx.listener(|this, _: &ExpandOrChild, _, cx| {
-                this.navigate(cx, Model::expand_or_child);
-            }))
-            .on_action(cx.listener(|this, _: &Activate, _, cx| {
-                this.navigate(cx, Model::activate);
-                this.focus_selected_composer(cx);
-            }))
-            .on_action(cx.listener(|this, _: &MoveRowUp, _, cx| {
-                // A pinned copy's key: it never moves.
-                if let Some(key) = this.state.read(cx).model.selected_key() {
-                    this.state
-                        .update(cx, |state, cx| state.move_row(key, false, cx));
-                }
-            }))
-            .on_action(cx.listener(|this, _: &MoveRowDown, _, cx| {
-                // A pinned copy's key: it never moves.
-                if let Some(key) = this.state.read(cx).model.selected_key() {
-                    this.state
-                        .update(cx, |state, cx| state.move_row(key, true, cx));
-                }
-            }))
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && this.drag.take().is_some() {
-                    this.auto_scroll = None;
-                    cx.stop_active_drag(window);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-            }))
             .child(
                 div()
                     .flex_none()
@@ -1870,56 +1875,117 @@ impl Render for Sidebar {
                     .child(Self::projects_menu_button(cx)),
             )
             .child(self.search_row(window, cx))
+            // The tree's keys (j, k, h, l, space...) are scoped to the tree, so
+            // the search field above it types them.
             .child(
                 div()
-                    .id("sidebar-row-list")
-                    .relative()
+                    .key_context(SIDEBAR_CONTEXT)
+                    .track_focus(&self.focus)
                     .flex_1()
                     .min_h_0()
-                    .w_full()
-                    .on_drag_move(cx.listener(
-                        |this, event: &DragMoveEvent<RowDrag>, window, cx| {
-                            this.row_drag_moved(event, window, cx);
-                        },
-                    ))
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseUpEvent, _, cx| {
-                            this.row_drag_released(event.position, cx);
-                        }),
-                    )
-                    .on_mouse_up_out(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseUpEvent, _, cx| {
-                            this.row_drag_released(event.position, cx);
-                        }),
-                    )
+                    .flex()
+                    .flex_col()
+                    .on_action(cx.listener(|this, _: &SelectNext, _, cx| {
+                        this.navigate(cx, |m| m.move_selection(1));
+                    }))
+                    .on_action(cx.listener(|this, _: &SelectPrev, _, cx| {
+                        this.navigate(cx, |m| m.move_selection(-1));
+                    }))
+                    .on_action(cx.listener(|this, _: &PageDown, _, cx| {
+                        this.navigate(cx, |m| m.move_selection(PAGE));
+                    }))
+                    .on_action(cx.listener(|this, _: &PageUp, _, cx| {
+                        this.navigate(cx, |m| m.move_selection(-PAGE));
+                    }))
+                    .on_action(cx.listener(|this, _: &SelectFirst, _, cx| {
+                        this.navigate(cx, Model::select_first);
+                    }))
+                    .on_action(cx.listener(|this, _: &SelectLast, _, cx| {
+                        this.navigate(cx, Model::select_last);
+                    }))
+                    .on_action(cx.listener(|this, _: &CollapseOrParent, _, cx| {
+                        this.navigate(cx, Model::collapse_or_parent);
+                    }))
+                    .on_action(cx.listener(|this, _: &ExpandOrChild, _, cx| {
+                        this.navigate(cx, Model::expand_or_child);
+                    }))
+                    .on_action(cx.listener(|this, _: &Activate, _, cx| {
+                        this.navigate(cx, Model::activate);
+                        this.focus_selected_composer(cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &MoveRowUp, _, cx| {
+                        // A pinned copy's key: it never moves.
+                        if let Some(key) = this.state.read(cx).model.selected_key() {
+                            this.state
+                                .update(cx, |state, cx| state.move_row(key, false, cx));
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &MoveRowDown, _, cx| {
+                        // A pinned copy's key: it never moves.
+                        if let Some(key) = this.state.read(cx).model.selected_key() {
+                            this.state
+                                .update(cx, |state, cx| state.move_row(key, true, cx));
+                        }
+                    }))
+                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" && this.drag.take().is_some() {
+                            this.auto_scroll = None;
+                            cx.stop_active_drag(window);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
                     .child(
-                        uniform_list("sidebar-rows", n, cx.processor(Self::render_rows))
-                            .track_scroll(&self.scroll)
-                            .with_decoration(StickyRows(cx.entity()))
-                            .size_full(),
+                        div()
+                            .id("sidebar-row-list")
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .on_drag_move(cx.listener(
+                                |this, event: &DragMoveEvent<RowDrag>, window, cx| {
+                                    this.row_drag_moved(event, window, cx);
+                                },
+                            ))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                                    this.row_drag_released(event.position, cx);
+                                }),
+                            )
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                                    this.row_drag_released(event.position, cx);
+                                }),
+                            )
+                            .child(
+                                uniform_list("sidebar-rows", n, cx.processor(Self::render_rows))
+                                    .track_scroll(&self.scroll)
+                                    .with_decoration(StickyRows(cx.entity()))
+                                    .size_full(),
+                            )
+                            .children(drag_feedback)
+                            .children((n == 0 && filtering).then(|| {
+                                div().absolute().inset_0().child(
+                                    EmptyState::new(IconName::Search, "No sessions match.").action(
+                                        Button::new("nav-clear-all", "Clear search and filters")
+                                            .size(ButtonSize::Compact)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.search.update(cx, TextInput::clear);
+                                                this.state.update(cx, |s, cx| {
+                                                    s.model.update_nav_filter(|f| {
+                                                        *f = crate::model::NavFilter::default();
+                                                    });
+                                                    cx.notify();
+                                                });
+                                            })),
+                                    ),
+                                )
+                            })),
                     )
-                    .children(drag_feedback)
-                    .children((n == 0 && filtering).then(|| {
-                        div().absolute().inset_0().child(
-                            EmptyState::new(IconName::Search, "No sessions match.").action(
-                                Button::new("nav-clear-all", "Clear search and filters")
-                                    .size(ButtonSize::Compact)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.search.update(cx, TextInput::clear);
-                                        this.state.update(cx, |s, cx| {
-                                            s.model.update_nav_filter(|f| {
-                                                *f = crate::model::NavFilter::default();
-                                            });
-                                            cx.notify();
-                                        });
-                                    })),
-                            ),
-                        )
-                    })),
+                    .child(self.plugins_nav(window, cx)),
             )
-            .child(self.plugins_nav(window, cx))
     }
 }
 

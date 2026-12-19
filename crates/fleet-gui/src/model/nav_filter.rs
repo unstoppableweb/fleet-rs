@@ -102,7 +102,7 @@ pub(super) struct NavState {
     /// Kept rows that have kept rows under them.
     has_kids: IdSet<NodeKey>,
     /// Kept containers the person closed while filtering.
-    closed: IdSet<NodeKey>,
+    pub(super) closed: IdSet<NodeKey>,
     /// Matched byte ranges of a row's label.
     hits: IdMap<NodeKey, Vec<Range<usize>>>,
     /// Sessions that match, and sessions listed, at the last flatten.
@@ -110,7 +110,7 @@ pub(super) struct NavState {
     /// The parent row of each row ([`NO_PARENT`] at the top).
     parents: Vec<u32>,
     /// Bumped by every change of the query or the filters.
-    epoch: u64,
+    pub(super) epoch: u64,
 }
 
 /// The query as matched: lowercase, without whitespace.
@@ -371,9 +371,13 @@ impl Model {
                 .extend(self.project_groups(p).map(|g| (Some(g.id), 0)));
         }
         o.groups.push((None, 0));
+        // One pass over the sessions, counted by id; the lists keep sidebar
+        // order. Harnesses and models are few, so a short list scan is fine.
+        let mut by_project: IdMap<ProjectId, usize> = IdMap::default();
+        let mut by_group: IdMap<Option<WorktreeGroupId>, usize> = IdMap::default();
         for s in self.sessions.values().filter(|s| !s.hidden) {
-            if let Some(entry) = o.projects.iter_mut().find(|(p, ..)| Some(*p) == s.project) {
-                entry.2 += 1;
+            if let Some(p) = s.project {
+                *by_project.entry(p).or_default() += 1;
             }
             let kind = match s.kind() {
                 StateKind::Starting => StateKind::Running,
@@ -387,11 +391,15 @@ impl Model {
             let worktree = s.worktree.and_then(|w| self.worktrees.get(&w));
             let pr = usize::from(worktree.is_none_or(|w| w.pr_mark.is_none()));
             o.pull_request[pr].1 += 1;
-            tally(
-                &mut o.groups,
-                s.worktree.and_then(|w| self.group_of(w)),
-                false,
-            );
+            *by_group
+                .entry(s.worktree.and_then(|w| self.group_of(w)))
+                .or_default() += 1;
+        }
+        for (p, _, n) in &mut o.projects {
+            *n = by_project.get(p).copied().unwrap_or(0);
+        }
+        for (g, n) in &mut o.groups {
+            *n = by_group.get(g).copied().unwrap_or(0);
         }
         o.models.sort();
         o
@@ -570,6 +578,23 @@ impl Model {
             .selection
             .and_then(|key| out.iter().position(|r| r.key == key));
         (out, found)
+    }
+
+    /// An applied event while filtering: what it changed (a title, a state,
+    /// a pull request, a session in a branch the results hide) can change
+    /// the results, so the rows are rebuilt at the next flush (once per
+    /// batch).
+    pub(super) fn nav_touched(&mut self) {
+        if self.filtering() {
+            self.rows_dirty = true;
+        }
+    }
+
+    /// Drops what the last filtered flatten derived (no filter now).
+    pub(super) fn clear_nav_results(&mut self) {
+        self.nav.hits.clear();
+        self.nav.has_kids.clear();
+        self.nav.counts = (0, 0);
     }
 
     /// Rebuilds the parent index after the rows changed.

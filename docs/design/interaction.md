@@ -446,6 +446,16 @@ tree shows results:
 - **No pinned section** while filtering: pinned rows are listed at their
   place in the results.
 - A new query or filter scrolls the list to the top.
+- **Results stay current.** Any daemon event while filtering (a new
+  session, a state, a title, a pull request) rebuilds the results at the
+  next flush, once per batch. A relist (reconnect, event gap) keeps the
+  query, the filters and the closed results.
+- **Keys.** The tree's keys (`j`, `k`, `h`, `l`, `space`, arrows) belong to
+  the tree only, so the search field types them. In the field, `tab` moves
+  to the Filter button; there `enter`, `space` or `down` open the menu. In
+  the menu, `up` and `down` move over the filters, `enter` opens one and
+  moves into its values, where `up`, `down` and `enter` toggle them;
+  `escape` goes back to the filters, then closes the menu.
 
 ## Sticky parent rows
 
@@ -455,7 +465,9 @@ An ancestor pins once its own row has scrolled under its slot; the row after
 its subtree pushes it up, and it slides under the row above it. Pinned rows
 are the same `ListRow`s on an opaque `bg_primary`, with a hairline under the
 last; they take the pointer (a click selects the row and scrolls it to just
-below its own ancestors), and the rows under them do not. A row the keyboard
+below its own ancestors), and the rows under them do not. The wheel still
+scrolls the list over them, and a drag never drops on them (the rows they
+cover are not under the pointer). A row the keyboard
 selects under the pinned rows is scrolled out from under them the same way.
 It works the same with a filter on. Computed at paint from the scroll offset
 and a parent index per row (`model/nav_filter.rs`), so a still list draws

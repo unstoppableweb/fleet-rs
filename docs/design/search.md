@@ -40,7 +40,11 @@ rest; while filters are on it is filled with the primary ink and carries a
   Worktree group. A filter that is on says `N on`. Values are checked rows
   with their session count; a click toggles one and the menu stays open.
   **Clear filters** ends the menu while any filter is on. Values are "any
-  of"; filters combine with "and".
+  of"; filters combine with "and". The keyboard reaches it too: `tab` from
+  the field to the button (the focus line), `enter` to open, then the
+  shared menu keys (see [interaction](interaction.md#sidebar-search-and-filter)).
+  The counts are one pass over the sessions, made when the menu opens and
+  after each change, never per frame.
 - **Match.** An ordered subsequence of the query's characters, ignoring case
   and spaces; the shortest span wins. A session matches by its title and
   every filter; a project, group, worktree or directory matches by its name

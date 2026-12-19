@@ -1,17 +1,21 @@
 //! The sidebar's search, Filter menu and sticky parent rows, through the
 //! real views, in both themes: at rest, the menu open on Status, a fuzzy
 //! result that keeps its ancestors, and the pinned parents mid-scroll with
-//! and without a filter.
+//! and without a filter. Between the shots it checks, through real input:
+//! letters typed in the field stay in the field, the keyboard opens and
+//! works the Filter menu, the wheel scrolls over the pinned rows, a click on
+//! a pinned row selects it, and nothing drops on the pinned rows.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use gpui::{Focusable as _, point, px};
+use smallvec::SmallVec;
 
 use super::origin::point_at;
 use super::{HeadlessApp, SHOT_SESSIONS, expect};
-use crate::model::nav_filter::sticky_stack;
-use crate::model::{NavFilter, StateKind};
+use crate::model::nav_filter::{Pinned, sticky_stack};
+use crate::model::{NavFilter, NodeKey, StateKind};
 use crate::state::OverlayRequest;
 use crate::theme::ThemeMode;
 use crate::ui::{MENU_PADDING, MENU_ROW_HEIGHT, ROW_HEIGHT};
@@ -23,6 +27,8 @@ const MENU_AT: (f32, f32) = (64.0, SIDEBAR_LIST_TOP);
 const SCROLL: f32 = 520.0;
 /// A query that matches a demo title ("Refactor ...") out of order of words.
 const QUERY: &str = "rfctr";
+/// A pointer x inside the sidebar's rows.
+const ROW_X: f32 = 120.0;
 
 impl HeadlessApp {
     /// Types `text` into the sidebar's search field and focuses it.
@@ -39,12 +45,17 @@ impl HeadlessApp {
         self.settle();
     }
 
-    /// Whether the sticky stack pins at least `n` rows at `scroll`.
-    fn pins_at_least(&mut self, n: usize) -> bool {
-        self.with_state(|s, _| {
+    /// The list's real scroll offset and the rows pinned at it.
+    fn nav_pinned(&mut self) -> (f32, SmallVec<[Pinned; 4]>) {
+        let window = self.window;
+        let top = window
+            .update(&mut self.cx, |ws, _, cx| ws.sidebar_scroll_top(cx))
+            .unwrap_or(0.0);
+        let stack = self.with_state(|s, _| {
             let m = &s.model;
-            sticky_stack(m.rows(), m.row_parents(), SCROLL, ROW_HEIGHT, 4).len() >= n
-        })
+            sticky_stack(m.rows(), m.row_parents(), top, ROW_HEIGHT, 4)
+        });
+        (top, stack)
     }
 
     fn filter(&mut self, f: impl FnOnce(&mut NavFilter)) {
@@ -54,9 +65,87 @@ impl HeadlessApp {
         });
     }
 
-    fn scroll_sidebar(&mut self) {
-        self.wheel(point(px(120.0), px(SIDEBAR_LIST_TOP + 200.0)), -SCROLL);
+    fn selection(&mut self) -> Option<NodeKey> {
+        self.with_state(|s, _| s.model.selection())
+    }
+
+    /// Scrolls the list down by `SCROLL` with the wheel and checks that the
+    /// list really moved there and that parents are pinned.
+    fn scroll_sidebar(&mut self, what: &str) -> Result<SmallVec<[Pinned; 4]>> {
+        self.wheel(point(px(ROW_X), px(SIDEBAR_LIST_TOP + 200.0)), -SCROLL);
         self.settle();
+        let (top, stack) = self.nav_pinned();
+        expect(
+            (top - SCROLL).abs() < 1.0,
+            &format!("{what}: the wheel scrolled the list"),
+        )?;
+        expect(stack.len() >= 2, &format!("{what}: parents pin at the top"))?;
+        Ok(stack)
+    }
+
+    /// The pinned rows take the pointer and the wheel scrolls under them;
+    /// nothing drops on them.
+    fn check_pinned_input(&mut self, stack: &[Pinned], what: &str) -> Result<()> {
+        let covered = point(px(ROW_X), px(SIDEBAR_LIST_TOP + ROW_HEIGHT / 2.0));
+        let session = self.with_state(|s, _| {
+            s.model
+                .rows()
+                .iter()
+                .map(|r| r.key)
+                .find(|k| matches!(k, NodeKey::Session(_)))
+        });
+        if let Some(key) = session {
+            let window = self.window;
+            let target = window
+                .update(&mut self.cx, |ws, _, cx| {
+                    ws.sidebar_drop_target(key, covered, cx)
+                })
+                .ok()
+                .flatten();
+            expect(
+                target.is_none(),
+                &format!("{what}: no drop on a pinned row"),
+            )?;
+        }
+        let (before, _) = self.nav_pinned();
+        self.wheel(covered, -ROW_HEIGHT);
+        self.settle();
+        let (after, _) = self.nav_pinned();
+        expect(
+            after > before,
+            &format!("{what}: the wheel scrolls over pinned rows"),
+        )?;
+        self.wheel(covered, ROW_HEIGHT);
+        self.settle();
+        let first = self.with_state(|s, _| s.model.rows().get(stack[0].ix).map(|r| r.key));
+        self.click_at(ROW_X, SIDEBAR_LIST_TOP + ROW_HEIGHT / 2.0);
+        expect(
+            first.is_some() && self.selection() == first,
+            &format!("{what}: a click on a pinned row selects it"),
+        )
+    }
+
+    /// The keyboard path to the Filter menu: Tab from the field, Enter on
+    /// the button, Down and Enter into a filter, Enter on a value, Escape
+    /// twice.
+    fn check_filter_keyboard(&mut self) -> Result<()> {
+        self.search("");
+        let before = self.selection();
+        self.press("j")?;
+        expect(
+            self.selection() == before,
+            "a letter typed in the field moves no row",
+        )?;
+        self.search("");
+        self.press("tab enter")?;
+        expect(self.has_overlay(), "Tab then Enter opens the Filter menu")?;
+        self.press("down enter enter")?;
+        let on = self.with_state(|s, _| s.model.nav_filter().projects.len());
+        expect(on == 1, "Down, Enter, Enter turns on the first project")?;
+        self.press("escape escape")?;
+        expect(!self.has_overlay(), "Escape twice closes the Filter menu")?;
+        self.filter(NavFilter::clear_filters);
+        Ok(())
     }
 }
 
@@ -84,6 +173,7 @@ pub fn render_nav_filter_shots(dir: &Path) -> Result<Vec<PathBuf>> {
             &format!("nav-at-rest-{appearance}"),
             &mut out,
         )?;
+        app.check_filter_keyboard()?;
 
         app.filter(|f| f.states = vec![StateKind::Running, StateKind::AwaitingApproval]);
         expect(
@@ -129,23 +219,32 @@ pub fn render_nav_filter_shots(dir: &Path) -> Result<Vec<PathBuf>> {
         )?;
 
         app.search("");
+        expect(
+            app.with_state(|s, _| {
+                s.model
+                    .rows()
+                    .iter()
+                    .all(|r| s.model.nav_hits(r.key).is_none())
+            }),
+            "no bold is left once the query is cleared",
+        )?;
         app.with_state(|s, cx| {
             s.model.expand_all();
             cx.notify();
         });
-        app.scroll_sidebar();
-        expect(app.pins_at_least(2), "parents pin at the top, no filter")?;
+        let stack = app.scroll_sidebar("no filter")?;
         shot(&mut app, dir, &format!("nav-sticky-{appearance}"), &mut out)?;
+        app.check_pinned_input(&stack, "no filter")?;
 
         app.filter(|f| f.states = vec![StateKind::Running]);
-        app.scroll_sidebar();
-        expect(app.pins_at_least(2), "parents pin at the top, filtered")?;
+        let stack = app.scroll_sidebar("filtered")?;
         shot(
             &mut app,
             dir,
             &format!("nav-sticky-filtered-{appearance}"),
             &mut out,
         )?;
+        app.check_pinned_input(&stack, "filtered")?;
     }
     Ok(out)
 }

@@ -709,6 +709,15 @@ impl Model {
             .filter_map(|(key, open)| Some((remap(key)?, open)))
             .collect();
         let selection = old.selection.and_then(remap);
+        // The query and the filters stay; the results are rebuilt from this
+        // listing (a closed directory result is remapped by path).
+        let closed = mem::take(&mut old.nav.closed)
+            .into_iter()
+            .filter_map(remap)
+            .collect();
+        self.nav.filter = mem::take(&mut old.nav.filter);
+        self.nav.closed = closed;
+        self.nav.epoch = old.nav.epoch;
         self.expansion = expansion;
         self.selection = selection;
         self.selected_ix = old.selected_ix;
@@ -1202,6 +1211,7 @@ impl Model {
         };
         if applied != Applied::Ignored {
             self.generation += 1;
+            self.nav_touched();
         }
         applied
     }
@@ -1234,6 +1244,7 @@ impl Model {
         let applied = self.upsert_session(row);
         if applied != Applied::Ignored {
             self.generation += 1;
+            self.nav_touched();
         }
         applied
     }
@@ -2134,6 +2145,8 @@ impl Model {
         } = flat;
         if filtering {
             (rows, found) = self.filter_rows(&rows);
+        } else {
+            self.clear_nav_results();
         }
         // The selection rule of the pinned section: a selected copy that is
         // hidden stays selected while its node is in the section (its pinned
@@ -2728,7 +2741,14 @@ impl Model {
                     None => return false,
                 },
             };
-            if self.expansion.insert(parent, true) == Some(false) {
+            if self.filtering() {
+                // Reopen the results that hide the row; the tree and its
+                // saved group state stay as they are.
+                self.nav_set_expanded(parent, true);
+                if let NodeKey::Session(s) = parent {
+                    self.nav_set_expanded(NodeKey::IdleGroup(s), true);
+                }
+            } else if self.expansion.insert(parent, true) == Some(false) {
                 self.groups.collapsed_changed |= matches!(parent, NodeKey::Group(_));
             }
             cur = parent;

@@ -181,6 +181,26 @@ impl Workspace {
         self.sidebar.read(cx).search_input()
     }
 
+    /// How far the sidebar's row list is scrolled (headless checks).
+    #[cfg(feature = "headless")]
+    #[must_use]
+    pub(crate) fn sidebar_scroll_top(&self, cx: &gpui::App) -> f32 {
+        self.sidebar.read(cx).scroll_top()
+    }
+
+    /// Where a sidebar drag of `key` would drop at `pointer` (headless
+    /// checks).
+    #[cfg(feature = "headless")]
+    pub(crate) fn sidebar_drop_target(
+        &self,
+        key: crate::model::NodeKey,
+        pointer: gpui::Point<gpui::Pixels>,
+        cx: &mut gpui::App,
+    ) -> Option<crate::model::DropTarget> {
+        self.sidebar
+            .update(cx, |s, cx| s.drop_target_for(key, pointer, cx))
+    }
+
     /// The composer's text input (the headless harness types into it).
     #[must_use]
     pub fn composer_input(&self, cx: &gpui::App) -> Entity<ui::TextInput> {

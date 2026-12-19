@@ -2,6 +2,11 @@
 //! filter, each opening its values beside the menu (one open at a time). A
 //! filter that is on says how many values it keeps. Clear filters ends the
 //! menu while any is on. Values toggle and the menu stays open.
+//!
+//! The keyboard works like the session menu's (the shared `Menu` actions):
+//! Up and Down move over the filters, Enter opens one and moves into its
+//! values, where Up, Down and Enter toggle them; Escape goes back to the
+//! filters, then closes the menu.
 
 use gpui::{
     Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
@@ -15,8 +20,9 @@ use crate::model::nav_filter::NavOptions;
 use crate::state::AppState;
 use crate::ui::text_input::Cancel;
 use crate::ui::{
-    AsideRoom, AsideSide, GlyphState, HarnessMark, IconName, MENU_PADDING, MENU_ROW_HEIGHT,
-    MenuItem, MenuSurface, StatusGlyph, menu_divider,
+    AsideRoom, AsideSide, GlyphState, HarnessMark, IconName, MENU_CONTEXT, MENU_PADDING,
+    MENU_ROW_HEIGHT, MenuChoose, MenuDown, MenuItem, MenuSurface, MenuUp, StatusGlyph,
+    menu_divider, menu_step,
 };
 
 use super::session_menu::MENU_EDGE;
@@ -55,6 +61,10 @@ pub(crate) struct NavFilterMenu {
     state: Entity<AppState>,
     at: Point<Pixels>,
     open: Option<Section>,
+    /// The lit filter row (the last one is Clear filters, while any is on).
+    highlight: Option<usize>,
+    /// The lit value while the keyboard is in the open filter's values.
+    value: Option<usize>,
     /// Counted when the menu opens and after each change, never per frame.
     options: NavOptions,
     focus: FocusHandle,
@@ -80,24 +90,74 @@ impl NavFilterMenu {
             state,
             at,
             open: None,
+            highlight: None,
+            value: None,
             options,
             focus: cx.focus_handle(),
         }
     }
 
+    /// Escape: out of the values first, then the menu closes.
     fn escape(&mut self, cx: &mut Context<'_, Self>) {
-        if self.open.take().is_some() {
+        if self.open.is_some() {
+            self.open = None;
+            self.value = None;
             cx.notify();
         } else {
             cx.emit(DismissEvent);
         }
     }
 
-    fn show(&mut self, section: Section, cx: &mut Context<'_, Self>) {
-        if self.open != Some(section) {
+    /// The pointer opens a filter's values (the keyboard stays on the
+    /// filters until Enter).
+    fn show(&mut self, ix: usize, cx: &mut Context<'_, Self>) {
+        let section = SECTIONS[ix].0;
+        if self.open != Some(section) || self.highlight != Some(ix) {
             self.open = Some(section);
+            self.highlight = Some(ix);
+            self.value = None;
             cx.notify();
         }
+    }
+
+    fn any_on(&self, cx: &gpui::App) -> bool {
+        self.state.read(cx).model.nav_filter().active_count() > 0
+    }
+
+    /// Up or Down: over the values while the keyboard is in them, else over
+    /// the filters (and Clear filters).
+    fn step(&mut self, delta: isize, cx: &mut Context<'_, Self>) {
+        if let (Some(section), Some(_)) = (self.open, self.value) {
+            let n = self.value_count(section);
+            self.value = menu_step(self.value, delta, &vec![true; n]);
+        } else {
+            let n = SECTIONS.len() + usize::from(self.any_on(cx));
+            self.highlight = menu_step(self.highlight, delta, &vec![true; n]);
+        }
+        cx.notify();
+    }
+
+    /// Enter: toggle the lit value, open the lit filter, or clear.
+    fn choose(&mut self, cx: &mut Context<'_, Self>) {
+        if let (Some(section), Some(v)) = (self.open, self.value) {
+            self.toggle_value(section, v, cx);
+            return;
+        }
+        match self.highlight {
+            Some(ix) if ix < SECTIONS.len() => {
+                let section = SECTIONS[ix].0;
+                self.open = Some(section);
+                self.value = (self.value_count(section) > 0).then_some(0);
+                cx.notify();
+            }
+            Some(_) => self.clear(cx),
+            None => {}
+        }
+    }
+
+    fn clear(&mut self, cx: &mut Context<'_, Self>) {
+        self.change(cx, NavFilter::clear_filters);
+        cx.emit(DismissEvent);
     }
 
     fn change(&mut self, cx: &mut Context<'_, Self>, f: impl FnOnce(&mut NavFilter)) {
@@ -108,6 +168,57 @@ impl NavFilterMenu {
         });
         self.options = options;
         cx.notify();
+    }
+
+    fn value_count(&self, section: Section) -> usize {
+        let o = &self.options;
+        match section {
+            Section::Project => o.projects.len(),
+            Section::Status => o.states.len(),
+            Section::Harness => o.harnesses.len(),
+            Section::Model => o.models.len(),
+            Section::PullRequest => o.pull_request.len(),
+            Section::Group => o.groups.len(),
+        }
+    }
+
+    /// Turns the `i`th value of `section` on or off (pointer and keyboard).
+    fn toggle_value(&mut self, section: Section, i: usize, cx: &mut Context<'_, Self>) {
+        let o = &self.options;
+        match section {
+            Section::Project => {
+                if let Some(&(p, ..)) = o.projects.get(i) {
+                    self.change(cx, |f| NavFilter::toggle(&mut f.projects, p));
+                }
+            }
+            Section::Status => {
+                if let Some(&(k, _)) = o.states.get(i) {
+                    self.change(cx, |f| NavFilter::toggle(&mut f.states, k));
+                }
+            }
+            Section::Harness => {
+                if let Some((h, _)) = o.harnesses.get(i) {
+                    let h = h.clone();
+                    self.change(cx, |f| NavFilter::toggle(&mut f.harnesses, h));
+                }
+            }
+            Section::Model => {
+                if let Some((m, _)) = o.models.get(i) {
+                    let m = m.clone();
+                    self.change(cx, |f| NavFilter::toggle(&mut f.models, m));
+                }
+            }
+            Section::PullRequest => {
+                if let Some(&(has, _)) = o.pull_request.get(i) {
+                    self.change(cx, |f| NavFilter::toggle(&mut f.pull_request, has));
+                }
+            }
+            Section::Group => {
+                if let Some(&(g, _)) = o.groups.get(i) {
+                    self.change(cx, |f| NavFilter::toggle(&mut f.groups, g));
+                }
+            }
+        }
     }
 
     /// How many values `section` keeps.
@@ -122,85 +233,54 @@ impl NavFilterMenu {
         }
     }
 
-    /// The values of `section` as menu rows.
+    /// The values of `section` as menu rows: label, leading mark, checked.
     fn values(&self, section: Section, cx: &mut Context<'_, Self>) -> Vec<MenuItem> {
-        let state = self.state.read(cx);
-        let filter = state.model.nav_filter();
+        let model = &self.state.read(cx).model;
+        let filter = model.nav_filter();
         let o = &self.options;
-        let row = |id: String, label: SharedString, count: usize, checked: bool| {
-            MenuItem::new(id, label)
-                .hint(count.to_string())
-                .selected(checked)
-        };
-        match section {
+        let rows: Vec<(SharedString, Option<gpui::AnyElement>, usize, bool)> = match section {
             Section::Project => o
                 .projects
                 .iter()
                 .map(|(p, name, n)| {
-                    let p = *p;
-                    row(
-                        format!("nav-project-{p}"),
+                    (
                         name.to_string().into(),
+                        None,
                         *n,
-                        filter.projects.contains(&p),
+                        filter.projects.contains(p),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.change(cx, |f| NavFilter::toggle(&mut f.projects, p));
-                    }))
                 })
                 .collect(),
             Section::Status => o
                 .states
                 .iter()
-                .map(|&(kind, n)| {
-                    row(
-                        format!("nav-state-{kind:?}"),
-                        state_label(kind).into(),
+                .map(|&(k, n)| {
+                    let glyph = StatusGlyph::new(GlyphState::from(k)).into_any_element();
+                    (
+                        state_label(k).into(),
+                        Some(glyph),
                         n,
-                        filter.states.contains(&kind),
+                        filter.states.contains(&k),
                     )
-                    .leading(StatusGlyph::new(GlyphState::from(kind)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.change(cx, |f| NavFilter::toggle(&mut f.states, kind));
-                    }))
                 })
                 .collect(),
             Section::Harness => o
                 .harnesses
                 .iter()
-                .enumerate()
-                .map(|(i, (h, n))| {
-                    let value = h.clone();
-                    row(
-                        format!("nav-harness-{i}"),
+                .map(|(h, n)| {
+                    let mark = HarnessMark::new(h).into_any_element();
+                    (
                         HarnessMark::harness_name(h),
+                        Some(mark),
                         *n,
                         filter.harnesses.contains(h),
                     )
-                    .leading(HarnessMark::new(h))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let value = value.clone();
-                        this.change(cx, |f| NavFilter::toggle(&mut f.harnesses, value));
-                    }))
                 })
                 .collect(),
             Section::Model => o
                 .models
                 .iter()
-                .enumerate()
-                .map(|(i, (m, n))| {
-                    let value = m.clone();
-                    row(
-                        format!("nav-model-{i}"),
-                        m.to_string().into(),
-                        *n,
-                        filter.models.contains(m),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let value = value.clone();
-                        this.change(cx, |f| NavFilter::toggle(&mut f.models, value));
-                    }))
-                })
+                .map(|(m, n)| (m.to_string().into(), None, *n, filter.models.contains(m)))
                 .collect(),
             Section::PullRequest => o
                 .pull_request
@@ -211,35 +291,37 @@ impl NavFilterMenu {
                     } else {
                         "No pull request"
                     };
-                    row(
-                        format!("nav-pr-{has}"),
-                        label.into(),
-                        n,
-                        filter.pull_request.contains(&has),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.change(cx, |f| NavFilter::toggle(&mut f.pull_request, has));
-                    }))
+                    (label.into(), None, n, filter.pull_request.contains(&has))
                 })
                 .collect(),
             Section::Group => o
                 .groups
                 .iter()
                 .map(|&(g, n)| {
-                    let label: SharedString = g.and_then(|g| state.model.group(g)).map_or_else(
+                    let label: SharedString = g.and_then(|g| model.group(g)).map_or_else(
                         || "In no group".into(),
                         |group| group.label.as_str().to_owned().into(),
                     );
-                    let id =
-                        g.map_or_else(|| "nav-group-none".to_owned(), |g| format!("nav-group-{g}"));
-                    row(id, label, n, filter.groups.contains(&g)).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.change(cx, |f| NavFilter::toggle(&mut f.groups, g));
-                        },
-                    ))
+                    (label, None, n, filter.groups.contains(&g))
                 })
                 .collect(),
-        }
+        };
+        rows.into_iter()
+            .enumerate()
+            .map(|(i, (label, leading, n, checked))| {
+                let mut item = MenuItem::new(("nav-filter-value", i), label)
+                    .hint(n.to_string())
+                    .selected(checked)
+                    .highlighted(self.value == Some(i))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_value(section, i, cx);
+                    }));
+                if let Some(leading) = leading {
+                    item = item.leading(leading);
+                }
+                item
+            })
+            .collect()
     }
 }
 
@@ -260,46 +342,40 @@ impl Render for NavFilterMenu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let filter = self.state.read(cx).model.nav_filter().clone();
         let mut menu = MenuSurface::new(NAV_FILTER_MENU_WIDTH);
-        for (section, title, icon) in SECTIONS {
+        for (ix, (section, title, icon)) in SECTIONS.into_iter().enumerate() {
             let n = Self::on(&filter, section);
-            let mut item = MenuItem::new(("nav-filter-section", section as usize), title)
+            let mut item = MenuItem::new(("nav-filter-section", ix), title)
                 .icon(icon)
                 .submenu()
-                .highlighted(self.open == Some(section) || n > 0)
+                .highlighted(self.highlight == Some(ix) || self.open == Some(section) || n > 0)
                 .on_hover(cx.listener(move |this, hovered, _, cx| {
                     if *hovered {
-                        this.show(section, cx);
+                        this.show(ix, cx);
                     }
                 }))
-                .on_click(cx.listener(move |this, _, _, cx| this.show(section, cx)));
+                .on_click(cx.listener(move |this, _, _, cx| this.show(ix, cx)));
             if n > 0 {
                 item = item.hint(format!("{n} on"));
             }
             menu = menu.child(item);
         }
-        let any_on = filter.active_count() > 0;
-        if any_on {
+        if filter.active_count() > 0 {
             menu = menu.child(menu_divider(window, cx)).child(
                 MenuItem::new("nav-filter-clear", "Clear filters")
                     .icon(IconName::X)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.change(cx, NavFilter::clear_filters);
-                        cx.emit(DismissEvent);
-                    })),
+                    .highlighted(self.highlight == Some(SECTIONS.len()))
+                    .on_click(cx.listener(|this, _, _, cx| this.clear(cx))),
             );
         }
         if let Some(section) = self.open {
             let rows = self.values(section, cx);
             let viewport = window.viewport_size();
+            let index = SECTIONS.iter().position(|s| s.0 == section).unwrap_or(0);
             #[expect(
                 clippy::cast_precision_loss,
                 reason = "a menu's rows and sections are far below f32's exact-integer limit"
             )]
-            let (count, index, sections) = (
-                rows.len() as f32,
-                section as usize as f32,
-                SECTIONS.len() as f32,
-            );
+            let (count, index, sections) = (rows.len() as f32, index as f32, SECTIONS.len() as f32);
             let height = 2. * MENU_PADDING + count * MENU_ROW_HEIGHT;
             let menu_height = 2. * MENU_PADDING + sections * MENU_ROW_HEIGHT;
             let room = AsideRoom {
@@ -323,8 +399,15 @@ impl Render for NavFilterMenu {
         }
         div()
             .key_context(OVERLAY_CONTEXT)
-            .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Cancel, _, cx| this.escape(cx)))
-            .child(menu)
+            .child(
+                div()
+                    .key_context(MENU_CONTEXT)
+                    .track_focus(&self.focus)
+                    .on_action(cx.listener(|this, _: &MenuUp, _, cx| this.step(-1, cx)))
+                    .on_action(cx.listener(|this, _: &MenuDown, _, cx| this.step(1, cx)))
+                    .on_action(cx.listener(|this, _: &MenuChoose, _, cx| this.choose(cx)))
+                    .child(menu),
+            )
     }
 }
