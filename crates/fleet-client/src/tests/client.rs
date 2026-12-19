@@ -3102,3 +3102,135 @@ async fn windows_handshake_write_stops_after_deadline() {
     let e2 = Client::start(io2, Some(TOKEN), &opts, None, Some(dl2), None).await;
     assert!(matches!(e2, Err(ClientError::Io { source, .. }) if source.kind() == BrokenPipe));
 }
+
+#[test]
+fn token_reread_classification_keeps_retryable_errors_and_marks_unchanged_identity() {
+    use crate::client::classify_token_reread;
+    use crate::spawn::AuthBudget;
+    use std::io::{Error, ErrorKind};
+
+    let mut bd = AuthBudget::new(1);
+    let to = classify_token_reread(
+        TOKEN,
+        true,
+        &mut bd,
+        Err(ClientError::Timeout {
+            method: "connect",
+            after: Duration::ZERO,
+        }),
+    );
+    assert!(to.is_retryable_connect() && !crate::resumable::is_fatal(&to));
+
+    let io_to = classify_token_reread(
+        TOKEN,
+        true,
+        &mut bd,
+        Err(ClientError::io("reread", Error::from(ErrorKind::TimedOut))),
+    );
+    assert!(matches!(io_to, ClientError::Timeout { .. }) && io_to.is_retryable_connect());
+    assert!(!crate::resumable::is_fatal(&io_to));
+
+    #[cfg(windows)]
+    {
+        let sharing = classify_token_reread(
+            TOKEN,
+            true,
+            &mut bd,
+            Err(ClientError::io("reread", Error::from_raw_os_error(32))),
+        );
+        assert!(
+            matches!(sharing, ClientError::Io { ref source, .. } if source.raw_os_error() == Some(32))
+        );
+        assert!(sharing.is_retryable_connect() && !crate::resumable::is_fatal(&sharing));
+    }
+
+    for confirmed in [Ok(Some(TOKEN.to_vec())), Ok(None)] {
+        let id = classify_token_reread(TOKEN, true, &mut bd, confirmed);
+        assert!(matches!(id, ClientError::ServerIdentity(_)));
+        assert!(!id.is_retryable_connect() && crate::resumable::is_fatal(&id));
+    }
+
+    let rotated = classify_token_reread(TOKEN, true, &mut bd, Ok(Some(b"rotated".to_vec())));
+    assert!(matches!(
+        rotated,
+        ClientError::Rejected(GoodbyeReason::Unauthorized)
+    ));
+    assert!(bd.rejected && bd.token_rotated);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_issuer_lookup_timeout_does_not_stall_runtime_drop_and_stops_on_cancel() {
+    use crate::client::{check_same_dir_cancellable, run_handshake_blocking};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel();
+    let step2_called = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let step2_c = Arc::clone(&step2_called);
+    let calls_c = Arc::clone(&calls);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let err = rt.block_on(async move {
+        let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut fut = Box::pin(run_handshake_blocking(
+            "fleet-hs-issuer",
+            dl,
+            move |cancel| {
+                let out = check_same_dir_cancellable(
+                    std::path::Path::new(r"C:\issuer"),
+                    std::path::Path::new(r"C:\home"),
+                    &cancel,
+                    move |_| {
+                        if calls_c.fetch_add(1, Ordering::AcqRel) == 0 {
+                            let _ = started_tx.send(());
+                            let _ = release_rx.recv();
+                        } else {
+                            step2_c.store(true, Ordering::Release);
+                        }
+                        Ok(())
+                    },
+                );
+                let _ = done_tx.send(out);
+                out
+            },
+        ));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(6)).await;
+        fut.await.unwrap_err()
+    });
+    assert!(matches!(
+        err,
+        ClientError::Timeout {
+            method: "handshake",
+            ..
+        }
+    ));
+
+    let (drop_tx, drop_rx) = mpsc::channel();
+    let dropper = std::thread::spawn(move || {
+        drop(rt);
+        let _ = drop_tx.send(());
+    });
+    drop_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("runtime drop must not wait on stalled issuer worker");
+    dropper.join().unwrap();
+
+    release_tx.send(()).unwrap();
+    let worker_out = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(worker_out, None);
+    assert!(!step2_called.load(Ordering::Acquire));
+}

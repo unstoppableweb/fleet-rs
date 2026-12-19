@@ -1423,15 +1423,22 @@ where
     let uses_token = token.is_some()
         && options.remote.is_none()
         && options.client.kind != fleet_protocol::ClientKind::Remote;
+    let hs_dl = framed
+        .get_ref()
+        .1
+        .unwrap_or_else(|| tokio::time::Instant::now() + options.handshake_timeout);
     #[cfg(windows)]
     let is_session_home = if options.session_credential.is_some()
         && token.is_some()
-        && let Some(conn) = connector
+        && !options.session_homes_unknown
+        && let (Some(issuer), Some(conn)) = (options.session_homes.first(), connector)
     {
-        let (opts, home) = (options.clone(), conn.paths().home.clone());
-        tokio::task::spawn_blocking(move || targets_session_issuer(&opts, &home))
-            .await
-            .unwrap_or(false)
+        let (issuer, home) = (issuer.clone(), conn.paths().home.clone());
+        run_handshake_blocking("fleet-hs-issuer", hs_dl, move |c| {
+            check_same_dir_cancellable(&issuer, &home, &c, |p| std::fs::metadata(p).map(|_| ()))
+        })
+        .await?
+        .ok_or_else(|| handshake_timeout(Duration::ZERO))?
     } else {
         false
     };
@@ -1455,27 +1462,21 @@ where
         ChallengeCheckOutcome::TokenProofMismatch => {
             if let (Some(old_token), Some(conn)) = (token, connector) {
                 #[cfg(windows)]
-                let reread_dl = framed
-                    .get_ref()
-                    .1
-                    .unwrap_or_else(|| tokio::time::Instant::now() + options.handshake_timeout);
-                #[cfg(windows)]
-                let reread = conn.paths().read_token_until(reread_dl).await;
+                let reread = conn.paths().read_token_until(hs_dl).await;
                 #[cfg(not(windows))]
                 let reread = {
-                    let paths = conn.paths().clone();
-                    tokio::task::spawn_blocking(move || paths.read_token())
-                        .await
-                        .unwrap_or_else(|e| {
-                            Err(ClientError::io("read token", std::io::Error::other(e)))
-                        })
+                    let p = conn.paths().clone();
+                    run_handshake_blocking("fleet-hs-token", hs_dl, move |c| {
+                        if c.load(Ordering::Acquire) {
+                            Err(handshake_timeout(Duration::ZERO))
+                        } else {
+                            p.read_token()
+                        }
+                    })
+                    .await
+                    .and_then(std::convert::identity)
                 };
-                if matches!(reread, Ok(Some(ref current)) if current.as_slice() != old_token) {
-                    if uses_token {
-                        (budget.rejected, budget.token_rotated) = (true, true);
-                    }
-                    return Err(ClientError::Rejected(GoodbyeReason::Unauthorized));
-                }
+                return Err(classify_token_reread(old_token, uses_token, budget, reread));
             }
             return Err(ClientError::ServerIdentity(
                 "invalid challenge server proof".into(),
@@ -1577,16 +1578,99 @@ fn unexpected_handshake(wanted: &str, got: &ServerMessage) -> ClientError {
     ))
 }
 
-/// Whether `home` is the daemon that directly issued `options.session_credential`
-/// (`options.session_homes[0]`), excluding higher ancestor roots in the chain.
+struct CancelOnDrop(
+    Arc<AtomicBool>,
+    #[cfg(windows)] Option<std::thread::JoinHandle<()>>,
+);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+        #[cfg(windows)]
+        if let Some(h) = self.1.take() {
+            use std::os::windows::io::AsRawHandle as _;
+            // SAFETY: `h` owns the live OS thread handle for this call.
+            unsafe {
+                windows_sys::Win32::System::IO::CancelSynchronousIo(h.as_raw_handle().cast())
+            };
+        }
+    }
+}
+
+/// Runs blocking handshake work on a detached OS thread bounded by `deadline`.
+pub(crate) async fn run_handshake_blocking<T: Send + 'static>(
+    name: &'static str,
+    deadline: tokio::time::Instant,
+    work: impl FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
+) -> Result<T> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err(handshake_timeout(Duration::ZERO));
+    }
+    let (cancel, (tx, rx)) = (
+        Arc::new(AtomicBool::new(false)),
+        tokio::sync::oneshot::channel(),
+    );
+    let flag = Arc::clone(&cancel);
+    let h = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            if !flag.load(Ordering::Acquire) {
+                let _ = tx.send(work(flag));
+            }
+        })
+        .map_err(|e| ClientError::io(name, e))?;
+    #[cfg(windows)]
+    let mut guard = CancelOnDrop(cancel, Some(h));
+    #[cfg(not(windows))]
+    let (_guard, _) = (CancelOnDrop(cancel), h);
+    let res = tokio::time::timeout_at(deadline, rx)
+        .await
+        .map_err(|_| handshake_timeout(Duration::ZERO))?;
+    #[cfg(windows)]
+    {
+        guard.1 = None;
+    }
+    res.map_err(|_| ClientError::io(name, io::Error::other("handshake worker exited")))
+}
+
+/// Classifies a token reread after a Challenge token-proof mismatch.
+pub(crate) fn classify_token_reread(
+    old: &[u8],
+    uses_token: bool,
+    budget: &mut AuthBudget,
+    reread: Result<Option<Vec<u8>>>,
+) -> ClientError {
+    match reread {
+        Ok(Some(cur)) if cur.as_slice() != old => {
+            if uses_token {
+                (budget.rejected, budget.token_rotated) = (true, true);
+            }
+            ClientError::Rejected(GoodbyeReason::Unauthorized)
+        }
+        Ok(_) => ClientError::ServerIdentity("invalid challenge server proof".into()),
+        Err(ClientError::Io { ref source, .. }) if source.kind() == io::ErrorKind::TimedOut => {
+            handshake_timeout(Duration::ZERO)
+        }
+        Err(err) => err,
+    }
+}
+
+/// Cancellable directory-identity check for Windows issuer verification.
 #[cfg(windows)]
-fn targets_session_issuer(options: &ConnectOptions, home: &std::path::Path) -> bool {
-    options.session_credential.is_some()
-        && !options.session_homes_unknown
-        && options
-            .session_homes
-            .first()
-            .is_some_and(|issuer| fleet_core::session_credential::same_dir(issuer, home))
+pub(crate) fn check_same_dir_cancellable(
+    issuer: &std::path::Path,
+    home: &std::path::Path,
+    cancel: &AtomicBool,
+    meta: impl Fn(&std::path::Path) -> io::Result<()>,
+) -> Option<bool> {
+    let stop = || cancel.load(Ordering::Acquire);
+    let (a, b) = (
+        (!stop()).then(|| meta(issuer))?,
+        (!stop()).then(|| meta(home))?,
+    );
+    (!stop()).then(|| match (a, b) {
+        (Ok(()), Err(e)) | (Err(e), Ok(())) if e.kind() == io::ErrorKind::NotFound => false,
+        _ => fleet_core::session_credential::same_dir(issuer, home),
+    })
 }
 
 /// Whether `home` is the data root of a daemon above this process (any home

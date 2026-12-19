@@ -960,6 +960,71 @@ async fn nested_agent_ancestor_uses_token_proof_while_issuer_requires_session_pr
     assert!(iss_acc.is_err());
 }
 
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread")]
+async fn token_reread_sharing_violation_stays_retryable_instead_of_server_identity() {
+    use fleet_protocol::{
+        Challenge, ClientMessage, Codec, Nonce, ProtocolRange, ServerCodec, ServerMessage,
+    };
+    use futures::{SinkExt as _, StreamExt as _};
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use tokio_util::codec::Framed;
+
+    let (daemon, pid) = (FakeDaemon::start_private(), std::process::id());
+    let tok_path = daemon.paths.token.clone();
+    let pipe = daemon.pipe.1.lock().await.take().unwrap();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        pipe.connect().await.unwrap();
+        let mut io = Framed::new(pipe, ServerCodec::pre_auth(Codec::MessagePack));
+        let Some(Ok(Ok(ClientMessage::Hello(hello)))) = io.next().await else {
+            panic!("expected Hello");
+        };
+        io.codec_mut().set_codec(hello.codec);
+        let cn = hello.client_nonce.expect("client_nonce");
+        let _held = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&tok_path)
+            .unwrap();
+        let (nonce, inst) = (Nonce::random(), Nonce::random());
+        io.send(ServerMessage::Challenge(Challenge {
+            nonce,
+            server_protocol: ProtocolRange::CURRENT,
+            daemon_pid: Some(pid),
+            instance_id: Some(inst),
+            server_proof: Some(fleet_protocol::server_token_proof(
+                b"other-token",
+                &cn,
+                &nonce,
+                pid,
+                &inst,
+            )),
+            session_server_proof: None,
+            remote_server_proof: None,
+        }))
+        .await
+        .unwrap();
+        let saw_auth = io.next().await.is_some();
+        let _ = done_rx.await;
+        saw_auth
+    });
+
+    let cn = daemon.connector();
+    let dl = tokio::time::Instant::now() + Duration::from_millis(60);
+    let err = cn.connect_until(dl).await.unwrap_err();
+    let _ = done_tx.send(());
+    assert!(!server.await.unwrap(), "must send zero Auth");
+    assert!(
+        matches!(&err, ClientError::Io { source, .. } if source.raw_os_error() == Some(32))
+            || matches!(&err, ClientError::Timeout { .. }),
+        "expected retryable sharing violation or timeout, got {err:?}"
+    );
+    assert!(err.is_retryable_connect(), "{err:?}");
+    assert!(!crate::resumable::is_fatal(&err), "{err:?}");
+}
+
 #[tokio::test]
 async fn connect_or_spawn_does_not_retry_pre_challenge_unauthorized() {
     use fleet_protocol::{
