@@ -439,12 +439,15 @@ tree shows results:
 - **The tree's own state is kept.** A chevron, Left or Right opens and closes
   a result for this result set only (it resets when the query or a filter
   changes); the tree's expansion and group collapse in `gui.json` do not
-  change, so clearing the filter shows the tree as it was.
+  change, so clearing the filter shows the tree as it was. A row chosen
+  elsewhere (a tab) opens nothing in the results or the tree: under a
+  closed result it stays selected with no row.
 - **The selection never moves for a filter.** A selected row the filter
   hides stays selected (its page stays) and is found again when the filter
-  clears. A session selected in the results that the restored tree hides
-  stays selected, with no row, until it is gone or closed. A selected
-  pinned copy stands for its node.
+  clears. A row selected in the results that the restored tree hides (a
+  closed project, group or worktree above it) stays selected, with no row,
+  until it is gone or closed. A selected pinned copy stands for its node
+  while filtering and is selected again when the filter clears.
 - **No pinned section** while filtering: pinned rows are listed at their
   place in the results.
 - A new query or filter scrolls the list to the top.

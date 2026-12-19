@@ -720,6 +720,7 @@ impl Model {
         self.nav.epoch = old.nav.epoch;
         // A session kept selected with no row stays kept (same selection).
         self.nav.hold = old.nav.hold.filter(|&h| selection == Some(h));
+        self.nav.pinned_from = old.nav.pinned_from.filter(|c| selection == Some(c.node()));
         self.expansion = expansion;
         self.selection = selection;
         self.selected_ix = old.selected_ix;
@@ -2087,36 +2088,88 @@ impl Model {
         true
     }
 
-    /// Whether the selection has no row (a filter or a closed tree hides
-    /// it) and its node was closed or removed: a change that moves no row
-    /// still has to move the selection. O(1).
+    // Nav selection: the state model.
+    //
+    // State: `filtering` (a query or filter is on); `selection` (a node, or
+    // while filtering the node of a pinned copy, whose copy is kept in
+    // `nav.pinned_from`); `expansion` (the tree's, owned by the person and
+    // never written while filtering); `nav.closed` (results the person
+    // closed, written only by `set_expanded` while filtering, cleared by a
+    // query or filter change); `nav.hold` (a live selection with no row).
+    //
+    // Transitions: filter on/change keeps the selection (no row if hidden);
+    // filter off selects the pinned copy again, else holds a live selection
+    // the tree hides; a chevron or Left/Right changes `nav.closed` while
+    // filtering, else `expansion`; a reveal (a tab chosen, the keyboard)
+    // opens `expansion` only when not filtering and never `nav.closed`; a
+    // relist carries all of it for the same selection; a close or removal
+    // moves the selection once the node is no longer live (`node_live`).
+
+    /// Whether the selection has no row and its node is no longer live: a
+    /// change that moves no row still has to move the selection. O(depth).
     fn selection_lost(&self) -> bool {
         self.selected_ix.is_none() && self.selection_closed()
     }
 
-    /// Whether the selected node is gone, or is a closed session. O(1)
-    /// (O(log directories) for a directory).
+    /// Whether the selected node is no longer a row of the tree.
     fn selection_closed(&self) -> bool {
-        self.selection.is_some_and(|key| self.node_closed(key))
+        self.selection.is_some_and(|key| !self.node_live(key))
     }
 
-    /// Whether `key` no longer exists (a closed session counts as gone).
-    fn node_closed(&self, key: NodeKey) -> bool {
-        match key {
-            NodeKey::Session(id) => self.sessions.get(&id).is_none_or(|s| s.hidden),
-            NodeKey::Worktree(w) => !self.worktrees.contains_key(&w),
-            NodeKey::Project(p) => !self.projects.contains_key(&p),
-            NodeKey::Group(g) | NodeKey::GroupEmpty(g) => self.group(g).is_none(),
-            NodeKey::IdleGroup(s) => self
-                .session_children
-                .get(&s)
-                .is_none_or(|k| k.idle.is_empty()),
-            NodeKey::Queued(c) => !self.queued.contains_key(&c),
-            NodeKey::Directory(d) => self.dirs.listed_at(d).is_err(),
-            NodeKey::Unassigned => self.dirs.listed().is_empty(),
-            NodeKey::Pinned(copy) => self.node_closed(copy.node()),
-            NodeKey::PinnedOthers(_) | NodeKey::PinDivider => false,
+    /// Whether `key` is a row of the unfiltered tree with every container
+    /// open: its node exists (a closed session does not) and so does every
+    /// visual ancestor; an "Idle Agents" row also needs idle delegates and
+    /// no outer group around its session (groups never nest). O(depth).
+    fn node_live(&self, key: NodeKey) -> bool {
+        let mut cur = key.unpinned();
+        for _ in 0..=MAX_ROW_DEPTH {
+            let own = match cur {
+                NodeKey::Session(id) => self.sessions.get(&id).is_some_and(|s| !s.hidden),
+                NodeKey::Worktree(w) => self.worktrees.contains_key(&w),
+                NodeKey::Project(p) => return self.projects.contains_key(&p),
+                NodeKey::Group(g) => self.group(g).is_some(),
+                NodeKey::GroupEmpty(g) => {
+                    self.group(g).is_some() && self.group_members(g).is_empty()
+                }
+                NodeKey::IdleGroup(s) => {
+                    self.session_children
+                        .get(&s)
+                        .is_some_and(|k| !k.idle.is_empty())
+                        && !self.in_idle_group(s)
+                }
+                NodeKey::Queued(c) => self.queued.contains_key(&c),
+                NodeKey::Directory(d) => return self.dirs.listed_at(d).is_ok(),
+                NodeKey::Unassigned => return !self.dirs.listed().is_empty(),
+                NodeKey::Pinned(_) | NodeKey::PinnedOthers(_) | NodeKey::PinDivider => {
+                    return false;
+                }
+            };
+            match self.visual_parent(cur) {
+                Some(parent) if own => cur = parent,
+                _ => return false,
+            }
         }
+        false
+    }
+
+    /// Whether session `s`, or a session above it, is a member of its
+    /// parent's "Idle Agents" row. O(depth log delegates).
+    fn in_idle_group(&self, s: SessionId) -> bool {
+        let mut cur = s;
+        for _ in 0..=MAX_DEPTH {
+            let Some(parent) = self.nested_parent(cur) else {
+                return false;
+            };
+            let member = self
+                .sessions
+                .get(&cur)
+                .zip(self.session_children.get(&parent));
+            if member.is_some_and(|(row, kids)| kids.idle.binary_search(&row.order_key()).is_ok()) {
+                return true;
+            }
+            cur = parent;
+        }
+        false
     }
 
     fn bump_structure(&mut self) {
@@ -2232,9 +2285,7 @@ impl Model {
         if mem::replace(&mut self.nav.last_filtered, filtering) && !filtering && found.is_none() {
             self.nav.hold = self.selection;
         }
-        let held = self.nav.hold == self.selection
-            && matches!(self.selection, Some(NodeKey::Session(id))
-                if self.sessions.get(&id).is_some_and(|s| !s.hidden));
+        let held = self.nav.hold == self.selection && !self.selection_closed();
         // The kept selection ends once its row shows again or it is gone.
         if found.is_some() || !held {
             self.nav.hold = None;
@@ -2421,9 +2472,7 @@ impl Model {
         if let Some(parent) = outermost {
             let group = NodeKey::IdleGroup(parent);
             let group = if pinned { group.pinned_copy() } else { group };
-            if self.filtering() {
-                self.nav_set_expanded(group, true);
-            } else {
+            if !self.filtering() {
                 self.expansion.insert(group, true);
             }
         }
@@ -2809,14 +2858,9 @@ impl Model {
                     None => return false,
                 },
             };
-            if self.filtering() {
-                // Reopen the results that hide the row; the tree and its
-                // saved group state stay as they are.
-                self.nav_set_expanded(parent, true);
-                if let NodeKey::Session(s) = parent {
-                    self.nav_set_expanded(NodeKey::IdleGroup(s), true);
-                }
-            } else if self.expansion.insert(parent, true) == Some(false) {
+            // While filtering a reveal opens nothing: the results keep what
+            // the person closed, and the selection stays with no row.
+            if !self.filtering() && self.expansion.insert(parent, true) == Some(false) {
                 self.groups.collapsed_changed |= matches!(parent, NodeKey::Group(_));
             }
             cur = parent;
