@@ -990,7 +990,7 @@ impl Task {
                     }
                 };
                 let init = tokio::select! {
-                    init = initialize(&cx, init_timeout, elicitation_form, conn.key.routed) => init,
+                    init = initialize(&cx, init_timeout, elicitation_form, &conn) => init,
                     _ = stop_init.wait_for(|s| *s) => Err(ConnectError::Closed),
                     fatal = &mut form_work => {
                         reject_connection(fatal);
@@ -1202,8 +1202,9 @@ async fn initialize(
     cx: &Cx,
     timeout: Duration,
     elicitation_form: bool,
-    routed: bool,
+    conn: &Connection,
 ) -> Result<AgentCaps, ConnectError> {
+    let routed = conn.key.routed;
     let mut capabilities = ClientCapabilities::default();
     if elicitation_form {
         capabilities = capabilities
@@ -1221,7 +1222,10 @@ async fn initialize(
                 error.code.into(),
             )));
         }
-        Ok(Err(error)) => {
+        Ok(Err(mut error)) => {
+            if let Some(publications) = &conn.publications {
+                publications.redact(&mut error.message);
+            }
             return Err(ConnectError::Protocol(format!(
                 "initialize failed: {}",
                 error.message
@@ -1236,7 +1240,7 @@ async fn initialize(
         )));
     }
     let caps = &response.agent_capabilities;
-    Ok(AgentCaps {
+    let mut advertised = AgentCaps {
         routed,
         load_session: caps.load_session,
         resume: caps.session_capabilities.resume.is_some(),
@@ -1264,7 +1268,22 @@ async fn initialize(
                 && value.pointer("/systemPrompt/append") == Some(&serde_json::Value::Bool(true)))
             .then(|| key.clone())
         }),
-    })
+    };
+    if let Some(publications) = &conn.publications {
+        for text in advertised
+            .agent_name
+            .iter_mut()
+            .chain(&mut advertised.agent_version)
+            .chain(&mut advertised.system_prompt_meta)
+        {
+            publications.redact(text);
+        }
+        for method in &mut advertised.auth_methods {
+            publications.redact(&mut method.id);
+            publications.redact(&mut method.name);
+        }
+    }
+    Ok(advertised)
 }
 
 /// Applies the agent config to what the agent advertised: the version gate,

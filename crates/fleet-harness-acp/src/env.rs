@@ -9,6 +9,7 @@
 
 use std::ffi::{OsStr, OsString};
 
+use fleet_core::session_credential::SESSION_CREDENTIAL_ENV;
 use fleet_harness::EnvInherit;
 use fleet_proc::{EnvPolicy, SAFE_ENV_ALLOWLIST};
 use sha2::{Digest as _, Sha256};
@@ -111,8 +112,15 @@ impl InheritedEnv {
     }
 }
 
+pub(crate) fn session_identity(name: &OsStr) -> bool {
+    name == "FLEET_SESSION_ID" || name == SESSION_CREDENTIAL_ENV
+}
+
 fn update(hasher: &mut Sha256, vars: &[(OsString, OsString)]) {
     for (k, v) in vars {
+        if session_identity(k) {
+            continue;
+        }
         hasher.update(k.as_encoded_bytes());
         hasher.update([0]);
         hasher.update(v.as_encoded_bytes());

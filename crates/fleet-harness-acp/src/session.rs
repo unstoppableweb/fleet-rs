@@ -2340,8 +2340,13 @@ async fn rpc_with_variants<R: serde::de::DeserializeOwned>(
                 .collect()
         })
         .unwrap_or_default();
-    let reply = serde_json::from_value(reply)
-        .map_err(|e| HarnessError::Protocol(format!("{method}: {e}")))?;
+    let reply = serde_json::from_value(reply).map_err(|error| {
+        let mut message = format!("{method}: {error}");
+        if let Some(publications) = &launch.conn.publications {
+            publications.redact(&mut message);
+        }
+        HarnessError::Protocol(message)
+    })?;
     if let Some(restore) = restore {
         restore.slot.confirm_restore();
         if let Some(settlement) = restore.settlement {

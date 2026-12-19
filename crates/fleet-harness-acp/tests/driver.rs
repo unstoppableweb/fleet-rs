@@ -200,6 +200,91 @@ fn dedicated_spec(agent: &str) -> SessionSpec {
 }
 
 #[tokio::test]
+async fn shared_opens_ignore_stripped_identity_edits() {
+    let (driver, supervisor) = driver(vec![mock("mock").max_sessions_per_process(2)]);
+    let request = |value: &str| {
+        let mut request = dedicated_spec("mock");
+        for key in ["FLEET_SESSION_ID", "FLEET_SESSION_CREDENTIAL"] {
+            request.env.push((key.into(), Some(value.into())));
+        }
+        request
+    };
+    let _first = open_spec(&driver, request("first")).await.unwrap();
+    let _second = open_spec(&driver, request("second")).await.unwrap();
+    assert_eq!(supervisor.spawned_total(), 1, "split shared pool");
+    driver.shutdown().await;
+}
+
+#[tokio::test]
+async fn dedicated_stop_reaps_after_driver_drop() {
+    let (driver, supervisor) = driver(vec![mock("mock").max_sessions_per_process(1)]);
+    let (session, _stream) = open_spec(&driver, dedicated_spec("mock")).await.unwrap();
+    drop(driver);
+    session.close(CloseMode::Stop).await.unwrap();
+    wait_for_reap(&supervisor, None).await;
+}
+
+async fn dedicated_diagnostics(malformed: bool) -> (String, String, String) {
+    use serde_json::json;
+
+    let request = dedicated_spec("mock");
+    let value = request.credential.as_ref().unwrap().to_env_value();
+    let replay = tempfile::NamedTempFile::new().unwrap();
+    let init = json!({
+        "protocolVersion": 1, "agentCapabilities": {},
+        "agentInfo": {"name": format!("agent {value}"), "version": value},
+        "authMethods": [{"id": value, "name": format!("key {value}")}]
+    });
+    let reply = if malformed {
+        json!({"jsonrpc":"2.0", "id":2, "result":format!("bad {value}")})
+    } else {
+        json!({"jsonrpc":"2.0", "id":2, "error":{"code":-32000,"message":"auth"}})
+    };
+    let script = format!(
+        r#"{{"dir":"in","msg":{{"id":1,"method":"initialize"}}}}
+{{"dir":"out","msg":{{"jsonrpc":"2.0","id":1,"result":{init}}}}}
+{{"dir":"in","msg":{{"id":2,"method":"session/new"}}}}
+{{"dir":"out","msg":{reply}}}"#
+    );
+    std::fs::write(replay.path(), script).unwrap();
+    let agent = mock("mock")
+        .max_sessions_per_process(1)
+        .env("MOCK_REPLAY", replay.path().display().to_string());
+    let (driver, _) = driver(vec![agent]);
+    let error = open_spec(&driver, request).await.err().unwrap().to_string();
+    let caps = format!("{:?}", driver.advertised_caps("mock").unwrap());
+    driver.shutdown().await;
+    (value, caps, error)
+}
+
+#[tokio::test]
+async fn dedicated_metadata_redacts_the_credential() {
+    let (value, caps, _) = dedicated_diagnostics(false).await;
+    assert!(
+        caps.contains("agent [redacted]") && !caps.contains(&value),
+        "unsafe metadata"
+    );
+}
+
+#[tokio::test]
+async fn dedicated_auth_methods_redact_the_credential() {
+    let (value, _, error) = dedicated_diagnostics(false).await;
+    assert!(
+        error.contains("[redacted] (key [redacted])") && !error.contains(&value),
+        "unsafe auth methods"
+    );
+}
+
+#[tokio::test]
+async fn dedicated_malformed_result_redacts_the_credential() {
+    let (value, _, error) = dedicated_diagnostics(true).await;
+    assert!(
+        error.contains("bad [redacted]") && !error.contains(&value),
+        "unsafe result error"
+    );
+}
+
+#[tokio::test]
 async fn dedicated_initialize_error_redacts_the_credential() {
     let request = dedicated_spec("mock");
     let value = request.credential.as_ref().unwrap().to_env_value();

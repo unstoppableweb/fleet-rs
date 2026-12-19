@@ -92,6 +92,9 @@ impl PoolKey {
         let mut hasher = Sha256::new();
         inherited.hash_into(&mut hasher);
         for (k, v) in merged {
+            if crate::env::session_identity(k.as_ref()) {
+                continue;
+            }
             hasher.update(k.as_bytes());
             hasher.update([0]);
             match v {
@@ -491,16 +494,17 @@ impl Drop for Slot {
         let epoch = {
             let mut placements = pool.as_ref().map(|pool| pool.state.lock());
             drop(self.native.take());
-            let epoch = self.conn.release();
-            if epoch.is_some()
-                && let Some(state) = &mut placements
+            let Some(epoch) = self.conn.release() else {
+                return;
+            };
+            if self.conn.key.dedicated {
+                self.conn.retire();
+            } else if let Some(state) = &mut placements
                 && !self.conn.is_dead()
                 && !self.conn.is_draining()
                 && let Some(bucket) = state.bucket_mut(&self.conn.key)
             {
-                if self.conn.key.dedicated
-                    || bucket.retained_idle.len() >= MAX_POOLED_CHILDREN_PER_KEY
-                {
+                if bucket.retained_idle.len() >= MAX_POOLED_CHILDREN_PER_KEY {
                     self.conn.retire();
                 } else {
                     bucket.retained_idle.insert(self.conn.id);
@@ -508,8 +512,8 @@ impl Drop for Slot {
             }
             epoch
         };
-        if let (Some(pool), Some(epoch)) = (pool, epoch) {
-            pool.arm_idle_timer(Arc::clone(&self.conn), epoch);
+        if pool.is_some() || self.conn.key.dedicated {
+            PoolInner::arm_idle_timer(pool.as_ref(), Arc::clone(&self.conn), epoch);
         }
     }
 }
@@ -864,15 +868,15 @@ impl PoolInner {
         self.reaped.notify_waiters();
     }
 
-    fn arm_idle_timer(self: &Arc<Self>, conn: Arc<Connection>, epoch: u64) {
+    fn arm_idle_timer(pool: Option<&Arc<Self>>, conn: Arc<Connection>, epoch: u64) {
         let started = Instant::now();
-        let deadline = started + self.config.idle_ttl;
+        let deadline = started + pool.map_or(CONFIRM_BUDGET, |pool| pool.config.idle_ttl);
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let weak = Arc::downgrade(self);
+        let weak = pool.map_or_else(Weak::new, Arc::downgrade);
         runtime.spawn(async move {
-            let deadline = if conn.key.dedicated && conn.is_draining() {
+            let deadline = if conn.key.dedicated {
                 conn.control_deadline(deadline.min(started + CONFIRM_BUDGET))
             } else {
                 let _ = tokio::time::timeout_at(deadline, conn.wait_retiring()).await;
@@ -888,10 +892,11 @@ impl PoolInner {
                 );
             })
             .await;
-            let Some(pool) = weak.upgrade() else {
-                return;
-            };
-            pool.reap_if_idle(&conn, epoch).await;
+            if conn.key.dedicated {
+                conn.stop().await;
+            } else if let Some(pool) = weak.upgrade() {
+                pool.reap_if_idle(&conn, epoch).await;
+            }
         });
     }
 
