@@ -591,8 +591,15 @@ impl Vault for FileVault {
         )))
     }
     fn delete(&self, id: &str) -> Result<(), SecretError> {
-        let (_exclusive, dir) = (LOCK.write(), self.directory()?);
-        unlink_win_child(&dir, Self::filename(id).as_ref(), false)
+        let (_exclusive, dir, leaf) = (LOCK.write(), self.directory()?, Self::filename(id));
+        crate::win_fs::remove_move_asides_for_leaf_in(
+            &dir,
+            ".fleet-move-old-vault-",
+            &leaf,
+            is_valid_vault_leaf,
+        )
+        .map_err(|_| unavailable())?;
+        unlink_win_child(&dir, leaf.as_ref(), false)
     }
     fn lost_headers(&self) -> Result<Vec<Secret>, SecretError> {
         let is_lost = |n: &str| {
@@ -1140,17 +1147,62 @@ mod tests {
             std::fs::rename(dir_path.join(FileVault::filename(id)), dst).unwrap();
         };
         let fail = || assert_eq!(vault.sweep_startup_leftovers(&lock), Err(unavailable()));
-        stage_as("entry", "old-secret", &aside1);
+        let set_ro = |p: &std::path::Path, ro: bool| {
+            let mut m = std::fs::metadata(p).unwrap().permissions();
+            m.set_readonly(ro);
+            std::fs::set_permissions(p, m).unwrap();
+        };
+        let pfx = format!(".fleet-move-old-vault-{leaf}-");
+        let list_asides = || -> Vec<std::path::PathBuf> {
+            std::fs::read_dir(dir_path)
+                .unwrap()
+                .filter_map(|e| {
+                    let n = e.unwrap().file_name().into_string().unwrap();
+                    let h = n.strip_prefix(&pfx)?;
+                    assert!(
+                        h.len() == 32
+                            && h.bytes()
+                                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                    );
+                    Some(dir_path.join(n))
+                })
+                .collect()
+        };
+        let (live, get) = (dir_path.join(&leaf), || vault.get("entry").unwrap());
+        let produce_aside = |v: &str| {
+            set_ro(&live, true);
+            vault.put("entry", &Secret::new(v)).unwrap();
+        };
+        vault.put("entry", &Secret::new("old-secret")).unwrap();
+        produce_aside("mid-secret");
+        let prod = list_asides();
+        assert_eq!(prod.len(), 1);
+        set_ro(&prod[0], false);
+        std::fs::remove_file(&live).unwrap();
         let raw_dir = crate::win_fs::open_existing_private_dir(dir_path).unwrap();
         let sw_err = crate::win_fs::sweep_private_staging_leftovers_in(&raw_dir).unwrap_err();
-        assert!(sw_err.kind() == std::io::ErrorKind::PermissionDenied && aside1.exists());
+        assert!(sw_err.kind() == std::io::ErrorKind::PermissionDenied && prod[0].exists());
         drop(raw_dir);
         vault.sweep_startup_leftovers(&lock).unwrap();
-        assert!(!aside1.exists() && vault.get("entry").unwrap().unwrap().expose() == "old-secret");
-        vault.put("entry", &Secret::new("live-secret")).unwrap();
-        stage_as("other", "aside-secret", &aside1);
+        assert!(!prod[0].exists() && get().unwrap().expose() == "old-secret");
+        produce_aside("live-v3");
+        let del = list_asides();
+        assert!(del.len() == 1 && vault.delete("entry") == Err(unavailable()));
+        assert_eq!(get().unwrap().expose(), "live-v3");
+        set_ro(&del[0], false);
+        vault.delete("entry").unwrap();
         vault.sweep_startup_leftovers(&lock).unwrap();
-        assert!(!aside1.exists() && vault.get("entry").unwrap().unwrap().expose() == "live-secret");
+        assert!(list_asides().is_empty() && get().is_none());
+        vault.put("entry", &Secret::new("live-v0")).unwrap();
+        produce_aside("live-v1");
+        produce_aside("live-v2");
+        let dups = list_asides();
+        assert_eq!(dups.len(), 2);
+        set_ro(&dups[0], false);
+        set_ro(&dups[1], false);
+        vault.sweep_startup_leftovers(&lock).unwrap();
+        assert!(list_asides().is_empty() && get().unwrap().expose() == "live-v2");
+        vault.delete("entry").unwrap();
         stage_as("d1", "v1", &aside1);
         stage_as("d2", "v2", &aside2);
         fail();

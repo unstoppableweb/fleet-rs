@@ -2428,14 +2428,14 @@ fn sweep_entry_recursive_with(
     delete_handle(&h)
 }
 
-/// Recovers `<prefix><leaf>-<32-hex>` move-aside files inside an open strict private directory.
-pub(crate) fn recover_move_aside_in(
+fn collect_move_asides_in(
     dir: &File,
     prefix: &str,
     valid_leaf: impl Fn(&str) -> bool,
-) -> io::Result<()> {
+) -> io::Result<std::collections::BTreeMap<String, (String, Vec<OsString>)>> {
     verify_private_handle(dir, true, true)?;
-    let (mut seen, mut pending) = (std::collections::HashSet::new(), Vec::new());
+    let mut groups: std::collections::BTreeMap<String, (String, Vec<OsString>)> =
+        std::collections::BTreeMap::new();
     let (pb, bad) = (
         prefix.as_bytes(),
         FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT,
@@ -2465,15 +2465,64 @@ pub(crate) fn recover_move_aside_in(
             })
             .map(|(l, _)| l.to_owned())
             .ok_or_else(|| denied("invalid move-aside leaf"))?;
-        if !seen.insert(leaf.to_ascii_lowercase()) {
-            return Err(denied("duplicate move-aside entry"));
-        }
-        pending.push((name, leaf));
+        groups
+            .entry(leaf.to_ascii_lowercase())
+            .or_insert_with(|| (leaf, Vec::new()))
+            .1
+            .push(name);
     }
+    Ok(groups)
+}
+
+/// Removes verified `<prefix><leaf>-<32-hex>` move-aside files for `leaf` in `dir`.
+pub(crate) fn remove_move_asides_for_leaf_in(
+    dir: &File,
+    prefix: &str,
+    leaf: &str,
+    valid_leaf: impl Fn(&str) -> bool,
+) -> io::Result<()> {
+    let acc = DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+    let (oe, cf) = (ChildDisposition::OpenExisting, ChildKind::File);
+    for name in collect_move_asides_in(dir, prefix, valid_leaf)?
+        .remove(&leaf.to_ascii_lowercase())
+        .into_iter()
+        .flat_map(|(_, names)| names)
+    {
+        match open_child_no_follow(dir, &name, acc, SHARE_NO_DELETE, oe, cf) {
+            Ok(f) => verify_private_handle(&f, false, true).and_then(|()| delete_handle(&f))?,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Recovers `<prefix><leaf>-<32-hex>` move-aside files inside an open strict private directory.
+pub(crate) fn recover_move_aside_in(
+    dir: &File,
+    prefix: &str,
+    valid_leaf: impl Fn(&str) -> bool,
+) -> io::Result<()> {
     let m_acc = FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
     let (oe, cf) = (ChildDisposition::OpenExisting, ChildKind::File);
-    for (name, leaf) in pending {
-        let aside = open_child_no_follow(dir, &name, DELETE | m_acc, SHARE_NO_DELETE, oe, cf)?;
+    for (_, (leaf, names)) in collect_move_asides_in(dir, prefix, valid_leaf)? {
+        match open_child_no_follow(dir, OsStr::new(&leaf), m_acc, SHARE_ALL, oe, cf) {
+            Ok(live) => {
+                verify_private_handle(&live, false, true)?;
+                for name in names {
+                    let a =
+                        open_child_no_follow(dir, &name, DELETE | m_acc, SHARE_NO_DELETE, oe, cf)?;
+                    verify_private_handle(&a, false, true).and_then(|()| delete_handle(&a))?;
+                }
+                continue;
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        if names.len() > 1 {
+            return Err(denied("duplicate move-aside entry"));
+        }
+        let aside = open_child_no_follow(dir, &names[0], DELETE | m_acc, SHARE_NO_DELETE, oe, cf)?;
         verify_private_handle(&aside, false, true)?;
         match rename_handle_to(&aside, dir, OsStr::new(&leaf), false) {
             Ok(()) => {}
@@ -5450,7 +5499,27 @@ mod tests {
         let sw_err = retry_pub(
             b"old-writer",
             Box::new(move || {
-                std::fs::rename(&tp, pd.join("swapped-aside.bin")).unwrap();
+                let (aside, mut fl) = (pd.join("swapped-aside.bin"), 1u8);
+                std::fs::rename(&tp, &aside).unwrap();
+                let (oe, cf) = (ChildDisposition::OpenExisting, ChildKind::File);
+                let d = open_child_no_follow(
+                    &ph2,
+                    OsStr::new("swapped-aside.bin"),
+                    DELETE | SYNCHRONIZE,
+                    SHARE_ALL,
+                    oe,
+                    cf,
+                )
+                .unwrap();
+                // SAFETY: `d` is valid and `fl` matches `FILE_DISPOSITION_INFO`.
+                let ok = unsafe {
+                    wfs::SetFileInformationByHandle(d.as_raw_handle(), 4, (&raw mut fl).cast(), 1)
+                };
+                drop(d);
+                assert!(
+                    ok != 0
+                        && File::open(&aside).unwrap_err().kind() == ErrorKind::PermissionDenied
+                );
                 create_private_file_new_in(&ph2, OsStr::new("target.json"))
                     .unwrap()
                     .write_all(b"swapped-at-retry")
@@ -5458,6 +5527,7 @@ mod tests {
             }),
         );
         check(sw_err, "replace target id mismatch");
+        assert!(!pdir.join("swapped-aside.bin").exists());
         let us = current_user_sid_string().unwrap();
         let weak = sd_from_sddl(&format!("D:P(A;OICI;FA;;;{us})(A;OICI;FR;;;WD)")).unwrap();
         let rw =
