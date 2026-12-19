@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use compact_str::CompactString;
-use fleet_core::capabilities::{ModelInfo, SelectOptionInfo};
+use fleet_core::capabilities::{ModelInfo, SelectOptionInfo, SelectValueInfo};
 use fleet_core::commands::CommandSyntax;
 use fleet_core::endpoint::EndpointApi;
 use fleet_core::event::{Decision, ItemBody, Notice, TurnInput};
@@ -586,6 +586,20 @@ pub struct AgentInfo {
     pub antigravity_preset: Option<fleet_core::endpoint::AntigravityPreset>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectTemplate {
+    pub id: String,
+    pub name: String,
+    pub current_value: Option<String>,
+    pub source: SelectTemplateSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectTemplateSource {
+    Static(Vec<SelectValueInfo>),
+    RouteModels,
+}
+
 /// Runs one harness family.
 #[async_trait]
 pub trait HarnessDriver: Send + Sync + 'static {
@@ -673,13 +687,28 @@ pub trait HarnessDriver: Send + Sync + 'static {
         self.models(agent).await
     }
 
-    /// Advertised selects for this exact route. An unknown route has no offers.
-    fn select_options_for_route(
+    fn warm_select_catalog(&self, _agent: &str) {}
+
+    fn select_templates(&self, _agent: &str) -> Vec<SelectTemplate> {
+        Vec::new()
+    }
+
+    fn observed_select_options(
         &self,
         _agent: Option<&str>,
         _endpoint: Option<EndpointId>,
+    ) -> Option<Vec<SelectOptionInfo>> {
+        None
+    }
+
+    /// Advertised selects for this exact route. An unknown route has no offers.
+    fn select_options_for_route(
+        &self,
+        agent: Option<&str>,
+        endpoint: Option<EndpointId>,
     ) -> Vec<SelectOptionInfo> {
-        Vec::new()
+        self.observed_select_options(agent, endpoint)
+            .unwrap_or_default()
     }
 
     /// Learned endpoint catalogs for `agent`. `None` means all routes use

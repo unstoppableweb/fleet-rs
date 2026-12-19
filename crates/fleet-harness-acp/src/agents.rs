@@ -253,6 +253,9 @@ pub struct AcpAgentConfig {
     pub command: PathBuf,
     /// Arguments.
     pub args: Vec<String>,
+    pub catalog_command: Option<PathBuf>,
+    pub catalog_args: Vec<String>,
+    pub catalog_home: Option<PathBuf>,
     /// Static environment for the agent process.
     pub env: Vec<(String, String)>,
     /// Extra daemon environment variables this agent needs on top of the
@@ -377,6 +380,9 @@ impl AcpAgentConfig {
             version: String::new(),
             command: command.into(),
             args: Vec::new(),
+            catalog_command: None,
+            catalog_args: Vec::new(),
+            catalog_home: None,
             env: Vec::new(),
             env_inherit: Vec::new(),
             env_from_endpoint: None,
