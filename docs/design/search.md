@@ -20,8 +20,45 @@ the current cause keeps.
 
 ## Search
 
-Fleet has not built page search yet. When it does, follow Canopy's page search
-row: the search field owns its query, result count and Clear action, with quiet
-filter dropdowns beside it. Search never replaces tabs or puts buttons inside
-the field. Follow Canopy's field sizing and spacing when adding the first
-searchable page.
+Follow Canopy's search field: the field owns its query, result count and
+Clear action. Search never replaces tabs or puts buttons inside the text.
+
+## Sidebar search
+
+`SearchField` (`ui/search_field.rs`, Canopy's toolbar `SearchField`): 28px,
+`radius::ROW`, the field surface and hairline, the focus line while it has
+the keyboard, 8px inside the sidebar under the `Projects` header. Placeholder
+`Search sessions`. With a query or a filter the end shows `N of M` sessions
+(quiet ink), then Clear (with a query), a hairline, and one round Filter
+button (`SearchFieldButton`, `ListFilter`). The button is a muted disc at
+rest; while filters are on it is filled with the primary ink and carries a
+`Count` of how many (its tooltip and label say `Filters: 2 on`).
+
+- **Filter menu.** One `MenuSurface` under the field, one submenu row per
+  filter: Project, Status (Running, Idle, Parked, Awaiting approval, Failed,
+  Stopped; `Starting` counts as Running), Harness, Model, Pull request,
+  Worktree group. A filter that is on says `N on`. Values are checked rows
+  with their session count; a click toggles one and the menu stays open.
+  **Clear filters** ends the menu while any filter is on. Values are "any
+  of"; filters combine with "and". The keyboard reaches it too: `tab` from
+  the field to the button (the focus line), `enter` to open, then the
+  shared menu keys (see [interaction](interaction.md#sidebar-search-and-filter)).
+  Escape, Clear filters and a click away give the keyboard back where it
+  was; the lit value is scrolled into view.
+  The counts are one pass over the sessions, made when the menu opens and
+  after each change, never per frame.
+- **Match.** An ordered subsequence of the query's characters, ignoring case
+  and spaces; the shortest span wins. A session matches by its title and
+  every filter; a project, group, worktree or directory matches by its name
+  only while no filter is on (filters are about sessions).
+- **Results keep their hierarchy.** A match keeps every ancestor (project,
+  group, worktree, parent sessions, `Idle Agents`); siblings that do not
+  match are dropped; ancestors are open. A matching container with no
+  matching rows under it shows without a chevron.
+- **Bold, nothing else.** Matched characters take `typography::MEDIUM` (the
+  transcript's bold) through `StyledText` highlights: no underline, no ink
+  change, no fill. A project name is already medium, so its match has no
+  extra mark.
+- **Nothing matches.** The list shows `EmptyState` (`Search`, "No sessions
+  match.") with **Clear search and filters**. The field never says it.
+- Escape in the field clears the query and keeps the keyboard there.

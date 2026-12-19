@@ -30,7 +30,7 @@ use gpui::{InputEvent as _, Modifiers, MouseMoveEvent, point, px, size};
 use super::{HeadlessApp, expect};
 use crate::model::{ExpandDefaults, Model, NodeKey, SessionRow, Snapshot};
 use crate::theme::ThemeMode;
-use crate::ui::{ROW_HEIGHT, ShownTooltip, TAB_BAR_HEIGHT, Tooltip};
+use crate::ui::{ROW_HEIGHT, ShownTooltip, Tooltip};
 
 /// Window of the shots: the sidebar is the subject.
 const SIZE: (f32, f32) = (1100.0, 620.0);
@@ -362,7 +362,7 @@ impl HeadlessApp {
             clippy::cast_precision_loss,
             reason = "the fixture has fewer than 20 rows"
         )]
-        Ok(TAB_BAR_HEIGHT + (index as f32 + 0.5) * ROW_HEIGHT)
+        Ok(crate::views::SIDEBAR_LIST_TOP + (index as f32 + 0.5) * ROW_HEIGHT)
     }
 
     /// Sweeps `key`'s row from the sidebar's right edge leftwards.
