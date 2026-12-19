@@ -10,8 +10,8 @@
 //! `setpgid()` does not leave it. So a peer is an agent when fleetd is its
 //! ancestor, or when it is in fleetd's session.
 //!
-//! The classification runs once per connection, before the handshake: at most
-//! about 70 small syscalls (`sysctl` / `/proc` reads, `getsid`, `getpgid`;
+//! The classification runs once per connection, before the handshake. Each
+//! hop takes up to four small syscalls or reads (`sysctl` / `/proc`;
 //! reads only, never a signal, not even a signal-0 probe), each a few
 //! microseconds, so it runs inline on the connection task.
 //! Every lookup works for any user's process: the person's terminal chain
@@ -19,14 +19,33 @@
 
 use fleet_proc::process_start_time;
 #[cfg(unix)]
-use fleet_proc::{parent_pid, session_id};
+use fleet_proc::session_id;
 
 use crate::ctx::ProcessIdentity;
 
 #[cfg(all(test, unix))]
 tokio::task_local! {
-    pub(super) static OBSERVED: (ProcessIdentity, std::cell::Cell<Option<u64>>);
+    pub(super) static OBSERVED: Observation;
 }
+
+#[cfg(all(test, unix))]
+#[derive(Default)]
+pub(super) struct Observation {
+    pub(super) change: std::cell::Cell<Option<Change>>,
+    reached: std::cell::Cell<bool>,
+}
+
+#[cfg(all(test, unix))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Change {
+    PeerGone,
+    Reparented,
+    Reused,
+    Unreadable,
+}
+
+#[cfg(all(test, unix))]
+const INTERMEDIATE: u32 = u32::MAX - 2;
 
 /// Most parent links followed before giving up (and calling the peer
 /// [`PeerClass::Uncertain`]). Real process trees are a dozen deep at most.
@@ -41,6 +60,8 @@ pub(crate) enum PeerClass {
     /// the peer's parent chain (the harness process), when the chain still
     /// reaches fleetd; `None` for an orphan known only by its Unix session.
     Agent { root: Option<ProcessIdentity> },
+    #[cfg(unix)]
+    FailedDescendant,
     /// In the Unix session the daemon only shares (it did not `setsid()`:
     /// started by an agent, or as a shell job), and not its descendant: the
     /// agent that started it or the person's shell, which only a proof can
@@ -458,21 +479,21 @@ pub(crate) struct ListPeer(pub(super) ProcessIdentity, pub(super) u32);
 
 #[cfg(unix)]
 impl ListPeer {
-    pub(crate) fn matches(self, caller: &crate::ctx::Caller) -> bool {
+    pub(crate) fn sample(self, caller: &crate::ctx::Caller) -> Option<impl FnOnce() -> bool> {
         let crate::ctx::Caller::Session(session) = caller else {
-            return false;
+            return None;
         };
         let Self(ProcessIdentity { pid, start_time }, daemon) = self;
-        let current = || peer_start(pid) == Some(start_time);
         #[cfg(test)]
         let alive = |pid| pid == u32::MAX || alive(pid);
-        current()
-            && alive(pid)
-            && matches!(
-                walk(pid, daemon),
-                Walk::Reached { root } if Some(root) == session.harness
-            )
-            && current()
+        let mut path = [(0, 0); MAX_WALK];
+        let Walk::Reached { root, depth } = walk(pid, daemon, &mut path) else {
+            return None;
+        };
+        if Some(root) != session.harness || path[0].1 != start_time {
+            return None;
+        }
+        Some(move || alive(pid) && revalidate(&path[..=depth], daemon))
     }
 }
 
@@ -480,7 +501,10 @@ impl ListPeer {
 fn peer_start(pid: u32) -> Option<u64> {
     #[cfg(test)]
     if pid == u32::MAX {
-        return OBSERVED.try_with(|(_, start)| start.get()).ok().flatten();
+        return OBSERVED
+            .try_with(|seen| (seen.change.get() != Some(Change::PeerGone)).then_some(1))
+            .ok()
+            .flatten();
     }
     process_start_time(pid)
 }
@@ -510,13 +534,11 @@ pub(super) fn classify_with_peer(
     let Some(started) = peer_start(peer) else {
         return PeerClass::Uncertain;
     };
-    match walk(peer, me) {
-        Walk::Reached { root } => {
-            if peer_start(peer) != Some(started)
-                || process_start_time(root.pid) != Some(root.start_time)
-            {
-                return PeerClass::Uncertain;
-            }
+    let mut path = [(0, 0); MAX_WALK];
+    match walk(peer, me, &mut path) {
+        Walk::Reached { root, depth }
+            if path[0].1 == started && revalidate(&path[..=depth], me) =>
+        {
             let identity = ProcessIdentity {
                 pid: peer,
                 start_time: started,
@@ -524,6 +546,7 @@ pub(super) fn classify_with_peer(
             *accepted = Some(ListPeer(identity, me));
             return PeerClass::Agent { root: Some(root) };
         }
+        Walk::Reached { .. } => return PeerClass::FailedDescendant,
         Walk::Init => {}
         Walk::Failed => return PeerClass::Uncertain,
     }
@@ -708,7 +731,7 @@ pub(crate) fn limit_for_earlier_run(peer: PeerClass, may_be_alive: bool) -> (Pee
 #[cfg(unix)]
 enum Walk {
     /// `me` is an ancestor; `root` is its child on the path.
-    Reached { root: ProcessIdentity },
+    Reached { root: ProcessIdentity, depth: usize },
     /// The chain ended at init without meeting `me`.
     Init,
     /// A lookup failed or the chain was too long.
@@ -716,17 +739,47 @@ enum Walk {
 }
 
 #[cfg(unix)]
-fn walk(peer: u32, me: u32) -> Walk {
+fn sample_hop(pid: u32, me: u32) -> Option<(u32, u64)> {
     #[cfg(test)]
-    let parent_pid = |pid| match OBSERVED.try_with(|(root, _)| root.pid) {
-        Ok(root) if pid == u32::MAX => Some(root),
-        Ok(root) if pid == root => Some(me),
-        _ if me == u32::MAX - 1 && pid == std::process::id() => Some(me),
-        _ => parent_pid(pid),
-    };
+    match pid {
+        u32::MAX => return Some((INTERMEDIATE, peer_start(pid)?)),
+        INTERMEDIATE => {
+            return OBSERVED.with(|seen| match seen.change.get() {
+                Some(Change::Reparented) if seen.reached.get() => Some((1, 2)),
+                Some(Change::Reused) if seen.reached.get() => Some((std::process::id(), 3)),
+                Some(Change::Unreadable) if seen.reached.get() => None,
+                _ => Some((std::process::id(), 2)),
+            });
+        }
+        _ if me == u32::MAX - 1 && pid == std::process::id() => {
+            let _ = OBSERVED.try_with(|seen| seen.reached.set(true));
+            return Some((me, peer_start(pid)?));
+        }
+        _ => {}
+    }
+    let _ = me;
+    fleet_proc::identity::parent_and_start_time(pid)
+}
+
+#[cfg(unix)]
+fn revalidate(path: &[(u32, u64)], me: u32) -> bool {
+    let mut parent = me;
+    for &(pid, start) in path.iter().rev() {
+        if sample_hop(pid, me) != Some((parent, start)) {
+            return false;
+        }
+        parent = pid;
+    }
+    true
+}
+
+#[cfg(unix)]
+fn walk(peer: u32, me: u32, path: &mut [(u32, u64); MAX_WALK]) -> Walk {
+    #[cfg(test)]
+    let _ = OBSERVED.try_with(|seen| seen.reached.set(false));
     let mut current = peer;
-    for _ in 0..MAX_WALK {
-        let Some(parent) = parent_pid(current) else {
+    for (depth, hop) in path.iter_mut().enumerate() {
+        let Some((parent, start_time)) = sample_hop(current, me) else {
             // The peer itself must be readable. An ancestor that is not is
             // another user's (Linux `hidepid` hides those; this user's own
             // processes always read), so fleetd, this user's, cannot be above
@@ -737,14 +790,10 @@ fn walk(peer: u32, me: u32) -> Walk {
                 Walk::Init
             };
         };
+        *hop = (current, start_time);
         if parent == me {
-            let Some(start_time) = process_start_time(current) else {
-                return Walk::Failed;
-            };
-            if parent_pid(current) != Some(me) || process_start_time(current) != Some(start_time) {
-                return Walk::Failed;
-            }
             return Walk::Reached {
+                depth,
                 root: ProcessIdentity {
                     pid: current,
                     start_time,

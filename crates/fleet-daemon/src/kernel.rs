@@ -507,6 +507,7 @@ pub(crate) struct McpListGuard {
     peer: Option<crate::server::ListPeer>,
     deadline: tokio::time::Instant,
     cancel: CancellationToken,
+    server_stop: CancellationToken,
     shutdown: CancellationToken,
     epochs: Option<(u64, u64)>,
 }
@@ -520,24 +521,38 @@ impl McpListGuard {
     }
 
     fn check_time(&self) -> ServiceResult<()> {
-        if tokio::time::Instant::now() >= self.deadline {
+        self.check_time_with(tokio::time::Instant::now)
+    }
+
+    fn check_time_with(&self, now: impl FnOnce() -> tokio::time::Instant) -> ServiceResult<()> {
+        let expired = now() >= self.deadline;
+        let cancelled = self.cancel.is_cancelled();
+        if self.server_stop.is_cancelled() || self.shutdown.is_cancelled() {
+            return Err(ServiceError::unavailable("daemon is shutting down"));
+        }
+        if cancelled {
+            return Err(ServiceError::unavailable("managed MCP list cancelled"));
+        }
+        if expired {
             return Err(ServiceError::new(
                 fleet_protocol::ErrorCode::Timeout,
                 "managed MCP list deadline exceeded",
             ));
         }
-        if self.cancel.is_cancelled() || self.shutdown.is_cancelled() {
-            return Err(ServiceError::unavailable("managed MCP list cancelled"));
-        }
         Ok(())
     }
 
     pub(crate) async fn stopped(&self) -> ServiceError {
-        tokio::select! {
-            biased;
-            () = self.cancel.cancelled() => ServiceError::unavailable("managed MCP list cancelled"),
-            () = self.shutdown.cancelled() => ServiceError::unavailable("daemon is shutting down"),
-            () = tokio::time::sleep_until(self.deadline) => ServiceError::new(fleet_protocol::ErrorCode::Timeout, "managed MCP list deadline exceeded"),
+        loop {
+            if let Err(error) = self.check_time() {
+                return error;
+            }
+            tokio::select! {
+                () = self.server_stop.cancelled() => {},
+                () = self.shutdown.cancelled() => {},
+                () = self.cancel.cancelled() => {},
+                () = tokio::time::sleep_until(self.deadline) => {},
+            }
         }
     }
 
@@ -549,10 +564,15 @@ impl McpListGuard {
         write: impl FnOnce() -> T,
     ) -> ServiceResult<T> {
         let (authority, selection) = self.epochs.ok_or_else(Self::refused)?;
+        #[cfg(unix)]
+        let recheck = self
+            .peer
+            .and_then(|peer| peer.sample(caller))
+            .ok_or_else(Self::refused)?;
         sessions
             .with_mcp_caller(caller, generation, authority, |current, _| {
                 #[cfg(unix)]
-                if !self.peer.is_some_and(|peer| peer.matches(caller)) {
+                if !recheck() {
                     return Err(Self::refused());
                 }
                 self.check_time()?;
@@ -570,6 +590,7 @@ impl Kernel {
         &self,
         ctx: &RequestCtx,
         body: &RequestBody,
+        server_stop: &CancellationToken,
     ) -> Option<McpListGuard> {
         matches!(body, RequestBody::ListSessionMcpServers).then(|| McpListGuard {
             #[cfg(unix)]
@@ -577,6 +598,7 @@ impl Kernel {
             deadline: tokio::time::Instant::now()
                 + Duration::from_millis(ctx.meta.deadline_ms.unwrap_or(5000).min(5000)),
             cancel: ctx.cancel.clone(),
+            server_stop: server_stop.clone(),
             shutdown: self.deps.shutdown.clone(),
             epochs: None,
         })
@@ -608,7 +630,11 @@ impl Kernel {
             let lock = self.deps.plugins.selection_lock();
             let held = lock.lock().await;
             #[cfg(unix)]
-            if !guard.peer.is_some_and(|peer| peer.matches(caller)) {
+            if !guard
+                .peer
+                .and_then(|peer| peer.sample(caller))
+                .is_some_and(|recheck| recheck())
+            {
                 return Err(McpListGuard::refused());
             }
             guard.check_time()?;
@@ -1549,7 +1575,7 @@ impl Kernel {
     /// shutdown, subscribe, unsubscribe) are handled by the server and are
     /// rejected here.
     pub async fn handle(&self, ctx: &RequestCtx, body: RequestBody) -> ServiceResult<ResponseBody> {
-        let mut list = self.mcp_list_guard(ctx, &body);
+        let mut list = self.mcp_list_guard(ctx, &body, &self.deps.shutdown);
         Box::pin(self.handle_with_create_id(ctx, body, None, None, list.as_mut())).await
     }
 
@@ -3046,6 +3072,53 @@ impl Kernel {
             )
             .await
             .map(ResponseBody::Session)
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn mcp_list_guard_stop_order() {
+    use fleet_protocol::ErrorCode::{Timeout, Unavailable};
+
+    let timeout = (Timeout, "managed MCP list deadline exceeded");
+    let cancelled = (Unavailable, "managed MCP list cancelled");
+    let shutting_down = (Unavailable, "daemon is shutting down");
+    for (shutdown, cancel, expired, expected) in [
+        (false, false, true, timeout),
+        (false, true, true, cancelled),
+        (false, true, false, cancelled),
+        (true, false, false, shutting_down),
+        (true, true, false, shutting_down),
+        (true, false, true, shutting_down),
+        (true, true, true, shutting_down),
+    ] {
+        let guard = McpListGuard {
+            #[cfg(unix)]
+            peer: None,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(1),
+            server_stop: CancellationToken::new(),
+            cancel: CancellationToken::new(),
+            shutdown: CancellationToken::new(),
+            epochs: None,
+        };
+        let mut stopped = std::pin::pin!(guard.stopped());
+        assert!(futures::poll!(&mut stopped).is_pending());
+        if expired {
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        let check = guard.check_time_with(|| {
+            if cancel {
+                guard.cancel.cancel();
+            }
+            if shutdown {
+                guard.shutdown.cancel();
+            }
+            tokio::time::Instant::now()
+        });
+        let current = guard.check_time().unwrap_err();
+        for error in [check.unwrap_err(), current, stopped.await] {
+            assert_eq!((error.code, error.message.as_str()), expected);
+        }
     }
 }
 
