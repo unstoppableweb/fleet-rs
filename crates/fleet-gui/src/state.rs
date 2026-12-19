@@ -688,13 +688,18 @@ pub struct AppState {
 
 impl AppState {
     pub(crate) fn picker_ready(&self) -> bool {
-        matches!(self.conn, ConnState::Connected(_)) && !self.harnesses.awaiting_refresh
+        let ConnState::Connected(daemon) = &self.conn else {
+            return false;
+        };
+        !self.harnesses.awaiting_refresh
+            && self
+                .harnesses
+                .select_source
+                .is_none_or(|source| source == daemon.select_source())
     }
 
     pub(crate) fn can_offer_select(&self) -> bool {
-        matches!(&self.conn, ConnState::Connected(daemon)
-            if !self.harnesses.awaiting_refresh
-                && self.harnesses.select_daemon == Some((daemon.pid, daemon.started_at)))
+        self.harnesses.select_source.is_some() && self.picker_ready()
     }
 
     /// Whether the connected daemon can fork sessions
@@ -1651,7 +1656,7 @@ impl AppState {
         // The harness list comes with every new connection (a restarted
         // daemon may have other agents and models).
         if fresh {
-            self.harnesses.awaiting_refresh = self.harnesses.select_daemon.is_some();
+            self.harnesses.awaiting_refresh = self.harnesses.select_source.is_some();
             self.harnesses_failed = false;
             self.harnesses_due = true;
             // A refusal was about the daemon of the last connection: a new

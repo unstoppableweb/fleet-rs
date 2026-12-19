@@ -156,6 +156,21 @@ pub struct DaemonSummary {
 /// A daemon process: its pid and when it started (a restart is another one).
 pub type DaemonId = (u32, fleet_core::Timestamp);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectSource {
+    pub daemon: DaemonId,
+    pub connection: u64,
+}
+
+impl DaemonSummary {
+    pub(crate) fn select_source(&self) -> SelectSource {
+        SelectSource {
+            daemon: (self.pid, self.started_at),
+            connection: self.connection,
+        }
+    }
+}
+
 /// Connection state shown in the status bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnState {
@@ -564,7 +579,7 @@ pub struct NewSession {
     pub harness: HarnessRef,
     /// The route selected by the picker, if the catalog is route-specific.
     pub route: NewSessionRoute,
-    pub select: Option<Box<(DaemonId, fleet_core::capabilities::SelectChoice)>>,
+    pub select: Option<Box<(SelectSource, fleet_core::capabilities::SelectChoice)>>,
     /// Model id; `None` is the harness default.
     pub model: Option<CompactString>,
     /// Reasoning effort; `None` is the model's default.
@@ -1535,6 +1550,35 @@ mod tests {
     use fleet_core::event::Decision;
 
     use super::*;
+
+    #[test]
+    fn a_queued_select_requires_the_catalog_connection() {
+        let daemon = demo_daemon_summary();
+        let mut replacement = daemon.clone();
+        replacement.connection += 1;
+        let choice = fleet_core::capabilities::SelectChoice {
+            id: "review".into(),
+            value: "deep".into(),
+        };
+        let start = |catalog: &DaemonSummary| NewSession {
+            worktree: WorktreeId::new(),
+            harness: HarnessRef::new(fleet_core::model::HarnessKind::Acp),
+            route: NewSessionRoute::Default,
+            select: Some(Box::new((catalog.select_source(), choice.clone()))),
+            model: None,
+            reasoning_effort: None,
+            permission_mode: None,
+        };
+        let send = |new: NewSession| {
+            new.send_to(
+                replacement.select_source(),
+                &fleet_protocol::Manifest::current(),
+                |request| fleet_protocol::CreateSession::from(request).select,
+            )
+        };
+        assert!(send(start(&daemon)).is_none(), "sent on a new connection");
+        assert_eq!(send(start(&replacement)), Some(Some(Box::new(choice))));
+    }
 
     #[test]
     fn a_recorded_save_keeps_its_slots_and_none_of_its_values() {

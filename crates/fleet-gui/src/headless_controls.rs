@@ -11,7 +11,7 @@ use fleet_core::model::{
     SessionState,
 };
 use fleet_core::{ProjectId, SessionId, Slug, Timestamp};
-use fleet_protocol::{EventBody, Manifest};
+use fleet_protocol::{CreateSession, EventBody, Manifest};
 use gpui::{px, size};
 
 use crate::bridge::{Action, Command, ConnState, DaemonSummary, Update};
@@ -805,8 +805,9 @@ fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<
     let cold = fleet_core::EndpointId::new();
     let quick = serde_json::json!({"id": "quick", "name": "Swift"});
     let deep = serde_json::json!({"id": "deep", "name": "Thorough"});
-    let daemon = crate::bridge::demo_daemon_summary();
-    let catalog = |route, values: [&serde_json::Value; 2], manifest: &Manifest| -> Result<Update> {
+    let alternate = serde_json::json!({"id": "alternate", "name": "Alternate"});
+    let mut daemon = crate::bridge::demo_daemon_summary();
+    let catalog = |route, values, manifest: &Manifest, daemon: &DaemonSummary| -> Result<Update> {
         let list = serde_json::from_value(serde_json::json!([{
             "kind": "acp", "capabilities": {}, "agents": [{
                 "id": "ri", "display_name": "Ri",
@@ -820,22 +821,23 @@ fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<
             }]
         }]))?;
         let catalog = crate::model::HarnessCatalog::from_list(list, true)
-            .with_routed_select((daemon.pid, daemon.started_at), manifest);
+            .with_routed_select(daemon.select_source(), manifest);
         Ok(Update::Harnesses(Box::new(catalog)))
     };
     let legacy = Manifest {
         features: vec!["session.select".into()],
         ..Manifest::default()
     };
-    app.push(&mut vec![catalog(endpoint, [&quick, &deep], &legacy)?]);
+    let unfiltered = catalog(endpoint, [&quick, &deep], &legacy, &daemon)?;
+    app.push(&mut vec![unfiltered]);
     app.settle();
     app.open_overlay(OverlayRequest::NewSession(worktree));
     app.click_at(1200., 176.);
     app.press("escape")?;
     assert!(!app.has_overlay(), "unfiltered select choices visible");
     let current = Manifest::current();
-    let catalog = |route, values| catalog(route, values, &current);
-    app.push(&mut vec![catalog(endpoint, [&quick, &deep])?]);
+    let catalog = |route, values, daemon: &DaemonSummary| catalog(route, values, &current, daemon);
+    app.push(&mut vec![catalog(endpoint, [&quick, &deep], &daemon)?]);
     app.settle();
     app.open_overlay(OverlayRequest::NewSession(worktree));
     app.click_at(1200., 176.);
@@ -845,6 +847,7 @@ fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<
         ("enter", None, endpoint),
         ("down enter", Some("quick"), endpoint),
         ("down down enter", Some("deep"), endpoint),
+        ("down enter", None, endpoint),
         ("down enter", None, cold),
     ] {
         if !app.has_overlay() {
@@ -854,11 +857,25 @@ fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<
             app.click_at(1200., 176.);
             app.press(keys)?;
         }
+        if keys == "down enter" && route == endpoint {
+            app.push(&mut vec![Update::HarnessesFailed]);
+            app.settle();
+            app.click_at(1286., 306.);
+            assert!(app.has_overlay(), "Start accepted a failed refresh");
+            let first = if expected.is_some() {
+                &quick
+            } else {
+                &alternate
+            };
+            app.push(&mut vec![catalog(endpoint, [first, &deep], &daemon)?]);
+            app.settle();
+        }
         if expected == Some("deep") {
             app.click_at(1200., 176.);
-            app.push(&mut vec![catalog(endpoint, [&deep, &quick])?]);
+            app.push(&mut vec![catalog(endpoint, [&deep, &quick], &daemon)?]);
             app.settle();
             app.press("enter")?;
+            daemon.connection += 1;
             for state in [
                 ConnState::Reconnecting { attempt: 1 },
                 ConnState::Connected(daemon.clone()),
@@ -877,11 +894,11 @@ fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<
             let retried = app.with_state(|state, _| state.commands == [Command::ListHarnesses]);
             assert!(retried, "Retry did not request the harness list");
             assert!(app.has_overlay(), "Retry closed the picker");
-            app.push(&mut vec![catalog(endpoint, [&quick, &deep])?]);
+            app.push(&mut vec![catalog(endpoint, [&quick, &deep], &daemon)?]);
             app.settle();
         }
         if route == cold {
-            app.push(&mut vec![catalog(cold, [&quick, &deep])?]);
+            app.push(&mut vec![catalog(cold, [&quick, &deep], &daemon)?]);
             app.settle();
         }
         app.click_at(1286., if route == cold { 254. } else { 306. });
@@ -889,10 +906,11 @@ fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<
         let [Action::CreateSession(choice)] = sent.as_slice() else {
             panic!("expected one session request at the visible Start button");
         };
-        let source = (daemon.pid, daemon.started_at);
-        let send = |id, manifest| choice.clone().send_to(id, manifest, std::convert::identity);
+        let source = daemon.select_source();
+        let send = |id, manifest| choice.clone().send_to(id, manifest, CreateSession::from);
         if expected == Some("quick") {
-            let other = (daemon.pid + 1, daemon.started_at);
+            let mut other = source;
+            other.daemon.0 += 1;
             assert!(send(other, &current).is_none(), "sent to another daemon");
             assert!(send(source, &legacy).is_none(), "sent to a legacy daemon");
         }

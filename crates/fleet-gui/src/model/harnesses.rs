@@ -210,7 +210,7 @@ pub struct HarnessCatalog {
     /// The daemon honours per-session speed selection.
     can_set_speed: bool,
     can_handoff: bool,
-    pub(crate) select_daemon: Option<crate::bridge::DaemonId>,
+    pub(crate) select_source: Option<crate::bridge::SelectSource>,
     pub(crate) awaiting_refresh: bool,
 }
 
@@ -295,7 +295,7 @@ impl HarnessCatalog {
             can_switch_modes: false,
             can_set_speed: false,
             can_handoff: false,
-            select_daemon: None,
+            select_source: None,
             awaiting_refresh: false,
         }
     }
@@ -303,10 +303,10 @@ impl HarnessCatalog {
     #[must_use]
     pub(crate) fn with_routed_select(
         mut self,
-        daemon: crate::bridge::DaemonId,
+        source: crate::bridge::SelectSource,
         manifest: &fleet_protocol::Manifest,
     ) -> Self {
-        self.select_daemon = Self::supports_select(manifest).then_some(daemon);
+        self.select_source = Self::supports_select(manifest).then_some(source);
         self
     }
 

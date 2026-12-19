@@ -218,9 +218,10 @@ impl NewSessionMenu {
                     });
                 }
             }
-            route_changed |= self.select_daemon != s.harnesses.select_daemon;
+            let daemon = s.harnesses.select_source.map(|source| source.daemon);
+            route_changed |= self.select_daemon != daemon;
             route_changed |= endpoint != self.endpoint;
-            self.select_daemon = s.harnesses.select_daemon;
+            self.select_daemon = daemon;
             if route_changed {
                 self.select = None;
             }
@@ -289,8 +290,13 @@ impl NewSessionMenu {
         }
     }
 
+    fn can_start(&self, cx: &gpui::App) -> bool {
+        let state = self.state.read(cx);
+        state.picker_ready() && (self.select.is_none() || !state.harnesses_failed)
+    }
+
     fn start(&mut self, cx: &mut Context<'_, Self>) {
-        if !self.state.read(cx).picker_ready() {
+        if !self.can_start(cx) {
             return;
         }
         if self
@@ -314,11 +320,12 @@ impl NewSessionMenu {
             None if is_antigravity(&self.harness) => NewSessionRoute::Native,
             None => NewSessionRoute::Default,
         };
+        let source = self.state.read(cx).harnesses.select_source;
         let choice = NewSession {
             worktree: self.worktree,
             harness: self.harness.clone(),
             route,
-            select: self.select_daemon.zip(self.select.clone()).map(Box::new),
+            select: source.zip(self.select.clone()).map(Box::new),
             model: model.clone().map(Into::into),
             reasoning_effort: effort.clone().map(Into::into),
             permission_mode: Some(selected_permission(
@@ -563,7 +570,7 @@ impl Render for NewSessionMenu {
             .read(cx)
             .session_disabled_reason(self.worktree)
             .map(str::to_owned);
-        let startable = disabled.is_none() && self.state.read(cx).picker_ready() && {
+        let startable = disabled.is_none() && self.can_start(cx) && {
             let s = self.state.read(cx);
             !s.harnesses.is_loaded()
                 || s.harnesses
