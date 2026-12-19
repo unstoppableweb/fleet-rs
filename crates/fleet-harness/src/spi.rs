@@ -687,6 +687,8 @@ pub trait HarnessDriver: Send + Sync + 'static {
         self.models(agent).await
     }
 
+    /// Requests nonblocking catalog discovery. Call within a Tokio runtime;
+    /// outside a runtime the request is a no-op.
     fn warm_select_catalog(&self, _agent: &str) {}
 
     fn select_templates(&self, _agent: &str) -> Vec<SelectTemplate> {

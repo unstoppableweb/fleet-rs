@@ -4121,10 +4121,14 @@ mod catalog {
         (home, driver, supervisor)
     }
 
-    async fn until(mut ready: impl FnMut() -> bool) {
+    async fn until(ready: impl FnMut() -> bool) {
+        until_named(ready, "catalog sync point").await;
+    }
+
+    async fn until_named(mut ready: impl FnMut() -> bool, message: &str) {
         let deadline = std::time::Instant::now() + WAIT;
         while !ready() {
-            assert!(std::time::Instant::now() < deadline, "catalog sync point");
+            assert!(std::time::Instant::now() < deadline, "{message}");
             tokio::task::yield_now().await;
         }
     }
@@ -4247,15 +4251,73 @@ mod catalog {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn warm_without_runtime() {
+        let (_home, driver, supervisor) = setup("exit 0");
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| driver.warm_select_catalog("probe"))
+                .join()
+                .expect("off-runtime warm");
+        });
+        driver.warm_select_catalog("probe");
+        until(|| driver.catalog_tasks() == 0).await;
+        assert_eq!(
+            supervisor.spawned_total(),
+            1,
+            "off-runtime warm reserved the key"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn streaming_overflow() {
+        let (home, driver, supervisor) = setup(
+            r#"
+            exec 3< "$1/gate"
+            /bin/cat "$1/reply"
+            exec /bin/cat <&3
+        "#,
+        );
+        let gate = fifo(&home);
+        fs::write(home.path().join("reply"), vec![b' '; 256 * 1024 + 1]).unwrap();
+        let start = tokio::time::Instant::now();
+        driver.warm_select_catalog("probe");
+        let mut writer = None;
+        until(|| {
+            writer = open(&gate, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty()).ok();
+            writer.is_some()
+        })
+        .await;
+        until_named(|| driver.catalog_tasks() == 0, "overflow waited for EOF").await;
+        drop(writer);
+        assert_eq!(supervisor.spawned_total(), 1);
+        assert_eq!(supervisor.live_count(), 0);
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "overflow waited for EOF"
+        );
+        assert_eq!(driver.select_templates("probe"), Vec::new());
+        assert_eq!(
+            fs::read_dir(home.path().join("acp/catalog"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn reap() {
-        use rustix::process::{Pid, test_kill_process_group};
+        use fleet_proc::{process_exists, process_is_zombie};
         for cancel in [false, true] {
             let (home, driver, supervisor) = setup(
                 r#"
+                trap '' TERM
                 /bin/cat "$1/reply"
                 /bin/cat "$1/gate" &
-                echo "$!" > "$1/ready"
-                wait
+                descendant=$!
+                trap 'echo term > "$1/term"; wait "$descendant"' TERM
+                echo "$descendant" > "$1/pid"
+                /bin/mv "$1/pid" "$1/ready"
+                wait "$descendant"
             "#,
             );
             fifo(&home);
@@ -4264,15 +4326,31 @@ mod catalog {
             until(|| supervisor.live_count() == 1 && home.path().join("ready").exists()).await;
             let child = &supervisor.children()[0];
             assert_eq!(child.pid, child.pgid);
-            let group = Pid::from_raw(child.pgid.try_into().unwrap()).unwrap();
+            let descendant = fs::read_to_string(home.path().join("ready"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert_eq!(process_is_zombie(descendant), Some(false));
             if cancel {
-                tokio::time::resume();
                 driver.begin_shutdown(tokio::time::Instant::now() + Duration::from_secs(1));
-                driver.shutdown().await;
-                driver.warm_select_catalog("probe");
             } else {
                 tokio::time::advance(Duration::from_millis(3_001)).await;
-                until(|| driver.catalog_tasks() == 0).await;
+            }
+            let term = home.path().join("term");
+            until(|| term.exists() || driver.catalog_tasks() == 0).await;
+            assert!(term.exists(), "fixture did not survive TERM");
+            assert_eq!(supervisor.live_count(), 1);
+            assert_eq!(process_is_zombie(descendant), Some(false));
+            tokio::time::advance(Duration::from_millis(101)).await;
+            until_named(
+                || driver.catalog_tasks() == 0,
+                "no escalation after TERM grace",
+            )
+            .await;
+            if cancel {
+                driver.shutdown().await;
+                driver.warm_select_catalog("probe");
             }
             assert_eq!(driver.catalog_tasks(), 0);
             assert_eq!(supervisor.live_count(), 0);
@@ -4282,7 +4360,12 @@ mod catalog {
                     .count(),
                 0
             );
-            until(|| test_kill_process_group(group) == Err(rustix::io::Errno::SRCH)).await;
+            assert_eq!(process_exists(child.pid), Some(false));
+            until(|| {
+                process_exists(descendant) == Some(false)
+                    || process_is_zombie(descendant) == Some(true)
+            })
+            .await;
             assert_eq!(driver.select_templates("probe"), Vec::new());
         }
     }
@@ -4358,6 +4441,10 @@ async fn non_gemini_route_exposes_its_own_selects() {
     let mut request = spec("mock");
     request.endpoint_id = Some(route);
     request.endpoint = Some(endpoint("http://127.0.0.1:9/synthetic"));
+    let generation = tokio_util::sync::CancellationToken::new();
+    request.endpoint_catalog = Some(generation.clone());
+    let mut empty = request.clone();
+    empty.session = SessionId::new();
     request
         .env
         .push(("MOCK_SELECT_VALUE".into(), Some("routed".into())));
@@ -4367,6 +4454,18 @@ async fn non_gemini_route_exposes_its_own_selects() {
         driver.select_options_for_route(Some("mock"), Some(route))[0].values[0].id,
         "routed"
     );
+    let (_empty, _events) = open_spec(&driver, empty).await.unwrap();
+    assert_eq!(
+        driver.observed_select_options(Some("mock"), Some(route)),
+        Some(vec![])
+    );
+    assert_eq!(
+        driver.catalog_routes("mock"),
+        Some(vec![route]),
+        "lost enumerated route"
+    );
+    generation.cancel();
+    assert_eq!(driver.catalog_routes("mock"), None);
     assert_eq!(
         driver
             .select_options_for_route(Some("mock"), None)

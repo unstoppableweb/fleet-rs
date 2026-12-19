@@ -213,6 +213,7 @@ struct Offers {
     catalog: CancellationToken,
     models: Vec<ModelInfo>,
     effort: bool,
+    advertised_selects: bool,
     selects: Option<Vec<SelectOptionInfo>>,
 }
 
@@ -263,6 +264,7 @@ impl AcpDriver {
             let current = offers.entry(key).or_default();
             if current.catalog.is_cancelled() {
                 current.selects = None;
+                current.advertised_selects = false;
             }
             current.catalog = catalog;
             if !defaults_known {
@@ -281,6 +283,7 @@ impl AcpDriver {
                 || !selects.is_empty() || agent.catalog_command.is_some(),
                 |old| old != &selects,
             );
+            current.advertised_selects |= !selects.is_empty();
             current.selects = Some(selects);
         }
         changed
@@ -361,7 +364,7 @@ impl AcpDriver {
 
     #[cfg(feature = "test-support")]
     pub fn catalog_tasks(&self) -> usize {
-        self.catalog.tasks.len()
+        self.catalog.task_count()
     }
 
     /// Live agent processes currently pooled.
@@ -891,11 +894,7 @@ impl HarnessDriver for AcpDriver {
             .filter(|((id, _), offers)| {
                 id == agent
                     && ((!offers.catalog.is_cancelled()
-                        && (config.catalog_command.is_some()
-                            || offers
-                                .selects
-                                .as_ref()
-                                .is_some_and(|values| !values.is_empty())))
+                        && (config.catalog_command.is_some() || offers.advertised_selects))
                         || !offers.models.is_empty()
                         || offers.effort)
             })
