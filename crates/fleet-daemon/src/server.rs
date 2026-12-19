@@ -104,7 +104,7 @@ pub(super) type StreamReadHalf = tokio::net::unix::OwnedReadHalf;
 pub(super) type StreamWriteHalf = tokio::net::unix::OwnedWriteHalf;
 
 #[cfg(windows)]
-pub(super) type Stream = win_pipe::WinPipeStream;
+pub(super) type Stream = tokio::net::windows::named_pipe::NamedPipeServer;
 #[cfg(windows)]
 pub(super) type StreamReadHalf = tokio::io::ReadHalf<Stream>;
 #[cfg(windows)]
@@ -1100,11 +1100,6 @@ impl Server {
                 accepted = accept_next(&mut listener) => match accepted {
                     Ok(stream) => accept(&shared, stream),
                     Err(error) => {
-                        #[cfg(windows)]
-                        if listener.is_closed() {
-                            tracing::error!(%error, "named pipe listener closed; stopping server");
-                            break;
-                        }
                         // EMFILE and friends: back off instead of spinning.
                         tracing::error!(%error, "accept failed");
                         tokio::select! {
