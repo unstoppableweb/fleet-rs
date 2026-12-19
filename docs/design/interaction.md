@@ -462,7 +462,9 @@ tree shows results:
 ## Sticky parent rows
 
 When the list scrolls, the ancestors of the row at the top stay pinned over
-it, outermost first: one per slot from the top, at most four (`STICKY_ROWS`).
+it, outermost first: one per slot from the top, at most four
+(`STICKY_ROWS`), and always at least one row fewer than the list holds, so
+a short list keeps a row to move in.
 An ancestor pins once its own row has scrolled under its slot; the row after
 its subtree pushes it up, and it slides under the row above it. Pinned rows
 are the same `ListRow`s on an opaque `bg_primary`, with a hairline under the

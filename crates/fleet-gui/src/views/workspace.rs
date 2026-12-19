@@ -429,11 +429,12 @@ impl Workspace {
                 // The Filter button (or the field) had the keyboard: Escape,
                 // Clear filters and a click away give it back.
                 let restore = window.focused(cx);
-                let e = cx.new(|cx| NavFilterMenu::new(state, at, cx));
+                let e = cx.new(|cx| NavFilterMenu::new(state, at, window, cx));
                 let focus = e.focus_handle(cx);
-                let sub = cx.subscribe_in(&e, window, |this, _, _: &DismissEvent, window, cx| {
-                    this.close_overlay_with(FocusAfter::Restore, window, cx);
-                });
+                let sub =
+                    cx.subscribe_in(&e, window, |this, menu, _: &DismissEvent, window, cx| {
+                        this.close_overlay_with(menu.read(cx).focus_after(), window, cx);
+                    });
                 self.overlay = Some(Overlay {
                     view: e.clone().into(),
                     placement: Placement::Center,

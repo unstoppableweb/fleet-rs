@@ -1648,7 +1648,7 @@ impl Model {
             || row.is_busy()
             || self.busy_below_of(root) > 0
             || self.child_count(key) == 0
-            || !self.is_expanded(key)
+            || !self.tree_expanded(key)
             || self.selection_is_delegate_of(root)
         {
             return false;
@@ -2094,13 +2094,28 @@ impl Model {
         self.selected_ix.is_none() && self.selection_closed()
     }
 
-    /// Whether the selected node is gone, or is a closed session. O(1).
+    /// Whether the selected node is gone, or is a closed session. O(1)
+    /// (O(log directories) for a directory).
     fn selection_closed(&self) -> bool {
-        match self.selection {
-            Some(NodeKey::Session(id)) => self.sessions.get(&id).is_none_or(|s| s.hidden),
-            Some(NodeKey::Worktree(w)) => !self.worktrees.contains_key(&w),
-            Some(NodeKey::Project(p)) => !self.projects.contains_key(&p),
-            _ => false,
+        self.selection.is_some_and(|key| self.node_closed(key))
+    }
+
+    /// Whether `key` no longer exists (a closed session counts as gone).
+    fn node_closed(&self, key: NodeKey) -> bool {
+        match key {
+            NodeKey::Session(id) => self.sessions.get(&id).is_none_or(|s| s.hidden),
+            NodeKey::Worktree(w) => !self.worktrees.contains_key(&w),
+            NodeKey::Project(p) => !self.projects.contains_key(&p),
+            NodeKey::Group(g) | NodeKey::GroupEmpty(g) => self.group(g).is_none(),
+            NodeKey::IdleGroup(s) => self
+                .session_children
+                .get(&s)
+                .is_none_or(|k| k.idle.is_empty()),
+            NodeKey::Queued(c) => !self.queued.contains_key(&c),
+            NodeKey::Directory(d) => self.dirs.listed_at(d).is_err(),
+            NodeKey::Unassigned => self.dirs.listed().is_empty(),
+            NodeKey::Pinned(copy) => self.node_closed(copy.node()),
+            NodeKey::PinnedOthers(_) | NodeKey::PinDivider => false,
         }
     }
 
@@ -2114,8 +2129,16 @@ impl Model {
         let filtering = self.filtering();
         // While filtering, the pinned section is not listed: a selected copy
         // stands for its node in the tree.
-        if filtering && let Some(NodeKey::Pinned(copy)) = self.selection {
-            self.selection = Some(copy.node());
+        // It is selected again when the filter clears, if still the node.
+        if filtering {
+            if let Some(NodeKey::Pinned(copy)) = self.selection {
+                self.nav.pinned_from = Some(copy);
+                self.selection = Some(copy.node());
+            }
+        } else if let Some(copy) = self.nav.pinned_from.take()
+            && self.selection == Some(copy.node())
+        {
+            self.selection = Some(NodeKey::Pinned(copy));
         }
         self.reveal_selection();
         let pinned = self.pin_items();
@@ -2398,7 +2421,11 @@ impl Model {
         if let Some(parent) = outermost {
             let group = NodeKey::IdleGroup(parent);
             let group = if pinned { group.pinned_copy() } else { group };
-            self.expansion.insert(group, true);
+            if self.filtering() {
+                self.nav_set_expanded(group, true);
+            } else {
+                self.expansion.insert(group, true);
+            }
         }
     }
 

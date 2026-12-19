@@ -11,7 +11,7 @@
 use gpui::{
     Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
     IntoElement, ParentElement as _, Pixels, Point, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 
 use crate::actions::OVERLAY_CONTEXT;
@@ -25,7 +25,7 @@ use crate::ui::{
     menu_divider, menu_step,
 };
 
-use super::session_menu::MENU_EDGE;
+use super::session_menu::{FocusAfter, MENU_EDGE};
 
 /// Width of the Filter menu.
 pub(crate) const NAV_FILTER_MENU_WIDTH: f32 = 224.0;
@@ -70,6 +70,16 @@ pub(crate) struct NavFilterMenu {
     focus: FocusHandle,
     /// The open filter's values, scrolled to keep the lit one in view.
     values_scroll: gpui::ScrollHandle,
+    /// Where the keyboard goes when the menu closes.
+    focus_after: FocusAfter,
+    /// Whether the menu has had the keyboard (it gets it after it opens).
+    had_focus: bool,
+    /// The menu asked to close (it asks once).
+    closed: bool,
+    /// Closes the menu when the window loses the user's attention. GPUI
+    /// reports no focus-out inside an inactive window, so a move within the
+    /// window (`cmd-1`) is caught at render instead.
+    _blur: Subscription,
 }
 
 impl EventEmitter<DismissEvent> for NavFilterMenu {}
@@ -85,9 +95,21 @@ impl NavFilterMenu {
     pub(crate) fn new(
         state: Entity<AppState>,
         at: Point<Pixels>,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let options = state.read(cx).model.nav_options();
+        let focus = cx.focus_handle();
+        let blur = cx.on_focus_out(&focus, window, |this: &mut Self, _, window, cx| {
+            // The keyboard went somewhere else: it stays there. The window
+            // lost the user's attention: it comes back to the button.
+            let after = if window.is_window_active() {
+                FocusAfter::Leave
+            } else {
+                FocusAfter::Restore
+            };
+            this.close(after, cx);
+        });
         Self {
             state,
             at,
@@ -95,8 +117,27 @@ impl NavFilterMenu {
             highlight: None,
             value: None,
             options,
-            focus: cx.focus_handle(),
+            focus,
             values_scroll: gpui::ScrollHandle::new(),
+            focus_after: FocusAfter::Restore,
+            had_focus: false,
+            closed: false,
+            _blur: blur,
+        }
+    }
+
+    /// Where the keyboard goes when the menu closes.
+    pub(super) const fn focus_after(&self) -> FocusAfter {
+        self.focus_after
+    }
+
+    /// Asks the workspace to close the menu, once, saying where the
+    /// keyboard goes.
+    fn close(&mut self, after: FocusAfter, cx: &mut Context<'_, Self>) {
+        if !self.closed {
+            self.closed = true;
+            self.focus_after = after;
+            cx.emit(DismissEvent);
         }
     }
 
@@ -107,7 +148,7 @@ impl NavFilterMenu {
             self.value = None;
             cx.notify();
         } else {
-            cx.emit(DismissEvent);
+            self.close(FocusAfter::Restore, cx);
         }
     }
 
@@ -164,7 +205,7 @@ impl NavFilterMenu {
 
     fn clear(&mut self, cx: &mut Context<'_, Self>) {
         self.change(cx, NavFilter::clear_filters);
-        cx.emit(DismissEvent);
+        self.close(FocusAfter::Restore, cx);
     }
 
     fn change(&mut self, cx: &mut Context<'_, Self>, f: impl FnOnce(&mut NavFilter)) {
@@ -243,7 +284,7 @@ impl NavFilterMenu {
     /// The values of `section` as menu rows: label, leading mark, checked.
     fn values(&self, section: Section, cx: &mut Context<'_, Self>) -> Vec<MenuItem> {
         let model = &self.state.read(cx).model;
-        let filter = model.nav_filter();
+        let filter = model.nav_filter().sets();
         let o = &self.options;
         let rows: Vec<(SharedString, Option<gpui::AnyElement>, usize, bool)> = match section {
             Section::Project => o
@@ -287,7 +328,14 @@ impl NavFilterMenu {
             Section::Model => o
                 .models
                 .iter()
-                .map(|(m, n)| (m.to_string().into(), None, *n, filter.models.contains(m)))
+                .map(|(m, n)| {
+                    (
+                        m.to_string().into(),
+                        None,
+                        *n,
+                        filter.models.contains(m.as_str()),
+                    )
+                })
                 .collect(),
             Section::PullRequest => o
                 .pull_request
@@ -347,6 +395,13 @@ const fn state_label(kind: crate::model::StateKind) -> &'static str {
 
 impl Render for NavFilterMenu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        // The keyboard went elsewhere in the window (`cmd-1`): close and
+        // leave it there. A move redraws the window, so this needs no timer.
+        if self.focus.contains_focused(window, cx) {
+            self.had_focus = true;
+        } else if self.had_focus {
+            self.close(FocusAfter::Leave, cx);
+        }
         let filter = self.state.read(cx).model.nav_filter().clone();
         let mut menu = MenuSurface::new(NAV_FILTER_MENU_WIDTH);
         for (ix, (section, title, icon)) in SECTIONS.into_iter().enumerate() {

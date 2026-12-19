@@ -52,7 +52,38 @@ pub struct NavFilter {
     pub groups: Vec<Option<WorktreeGroupId>>,
 }
 
+/// The filter's values as sets, built once per filter pass or menu render,
+/// so a large multi-select costs O(1) per check.
+#[derive(Debug, Default)]
+pub struct NavSets<'a> {
+    /// Projects.
+    pub projects: IdSet<ProjectId>,
+    /// Session states.
+    pub states: IdSet<StateKind>,
+    /// Harnesses.
+    pub harnesses: IdSet<&'a HarnessRef>,
+    /// Model ids.
+    pub models: IdSet<&'a str>,
+    /// With or without a pull request.
+    pub pull_request: IdSet<bool>,
+    /// Worktree groups (`None`: in no group).
+    pub groups: IdSet<Option<WorktreeGroupId>>,
+}
+
 impl NavFilter {
+    /// The values as sets (see [`NavSets`]).
+    #[must_use]
+    pub fn sets(&self) -> NavSets<'_> {
+        NavSets {
+            projects: self.projects.iter().copied().collect(),
+            states: self.states.iter().copied().collect(),
+            harnesses: self.harnesses.iter().collect(),
+            models: self.models.iter().map(CompactString::as_str).collect(),
+            pull_request: self.pull_request.iter().copied().collect(),
+            groups: self.groups.iter().copied().collect(),
+        }
+    }
+
     /// How many filters (not the query) are on.
     #[must_use]
     pub fn active_count(&self) -> usize {
@@ -115,6 +146,8 @@ pub(super) struct NavState {
     pub(super) last_filtered: bool,
     /// A selection kept, with no row, after the filter cleared.
     pub(super) hold: Option<NodeKey>,
+    /// The pinned copy that was selected when filtering began.
+    pub(super) pinned_from: Option<super::PinnedKey>,
 }
 
 /// The query as matched: lowercase, without whitespace.
@@ -308,6 +341,18 @@ pub fn sticky_stack(
     out
 }
 
+/// How many rows may pin over a list `height` pixels tall: one row always
+/// stays free to navigate, and never more than `max`.
+#[must_use]
+pub fn sticky_cap(height: f32, row_height: f32, max: usize) -> usize {
+    if row_height <= 0.0 {
+        return 0;
+    }
+    index_at(height.max(0.0), row_height)
+        .saturating_sub(1)
+        .min(max)
+}
+
 fn index_at(y: f32, row_height: f32) -> usize {
     #[expect(
         clippy::cast_possible_truncation,
@@ -481,8 +526,7 @@ impl Model {
     }
 
     /// Whether session `s` passes every filter (not the query).
-    fn passes(&self, s: &SessionRow) -> bool {
-        let f = &self.nav.filter;
+    fn passes(&self, s: &SessionRow, f: &NavSets<'_>) -> bool {
         let kind = match s.kind() {
             StateKind::Starting => StateKind::Running,
             k => k,
@@ -491,7 +535,10 @@ impl Model {
         (f.projects.is_empty() || s.project.is_some_and(|p| f.projects.contains(&p)))
             && (f.states.is_empty() || f.states.contains(&kind))
             && (f.harnesses.is_empty() || f.harnesses.contains(&s.harness))
-            && (f.models.is_empty() || s.model.as_ref().is_some_and(|m| f.models.contains(m)))
+            && (f.models.is_empty()
+                || s.model
+                    .as_ref()
+                    .is_some_and(|m| f.models.contains(m.as_str())))
             && (f.pull_request.is_empty()
                 || f.pull_request
                     .contains(&worktree.is_some_and(|w| w.pr_mark.is_some())))
@@ -519,6 +566,7 @@ impl Model {
         // A container is found by its name only while no filter is on: a
         // filter is about sessions.
         let names = self.nav.filter.active_count() == 0 && !query.is_empty();
+        let sets = self.nav.filter.sets();
         let mut hits = std::mem::take(&mut self.nav.hits);
         hits.clear();
         let (mut matched, mut listed) = (0, 0);
@@ -528,7 +576,8 @@ impl Model {
                 let found = match row.key {
                     NodeKey::Session(id) => {
                         listed += 1;
-                        let Some(s) = self.sessions.get(&id).filter(|s| self.passes(s)) else {
+                        let Some(s) = self.sessions.get(&id).filter(|s| self.passes(s, &sets))
+                        else {
                             return false;
                         };
                         if query.is_empty() {
@@ -554,6 +603,7 @@ impl Model {
                 found
             })
             .collect();
+        drop(sets);
         self.nav.hits = hits;
         self.nav.counts = (matched, listed);
         let keep = keep_matches(rows, |i| is_match[i]);

@@ -27,7 +27,7 @@ use crate::actions::{
     SelectFirst, SelectLast, SelectNext, SelectPrev,
 };
 use crate::bridge::Action;
-use crate::model::nav_filter::{NO_PARENT, sticky_stack};
+use crate::model::nav_filter::{NO_PARENT, sticky_cap, sticky_stack};
 use crate::model::{
     DiffMark, DropTarget, Model, NodeKey, PrInk, PrMark, Row, SessionRow, queued_label,
 };
@@ -135,8 +135,9 @@ impl Sidebar {
                     None
                 }
             });
+            // Also out from under the pinned rows (a tab chosen elsewhere).
             if let Some(ix) = reveal {
-                this.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+                this.reveal_row(ix, cx);
             }
             // A new query or filter shows its results from the top.
             let epoch = state.read(cx).model.nav_epoch();
@@ -229,7 +230,11 @@ impl Sidebar {
     /// Scrolls `ix` into view. A row above the view, or under the rows
     /// pinned over it, is brought just below its own pinned ancestors.
     fn reveal_row(&self, ix: usize, cx: &Context<'_, Self>) {
-        let levels = pinned_levels(self.state.read(cx).model.row_parents(), ix);
+        let levels = pinned_levels(
+            self.state.read(cx).model.row_parents(),
+            ix,
+            self.sticky_limit(),
+        );
         let offset = self.scroll.0.borrow().base_handle.offset();
         #[expect(
             clippy::cast_precision_loss,
@@ -317,6 +322,7 @@ impl Sidebar {
         &mut self,
         offset: Point<Pixels>,
         row_height: Pixels,
+        cap: usize,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
@@ -325,13 +331,7 @@ impl Sidebar {
         let model = &state.model;
         let scroll = -offset.y.as_f32();
         let rows = model.rows();
-        let stack = sticky_stack(
-            rows,
-            model.row_parents(),
-            scroll,
-            row_height.as_f32(),
-            STICKY_ROWS,
-        );
+        let stack = sticky_stack(rows, model.row_parents(), scroll, row_height.as_f32(), cap);
         let Some(last) = stack.len().checked_sub(1) else {
             return div().into_any_element();
         };
@@ -420,9 +420,24 @@ impl Sidebar {
         window.focus(&self.focus, cx);
         let bounds = self.list_bounds();
         let offset = self.scroll.0.borrow().base_handle.offset();
+        // A header pinned at the top is drawn where it is pinned, not where
+        // its own (scrolled away) row is.
+        let top = {
+            let model = &self.state.read(cx).model;
+            sticky_stack(
+                model.rows(),
+                model.row_parents(),
+                -offset.y.as_f32(),
+                ROW_HEIGHT,
+                self.sticky_limit(),
+            )
+            .iter()
+            .find(|p| p.ix == ix)
+            .map_or_else(|| row_top(ix, offset.y), |p| px(p.top))
+        };
         let at = point(
             bounds.left() + px(ListRow::content_inset(0)),
-            bounds.top() + row_top(ix, offset.y) + px(ROW_HEIGHT),
+            bounds.top() + top + px(ROW_HEIGHT),
         );
         self.state.update(cx, |state, cx| {
             state.model.select_ix(ix);
@@ -536,11 +551,20 @@ impl Sidebar {
             model.row_parents(),
             -offset_y.as_f32(),
             ROW_HEIGHT,
-            STICKY_ROWS,
+            self.sticky_limit(),
         )
         .iter()
         .map(|p| p.top + ROW_HEIGHT)
         .fold(0.0, f32::max)
+    }
+
+    /// How many rows may pin over the list as it is now (see `sticky_cap`).
+    fn sticky_limit(&self) -> usize {
+        sticky_cap(
+            self.list_bounds().size.height.as_f32(),
+            ROW_HEIGHT,
+            STICKY_ROWS,
+        )
     }
 
     fn list_bounds(&self) -> gpui::Bounds<Pixels> {
@@ -1131,24 +1155,29 @@ impl UniformListDecoration for StickyRows {
     fn compute(
         &self,
         _visible: Range<usize>,
-        _bounds: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         scroll_offset: Point<Pixels>,
         item_height: Pixels,
         _item_count: usize,
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
+        let cap = sticky_cap(
+            bounds.size.height.as_f32(),
+            item_height.as_f32(),
+            STICKY_ROWS,
+        );
         self.0.update(cx, |sidebar, cx| {
-            sidebar.sticky_rows(scroll_offset, item_height, window, cx)
+            sidebar.sticky_rows(scroll_offset, item_height, cap, window, cx)
         })
     }
 }
 
 /// How many ancestors of row `ix` the sticky stack can pin over it.
-fn pinned_levels(parents: &[u32], ix: usize) -> usize {
+fn pinned_levels(parents: &[u32], ix: usize, cap: usize) -> usize {
     let mut levels = 0;
     let mut at = ix;
-    while levels < STICKY_ROWS {
+    while levels < cap {
         let Some(parent) = parents
             .get(at)
             .filter(|&&p| p != NO_PARENT)

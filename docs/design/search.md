@@ -44,7 +44,8 @@ rest; while filters are on it is filled with the primary ink and carries a
   the field to the button (the focus line), `enter` to open, then the
   shared menu keys (see [interaction](interaction.md#sidebar-search-and-filter)).
   Escape, Clear filters and a click away give the keyboard back where it
-  was; the lit value is scrolled into view.
+  was; the lit value is scrolled into view. The menu closes when the
+  keyboard leaves it (`cmd-1`), leaving the keyboard where it went.
   The counts are one pass over the sessions, made when the menu opens and
   after each change, never per frame.
 - **Match.** An ordered subsequence of the query's characters, ignoring case
