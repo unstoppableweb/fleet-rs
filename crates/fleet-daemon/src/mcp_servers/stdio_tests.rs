@@ -1,6 +1,164 @@
 use super::*;
 use tokio::io::{DuplexStream, duplex};
 
+#[cfg(unix)]
+mod one_shot {
+    use super::*;
+    use fleet_protocol::ErrorCode;
+    use tokio::time::{Instant, sleep};
+
+    const SERVER: &str = r"
+import fcntl, json, os, sys, time
+case = sys.argv[1]
+marker = os.environ['MARKER']
+assert 'PATH' not in os.environ
+assert os.path.samestat(os.fstat(2), os.stat(os.devnull))
+print(marker, file=sys.stderr, flush=True)
+lock = open('group', 'w')
+fcntl.flock(lock, fcntl.LOCK_EX)
+if not os.fork():
+    time.sleep(30)
+    sys.exit()
+def receive(method):
+    frame = json.loads(input())
+    assert frame['jsonrpc'] == '2.0' and frame['method'] == method
+    if case == method:
+        open('ready', 'w').close()
+        time.sleep(30)
+    return frame
+init = receive('initialize')
+assert init['params']['clientInfo']['name'] and init['params']['capabilities'] == {}
+version = init['params']['protocolVersion']
+if case == 'bad-init': version = marker
+info = dict(protocolVersion=version, capabilities={'tools':{}}, serverInfo=dict(name='local', version='1'))
+print(json.dumps(dict(jsonrpc='2.0', id=init['id'], result=info)), flush=True)
+assert 'id' not in receive('notifications/initialized')
+call = receive('tools/call')
+assert case == 'outgoing' or call['params'] == dict(name='read', arguments=dict(count=3))
+reply = dict(jsonrpc='2.0', id=call['id'], result=dict(content=[]))
+if case == 'exit': sys.exit()
+if case == 'wrong': reply['id'] = init['id']
+if case == 'invalid': reply['jsonrpc'] = marker
+if case == 'both': reply['error'] = dict(code=-1, message=marker)
+if case == 'error': reply = dict(jsonrpc='2.0', id=call['id'], error=dict(code=-1, message=marker))
+if case == 'huge': reply['result']['text'] = marker * 80000
+print(marker if case == 'garbage' else json.dumps(reply), flush=True)
+time.sleep(30)
+";
+
+    async fn run(case: &str, stop: Option<&str>) -> ServiceResult<Value> {
+        let dir = crate::test_tempdir::tempdir().unwrap();
+        let supervisor = Supervisor::new();
+        let cancel = CancellationToken::new();
+        let shutdown = CancellationToken::new();
+        let marker = "private-marker";
+        let mut arguments = serde_json::Map::new();
+        arguments.insert("count".into(), json!(3));
+        if case == "outgoing" {
+            arguments.insert(
+                "text".into(),
+                Value::String("a".repeat(MAX_MANAGED_MCP_LINE)),
+            );
+        }
+        let call = StdioCall {
+            transport: McpTransport::Stdio {
+                command: "/usr/bin/python3".into(),
+                args: vec!["-c".into(), SERVER.into(), case.into()],
+                env: vec![("MARKER".into(), marker.into())],
+            },
+            tool: "read".into(),
+            arguments,
+            deadline: Instant::now() + DEADLINE,
+            cancel: cancel.clone(),
+            shutdown: shutdown.clone(),
+        };
+        let excluded = ["PATH".into(), "MARKER".into()];
+        let mut result = std::pin::pin!(call_stdio(&supervisor, dir.path(), &excluded, call));
+        if let Some(stop) = stop {
+            tokio::select! {
+                _ = &mut result => panic!("{case} ended before {stop}"),
+                () = async {
+                    while !dir.path().join("ready").exists() {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                } => {}
+            }
+            if stop.contains("deadline") {
+                tokio::time::pause();
+                tokio::time::advance(DEADLINE).await;
+                tokio::time::resume();
+            }
+            if stop.contains("cancel") {
+                cancel.cancel();
+            }
+            if stop.contains("shutdown") {
+                shutdown.cancel();
+            }
+        }
+        let result = timeout(Duration::from_secs(10), result).await.unwrap();
+        assert_eq!(supervisor.spawned_total(), 1, "{case}");
+        assert_eq!(supervisor.live_count(), 0, "{case}");
+        let lock = std::fs::File::open(dir.path().join("group")).unwrap();
+        timeout(Duration::from_secs(3), async {
+            while lock.try_lock().is_err() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if let Err(error) = &result {
+            assert!(!format!("{error} {error:?}").contains(marker));
+        }
+        result
+    }
+
+    #[tokio::test]
+    async fn handshake_calls_once_and_reaps_the_group() {
+        assert_eq!(run("ok", None).await.unwrap(), json!({"content":[]}));
+    }
+
+    #[tokio::test]
+    async fn rejects_bad_replies_and_large_frames_without_disclosing_values() {
+        for case in [
+            "bad-init", "wrong", "invalid", "garbage", "both", "error", "exit", "huge", "outgoing",
+        ] {
+            assert_eq!(
+                run(case, None).await.unwrap_err().code,
+                ErrorCode::Unavailable,
+                "{case}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_priority_and_reap_at_both_request_boundaries() {
+        for case in ["initialize", "tools/call"] {
+            for stop in [
+                "shutdown",
+                "cancel",
+                "deadline",
+                "cancel+deadline",
+                "shutdown+cancel+deadline",
+            ] {
+                let error = run(case, Some(stop)).await.unwrap_err();
+                if stop == "deadline" {
+                    assert_eq!(error.code, ErrorCode::Timeout);
+                } else {
+                    assert_eq!(error.code, ErrorCode::Unavailable);
+                    assert_eq!(
+                        error.message,
+                        if stop.contains("shutdown") {
+                            "daemon is shutting down"
+                        } else {
+                            "managed MCP call cancelled"
+                        }
+                    );
+                }
+            }
+        }
+    }
+}
+
 async fn read(peer: &mut Framed<DuplexStream, LinesCodec>) -> Value {
     serde_json::from_str(&peer.next().await.unwrap().unwrap()).unwrap()
 }
@@ -13,7 +171,7 @@ async fn managed_stdio_deadline_and_cancellation_keep_the_pipe_open() {
         let (sender, requests) = mpsc::channel(LIMIT + 1);
         tokio::spawn(async move {
             let mut relay = Framed::new(relay, LinesCodec::new());
-            run_stdio(&mut relay, requests, |_| {}).await;
+            run_stdio(&mut relay, requests, |_| {}, false).await;
         });
         let issue = |message| {
             let (reply, result) = oneshot::channel();
