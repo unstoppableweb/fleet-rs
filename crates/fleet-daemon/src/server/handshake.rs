@@ -381,6 +381,8 @@ pub(super) fn caller_of(
     match peer {
         PeerClass::InProcess => Caller::Person,
         PeerClass::Uncertain => UNVERIFIED_OTHER,
+        #[cfg(unix)]
+        PeerClass::FailedDescendant => UNVERIFIED_CONFLICT,
         // In the session a daemon only shares (one an agent started, or a
         // shell job): its creator, proving the credential it inherited, is
         // its person; anyone else there is unverifiable.

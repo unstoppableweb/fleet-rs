@@ -246,6 +246,7 @@ pub struct SpawnSpec {
     pub(crate) label: Option<String>,
     pub(crate) priority: Priority,
     pub(crate) stderr_tail_bytes: Option<usize>,
+    pub(crate) log_stderr: bool,
     pub(crate) private_stderr: bool,
 }
 
@@ -264,6 +265,7 @@ impl SpawnSpec {
             label: None,
             priority: Priority::Normal,
             stderr_tail_bytes: None,
+            log_stderr: true,
             private_stderr: false,
         }
     }
@@ -363,10 +365,18 @@ impl SpawnSpec {
         self
     }
 
+    /// Capture stderr for caller-side redaction without forwarding debug lines.
+    #[must_use]
+    pub fn capture_only_stderr(mut self) -> Self {
+        self.log_stderr = false;
+        self
+    }
+
     /// Keep the full byte tail without forwarding stderr to tracing.
     #[must_use]
     pub fn private_stderr(mut self) -> Self {
         self.private_stderr = true;
+        self.log_stderr = false;
         self
     }
 

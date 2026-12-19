@@ -126,7 +126,10 @@ pub(crate) fn render_handoff_control_shots(dir: &Path) -> Result<Vec<PathBuf>> {
             model,
         )?;
         app.push(&mut vec![
-            Update::Harnesses(Box::new(demo_harnesses().with_handoff(true))),
+            Update::Harnesses(
+                crate::bridge::next_harness_read(),
+                Box::new(demo_harnesses().with_handoff(true)),
+            ),
             Update::Event(EventBody::SessionUpserted(session.clone())),
         ]);
         app.with_state(|state, cx| {

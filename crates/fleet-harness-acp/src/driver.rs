@@ -518,6 +518,7 @@ fn valid_proxy_mapping(mapping: &EndpointEnvMapping, windows: bool, env_key: Opt
                         let folded = windows.then(|| name.to_ascii_uppercase());
                         let key = folded.as_deref().unwrap_or(name);
                         !reserved_var(key)
+                            && key != "FLEET_SESSION_ID"
                             && !matches!(key, SESSION_HOME_ENV | SESSION_CREDENTIAL_ENV)
                     }
             };
@@ -1018,6 +1019,7 @@ impl HarnessDriver for AcpDriver {
                     },
                     spec.launch_check().as_ref(),
                     Some(spec.session),
+                    spec.credential.as_ref(),
                 )
                 .await?;
             let conn = slot.connection();
@@ -1308,6 +1310,41 @@ mod close_retry_tests {
             "{error}"
         );
         assert!(!home.path().join("acp").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_close_recovery_strips_session_identity() {
+        let home = tempfile::tempdir().unwrap();
+        let marker = home.path().join("checked");
+        let script = r#"
+            test -z "${FLEET_SESSION_ID+x}" &&
+            test -z "${FLEET_SESSION_CREDENTIAL+x}" &&
+            test "$FLEET_SESSION_HOME" = probe && : > "$1"
+        "#;
+        let agent = AcpAgentConfig::new("fixture", "/bin/sh")
+            .args(["-c", script, "fixture", marker.to_str().unwrap()])
+            .env("FLEET_SESSION_ID", "stale")
+            .env("FLEET_SESSION_CREDENTIAL", "stale");
+        let driver = AcpDriver::new(AcpDriverConfig::new().agent(agent));
+        let mut spec = SessionSpec::new(SessionId::new(), HarnessKind::Acp, home.path().into());
+        spec.env_inherit = fleet_harness::EnvInherit::All;
+        spec.env
+            .push(("FLEET_SESSION_HOME".into(), Some("probe".into())));
+        spec.acp_journal = Some(Arc::new(RetryJournal {
+            store: Store::open(home.path().join("fleet.db"), StoreConfig::default()).unwrap(),
+            saturate_after_begin: None,
+        }));
+        let key = NativeKey {
+            namespace: Namespace {
+                agent: "fixture".into(),
+                store: NativeStore::Primary,
+            },
+            native_id: "synthetic".into(),
+        };
+        let _ = driver.retry_acp_close(spec, key, OperationId::new()).await;
+        driver.shutdown().await;
+        assert!(marker.exists(), "unsafe recovery environment");
     }
 
     struct RetryJournal {

@@ -1718,6 +1718,18 @@ impl EndpointService {
         Ok(())
     }
 
+    pub(crate) async fn default_for_create(
+        &self,
+        harness: &HarnessRef,
+        required: Option<(EndpointApi, Option<&str>)>,
+    ) -> ServiceResult<Option<EndpointId>> {
+        match required {
+            Some((_, Some(name))) => Ok(self.find_by_name(name).await?.map(|info| info.profile.id)),
+            Some((_, None)) => Ok(None),
+            None => self.default_for(harness).await,
+        }
+    }
+
     /// The default profile for `harness`, if the config names one.
     ///
     /// # Errors

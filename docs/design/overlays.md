@@ -68,7 +68,7 @@ What opens?
 
 | Surface                   | Opens from                                   |
 | ------------------------- | -------------------------------------------- |
-| New-session picker        | the tab bar's `+`, `Cmd-T`, a worktree page's "New session": harness, model and thinking effort (dropdowns), permissions, an inline Google account-risk warning on a Gemini route, closed tabs to reopen |
+| New-session picker        | the tab bar's `+`, `Cmd-T`, a worktree page's "New session": harness, model, optional ACP second model and thinking effort (dropdowns), permissions, an inline Google account-risk warning on a Gemini route, closed tabs to reopen |
 | Tab menu                  | right-click a tab: Rename, Move left, Move right, Close tab |
 | Worktree row menu         | right-click a worktree: Move up, Move down, then **Add to new group**, **Add to group ›**, or **Group ›** when the daemon supports groups; a grouped worktree's submenu has its group name, Edit group…, Collapse/Expand group, Remove from group, other group destinations under **Move to**, and New group |
 | Group submenu             | click or hover **Group ›** or **Add to group ›**: a `MenuSurface` beside the row menu, flipped to the other side when space requires it; destination rows show an 8px dot in the group's theme color and scroll so **New group** stays visible |

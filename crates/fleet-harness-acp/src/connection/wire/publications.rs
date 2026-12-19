@@ -1,9 +1,11 @@
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_client_protocol::v1::schema::{CancelNotification, SessionId};
 use agent_client_protocol::{RawJsonRpcId, RawJsonRpcMessage, RawJsonRpcParams, TransportFrame};
+use data_encoding::{BASE64, BASE64URL};
+use fleet_harness::endpoint::Secret;
 use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -18,6 +20,7 @@ const CANCEL_TICKET: &str = "fleet.cancelPublication";
 
 #[derive(Default)]
 pub(crate) struct Publications {
+    credential: Option<Box<Redactor>>,
     prompts: Mutex<HashMap<RawJsonRpcId, PromptPublication>>,
     cancels: Mutex<HashMap<u64, watch::Sender<bool>>>,
     controls: Mutex<ControlLedger>,
@@ -118,7 +121,176 @@ pub(crate) struct CancelTicket {
     pub(crate) published: watch::Receiver<bool>,
 }
 
+const FRAGMENT: usize = 16;
+
+struct Redactor {
+    literal: Secret,
+    fragments: HashSet<[u8; FRAGMENT]>,
+    encoded: Vec<Secret>,
+    hex: bool,
+}
+
+fn diagnostic_bytes(text: &str, normalize: bool) -> impl Iterator<Item = (usize, usize, u8)> {
+    let mut offset = 0;
+    std::iter::from_fn(move || {
+        let start = offset;
+        let mut byte = *text.as_bytes().get(start)?;
+        offset += 1;
+        if normalize
+            && byte == b'%'
+            && let Some(pair) = text.get(offset..offset + 2)
+            && pair.bytes().all(|digit| digit.is_ascii_hexdigit())
+            && let Ok(decoded) = u8::from_str_radix(pair, 16)
+        {
+            byte = decoded;
+            offset += 2;
+        }
+        Some((start, offset, byte))
+    })
+    .filter(move |&(_, _, byte)| !normalize || (!byte.is_ascii_whitespace() && byte != 0x0b))
+}
+
+impl Redactor {
+    fn new(literal: Secret) -> Option<Box<Self>> {
+        let full = literal.expose();
+        if full.is_empty() {
+            return None;
+        }
+        let bare = full.rsplit_once('.').map_or(full, |(_, suffix)| suffix);
+        let hex = bare.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let mut encoded = Vec::new();
+        for value in [full, bare].into_iter().filter(|value| !value.is_empty()) {
+            for alphabet in [BASE64, BASE64URL] {
+                let padded = alphabet.encode(value.as_bytes());
+                for form in [padded.as_str(), padded.trim_end_matches('=')] {
+                    if !encoded.iter().any(|item: &Secret| item.expose() == form) {
+                        encoded.push(Secret::new(form));
+                    }
+                }
+            }
+        }
+        let fragments = bare
+            .as_bytes()
+            .array_windows::<FRAGMENT>()
+            .map(|chunk| chunk.map(|byte| byte.to_ascii_lowercase()))
+            .collect();
+        Some(Box::new(Self {
+            literal,
+            fragments,
+            encoded,
+            hex,
+        }))
+    }
+
+    fn match_len(&self, bytes: &[u8]) -> usize {
+        let full = self.literal.expose();
+        if bytes
+            .get(..full.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(full.as_bytes()))
+        {
+            return full.len();
+        }
+        for pattern in &self.encoded {
+            if bytes.starts_with(pattern.expose().as_bytes()) {
+                return pattern.expose().len();
+            }
+        }
+        if self.fragments.is_empty()
+            && let Some((_, bare)) = full.rsplit_once('.')
+            && bytes
+                .get(..bare.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(bare.as_bytes()))
+        {
+            return bare.len();
+        }
+        if let Some(prefix) = bytes.first_chunk::<FRAGMENT>()
+            && (!self.hex || prefix.iter().all(u8::is_ascii_hexdigit))
+            && self
+                .fragments
+                .contains(&prefix.map(|byte| byte.to_ascii_lowercase()))
+        {
+            return FRAGMENT;
+        }
+        0
+    }
+
+    fn redact(&self, text: &mut String) {
+        if !self.fragments.is_empty() && text.len() < FRAGMENT {
+            return;
+        }
+        if self
+            .literal
+            .expose()
+            .bytes()
+            .any(|byte| byte == b'%' || byte.is_ascii_whitespace() || byte == 0x0b)
+        {
+            self.redact_pass(text, false);
+        }
+        self.redact_pass(text, true);
+    }
+
+    fn redact_pass(&self, text: &mut String, normalize: bool) {
+        let bytes: Vec<_> = diagnostic_bytes(text, normalize)
+            .map(|(_, _, byte)| byte)
+            .collect();
+        let mut output = String::new();
+        let mut through = 0;
+        let mut copied = 0;
+        for (index, (start, end, _)) in diagnostic_bytes(text, normalize).enumerate() {
+            let len = self.match_len(&bytes[index..]);
+            if len != 0 && index >= through && start >= copied {
+                output.push_str(&text[copied..text.floor_char_boundary(start)]);
+                output.push_str("[redacted]");
+            }
+            through = through.max(index + len);
+            if index < through {
+                copied = text.ceil_char_boundary(end);
+            }
+        }
+        if copied != 0 {
+            output.push_str(&text[copied..]);
+            *text = output;
+        }
+    }
+}
+
 impl Publications {
+    pub(crate) fn with_credential(credential: Option<Secret>) -> Self {
+        Self {
+            credential: credential.and_then(Redactor::new),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn redact(&self, text: &mut String) {
+        if let Some(redactor) = &self.credential {
+            redactor.redact(text);
+        }
+    }
+
+    pub(super) fn redact_data(&self, data: &mut serde_json::Value) {
+        use serde_json::Value;
+        if self.credential.is_none() {
+            return;
+        }
+        match data {
+            Value::String(text) => self.redact(text),
+            Value::Array(items) => {
+                for item in items {
+                    self.redact_data(item);
+                }
+            }
+            Value::Object(fields) => {
+                for (mut key, mut item) in std::mem::take(fields) {
+                    self.redact(&mut key);
+                    self.redact_data(&mut item);
+                    fields.insert(key, item);
+                }
+            }
+            _ => {}
+        }
+    }
+
     #[cfg(test)]
     pub(super) async fn pause_in_full_unattributed_backlog(
         &self,

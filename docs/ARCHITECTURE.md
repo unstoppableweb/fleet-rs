@@ -1635,8 +1635,16 @@ daemon restart without a persisted counter or deleted-child records.
   - *Held person sends.* A client that negotiates held replies can request
     a hold for a plain-text send from a person to a busy top-level Antigravity
     session. MCP sends do not qualify. The send must allow queueing.
-    A primary key, deadline, state condition, attachment, or steer request
-    prevents a hold. A pending handoff or settings change also prevents a hold.
+    A primary key, deadline, attachment, or steer request prevents a hold.
+    A pending handoff or settings change also prevents a hold.
+    The only eligible state condition is exactly `idle,parked` (either order),
+    and only while running, not awaiting approval. This is the board's wake
+    policy: a retry that samples the row between turns can miss every idle
+    boundary. The live actor can accept the input before checking that condition
+    for delivery. It keeps the original options in its FIFO and rechecks them
+    after the matching normal end, before reading another mailbox command.
+    A failed hold still returns the original state mismatch. No board label,
+    prompt inspection, broker identity, interrupt or mid-turn steer is involved.
     Fleet holds no more than 1 MiB of encoded input and 64 messages per daemon
     in a separate pool. After a matching normal turn end, Fleet checks the
     receiver and settings again before it sends the oldest held message.
@@ -3018,10 +3026,13 @@ that harness is gone or at its usage limit and costs no model call.
   {min,max}, build, socket, mcp_http?}`; auth token in `$FLEET_HOME/run/token`
   (0600 on Unix; owner-only protected DACL on Windows for the run dir and
   private files, plus file-based startup/instance locks). On Windows, async
-  client discovery and token reads retry `ERROR_SHARING_VIOLATION` (OS error
-  32) on a dedicated cancellable worker thread (`CancelSynchronousIo`) with
-  `timeout_at` and `sleep_until` within the absolute connection deadline, and
-  `fleet` `Ctx::running_client` retries OS error 32
+  client discovery and token reads verify an owner-only private handle and
+  enforce a 64 KiB cap before reading, retry `ERROR_SHARING_VIOLATION` (OS
+  error 32) on a dedicated cancellable worker thread (`CancelSynchronousIo`)
+  with `timeout_at` and `sleep_until` within the absolute connection deadline
+  (leaving only a brief pre-syscall open span before `CancelSynchronousIo`
+  can interrupt, while the caller returns immediately on timeout with the
+  worker detached), and `fleet` `Ctx::running_client` retries OS error 32
   alongside `ConnectionAborted` within its 3-second budget.
 - Handshake: client `Hello{protocol range, codec, client_kind}` → server
   `Challenge{nonce}` → client `Auth{proof: hmac_sha256(token, nonce),
@@ -3106,6 +3117,11 @@ that harness is gone or at its usage limit and costs no model call.
       environment carries `FLEET_SESSION_CREDENTIAL` or `FLEET_SESSION_HOME`.
       Everything fleetd spawns stays in that session (an orphan, or after
       `setpgid()`) unless it calls `setsid()` itself.
+    - **FailedDescendant:** When the Unix walk reaches fleetd, the first hop
+      must match the peer's initial start time. Each parent link and process
+      identity must also pass a reverse check. Either failure means
+      `Unverified` with the `plan` lifecycle floor and no managed list access.
+      This applies even when the daemon's Unix session is unknown.
     - **SharedSession:** fleetd did not lead its session, so it shares its
       caller's, and the peer is a member of that session but not a
       descendant. This happens when an agent started it (a test daemon, which
@@ -3150,20 +3166,21 @@ that harness is gone or at its usage limit and costs no model call.
       treats the record as damaged. This keeps the restriction in effect.
     - **Outside:** the walk reached init, the peer's session leader is alive,
       and the peer's start time did not change during the walk.
-    - **Uncertain:** anything else. A failed lookup, a peer that exited, a
-      walk past 64 links, or a dead session leader (an orphan, such as an
-      agent left over from an earlier fleetd) is never the person.
+    - **Uncertain:** On Unix, the walk did not reach fleetd and the other
+      checks could not classify the peer. Examples include a missing peer PID,
+      a walk past 64 links, an unknown daemon session or a dead session leader.
 
-    Lookups work for any user's process: the person's Terminal chain passes
-    through root-owned `login`. So the parent comes from `sysctl
-    kern.proc.pid`, and liveness from reads only, never a signal: the process
+    The walk reads the parent PID and start time from one process record
+    so PID reuse cannot mix two processes in one sample. Linux reads
+    `/proc/<pid>/stat`. macOS tries `proc_pidinfo(PROC_PIDTBSDINFO)` first.
+    If that fails, it reads both fields with one `sysctl kern.proc.pid`,
+    including for root-owned `login`. Liveness uses no signal: the process
     exists and is readably not a zombie (on macOS one per-pid
     `proc_pidinfo(PROC_PIDT_SHORTBSDINFO)`, which has no same-user check). A
     failed read counts as not alive (fail closed). An ancestor that cannot
     be read at all (Linux `hidepid` hides other users' processes) ends the
     walk instead of failing it, because fleetd, this user's process, cannot
-    be above another user's. This costs about 70 syscalls per connection, and
-    nothing per request.
+    be above another user's.
   - *Session credential (attribution).* Each harness open is issued a
     32-byte secret, held only in `credentials::Credentials` and revoked with
     the admission (open failure, park, stop, failure, shutdown). The agent
@@ -3186,12 +3203,16 @@ that harness is gone or at its usage limit and costs no model call.
     `list_session_mcp_servers`, without caller or server parameters. Only a
     live, identified Claude session on macOS or Linux with Fleet tools and
     a dedicated process can list. Both proofs must match the current open.
+    The process must have exactly one active binding. Even two bindings to
+    the same session disqualify it.
     The effective permission floor must be `full_access`. This does not
     expand the permissions of `run_tool` or Remote Control.
     The daemon checks the caller, floor, selection and deadline again before
     the first response byte, including during shutdown drain. A selection or
     catalog write invalidates pending lists for affected sessions under the
     selection lock. A list has five seconds or the shorter request deadline.
+    At admission and delivery, shutdown takes precedence over cancellation,
+    and cancellation takes precedence over the deadline.
   - *Daemons started inside a session* (an agent's test daemon in another
     `FLEET_HOME`) keep the credential they inherited. `FLEET_SESSION_HOME` is
     an OS path list: the issuing daemon's root, then every root above it. A
@@ -3271,7 +3292,7 @@ that harness is gone or at its usage limit and costs no model call.
     every method, and send every person-only method over a real socket.
   - *Opt-in: agent MCP sign-in.* `[mcp_servers] agent_sign_in = true` in
     `config.toml` (off by default) lets a local agent session
-    (`Caller::Session`) through the four methods on
+    with a verified process root and session ID through the four methods on
     `policy::AGENT_MCP_SIGN_IN`: `start_mcp_sign_in`, `wait_mcp_sign_in`,
     `finish_mcp_sign_in` and `cancel_mcp_sign_in` (`fleet mcp-server
     login`). They stay `Person(AccountBinding)` in the table: `enforce` takes
@@ -3569,7 +3590,8 @@ that harness is gone or at its usage limit and costs no model call.
   `SendTurn { session, input, if_state?, steer? }` adds optional fields (absent =
   legacy send). `fleet-client` gates both options in its common request path,
   including raw/idempotent requests, because an older daemon would ignore them.
-  The live actor checks `if_state` and selects start versus steer before copying
+  Except for the negotiated `idle,parked` hold above (checked at dispatch),
+  the live actor checks `if_state` and selects start versus steer before copying
   attachments or claiming broker notices. A cold session does the same under its
   exclusive index claim, before reopening. Accepted pending turns count as running.
   If a send parks an idle session to apply new plugins or settings, its cold
@@ -4963,8 +4985,13 @@ updates instead:
      build-id check. A same-uid process whose location cannot be read
      (Linux hides `/proc/<pid>/{cwd,exe}` of a non-dumpable process such as
      `ssh-agent`, even from its owner) is skipped, not a refusal; it would
-     otherwise fail every reuse on such a machine. Any other enumeration
-     failure, or a survivor, leaves the old row as it was.
+     otherwise fail every reuse on such a machine. On macOS, if the
+     initial BSD process info read returns `EPERM` or `ESRCH`, the
+     sweep skips the PID only if neither cwd nor executable points
+     inside the checkout. If either points inside, reuse stops because
+     the sweep cannot verify the process identity. Unexpected probe
+     errors, other enumeration failures, and surviving holders also
+     stop reuse and leave the old row unchanged.
   5. The new branch is created alone (`git branch -- <b> <oid>`, which proves
      ownership; never `switch -C`).
   6. One store batch writes the durable intent (an operation:
@@ -5762,7 +5789,24 @@ pool per session:
 |---|---|---|
 | Claude | the per-session `claude` process env, set after `SessionSpec.env`; inherited by Bash tool shells and stdio MCP servers | exact |
 | Codex | the thread's `config` override `shell_environment_policy.set.FLEET_SESSION_CREDENTIAL` on `thread/start`, resume and fork (redacted in logs) | exact for shells, if Codex honours the override (the fake app-server proves only that it is sent); MCP servers run per pool process → agent, session unknown |
-| ACP | none (pooled, and ACP has no per-session env) | agent, session unknown |
+| ACP | Dedicated adapter only | Exact for inheriting shells; otherwise agent, session unknown |
+
+ACP has no per-session environment channel. Only when the effective
+session limit per process is one and the open has a credential does
+Fleet reserve a dedicated adapter. It sets `FLEET_SESSION_ID` and
+`FLEET_SESSION_CREDENTIAL` after removing both from the final environment.
+Shared adapters and native close recovery remove both without setting
+them. Dedicated adapters retire on every slot release: Stop, Park,
+failed open or cancelled open. Pending settings and permissions get
+at most four seconds to drain before shutdown, without waiting for the
+idle timer. An unanswered setting still blocks native reuse until a
+reply or confirmed process exit.
+
+ACP scrubs credentials from diagnostics, including RPC error data
+keys and values. Fragment matching requires at least 16 consecutive
+hex characters from the secret, ignoring case and ASCII whitespace.
+Shorter slices and fragments split by non-whitespace separators are
+outside this heuristic.
 
 The daemon's part of `SessionSpec.env` sets `FLEET_SESSION_HOME` (its data
 root) and removes any inherited `FLEET_SESSION_CREDENTIAL`. Both are the same
@@ -6740,7 +6784,7 @@ a paused clock and injected reaper outcomes; no live agent calls or sleeps.
 | 5. Stop at the seal limit | Strictly seal the route when Stop commits, not its right to send terminal controls. The seal was already charged at binding, so closing the route cannot overflow the ledger. Detaching dispatch does not release the ID or terminal lease. When supported, submit `session/close` after the cancel publication barrier and correlate the reply to that lease within #167's original close bound. Missing a native close response is not a successful native Stop; confirmed reap proves process exit, not durable native close success. Peers keep running. | Stop the route whose binding filled the ledger and hold the close reply. Assert the exact native close is sent once and the lease is retained. Run the success and deadline-expiry branches with the same fixture; only matching success confirms native close. |
 | 6. Seals and route drain | Keep PR 220's three separate seals under its one publication gate. Interrupt seals automatic admission on the current route and sweeps held work. Strict-route seal at committed Stop/Park and connection seal at planned wire shutdown or loss cut admission for the route and stream respectively. Seal automatic admission before any output drain. On a still-reserved sealed route, new requests can only get correlated cancellation or refusal; they cannot reach session dispatch. After the route reservation ends, drop new permission requests for that ID and refuse new SDK-owned requests on the old stream. After the connection seal, admit no new requests. Publish held replies (including forms) before `session/cancel` when needed; require cancel publication before `session/close`. Park does not send native close. Use #167 and PR 220's existing bounds: native close has its own budget after route drain, clipped to the shutdown cutoff. No control can overtake a missing acknowledgment. On expiry keep unresolved native work fenced without replaying replies or closing a sibling's transport. | Race an ingress-held form against the last lease's Park with the writer gated. Assert its cancellation precedes any cancel and EOF, with no native close. Verify post-interrupt arrivals can only be cancelled or refused; after a strict route seal a new form gets a correlated refusal and a pooled peer stays live. Stall the same fixture past the drain deadline and assert no control overtakes a held reply. |
 | 7. Monotone retirement | A committed Park marks the source process `Retiring` under the placement gate, even without a subsequent resume. It takes no new reservations and never becomes idle-reusable; bound peers keep working. Park releases the drained route before publishing its terminal event. The last lease release starts one idle epoch; once reply/control drains and settings holds allow it, retire promptly rather than waiting out the TTL. An ordinary, non-retiring empty process remains reusable up to its TTL. | Repeat Park/resume with barriers around last release. Block the terminal event and verify the drained route detaches first. Check the old empty process is retired without advancing the five-minute clock, a still-leased peer keeps working, and a competing placement cannot attach to the retiring process or reset its deadline. |
-| 8. Holds and proof | An unanswered guarded settings request, prompt, or native close cannot be made safe by choosing a fresh stream. A guarded settings reply holds an empty retiring process open until reply or the original empty-process TTL; at expiry it may tear down, but EOF or timeout is not proof. A fenced key or unconfirmed reap stays fail-closed: no attach or permit release without matching proof. Coalesce one background proof pass per native attempt or child identity, bounded by one pool stall budget from its scheduling; expiry leaves the blocker in place. Further supervisor evidence or an allowed #167 owner recheck may supply proof, never reset the original deadline or turn an expired call into success. Show the owner the reason and next action: wait for confirmed reap before retrying placement, or use `fleet session acp-fences` and its eligible bounded `--retry <attempt>` recheck. | Park the last lease with a guarded settings reply held; check no early EOF or resume. Expire the idle and proof clocks with no reply or confirmed reap. Verify retries preserve the deadline, fence, permit and visible guidance; only matching reply or reap proof resolves its own hold, and any separate native close failure still needs #167 proof. |
+| 8. Holds and proof | An unanswered guarded settings request, prompt, or native close cannot be made safe by choosing a fresh stream. A guarded setting holds a retiring process open until reply or the drain deadline. Dedicated adapters drain for at most four seconds from slot release. Shared adapters use the original empty-process TTL. An earlier sole watchdog deadline takes precedence. Expiry permits teardown, but EOF or timeout is not proof. A fenced key or unconfirmed reap stays fail-closed: no attach or permit release without matching proof. Coalesce one background proof pass per native attempt or child identity, bounded by one pool stall budget from its scheduling; expiry leaves the blocker in place. Further supervisor evidence or an allowed #167 owner recheck may supply proof, never reset the original deadline or turn an expired call into success. Show the owner the reason and next action: wait for confirmed reap before retrying placement, or use `fleet session acp-fences` and its eligible bounded `--retry <attempt>` recheck. | Park the last lease with a guarded settings reply held; check no early EOF or resume. Expire the idle and proof clocks with no reply or confirmed reap. Verify retries preserve the deadline, fence, permit and visible guidance; only matching reply or reap proof resolves its own hold, and any separate native close failure still needs #167 proof. |
 | 9. Placement before cap | Check native holds before inserting a pool key. Reserve both an eligible process slot and the adapter's native ID under the placement gate before leaving it. Index ownership by adapter and native ID across placement keys. Transfer the claim to the registered route; final detach or confirmed reap removes the matching owner. A definite pre-dispatch failure releases the claim; an ambiguous restore retains it until reap. An ID used on one stream does not disqualify another eligible never-used stream. If New or Fork returns a duplicate ID, refuse it without replay and exclude that process from later New or Fork placement, not Continue or its live routes. No further placement after ambiguous failure; switching streams cannot bypass #167 ownership or proof. | Pause Continue after acquiring its slot but before registration. A second Continue for the same ID is busy with either the same key or a different key. Verify refused placements leave no empty keys and an eligible never-used stream can still be selected at the cap. Check indexed duplicate, detach and reap, and the next placement after a duplicate New or Fork reply. |
 | 10. Cap includes retirement | Reserve process capacity before spawn under the placement gate. Count children per placement key across all environment-policy generations. For multiplexing, each key has at most 16 children, including starting, draining, stopping and unconfirmed children. For isolation, a key can host a child per session up to the supported live-session ceiling. Keep at most 16 idle children per key and retire the excess. Retiring children count against their key until confirmed reap. Proven no-child launch failure also releases a permit. EOF and route-seal cleanup do not. With no eligible process at the limit, retire an empty child if needed and wait for reap within the original stall bound. Distinguish a full pool from pending reap. Never retire a leased child for capacity. | Open more than 16 simultaneous sessions with one isolated key. Release them and check that excess children are reaped before the idle timer expires. At the key's limit, grow the removal set and distinguish all slots leased from a pending reap. Release one permit with proof and observe at most one new child. Verify that draining children do not block admission for another key. |
 | 11. Route-local overload | Before PR 220's shared SDK queue, charge route traffic, including notifications, to per-route frame and byte quotas that leave capacity for siblings and controls. Claim the request that trips a quota under the publication gate before sealing. Publish a peer-visible error per unsettled claim using its original typed request ID. Do not drop a pending request or shut a shared stream for route overload. Share only when a verified adapter request window fits the reply budget; otherwise use an isolated stream before dispatch. On isolated overload, start the existing drain deadline at seal, settle claimed work and close only that stream so unresolved RPCs see EOF. | Hold SDK dispatch and observe the correlated reply to the request crossing the exact count and byte boundaries. On an isolated stream hold a claim through overload, observe its reply before EOF, and verify a separate stream keeps responding. |
@@ -6920,10 +6964,12 @@ Fleet requests cancellation, fails the turn, and marks the unfinished tool
 call failed. Fleet retires the adapter and releases its wire slot
 before reporting exit so the pool can reap the idle process. Without
 a confirmed native close, Fleet waits for that process to exit.
-A silent peer can use the whole wire drain budget before forced
-shutdown starts. Fleet uses the remaining teardown budget for reap
-up to the shutdown cutoff. The local end and cancel do not
-release the broker owner. If exit remains unconfirmed, the owner
+For the last lease, settings, saturated outbound requests and a silent
+peer share the route drain deadline (at most 10 seconds after intent).
+Fleet uses the remaining teardown budget for reap up to the shutdown
+cutoff. A confirmed exit can wait for event queue space within the
+existing store commit window and shutdown cutoff. The local end and
+cancel do not release the broker owner. If exit remains unconfirmed, the owner
 stays fenced. Running the command again requires a new request.
 
 A `/compact` prompt has 120 seconds to reply by default. The actor checks
@@ -7988,6 +8034,12 @@ A process-free daemon config test checks that omitting `telemetry` adds
   advertise `session.select`. The daemon requires an exact match in the agent
   and endpoint catalog. An unknown or empty catalog does not permit a choice.
   Fleet refuses the choice if the agent requires a model guard.
+  The new-session picker lists extra choices from the selected route in
+  `list_harnesses` only if the daemon advertises both `session.select` and
+  `session.routed_select`. The latter means the catalog uses the create
+  route and omits choices that the model guard rejects.
+  Default sends no choice. A route with no learned choices
+  has no extra dropdown. The picker does not start a catalog read for it.
   Fleet stores the request in the session row. A fork does not copy the extra
   select choice. A handoff clears it.
   A select open admits peer work before Fleet sets the permission mode.
@@ -11761,8 +11813,14 @@ controller code over the stub relay.
   A request that expires before the decision prints `That request expired.`.
   Status shows `link open until <time>` while the window is open.
   Text status never shows a pairing code.
+  `fleet remote messaging [show]` shows the messaging settings for the current Canopy origin.
+  `fleet remote messaging master on|off` changes the master switch without changing channel settings.
+  `fleet remote messaging channel <slack|telegram|discord>` sets one or more options for one channel:
+  `--enabled on|off`, `--worktree ID` or `--clear-worktree`, and `--model MODEL` or `--clear-model`.
+  Omitted fields keep their values. A command cannot set and clear the same field.
   Every remote command accepts `--json`.
-  Status and changes return the full `RemoteControl` object.
+  `fleet remote status` and Remote Control changes return the full `RemoteControl` object.
+  All `fleet remote messaging` commands return the full `RemoteMessaging` object.
   Devices returns an array.
   Pair first returns `{link, expires_at}` as one JSON line.
   It then returns one JSON line per decision: `{request, approved, result: ok | expired}`.
@@ -11771,7 +11829,7 @@ controller code over the stub relay.
   Failures return exit code 1. With `--json`, stdout carries `{error: <message>}`.
   A daemon refusal also carries its `code`.
   An unknown device returns `Remote device not found` with `code: not_found`.
-  Enable, disable, pair, remove and disconnect are person-only commands.
+  Enable, disable, pair, remove, disconnect and messaging are person-only commands.
   Agents may run only status and devices.
   The CLI preserves the daemon's refusal text.
   `fleet watch` opts into catalog changes (§4) unless `--session` narrows it to

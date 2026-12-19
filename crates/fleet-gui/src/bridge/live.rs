@@ -18,8 +18,8 @@ use super::reads::{List, Reads, ReadsOwner};
 use super::resync::{Finish, Resync};
 use super::wanted::OpenSlot;
 use super::{
-    Command, ConnState, DaemonSummary, FailureTarget, Inbox, MAILBOX_CAPACITY, Mailbox, Update,
-    Wanted, canopy_ops, endpoint_ops, import, mcp_ops, session as work,
+    Action, Command, ConnState, DaemonSummary, FailureTarget, Inbox, MAILBOX_CAPACITY, Mailbox,
+    Update, Wanted, canopy_ops, endpoint_ops, import, mcp_ops, session as work,
 };
 use crate::model::{ExpandDefaults, Model, SessionRow, Snapshot};
 
@@ -86,6 +86,7 @@ pub(super) async fn run(
     let mut attempt = 0u32;
     let mut was_connected = false;
     let mut restarting = false;
+    let mut next_connection = 0;
     loop {
         attempt += 1;
         mailbox.push(Update::Conn(if restarting {
@@ -102,7 +103,7 @@ pub(super) async fn run(
                 backoff = Duration::from_millis(250);
                 attempt = 0;
                 was_connected = true;
-                session(client, &mailbox, &mut inbox, defaults).await
+                session(client, &mailbox, &mut inbox, defaults, &mut next_connection).await
             }
             Err(error) => Err(anyhow::Error::new(error).context("connect to fleetd")),
         };
@@ -161,12 +162,21 @@ fn request_relist(
     }
 }
 
+pub(super) fn generation(first: u64, swaps: u64) -> u64 {
+    first + swaps
+}
+
+pub(super) fn next_generation(first: u64, swaps: u64) -> u64 {
+    generation(first, swaps) + 1
+}
+
 /// One connected stretch. `Ok` = the UI is gone; `Err` = reconnect.
 async fn session(
     client: Client,
     mailbox: &Arc<Mailbox>,
     inbox: &mut Inbox,
     defaults: ExpandDefaults,
+    next_connection: &mut u64,
 ) -> anyhow::Result<Exit> {
     let filter = SubscriptionFilter {
         topics: Topics::ALL,
@@ -181,7 +191,21 @@ async fn session(
         .subscribe_resumable(filter, None, ResumeOptions::default())
         .await
         .context("subscribe")?;
-    let mut shown = ConnState::Connected(summary(&client, sub.clients()));
+    let first = *next_connection;
+    let shown = ConnState::Connected(summary(&client, first));
+    let result = pump(&mut sub, first, shown, mailbox, inbox, defaults).await;
+    *next_connection = next_generation(first, sub.clients());
+    result
+}
+
+async fn pump(
+    sub: &mut ResumableSubscription,
+    first: u64,
+    mut shown: ConnState,
+    mailbox: &Arc<Mailbox>,
+    inbox: &mut Inbox,
+    defaults: ExpandDefaults,
+) -> anyhow::Result<Exit> {
     mailbox.push(Update::Conn(shown.clone()));
 
     // The re-list runs on its own task; this loop keeps draining the
@@ -192,7 +216,7 @@ async fn session(
     // many of those ran since the last listing that read them all.
     let mut group_retry: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
     let mut group_retries = 0;
-    request_relist(&sub, &mut resync, &mut relist, defaults);
+    request_relist(sub, &mut resync, &mut relist, defaults);
 
     let mut ticker = interval(TICK);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -223,7 +247,7 @@ async fn session(
                     mailbox.push_batch(&mut batch);
                 }
                 if resync_wanted {
-                    request_relist(&sub, &mut resync, &mut relist, defaults);
+                    request_relist(sub, &mut resync, &mut relist, defaults);
                 }
             }
             Some(joined) = OptionFuture::from(relist.0.as_mut()) => {
@@ -248,21 +272,21 @@ async fn session(
             }
             Some(()) = OptionFuture::from(group_retry.as_mut()) => {
                 group_retry = None;
-                request_relist(&sub, &mut resync, &mut relist, defaults);
+                request_relist(sub, &mut resync, &mut relist, defaults);
             }
             _ = ticker.tick() => {
-                tick(&sub, mailbox, &mut shown, &mut last_status).await;
+                tick(sub, generation(first, sub.clients()), mailbox, reads, &mut shown, &mut last_status).await;
             }
             () = inbox.refresh.notified() => {
-                request_relist(&sub, &mut resync, &mut relist, defaults);
+                request_relist(sub, &mut resync, &mut relist, defaults);
             }
             command = inbox.commands.recv() => match command {
                 Some(Command::RestartDaemon) => {
-                    if restart_daemon(sub.client(), sub.clients(), mailbox).await {
+                    if restart_daemon(sub.client(), generation(first, sub.clients()), mailbox).await {
                         return Ok(Exit::Restarted);
                     }
                 }
-                Some(command) => dispatch(command, sub.client(), mailbox, reads),
+                Some(command) => dispatch(command, sub.client(), generation(first, sub.clients()), mailbox, reads),
                 None => return Ok(Exit::UiGone),
             },
             settled = inbox.wanted.next() => match settled {
@@ -339,7 +363,13 @@ fn reconcile_open(
 }
 
 /// Starts the work a UI command asks for as its own task.
-fn dispatch(command: Command, client: Option<&Client>, mailbox: &Arc<Mailbox>, reads: &Arc<Reads>) {
+fn dispatch(
+    command: Command,
+    client: Option<&Client>,
+    connection: u64,
+    mailbox: &Arc<Mailbox>,
+    reads: &Arc<Reads>,
+) {
     let Some(client) = client.cloned() else {
         // Between connections: the UI reopens and retries once we are back.
         match &command {
@@ -393,6 +423,7 @@ fn dispatch(command: Command, client: Option<&Client>, mailbox: &Arc<Mailbox>, r
                     result: Err("Not connected to fleetd; try again once it reconnects.".to_owned()),
                 },
             ),
+            Command::ListHarnesses(seq) => mailbox.push(Update::HarnessesFailed(*seq)),
             Command::ListEndpoints => mailbox.push(Update::Endpoints {
                 result: Err("Not connected to fleetd; try again once it reconnects.".to_owned()),
                 details: false,
@@ -453,8 +484,27 @@ fn dispatch(command: Command, client: Option<&Client>, mailbox: &Arc<Mailbox>, r
         return;
     };
     let mailbox = Arc::clone(mailbox);
+    let source = super::SelectSource {
+        daemon: (client.daemon().pid, client.daemon().started_at),
+        connection,
+    };
     match command {
         Command::Act(action) => {
+            let action = match action {
+                Action::CreateSession(new) => {
+                    let target = FailureTarget::CreateSession(new.worktree);
+                    let Some(action) =
+                        new.send_to(source, client.manifest(), Action::CreateSession)
+                    else {
+                        mailbox.push(
+                            target.update("Reopen the session picker to check the model.".into()),
+                        );
+                        return;
+                    };
+                    action
+                }
+                other => other,
+            };
             tokio::spawn(work::act(client, mailbox, Arc::clone(reads), action));
         }
         Command::LoadOlder {
@@ -488,8 +538,9 @@ fn dispatch(command: Command, client: Option<&Client>, mailbox: &Arc<Mailbox>, r
             let read = work::project_plugins(client, Arc::clone(&mailbox), project);
             reads.spawn(List::ProjectPlugins, mailbox, read);
         }
-        Command::ListHarnesses => {
-            reads.spawn(List::Harnesses, mailbox, work::harnesses(client));
+        Command::ListHarnesses(seq) => {
+            let read = work::harnesses(client, source, seq);
+            reads.spawn(List::Harnesses, mailbox, read);
         }
         Command::LoadSettingSources => {
             let read = work::setting_sources(client, Arc::clone(&mailbox));
@@ -687,7 +738,9 @@ fn absorb(item: SubscriptionItem, batch: &mut Vec<Update>) -> bool {
 /// Connection-state bookkeeping and status polling.
 async fn tick(
     sub: &ResumableSubscription,
+    connection: u64,
     mailbox: &Mailbox,
+    reads: &Reads,
     shown: &mut ConnState,
     last_status: &mut Option<Instant>,
 ) {
@@ -705,8 +758,8 @@ async fn tick(
     // A replacement client installed between two ticks is another
     // connection: its manifest is read again. A retry on the same client
     // (after a lag) is not: the transcript and refusals stay.
-    let connection = sub.clients();
     if needs_summary(shown, connection) {
+        reads.supersede(List::Harnesses);
         *shown = ConnState::Connected(summary(client, connection));
         mailbox.push(Update::Conn(shown.clone()));
     }

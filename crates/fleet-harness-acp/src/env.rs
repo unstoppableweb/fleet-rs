@@ -9,6 +9,7 @@
 
 use std::ffi::{OsStr, OsString};
 
+use fleet_core::session_credential::SESSION_CREDENTIAL_ENV;
 use fleet_harness::EnvInherit;
 use fleet_proc::{EnvPolicy, SAFE_ENV_ALLOWLIST};
 use sha2::{Digest as _, Sha256};
@@ -111,8 +112,27 @@ impl InheritedEnv {
     }
 }
 
+pub(crate) fn session_identity(name: &OsStr) -> bool {
+    session_identity_for(name, cfg!(windows))
+}
+
+fn session_identity_for(name: &OsStr, windows: bool) -> bool {
+    ["FLEET_SESSION_ID", SESSION_CREDENTIAL_ENV]
+        .into_iter()
+        .any(|key| {
+            if windows {
+                name.as_encoded_bytes().eq_ignore_ascii_case(key.as_bytes())
+            } else {
+                name == key
+            }
+        })
+}
+
 fn update(hasher: &mut Sha256, vars: &[(OsString, OsString)]) {
     for (k, v) in vars {
+        if session_identity(k) {
+            continue;
+        }
         hasher.update(k.as_encoded_bytes());
         hasher.update([0]);
         hasher.update(v.as_encoded_bytes());
@@ -141,6 +161,17 @@ pub fn spawn_env_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_identity_matches_platform_case_rules() {
+        for key in ["Fleet_Session_Id", "fleet_session_credential"] {
+            let name = OsStr::new(key);
+            assert!(session_identity_for(name, true), "wrong identity casing");
+            assert!(!session_identity_for(name, false));
+            assert_eq!(session_identity(name), cfg!(windows));
+        }
+        assert!(!session_identity(OsStr::new("FLEET_SESSION_HOME")));
+    }
 
     fn env() -> Vec<(OsString, OsString)> {
         [

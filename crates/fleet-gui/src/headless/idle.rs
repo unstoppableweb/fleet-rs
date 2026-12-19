@@ -586,9 +586,10 @@ pub fn run_idle_check(sessions: usize, seconds: u64) -> Result<Vec<IdleScene>> {
         fleet_core::model::HarnessKind::Claude,
         "opus",
     ));
-    app.mailbox.push(Update::Harnesses(Box::new(
-        crate::bridge::demo_harnesses().with_handoff(true),
-    )));
+    app.mailbox.push(Update::Harnesses(
+        crate::bridge::next_harness_read(),
+        Box::new(crate::bridge::demo_harnesses().with_handoff(true)),
+    ));
     app.state.update(&mut app.cx, |state, cx| {
         state.model.upsert_session(session.clone());
         cx.notify();

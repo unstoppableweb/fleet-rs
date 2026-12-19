@@ -13,10 +13,10 @@ use std::{
 };
 
 use fleet_core::{
-    Timestamp,
+    Timestamp, WorktreeId,
     remote::{
-        AdmitRefusal, LeaseEnd, MintFailure, PairingOutcome, PairingRequest, PinRecord, RemoteKind,
-        RemoteState,
+        AdmitRefusal, LeaseEnd, MessagingChannel, MintFailure, PairingOutcome, PairingRequest,
+        PinRecord, RemoteKind, RemoteMessaging, RemoteState,
     },
 };
 use fleet_relay::{
@@ -56,6 +56,7 @@ struct Env {
     admitted: Mutex<Vec<Admitted>>,
     daemon_connector: Mutex<Option<fleet_client::Connector>>,
     daemon_calls: AtomicUsize,
+    messaging_checks: Mutex<Vec<(MessagingChannel, bool)>>,
 }
 
 struct Admitted {
@@ -134,6 +135,21 @@ impl HostEnv for Env {
             relay_url: token.relay_url,
             expires_at: Timestamp::now(),
         }))
+    }
+    fn messaging_active(&self, channel: MessagingChannel) -> bool {
+        let mut settings = RemoteMessaging::default();
+        let slack = settings
+            .channels
+            .entry(MessagingChannel::Slack.as_str().to_owned())
+            .or_default();
+        slack.enabled = true;
+        slack.worktree = Some(WorktreeId::new());
+        let active = settings.active(channel);
+        self.messaging_checks
+            .lock()
+            .expect("messaging checks lock")
+            .push((channel, active));
+        active
     }
     fn pinned(&self, device_id: &str) -> Option<PinRecord> {
         self.pin_reads.fetch_add(1, Ordering::SeqCst);
@@ -312,6 +328,7 @@ async fn setup_kind(kind: DeviceKind) -> (Arc<Env>, HostHandle, Controller) {
         admitted: Mutex::default(),
         daemon_connector: Mutex::default(),
         daemon_calls: AtomicUsize::new(0),
+        messaging_checks: Mutex::default(),
     });
     let host = Host::start(Arc::clone(&env));
     wait(|| {
@@ -1144,6 +1161,14 @@ async fn first_party_sessions_only_answer_messaging_commands() {
         );
         rpc.close(CloseReason::Closed);
     }
+    assert_eq!(
+        *env.messaging_checks.lock().expect("messaging checks lock"),
+        [
+            (MessagingChannel::Slack, true),
+            (MessagingChannel::Telegram, false),
+            (MessagingChannel::Discord, false),
+        ]
+    );
     assert_eq!(env.daemon_calls.load(Ordering::SeqCst), 0);
     finish(host, root).await;
 }
