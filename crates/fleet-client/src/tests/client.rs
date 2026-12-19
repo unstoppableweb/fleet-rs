@@ -2566,6 +2566,10 @@ async fn challenge_proof_failure_returns_server_identity_without_sending_auth() 
                 ..empty.clone()
             };
             let ch = match case {
+                "missing_token" if cfg!(windows) => Challenge {
+                    server_proof: None,
+                    ..base
+                },
                 "missing_token" => empty,
                 "bad_token" => Challenge {
                     server_proof: Some(Proof([0xff; 32])),
@@ -2581,13 +2585,32 @@ async fn challenge_proof_failure_returns_server_identity_without_sending_auth() 
                 },
             };
             io.send(ServerMessage::Challenge(ch)).await.unwrap();
+            if !cfg!(windows) && case == "missing_token" {
+                let Some(Ok(Ok(ClientMessage::Auth(auth)))) = io.next().await else {
+                    panic!("expected Auth on Unix pre-proof Challenge");
+                };
+                assert!(auth.proof.verify(TOKEN, &nonce));
+                io.send(ServerMessage::Welcome(fleet_protocol::Welcome {
+                    protocol: 1,
+                    epoch: fleet_protocol::Epoch(1),
+                    daemon: fleet_protocol::DaemonInfo {
+                        pid,
+                        version: "pre-proof".into(),
+                        started_at: fleet_core::Timestamp(0),
+                        build: None,
+                    },
+                    manifest: fleet_protocol::Manifest::current(),
+                }))
+                .await
+                .unwrap();
+                return None;
+            }
             io.next().await
         });
 
-        let err = Client::handshake_over(a, TOKEN, &opts)
-            .await
-            .expect_err(case);
+        let res = Client::handshake_over(a, TOKEN, &opts).await;
         if cfg!(windows) || case != "missing_token" {
+            let err = res.expect_err(case);
             assert!(
                 matches!(err, ClientError::ServerIdentity(_)),
                 "{case}: {err:?}"
@@ -2597,7 +2620,8 @@ async fn challenge_proof_failure_returns_server_identity_without_sending_auth() 
                 "{case}: server must observe EOF and zero Auth"
             );
         } else {
-            let _ = server.await.unwrap();
+            assert!(res.is_ok(), "{case}: {res:?}");
+            assert!(server.await.unwrap().is_none());
         }
     }
 }

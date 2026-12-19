@@ -554,6 +554,7 @@ pub(crate) struct AuthBudget {
     pub(crate) retries: u8,
     pub(crate) max: u8,
     pub(crate) rejected: bool,
+    pub(crate) token_rotated: bool,
 }
 impl AuthBudget {
     pub(crate) const fn new(max: u8) -> Self {
@@ -561,6 +562,7 @@ impl AuthBudget {
             retries: 0,
             max,
             rejected: false,
+            token_rotated: false,
         }
     }
     pub(crate) const fn spent(&self) -> bool {
@@ -742,10 +744,6 @@ async fn connect_or_spawn_inner(
     };
     #[cfg(windows)]
     let mut retry_delay = POLL_START;
-    #[cfg_attr(
-        not(windows),
-        expect(clippy::never_loop, reason = "Windows retries outdated discovery")
-    )]
     loop {
         match tokio::time::timeout_at(deadline, connect_before(connector, deadline, &mut budget))
             .await
@@ -757,6 +755,8 @@ async fn connect_or_spawn_inner(
             }
             Ok(Ok(client)) => return Ok(client),
             Ok(Err(error)) if budget.spent() => return Err(error),
+            Ok(Err(error)) if budget.token_rotated && should_retry_connect(&error, &mut budget) => {
+            }
             Ok(Err(ClientError::NotRunning(path))) if connector.is_session_home() => {
                 return Err(ClientError::NotRunningForSessionHome(path));
             }

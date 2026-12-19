@@ -5205,9 +5205,16 @@ fn challenge_server_proofs_are_additive_and_domain_separated() {
     }));
 
     // Proofs verify only in their own domain and with exact inputs.
+    let (cn2, sn2) = (Nonce([0x55; 32]), Nonce([0x66; 32]));
     assert!(verify_server_token_proof(key, &cn, &sn, pid, &inst, &tp));
     assert!(verify_server_session_proof(key, &cn, &sn, pid, &sp));
     assert!(verify_server_remote_proof(key, &cn, &sn, pid, &rp));
+    assert!(!verify_server_token_proof(key, &cn2, &sn, pid, &inst, &tp));
+    assert!(!verify_server_token_proof(key, &cn, &sn2, pid, &inst, &tp));
+    assert!(!verify_server_session_proof(key, &cn2, &sn, pid, &sp));
+    assert!(!verify_server_session_proof(key, &cn, &sn2, pid, &sp));
+    assert!(!verify_server_remote_proof(key, &cn2, &sn, pid, &rp));
+    assert!(!verify_server_remote_proof(key, &cn, &sn2, pid, &rp));
     let cp = Proof::compute(key, &sn);
     assert!(!tp.verify(key, &sn) && !sp.verify(key, &sn) && !rp.verify(key, &sn));
     assert!(!verify_server_token_proof(key, &cn, &sn, pid, &inst, &cp));
@@ -5234,6 +5241,8 @@ fn challenge_server_proofs_are_additive_and_domain_separated() {
     let rs = RemoteSecret::generate();
     let rsp = rs.server_proof(&cn, &sn, pid);
     assert!(rs.verify_server_proof(&cn, &sn, pid, &rsp));
+    assert!(!rs.verify_server_proof(&cn2, &sn, pid, &rsp));
+    assert!(!rs.verify_server_proof(&cn, &sn2, pid, &rsp));
     assert!(!rs.verify(&sn, &rsp));
     assert!(!rs.verify_server_proof(&cn, &sn, pid, &rs.proof(&sn)));
 }

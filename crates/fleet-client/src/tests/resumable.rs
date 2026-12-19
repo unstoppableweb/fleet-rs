@@ -871,16 +871,10 @@ async fn token_rotation_retries_once_without_sending_auth_and_unchanged_fails_id
     });
 
     let (cn, sp) = (daemon.connector(), crate::SpawnOptions::default());
-    let (mut ch, mut bd) = (None, crate::spawn::AuthBudget::new(1));
-    let dl = tokio::time::Instant::now() + t3;
-    let res = tokio::time::timeout(
-        t3,
-        crate::spawn::wait_for_daemon(&cn, &mut ch, &sp, dl, &mut bd, || spawn_timeout_err(t3)),
-    )
-    .await
-    .expect("rotated token retry timed out");
+    let res = tokio::time::timeout(t3, cn.connect_or_spawn(&sp))
+        .await
+        .expect("rotated token retry timed out");
     assert!(res.is_ok(), "rotated token retry failed: {res:?}");
-    assert!(!bd.rejected && bd.spent());
     assert!(!auth1_rx.await.unwrap(), "attempt 1 must send zero Auth");
     let _fake2 = server.await.unwrap();
     drop(lock);
@@ -933,6 +927,37 @@ async fn token_rotation_retries_once_without_sending_auth_and_unchanged_fails_id
     assert!(matches!(sub2.error(), Some(ClientError::ServerIdentity(_))));
     assert!(!auth2_rx.await.unwrap(), "must send zero Auth");
     assert_eq!(attempts2.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn nested_agent_ancestor_uses_token_proof_while_issuer_requires_session_proof() {
+    let ancestor = FakeDaemon::start_private();
+    let issuer = FakeDaemon::start_private();
+    let cred =
+        fleet_core::session_credential::SessionCredential::generate(fleet_core::SessionId::new());
+    let mut opts = ancestor.connector().options().clone();
+    opts.session_credential = Some(cred);
+    opts.session_homes = vec![issuer.paths.home.clone(), ancestor.paths.home.clone()];
+    assert!(crate::targets_session_home(&opts, &ancestor.paths.home));
+    assert!(crate::targets_session_home(&opts, &issuer.paths.home));
+
+    let pid_script = Script {
+        daemon_pid: Some(std::process::id()),
+        ..Script::default()
+    };
+    let anc_cn = Connector::new(ancestor.paths.clone(), opts.clone());
+    let (anc_res, anc_acc) = tokio::join!(anc_cn.connect(), async {
+        Fake::accept(ancestor.accept_stream().await, &pid_script).await
+    });
+    assert!(anc_res.is_ok() && anc_acc.is_ok(), "ancestor: {anc_res:?}");
+
+    let iss_cn = Connector::new(issuer.paths.clone(), opts);
+    let (iss_res, iss_acc) = tokio::join!(iss_cn.connect(), async {
+        Fake::accept(issuer.accept_stream().await, &pid_script).await
+    });
+    assert!(matches!(iss_res, Err(ClientError::ServerIdentity(_))));
+    assert!(iss_acc.is_err());
 }
 
 #[tokio::test]

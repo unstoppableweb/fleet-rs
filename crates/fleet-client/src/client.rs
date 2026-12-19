@@ -96,7 +96,7 @@ impl Connector {
         )
     )]
     pub(crate) async fn connect_detailed(&self, budget: &mut AuthBudget) -> Result<Client> {
-        budget.rejected = false;
+        (budget.rejected, budget.token_rotated) = (false, false);
         #[cfg(windows)]
         {
             let deadline = tokio::time::Instant::now() + self.inner.options.handshake_timeout;
@@ -179,7 +179,7 @@ impl Connector {
         deadline: tokio::time::Instant,
         budget: &mut AuthBudget,
     ) -> Result<Client> {
-        budget.rejected = false;
+        (budget.rejected, budget.token_rotated) = (false, false);
         let paths = &self.inner.paths;
         let Some(discovery) = paths.read_discovery_until(deadline).await? else {
             return Err(ClientError::NotRunning(paths.socket.clone()));
@@ -1423,6 +1423,20 @@ where
     let uses_token = token.is_some()
         && options.remote.is_none()
         && options.client.kind != fleet_protocol::ClientKind::Remote;
+    #[cfg(windows)]
+    let is_session_home = if options.session_credential.is_some()
+        && token.is_some()
+        && let Some(conn) = connector
+    {
+        let (opts, home) = (options.clone(), conn.paths().home.clone());
+        tokio::task::spawn_blocking(move || targets_session_issuer(&opts, &home))
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    #[cfg(not(windows))]
+    let is_session_home = false;
     let check = ChallengeCheck {
         strict: cfg!(windows),
         client_nonce: &client_nonce,
@@ -1430,7 +1444,7 @@ where
         expected_pid,
         token,
         session_credential: options.session_credential.as_ref(),
-        is_session_home: connector.is_some_and(Connector::is_session_home),
+        is_session_home,
         remote: options.remote.as_ref().map(|r| r.secret.as_ref()),
     };
     match verify_challenge_proofs(&check) {
@@ -1448,10 +1462,17 @@ where
                 #[cfg(windows)]
                 let reread = conn.paths().read_token_until(reread_dl).await;
                 #[cfg(not(windows))]
-                let reread = conn.paths().read_token();
+                let reread = {
+                    let paths = conn.paths().clone();
+                    tokio::task::spawn_blocking(move || paths.read_token())
+                        .await
+                        .unwrap_or_else(|e| {
+                            Err(ClientError::io("read token", std::io::Error::other(e)))
+                        })
+                };
                 if matches!(reread, Ok(Some(ref current)) if current.as_slice() != old_token) {
                     if uses_token {
-                        budget.rejected = true;
+                        (budget.rejected, budget.token_rotated) = (true, true);
                     }
                     return Err(ClientError::Rejected(GoodbyeReason::Unauthorized));
                 }
@@ -1554,6 +1575,18 @@ fn unexpected_handshake(wanted: &str, got: &ServerMessage) -> ClientError {
     ClientError::Protocol(format!(
         "expected {wanted} during the handshake, got {kind}"
     ))
+}
+
+/// Whether `home` is the daemon that directly issued `options.session_credential`
+/// (`options.session_homes[0]`), excluding higher ancestor roots in the chain.
+#[cfg(windows)]
+fn targets_session_issuer(options: &ConnectOptions, home: &std::path::Path) -> bool {
+    options.session_credential.is_some()
+        && !options.session_homes_unknown
+        && options
+            .session_homes
+            .first()
+            .is_some_and(|issuer| fleet_core::session_credential::same_dir(issuer, home))
 }
 
 /// Whether `home` is the data root of a daemon above this process (any home
