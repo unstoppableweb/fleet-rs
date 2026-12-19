@@ -2161,6 +2161,36 @@ async fn watchdog_delivers_reap_after_sink_pressure() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn watchdog_rechecks_exit_deadline_after_reserving_space() {
+    for tighten_shutdown in [false, true] {
+        let (_pool, session, mut events, peer) = watchdog_fixture(STALL, false).await;
+        let sink = &session.shared.sink;
+        let conn = &session.shared.conn;
+        let notice = notice_event(Severity::Info, "test_sink_full", "Test occupied the sink");
+        assert!(sink.try_send(HarnessEvent::Event(notice)));
+        conn.prompts.exited();
+        assert!(peer.wire.await.unwrap().is_err());
+
+        let wait = if tighten_shutdown {
+            conn.set_shutdown_cutoff(Instant::now() + STALL);
+            STALL
+        } else {
+            STORE_TIMEOUT
+        };
+        let deadline = Instant::now() + wait;
+        let _ = futures::FutureExt::now_or_never(tokio::time::advance(wait + STALL / 2));
+        assert!(Instant::now() > deadline);
+        assert!(matches!(events.try_recv(), Some(HarnessEvent::Event(_))));
+        assert_eq!(sink.queued(), 1, "exit sender must own the freed slot");
+        assert!(
+            tokio::time::timeout(STALL, events.recv()).await.is_err(),
+            "watchdog published exit after cutoff"
+        );
+        assert_eq!(sink.queued(), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn watchdog_caps_silent_wire_before_reap() {
     let (_pool, session, _events, mut peer) = watchdog_fixture(STALL * 30, false).await;
     let started = session.shared.close_started.get().unwrap();

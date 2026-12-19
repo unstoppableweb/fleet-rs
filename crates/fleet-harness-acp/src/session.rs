@@ -9102,12 +9102,17 @@ impl Actor {
         }
         if emit {
             let event = self.shared.conn.prompts.exit_event(close_confirmed, error);
-            let deadline = if timed_out && matches!(event, HarnessEvent::Exited { .. }) {
-                self.shared.conn.control_deadline(commit_by)
-            } else {
-                deadline
-            };
-            emit = if Instant::now() >= deadline {
+            emit = if timed_out && matches!(event, HarnessEvent::Exited { .. }) {
+                let conn = &self.shared.conn;
+                let mut sent = false;
+                let send = self.sink.send_durable_with(|| {
+                    let cutoff = conn.control_deadline(commit_by);
+                    sent = Instant::now() < cutoff;
+                    sent.then_some(event)
+                });
+                let _ = tokio::time::timeout_at(conn.control_deadline(commit_by), send).await;
+                sent
+            } else if Instant::now() >= deadline {
                 self.sink.try_send(event)
             } else {
                 matches!(
