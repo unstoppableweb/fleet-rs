@@ -434,6 +434,49 @@ pub(crate) fn register(child: RawChild, kind: ReaperKind) -> io::Result<Spawned>
 type Pipes = (Option<ChildStdin>, Option<ChildStdout>, Option<ChildStderr>);
 
 #[cfg(unix)]
+fn cleanup_registration(child: &mut RawChild, owned: bool) {
+    if owned {
+        let _ = child.kill();
+        let _ = child.wait();
+    } else {
+        let _ = child.try_wait();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn registration_cleanup_respects_ownership() {
+    use crate::sys::{ChildState, child_state, owned_by_handle};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+
+    for state in [ChildState::Running, ChildState::Unknown] {
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("start fixture");
+        let stdin = child.stdin.take().expect("hold stdin open");
+        let (done, finished) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            cleanup_registration(&mut child, owned_by_handle(state));
+            let _ = done.send(child_state(child.id()));
+            child.wait().expect("reap fixture")
+        });
+        let observed = finished.recv_timeout(std::time::Duration::from_secs(1));
+        drop(stdin);
+        let exit = worker.join().expect("cleanup thread");
+        let observed = observed.expect("cleanup blocked on unknown ownership");
+        if state == ChildState::Running {
+            assert_eq!(observed, ChildState::NotOurs);
+            assert_eq!(crate::ExitKind::from(exit), crate::ExitKind::Signal(9));
+        } else {
+            assert_eq!(observed, ChildState::Running);
+            assert!(exit.success());
+        }
+    }
+}
+
+#[cfg(unix)]
 fn register_pipes(mut child: RawChild) -> io::Result<(RawChild, Pipes)> {
     // Wrapping the pipes registers them with the reactor and can fail; the
     // child must not be left running unwatched when it does.
@@ -447,10 +490,8 @@ fn register_pipes(mut child: RawChild) -> io::Result<(RawChild, Pipes)> {
     match pipes {
         Ok(pipes) => Ok((child, pipes)),
         Err(error) => {
-            if Gate::new(child.id()).kill_and_close() {
-                let _ = child.kill();
-            }
-            let _ = child.wait();
+            let owned = Gate::new(child.id()).kill_and_close();
+            cleanup_registration(&mut child, owned);
             Err(error)
         }
     }

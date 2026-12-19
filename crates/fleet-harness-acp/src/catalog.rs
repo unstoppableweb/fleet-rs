@@ -661,14 +661,19 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn failed_setup_releases_home() {
+    async fn spawn_unwind_releases_home() {
         let (home, agent, catalog) = fixture();
-        catalog.warm_with(&agent, Arc::default(), |_| panic!("injected spawn unwind"));
+        let (entered, started) = oneshot::channel();
+        catalog.warm_with(&agent, Arc::default(), move |_| {
+            let _ = entered.send(());
+            panic!("injected spawn unwind");
+        });
         until(|| catalog.task_count() == 0, "spawn did not unwind").await;
+        started.await.expect("spawn hook was not reached");
         let path = home.path().join("acp/catalog");
         assert!(
             std::fs::read_dir(path).unwrap().next().is_none(),
-            "failed setup leaked its home"
+            "spawn unwind leaked its home"
         );
     }
 

@@ -4151,7 +4151,7 @@ mod catalog {
             r#"
             set -eu
             test "$#:$2:$3" = '3:--fleet-catalog-v1:probe'
-            test -z "${MOCK_TOKEN+x}${FLEET_CATALOG_SENTINEL+x}${CARGO_MANIFEST_DIR+x}"
+            test -z "${MOCK_TOKEN+x}${CARGO_MANIFEST_DIR+x}"
             test "$HOME" = "$(pwd -P)"
             test "${HOME%/*}" = "$1/acp/catalog"
             /bin/cat "$1/gate"

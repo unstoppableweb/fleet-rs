@@ -3777,10 +3777,12 @@ that harness is gone or at its usage limit and costs no model call.
   lifecycle").
 - Process teardown model (`fleet-proc`; signals fleet sends to its children).
   - Both stop paths close spawn admission before taking the child snapshot.
-    Both wait at most 50 ms for admitted launches so a stalled OS spawn
-    cannot block shutdown. Graceful stop waits for the snapshot's shutdown
-    ladders. A late registration kills its own tree and remains supervised
-    for reaping outside the snapshot.
+    `kill_all_now` waits up to 50 ms for admitted launches. `shutdown_all`
+    waits up to the sum of the `ShutdownLadder` grace periods (50 ms minimum),
+    then runs the snapshot's ladders concurrently. A late registration kills
+    its own tree and remains supervised for reaping outside the snapshot.
+    If a launch stays wedged past the graceful budget and the daemon exits
+    before registration, neither the late kill nor orphan recording runs.
   - Invariants: no signal after the reap. A group signal goes only to the
     group of an owned, unreaped leader whose group id equals its pid, checked
     under the child's gate lock right before the signal. A single-pid signal

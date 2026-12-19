@@ -500,6 +500,10 @@ impl Supervisor {
     fn close_and_snapshot(&self) -> Vec<Arc<ChildShared>> {
         self.inner.closing.store(true, Ordering::Release);
         drop(self.inner.admission.try_write_for(ADMISSION_WAIT));
+        self.snapshot()
+    }
+
+    fn snapshot(&self) -> Vec<Arc<ChildShared>> {
         self.inner.children.lock().values().cloned().collect()
     }
 
@@ -527,7 +531,7 @@ impl Supervisor {
         signalled
     }
 
-    /// Wait up to 50 ms for admitted launches, then stop the snapshot's
+    /// Wait one ladder budget (at least 50 ms) for admitted launches, then stop the snapshot's
     /// children concurrently with the ladder. Late registrations kill their
     /// own trees and are reaped outside the report. Finally flush the
     /// orphan registry. After this call the supervisor refuses new spawns
@@ -536,7 +540,22 @@ impl Supervisor {
     /// Stdin pipes the caller took via [`Child::take_stdin`] cannot be closed
     /// from here; those children are stopped by SIGTERM/SIGKILL.
     pub async fn shutdown_all(&self, ladder: ShutdownLadder) -> ShutdownAllReport {
-        let victims = self.close_and_snapshot();
+        self.inner.closing.store(true, Ordering::Release);
+        if self.inner.admission.try_write().is_none() {
+            let wait = ladder
+                .grace_stdin
+                .saturating_add(ladder.grace_term)
+                .saturating_add(ladder.grace_kill)
+                .max(ADMISSION_WAIT);
+            let start = Instant::now();
+            let inner = Arc::clone(&self.inner);
+            let drain = tokio::task::spawn_blocking(move || {
+                let remaining = wait.saturating_sub(start.elapsed());
+                drop(inner.admission.try_write_for(remaining));
+            });
+            let _ = tokio::time::timeout(wait, drain).await;
+        }
+        let victims = self.snapshot();
         let mut report = ShutdownAllReport {
             total: victims.len(),
             ..ShutdownAllReport::default()
