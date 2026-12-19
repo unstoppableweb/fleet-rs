@@ -232,6 +232,9 @@ project   a repository fleet knows (it keeps its own bare mirror)
   in the request or set `[acp].default_agent` to keep your previous default.
 - Modes (`--mode`): `ask` (default), `accept-edits`, `plan`, `full-access`. fleet
   never raises a session above the mode it was created with.
+  See `fleet harnesses --json` for each ACP agent's permission modes.
+  If the agent lists one mode, an explicit request for a different mode
+  returns `InvalidRequest` without launching the agent.
 
 ## Run a Fleet tool
 
