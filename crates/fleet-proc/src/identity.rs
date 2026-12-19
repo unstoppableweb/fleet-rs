@@ -836,19 +836,9 @@ mod imp {
         use super::StepResult::{Gone, Incomplete, Live};
         match info {
             None | Some((0, _, _)) => Incomplete,
-            Some((start, _, _)) if start > cur_start => Gone,
+            Some((start, _, _)) if start > cur_start => Incomplete,
             Some((_, _, false)) => Gone,
             Some((start, parent, true)) => Live(start, parent),
-        }
-    }
-
-    pub(super) fn classify_denied_parent_start(
-        start: Option<u64>,
-        cur_start: u64,
-    ) -> super::StepResult {
-        match start {
-            Some(s) if s > cur_start => super::StepResult::Gone,
-            _ => super::StepResult::AccessDenied,
         }
     }
 
@@ -858,16 +848,7 @@ mod imp {
             Ok(h) => read_handle_info(ppid, h.as_handle()),
             // `OpenProcess` returns `ERROR_INVALID_PARAMETER` when no kernel process object exists for `ppid`.
             Err(ERROR_INVALID_PARAMETER) => return Gone,
-            Err(ERROR_ACCESS_DENIED) => {
-                return match open_process(ppid, PROCESS_QUERY_LIMITED_INFORMATION) {
-                    Ok(h) => classify_denied_parent_start(
-                        crate::win_job::process_creation_time(h.as_handle()).ok(),
-                        cur_start,
-                    ),
-                    Err(ERROR_INVALID_PARAMETER) => Gone,
-                    Err(_) => AccessDenied,
-                };
-            }
+            Err(ERROR_ACCESS_DENIED) => return AccessDenied,
             Err(_) => return Incomplete,
         };
         classify_parent_info(info, cur_start)
@@ -900,9 +881,9 @@ pub enum ParentChainStop {
     Root,
     /// Encountered an unreadable live parent (`ERROR_ACCESS_DENIED`).
     AccessDenied,
-    /// Reached a verified ancestor whose parent is absent, exited, or reused.
+    /// Reached a verified ancestor whose parent is absent or exited.
     ParentGone,
-    /// Stopped early due to identity mismatch, zero start time, cycle, error, or depth cap.
+    /// Stopped early due to identity mismatch, zero or reversed start time, cycle, error, or depth cap.
     Incomplete,
 }
 
@@ -1285,7 +1266,7 @@ mod tests {
         assert_eq!(live_process_start_time(pid), None);
         assert!(walk_parent_chain_from_handle(pid, child.as_handle(), 8).is_none());
         let (rev, gone) = (imp::step_parent(pid, cst - 1), imp::step_parent(pid, cst));
-        assert!(matches!((rev, gone), (Gone, Gone)));
+        assert!(matches!((rev, gone), (Incomplete, Gone)));
 
         // Closing the child handle via `wait` + `drop` finishes cleanup; the
         // process remains reported non-existent and never live.
@@ -1332,18 +1313,18 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn parent_creation_time_and_denied_start_classification() {
-        use StepResult::{AccessDenied as D, Gone as G, Incomplete as I, Live as L};
+    fn reversed_parent_creation_time_is_incomplete() {
+        use ParentChainStop as S;
+        use StepResult::{Gone as G, Incomplete as I, Live as L};
         let cls = |info| imp::classify_parent_info(info, 500);
         assert!(matches!((cls(None), cls(Some((0, 4, false)))), (I, I)));
         let (r1, r2) = (cls(Some((600, 4, false))), cls(Some((600, 4, true))));
         let (r3, r4) = (cls(Some((400, 4, false))), cls(Some((400, 4, true))));
-        assert!(matches!((r1, r2, r3, r4), (G, G, G, L(400, 4))));
-        let dn = |st| imp::classify_denied_parent_start(st, 500);
-        assert!(matches!(
-            (dn(Some(600)), dn(Some(400)), dn(Some(0)), dn(None)),
-            (G, D, D, D)
-        ));
+        assert!(matches!((r1, r2, r3, r4), (I, I, G, L(400, 4))));
+        let walked = walk_with_stepper(10, 500, 20, 4, None, |_, cs| {
+            imp::classify_parent_info(Some((600, 4, true)), cs)
+        });
+        assert_eq!(walked.stop, S::Incomplete);
     }
 
     #[cfg(windows)]

@@ -299,6 +299,7 @@ pub(super) struct CapturedPeer {
     pub(super) pid: u32,
     pub(super) handle: OwnedHandle,
     pub(super) created: u64,
+    pub(super) created_after_accept: bool,
 }
 
 /// Reason a Windows named-pipe peer failed identity verification.
@@ -310,7 +311,6 @@ pub(super) enum PeerReject {
     SidMismatch,
     AuthIdMismatch,
     NotAlive,
-    CreatedAfterAccept { pid: u32 },
     Io { pid: Option<u32>, error: io::Error },
 }
 
@@ -351,14 +351,15 @@ pub(super) fn handle_is_alive(handle: BorrowedHandle<'_>) -> bool {
     unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) == WAIT_TIMEOUT }
 }
 
-pub(super) fn check_created_not_after_accept(
-    pid: u32,
-    created: u64,
-    accepted_at: u64,
-) -> Result<(), PeerReject> {
-    (created <= accepted_at)
-        .then_some(())
-        .ok_or(PeerReject::CreatedAfterAccept { pid })
+pub(super) const fn peer_created_after_accept(created: u64, accepted_at: u64) -> bool {
+    created > accepted_at
+}
+
+pub(super) fn effective_job_for_peer(
+    in_job: Option<bool>,
+    created_after_accept: bool,
+) -> Option<bool> {
+    (!created_after_accept).then_some(in_job).flatten()
 }
 
 // Peer liveness and identity use the pinned kernel handle and token state.
@@ -401,11 +402,12 @@ pub(super) fn capture_peer_process(
             error: io::Error::other("zero process creation time"),
         });
     }
-    check_created_not_after_accept(pid, created, accepted_at)?;
+    let created_after_accept = peer_created_after_accept(created, accepted_at);
     Ok(CapturedPeer {
         pid,
         handle,
         created,
+        created_after_accept,
     })
 }
 
@@ -851,8 +853,19 @@ mod tests {
         let srv = tokio::spawn(async move {
             let ((mut s, _), mut buf) = (listener.accept().await.unwrap(), [0u8; 4]);
             s.read_exact(&mut buf).await.unwrap();
+            let skew = capture_peer_process(&s, 1).unwrap();
+            assert!(skew.created_after_accept);
+            assert_eq!(
+                verify_captured_peer_binding(s.as_handle(), &skew, None).unwrap(),
+                None
+            );
+            assert!(
+                !capture_peer_process(&s, u64::MAX)
+                    .unwrap()
+                    .created_after_accept
+            );
             s.write_all(b"pong").await.unwrap();
-            (pipe_client_pid(&s).unwrap(), buf)
+            (pipe_client_pid(&s).unwrap(), buf, skew)
         });
         let mut cli = ClientOptions::new().open(&pipe).unwrap();
         let z_err = verify_pipe_server_same_user(cli.as_handle(), Some(0)).unwrap_err();
@@ -860,16 +873,38 @@ mod tests {
         cli.write_all(b"ping").await.unwrap();
         let mut resp = [0u8; 4];
         cli.read_exact(&mut resp).await.unwrap();
-        let (pid, got) = srv.await.unwrap();
+        let (pid, got, skew) = srv.await.unwrap();
         assert_eq!((pid, &got, &resp), (std::process::id(), b"ping", b"pong"));
         let ph =
             fleet_core::win_ipc_acl::verify_process_same_user_access(pid, 0x0010_1000).unwrap();
         assert_eq!(process_in_job(ph.as_handle(), None).unwrap(), None);
-        assert!(check_created_not_after_accept(7, 100, 100).is_ok());
-        assert!(matches!(
-            check_created_not_after_accept(7, 101, 100),
-            Err(PeerReject::CreatedAfterAccept { pid: 7 })
-        ));
+        assert_eq!(
+            (
+                effective_job_for_peer(Some(false), skew.created_after_accept),
+                effective_job_for_peer(Some(true), true),
+                effective_job_for_peer(Some(false), false),
+            ),
+            (None, None, Some(false))
+        );
+        let other = pid.wrapping_add(4);
+        let sessions = super::super::peer::Sessions {
+            daemon: super::super::peer::DaemonSession::Leads(other),
+            shared_before: Vec::new(),
+            shared_unknown: false,
+            me_start: 1,
+            shared_console_members: Vec::new(),
+            shared_console_unknown: false,
+            shared_before_started: Vec::new(),
+        };
+        let cls = super::super::peer::classify_windows_blocking(
+            Some(skew.pid),
+            Some(skew.handle.as_handle()),
+            other,
+            effective_job_for_peer(Some(false), skew.created_after_accept),
+            &sessions,
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        assert_eq!(cls, super::super::peer::PeerClass::Uncertain);
     }
 
     const HELPER_ENV: &str = "FLEET_WIN_PIPE_TEST_HELPER";

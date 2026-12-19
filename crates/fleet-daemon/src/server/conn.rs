@@ -101,9 +101,6 @@ fn windows_peer_reject_message(reject: &super::win_pipe::PeerReject) -> &'static
         R::SidMismatch => "rejecting connection: peer belongs to another user (SID mismatch)",
         R::AuthIdMismatch => "rejecting connection: peer token logon session mismatch",
         R::NotAlive => "rejecting connection: peer process exited before verification",
-        R::CreatedAfterAccept { .. } => {
-            "rejecting connection: peer process created after pipe accept"
-        }
         R::Io { .. } => "rejecting connection: peer verification failed",
     }
 }
@@ -169,7 +166,6 @@ fn log_windows_peer_reject(peer_pid: Option<u32>, reject: &super::win_pipe::Peer
         R::SidMismatch | R::AuthIdMismatch | R::NotAlive => {
             tracing::warn!(?peer_pid, "{message}");
         }
-        R::CreatedAfterAccept { pid } => tracing::warn!(peer_pid = Some(*pid), "{message}"),
         R::Io { pid, error } => {
             tracing::warn!(peer_pid = pid.or(peer_pid), %error, "{message}");
         }
@@ -275,7 +271,7 @@ async fn serve_inner(
                     Some(captured.pid),
                     Some(captured.handle.as_handle()),
                     me,
-                    in_job,
+                    super::win_pipe::effective_job_for_peer(in_job, captured.created_after_accept),
                     &sess,
                     &cancel,
                 ))
@@ -2069,9 +2065,8 @@ mod windows_conn_tests {
             error: std::io::Error::from_raw_os_error(5),
         });
         let sid_msg = windows_peer_reject_message(&PeerReject::SidMismatch);
-        let after_msg = windows_peer_reject_message(&PeerReject::CreatedAfterAccept { pid: 7 });
         assert!(access_msg.contains("different user or elevation level"));
-        assert!(sid_msg.contains("another user") && after_msg.contains("after pipe accept"));
+        assert!(sid_msg.contains("another user"));
         assert_ne!(access_msg, sid_msg);
     }
 

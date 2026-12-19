@@ -3075,20 +3075,23 @@ that harness is gone or at its usage limit and costs no model call.
     with its device and kind.
   - *Process tree (authority).* From the peer pid (`LOCAL_PEERPID` /
     `SO_PEERCRED` on Unix; on Windows, `GetNamedPipeClientProcessId` with a
-    pinned peer handle captured at accept, bounded by
-    `GetSystemTimePreciseAsFileTime` (`created <= accepted_at`, leaving only
-    pre-accept PID reuse), and verified alive after a 0-byte
-    `stream.readable()` binds `ImpersonateNamedPipeClient` to the first write
-    packet before buffered reads run (`TokenUser` SID and `TokenStatistics`
-    `AuthenticationId`). `agents_job` Job Object membership establishes
+    pinned peer handle captured at accept, compared with
+    `GetSystemTimePreciseAsFileTime` (`created > accepted_at` leaves
+    non-daemon classification `Uncertain` without rejecting live clients),
+    and verified alive after `stream.readable()` observes readability once
+    Mio has submitted the initial kernel overlapped read and before Fleet
+    consumes the buffered bytes (`ImpersonateNamedPipeClient` checks
+    `TokenUser` SID and `TokenStatistics` `AuthenticationId`; tests cover a
+    full `PIPE_IN_BUF_SIZE` first write under dynamic SQOS before a second
+    write). `agents_job` Job Object membership establishes
     `Agent`, and a missing `agents_job` fails non-daemon callers closed to
     `Uncertain`. Only the peer handle is pinned while ancestors are checked by
     PID and creation time via `NtQueryInformationProcess`: a walk to a kernel
-    root, or `ParentGone` from an absent, exited, or reused parent only when
+    root, or `ParentGone` from an absent or exited parent only when
     the daemon is detached (`Leads`) with no current or prior shared console
     (`shared-session` empty), establishes `Outside`, while `ParentGone` under
     a shared console, `ERROR_ACCESS_DENIED` ancestors (no snapshot fallback),
-    zero-time or cyclic walks (`Incomplete`), non-job processes claiming the
+    zero-time, reversed-time, or cyclic walks (`Incomplete`), non-job processes claiming the
     daemon as parent, and indeterminate or agent-started daemon sessions fail
     closed to `Uncertain`; Windows clients verify the server's `TokenUser`
     SID, discovery PID, and `Welcome.daemon.pid`, matching Unix same-UID
