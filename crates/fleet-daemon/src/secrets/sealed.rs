@@ -977,12 +977,20 @@ fn new_header(kek: &LessSafeKey) -> Result<(String, hkdf::Prk), SecretError> {
     Ok((format!("{HEADER_PREFIX}{vault_id}:{wrapped}"), keys))
 }
 
+/// Validates a vault header's prefix, vault id, and wrapped-key length without a KEK.
+pub(super) fn parse_header_structure(text: &str) -> Option<(&str, &str)> {
+    let (vault_id, wrapped) = text.strip_prefix(HEADER_PREFIX)?.split_once(':')?;
+    if !is_vault_id(vault_id) {
+        return None;
+    }
+    let raw = BASE64URL_NOPAD.decode(wrapped.as_bytes()).ok()?;
+    (raw.len() == NONCE_LEN + KEY_LEN + AES_256_GCM.tag_len()).then_some((vault_id, wrapped))
+}
+
 /// The vault id a header names, and the record-key material from its data
 /// key, unwrapped with the KEK. The data key itself never leaves here.
 fn open_header<'a>(kek: &LessSafeKey, text: &'a str) -> Result<(&'a str, hkdf::Prk), SecretError> {
-    text.strip_prefix(HEADER_PREFIX)
-        .and_then(|rest| rest.split_once(':'))
-        .filter(|(vault_id, _)| is_vault_id(vault_id))
+    parse_header_structure(text)
         .and_then(|(vault_id, wrapped)| {
             let data_key = open(kek, vault_id.as_bytes(), wrapped)?;
             (data_key.len() == KEY_LEN).then(|| (vault_id, header_keys(vault_id, &data_key)))
