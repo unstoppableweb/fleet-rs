@@ -431,6 +431,7 @@ impl Supervisor {
         let buf = StderrBuf::new(
             spec.stderr_tail_bytes
                 .unwrap_or(self.inner.config.stderr_tail_bytes),
+            spec.private_stderr,
         );
         let (tx, rx) = watch::channel(None);
         let shared = Arc::new(ChildShared {
@@ -598,7 +599,7 @@ async fn run_child(
     deregister: Deregister,
     label: Arc<str>,
 ) {
-    let mut lines = LineLogger::new(label);
+    let mut lines = (!buf.private).then(|| LineLogger::new(label));
     let mut chunk = vec![0u8; READ_BUF];
     let mut exit: Option<ExitResult> = None;
     let mut drain_deadline: Option<tokio::time::Instant> = None;
@@ -624,7 +625,9 @@ async fn run_child(
                     Ok(0) | Err(_) => stderr = None,
                     Ok(n) => {
                         buf.push(&chunk[..n]);
-                        lines.feed(&chunk[..n]);
+                        if let Some(logger) = &mut lines {
+                            logger.feed(&chunk[..n]);
+                        }
                     }
                 }
             }
@@ -636,7 +639,9 @@ async fn run_child(
             }, if drain_deadline.is_some() => break,
         }
     }
-    lines.finish();
+    if let Some(mut logger) = lines {
+        logger.finish();
+    }
     // Deregister before publishing so that `wait()` returning implies the
     // supervisor no longer counts the child as live.
     drop(deregister);

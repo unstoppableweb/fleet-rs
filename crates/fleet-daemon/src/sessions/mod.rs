@@ -77,6 +77,12 @@ mod implement_restart_tests;
 mod index;
 pub(crate) use index::Generation as ActorLife;
 mod interrupted;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "actor admission is not wired yet")
+)]
+mod jobs;
 mod lifecycle;
 mod open;
 mod ops;

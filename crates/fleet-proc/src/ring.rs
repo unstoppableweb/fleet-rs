@@ -51,15 +51,15 @@ impl Ring {
         self.buf.len()
     }
 
-    /// Contents as text. If bytes were discarded, the (likely partial) first
-    /// line is trimmed so the tail starts on a line boundary where one exists.
-    pub(crate) fn to_tail_string(&self) -> String {
+    /// Optionally skip a partial first line after overflow.
+    pub(crate) fn to_tail_string(&self, trim_partial: bool) -> String {
         let (a, b) = self.buf.as_slices();
         let mut bytes = Vec::with_capacity(self.buf.len());
         bytes.extend_from_slice(a);
         bytes.extend_from_slice(b);
         let mut start = 0;
-        if self.dropped > 0
+        if trim_partial
+            && self.dropped > 0
             && let Some(nl) = bytes.iter().position(|&c| c == b'\n')
             && nl + 1 < bytes.len()
         {
@@ -79,7 +79,7 @@ mod tests {
         r.push(b"hello ");
         r.push(b"world, again\nlast line\n");
         assert!(r.len() <= 10);
-        assert_eq!(r.to_tail_string(), "last line\n");
+        assert_eq!(r.to_tail_string(true), "last line\n");
         assert!(r.dropped() > 0);
     }
 
@@ -95,7 +95,7 @@ mod tests {
     fn untruncated_is_verbatim() {
         let mut r = Ring::new(100);
         r.push(b"a\nb\n");
-        assert_eq!(r.to_tail_string(), "a\nb\n");
+        assert_eq!(r.to_tail_string(true), "a\nb\n");
     }
 
     #[test]
