@@ -576,6 +576,7 @@ impl Dropdown {
         let leading_ink = if usable { t.fg_tertiary } else { t.fg_disabled };
         div()
             .id(self.id.clone())
+            .debug_selector(|| self.id.to_string())
             .relative()
             .flex()
             .flex_row()
