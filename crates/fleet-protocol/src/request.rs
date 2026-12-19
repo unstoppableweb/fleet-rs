@@ -345,6 +345,29 @@ fn optional_valid_slug<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Slug>, 
     .transpose()
 }
 
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct CallSessionMcpTool {
+    pub server: McpServerName,
+    pub tool: String,
+    #[serde(deserialize_with = "mcp_arguments")]
+    pub arguments: serde_json::Map<String, serde_json::Value>,
+}
+
+fn mcp_arguments<'de, D: Deserializer<'de>>(
+    input: D,
+) -> Result<serde_json::Map<String, serde_json::Value>, D::Error> {
+    let serde_json::Value::Object(arguments) = serde_json::Value::deserialize(input)? else {
+        return Err(serde::de::Error::custom("expected a JSON object"));
+    };
+    Ok(arguments)
+}
+
+impl std::fmt::Debug for CallSessionMcpTool {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("CallSessionMcpTool(<redacted>)")
+    }
+}
+
 /// Every method a client can call.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
@@ -624,6 +647,7 @@ pub enum RequestBody {
     },
     /// Lists managed MCP servers permitted to the authenticated Claude session.
     ListSessionMcpServers,
+    CallSessionMcpTool(#[serde(deserialize_with = "crate::decode_mcp_payload")] CallSessionMcpTool),
     /// Answered with `Sessions`.
     ListSessions {
         /// Server-side filter.
@@ -1211,9 +1235,13 @@ pub enum RequestBody {
         id: SessionId,
     },
     /// Opens a new conversation from a repaired source, without history.
-    ForkFreshHistory { id: SessionId },
+    ForkFreshHistory {
+        id: SessionId,
+    },
     /// Previews a permanently blocked checkpoint on the local connection.
-    PreviewDispatchRepair { session: SessionId },
+    PreviewDispatchRepair {
+        session: SessionId,
+    },
     /// Consumes a preview with the exact ids typed by the local person.
     RepairDispatch {
         challenge: fleet_core::RequestId,
@@ -1308,7 +1336,9 @@ pub enum RequestBody {
         data: Vec<u8>,
     },
     /// Removes unsent uploads for one session. Person-only and manifest-gated.
-    DiscardStagedUploads { session: SessionId },
+    DiscardStagedUploads {
+        session: SessionId,
+    },
     /// Where Claude Code sessions read settings, memory (`CLAUDE.md`) and
     /// skills from (`--setting-sources`): the sources in force, where they
     /// come from, and what `config.toml` says. Read-only. Answered with
@@ -1942,6 +1972,7 @@ impl RequestBody {
         "list_session_mcp_servers",
         "get_remote_messaging",
         "set_remote_messaging",
+        "call_session_mcp_tool",
     ];
 
     /// Whether `method` names a request this build knows.
@@ -1977,6 +2008,7 @@ impl RequestBody {
             Self::DetachWorktree { .. } => "detach_worktree",
             Self::RunTool { .. } => "run_tool",
             Self::ListSessionMcpServers => "list_session_mcp_servers",
+            Self::CallSessionMcpTool(_) => "call_session_mcp_tool",
             Self::ListSessions { .. } => "list_sessions",
             Self::GetSession { .. } => "get_session",
             Self::GetSessionUsage { .. } => "get_session_usage",

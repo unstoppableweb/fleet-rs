@@ -242,6 +242,7 @@ pub fn authority(body: &RequestBody) -> Authority {
         | R::ListSessions { .. }
         | R::RunTool { .. }
         | R::ListSessionMcpServers
+        | R::CallSessionMcpTool(_)
         | R::GetSession { .. }
         | R::GetSessionUsage { .. }
         | R::GetTranscript { .. }

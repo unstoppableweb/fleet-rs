@@ -6,7 +6,7 @@ fn stops_override_cleanup_failure_which_overrides_success() {
     let shutdown = CancellationToken::new();
     let cancel = CancellationToken::new();
     let failure = |deadline| {
-        let stop = check_call(&shutdown, &cancel, deadline);
+        let stop = check_call(&shutdown, &shutdown, &cancel, Instant::now() >= deadline);
         let cleanup = Err(fleet_proc::ProcError::ShuttingDown);
         finish_call(stop, cleanup, Ok(json!({"content":[]}))).unwrap_err()
     };
@@ -49,6 +49,7 @@ def receive(method):
 init = receive('initialize')
 assert init['params']['clientInfo']['name'] and init['params']['capabilities'] == {}
 version = init['params']['protocolVersion']
+if case.startswith('2025-'): version = case
 if case == 'bad-init': version = marker
 info = dict(protocolVersion=version, capabilities={'tools':{}}, serverInfo=dict(name='local', version='1'))
 if case == 'missing': del info['serverInfo']
@@ -62,6 +63,8 @@ assert case == 'outgoing' or call['params'] == dict(name='read', arguments=dict(
 reply = dict(jsonrpc='2.0', id=call['id'], result=dict(content=[]))
 if case.startswith('{'): reply['result'] = json.loads(case)
 if case == 'method': print(json.dumps(dict(reply, method='ping')), flush=True)
+if case == 'non-string': print(json.dumps(dict(reply, method=1)), flush=True)
+if case == 'method-error': print(json.dumps(dict(jsonrpc='2.0', id=call['id'], method='ping', error={})), flush=True)
 if case == 'flag': reply['result']['isError'] = marker
 if case == 'object': reply['result']['structuredContent'] = marker
 if case == 'content': reply['result']['content'] = marker
@@ -103,6 +106,7 @@ time.sleep(30)
             deadline: Instant::now() + DEADLINE,
             cancel: cancel.clone(),
             shutdown: shutdown.clone(),
+            server_stop: CancellationToken::new(),
         };
         let excluded = ["PATH".into(), "MARKER".into()];
         let mut result = std::pin::pin!(call_stdio(&supervisor, dir.path(), &excluded, call));
@@ -159,13 +163,33 @@ time.sleep(30)
             {"type":"resource","resource":{"uri":"test:data","blob":"YQ=="}}
         ]});
         assert_eq!(run(&result.to_string(), None).await.unwrap(), result);
+        for version in ["2025-03-26", "2025-06-18", "2025-11-25"] {
+            assert_eq!(run(version, None).await.unwrap(), json!({"content":[]}));
+        }
     }
 
     #[tokio::test]
     async fn rejects_bad_replies_and_large_frames_without_disclosing_values() {
         for case in [
-            "missing", "tools", "name", "version", "method", "flag", "object", "content",
-            "bad-init", "wrong", "invalid", "garbage", "both", "error", "exit", "huge", "outgoing",
+            "missing",
+            "tools",
+            "name",
+            "version",
+            "method",
+            "non-string",
+            "method-error",
+            "flag",
+            "object",
+            "content",
+            "bad-init",
+            "wrong",
+            "invalid",
+            "garbage",
+            "both",
+            "error",
+            "exit",
+            "huge",
+            "outgoing",
         ] {
             let error = run(case, None).await.unwrap_err();
             assert_eq!(error.code, ErrorCode::Unavailable, "{case}");

@@ -55,13 +55,96 @@ fn run_mcp_compat() {
     assert_eq!(offline.status.code(), Some(1));
     assert_eq!(offline.stdout, b"");
     assert!(String::from_utf8_lossy(&offline.stderr).contains("unavailable"));
-    for args in [
-        vec!["run", "mcp", "docs"],
-        vec!["run", "mcp", "docs", "get"],
-    ] {
-        assert_eq!(fleet.output(&args).status.code(), Some(2));
+    assert_eq!(fleet.output(&["run", "mcp", "docs"]).status.code(), Some(2));
+    let args = ["run", "mcp", "docs", "get"];
+    assert_eq!(fleet.output(&args).status.code(), Some(1));
+    for input in ["[]", "null", "{fixture-detail"] {
+        let output = fleet.output(&["run", "mcp", "docs", "get", input]);
+        assert_eq!(output.status.code(), Some(1));
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("JSON object"));
+        assert!(!error.contains("fixture-detail"));
     }
+    let input = vec![b' '; fleet_harness::managed_mcp::MAX_MANAGED_MCP_LINE + 1];
+    let output = fleet.output_with_stdin(&["run", "mcp", "docs", "get", "-"], &input);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("exceeds the limit"));
     assert!(fleet.daemon_pid().is_none());
+}
+
+#[tokio::test]
+async fn run_mcp_call_io() {
+    use fleet_protocol::{ErrorCode, Manifest, ProtoError, RequestBody};
+    use serde_json::json;
+    use tokio::io::AsyncWriteExt as _;
+
+    let request = |arguments: Value| -> RequestBody {
+        serde_json::from_value(json!({"method":"call_session_mcp_tool","params":{
+            "server":"docs","tool":"get","arguments":arguments
+        }}))
+        .unwrap()
+    };
+    for (input, status) in [(None, 0), (Some("-"), 1), (Some(r#"{"count":2}"#), 0)] {
+        let mut args = vec!["run", "mcp", "docs", "get"];
+        args.extend(input);
+        let mut data = json!({"content":[{"type":"text","text":"done"}]});
+        if status == 1 {
+            data["isError"] = json!(true);
+            data["structuredContent"] = json!({"count":0});
+        }
+        let arguments = if input.is_some() {
+            json!({"count":2})
+        } else {
+            json!({})
+        };
+        let reply = json!({"ok":{"type":"session_mcp_tool_result","data":data}});
+        let output = run_with_contract_daemon(
+            &args,
+            Manifest::current(),
+            [(request(arguments), reply)],
+            async |mut command| {
+                if input != Some("-") {
+                    return command.output().await.unwrap();
+                }
+                let mut child = command
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(br#"{"count":2}"#)
+                    .await
+                    .unwrap();
+                child.wait_with_output().await.unwrap()
+            },
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(status));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            data
+        );
+        assert_eq!(output.stderr, b"");
+    }
+    for (code, expected) in [
+        (ErrorCode::Timeout, "timed out"),
+        (ErrorCode::Unavailable, "unavailable"),
+    ] {
+        let reply = json!({"err":ProtoError::new(code, "fixture-detail")});
+        let output = run_scripted_cli(
+            &["run", "mcp", "docs", "get", "--json"],
+            [(request(json!({})), reply)],
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stdout, b"");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(expected));
+        assert!(!error.contains("fixture-detail"));
+    }
 }
 
 #[test]
@@ -125,6 +208,7 @@ async fn run_mcp_io() {
         for (code, expected) in [
             (ErrorCode::Unauthorized, "refused"),
             (ErrorCode::Timeout, "unavailable"),
+            (ErrorCode::Unavailable, "unavailable"),
         ] {
             let reply = json!({"err":ProtoError::new(code, "fixture-detail")});
             let output =

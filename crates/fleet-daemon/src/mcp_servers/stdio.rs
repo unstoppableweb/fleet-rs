@@ -27,10 +27,6 @@ mod tests;
 const LIMIT: usize = 16;
 const DEADLINE: Duration = Duration::from_secs(60);
 
-#[cfg_attr(
-    not(all(test, unix)),
-    expect(dead_code, reason = "pending daemon caller integration")
-)]
 pub(crate) struct StdioCall {
     pub(crate) transport: McpTransport,
     pub(crate) tool: String,
@@ -38,6 +34,7 @@ pub(crate) struct StdioCall {
     pub(crate) deadline: Instant,
     pub(crate) cancel: CancellationToken,
     pub(crate) shutdown: CancellationToken,
+    pub(crate) server_stop: CancellationToken,
 }
 
 /// Fleet applies exclusions before it assigns resolved values only to the supervised
@@ -48,10 +45,6 @@ pub(crate) struct StdioCall {
 ///
 /// The caller deadline (at most 60 seconds) bounds the exchange. The shutdown ladder
 /// can add about seven seconds. `Timeout` does not mean the tool did not run.
-#[cfg_attr(
-    not(all(test, unix)),
-    expect(dead_code, reason = "pending daemon caller integration")
-)]
 pub(crate) async fn call_stdio(
     supervisor: &Supervisor,
     cwd: &Path,
@@ -59,7 +52,14 @@ pub(crate) async fn call_stdio(
     call: StdioCall,
 ) -> ServiceResult<Value> {
     let deadline = call.deadline.min(Instant::now() + DEADLINE);
-    let check = || check_call(&call.shutdown, &call.cancel, deadline);
+    let check = || {
+        check_call(
+            &call.shutdown,
+            &call.server_stop,
+            &call.cancel,
+            Instant::now() >= deadline,
+        )
+    };
     check()?;
     let spec = launch(call.transport, cwd, excluded)
         .filter(|spec| Path::new(spec.program()).is_absolute())
@@ -68,6 +68,7 @@ pub(crate) async fn call_stdio(
     let result = tokio::select! {
         biased;
         () = call.shutdown.cancelled() => Err(call_failed()),
+        () = call.server_stop.cancelled() => Err(call_failed()),
         () = call.cancel.cancelled() => Err(call_failed()),
         () = sleep_until(deadline) => Err(call_failed()),
         result = async {
@@ -84,16 +85,18 @@ pub(crate) async fn call_stdio(
     finish_call(check(), reaped, result)
 }
 
-fn check_call(
+pub(crate) fn check_call(
     shutdown: &CancellationToken,
+    server_stop: &CancellationToken,
     cancel: &CancellationToken,
-    deadline: Instant,
+    expired: bool,
 ) -> ServiceResult<()> {
-    if shutdown.is_cancelled() {
+    let cancelled = cancel.is_cancelled();
+    if server_stop.is_cancelled() || shutdown.is_cancelled() {
         Err(ServiceError::unavailable("daemon is shutting down"))
-    } else if cancel.is_cancelled() {
+    } else if cancelled {
         Err(ServiceError::unavailable("managed MCP call cancelled"))
-    } else if Instant::now() >= deadline {
+    } else if expired {
         Err(ServiceError::new(
             fleet_protocol::ErrorCode::Timeout,
             "managed MCP call deadline exceeded",
@@ -147,8 +150,15 @@ async fn exchange(
         }}),
     )
     .await?;
-    if init["protocolVersion"] != VERSION
-        || !init["capabilities"]["tools"].is_object()
+    if !matches!(
+        init["protocolVersion"].as_str(),
+        Some(VERSION | "2025-06-18" | "2025-03-26")
+    ) {
+        return Err(ServiceError::unavailable(
+            "unsupported managed MCP protocol version",
+        ));
+    }
+    if !init["capabilities"]["tools"].is_object()
         || !init["serverInfo"]["name"].is_string()
         || !init["serverInfo"]["version"].is_string()
     {

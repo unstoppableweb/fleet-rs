@@ -1145,7 +1145,9 @@ impl Server {
         // Connections send Goodbye{Shutdown} and close.
         shared.stop.cancel();
         shared.conns.close();
-        if !shared.kernel.is_shutting_down() {
+        if shared.kernel.is_shutting_down() {
+            shared.kernel.deps.mcp_servers.calls.drain().await;
+        } else {
             shared.kernel.shutdown().await;
         }
         let grace = shared.opts.shutdown_grace;

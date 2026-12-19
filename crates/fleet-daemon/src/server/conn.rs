@@ -571,7 +571,10 @@ impl Conn {
             authority,
             &self.shared.kernel.deps.config.agent_grants,
         ) {
-            if matches!(body, RequestBody::ListSessionMcpServers) {
+            if matches!(
+                body,
+                RequestBody::ListSessionMcpServers | RequestBody::CallSessionMcpTool(_)
+            ) {
                 return self.send_reply(id, Err(refused.into())).await;
             }
             return self.reply(id, Err(refused.into())).await;
@@ -1139,7 +1142,9 @@ async fn run_request(
     let reply = Response { id, result };
     let message = if matches!(
         &reply.result,
-        Ok(ResponseBody::ToolResult { .. } | ResponseBody::SessionMcpServers(_))
+        Ok(ResponseBody::ToolResult { .. }
+            | ResponseBody::SessionMcpServers(_)
+            | ResponseBody::SessionMcpToolResult(_))
     ) {
         Outbound::RunTool(Box::new(RunToolReply {
             list,
@@ -1445,6 +1450,30 @@ mod run_mcp {
 
     struct LocalDriver(HarnessKind, FakeDriver);
 
+    const CALL_SERVER: &str = r"
+import json, os, time
+assert os.environ['FIXTURE_SLOT'] == 'configured'
+assert 'PATH' not in os.environ
+def reply(result):
+    print(json.dumps(dict(jsonrpc='2.0', id=request['id'], result=result)), flush=True)
+request = json.loads(input())
+reply(dict(protocolVersion='2025-11-25', capabilities={'tools':{}}, serverInfo=dict(name='docs', version='1')))
+assert json.loads(input())['method'] == 'notifications/initialized'
+request = json.loads(input())
+assert request['method'] == 'tools/call' and request['params']['name'] == 'search'
+if request['params']['arguments']['wait']:
+    open('ready', 'w').close()
+    time.sleep(30)
+reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignored'))
+";
+
+    fn call(server: &str, tool: &str, wait: bool) -> RequestBody {
+        serde_json::from_value(json!({"method":"call_session_mcp_tool","params":{
+            "server":server,"tool":tool,"arguments":{"wait":wait}
+        }}))
+        .unwrap()
+    }
+
     #[async_trait::async_trait]
     impl HarnessDriver for LocalDriver {
         fn kind(&self) -> HarnessKind {
@@ -1470,11 +1499,27 @@ mod run_mcp {
         ctx: RequestCtx,
         id: SessionId,
         root: ProcessIdentity,
-        _dir: crate::test_tempdir::TempDir,
+        dir: crate::test_tempdir::TempDir,
     }
 
     impl Fixture {
         async fn open(kind: HarnessKind, mode: PermissionMode, grant: bool) -> Self {
+            Self::open_with(kind, mode, grant, false).await
+        }
+
+        async fn for_calls() -> Self {
+            Self::open_with(HarnessKind::Claude, PermissionMode::FullAccess, true, true).await
+        }
+
+        async fn open_with(
+            kind: HarnessKind,
+            mode: PermissionMode,
+            grant: bool,
+            callable: bool,
+        ) -> Self {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+
             let dir = crate::test_tempdir::tempdir().unwrap();
             let mut config = DaemonConfig::default();
             config.agent_grants.mcp_sign_in = true;
@@ -1511,7 +1556,28 @@ mod run_mcp {
                 let transport = if name == "http" {
                     McpServerTransport::Http {
                         url: "https://example.invalid/".into(),
-                        headers: vec![],
+                        headers: vec![(
+                            "X-Fixture".into(),
+                            SecretSlot::Ref(SecretRef("env:PATH".into())),
+                        )],
+                    }
+                } else if callable && name == "docs" {
+                    let path = dir.path().join("value");
+                    std::fs::OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o600)
+                        .open(&path)
+                        .unwrap()
+                        .write_all(b"configured")
+                        .unwrap();
+                    McpServerTransport::Stdio {
+                        command: dir.path().join("python3").display().to_string(),
+                        args: vec!["-c".into(), CALL_SERVER.into()],
+                        env: vec![(
+                            "FIXTURE_SLOT".into(),
+                            SecretSlot::Ref(SecretRef(format!("file:{}", path.display()).into())),
+                        )],
                     }
                 } else {
                     McpServerTransport::Stdio {
@@ -1600,7 +1666,7 @@ mod run_mcp {
                 ctx,
                 id,
                 root,
-                _dir: dir,
+                dir,
             }
         }
 
@@ -1717,12 +1783,151 @@ mod run_mcp {
                 assert!(matches!(ctx.caller, Caller::Unverified { .. }));
                 assert!(ctx.list_peer.is_none());
                 assert_eq!(rig.list(ctx).await.err().map(|error| error.code), denied);
+                assert_eq!(
+                    rig.kernel
+                        .handle(ctx, call("docs", "search", false))
+                        .await
+                        .err()
+                        .map(|error| error.code),
+                    denied
+                );
                 assert_eq!(Some(rig.kernel.deps.mcp_servers.read_counts()), reads);
                 let kernel = &rig.kernel;
                 let body = RequestBody::ParkSession { id: rig.id };
                 let park = kernel.handle_with_create_id(ctx, body, None, Some(&ctx.caller), None);
                 let error = Box::pin(park).await.unwrap_err();
                 assert!(error.message.contains("caller floor plan"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn call_policy_and_delivery() {
+        let rig = Fixture::for_calls().await;
+        let kernel = &rig.kernel;
+        let ctx = &rig.ctx;
+        let before = kernel.deps.supervisor.spawned_total();
+        let denied = |server, tool| kernel.handle(ctx, call(server, tool, false));
+        for server in ["hidden", "relative", "import", "other", "old", "absent"] {
+            assert_eq!(
+                denied(server, "search").await.unwrap_err().code,
+                ErrorCode::Unauthorized
+            );
+        }
+        assert_eq!(
+            denied("docs", "write").await.unwrap_err().code,
+            ErrorCode::Unauthorized
+        );
+        assert_eq!(
+            denied("http", "search").await.unwrap_err().code,
+            ErrorCode::Unsupported
+        );
+        for server in ["unset", "docs"] {
+            let error = denied(server, "search").await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unavailable);
+            assert!(!error.message.contains("python3"));
+        }
+        std::os::unix::fs::symlink("/usr/bin/python3", rig.dir.path().join("python3")).unwrap();
+        let duplicate = kernel.deps.credentials.bind_process(
+            rig.root.pid,
+            rig.root.start_time,
+            rig.id,
+            PermissionMode::FullAccess,
+        );
+        assert_eq!(
+            denied("docs", "search").await.unwrap_err().code,
+            ErrorCode::Unauthorized
+        );
+        drop(duplicate);
+        let mut unverified = ctx.clone();
+        unverified.list_peer = None;
+        let request = call("docs", "search", false);
+        assert_eq!(
+            kernel
+                .handle(&unverified, request.clone())
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Unauthorized
+        );
+        assert_eq!(kernel.deps.supervisor.spawned_total(), before);
+        let invoke = |change| {
+            queued_reply(
+                Arc::clone(kernel),
+                ctx.clone(),
+                request.clone(),
+                false,
+                false,
+                change,
+            )
+        };
+        let response = Box::pin(invoke(None)).await.unwrap().result.unwrap();
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            json!({"type":"session_mcp_tool_result",
+            "data":{"content":[{"type":"text","text":"done"}],"isError":false}})
+        );
+        let reply = Box::pin(invoke(Some(rig.select(&[])))).await.unwrap();
+        assert_eq!(reply.result.unwrap_err().code, ErrorCode::Unauthorized);
+        assert_eq!(
+            denied("docs", "search").await.unwrap_err().code,
+            ErrorCode::Unauthorized
+        );
+        assert_eq!(kernel.deps.supervisor.spawned_total(), before + 2);
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn call_limits_and_cleanup() {
+        for stop in ["cancel", "server", "kernel", "deadline"] {
+            let rig = Fixture::for_calls().await;
+            let kernel = &rig.kernel;
+            let ctx = &rig.ctx;
+            std::os::unix::fs::symlink("/usr/bin/python3", rig.dir.path().join("python3")).unwrap();
+            let ready = rig.dir.path().join("ready");
+            let supervisor = &kernel.deps.supervisor;
+            let before = supervisor.live_count();
+            let body = call("docs", "search", true);
+            let server_stop = CancellationToken::new();
+            let mut guard = kernel.mcp_list_guard(ctx, &body, &server_stop);
+            let work = kernel.handle_with_create_id(ctx, body.clone(), None, None, guard.as_mut());
+            let trigger = async {
+                while !ready.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert!(kernel.deps.plugins.selection_lock().try_lock().is_ok());
+                let error = kernel.handle(ctx, body).await.unwrap_err();
+                assert_eq!(error.code, ErrorCode::ResourceExhausted);
+                assert_eq!(supervisor.live_count(), before + 1);
+                match stop {
+                    "server" => server_stop.cancel(),
+                    "kernel" => kernel.shutdown().await,
+                    "deadline" => {
+                        tokio::time::pause();
+                        tokio::time::advance(Duration::from_secs(60)).await;
+                        tokio::time::resume();
+                    }
+                    _ => ctx.cancel.cancel(),
+                }
+                if stop == "kernel" {
+                    assert_eq!(supervisor.live_count(), 0);
+                }
+            };
+            let (result, ()) = tokio::time::timeout(
+                Duration::from_secs(75),
+                futures::future::join(Box::pin(work), Box::pin(trigger)),
+            )
+            .await
+            .unwrap();
+            let message = match stop {
+                "cancel" => "managed MCP call cancelled",
+                "deadline" => "managed MCP call deadline exceeded",
+                _ => "daemon is shutting down",
+            };
+            assert_eq!(result.unwrap_err().message, message);
+            assert_eq!(supervisor.live_count(), before);
+            if stop != "kernel" {
+                kernel.shutdown().await;
             }
         }
     }
@@ -1976,6 +2181,15 @@ mod run_mcp {
             let denied = Fixture::open(kind, mode, true).await;
             assert_eq!(
                 denied.list(&denied.ctx).await.unwrap_err().code,
+                ErrorCode::Unauthorized
+            );
+            assert_eq!(
+                denied
+                    .kernel
+                    .handle(&denied.ctx, call("docs", "search", false))
+                    .await
+                    .unwrap_err()
+                    .code,
                 ErrorCode::Unauthorized
             );
             denied.kernel.shutdown().await;

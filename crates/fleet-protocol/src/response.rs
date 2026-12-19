@@ -56,6 +56,22 @@ pub struct SessionMcpServers {
     pub servers: Vec<SessionMcpServer>,
 }
 
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionMcpToolResult {
+    pub content: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_content: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+impl std::fmt::Debug for SessionMcpToolResult {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SessionMcpToolResult(<redacted>)")
+    }
+}
+
 /// A thread-level compaction does not have a Fleet turn identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactThreadResult {
@@ -879,6 +895,9 @@ pub enum ResponseBody {
     ToolResult { text: String, is_error: bool },
     /// Answer to `list_session_mcp_servers`.
     SessionMcpServers(SessionMcpServers),
+    SessionMcpToolResult(
+        #[serde(deserialize_with = "crate::decode_mcp_payload")] SessionMcpToolResult,
+    ),
     /// Answer to `list_harnesses`.
     Harnesses(Vec<HarnessInfo>),
     /// Answer to `list_endpoints`.

@@ -92,6 +92,12 @@ pub mod response;
 pub mod routing;
 pub mod version;
 
+fn decode_mcp_payload<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
+    input: D,
+) -> Result<T, D::Error> {
+    T::deserialize(input).map_err(|_| serde::de::Error::custom("invalid managed MCP payload"))
+}
+
 pub use auth::{Nonce, Proof, auth_proof, verify_proof};
 pub use codec::{
     ClientCodec, CodecError, DecodeFailure, MessageCodec, Salvage, ServerCodec, encode_message_into,
@@ -111,9 +117,9 @@ pub use handshake::{
 pub use message::{ClientMessage, CreateSubscriptionReady, GoodbyeReason, ServerMessage};
 pub use page::{DEFAULT_PAGE, MAX_PAGE, Page, PageRequest, transcript_before};
 pub use request::{
-    CreateSession, HandoffChange, LimitChange, MAX_ATTACH_PATHS, MAX_BLOB_CHUNK,
-    MAX_IDEMPOTENCY_KEY_LEN, MAX_OPEN_TAIL, MAX_REORDER_TABS, MAX_TRACE_ID_LEN, Request,
-    RequestBody, RequestMeta, SessionFilter, SessionStateKind, StopScope, TurnInput,
+    CallSessionMcpTool, CreateSession, HandoffChange, LimitChange, MAX_ATTACH_PATHS,
+    MAX_BLOB_CHUNK, MAX_IDEMPOTENCY_KEY_LEN, MAX_OPEN_TAIL, MAX_REORDER_TABS, MAX_TRACE_ID_LEN,
+    Request, RequestBody, RequestMeta, SessionFilter, SessionStateKind, StopScope, TurnInput,
 };
 pub use response::{
     AttachOutcome, AttachResult, BlobChunk, CallerKind, CallerView, ClaudeSettingSources,
@@ -121,9 +127,9 @@ pub use response::{
     EarlierChild, GithubAuth, GithubStatus, HarnessAgentInfo, HarnessInfo, InterruptedOutcome,
     LeftoverReason, LimitInfo, LimitOrigin, LimitsInfo, McpHttpInfo, McpReadiness, OnRestartInfo,
     ProjectAdded, RateLimit, Response, ResponseBody, ResumeOutcome, ResumeRefusal, SessionDetail,
-    SessionMcpServer, SessionMcpServers, SessionOpened, SessionUsage, SettingSourcesOrigin,
-    SharedSessionsView, StagedAttachment, TurnUsage, UsageResumeInfo, WorktreeBase, WorktreeEntry,
-    WorktreeGroupEntry, leftover_recovery,
+    SessionMcpServer, SessionMcpServers, SessionMcpToolResult, SessionOpened, SessionUsage,
+    SettingSourcesOrigin, SharedSessionsView, StagedAttachment, TurnUsage, UsageResumeInfo,
+    WorktreeBase, WorktreeEntry, WorktreeGroupEntry, leftover_recovery,
 };
 pub use routing::{
     AccountProxy, AccountProxyResult, EndpointInfo, EndpointSource, EndpointTest, McpSecretSlotId,

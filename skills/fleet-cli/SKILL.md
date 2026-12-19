@@ -261,8 +261,26 @@ Success returns exit `0` and JSON on stdout, with or without `--json`:
 `{"servers":[{"name":"docs","readiness":"configured"}]}`.
 `needs_value` means an unset slot. `configured` does not guarantee that the server runs.
 Fleet starts no server and calls no tool. Native MCP delivery stays the same.
-`refused` means the caller lacks permission. `unavailable` includes an absent or older daemon and a timeout.
-Both errors use stderr and exit `1`. Extra arguments return exit `2`.
+`refused` means the caller lacks permission. `unavailable` includes an absent or older daemon, a busy caller check and a timeout.
+Both errors use stderr and exit `1`.
+
+## Call a permitted managed MCP tool
+
+Use `fleet run mcp <server> <tool> [arguments]` in the same session.
+The exact tool must match the operator rule for the selected stdio server and revision.
+A listed server does not grant access to every tool. Fleet refuses HTTP servers.
+Omit `arguments` for `{}` or supply one JSON object. Use `-` for stdin, especially for sensitive input.
+The input and the complete MCP message must each fit in 1 MiB.
+
+For example, `fleet run mcp docs search '{"query":"install"}'` starts one server for one call.
+Fleet permits one active call per session and 16 per daemon. It rejects excess calls.
+The CLI prints JSON on stdout, with or without `--json`: `content`, optional `structuredContent` and optional `isError`.
+Treat the result as sensitive. Do not copy it to logs or public messages.
+Success returns exit `0`. `isError: true` returns exit `1` with the JSON result.
+Daemon and input errors use stderr and exit `1`. Missing the tool after a server name returns exit `2`.
+The call has 60 seconds. Cleanup can add about seven seconds.
+Fleet can report `unavailable` if the caller check stays busy, even after the tool runs.
+After a timeout or `unavailable`, check the outcome before you retry.
 
 ## Tracked worktree base
 
