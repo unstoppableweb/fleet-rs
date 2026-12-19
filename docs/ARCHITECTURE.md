@@ -3018,10 +3018,13 @@ that harness is gone or at its usage limit and costs no model call.
   {min,max}, build, socket, mcp_http?}`; auth token in `$FLEET_HOME/run/token`
   (0600 on Unix; owner-only protected DACL on Windows for the run dir and
   private files, plus file-based startup/instance locks). On Windows, async
-  client discovery and token reads retry `ERROR_SHARING_VIOLATION` (OS error
-  32) on a dedicated cancellable worker thread (`CancelSynchronousIo`) with
-  `timeout_at` and `sleep_until` within the absolute connection deadline, and
-  `fleet` `Ctx::running_client` retries OS error 32
+  client discovery and token reads verify an owner-only private handle and
+  enforce a 64 KiB cap before reading, retry `ERROR_SHARING_VIOLATION` (OS
+  error 32) on a dedicated cancellable worker thread (`CancelSynchronousIo`)
+  with `timeout_at` and `sleep_until` within the absolute connection deadline
+  (leaving only a brief pre-syscall open span before `CancelSynchronousIo`
+  can interrupt, while the caller returns immediately on timeout with the
+  worker detached), and `fleet` `Ctx::running_client` retries OS error 32
   alongside `ConnectionAborted` within its 3-second budget.
 - Handshake: client `Hello{protocol range, codec, client_kind}` → server
   `Challenge{nonce}` → client `Auth{proof: hmac_sha256(token, nonce),
