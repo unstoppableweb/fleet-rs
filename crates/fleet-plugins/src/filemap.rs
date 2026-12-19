@@ -40,25 +40,67 @@ impl Default for FileMapLimits {
     }
 }
 
-fn fold_case(s: &str) -> String {
-    s.to_uppercase()
+fn fold_windows_case(s: &str) -> String {
+    s.chars()
+        .map(|ch| {
+            let mut up = ch.to_uppercase();
+            up.next().filter(|_| up.next().is_none()).unwrap_or(ch)
+        })
+        .collect()
 }
 
-fn check_map_structure(files: &FileMap, max_depth: Option<usize>) -> Result<usize, FileMapError> {
-    let mut seen: std::collections::BTreeMap<String, (&RelPath, &str, bool)> =
-        std::collections::BTreeMap::new();
+fn check_map_structure_for(
+    files: &FileMap,
+    limits: &FileMapLimits,
+    windows: bool,
+) -> Result<(), FileMapError> {
+    if !windows {
+        let (mut seen, mut dirs) = (BTreeMap::new(), BTreeMap::new());
+        for path in files.keys() {
+            let raw = path.as_str();
+            if let Some(other) = seen.insert(raw.to_ascii_lowercase(), path) {
+                return Err(FileMapError::CaseCollision(other.to_string(), raw.into()));
+            }
+            for (idx, _) in raw.match_indices('/') {
+                dirs.entry(&raw[..idx]).or_insert(path);
+            }
+        }
+        if let Some((p, o)) = files
+            .keys()
+            .find_map(|p| dirs.get(p.as_str()).map(|o| (p, *o)))
+        {
+            return Err(FileMapError::CaseCollision(p.to_string(), o.to_string()));
+        }
+        return Ok(());
+    }
+    let cap = max_entries_for(limits);
+    let mut total = files.len();
+    let too_many = |count| FileMapError::TooManyEntries { count, limit: cap };
+    if total > cap {
+        return Err(too_many(total));
+    }
+    let mut seen: BTreeMap<String, (&RelPath, &str, bool)> = BTreeMap::new();
     for path in files.keys() {
         let raw = path.as_str();
+        if raw
+            .split('/')
+            .any(fleet_core::file_uri::is_invalid_windows_component)
+        {
+            return Err(FileMapError::Path(PathError::ForbiddenCharacter(
+                raw.into(),
+            )));
+        }
         let mut depth = 0usize;
         for (idx, _) in raw.match_indices('/') {
             depth += 1;
-            if let Some(limit) = max_depth
-                && depth > limit
-            {
-                return Err(FileMapError::MaxDepthExceeded { depth, limit });
+            if depth > MAX_WALK_DEPTH {
+                return Err(FileMapError::MaxDepthExceeded {
+                    depth,
+                    limit: MAX_WALK_DEPTH,
+                });
             }
             let prefix = &raw[..idx];
-            let key = fold_case(prefix);
+            let key = fold_windows_case(prefix);
             if let Some(&(other, other_prefix, is_dir)) = seen.get(&key) {
                 if !is_dir || other_prefix != prefix {
                     return Err(FileMapError::CaseCollision(
@@ -67,10 +109,14 @@ fn check_map_structure(files: &FileMap, max_depth: Option<usize>) -> Result<usiz
                     ));
                 }
             } else {
+                total = total.saturating_add(1);
+                if total > cap {
+                    return Err(too_many(total));
+                }
                 seen.insert(key, (path, prefix, true));
             }
         }
-        let key = fold_case(raw);
+        let key = fold_windows_case(raw);
         if let Some((other, _, _)) = seen.insert(key, (path, raw, false)) {
             return Err(FileMapError::CaseCollision(
                 other.to_string(),
@@ -78,31 +124,19 @@ fn check_map_structure(files: &FileMap, max_depth: Option<usize>) -> Result<usiz
             ));
         }
     }
-    Ok(seen.len())
+    Ok(())
 }
 
 impl FileMapLimits {
     /// Checks `files` against the caps.
     pub fn check(&self, files: &FileMap) -> Result<(), FileMapError> {
-        #[cfg(windows)]
-        {
-            let entries = check_map_structure(files, Some(MAX_WALK_DEPTH))?;
-            let max_entries = max_entries_for(self);
-            if entries > max_entries {
-                return Err(FileMapError::TooManyEntries {
-                    count: entries,
-                    limit: max_entries,
-                });
-            }
-        }
-        #[cfg(not(windows))]
-        check_map_structure(files, None)?;
         if files.len() > self.max_files {
             return Err(FileMapError::TooManyFiles {
                 count: files.len(),
                 limit: self.max_files,
             });
         }
+        check_map_structure_for(files, self, cfg!(windows))?;
         let mut total: u64 = 0;
         for (path, bytes) in files {
             let size = bytes.len() as u64;
@@ -389,10 +423,8 @@ fn map_win_open(path: &Path, err: std::io::Error) -> FileMapError {
     }
 }
 
-#[cfg(windows)]
 const MAX_WALK_DEPTH: usize = 64;
 
-#[cfg(windows)]
 const MAX_WALK_ENTRIES: usize = 100_000;
 
 #[cfg(windows)]
@@ -405,7 +437,6 @@ struct WinWalk<'a> {
     max_depth: usize,
 }
 
-#[cfg(windows)]
 fn max_entries_for(limits: &FileMapLimits) -> usize {
     limits
         .max_files
@@ -438,7 +469,7 @@ fn walk_root(
         max_depth: MAX_WALK_DEPTH,
     };
     walk_windows(&dir_handle, root, "", 0, &mut walk, extension_problem)?;
-    check_map_structure(walk.files, None)?;
+    check_map_structure_for(walk.files, &options.limits, true)?;
     Ok(())
 }
 
@@ -824,21 +855,44 @@ mod tests {
 
     #[test]
     fn limits_check_rejects_case_collisions() {
+        let lim = FileMapLimits::default();
+        let map = |xs: &[&str]| {
+            let mut m = FileMap::new();
+            for p in xs {
+                m.insert_text(p, "x").unwrap();
+            }
+            m
+        };
         for (a, b) in [
             ("Skill.md", "skill.md"),
             ("caf\u{00e9}.md", "CAF\u{00c9}.md"),
             ("Dir/a.md", "dir/b.md"),
             ("Dir/a.md", "dir"),
         ] {
-            let mut files = FileMap::new();
-            files.insert_text(a, "a").unwrap();
-            files.insert_text(b, "b").unwrap();
             assert!(
                 matches!(
-                    FileMapLimits::default().check(&files),
+                    check_map_structure_for(&map(&[a, b]), &lim, true),
                     Err(FileMapError::CaseCollision(..))
                 ),
                 "{a} vs {b}"
+            );
+        }
+        let ok_win = map(&["Stra\u{00df}e.md", "STRASSE.md"]);
+        assert!(check_map_structure_for(&ok_win, &lim, true).is_ok());
+        let ok_unix = map(&["Docs/setup.md", "docs/usage.md"]);
+        assert!(check_map_structure_for(&ok_unix, &lim, false).is_ok());
+        let bad_unix = map(&["Docs/setup.md", "Docs"]);
+        assert!(matches!(
+            check_map_structure_for(&bad_unix, &lim, false),
+            Err(FileMapError::CaseCollision(..))
+        ));
+        for bad in ["foo./bar.md", "dir/file.", "CON/a.md"] {
+            assert!(
+                matches!(
+                    check_map_structure_for(&map(&[bad]), &lim, true),
+                    Err(FileMapError::Path(PathError::ForbiddenCharacter(_)))
+                ),
+                "{bad}"
             );
         }
     }
@@ -868,16 +922,21 @@ mod tests {
                 .insert_text(&format!("d{i:03}/s/f.md"), "x")
                 .unwrap();
         }
-        let limits = FileMapLimits {
+        let mut limits = FileMapLimits {
             max_files: 130,
             ..FileMapLimits::default()
         };
         assert!(matches!(
             limits.check(&wide_map),
             Err(FileMapError::TooManyEntries {
-                count: 390,
+                count: 261,
                 limit: 260
             })
+        ));
+        limits.max_files = 1;
+        assert!(matches!(
+            limits.check(&wide_map),
+            Err(FileMapError::TooManyFiles { .. })
         ));
     }
 

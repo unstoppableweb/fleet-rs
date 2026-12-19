@@ -513,14 +513,21 @@ fn unique_suffix() -> String {
 // ── filesystem helpers ──
 
 fn write_tree(base: &Path, files: &FileMap) -> Result<(), StoreError> {
+    let mut created = std::collections::HashSet::new();
     let mut dirs = std::collections::BTreeSet::new();
     for (path, bytes) in files {
-        let dest = path.to_path(base);
-        if let Some(parent) = dest.parent()
-            && dirs.insert(parent.to_path_buf())
-        {
-            fs::create_dir_all(parent).map_err(io_err("create directory", parent))?;
+        let raw = path.as_str();
+        let mut dir_path = base.to_path_buf();
+        for (idx, _) in raw.match_indices('/') {
+            let prefix = &raw[..idx];
+            let seg = prefix.rsplit_once('/').map_or(prefix, |(_, s)| s);
+            dir_path.push(seg);
+            if created.insert(prefix) {
+                fs::create_dir(&dir_path).map_err(io_err("create directory", &dir_path))?;
+                dirs.insert(dir_path.clone());
+            }
         }
+        let dest = path.to_path(base);
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -718,6 +725,22 @@ mod staging_tests {
                 if source.kind() == io::ErrorKind::AlreadyExists
         ));
         assert_eq!(fs::read_to_string(&existing).unwrap(), "first");
+    }
+
+    #[test]
+    fn write_tree_creates_directories_exclusively() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("Dir")).unwrap();
+        let mut files = FileMap::new();
+        let p = ["Dir/a.md", "dir/a.md"][usize::from(cfg!(windows))];
+        files.insert_text(p, "x").unwrap();
+        let err = write_tree(dir.path(), &files).unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::Io { op: "create directory", ref source, .. }
+                if source.kind() == io::ErrorKind::AlreadyExists
+        ));
+        assert!(!dir.path().join("Dir").join("a.md").exists());
     }
 
     #[test]

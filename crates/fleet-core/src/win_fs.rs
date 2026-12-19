@@ -321,8 +321,8 @@ fn validate_component(name: &OsStr) -> io::Result<Vec<u16>> {
     if w.iter().any(|&u| matches!(u, 0 | 0x2F | 0x3A | 0x5C)) {
         return Err(inv("invalid component char"));
     }
-    if is_reserved_device_name(&name.to_string_lossy()) {
-        return Err(inv("reserved device name"));
+    if crate::file_uri::is_invalid_windows_component(&name.to_string_lossy()) {
+        return Err(inv("invalid component"));
     }
     Ok(w)
 }
