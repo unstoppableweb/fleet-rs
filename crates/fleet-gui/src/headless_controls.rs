@@ -11,10 +11,10 @@ use fleet_core::model::{
     SessionState,
 };
 use fleet_core::{ProjectId, SessionId, Slug, Timestamp};
-use fleet_protocol::EventBody;
+use fleet_protocol::{EventBody, Manifest};
 use gpui::{px, size};
 
-use crate::bridge::{Action, ConnState, DaemonSummary, Update};
+use crate::bridge::{Action, Command, ConnState, DaemonSummary, Update};
 use crate::headless::{HeadlessApp, SHOT_SIZE, expect};
 use crate::model::{ExpandDefaults, Model};
 use crate::model::{NodeKey, StateKind};
@@ -795,6 +795,118 @@ fn check_new_session_entry_points(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<()> {
+    let mut app = HeadlessApp::demo(4, ThemeMode::Dark)?;
+    app.select_worktree();
+    let worktree = app
+        .with_state(|state, _| state.model.selected_worktree())
+        .context("demo worktree")?;
+    let endpoint = fleet_core::EndpointId::new();
+    let cold = fleet_core::EndpointId::new();
+    let quick = serde_json::json!({"id": "quick", "name": "Swift"});
+    let deep = serde_json::json!({"id": "deep", "name": "Thorough"});
+    let daemon = crate::bridge::demo_daemon_summary();
+    let catalog = |route, values: [&serde_json::Value; 2], manifest: &Manifest| -> Result<Update> {
+        let list = serde_json::from_value(serde_json::json!([{
+            "kind": "acp", "capabilities": {}, "agents": [{
+                "id": "ri", "display_name": "Ri",
+                "capabilities": {"model_select": true, "permission_modes": ["full_access"]},
+                "select_options": [{"id": "native", "name": "Native model",
+                    "values": [{"id": "local", "name": "Local"}]}],
+                "routed_catalogs": {"shared_models": true, "default_endpoint": route,
+                    "routes": [{"endpoint": endpoint, "reasoning_effort": false,
+                        "select_options": [{"id": "review", "name": "Review model",
+                            "default_value": "quick", "values": values}]}]}
+            }]
+        }]))?;
+        let catalog = crate::model::HarnessCatalog::from_list(list, true)
+            .with_routed_select((daemon.pid, daemon.started_at), manifest);
+        Ok(Update::Harnesses(Box::new(catalog)))
+    };
+    let legacy = Manifest {
+        features: vec!["session.select".into()],
+        ..Manifest::default()
+    };
+    app.push(&mut vec![catalog(endpoint, [&quick, &deep], &legacy)?]);
+    app.settle();
+    app.open_overlay(OverlayRequest::NewSession(worktree));
+    app.click_at(1200., 176.);
+    app.press("escape")?;
+    assert!(!app.has_overlay(), "unfiltered select choices visible");
+    let current = Manifest::current();
+    let catalog = |route, values| catalog(route, values, &current);
+    app.push(&mut vec![catalog(endpoint, [&quick, &deep])?]);
+    app.settle();
+    app.open_overlay(OverlayRequest::NewSession(worktree));
+    app.click_at(1200., 176.);
+    app.press("escape")?;
+    assert!(app.has_overlay(), "second model dropdown did not open");
+    for (keys, expected, route) in [
+        ("enter", None, endpoint),
+        ("down enter", Some("quick"), endpoint),
+        ("down down enter", Some("deep"), endpoint),
+        ("down enter", None, cold),
+    ] {
+        if !app.has_overlay() {
+            app.open_overlay(OverlayRequest::NewSession(worktree));
+        }
+        if route != cold {
+            app.click_at(1200., 176.);
+            app.press(keys)?;
+        }
+        if expected == Some("deep") {
+            app.click_at(1200., 176.);
+            app.push(&mut vec![catalog(endpoint, [&deep, &quick])?]);
+            app.settle();
+            app.press("enter")?;
+            for state in [
+                ConnState::Reconnecting { attempt: 1 },
+                ConnState::Connected(daemon.clone()),
+            ] {
+                app.push(&mut vec![Update::Conn(state)]);
+                app.settle();
+                app.click_at(1286., 254.);
+                assert!(app.has_overlay(), "Start did not wait for the catalog");
+            }
+            app.push(&mut vec![Update::HarnessesFailed]);
+            app.settle();
+            app.with_state(|state, _| state.commands.clear());
+            app.click_at(1286., 254.);
+            assert!(app.has_overlay(), "Start accepted a stale catalog");
+            app.click_at(1300., 298.);
+            let retried = app.with_state(|state, _| state.commands == [Command::ListHarnesses]);
+            assert!(retried, "Retry did not request the harness list");
+            assert!(app.has_overlay(), "Retry closed the picker");
+            app.push(&mut vec![catalog(endpoint, [&quick, &deep])?]);
+            app.settle();
+        }
+        if route == cold {
+            app.push(&mut vec![catalog(cold, [&quick, &deep])?]);
+            app.settle();
+        }
+        app.click_at(1286., if route == cold { 254. } else { 306. });
+        let sent = app.with_state(|state, _| std::mem::take(&mut state.sent));
+        let [Action::CreateSession(choice)] = sent.as_slice() else {
+            panic!("expected one session request at the visible Start button");
+        };
+        let source = (daemon.pid, daemon.started_at);
+        let send = |id, manifest| choice.clone().send_to(id, manifest, std::convert::identity);
+        if expected == Some("quick") {
+            let other = (daemon.pid + 1, daemon.started_at);
+            assert!(send(other, &current).is_none(), "sent to another daemon");
+            assert!(send(source, &legacy).is_none(), "sent to a legacy daemon");
+        }
+        let request = send(source, &current).context("matching daemon refused the session")?;
+        assert_eq!(request.endpoint, Some(route));
+        assert_eq!(request.model, None);
+        assert_eq!(
+            request.select.map(|pair| (pair.id, pair.value)),
+            expected.map(|value| ("review".to_owned(), value.to_owned()))
+        );
+    }
+    Ok(())
+}
+
 /// Where the stale-daemon notice's "Restart daemon" button and the
 /// confirmation's primary sit, and the sidebar header's "+" and the menu's
 /// "Import from Canopy" row (logical pixels; read off the shots).
@@ -926,6 +1038,7 @@ fn check_daemon_notice_and_projects_menu(dir: &Path) -> Result<()> {
 ///
 /// See [`HeadlessApp::new`] and [`HeadlessApp::screenshot`].
 pub fn render_control_shots(dir: &Path) -> Result<Vec<PathBuf>> {
+    check_second_model_dropdown_sends_only_the_selected_route_choice()?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let mut app = HeadlessApp::demo(80, ThemeMode::Dark)?;
     let mut written = Vec::new();

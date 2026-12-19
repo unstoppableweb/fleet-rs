@@ -307,6 +307,21 @@ async fn stop_then_hide<T>(
     hide.await.map(drop)
 }
 
+impl NewSession {
+    pub(crate) fn send_to<T>(
+        self,
+        daemon: super::DaemonId,
+        manifest: &fleet_protocol::Manifest,
+        send: impl FnOnce(CreateSession) -> T,
+    ) -> Option<T> {
+        let valid = self
+            .select
+            .as_ref()
+            .is_none_or(|choice| choice.0 == daemon && HarnessCatalog::supports_select(manifest));
+        valid.then(|| send(self.into()))
+    }
+}
+
 impl From<NewSession> for CreateSession {
     fn from(new: NewSession) -> Self {
         let (endpoint, no_endpoint) = match new.route {
@@ -317,7 +332,7 @@ impl From<NewSession> for CreateSession {
         Self {
             mcp_servers: None,
             labels: fleet_core::session_labels::SessionLabels::default(),
-            select: None,
+            select: new.select.map(|choice| Box::new(choice.1)),
             harness: new.harness,
             worktree: Some(new.worktree),
             cwd: None,
@@ -343,7 +358,14 @@ async fn run(
 ) -> Result<(), ClientError> {
     match action {
         Action::CreateSession(new) => {
-            let session = client.create_session(new.into()).await?;
+            let source = (client.daemon().pid, client.daemon().started_at);
+            let target = FailureTarget::CreateSession(new.worktree);
+            let send = new.send_to(source, client.manifest(), |req| client.create_session(req));
+            let Some(send) = send else {
+                mailbox.push(target.update("Reopen the session picker to check the model.".into()));
+                return Ok(());
+            };
+            let session = send.await?;
             mailbox.push(Update::SelectSession(session.id));
         }
         Action::SendTurn {
@@ -588,6 +610,7 @@ pub(super) async fn update_plugins(
 pub(super) async fn harnesses(client: Client) -> Option<Update> {
     match client.list_harnesses().await {
         Ok(list) => {
+            let daemon = client.daemon();
             let can_update = client.manifest().serves_method("update_session_settings");
             let can_set_mode = client
                 .manifest()
@@ -600,15 +623,15 @@ pub(super) async fn harnesses(client: Client) -> Option<Update> {
                 .has_feature(fleet_protocol::handshake::feature::SESSION_HANDOFF);
             Some(Update::Harnesses(Box::new(
                 HarnessCatalog::from_list(list, can_update)
+                    .with_routed_select((daemon.pid, daemon.started_at), client.manifest())
                     .with_mode_switching(can_set_mode)
                     .with_speed_selection(can_set_speed)
                     .with_handoff(can_handoff),
             )))
         }
-        // The pickers keep what they have; this is not the user's action.
         Err(error) => {
             tracing::debug!(%error, "listing harnesses failed");
-            None
+            Some(Update::HarnessesFailed)
         }
     }
 }

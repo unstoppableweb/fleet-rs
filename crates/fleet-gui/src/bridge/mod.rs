@@ -249,6 +249,7 @@ pub enum Update {
     },
     /// The harnesses the daemon can run, with their models and efforts.
     Harnesses(Box<crate::model::HarnessCatalog>),
+    HarnessesFailed,
     /// Claude's setting sources as the daemon last said them
     /// ([`Command::LoadSettingSources`]): `Ok(None)` from a daemon that
     /// cannot store a choice.
@@ -563,6 +564,7 @@ pub struct NewSession {
     pub harness: HarnessRef,
     /// The route selected by the picker, if the catalog is route-specific.
     pub route: NewSessionRoute,
+    pub select: Option<Box<(DaemonId, fleet_core::capabilities::SelectChoice)>>,
     /// Model id; `None` is the harness default.
     pub model: Option<CompactString>,
     /// Reasoning effort; `None` is the model's default.
@@ -1437,6 +1439,7 @@ impl Bridge {
             let (mpsc::error::TrySendError::Full(command)
             | mpsc::error::TrySendError::Closed(command)) = error;
             match command {
+                Command::ListHarnesses => self.mailbox.push(Update::HarnessesFailed),
                 Command::UpdateSessionEndpoint { session, .. } => {
                     self.mailbox.push(Update::SessionEndpointSettled {
                         session,
@@ -1512,6 +1515,7 @@ impl Bridge {
             worktree,
             harness,
             route: NewSessionRoute::Default,
+            select: None,
             model: None,
             reasoning_effort: None,
             permission_mode: None,
@@ -1595,6 +1599,7 @@ mod tests {
             worktree,
             harness: HarnessRef::new(fleet_core::model::HarnessKind::Fake),
             route: NewSessionRoute::Default,
+            select: None,
             model: None,
             reasoning_effort: None,
             permission_mode: None,

@@ -8,23 +8,26 @@
 //! the harness or the model has no such setting.
 
 use compact_str::CompactString;
+use fleet_core::capabilities::SelectChoice;
 use fleet_core::endpoint::GOOGLE_ACCOUNT_RISK_NOTICE;
 use fleet_core::model::{HarnessKind, HarnessRef, PermissionMode};
 use fleet_core::{EndpointId, SessionId, WorktreeId};
 use gpui::{
     AppContext as _, ClickEvent, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
     Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 
 use crate::actions::OVERLAY_CONTEXT;
-use crate::bridge::{Action, NewSession, NewSessionRoute};
+use crate::bridge::{Action, ConnState, NewSession, NewSessionRoute};
 use crate::model::{HarnessCatalog, HarnessEntry, effort_label, family_label, is_antigravity};
 use crate::state::{AppState, NewSessionDefaults};
 use crate::ui::text_input::Cancel;
 use crate::ui::{
     Button, ButtonSize, ButtonVariant, Choice, Dropdown, DropdownEvent, DropdownOption, IconName,
-    InlineNote, MenuItem, MenuSurface, NoteTone, TAB_BAR_HEIGHT, menu_divider, menu_label, space,
+    InlineNote, MenuItem, MenuSurface, NoteTone, Notice, NoticeIntent, TAB_BAR_HEIGHT,
+    menu_divider, menu_label, space,
 };
 
 /// Width of the new-session picker.
@@ -49,6 +52,11 @@ pub(super) struct NewSessionMenu {
     harness: HarnessRef,
     permission: PermissionMode,
     model_menu: Entity<Dropdown>,
+    select_menu: Entity<Dropdown>,
+    select_label: Option<SharedString>,
+    select_choices: Vec<SelectChoice>,
+    select: Option<SelectChoice>,
+    select_daemon: Option<crate::bridge::DaemonId>,
     effort_menu: Entity<Dropdown>,
     /// The chosen model (`None`: the harness default).
     model: Option<SharedString>,
@@ -59,7 +67,7 @@ pub(super) struct NewSessionMenu {
     /// Which catalog (and whether the scripted harness is offered) the
     /// dropdowns were last told about: an unrelated state change leaves
     /// them alone.
-    synced: Option<(u64, bool)>,
+    synced: Option<(u64, bool, bool)>,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -91,6 +99,11 @@ impl NewSessionMenu {
                 .with_custom_entry("Custom model id", "e.g. a newer model", cx)
                 .menu_width(DROPDOWN_WIDTH)
         });
+        let select_menu = cx.new(|cx| {
+            Dropdown::new("new-session-select", cx)
+                .with_default_row("Default")
+                .menu_width(DROPDOWN_WIDTH)
+        });
         let effort_menu = cx.new(|cx| {
             Dropdown::new("new-session-effort", cx)
                 .with_default_row("Default")
@@ -101,7 +114,7 @@ impl NewSessionMenu {
             cx.observe(&state, |this, state, cx| {
                 let seen = {
                     let s = state.read(cx);
-                    (s.harnesses_rev, s.dev_harnesses)
+                    (s.harnesses_rev, s.dev_harnesses, s.can_offer_select())
                 };
                 if this.synced != Some(seen) {
                     this.sync(cx);
@@ -111,6 +124,14 @@ impl NewSessionMenu {
             cx.subscribe(&model_menu, |this, _, event: &DropdownEvent, cx| {
                 let DropdownEvent::Changed(value) = event;
                 this.model.clone_from(value);
+                this.sync(cx);
+            }),
+            cx.subscribe(&select_menu, |this, _, event: &DropdownEvent, cx| {
+                let DropdownEvent::Changed(value) = event;
+                this.select = value
+                    .as_ref()
+                    .and_then(|key| key.parse::<usize>().ok())
+                    .and_then(|index| this.select_choices.get(index).cloned());
                 this.sync(cx);
             }),
             cx.subscribe(&effort_menu, |this, _, event: &DropdownEvent, cx| {
@@ -125,6 +146,11 @@ impl NewSessionMenu {
             harness: defaults.harness,
             permission: defaults.permission_mode,
             model_menu,
+            select_menu,
+            select_label: None,
+            select_choices: Vec::new(),
+            select: None,
+            select_daemon: None,
             effort_menu,
             model: (!defaults.model.is_empty()).then(|| defaults.model.into()),
             endpoint: defaults.endpoint,
@@ -155,21 +181,54 @@ impl NewSessionMenu {
         menu.update(cx, |dropdown, cx| dropdown.open(window, cx));
     }
 
-    /// Makes the two dropdowns say what the catalog offers for the chosen
+    /// Makes the dropdowns say what the catalog offers for the chosen
     /// harness and model. Quiet when nothing changed.
     fn sync(&mut self, cx: &mut Context<'_, Self>) {
+        let mut rows = Vec::new();
+        let mut choices = Vec::new();
+        let mut route_changed = false;
         let view = {
             let s = self.state.read(cx);
-            self.synced = Some((s.harnesses_rev, s.dev_harnesses));
+            let can_select = s.can_offer_select();
+            self.synced = Some((s.harnesses_rev, s.dev_harnesses, can_select));
             // The remembered harness may not exist on this daemon (or only
             // as the scripted one): start from one that does.
             if let Some(first) = fallback_harness(&self.harness, &s.harnesses, s.dev_harnesses) {
                 self.harness = first;
+                route_changed = true;
                 self.model = None;
                 self.effort = None;
             }
             let endpoint = s.harnesses.default_endpoint(&self.harness);
             let entry = s.harnesses.entry_for_session(&self.harness, endpoint);
+            let options = entry
+                .filter(|_| can_select)
+                .map_or(&[][..], |entry| entry.select_options.as_slice());
+            for option in options {
+                for value in &option.values {
+                    let label = if options.len() == 1 {
+                        value.name.clone()
+                    } else {
+                        format!("{}: {}", option.name, value.name)
+                    };
+                    rows.push(DropdownOption::new(rows.len().to_string(), label));
+                    choices.push(SelectChoice {
+                        id: option.id.clone(),
+                        value: value.id.clone(),
+                    });
+                }
+            }
+            route_changed |= self.select_daemon != s.harnesses.select_daemon;
+            route_changed |= endpoint != self.endpoint;
+            self.select_daemon = s.harnesses.select_daemon;
+            if route_changed {
+                self.select = None;
+            }
+            self.select_label = match options {
+                _ if rows.is_empty() => None,
+                [option] => Some(option.name.clone().into()),
+                _ => Some("Second model".into()),
+            };
             if (endpoint.is_some() || endpoint != self.endpoint)
                 && let Some(model) = &self.model
                 && entry.and_then(|entry| entry.model(model)).is_none()
@@ -195,6 +254,20 @@ impl NewSessionMenu {
             dropdown.set_disabled(view.model_off, cx);
             dropdown.set_value(model, cx);
         });
+        let selected = choices
+            .iter()
+            .position(|choice| Some(choice) == self.select.as_ref());
+        if selected.is_none() && self.state.read(cx).picker_ready() {
+            self.select = None;
+        }
+        self.select_menu.update(cx, |dropdown, cx| {
+            if route_changed || choices != self.select_choices {
+                dropdown.close(cx);
+            }
+            dropdown.set_options(rows, cx);
+            dropdown.set_value(selected.map(|index| index.to_string().into()), cx);
+        });
+        self.select_choices = choices;
         self.effort_menu.update(cx, |dropdown, cx| {
             dropdown.set_options(view.efforts, cx);
             dropdown.set_default_hint(view.default_effort, cx);
@@ -206,6 +279,8 @@ impl NewSessionMenu {
     fn pick_harness(&mut self, harness: HarnessRef, cx: &mut Context<'_, Self>) {
         if self.harness != harness {
             self.harness = harness;
+            self.select = None;
+            self.select_menu.update(cx, Dropdown::close);
             // A model id and an effort belong to one harness's vocabulary.
             self.model = None;
             self.effort = None;
@@ -215,6 +290,9 @@ impl NewSessionMenu {
     }
 
     fn start(&mut self, cx: &mut Context<'_, Self>) {
+        if !self.state.read(cx).picker_ready() {
+            return;
+        }
         if self
             .state
             .read(cx)
@@ -240,6 +318,7 @@ impl NewSessionMenu {
             worktree: self.worktree,
             harness: self.harness.clone(),
             route,
+            select: self.select_daemon.zip(self.select.clone()).map(Box::new),
             model: model.clone().map(Into::into),
             reasoning_effort: effort.clone().map(Into::into),
             permission_mode: Some(selected_permission(
@@ -484,7 +563,7 @@ impl Render for NewSessionMenu {
             .read(cx)
             .session_disabled_reason(self.worktree)
             .map(str::to_owned);
-        let startable = disabled.is_none() && {
+        let startable = disabled.is_none() && self.state.read(cx).picker_ready() && {
             let s = self.state.read(cx);
             !s.harnesses.is_loaded()
                 || s.harnesses
@@ -541,6 +620,11 @@ impl Render for NewSessionMenu {
             .child(chips(harness_chips.collect()))
             .child(menu_label("Model", cx))
             .child(div().px(px(space::INLINE)).child(self.model_menu.clone()))
+            .when_some(self.select_label.clone(), |fields, label| {
+                fields
+                    .child(menu_label(label, cx))
+                    .child(div().px(px(space::INLINE)).child(self.select_menu.clone()))
+            })
             .child(menu_label("Thinking effort", cx))
             .child(div().px(px(space::INLINE)).child(self.effort_menu.clone()))
             .child(menu_label("Permissions", cx))
@@ -548,11 +632,15 @@ impl Render for NewSessionMenu {
                 Some(label) => div().px(px(space::INLINE)).child(label),
                 None => chips(permission_chips.collect()),
             });
+        let state = self.state.read(cx);
+        let retry = state.harnesses_failed && matches!(state.conn, ConnState::Connected(_));
         let start = div()
             .flex_none()
             .w_full()
             .flex()
-            .justify_end()
+            .flex_col()
+            .items_end()
+            .gap(px(space::INLINE))
             .p(px(space::INLINE))
             .child(
                 Button::new("start-session", "Start session")
@@ -561,7 +649,19 @@ impl Render for NewSessionMenu {
                     .disabled(!startable)
                     .tooltip(disabled)
                     .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
-            );
+            )
+            .when(retry, |footer| {
+                footer.child(
+                    Notice::new(NoticeIntent::Destructive, "Could not load harnesses").trailing(
+                        Button::new("retry-harnesses", "Retry")
+                            .size(ButtonSize::Compact)
+                            .variant(ButtonVariant::Secondary)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, AppState::refresh_harnesses);
+                            })),
+                    ),
+                )
+            });
         let closed = (!closed.is_empty()).then(|| {
             div()
                 .flex()
@@ -700,6 +800,7 @@ mod tests {
     fn entry(model_select: bool, effort: bool) -> HarnessEntry {
         let levels = ["low", "high"];
         HarnessEntry {
+            select_options: Vec::new(),
             unavailable_reason: None,
             antigravity_preset: None,
             harness: HarnessRef::new(HarnessKind::Claude),
@@ -951,6 +1052,7 @@ mod route_contract {
                 true,
             );
             state.model = Model::from_snapshot(snapshot, ExpandDefaults::default());
+            state.conn = crate::bridge::ConnState::Connected(crate::bridge::demo_daemon_summary());
             state.harnesses = catalog(displayed_endpoint);
             state.new_session.harness = HarnessRef {
                 kind: HarnessKind::Acp,

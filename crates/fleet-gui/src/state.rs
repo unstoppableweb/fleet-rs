@@ -620,6 +620,7 @@ pub struct AppState {
     pub dev_harnesses: bool,
     /// The harness list is due: the connection just came up.
     harnesses_due: bool,
+    pub(crate) harnesses_failed: bool,
     /// Every action the UI asked for, in order (the headless harness checks
     /// what a click sends, and so do the GUI tests; there is no bridge to
     /// receive it).
@@ -686,6 +687,16 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub(crate) fn picker_ready(&self) -> bool {
+        matches!(self.conn, ConnState::Connected(_)) && !self.harnesses.awaiting_refresh
+    }
+
+    pub(crate) fn can_offer_select(&self) -> bool {
+        matches!(&self.conn, ConnState::Connected(daemon)
+            if !self.harnesses.awaiting_refresh
+                && self.harnesses.select_daemon == Some((daemon.pid, daemon.started_at)))
+    }
+
     /// Whether the connected daemon can fork sessions
     /// (`feature::SESSION_FORK`).
     #[must_use]
@@ -942,6 +953,7 @@ impl AppState {
             added_project: None,
             dev_harnesses: demo,
             harnesses_due: false,
+            harnesses_failed: false,
             import: ImportFlow::new(),
             daemon_outdated: false,
             seen_daemon: None,
@@ -1146,6 +1158,10 @@ impl AppState {
                     self.plugins.apply_project(project, selection);
                     true
                 }
+                Update::HarnessesFailed => {
+                    self.harnesses_failed = true;
+                    true
+                }
                 Update::Harnesses(catalog) => {
                     // A re-read after a `harnesses` change that brought the
                     // same list changes nothing shown.
@@ -1154,7 +1170,7 @@ impl AppState {
                         self.harnesses = *catalog;
                         self.harnesses_rev += 1;
                     }
-                    differs
+                    std::mem::take(&mut self.harnesses_failed) || differs
                 }
                 Update::SettingSources(result) => {
                     self.settings.setting_sources.loaded(result);
@@ -1635,6 +1651,8 @@ impl AppState {
         // The harness list comes with every new connection (a restarted
         // daemon may have other agents and models).
         if fresh {
+            self.harnesses.awaiting_refresh = self.harnesses.select_daemon.is_some();
+            self.harnesses_failed = false;
             self.harnesses_due = true;
             // A refusal was about the daemon of the last connection: a new
             // or restarted one may serve Focus Mode, so the toggle tries again.
@@ -2138,10 +2156,8 @@ impl AppState {
     /// Asks the daemon for its harnesses and their models (cheap: it answers
     /// from caches). Called when the connection comes up and whenever a
     /// picker opens, so a model list the daemon refreshed meanwhile shows.
-    pub fn refresh_harnesses(&self, cx: &mut Context<'_, Self>) {
-        if let Some(bridge) = cx.try_global::<Bridge>() {
-            bridge.send(Command::ListHarnesses);
-        }
+    pub fn refresh_harnesses(&mut self, cx: &mut Context<'_, Self>) {
+        self.send_command(Command::ListHarnesses, cx);
     }
 
     /// Opens the import flow: looks for Canopy data (an import still running
