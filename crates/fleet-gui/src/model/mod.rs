@@ -2216,6 +2216,12 @@ impl Model {
             if let Some(NodeKey::Pinned(copy)) = self.selection {
                 self.nav.pinned_from = Some(copy);
                 self.selection = Some(copy.node());
+            } else if self
+                .nav
+                .pinned_from
+                .is_some_and(|c| self.selection != Some(c.node()))
+            {
+                self.nav.pinned_from = None;
             }
         } else if let Some(copy) = self.nav.pinned_from.take()
             && self.selection == Some(copy.node())
@@ -2286,9 +2292,17 @@ impl Model {
             && let Some(NodeKey::Pinned(copy)) = self.selection
         {
             let node = copy.node();
-            let again = if self.pin_shows(node) {
+            let in_pinned = match copy {
+                PinnedKey::IdleGroup(s) => self.pinned_idle_live(s),
+                _ => self.pin_shows(node),
+            };
+            let tree_live = match copy {
+                PinnedKey::IdleGroup(_) => self.node_live(node),
+                _ => self.listed_in_tree(node),
+            };
+            let again = if in_pinned {
                 self.open_pinned_ancestors(node)
-            } else if self.listed_in_tree(node) && self.open_ancestors(node) {
+            } else if tree_live && self.open_ancestors(node) {
                 self.selection = Some(node);
                 true
             } else {
@@ -2545,6 +2559,10 @@ impl Model {
         let row = *self.rows.get(ix)?;
         self.selection = Some(row.key);
         self.selected_ix = Some(ix);
+        self.nav.pinned_from = self
+            .nav
+            .pinned_from
+            .filter(|c| self.selection == Some(c.node()));
         self.selection_epoch += 1;
         Some(ix)
     }
@@ -2869,6 +2887,10 @@ impl Model {
             return None;
         };
         self.selection = Some(key);
+        self.nav.pinned_from = self
+            .nav
+            .pinned_from
+            .filter(|c| self.selection == Some(c.node()));
         self.selection_epoch += 1;
         self.bump_structure();
         self.flush();
