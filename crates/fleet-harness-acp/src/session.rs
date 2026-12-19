@@ -4664,7 +4664,9 @@ fn model_request(
         let method = "session/set_config_option";
         let reply = if let Some(conn) = guarded_connection {
             sent.block_task().await.map_err(|e| {
-                if agent_client_protocol::is_incoming_transport_closed(&e) {
+                if agent_client_protocol::is_connection_terminated(&e)
+                    || agent_client_protocol::is_incoming_transport_closed(&e)
+                {
                     conn.settings_fence.transport_closed();
                 }
                 map_rpc_error(&e, method, &caps)

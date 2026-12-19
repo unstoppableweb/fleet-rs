@@ -1540,6 +1540,35 @@ async fn local_prompt_refusal_does_not_settle_input_or_end_the_turn() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn sdk_drop_keeps_an_unanswered_setting_fenced() {
+    let mut agent = AcpAgentConfig::new("synthetic-agent", "unused");
+    agent.require_model = true;
+    let conn = Connection::in_memory_with_config(STALL, agent);
+    let fence = Arc::clone(&conn.settings_fence);
+    let (client, mut peer) = Channel::duplex();
+    let connected = Client.v1().connect_with(client, async move |cx| {
+        let (session, _events) = attach(cx, conn, false);
+        let choice = ModelChoice {
+            config_id: "model".into(),
+            value: "smart".into(),
+            is_current: false,
+        };
+        let _ = session.request(Named::Model, &choice).await;
+        Ok(())
+    });
+    tokio::select! {
+        _ = connected => panic!("connection ended before the request"),
+        request = tokio::time::timeout(STALL, peer_message(&mut peer, "session/set_config_option")) => {
+            request.unwrap();
+        }
+    }
+    tokio::time::timeout(STALL, fence.settled("synthetic-session"))
+        .await
+        .unwrap();
+    assert!(fence.unsettled("synthetic-session"), "lost setting fence");
+}
+
+#[tokio::test(start_paused = true)]
 async fn writer_refusal_clears_only_its_turn_model_registration() {
     let mut agent = AcpAgentConfig::new("synthetic-agent", "unused");
     agent.require_model = true;

@@ -334,7 +334,12 @@ pub(super) async fn drive(
                         None => break false,
                     },
                 };
-                if let TransportFrame::Single(RawJsonRpcMessage::Response(response)) = &frame {
+                if let TransportFrame::Single(RawJsonRpcMessage::Response(response)) = &mut frame {
+                    if let agent_client_protocol::RawJsonRpcResponse::Error { error, .. } = response
+                        && let Some(publications) = publications
+                    {
+                        publications.redact(&mut error.message);
+                    }
                     if let Some(matched) = ingress_claims.claim_response(response.id()) {
                         let id = response.id().clone();
                         if let Some(publications) = publications {

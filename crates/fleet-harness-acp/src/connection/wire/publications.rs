@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_client_protocol::v1::schema::{CancelNotification, SessionId};
 use agent_client_protocol::{RawJsonRpcId, RawJsonRpcMessage, RawJsonRpcParams, TransportFrame};
+use fleet_harness::endpoint::Secret;
 use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -18,6 +19,7 @@ const CANCEL_TICKET: &str = "fleet.cancelPublication";
 
 #[derive(Default)]
 pub(crate) struct Publications {
+    credential: Option<Secret>,
     prompts: Mutex<HashMap<RawJsonRpcId, PromptPublication>>,
     cancels: Mutex<HashMap<u64, watch::Sender<bool>>>,
     controls: Mutex<ControlLedger>,
@@ -119,6 +121,21 @@ pub(crate) struct CancelTicket {
 }
 
 impl Publications {
+    pub(crate) fn with_credential(credential: Option<Secret>) -> Self {
+        Self {
+            credential,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn redact(&self, text: &mut String) {
+        if let Some(secret) = &self.credential
+            && text.contains(secret.expose())
+        {
+            *text = text.replace(secret.expose(), "[redacted]");
+        }
+    }
+
     #[cfg(test)]
     pub(super) async fn pause_in_full_unattributed_backlog(
         &self,

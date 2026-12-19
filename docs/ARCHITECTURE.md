@@ -5767,9 +5767,12 @@ pool per session:
 ACP has no per-session environment channel. Only when the effective
 session limit per process is one and the open has a credential does
 Fleet reserve a dedicated adapter. It sets `FLEET_SESSION_ID` and
-`FLEET_SESSION_CREDENTIAL` at launch and retires the adapter on
-release. Higher limits and opens without credentials use the shared
-pool without either per-session assignment.
+`FLEET_SESSION_CREDENTIAL` after removing both from the final environment.
+Shared adapters and native close recovery remove both without setting
+them. Dedicated adapters retire on Stop or failed open without waiting
+for the idle timer. Pending settings and permissions get at most four
+seconds to drain before shutdown. An unanswered setting still blocks
+native reuse until a reply or confirmed process exit.
 
 The daemon's part of `SessionSpec.env` sets `FLEET_SESSION_HOME` (its data
 root) and removes any inherited `FLEET_SESSION_CREDENTIAL`. Both are the same

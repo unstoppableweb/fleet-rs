@@ -33,9 +33,10 @@ use agent_client_protocol::v1::schema::{
 };
 use agent_client_protocol::{Agent, Channel, Client};
 use fleet_core::model::PermissionMode;
+use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SessionCredential};
 use fleet_harness::HarnessError;
 use fleet_harness::agent_build::OLD_SLOT_PREFIX;
-use fleet_harness::endpoint::GatewayEnvBinding;
+use fleet_harness::endpoint::{GatewayEnvBinding, Secret};
 use fleet_proc::{Child, ExitKind, ShutdownLadder, SpawnSpec, Supervisor};
 use futures::StreamExt as _;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -494,12 +495,13 @@ impl Connection {
     pub(crate) fn spawn(
         params: ConnParams,
         gateway_env: &GatewayEnvBinding,
+        credential: Option<&SessionCredential>,
     ) -> Result<Arc<Self>, HarnessError> {
         let ConnParams {
             id,
             key,
             agent,
-            env,
+            mut env,
             inherited,
             supervisor,
             ladder,
@@ -508,9 +510,22 @@ impl Connection {
             on_dead,
         } = params;
 
+        env.push(("FLEET_SESSION_ID".into(), None));
+        env.push((SESSION_CREDENTIAL_ENV.into(), None));
+        let secret = credential.map(|credential| {
+            let value = credential.to_env_value();
+            env.push((
+                "FLEET_SESSION_ID".into(),
+                Some(credential.session().to_string()),
+            ));
+            env.push((SESSION_CREDENTIAL_ENV.into(), Some(value.clone())));
+            Secret::new(value)
+        });
         let spec = spawn_spec(&agent, agent.launch_command()?, &inherited, &env);
         let spec = if key.routed {
             spec.stderr(fleet_proc::StdioMode::Null)
+        } else if secret.is_some() {
+            spec.capture_only_stderr()
         } else {
             spec
         };
@@ -542,7 +557,7 @@ impl Connection {
             pid,
             router: Arc::clone(&router),
             prompts: ProcessPrompts::new(agent.steer_by_prompt || agent.compact_by_command),
-            publications: Some(Arc::default()),
+            publications: Some(Arc::new(Publications::with_credential(secret))),
             permission_claims,
             state: state_rx,
             lost: lost_tx,
@@ -569,7 +584,11 @@ impl Connection {
             done: done_tx,
             ladder,
             init_timeout,
-            drain_timeout: stall_timeout,
+            drain_timeout: if credential.is_some() {
+                stall_timeout.min(EXIT_DRAIN)
+            } else {
+                stall_timeout
+            },
             on_dead,
         };
         tokio::spawn(task.run(child, stdin, stdout));
@@ -1144,7 +1163,11 @@ fn crash_message(
     if let Some(error) = error {
         let _ = write!(msg, "; transport error: {}", error.message);
     }
-    let tail = child.stderr_tail();
+    let mut tail = child.stderr_tail();
+    if let Some(publications) = &conn.publications {
+        publications.redact(&mut msg);
+        publications.redact(&mut tail);
+    }
     let tail = tail_of(tail.trim_end(), STDERR_IN_MESSAGE);
     if !tail.is_empty() {
         msg.push_str("; stderr: ");

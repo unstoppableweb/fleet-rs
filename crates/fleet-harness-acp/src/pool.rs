@@ -35,7 +35,7 @@ use std::time::Duration;
 use compact_str::CompactString;
 use fleet_core::SessionId;
 use fleet_core::model::PermissionMode;
-use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SessionCredential};
+use fleet_core::session_credential::SessionCredential;
 use fleet_harness::endpoint::GatewayEnvBinding;
 use fleet_harness::spi::{OpenCheck, check_admission};
 use fleet_harness::{EventSink, HarnessError, ModelChoiceFence};
@@ -600,7 +600,7 @@ impl Pool {
             agent,
             routed,
             mode,
-            mut env,
+            env,
             inherited,
             plugins,
             native,
@@ -611,19 +611,8 @@ impl Pool {
         let mut key = PoolKey::new(agent, mode, &env, &inherited).with_plugins(plugins);
         key.routed = routed;
         let max = agent.effective_sessions_per_process();
-        if max == 1
-            && let Some(credential) = credential
-        {
-            key.dedicated = true;
-            env.push((
-                "FLEET_SESSION_ID".into(),
-                Some(credential.session().to_string()),
-            ));
-            env.push((
-                SESSION_CREDENTIAL_ENV.into(),
-                Some(credential.to_env_value()),
-            ));
-        }
+        let credential = credential.filter(|_| max == 1);
+        key.dedicated = credential.is_some();
         let deadline = deadline.min(Instant::now() + inner.config.stall_timeout);
         let settings_deadline = deadline.min(Instant::now() + CONFIRM_BUDGET);
         loop {
@@ -769,6 +758,7 @@ impl Pool {
                                 on_dead,
                             },
                             &inner.gateway_env,
+                            credential,
                         );
                         let slot = conn.map(|conn| {
                             conn.reserve_unchecked();
@@ -875,13 +865,19 @@ impl PoolInner {
     }
 
     fn arm_idle_timer(self: &Arc<Self>, conn: Arc<Connection>, epoch: u64) {
-        let deadline = Instant::now() + self.config.idle_ttl;
+        let started = Instant::now();
+        let deadline = started + self.config.idle_ttl;
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
         let weak = Arc::downgrade(self);
         runtime.spawn(async move {
-            let _ = tokio::time::timeout_at(deadline, conn.wait_retiring()).await;
+            let deadline = if conn.key.dedicated && conn.is_draining() {
+                conn.control_deadline(deadline.min(started + CONFIRM_BUDGET))
+            } else {
+                let _ = tokio::time::timeout_at(deadline, conn.wait_retiring()).await;
+                deadline
+            };
             if !conn.idle_since(epoch) || conn.is_dead() {
                 return;
             }

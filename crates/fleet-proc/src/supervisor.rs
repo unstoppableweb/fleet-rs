@@ -482,7 +482,8 @@ impl Supervisor {
                 orphans.record_tracked(record)
             })
         });
-        runtime.spawn(run_child(leader, stderr, buf, tx, deregister, label));
+        let lines = spec.log_stderr.then(|| LineLogger::new(label));
+        runtime.spawn(run_child(leader, stderr, buf, tx, deregister, lines));
         tracing::debug!(label = %shared.label, pid, "spawned child");
         Ok(Child {
             shared,
@@ -596,9 +597,8 @@ async fn run_child(
     buf: Arc<StderrBuf>,
     tx: watch::Sender<Option<ExitResult>>,
     deregister: Deregister,
-    label: Arc<str>,
+    mut lines: Option<LineLogger>,
 ) {
-    let mut lines = LineLogger::new(label);
     let mut chunk = vec![0u8; READ_BUF];
     let mut exit: Option<ExitResult> = None;
     let mut drain_deadline: Option<tokio::time::Instant> = None;
@@ -624,7 +624,9 @@ async fn run_child(
                     Ok(0) | Err(_) => stderr = None,
                     Ok(n) => {
                         buf.push(&chunk[..n]);
-                        lines.feed(&chunk[..n]);
+                        if let Some(lines) = &mut lines {
+                            lines.feed(&chunk[..n]);
+                        }
                     }
                 }
             }
@@ -636,7 +638,9 @@ async fn run_child(
             }, if drain_deadline.is_some() => break,
         }
     }
-    lines.finish();
+    if let Some(mut lines) = lines {
+        lines.finish();
+    }
     // Deregister before publishing so that `wait()` returning implies the
     // supervisor no longer counts the child as live.
     drop(deregister);
