@@ -173,6 +173,7 @@ pub(crate) struct PoolInner {
 
 #[derive(Default)]
 struct PoolState {
+    shutdown_cutoff: Arc<Mutex<Option<Instant>>>,
     agents: HashMap<CompactString, HashMap<PoolKey, PlacementBucket>>,
 }
 
@@ -188,6 +189,7 @@ impl PoolState {
     }
 
     fn insert(&mut self, conn: Arc<Connection>) {
+        let _ = conn.pool_cutoff.set(Arc::clone(&self.shutdown_cutoff));
         self.agents
             .entry(conn.key.agent.clone())
             .or_default()
@@ -548,6 +550,13 @@ impl Pool {
         self.inner.state.lock().insert(conn);
     }
 
+    #[cfg(test)]
+    pub(crate) fn remove_test_connection(&self, conn: &Connection) {
+        assert!(self.inner.state.lock().bucket_mut(&conn.key).is_some());
+        self.inner.remove(&conn.key, conn.id);
+        assert!(self.inner.state.lock().bucket_mut(&conn.key).is_none());
+    }
+
     pub(crate) fn new(supervisor: Supervisor, config: PoolConfig) -> Self {
         Self {
             inner: Arc::new(PoolInner {
@@ -795,6 +804,10 @@ impl Pool {
 
     pub(crate) fn begin_shutdown(&self, cutoff: Instant) {
         let state = self.inner.state.lock();
+        {
+            let mut current = state.shutdown_cutoff.lock();
+            *current = Some(current.map_or(cutoff, |old| old.min(cutoff)));
+        }
         self.inner.closed.store(true, Ordering::Release);
         for conn in state.connections() {
             conn.set_shutdown_cutoff(cutoff);
@@ -864,6 +877,7 @@ impl PoolInner {
             if !conn.idle_since(epoch) || conn.is_dead() {
                 return;
             }
+            let deadline = conn.drain_deadline(deadline);
             let _ = tokio::time::timeout_at(deadline, async {
                 tokio::join!(
                     conn.settings_fence.drain(),
