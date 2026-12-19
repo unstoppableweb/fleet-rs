@@ -80,13 +80,18 @@ unsafe fn decode_wide_nul(p: P16) -> String {
 }
 // Heap-boxing keeps `TOKEN_USER.User.Sid` valid across moves.
 fn token_user_sid(proc_h: Raw) -> io::Result<(Box<[usize; 32]>, Raw)> {
+    token_user_sid_checked(proc_h, &|| Ok(()))
+}
+fn token_user_sid_checked(proc_h: Raw, step: Step<'_>) -> io::Result<(Box<[usize; 32]>, Raw)> {
     let (mut raw, mut buf, mut got) = (ptr::null_mut(), Box::new([0usize; 32]), 0u32);
+    step()?;
     // SAFETY: `proc_h` is a valid process handle (`TOKEN_QUERY` = 0x0008).
     nz(unsafe { OpenProcessToken(proc_h, 0x0008, &raw mut raw) } != 0 && !raw.is_null())?;
     // SAFETY: `OpenProcessToken` succeeded and returned an owned handle.
     let tok = unsafe { OwnedHandle::from_raw_handle(raw) };
     let cap = u32::try_from(size_of::<[usize; 32]>()).unwrap_or(0);
     let (th, bp) = (tok.as_raw_handle(), buf.as_mut_ptr().cast());
+    step()?;
     // SAFETY: `buf` is heap-allocated and word-aligned for `TOKEN_USER` (class 1).
     nz(unsafe { GetTokenInformation(th, 1, bp, cap, &raw mut got) } != 0)?;
     // SAFETY: `buf` holds `TOKEN_USER` whose first word is `User.Sid`.
@@ -97,8 +102,11 @@ fn token_user_sid(proc_h: Raw) -> io::Result<(Box<[usize; 32]>, Raw)> {
         .ok_or_else(|| io::Error::other("bad TOKEN_USER"))
 }
 fn current_user_sid() -> io::Result<(Box<[usize; 32]>, Raw)> {
+    current_user_sid_checked(&|| Ok(()))
+}
+fn current_user_sid_checked(step: Step<'_>) -> io::Result<(Box<[usize; 32]>, Raw)> {
     // SAFETY: `GetCurrentProcess` returns the pseudo-handle for this process.
-    token_user_sid(unsafe { GetCurrentProcess() })
+    token_user_sid_checked(unsafe { GetCurrentProcess() }, step)
 }
 /// Formats the current process's `TokenUser` SID as an SDDL string.
 pub fn current_user_sid_string() -> io::Result<String> {
@@ -442,16 +450,14 @@ pub fn verify_private_handle(file: &File, expect_dir: bool) -> io::Result<()> {
 }
 fn verify_private_handle_step(file: &File, expect_dir: bool, step: Step<'_>) -> io::Result<()> {
     let chk = |ok: bool, msg| ok.then_some(()).ok_or_else(|| denied(msg));
-    step()?;
-    let id = win_fs::file_identity(file)?;
+    let id = win_fs::file_identity_checked(file, step)?;
     let t_ok = !id.is_reparse_point() && id.is_dir() == expect_dir;
     chk(
         t_ok && (expect_dir || id.links == 1),
         "bad type or hard link",
     )?;
     let _ = id.stable_id()?;
-    step()?;
-    let (_ub, usid) = current_user_sid()?;
+    let (_ub, usid) = current_user_sid_checked(step)?;
     step()?;
     let (sd, ow, dc, _guard) = query_owner_and_dacl(file)?;
     let (mut ctrl, mut rev) = (0u16, 0u32);
@@ -536,18 +542,15 @@ fn verify_trusted_parent_dir(parent_dir: &File) -> io::Result<()> {
     verify_trusted_parent_step(parent_dir, &|| Ok(()))
 }
 fn verify_trusted_parent_step(parent_dir: &File, step: Step<'_>) -> io::Result<()> {
-    step()?;
-    let expected = win_fs::file_identity(parent_dir)?.stable_id()?;
+    let expected = win_fs::file_identity_checked(parent_dir, step)?.stable_id()?;
     let acc = win_fs::FILE_READ_ATTRIBUTES | win_fs::READ_CONTROL | win_fs::SYNCHRONIZE;
     let sp = (acc, win_fs::SHARE_ALL, win_fs::ChildKind::Directory, false);
     let dir = win_fs::open_rel_checked(parent_dir, None, sp, step)?;
-    step()?;
-    let id = win_fs::file_identity(&dir)?;
+    let id = win_fs::file_identity_checked(&dir, step)?;
     if id.is_reparse_point() || !id.is_dir() || id.stable_id()? != expected {
         return Err(denied("parent is not a regular directory"));
     }
-    step()?;
-    let (_ub, usid) = current_user_sid()?;
+    let (_ub, usid) = current_user_sid_checked(step)?;
     step()?;
     let (_, owner, dacl, _guard) = query_owner_and_dacl(&dir)?;
     verify_strict_owner(owner, usid)?;
@@ -1493,11 +1496,26 @@ mod tests {
         let (n, d) = (AtomicUsize::new(0), run_dir.ancestors().count() - 1);
         let run = |f: &dyn Fn() -> bool| open_private_read_no_retry_checked(&excl_path, f);
         drop(run(&|| n.fetch_add(1, Relaxed) < usize::MAX).unwrap());
-        assert_eq!(n.load(Relaxed), 14 + 3 * d);
+        assert_eq!(n.load(Relaxed), 22 + 4 * d);
         for stop in 0..n.load(Relaxed) {
             let c = AtomicUsize::new(0);
             let k = run(&|| c.fetch_add(1, Relaxed) < stop).unwrap_err().kind();
             assert!(k == io::ErrorKind::TimedOut && c.load(Relaxed) == stop + 1);
         }
+        let sid_at = |stop| {
+            let c = AtomicUsize::new(0);
+            let res = current_user_sid_checked(&|| {
+                (c.fetch_add(1, Relaxed) < stop)
+                    .then_some(())
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
+            });
+            (res, c.load(Relaxed))
+        };
+        for stop in 0..2 {
+            let (res, cnt) = sid_at(stop);
+            assert!(res.unwrap_err().kind() == io::ErrorKind::TimedOut && cnt == stop + 1);
+        }
+        let (res, cnt) = sid_at(2);
+        assert!(res.is_ok() && cnt == 2);
     }
 }
