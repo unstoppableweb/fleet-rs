@@ -40,6 +40,7 @@ pub(super) struct Data {
     page_calls: Vec<&'static str>,
     missing_transcript: bool,
     oversized_transcript: bool,
+    hide_on_oversize: Option<SessionId>,
     stall_transcript: bool,
     hide_on_stall: bool,
     fail_session: Option<tokio::sync::oneshot::Receiver<()>>,
@@ -443,6 +444,11 @@ async fn serve_daemon(
                 if matches!(&response.result, Ok(ResponseBody::Transcript(_)))
                     && (data.lock().unwrap().oversized_transcript
                         || serde_json::to_vec(&response).is_ok_and(|bytes| bytes.len() > fleet_protocol::MAX_FRAME_LEN)) {
+                    let mut data = data.lock().expect("daemon data");
+                    if let Some(id) = data.hide_on_oversize.take() {
+                        data.sessions.iter_mut().find(|row| row.id == id).expect("session").hidden = true;
+                        data.oversized_transcript = false;
+                    }
                     let error = fleet_protocol::ProtoError::internal("response could not be encoded (too large)");
                     response = Response::err(request.id, error);
                 }
@@ -1297,7 +1303,23 @@ async fn hosted_transcript_scope_and_wire() {
     daemon.data.lock().unwrap().oversized_transcript = true;
     let page = ask(&rpc, "ipc.invoke", page_request(1)).await.unwrap();
     assert_eq!(fleet_relay::codec::write(&page).unwrap(), empty);
-    daemon.data.lock().unwrap().sessions[0].hidden = false;
+    {
+        let mut data = daemon.data.lock().expect("daemon data");
+        data.sessions[0].hidden = false;
+        data.hide_on_oversize = Some(data.sessions[0].id);
+        data.page_calls.clear();
+    }
+    let page = ask(&rpc, "ipc.invoke", page_request(1)).await.unwrap();
+    assert_eq!(fleet_relay::codec::write(&page).unwrap(), empty);
+    {
+        let mut data = daemon.data.lock().expect("daemon data");
+        assert_eq!(
+            data.page_calls,
+            ["GetSession", "GetTranscript", "GetSession"]
+        );
+        data.sessions[0].hidden = false;
+        data.oversized_transcript = true;
+    }
     let result = ask(&rpc, "ipc.invoke", page_request(1)).await;
     error_code(result, "remote_snapshot_unavailable");
     daemon.data.lock().unwrap().oversized_transcript = false;
