@@ -81,6 +81,7 @@ What opens?
 | Open-existing-worktree form | a project page's "Open existing worktree…" (a path field) |
 | New-worktree form         | a project page's "New worktree"              |
 | Add-project dialog        | a project page's "Add project", `Cmd-Shift-O`, the sidebar "+" menu, the empty detail pane: one field for a path or a git URL, a "Browse…" button for the platform's folder chooser |
+| Filter menu               | the sidebar search field's Filter button: a 224px `MenuSurface` under the field, one submenu row per filter, values beside it (see [search](search.md#sidebar-search)) |
 | Projects menu             | the sidebar header's `+` (icon-only `Ghost`, tooltip): **Add project…** (`Plus`, `⌘⇧O`) and **Import from Canopy…** (`Folder`, `⌘⇧I`), a `MenuSurface` under the header at the sidebar's right edge. Both stay reachable however many projects exist; the app menu lists them too |
 | Restart-daemon confirmation | the stale-daemon notice's **Restart daemon**, only while a session is mid-turn (running or awaiting approval): a `Dialog` with Cancel and a `Primary` **Restart daemon**; it says turns are cut off, resumable sessions are parked, the rest stopped. With no turn in flight the restart is not asked about |
 | Endpoint form             | the account proxy section's **Add profile** and a stored profile's pencil: API, name, address, route, authentication and key reference, model map; **Save and test** and **Save** (see [Endpoint form](#endpoint-form)) |

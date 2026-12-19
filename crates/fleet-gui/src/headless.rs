@@ -86,6 +86,7 @@ mod markdown;
 mod marks;
 mod mcp_servers;
 mod mcp_toggles;
+mod nav_filter;
 mod origin;
 mod pins;
 mod plans;
@@ -121,6 +122,7 @@ pub use markdown::render_markdown_shots;
 pub use marks::render_mark_tip_shots;
 pub use mcp_servers::render_mcp_server_shots;
 pub use mcp_toggles::render_mcp_toggle_shots;
+pub use nav_filter::render_nav_filter_shots;
 pub use origin::render_origin_shots;
 pub use pins::render_pin_shots;
 pub use plans::render_plan_shots;
@@ -1178,6 +1180,10 @@ pub struct BenchConfig {
     pub warmup: usize,
     /// Synthetic events applied between consecutive frames.
     pub events_per_frame: usize,
+    /// A sidebar search kept on for the whole run.
+    pub query: Option<&'static str>,
+    /// Scroll the sidebar a little before every frame (the sticky rows).
+    pub scroll: bool,
 }
 
 impl Default for BenchConfig {
@@ -1188,6 +1194,8 @@ impl Default for BenchConfig {
             frames: 600,
             warmup: 60,
             events_per_frame: 33,
+            query: None,
+            scroll: false,
         }
     }
 }
@@ -1227,6 +1235,13 @@ pub fn run_bench(config: BenchConfig) -> Result<BenchReport> {
         model,
     )?;
     app.select_worktree();
+    if let Some(query) = config.query {
+        app.with_state(|s, cx| {
+            s.model
+                .update_nav_filter(|f| query.clone_into(&mut f.query));
+            cx.notify();
+        });
+    }
 
     let started = Instant::now();
     let mut events = Vec::with_capacity(config.events_per_frame);
@@ -1250,6 +1265,14 @@ pub fn run_bench(config: BenchConfig) -> Result<BenchReport> {
         }
         app.push(&mut batch);
         let t = Instant::now();
+        if config.scroll {
+            // Down for two seconds, then back up: rows pin and unpin.
+            let dy = if (frame / 120) % 2 == 0 { -24.0 } else { 24.0 };
+            app.wheel(
+                gpui::point(px(120.0), px(crate::views::SIDEBAR_LIST_TOP + 200.0)),
+                dy,
+            );
+        }
         app.step();
         if frame >= config.warmup {
             totals_ms.push(t.elapsed().as_secs_f32() * 1000.0);

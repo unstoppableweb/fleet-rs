@@ -4,6 +4,9 @@
 //! cargo run --release --features headless --example headless_bench [-- SESSIONS FRAMES EVENTS_PER_FRAME]
 //! ```
 //!
+//! `headless_bench nav [SESSIONS FRAMES EVENTS_PER_FRAME]` is the fleet bench with a
+//! sidebar search on and the sidebar scrolling every frame (the sticky rows).
+//!
 //! `headless_bench session-tables [ITEMS [FRAMES [APPENDS_PER_SEC]]]` is the same with
 //! replies that hold 20-row markdown tables (400 items is 200 tables).
 //!
@@ -26,6 +29,7 @@ fn main() -> Result<()> {
     if let Some(mode) = raw.next_if(|a| a == "session" || a == "session-tables") {
         return session(mode == "session-tables", raw.map(|a| a.parse::<usize>()));
     }
+    let nav = raw.next_if(|a| a == "nav").is_some();
     let mut args = raw.map(|a| a.parse::<usize>());
     let defaults = BenchConfig::default();
     let mut next = |default: usize| args.next().transpose().map(|v| v.unwrap_or(default));
@@ -33,6 +37,8 @@ fn main() -> Result<()> {
         sessions: next(defaults.sessions)?,
         frames: next(defaults.frames)?,
         events_per_frame: next(defaults.events_per_frame)?,
+        query: nav.then_some("fix"),
+        scroll: nav,
         ..defaults
     };
     let report = run_bench(config)?;
@@ -43,8 +49,15 @@ fn main() -> Result<()> {
         )
     };
     println!(
-        "headless bench: {} sessions, {} rows, {} frames, {} events/frame ({} events applied)",
-        config.sessions, report.rows, report.frames, config.events_per_frame, report.events
+        "headless bench: {} sessions, {} rows, {} frames, {} events/frame ({} events applied), \
+         search {:?}, scrolling {}",
+        config.sessions,
+        report.rows,
+        report.frames,
+        config.events_per_frame,
+        report.events,
+        config.query,
+        config.scroll
     );
     println!("  frame  (render..paint) ms: {}", ms(report.frame));
     println!("  apply  (one batch)     ms: {}", ms(report.apply));

@@ -23,6 +23,7 @@ mod page_header;
 mod progress;
 mod prose_table;
 mod question;
+mod search_field;
 mod selectable_text;
 mod split;
 mod status_glyph;
@@ -64,6 +65,7 @@ pub use question::{
     OPTION_MARK, OPTIONS_MAX_HEIGHT, PREVIEW_MAX_HEIGHT, QuestionCard, QuestionField,
     QuestionOptionRow, question_options, question_preview,
 };
+pub use search_field::{SEARCH_FIELD_HEIGHT, SearchField, SearchFieldButton};
 pub use selectable_text::{Hit, Hits, Selectable, SelectableText};
 pub use split::{HANDLE_WIDTH, handle, sidebar_width_for};
 pub use status_glyph::{GlyphSize, GlyphState, StatusGlyph};

@@ -22,6 +22,7 @@ use crate::views::daemon_notice::{ConfirmRestartDaemon, daemon_notice};
 use crate::views::endpoint_form::{ConfirmRemoveEndpoint, EndpointFormDialog};
 use crate::views::import::ImportDialog;
 use crate::views::mcp_form::{ConfirmRemoveMcpServer, McpFormDialog};
+use crate::views::nav_filter::NavFilterMenu;
 use crate::views::overlay::{
     ConfirmDetachWorktree, ConfirmHandoff, ConfirmRemoveProject, ConfirmRemoveSession,
     ConfirmRemoveWorktree, FormDialog, FormKind, GROUP_EDITOR_MAX_HEIGHT, GroupEditor,
@@ -171,6 +172,33 @@ impl Workspace {
             refocus: None,
             _subscriptions: vec![appearance, overlays, focus_lost],
         }
+    }
+
+    /// The sidebar's search field (the headless harness types into it).
+    #[cfg(feature = "headless")]
+    #[must_use]
+    pub(crate) fn sidebar_search(&self, cx: &gpui::App) -> Entity<ui::TextInput> {
+        self.sidebar.read(cx).search_input()
+    }
+
+    /// How far the sidebar's row list is scrolled (headless checks).
+    #[cfg(feature = "headless")]
+    #[must_use]
+    pub(crate) fn sidebar_scroll_top(&self, cx: &gpui::App) -> f32 {
+        self.sidebar.read(cx).scroll_top()
+    }
+
+    /// Where a sidebar drag of `key` would drop at `pointer` (headless
+    /// checks).
+    #[cfg(feature = "headless")]
+    pub(crate) fn sidebar_drop_target(
+        &self,
+        key: crate::model::NodeKey,
+        pointer: gpui::Point<gpui::Pixels>,
+        cx: &mut gpui::App,
+    ) -> Option<crate::model::DropTarget> {
+        self.sidebar
+            .update(cx, |s, cx| s.drop_target_for(key, pointer, cx))
     }
 
     /// The composer's text input (the headless harness types into it).
@@ -396,6 +424,24 @@ impl Workspace {
                 let focus = e.focus_handle(cx);
                 self.track(&e, cx);
                 (e.into(), Placement::SidebarHeaderRight, focus)
+            }
+            OverlayRequest::NavFilter { at } => {
+                // The Filter button (or the field) had the keyboard: Escape,
+                // Clear filters and a click away give it back.
+                let restore = window.focused(cx);
+                let e = cx.new(|cx| NavFilterMenu::new(state, at, window, cx));
+                let focus = e.focus_handle(cx);
+                let sub =
+                    cx.subscribe_in(&e, window, |this, menu, _: &DismissEvent, window, cx| {
+                        this.close_overlay_with(menu.read(cx).focus_after(), window, cx);
+                    });
+                self.overlay = Some(Overlay {
+                    view: e.clone().into(),
+                    placement: Placement::Center,
+                    restore,
+                    _dismiss: sub,
+                });
+                (e.into(), Placement::At(at), focus)
             }
             OverlayRequest::TabMenu { session, at } => {
                 let e = cx.new(|cx| TabMenu::new(state, session, cx));
