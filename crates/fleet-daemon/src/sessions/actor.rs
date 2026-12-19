@@ -4381,9 +4381,10 @@ impl Actor {
                         let requested = self.live.row.lock().permission_mode;
                         let applied = self.live.settings.lock();
                         if !expected.matches_mode(requested, applied.mode)
-                            || applied.model.as_ref() != Some(&expected.model)
+                            || applied.model != expected.model
                             || self.live.route_digest != expected.route_digest
-                            || self.model_sent(&expected.model) != expected.resolved
+                            || applied.model.as_ref().map(|name| self.model_sent(name))
+                                != expected.resolved
                         {
                             own = Err(ServiceError::conflict("capacity retry settings changed"));
                         }
@@ -9888,9 +9889,10 @@ impl Actor {
             })
             .and_then(|active| {
                 let mode = (*self.live.turn_mode.lock())?;
-                let model = active.model.as_ref()?;
-                let resolved = self.model_sent(model);
-                if model.trim().is_empty() || resolved.trim().is_empty() {
+                let model = &active.model;
+                let resolved = model.as_ref().map(|name| self.model_sent(name));
+                let mut names = model.iter().chain(&resolved);
+                if names.any(|name| name.trim().is_empty()) {
                     return None;
                 }
                 let models = (model.clone(), resolved);

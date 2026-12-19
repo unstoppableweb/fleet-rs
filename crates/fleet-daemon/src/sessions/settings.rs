@@ -525,7 +525,7 @@ impl Env {
         speed: Option<fleet_core::SessionSpeed>,
         guard: Option<crate::reach::SendGuard>,
         (by_person, origin): (bool, crate::ctx::OpenOrigin),
-        expected_pair: Option<super::ModelEffort>,
+        expected_pair: Option<super::SettingsCapture>,
     ) -> ServiceResult<Session> {
         self.check_open()?;
         let (model, reasoning_effort) = (tidy(model), tidy(reasoning_effort));

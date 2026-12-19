@@ -80,7 +80,7 @@ pub(super) struct RowPatch {
     pub(super) permission_mode: Option<PermissionMode>,
     pub(super) speed: Option<fleet_core::SessionSpeed>,
     pub(super) validated_settings: Option<ValidatedSettings>,
-    pub(super) expected_pair: Option<super::ModelEffort>,
+    pub(super) expected_pair: Option<super::SettingsCapture>,
     /// The person asked for it (`Caller::is_person`); only such a model
     /// choice ends a harness's model fault.
     pub(super) by_person: bool,
@@ -112,7 +112,11 @@ impl RowPatch {
     pub(super) fn superseded(&self, row: &Session) -> bool {
         self.expected_pair
             .as_ref()
-            .is_some_and(|(model, effort)| model != &row.model || effort != &row.reasoning_effort)
+            .and_then(|pair| pair.get())
+            .is_some_and(|(model, effort)| {
+                (!self.model.is_keep() && model != &row.model)
+                    || (!self.reasoning_effort.is_keep() && effort != &row.reasoning_effort)
+            })
     }
 
     pub(super) fn check_live_focus(
@@ -183,6 +187,9 @@ impl RowPatch {
                 }
             }
             None => {}
+        }
+        if let Some(pair) = &self.expected_pair {
+            pair.get_or_init(|| (row.model.clone(), row.reasoning_effort.clone()));
         }
         changed |= self.model.apply_to(&mut row.model);
         changed |= self.reasoning_effort.apply_to(&mut row.reasoning_effort);

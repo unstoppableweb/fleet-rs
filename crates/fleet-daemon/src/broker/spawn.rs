@@ -1676,7 +1676,7 @@ impl Inner {
                             || digest != expected.route_digest
                             || resolved != expected.resolved
                             || row.native_sign_in != expected.native_sign_in
-                            || row.model.as_ref() != Some(&expected.model)
+                            || row.model != expected.model
                             || row.reasoning_effort != expected.effort
                             || row.speed != expected.speed
                         {

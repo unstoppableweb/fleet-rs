@@ -564,6 +564,7 @@ impl Inner {
         run.retry_wait.clone_from(&retry_wait);
         if outcome.status == DelegationStatus::Completed {
             run.retries = 0;
+            run.capacity_progress = None;
         }
         let background = ev.background;
         let inner = Arc::clone(self);
@@ -681,9 +682,14 @@ impl Inner {
                         "Delegate {child} generation {}: {message}",
                         stamp.generation
                     );
-                    inner
+                    if !inner
                         .capacity_notice(recipient, CAPACITY_RETRY_CODE, progress)
-                        .await;
+                        .await
+                        && let Some(run) = inner.state.lock().runs.get_mut(&child)
+                        && run.capacity_progress == Some(stamp)
+                    {
+                        run.capacity_progress = None;
+                    }
                 }
                 inner
                     .capacity_notice(child, CAPACITY_RETRY_CODE, message)
@@ -748,7 +754,7 @@ impl Inner {
         });
     }
 
-    async fn capacity_notice(&self, child: SessionId, code: &str, message: String) {
+    async fn capacity_notice(&self, child: SessionId, code: &str, message: String) -> bool {
         let notice = Notice {
             severity: Severity::Warning,
             code: code.into(),
@@ -758,7 +764,9 @@ impl Inner {
         };
         if let Err(error) = self.sessions.post_notice(child, notice).await {
             tracing::warn!(session = %child, %error, "could not save capacity notice");
+            return false;
         }
+        true
     }
 
     pub(super) fn reconcile_retry(self: &Arc<Self>, child: SessionId) {
@@ -2008,6 +2016,7 @@ impl Inner {
                 run.wake_queued = false;
                 run.live_ticket = None;
                 run.retries = 0;
+                run.capacity_progress = None;
             }
             st.bind_notice_generation(child, generation + 1);
             if let Some((from, text, authority)) = followup {

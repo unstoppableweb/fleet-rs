@@ -138,7 +138,9 @@ pub use turn_signal::{
     TurnSignalTap,
 };
 
-type ModelEffort = (Option<CompactString>, Option<CompactString>);
+pub(crate) type ModelEffort = (Option<CompactString>, Option<CompactString>);
+type SettingsCapture = Arc<std::sync::OnceLock<ModelEffort>>;
+type RetryRoute = (Option<u64>, Option<CompactString>);
 
 #[cfg(test)]
 pub(crate) static FAIL_WAIT_EXPIRY_READ: std::sync::LazyLock<crate::test_gate::FailOnce> =
@@ -1918,16 +1920,23 @@ impl SessionManager {
         (model, effort): ModelEffort,
         expected: ModelEffort,
     ) -> ServiceResult<Session> {
+        let undo = |old, to| {
+            if &old == to {
+                Change::Keep
+            } else {
+                Change::of(old)
+            }
+        };
         self.env
             .update_settings_from(
                 id,
-                model.map_or(Change::Reset, Change::Set),
-                effort.map_or(Change::Reset, Change::Set),
+                undo(model, &expected.0),
+                undo(effort, &expected.1),
                 None,
                 None,
                 None,
                 (false, crate::ctx::OpenOrigin::Internal),
-                Some(expected),
+                Some(Arc::new(expected.into())),
             )
             .await
     }
@@ -2066,16 +2075,24 @@ impl SessionManager {
         id: SessionId,
         model: Change<CompactString>,
         reasoning_effort: Change<CompactString>,
-        guard: crate::reach::SendGuard,
-    ) -> ServiceResult<Session> {
-        self.env
-            .update_settings_guarded(id, model, reasoning_effort, None, None, Some(guard), false)
-            .await
+        guard: Option<crate::reach::SendGuard>,
+    ) -> ServiceResult<(Session, Option<ModelEffort>)> {
+        let capture = SettingsCapture::default();
+        let origin = (false, crate::ctx::OpenOrigin::Internal);
+        let pair = Some(capture.clone());
+        let row = self
+            .env
+            .update_settings_from(id, model, reasoning_effort, None, None, guard, origin, pair)
+            .await?;
+        let old = capture
+            .get()
+            .filter(|(name, level)| name != &row.model || level != &row.reasoning_effort);
+        Ok((row, old.cloned()))
     }
 
-    pub(crate) async fn retry_route(&self, row: &Session) -> Option<(Option<u64>, CompactString)> {
+    pub(crate) async fn retry_route(&self, row: &Session) -> Option<RetryRoute> {
         let endpoints = &self.env.deps.endpoints;
-        let model = row.model.as_ref()?;
+        let model = row.model.as_ref();
         endpoints.retry_route(row.endpoint, model).await
     }
 

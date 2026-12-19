@@ -9327,11 +9327,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     resolved model, including endpoint mapping. If either changes or is
     unknown, Fleet refuses the retry.
     Fleet defers child reports and refuses parent follow-ups while the capacity retry is pending.
-    On refusal, Fleet atomically restores both settings only if the model
-    and effort still match the values the follow-up applied.
+    Fleet restores only the fields the refused follow-up changed if they still hold the applied values.
     It waits 60, 120, 300, 600 and 600 s, plus less than 30 s each time.
-    Each scheduled retry posts a notice in both transcripts without waking
-    the parent. The parent gets one final result on completion or exhaustion
+    Each retry adds a child notice and a best-effort parent transcript notice: `Delegate <id> generation <n>: Capacity: retry <k>/5 in <seconds> s`.
+    Fleet logs write errors. Notices do not wake the parent or affect retries. The parent gets one final result on completion or exhaustion
     (`5 retries; 6 tries` after six refusals).
     Stopping only the parent ends its delegates' pending retry waits. Other
     delegate work continues. Reopening the parent does not restore a cancelled

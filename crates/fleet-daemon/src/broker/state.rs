@@ -224,8 +224,8 @@ pub(crate) struct CapacitySettings {
     pub(super) endpoint: Option<EndpointId>,
     pub(super) native_sign_in: Option<bool>,
     pub(crate) route_digest: Option<u64>,
-    pub(crate) model: CompactString,
-    pub(crate) resolved: CompactString,
+    pub(crate) model: Option<CompactString>,
+    pub(crate) resolved: Option<CompactString>,
     pub(super) mode: PermissionMode,
     pub(super) effort: Option<CompactString>,
     pub(super) speed: fleet_core::SessionSpeed,
@@ -369,7 +369,7 @@ pub(crate) struct Run {
     pub(super) reopen_revision: u64,
     pub(super) turn: Option<TurnStamp>,
     pub(super) retries: u8,
-    capacity_progress: Option<(u32, u32)>,
+    pub(super) capacity_progress: Option<TurnStamp>,
     pub(super) retry_sender: Option<RetrySender>,
     pub(super) pending_retry: Option<(TurnStamp, Option<CapacitySettings>, Option<RetrySender>)>,
     pub(super) retry_wait: Option<RetryWait>,
@@ -516,15 +516,14 @@ impl Run {
         number: u32,
     ) -> Option<SessionId> {
         self.retry_wait.as_ref()?.capacity.as_ref()?;
-        let key = (stamp.generation, number);
         if self.rec.generation != stamp.generation
             || self.observed_turn() != Some(stamp)
             || u32::from(self.retries) != number
-            || self.capacity_progress >= Some(key)
+            || self.capacity_progress == Some(stamp)
         {
             return None;
         }
-        self.capacity_progress = Some(key);
+        self.capacity_progress = Some(stamp);
         Some(self.rec.parent)
     }
 

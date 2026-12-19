@@ -35,6 +35,7 @@ const STOPPED_DELEGATE: &str =
 
 /// The model and effort a delegate will run after a message changed them.
 struct Applied {
+    previous: Option<crate::sessions::ModelEffort>,
     model: Option<CompactString>,
     effort: Option<CompactString>,
 }
@@ -439,12 +440,13 @@ impl Inner {
             Err(error) => {
                 self.discard_held_followup(followup_id).await?;
                 if error.code == "delegate_retry_wait"
-                    && let (Some(old), Some(applied)) = (row, settings)
+                    && let Some(applied) = settings
+                    && let Some(previous_settings) = applied.previous
                 {
                     self.sessions
                         .restore_followup_settings(
                             child,
-                            (old.model, old.reasoning_effort),
+                            previous_settings,
                             (applied.model, applied.effort),
                         )
                         .await?;
@@ -737,30 +739,14 @@ impl Inner {
                 })?;
         }
         // A delegating agent never changes a delegate's autonomy.
-        let updated = match guard {
-            Some(guard) => {
-                self.sessions
-                    .update_settings_guarded(
-                        row.id,
-                        model.map_or(Change::Keep, Change::Set),
-                        effort.map_or(Change::Keep, Change::Set),
-                        guard,
-                    )
-                    .await?
-            }
-            None => {
-                self.sessions
-                    .update_settings(
-                        row.id,
-                        model.map_or(Change::Keep, Change::Set),
-                        effort.map_or(Change::Keep, Change::Set),
-                        None,
-                        None,
-                    )
-                    .await?
-            }
-        };
+        let model = model.map_or(Change::Keep, Change::Set);
+        let effort = effort.map_or(Change::Keep, Change::Set);
+        let (updated, previous) = self
+            .sessions
+            .update_settings_guarded(row.id, model, effort, guard)
+            .await?;
         Ok(Applied {
+            previous,
             model: updated.model,
             effort: updated.reasoning_effort,
         })
@@ -862,6 +848,7 @@ impl Inner {
         }
         plan.settings_revision += 1;
         Ok(Applied {
+            previous: None,
             model: model_after,
             effort: effort_after,
         })

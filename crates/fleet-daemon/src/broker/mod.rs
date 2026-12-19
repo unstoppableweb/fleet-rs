@@ -668,6 +668,7 @@ impl SessionHooks for Hooks {
             run.owned_wait = None;
             if person {
                 run.retries = 0;
+                run.capacity_progress = None;
                 run.retry_sender = None;
             }
             run.submit_turn(turn, None);
@@ -750,7 +751,7 @@ impl SessionHooks for Hooks {
         &self,
         event: TurnEnd,
         harness: fleet_core::model::HarnessRef,
-        (model, resolved): (compact_str::CompactString, compact_str::CompactString),
+        (model, resolved): crate::sessions::ModelEffort,
         effort: Option<compact_str::CompactString>,
         (mode, speed): (fleet_core::model::PermissionMode, fleet_core::SessionSpeed),
         (native_sign_in, route_digest): (Option<bool>, Option<u64>),

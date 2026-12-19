@@ -17780,7 +17780,14 @@ async fn capacity_retry_defers_child_report() {
 #[tokio::test]
 async fn capacity_retry_keeps_settings_after_refusal() {
     let (rig, mut attempts) = retry_rig_with_option(1, false).await;
-    let (parent, child) = capacity_delegate(&rig, &mut attempts, None, Some("low")).await;
+    let parent = rig.root_with_harness(HarnessKind::Codex, "fake:").await;
+    let message = format!("!wait\n!fail-retry {CAPACITY}");
+    let args = json!({"agent":"fake:steer=1,dispatch_gate=1", "reasoning_effort":"low",
+        "prompt":format!("!background shell build\n{message}")});
+    let (_, child) = tokio::join!(rig.tool(parent, "fleet_delegate", args), async {
+        refuse_capacity(&rig, retry_dispatch(&mut attempts).await).await
+    });
+    assert_retry_wait(&rig, parent, child).await;
     let host = rig.kernel.broker.tool_host(parent);
     let args = json!({"delegate": child, "message": "continue", "reasoning_effort": "high"});
     let refused = host
@@ -17795,6 +17802,16 @@ async fn capacity_retry_keeps_settings_after_refusal() {
     let retry = retry_dispatch(&mut attempts).await;
     assert_eq!(retry.session, child);
     retry.reply.send(Ok(())).unwrap();
+    rig.turn_ended(child, retry.turn).await;
+    assert_retry_wait(&rig, parent, child).await;
+    let args = json!({"delegate":child,"message":message});
+    rig.tool(parent, "fleet_delegate_message", args).await;
+    refuse_capacity(&rig, retry_dispatch(&mut attempts).await).await;
+    assert_retry_wait(&rig, parent, child).await;
+    wait_for("two parent notices", || async {
+        (parent_capacity_progress(&rig, parent).await.len() == 2).then_some(())
+    })
+    .await;
     rig.kernel.shutdown().await;
 }
 
@@ -17820,14 +17837,14 @@ async fn check_refused_followup_settings(edit: bool, park: bool) {
     let sessions = &rig.kernel.sessions;
     let host = rig.kernel.broker.tool_host(parent);
     let args = json!({
-        "delegate": child, "message": "continue", "model": "fake-fast", "reasoning_effort": "high"
+        "delegate": child, "message": "continue", "model": "fake-fast",
+        "reasoning_effort": (!edit || park).then_some("high")
     });
     let followup = host.call(ToolCallCtx::default(), "fleet_delegate_message", args);
     tokio::pin!(followup);
     wait_for("the follow-up effort", async || {
         let row = sessions.get(child).await.unwrap();
-        if row.reasoning_effort.as_deref() == Some("high") {
-            assert_eq!(row.model.as_deref(), Some("fake-fast"));
+        if row.model.as_deref() == Some("fake-fast") {
             return Some(());
         }
         assert!(futures::poll!(followup.as_mut()).is_pending());
@@ -17867,7 +17884,8 @@ async fn check_refused_followup_settings(edit: bool, park: bool) {
         .unwrap();
     if edit {
         assert_eq!(row.reasoning_effort.as_deref(), Some("medium"));
-        assert_eq!(row.model.as_deref(), Some("fake-fast"));
+        let expected = if park { "fake-fast" } else { "fake-deep" };
+        assert_eq!(row.model.as_deref(), Some(expected));
         return rig.kernel.shutdown().await;
     }
     assert_eq!(row.model.as_deref(), Some("fake-deep"));

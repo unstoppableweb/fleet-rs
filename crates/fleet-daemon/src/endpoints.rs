@@ -1531,14 +1531,20 @@ impl EndpointService {
     pub(crate) async fn retry_route(
         &self,
         id: Option<EndpointId>,
-        model: &CompactString,
-    ) -> Option<(Option<u64>, CompactString)> {
+        model: Option<&CompactString>,
+    ) -> Option<(Option<u64>, Option<CompactString>)> {
+        if model.is_some_and(|name| name.trim().is_empty()) {
+            return None;
+        }
         let Some(id) = id else {
-            return Some((None, model.clone()));
+            return Some((None, model.cloned()));
         };
         let profile = self.get_for_use(id).await.ok()?;
-        let resolved = profile.model_map.get(model).unwrap_or(model);
-        Some((Some(profile_route_digest(&profile)), resolved.clone()))
+        let resolved = model.map(|name| profile.model_map.get(name).unwrap_or(name));
+        if resolved.is_some_and(|name| name.trim().is_empty()) {
+            return None;
+        }
+        Some((Some(profile_route_digest(&profile)), resolved.cloned()))
     }
 
     pub(crate) async fn inherited_endpoint(
