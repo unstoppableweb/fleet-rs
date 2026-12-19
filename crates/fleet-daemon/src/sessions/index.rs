@@ -1210,24 +1210,28 @@ mod tests {
         DURING_LIVENESS.sync_scope(Box::new(|| Liveness::Unknown), || drop(guard));
         let bindings =
             ProcessBindings::new(credentials, SessionId::new(), PermissionMode::Ask, true);
-        for active in [true, false] {
-            let (send, receive) = std::sync::mpsc::sync_channel(2);
+        let (send, receive) = std::sync::mpsc::sync_channel(2);
+        let make_probe = || {
             let observer = Arc::clone(&bindings);
-            let probe = move || {
+            let send = send.clone();
+            Box::new(move || {
                 let state = observer.state.try_lock().expect("probe held binding state");
                 send.try_send((state.active, state.identities.len()))
                     .unwrap();
                 Liveness::Current
-            };
-            DURING_LIVENESS.sync_scope(Box::new(probe), || {
-                if active {
-                    bindings.bind(pid);
-                } else {
-                    bindings.revoke();
-                }
-            });
-            assert_eq!(receive.try_recv().unwrap(), (active, usize::from(active)));
-        }
+            })
+        };
+        // Binding does not sweep exited history (reclaimed at issue/revoke).
+        DURING_LIVENESS.sync_scope(make_probe(), || {
+            bindings.bind(pid);
+        });
+        assert!(receive.try_recv().is_err());
+
+        // Revoking sweeps with the binding state lock released.
+        DURING_LIVENESS.sync_scope(make_probe(), || {
+            bindings.revoke();
+        });
+        assert_eq!(receive.try_recv().unwrap(), (false, 0));
     }
 
     #[test]
