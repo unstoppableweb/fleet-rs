@@ -5994,7 +5994,7 @@ counts against its original placement key, not against other placement keys.
 After removing or changing every entry that names the variable, restart the
 daemon to restore normal inheritance.
 
-On Unix, Fleet appends missing `/opt/homebrew/bin` and `/usr/local/bin` entries to the effective nonempty `PATH` for Claude and ACP launches and Codex thread shells. Explicit removals and empty values are preserved. Codex thread overrides require a UTF-8 `PATH` and respect explicit native shell policy when available.
+On Unix, Fleet appends missing `/opt/homebrew/bin` and `/usr/local/bin` entries to the effective nonempty `PATH` for Claude and ACP launches. Codex app-server launches add them to the inherited `PATH` before explicit process edits, and to the shim-prefixed process `PATH` when Fleet supplies one. Explicit removals and empty values are preserved.
 
 | Daemon environment source or carrier | Does this source add a name to the bound set? | Explicit delivery: what is kept, where, and for whom | Default inheritance **before** removal (not explicit delivery) | Scope in PR 259 |
 |---|---|---|---|---|
@@ -6634,8 +6634,11 @@ shims, takes slots, or tracks slot usage. Use `ferric slots` to see usage.
   ferric did not provide them. The file uses POSIX shell syntax.
 - **Other shells.** Fleet sets the Codex shell environment for the thread and
   disables login-shell execution when the build guard is enabled. Codex's
-  shell policy can still set stale variables. Fleet does not replace the
-  owner's shell policy. ACP has no common shell policy. An ACP adapter's
+  shell policy can still set stale variables. Before setting a thread's inherited UTF-8 `PATH`,
+  Fleet reads the native policy with `config/read`. A native `set.PATH` keeps its order and gains
+  missing fallbacks. Fleet drops its inherited override when native policy supplies no `set.PATH`
+  (including `inherit = "none"` or an exclusion of `PATH`) or the read fails.
+  ACP has no common shell policy. An ACP adapter's
   login profile can replace its `PATH`.
 - **Refusal.** The daemon records the resolved path and file identity of
   both ferric and its cargo shim at startup. It checks these identities at

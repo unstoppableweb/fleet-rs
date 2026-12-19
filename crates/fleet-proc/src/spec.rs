@@ -454,6 +454,10 @@ mod tests {
             env_of(&policy).get("PATH").is_none_or(Option::is_none),
             "explicit PATH removal must win"
         );
+        let policy = EnvPolicy::inherit()
+            .set("PATH", "/fixture/bin")
+            .remove("PATH");
+        assert_eq!(env_of(&policy.with_harness_path()).get("PATH"), Some(&None));
     }
 
     #[test]

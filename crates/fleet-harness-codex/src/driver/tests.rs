@@ -24,6 +24,7 @@ fn spec() -> SessionSpec {
 mod patch_shim {
     use super::*;
     use pretty_assertions::assert_eq;
+    use std::os::unix::ffi::OsStringExt as _;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::{env, fs};
@@ -117,6 +118,38 @@ mod patch_shim {
                 .any(|(name, value)| name == "PATH" && value.is_none())
         );
         assert!(!plan.config.0.contains_key(PATH_KEY));
+    }
+
+    #[test]
+    fn patch_shim_rejects_non_utf8_path() {
+        const FIXTURE: &str = "FLEET_CODEX_INVALID_PATH_FIXTURE";
+        if env::var_os(FIXTURE).is_none() {
+            let output = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "driver::tests::patch_shim::patch_shim_rejects_non_utf8_path",
+                ])
+                .env_clear()
+                .env(FIXTURE, "1")
+                .env(
+                    "PATH",
+                    std::ffi::OsString::from_vec(b"/fixture/\xff".to_vec()),
+                )
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        assert!(
+            matches!(plan_open(&config(temp.path()), &spec()),
+                     Err(HarnessError::Unavailable(message)) if message == "invalid Codex PATH"),
+            "patch shim must reject a non-UTF-8 PATH"
+        );
     }
 
     #[tokio::test]

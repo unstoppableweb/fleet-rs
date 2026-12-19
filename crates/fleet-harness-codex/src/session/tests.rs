@@ -88,6 +88,7 @@ impl Connector for ChannelConnector {
         let (cr, cw) = split(client_io);
         let (sr, sw) = split(server_io);
         let mut server = Server::new(LineReader::new(sr, 1 << 20), sw);
+        server.auto_config();
         let cfg = ConnectionConfig {
             stall_timeout: Duration::from_millis(500),
             thread_inbox_capacity: self.inbox_capacity,
@@ -3463,7 +3464,7 @@ async fn config_read_failure_does_not_fail_the_open() {
     let (sink, _events) = channel(16);
     let driver = rig.driver.clone();
     let mut s = spec();
-    s.env.push(("PATH".into(), None));
+    s.env.push(("PATH".into(), Some("/fixture/bin".into())));
     let open = tokio::spawn(async move { driver.open(s, sink).await });
     let mut server = rig.servers.recv().await.unwrap();
     let read = server.expect("config/read").await;
@@ -3476,6 +3477,68 @@ async fn config_read_failure_does_not_fail_the_open() {
         params["config"],
         json!({"features.plugins": false, "features.apps": false})
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inherited_shell_path_respects_native_policy_with_ambient_mcp_enabled() {
+    const FIXTURE: &str = "FLEET_CODEX_NATIVE_POLICY_FIXTURE";
+    if std::env::var_os(FIXTURE).is_none() {
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "session::tests::inherited_shell_path_respects_native_policy_with_ambient_mcp_enabled",
+            ])
+            .env_clear()
+            .env(FIXTURE, "1")
+            .env("PATH", "/fixture/bin")
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    for (policy, expected) in [
+        (json!({"inherit": "none"}), None),
+        (json!({"exclude": ["PATH"]}), None),
+        (
+            json!({"set": {"PATH": "/native/bin:/usr/local/bin"}}),
+            Some("/native/bin:/usr/local/bin:/opt/homebrew/bin"),
+        ),
+        (Value::Null, None),
+    ] {
+        let Rig {
+            driver,
+            mut servers,
+            ..
+        } = rig(test_config());
+        let (sink, _events) = channel(16);
+        let open = tokio::spawn(async move { driver.open(spec(), sink).await });
+        let mut server = servers.recv().await.unwrap();
+        let read = server.expect("config/read").await;
+        if policy.is_null() {
+            server
+                .send(json!({"id": read["id"], "error": {"code": -32603, "message": "boom"}}))
+                .await;
+        } else {
+            server
+                .reply(
+                    &read,
+                    json!({"config": {"shell_environment_policy": policy}}),
+                )
+                .await;
+        }
+        let params = server.answer_thread_start("th-1").await;
+        open.await.unwrap().unwrap();
+        assert_eq!(
+            params["config"]["shell_environment_policy.set.PATH"].as_str(),
+            expected
+        );
+    }
 }
 
 #[tokio::test]
@@ -3596,6 +3659,7 @@ async fn auto_server(mut server: Server) {
         let req = server.recv().await;
         let method = req["method"].as_str().unwrap_or_default().to_owned();
         match method.as_str() {
+            "config/read" => server.reply(&req, json!({"config": {}})).await,
             "thread/start" => {
                 threads += 1;
                 server
@@ -4594,16 +4658,20 @@ async fn a_failed_replay_drops_the_new_thread_and_leaves_the_old_one_alone() {
 #[tokio::test]
 async fn a_missing_history_file_is_an_error_before_anything_is_started() {
     let home = tempfile::tempdir().unwrap();
-    let mut rig = rig(home_config(home.path()));
+    let mut cfg = home_config(home.path());
+    cfg.extra_env
+        .push(("PATH".into(), Some("/fixture/bin".into())));
+    let mut rig = rig(cfg);
     let (sink, _events) = channel(16);
     let driver = rig.driver.clone();
-    let err = tokio::spawn(async move { driver.open(transition_spec(), sink).await });
+    let mut open = tokio::spawn(async move { driver.open(transition_spec(), sink).await });
     let mut server = rig.servers.recv().await.unwrap();
-    // The driver gives up without a single thread request.
-    let outcome = tokio::time::timeout(Duration::from_secs(5), err)
-        .await
-        .expect("open must fail promptly")
-        .unwrap();
+    // History validation precedes both config reads and thread requests.
+    let outcome = tokio::select! {
+        result = &mut open => result.unwrap(),
+        request = server.recv() => panic!("request before history validation: {}", request["method"]),
+        () = tokio::time::sleep(Duration::from_secs(5)) => panic!("open must fail promptly"),
+    };
     let message = match outcome {
         Err(HarnessError::Protocol(m)) => m,
         other => panic!("expected a protocol error, got {other:?}"),

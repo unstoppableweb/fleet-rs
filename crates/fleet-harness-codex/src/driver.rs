@@ -490,8 +490,8 @@ impl HarnessDriver for CodexDriver {
         let native_provider = spec.endpoint.is_none()
             && matches!(plan.kind, OpenKind::Resume { .. } | OpenKind::Fork { .. })
             && !config.0.contains_key("model_provider");
-        if self.cfg.disable_ambient_mcp || native_provider {
-            check_admission(plan.build_check.as_ref())?;
+        // Transitions prepare config after checking that history can be carried over.
+        if !matches!(plan.kind, OpenKind::Transition { .. }) {
             self.prepare_thread_config(&conn, &plan, &mut config, native_provider)
                 .await?;
         }
@@ -588,7 +588,7 @@ impl CodexDriver {
         .await
     }
 
-    /// Resolves native auth on resume and disables ambient MCP when requested.
+    /// Resolves native auth and shell policy, and disables ambient MCP when requested.
     /// A provider lookup must succeed: falling back can reuse a proxy the
     /// person explicitly switched away from.
     async fn prepare_thread_config(
@@ -598,20 +598,39 @@ impl CodexDriver {
         config: &mut ThreadConfig,
         native_provider: bool,
     ) -> Result<(), HarnessError> {
+        if !(self.cfg.disable_ambient_mcp || native_provider || plan.inherited_shell_path) {
+            return Ok(());
+        }
+        check_admission(plan.build_check.as_ref())?;
         let params = ConfigReadParams {
             cwd: Some(plan.cwd.clone()),
         };
-        let response: ConfigReadResponse = match conn
-            .request(client::CONFIG_READ, &params, self.cfg.request_timeout)
-            .await
-        {
+        let method = client::CONFIG_READ;
+        let timeout = self.cfg.request_timeout;
+        let started = tokio::time::Instant::now();
+        let response = match conn.reserve_for(method, timeout).await {
+            Ok(slot) => {
+                // The build guard can change while the writer queue is full.
+                check_admission(plan.build_check.as_ref())?;
+                match conn.submit(slot, method, &params) {
+                    Ok(request) => {
+                        request
+                            .response(timeout.saturating_sub(started.elapsed()))
+                            .await
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        };
+        let response: ConfigReadResponse = match response {
             Ok(response) => response,
             Err(err) if native_provider => return Err(err.into()),
             Err(err) => {
                 if plan.inherited_shell_path {
                     config.0.remove(SHELL_PATH_KEY);
                 }
-                warn!(%err, "config/read failed; ambient MCP servers stay enabled for this thread");
+                warn!(%err, "config/read failed; using available thread configuration");
                 return Ok(());
             }
         };
@@ -843,7 +862,7 @@ impl CodexDriver {
         &self,
         conn: &Connection,
         plan: &OpenPlan,
-        config: ThreadConfig,
+        mut config: ThreadConfig,
         source: &str,
         release_source: bool,
         sink: &EventSink,
@@ -852,6 +871,8 @@ impl CodexDriver {
         #[cfg(test)]
         let budget = budget.min(self.rollout_entry_budget);
         let seed = Self::load_seed(conn, source, budget).await?;
+        self.prepare_thread_config(conn, plan, &mut config, false)
+            .await?;
         let (response, inbox) = self
             .start_thread(
                 conn,
@@ -1365,10 +1386,13 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
             let shim = publish_patch_shim(dir, target)?;
             if let Some(base) = shell_path.as_deref().or(path.as_deref())
                 && !base.is_empty()
-                && let Ok(Ok(joined)) =
+            {
+                let Ok(Ok(joined)) =
                     env::join_paths(std::iter::once(shim).chain(env::split_paths(base)))
                         .map(OsString::into_string)
-            {
+                else {
+                    return Err(HarnessError::Unavailable("invalid Codex PATH".into()));
+                };
                 if !explicit_path {
                     profile = profile.with_session_env(vec![(
                         "PATH".into(),
