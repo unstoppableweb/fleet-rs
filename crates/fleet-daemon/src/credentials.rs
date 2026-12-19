@@ -42,6 +42,8 @@ use crate::ctx::{Caller, Evidence, ProcessIdentity, SessionCaller};
 /// Codex `app-server` or an ACP adapter process.
 pub type Served = Vec<SessionId>;
 
+pub(crate) struct ToolBusy;
+
 pub(crate) struct ProbedToolCaller<'a> {
     credentials: &'a Credentials,
     session: SessionId,
@@ -51,24 +53,33 @@ pub(crate) struct ProbedToolCaller<'a> {
 }
 
 impl ProbedToolCaller<'_> {
-    pub(crate) fn with_authority<T>(
-        self,
+    pub(crate) fn try_with_authority<T>(
+        &self,
         mcp_epoch: Option<u64>,
-        use_authority: impl FnOnce() -> T,
-    ) -> Option<T> {
-        let inner = self.credentials.inner.lock();
-        let issued = inner.issued.get(&self.session)?;
-        let bound = inner.processes.get(&self.root)?;
+        use_authority: impl FnOnce() -> Option<T>,
+    ) -> Result<Option<T>, ToolBusy> {
+        let inner = self.credentials.inner.try_lock().ok_or(ToolBusy)?;
+        let Some(bound) = inner.processes.get(&self.root) else {
+            return Ok(None);
+        };
         if let Some(epoch) = mcp_epoch
             && (bound.len() != 1
-                || inner.served_ever.get(&self.root)?.len() != 1
+                || inner
+                    .served_ever
+                    .get(&self.root)
+                    .is_none_or(|ids| ids.len() != 1)
                 || inner.process_floors.get(&self.root) != Some(&PermissionMode::FullAccess)
                 || !self.credentials.authority_settled(epoch))
         {
-            return None;
+            return Ok(None);
         }
-        (issued.generation == self.generation && bound.contains(&(self.session, self.binding)))
-            .then(use_authority)
+        let issued = inner.issued.get(&self.session);
+        if issued.is_none_or(|entry| entry.generation != self.generation)
+            || !bound.contains(&(self.session, self.binding))
+        {
+            return Ok(None);
+        }
+        Ok(use_authority())
     }
 }
 
@@ -169,7 +180,7 @@ pub(crate) enum Liveness {
 
 #[cfg(test)]
 tokio::task_local! {
-    pub(crate) static DURING_LIVENESS: Box<dyn Fn()>;
+    pub(crate) static DURING_LIVENESS: Box<dyn Fn() -> Liveness>;
 }
 
 /// [`Liveness`] from the OS. A missing start time is `Gone` only when
@@ -177,7 +188,9 @@ tokio::task_local! {
 /// it is `Unknown`, never taken for an exit.
 pub(crate) fn os_liveness(identity: ProcessIdentity) -> Liveness {
     #[cfg(test)]
-    let _ = DURING_LIVENESS.try_with(|check| check());
+    if let Ok(answer) = DURING_LIVENESS.try_with(|check| check()) {
+        return answer;
+    }
     #[cfg(any(target_os = "macos", windows))]
     let observation = fleet_proc::process_start_time_and_exit(identity.pid);
     #[cfg(not(any(target_os = "macos", windows)))]
@@ -707,11 +720,12 @@ impl Credentials {
         }
     }
 
-    pub(crate) fn probe_tool_caller(
+    pub(crate) fn with_tool_probe<T>(
         &self,
         caller: &Caller,
         generation: u64,
-    ) -> Option<ProbedToolCaller<'_>> {
+        mut check: impl FnMut(&ProbedToolCaller<'_>) -> Result<Option<T>, ToolBusy>,
+    ) -> Option<T> {
         let Caller::Session(SessionCaller {
             session: Some(session),
             harness: Some(root),
@@ -729,13 +743,22 @@ impl Credentials {
             let (_, binding) = bound.iter().find(|(id, _)| id == session)?;
             *binding
         };
-        ((self.probe)(*root) == Liveness::Current).then_some(ProbedToolCaller {
+        let probed = ProbedToolCaller {
             credentials: self,
             session: *session,
             root: *root,
             generation,
             binding,
-        })
+        };
+        for _ in 0..=AUTHORITY_RECHECKS {
+            if (self.probe)(*root) != Liveness::Current {
+                return None;
+            }
+            if let Ok(result) = check(&probed) {
+                return result;
+            }
+        }
+        None
     }
 
     fn revoke(&self, session: &SessionId, generation: u64) {
@@ -1300,18 +1323,18 @@ mod tests {
                     PermissionMode::Ask,
                 )
             };
-            let binding = bind();
-            let probed = registry.probe_tool_caller(&caller, guard.generation)?;
-            let _binding = if rebind {
-                drop(binding);
-                bind()
-            } else {
-                binding
-            };
+            let mut binding = Some(bind());
             let mut called = false;
-            let result = probed.with_authority(None, || {
-                assert!(registry.inner.try_lock().is_none());
-                called = true;
+            let result = registry.with_tool_probe(&caller, guard.generation, |probed| {
+                if rebind {
+                    drop(binding.take());
+                    binding = Some(bind());
+                }
+                probed.try_with_authority(None, || {
+                    assert!(registry.inner.try_lock().is_none());
+                    called = true;
+                    Some(())
+                })
             });
             assert_eq!(called, result.is_some());
             result

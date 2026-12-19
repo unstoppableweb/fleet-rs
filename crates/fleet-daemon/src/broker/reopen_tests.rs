@@ -115,6 +115,38 @@ async fn run_tool_refusal(case: &str) {
         assert_eq!(error.code, ErrorCode::Unauthorized);
     };
     match case {
+        "exit_on_retry" => {
+            use crate::credentials::{DURING_LIVENESS, Liveness};
+            let sessions = &rig.kernel.sessions;
+            let (ready, held) = std::sync::mpsc::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let probes = Arc::new(AtomicUsize::new(0));
+            let calls = Arc::clone(&probes);
+            let probe = move || {
+                if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Liveness::Current
+                } else {
+                    Liveness::Gone
+                }
+            };
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    sessions.hold_tool_row_for_test(session, || {
+                        ready.send(()).unwrap();
+                        let _ = wait.recv_timeout(WAIT);
+                    });
+                });
+                held.recv_timeout(WAIT).unwrap();
+                let reply = DURING_LIVENESS.sync_scope(Box::new(probe), || {
+                    sessions.with_tool_caller(&both.caller, Some(generation), |_| {
+                        panic!("a stale probe must not start the write")
+                    })
+                });
+                release.send(()).unwrap();
+                assert_eq!(reply, None::<()>);
+                assert_eq!(probes.load(Ordering::Relaxed), 2);
+            });
+        }
         "revoke_during_probe" => {
             let sessions = Arc::clone(&rig.kernel.sessions);
             let registry = Arc::clone(credentials);
@@ -122,15 +154,8 @@ async fn run_tool_refusal(case: &str) {
                 registry
                     .try_revoke_for_test(session)
                     .expect("the liveness probe must not hold the credential lock");
-                let (done, checked) = std::sync::mpsc::channel();
-                let sessions = Arc::clone(&sessions);
-                std::thread::spawn(move || {
-                    sessions.check_tool_locks_free(session);
-                    let _ = done.send(());
-                });
-                checked
-                    .recv_timeout(WAIT)
-                    .expect("the liveness probe must not hold the session locks");
+                sessions.check_tool_locks_free(session);
+                crate::credentials::Liveness::Current
             };
             let reply = crate::credentials::DURING_LIVENESS.sync_scope(Box::new(probe), || {
                 rig.kernel
@@ -283,6 +308,11 @@ async fn run_tool_refuses_exited_root_at_dispatch() {
 #[tokio::test]
 async fn run_tool_refuses_reopen_before_response() {
     run_tool_refusal("reopen_after_dispatch").await;
+}
+
+#[tokio::test]
+async fn run_tool_checks_for_process_exit_after_contention() {
+    run_tool_refusal("exit_on_retry").await;
 }
 
 #[tokio::test]
