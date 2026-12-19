@@ -1551,6 +1551,9 @@ mod tests {
     #[tokio::test]
     async fn delegation_survives_both_stages_and_grant_equality_checks_every_root_field() {
         use std::sync::Mutex;
+
+        use crate::delegation::FirstPartyClient::{Discord, Slack};
+
         struct Capture {
             calls: Mutex<Vec<(AuthStage, DelegationClaim)>>,
             first: Grant,
@@ -1576,8 +1579,7 @@ mod tests {
         let root = identity();
         let other = identity();
         let expires_at_ms = 1_700_000_000_000;
-        let first_party_client = Some(crate::delegation::FirstPartyClient::Slack);
-        let claim = HostedDelegation {
+        let claim_for = |first_party_client| HostedDelegation {
             root_public_key: *root.public_key(),
             session_public_key: *initiator_identity.public_key(),
             expires_at_ms,
@@ -1588,7 +1590,7 @@ mod tests {
                 first_party_client,
             )),
         };
-        let first = Grant {
+        let grant_for = |first_party_client| Grant {
             kind: DeviceKind::Hosted,
             kind_authenticated: true,
             delegated: Some(DelegatedGrant {
@@ -1598,23 +1600,30 @@ mod tests {
                 first_party_client,
             }),
         };
-        let mut variants = vec![first.clone()];
-        let mut missing = first.clone();
+        let slack = Some(Slack);
+        let mut variants = vec![
+            (None, grant_for(None), true),
+            (slack, grant_for(slack), true),
+            (None, grant_for(slack), false),
+            (slack, grant_for(None), false),
+            (slack, grant_for(Some(Discord)), false),
+        ];
+        let mut missing = grant_for(slack);
         missing.delegated = None;
-        variants.push(missing);
-        for field in 0..4 {
-            let mut changed = first.clone();
+        variants.push((slack, missing, false));
+        for field in 0..3 {
+            let mut changed = grant_for(slack);
             let delegated = changed.delegated.as_mut().unwrap();
             match field {
                 0 => delegated.root_device = other.device_id(),
                 1 => delegated.root_key = *other.public_key(),
-                2 => delegated.expires_at_ms += 1,
-                _ => delegated.first_party_client = None,
+                _ => delegated.expires_at_ms += 1,
             }
-            variants.push(changed);
+            variants.push((slack, changed, false));
         }
-        for last in variants {
-            let equal = last == first;
+        for (client, last, accepted) in variants {
+            let claim = claim_for(client);
+            let first = grant_for(client);
             let policy = Capture {
                 calls: Mutex::default(),
                 first: first.clone(),
@@ -1644,7 +1653,10 @@ mod tests {
             let result = responder
                 .on_hello3(&responder_identity, &hello3, presence(), &policy)
                 .await;
-            if equal {
+            let delegated = policy.last.delegated.as_ref();
+            let end = delegated.and_then(|grant| grant.first_party_client);
+            assert_eq!(result.is_ok(), accepted, "client: {client:?} -> {end:?}");
+            if accepted {
                 assert_eq!(result.unwrap().0.grant, Some(first.clone()));
             } else {
                 assert_eq!(result.unwrap_err().abort_message(), REFUSED_AT_HELLO3);
