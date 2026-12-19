@@ -462,6 +462,24 @@ unsafe fn open_rel_raw_checked(
     }
 }
 
+type Step<'a> = &'a dyn Fn() -> io::Result<()>;
+pub(crate) fn open_rel_checked(
+    dir: &File,
+    name: Option<&OsStr>,
+    (acc, share, kind, ci): (u32, u32, ChildKind, bool),
+    chk: Step<'_>,
+) -> io::Result<File> {
+    chk()?;
+    let oa = u32::from(ci) * OBJ_CASE_INSENSITIVE;
+    let sp = (acc, share, ChildDisposition::OpenExisting, kind, oa);
+    // SAFETY: Null security descriptor is always valid for `open_rel_raw_checked`.
+    unsafe {
+        open_rel_raw_checked(dir, name, sp, null_mut(), true, |f| {
+            chk().and_then(|()| validate_opened_identity(file_identity(f)?, kind).map(|_| ()))
+        })
+    }
+}
+
 unsafe fn open_rel_raw(
     dir: &File,
     name: Option<&OsStr>,
@@ -649,7 +667,8 @@ fn parse_unc_walk(rest: &[u16]) -> io::Result<(Vec<u16>, &[u16])> {
     Ok((r, tail))
 }
 
-fn open_root_no_follow(root_w: &[u16], acc: u32, share: u32) -> io::Result<File> {
+fn open_root_no_follow(root_w: &[u16], acc: u32, share: u32, chk: Step<'_>) -> io::Result<File> {
+    chk()?;
     let (p, fl) = (root_w.as_ptr(), 0x0220_0000); // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
     // SAFETY: `root_w` is NUL-terminated UTF-16.
     let raw = unsafe { CreateFileW(p, acc, share, ptr::null(), 3, fl, null_mut()) };
@@ -658,6 +677,7 @@ fn open_root_no_follow(root_w: &[u16], acc: u32, share: u32) -> io::Result<File>
     }
     // SAFETY: `CreateFileW` succeeded and returned an owned handle.
     let file = unsafe { File::from_raw_handle(raw) };
+    chk()?;
     let _ = validate_opened_identity(file_identity(&file)?, ChildKind::Directory)?;
     Ok(file)
 }
@@ -696,12 +716,16 @@ fn check_component_long_name(file: &File, req: &OsStr, ci: bool) -> io::Result<(
         .ok_or_else(|| err_k(ErrorKind::InvalidInput, "short filename alias"))
 }
 
-fn walk_dirs_pinned(
+fn walk_dirs_pinned(rw: &[u16], ds: &[OsString], a: u32, s: u32, oa: u32) -> io::Result<Vec<File>> {
+    walk_dirs_chk(rw, ds, a, s, oa, &|| Ok(()))
+}
+fn walk_dirs_chk(
     root_w: &[u16],
     dirs: &[OsString],
     leaf_acc: u32,
     leaf_share: u32,
     oa: u32,
+    chk: Step<'_>,
 ) -> io::Result<Vec<File>> {
     let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let (ra, rs) = if dirs.is_empty() {
@@ -710,12 +734,8 @@ fn walk_dirs_pinned(
         (mid, SHARE_NO_DELETE)
     };
     let mut pinned = Vec::with_capacity(dirs.len() + 1);
-    pinned.push(open_root_no_follow(root_w, ra, rs)?);
-    let (last, oe, dk) = (
-        dirs.len().saturating_sub(1),
-        ChildDisposition::OpenExisting,
-        ChildKind::Directory,
-    );
+    pinned.push(open_root_no_follow(root_w, ra, rs, chk)?);
+    let (last, dk) = (dirs.len().saturating_sub(1), ChildKind::Directory);
     let ci = (oa & OBJ_CASE_INSENSITIVE) != 0;
     for (i, comp) in dirs.iter().enumerate() {
         let (acc, share) = if i == last {
@@ -724,8 +744,8 @@ fn walk_dirs_pinned(
             (mid, SHARE_NO_DELETE)
         };
         let cur = pinned.last().ok_or_else(|| io::Error::other("no root"))?;
-        // SAFETY: Null security descriptor is always valid for `open_child_raw`.
-        let next = unsafe { open_child_raw(cur, comp, (acc, share, oe, dk, oa), null_mut()) }?;
+        let next = open_rel_checked(cur, Some(comp), (acc, share, dk, ci), chk)?;
+        chk()?;
         check_component_long_name(&next, comp, ci)?;
         pinned.push(next);
     }
@@ -758,6 +778,9 @@ pub fn open_dir_walk_pinned_no_follow(path: &Path) -> io::Result<PinnedParent> {
 /// # Errors
 /// Fails on root-only/relative/device paths, trailing separators, intermediate reparse points, or OS errors.
 pub fn open_parent_and_leaf_no_follow(path: &Path) -> io::Result<(PinnedParent, OsString)> {
+    open_parent_chk(path, &|| Ok(()))
+}
+pub(crate) fn open_parent_chk(path: &Path, chk: Step<'_>) -> io::Result<(PinnedParent, OsString)> {
     if path.as_os_str().encode_wide().last().is_some_and(is_sep) {
         return Err(err_k(
             ErrorKind::InvalidInput,
@@ -769,7 +792,8 @@ pub fn open_parent_and_leaf_no_follow(path: &Path) -> io::Result<(PinnedParent, 
         .pop()
         .ok_or_else(|| err_k(ErrorKind::InvalidInput, "path has no leaf"))?;
     let trav = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-    let ancestors = walk_dirs_pinned(&root_w, &parts, trav, SHARE_NO_DELETE, OBJ_CASE_INSENSITIVE)?;
+    let (s, oa) = (SHARE_NO_DELETE, OBJ_CASE_INSENSITIVE);
+    let ancestors = walk_dirs_chk(&root_w, &parts, trav, s, oa, chk)?;
     Ok((PinnedParent { ancestors }, leaf))
 }
 
@@ -858,7 +882,8 @@ fn walk_existing_prefix_pinned_inner(
         return Err(err_k(ErrorKind::InvalidInput, "path has no leaf"));
     }
     let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-    let mut pinned = vec![open_root_no_follow(&root_w, mid, SHARE_NO_DELETE)?];
+    let sh = SHARE_NO_DELETE;
+    let mut pinned = vec![open_root_no_follow(&root_w, mid, sh, &|| Ok(()))?];
     let (parent_count, oe, dk) = (
         parts.len() - 1,
         ChildDisposition::OpenExisting,

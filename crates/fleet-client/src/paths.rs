@@ -296,7 +296,16 @@ fn runtime_read_timeout() -> io::Error {
 
 #[cfg(windows)]
 pub(crate) fn read_file_checked(p: &Path, active: &dyn Fn() -> bool) -> io::Result<Vec<u8>> {
-    use std::io::Read as _;
+    let mut f = fleet_core::win_ipc_acl::open_private_read_no_retry_checked(p, active)?;
+    active().then_some(()).ok_or_else(runtime_read_timeout)?;
+    read_bounded(f.metadata()?.len(), &mut f, active)
+}
+#[cfg(windows)]
+pub(crate) fn read_bounded(
+    len: u64,
+    f: &mut impl io::Read,
+    active: &dyn Fn() -> bool,
+) -> io::Result<Vec<u8>> {
     let check = || active().then_some(()).ok_or_else(runtime_read_timeout);
     let too_big = || {
         io::Error::new(
@@ -304,9 +313,6 @@ pub(crate) fn read_file_checked(p: &Path, active: &dyn Fn() -> bool) -> io::Resu
             "runtime file exceeds size limit",
         )
     };
-    let mut f = fleet_core::win_ipc_acl::open_private_read_no_retry_checked(p, active)?;
-    check()?;
-    let len = f.metadata()?.len();
     if len > MAX_RUNTIME_FILE_BYTES {
         return Err(too_big());
     }

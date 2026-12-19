@@ -2856,9 +2856,17 @@ async fn windows_handshake_write_stops_after_deadline() {
 #[cfg(windows)]
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn windows_runtime_file_guards_and_inflight_pipe_not_found() {
-    use crate::paths::read_file_checked as read_chk;
+    use crate::paths::{read_bounded as rb, read_file_checked as read_chk};
     use std::io::ErrorKind as K;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    struct CountRd(usize, usize);
+    impl std::io::Read for CountRd {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            let n = b.len().min(self.1);
+            (self.0, self.1) = (self.0 + 1, self.1 - n);
+            Ok(n)
+        }
+    }
 
     let dir = tempfile::tempdir().unwrap();
     let (plain, priv_dir) = (dir.path().join("plain"), dir.path().join("priv"));
@@ -2873,11 +2881,16 @@ async fn windows_runtime_file_guards_and_inflight_pipe_not_found() {
     assert_eq!(rd(&hl_src), K::PermissionDenied);
     assert_eq!(rd(&priv_dir), K::PermissionDenied);
     assert_eq!(rd(&big), K::InvalidData);
+    let (mut r0, mut r1, k) = (CountRd(0, 65_537), CountRd(0, 65_537), AtomicUsize::new(0));
+    assert!(rb(65_537, &mut r0, &|| true).unwrap_err().kind() == K::InvalidData && r0.0 == 0);
+    assert!(rb(16, &mut r1, &|| true).unwrap_err().kind() == K::InvalidData && r1.0 == 9);
+    let open = fleet_core::win_ipc_acl::open_private_read_no_retry_checked;
+    drop(open(&ch, &|| k.fetch_add(1, Relaxed) < usize::MAX).unwrap());
     let (n, c) = (AtomicUsize::new(0), AtomicUsize::new(0));
-    let pre = read_chk(&big, &|| n.fetch_add(1, Relaxed) != 4).unwrap_err();
+    let pre = read_chk(&big, &|| n.fetch_add(1, Relaxed) != k.load(Relaxed)).unwrap_err();
     assert_eq!(pre.kind(), K::TimedOut);
     assert_eq!(pre.to_string(), "runtime file read timed out");
-    let mid = read_chk(&ch, &|| c.fetch_add(1, Relaxed) != 6).unwrap_err();
+    let mid = read_chk(&ch, &|| c.fetch_add(1, Relaxed) != k.load(Relaxed) + 2).unwrap_err();
     assert_eq!(mid.kind(), K::TimedOut);
 
     let pipe = format!(r"\\.\pipe\fleetd-{:016x}", std::process::id() ^ 0x7777);

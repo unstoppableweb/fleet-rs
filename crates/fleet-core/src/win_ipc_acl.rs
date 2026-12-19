@@ -434,10 +434,15 @@ fn apply_protected_dacl(file: &File, sd: Raw) -> io::Result<()> {
     )
 }
 
+type Step<'a> = &'a dyn Fn() -> io::Result<()>;
 /// Strictly verifies `file` is a non-reparse file/dir owned by the current user with a protected
 /// owner-only full-control DACL.
 pub fn verify_private_handle(file: &File, expect_dir: bool) -> io::Result<()> {
+    verify_private_handle_step(file, expect_dir, &|| Ok(()))
+}
+fn verify_private_handle_step(file: &File, expect_dir: bool, step: Step<'_>) -> io::Result<()> {
     let chk = |ok: bool, msg| ok.then_some(()).ok_or_else(|| denied(msg));
+    step()?;
     let id = win_fs::file_identity(file)?;
     let t_ok = !id.is_reparse_point() && id.is_dir() == expect_dir;
     chk(
@@ -445,7 +450,9 @@ pub fn verify_private_handle(file: &File, expect_dir: bool) -> io::Result<()> {
         "bad type or hard link",
     )?;
     let _ = id.stable_id()?;
+    step()?;
     let (_ub, usid) = current_user_sid()?;
+    step()?;
     let (sd, ow, dc, _guard) = query_owner_and_dacl(file)?;
     let (mut ctrl, mut rev) = (0u16, 0u32);
     // SAFETY: `ow`, `usid`, and `sd` are valid inside `_guard` (`SE_DACL_PROTECTED` = 0x1000).
@@ -526,17 +533,22 @@ fn retry_sharing_until<T>(
 }
 
 fn verify_trusted_parent_dir(parent_dir: &File) -> io::Result<()> {
+    verify_trusted_parent_step(parent_dir, &|| Ok(()))
+}
+fn verify_trusted_parent_step(parent_dir: &File, step: Step<'_>) -> io::Result<()> {
+    step()?;
     let expected = win_fs::file_identity(parent_dir)?.stable_id()?;
-    let dir = win_fs::reopen_dir_handle_no_follow(
-        parent_dir,
-        win_fs::FILE_READ_ATTRIBUTES | win_fs::READ_CONTROL | win_fs::SYNCHRONIZE,
-        win_fs::SHARE_ALL,
-    )?;
+    let acc = win_fs::FILE_READ_ATTRIBUTES | win_fs::READ_CONTROL | win_fs::SYNCHRONIZE;
+    let sp = (acc, win_fs::SHARE_ALL, win_fs::ChildKind::Directory, false);
+    let dir = win_fs::open_rel_checked(parent_dir, None, sp, step)?;
+    step()?;
     let id = win_fs::file_identity(&dir)?;
     if id.is_reparse_point() || !id.is_dir() || id.stable_id()? != expected {
         return Err(denied("parent is not a regular directory"));
     }
+    step()?;
     let (_ub, usid) = current_user_sid()?;
+    step()?;
     let (_, owner, dacl, _guard) = query_owner_and_dacl(&dir)?;
     verify_strict_owner(owner, usid)?;
     verify_no_untrusted_write(dacl, usid)
@@ -713,24 +725,14 @@ fn open_private_existing_checked(
     };
     chk()?;
     let abs = resolve_walk_path(path)?;
-    let (parent, leaf) =
-        retry_sharing_until(deadline, || win_fs::open_parent_and_leaf_no_follow(&abs))?;
-    chk()?;
-    verify_trusted_parent_dir(parent.dir())?;
-    chk()?;
+    let (parent, leaf) = retry_sharing_until(deadline, || win_fs::open_parent_chk(&abs, &chk))?;
+    verify_trusted_parent_step(parent.dir(), &chk)?;
+    let sp = (access, share, win_fs::ChildKind::Any, true);
     let file = retry_sharing_until(deadline, || {
-        win_fs::open_child_no_follow(
-            parent.dir(),
-            &leaf,
-            access,
-            share,
-            win_fs::ChildDisposition::OpenExisting,
-            win_fs::ChildKind::Any,
-        )
+        win_fs::open_rel_checked(parent.dir(), Some(&leaf), sp, &chk)
     })
     .map_err(map_dir_as_denied)?;
-    chk()?;
-    verify_private_handle(&file, false)?;
+    verify_private_handle_step(&file, false, &chk)?;
     drop(parent);
     Ok(file)
 }
@@ -1441,6 +1443,7 @@ mod tests {
 
     #[test]
     fn retry_sharing_until_respects_deadline_and_no_retry_read_fails_immediately() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         use std::time::{Duration, Instant};
 
         // Expired deadline runs one attempt and zero retries.
@@ -1481,10 +1484,20 @@ mod tests {
         let run_dir = base_dir.path().join("run");
         ensure_private_dir(&run_dir).unwrap();
         let excl_path = run_dir.join("excl.stderr");
-        let _excl = create_private_file_new(&excl_path).unwrap();
+        let excl = create_private_file_new(&excl_path).unwrap();
         let start = Instant::now();
         let err = open_private_read_no_retry(&excl_path).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(32));
         assert!(start.elapsed() < Duration::from_millis(100));
+        drop(excl);
+        let (n, d) = (AtomicUsize::new(0), run_dir.ancestors().count() - 1);
+        let run = |f: &dyn Fn() -> bool| open_private_read_no_retry_checked(&excl_path, f);
+        drop(run(&|| n.fetch_add(1, Relaxed) < usize::MAX).unwrap());
+        assert_eq!(n.load(Relaxed), 14 + 3 * d);
+        for stop in 0..n.load(Relaxed) {
+            let c = AtomicUsize::new(0);
+            let k = run(&|| c.fetch_add(1, Relaxed) < stop).unwrap_err().kind();
+            assert!(k == io::ErrorKind::TimedOut && c.load(Relaxed) == stop + 1);
+        }
     }
 }
