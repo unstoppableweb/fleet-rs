@@ -333,6 +333,7 @@ pub(crate) struct Run {
     /// The run is being settled by the event consumer; other paths leave it.
     pub(crate) settling: bool,
     pub(crate) settlement_pending: bool,
+    pub(super) pending_expiry: Option<crate::sessions::OwnedEnd>,
     pub(super) settlement_waiters: Vec<oneshot::Sender<bool>>,
     pub(super) resume_after_stop: bool,
     pub(crate) pending_end: Option<Uuid>,
@@ -457,6 +458,7 @@ impl Run {
             reservation: None,
             settling: false,
             settlement_pending: false,
+            pending_expiry: None,
             settlement_waiters: Vec::new(),
             resume_after_stop: false,
             pending_end: None,
@@ -623,6 +625,7 @@ impl Run {
 
     pub(super) fn reset_turns(&mut self, keep_wait: bool) {
         self.turn_life = Uuid::now_v7();
+        self.pending_expiry = None;
         self.installing = None;
         self.delivery_teardown = None;
         self.turn = None;

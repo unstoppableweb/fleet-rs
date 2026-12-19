@@ -19015,7 +19015,7 @@ async fn expired_tasks_free_permit() {
 async fn reordered_tasks_keep_deadline() {
     let (rig, root) = delegate_open_fixture(None).await;
     enable_cutover(&rig).await;
-    let prompt = "!background shell A\n!background shell B";
+    let prompt = "!background-norun shell A\n!background shell B";
     let args = json!({"agent": "fake:chunks=1", "prompt": prompt});
     let out = rig.tool(root, "fleet_delegate", args).await;
     let child = out["delegate"].as_str().unwrap().parse().unwrap();
@@ -19023,6 +19023,8 @@ async fn reordered_tasks_keep_deadline() {
     expire_background(&rig, child);
     check_timeout(&rig, root, child).await;
     let mut tasks = rig.kernel.sessions.get(child).await.unwrap().background;
+    assert!(tasks[0].run.is_none());
+    tasks[0].token = None;
     tasks.swap(0, 1);
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(299)).await;
@@ -19104,6 +19106,25 @@ async fn parked_stop_beats_expiry() {
     wait_for_retry_settlement(&rig, root, child).await;
     let result = retry_generation(&rig, root, child).await.record;
     assert_eq!(result.status, DelegationStatus::Stopped);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn parked_expiry_before_stop() {
+    let (rig, root, child) = parked_wait().await;
+    let inner = rig.inner();
+    let (ready, write) = inner.gates.background_expiring.arm(child);
+    let (pending, settle) = inner.persist.before_settle.arm(child);
+    expire_background(&rig, child);
+    tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+    let (written, project) = inner.gates.background_expiring.arm(child);
+    write.send(()).unwrap();
+    tokio::time::timeout(WAIT, written).await.unwrap().unwrap();
+    rig.kernel.sessions.stop(child).await.unwrap();
+    tokio::time::timeout(WAIT, pending).await.unwrap().unwrap();
+    project.send(()).unwrap();
+    settle.send(()).unwrap();
+    check_timeout(&rig, root, child).await;
     rig.kernel.shutdown().await;
 }
 

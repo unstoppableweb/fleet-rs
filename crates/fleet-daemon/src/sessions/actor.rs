@@ -1633,18 +1633,32 @@ pub(super) struct Actor {
     flush_interval: Duration,
 }
 
+#[derive(PartialEq)]
+enum GraceKey {
+    Token(ItemId),
+    Unkeyed(CompactString, background::BackgroundKind, Timestamp),
+}
+
+fn grace_key(task: &BackgroundTask) -> GraceKey {
+    match task.token {
+        Some(token) if task.run.is_some() && !task.cut => GraceKey::Token(token),
+        _ => GraceKey::Unkeyed(task.id.clone(), task.kind, task.started_at),
+    }
+}
+
 struct BackgroundGrace {
     at: Instant,
-    tokens: Vec<Option<ItemId>>,
+    tokens: Vec<GraceKey>,
     notified: bool,
 }
 
 impl BackgroundGrace {
     fn matches(&self, tasks: &[BackgroundTask]) -> bool {
+        let tasks: Vec<_> = tasks.iter().map(grace_key).collect();
         tasks.len() == self.tokens.len()
             && self.tokens.iter().all(|token| {
                 self.tokens.iter().filter(|other| *other == token).count()
-                    == tasks.iter().filter(|task| task.token == *token).count()
+                    == tasks.iter().filter(|other| *other == token).count()
             })
     }
 }
@@ -10949,7 +10963,7 @@ impl Actor {
         self.background_grace = (!row.background.is_empty()).then(|| {
             Box::new(BackgroundGrace {
                 at: Instant::now() + Duration::from_mins(5),
-                tokens: row.background.iter().map(|task| task.token).collect(),
+                tokens: row.background.iter().map(grace_key).collect(),
                 notified: false,
             })
         });

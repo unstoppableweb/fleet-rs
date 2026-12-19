@@ -1015,6 +1015,8 @@ impl Inner {
                             }));
                             match store.write(WriteCmd::BrokerDelivery(Box::new(end))).await {
                                 Ok(_) => {
+                                    #[cfg(test)]
+                                    self.gates.background_expiring.pause(child).await;
                                     projection();
                                     break 'check expired;
                                 }
@@ -1065,11 +1067,13 @@ impl Inner {
             refusal = None;
         };
         let mut state = self.state.lock();
-        if state.runs.get(&child).is_some_and(|run| {
-            Some(run.rec.generation) == proof.key.generation
-                && run.background_epoch == epoch
-                && !run.settlement_pending
+        if let Some(run) = state.runs.get_mut(&child).filter(|run| {
+            Some(run.rec.generation) == expired.key.generation && run.background_epoch == epoch
         }) {
+            if run.settlement_pending {
+                run.pending_expiry = Some(expired);
+                return;
+            }
             self.begin_durable_settlement_with(
                 &mut state,
                 child,
@@ -1504,6 +1508,34 @@ impl Inner {
             ) {
                 use fleet_store::broker_delivery::{GenerationState, generation as lookup};
                 let store = &inner.deps.store;
+                let stopped = record.status == DelegationStatus::Stopped;
+                if stopped && verdict == SettlementCommit::Refused {
+                    let waiting = inner.state.lock().runs.get(&child).and_then(|run| {
+                        (same_run(run) && run.pending_expiry.is_none()).then_some(run.owned_wait?)
+                    });
+                    let mut observed = None;
+                    if let Some(mut end) = waiting
+                        && let Ok(Some(owner)) =
+                            store.read(move |db| owner_snapshot(db, child)).await
+                        && owner.phase == OwnerPhase::WaitExpiring
+                        && owner.turn == Some(end.turn)
+                        && owner.wait.map(EndEvidence::Waiting) == Some(end.evidence)
+                    {
+                        end.key.revision = owner.key.revision;
+                        observed = (end.key == owner.key).then_some(end);
+                    }
+                    let mut st = inner.state.lock();
+                    if let Some(run) = st.runs.get_mut(&child).filter(|run| same_run(run))
+                        && let Some(end) = run.pending_expiry.or(observed)
+                    {
+                        run.pending_expiry = Some(end);
+                        run.settlement_pending = false;
+                        let reason = Some("background_wait_timeout".into());
+                        let outcome = Outcome::new(DelegationStatus::Failed, reason);
+                        inner.begin_durable_settlement_with(&mut st, child, outcome, Some(end));
+                        return;
+                    }
+                }
                 if record.reason.as_deref() == Some("background_wait_timeout")
                     && let Ok(Some(row)) = store.read(move |db| lookup(db, generation)).await
                     && row.state == GenerationState::Settled
@@ -1808,7 +1840,8 @@ impl Inner {
                 && let Some(run) = st.runs.get(&generation.child)
                 && GenerationId::from(&run.rec) == generation
             {
-                *released = matches!(run.timed_wait(), Some(super::state::WaitView::Applying));
+                *released = run.pending_expiry.is_some()
+                    || matches!(run.timed_wait(), Some(super::state::WaitView::Applying));
             }
             let now = tokio::time::Instant::now().into_std();
             if entry.hold == Hold::No {
