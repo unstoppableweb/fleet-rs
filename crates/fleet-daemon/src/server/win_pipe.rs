@@ -20,17 +20,23 @@ use tokio::net::windows::named_pipe::ClientOptions;
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::Foundation::{
     DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER,
-    FILETIME, GetLastError, INVALID_HANDLE_VALUE, SetLastError, WAIT_TIMEOUT,
+    ERROR_PIPE_BUSY, FILETIME, GENERIC_READ, GENERIC_WRITE, GetLastError, INVALID_HANDLE_VALUE,
+    SetLastError, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
     GetLengthSid, GetTokenInformation, IsValidSid, RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_QUERY,
     TOKEN_STATISTICS, TOKEN_USER, TokenStatistics, TokenUser,
 };
-use windows_sys::Win32::Storage::FileSystem::{CreateFileW, SYNCHRONIZE};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, SYNCHRONIZE,
+};
 use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
 use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 use windows_sys::Win32::System::Pipes::{
-    GetNamedPipeClientProcessId, ImpersonateNamedPipeClient, WaitNamedPipeW,
+    CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, ImpersonateNamedPipeClient,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+    PIPE_WAIT, WaitNamedPipeW,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, GetProcessTimes, OpenProcess, OpenProcessToken,
@@ -108,39 +114,154 @@ pub(crate) fn read_pipe_name_in_dir(dir: &std::fs::File) -> io::Result<Option<Pa
         .read_to_end(&mut buf)?;
     validate_pipe_path(&buf).map(Some)
 }
-/// Listens on a local Windows named pipe for the current user account.
+fn is_access_denied(err: &io::Error) -> bool {
+    err.raw_os_error() == i32::try_from(ERROR_ACCESS_DENIED).ok()
+}
+
+/// Initialization step where [`WinPipeListener::bind`] failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BindStage {
+    Descriptor,
+    AnchorCreate,
+    AnchorSelfConnect,
+    AnchorDisconnect,
+    StandbyCreate,
+}
+/// Error returned by [`WinPipeListener::bind`], retaining the failing stage.
 #[derive(Debug)]
-pub(super) struct WinPipeListener(PathBuf, OwnerOnlySd, Option<NamedPipeServer>);
-impl WinPipeListener {
-    pub(super) fn bind(pipe: PathBuf) -> io::Result<Self> {
-        let sd = OwnerOnlySd::for_user_ace("A;;GA")?;
-        let next = Some(mk_pipe(&pipe, &sd, true)?);
-        Ok(Self(pipe, sd, next))
+pub(super) struct BindError(pub(super) BindStage, pub(super) io::Error);
+impl BindError {
+    pub(super) fn is_first_instance_denied(&self) -> bool {
+        self.0 == BindStage::AnchorCreate && is_access_denied(&self.1)
     }
+    #[cfg(test)]
+    pub(super) fn kind(&self) -> io::ErrorKind {
+        self.1.kind()
+    }
+}
+
+/// Listens on a local Windows named pipe for the current user account.
+///
+/// `_anchor` stays open in the disconnected state for the listener's lifetime,
+/// keeping the pipe name and owner-only DACL pinned while standby instances
+/// rotate or retry. Field order drops `standby` before `_anchor`.
+#[derive(Debug)]
+pub(super) struct WinPipeListener {
+    pipe: PathBuf,
+    sd: OwnerOnlySd,
+    standby: Option<NamedPipeServer>,
+    _anchor: OwnedHandle,
+}
+
+pub(super) type BindResult = Result<WinPipeListener, BindError>;
+
+impl WinPipeListener {
+    pub(super) fn bind(pipe: PathBuf) -> BindResult {
+        use BindStage as S;
+        let sd = OwnerOnlySd::for_user_ace("A;;GA").map_err(|e| BindError(S::Descriptor, e))?;
+        let anchor = bind_anchor(&pipe, &sd)?;
+        let standby = Some(mk_pipe(&pipe, &sd).map_err(|e| BindError(S::StandbyCreate, e))?);
+        Ok(Self {
+            pipe,
+            sd,
+            standby,
+            _anchor: anchor,
+        })
+    }
+
+    fn ensure_standby(&mut self) -> io::Result<&mut NamedPipeServer> {
+        if self.standby.is_none() {
+            self.standby = Some(mk_pipe(&self.pipe, &self.sd)?);
+        }
+        self.standby
+            .as_mut()
+            .ok_or_else(|| io::Error::other("no pipe"))
+    }
+
     pub(super) async fn accept(&mut self) -> io::Result<NamedPipeServer> {
-        let srv = match &mut self.2 {
-            Some(s) => s,
-            None => self.2.insert(mk_pipe(&self.0, &self.1, false)?),
-        };
+        let srv = self.ensure_standby()?;
         if let Err(err) = srv.connect().await {
-            self.2 = mk_pipe(&self.0, &self.1, false).ok();
+            self.standby = mk_pipe(&self.pipe, &self.sd).ok();
             return Err(err);
         }
-        let conn = self.2.take().ok_or_else(|| io::Error::other("no pipe"))?;
-        if let Err(error) = mk_pipe(&self.0, &self.1, false).map(|r| self.2 = Some(r)) {
-            tracing::debug!(%error, "deferred next named-pipe instance");
+        let conn = self
+            .standby
+            .take()
+            .ok_or_else(|| io::Error::other("no pipe"))?;
+        match mk_pipe(&self.pipe, &self.sd) {
+            Ok(next) => self.standby = Some(next),
+            Err(error) => tracing::debug!(%error, "deferred next named-pipe instance"),
         }
         Ok(conn)
     }
 }
-fn mk_pipe(pipe: &Path, sd: &OwnerOnlySd, first: bool) -> io::Result<NamedPipeServer> {
+
+fn bind_anchor(pipe: &Path, sd: &OwnerOnlySd) -> Result<OwnedHandle, BindError> {
+    use BindStage as S;
+    let wide = encode_wide_nul(pipe.as_os_str()).map_err(|e| BindError(S::AnchorCreate, e))?;
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
+        lpSecurityDescriptor: sd.raw_descriptor(),
+        bInheritHandle: 0,
+    };
+    let open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE;
+    let pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `sa` points to a valid
+    // `SECURITY_ATTRIBUTES` for the synchronous `CreateNamedPipeW` call.
+    let raw = unsafe {
+        CreateNamedPipeW(
+            wide.as_ptr(),
+            open_mode,
+            pipe_mode,
+            PIPE_UNLIMITED_INSTANCES,
+            4096,
+            4096,
+            0,
+            (&raw mut sa).cast(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(BindError(S::AnchorCreate, io::Error::last_os_error()));
+    }
+    // SAFETY: `CreateNamedPipeW` returned a fresh valid handle.
+    let anchor = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
+    let sqos = SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+    // SAFETY: `wide` is NUL-terminated UTF-16; null attribute and template pointers are valid.
+    let cli_raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            ptr::null(),
+            OPEN_EXISTING,
+            sqos,
+            ptr::null_mut(),
+        )
+    };
+    if cli_raw == INVALID_HANDLE_VALUE {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != i32::try_from(ERROR_PIPE_BUSY).ok() {
+            return Err(BindError(S::AnchorSelfConnect, err));
+        }
+    } else {
+        // SAFETY: `CreateFileW` returned a fresh valid client handle; drop closes it.
+        drop(unsafe { OwnedHandle::from_raw_handle(cli_raw.cast()) });
+    }
+    // SAFETY: `anchor` is a valid named-pipe server handle owned by this frame.
+    if unsafe { DisconnectNamedPipe(anchor.as_raw_handle().cast()) } == 0 {
+        return Err(BindError(S::AnchorDisconnect, io::Error::last_os_error()));
+    }
+    Ok(anchor)
+}
+
+fn mk_pipe(pipe: &Path, sd: &OwnerOnlySd) -> io::Result<NamedPipeServer> {
     let mut sa = SECURITY_ATTRIBUTES {
         nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
         lpSecurityDescriptor: sd.raw_descriptor(),
         bInheritHandle: 0,
     };
     let mut opts = ServerOptions::new();
-    opts.first_pipe_instance(first).reject_remote_clients(true);
+    opts.first_pipe_instance(false).reject_remote_clients(true);
     // SAFETY: `sa` points to a valid `SECURITY_ATTRIBUTES` for the synchronous `CreateNamedPipeW` call.
     unsafe { opts.create_with_security_attributes_raw(pipe, (&raw mut sa).cast()) }
 }
@@ -688,7 +809,7 @@ mod tests {
             .unwrap();
         // SAFETY: Valid overlapped handle used solely to trigger a deterministic connect error.
         let brk = unsafe { NamedPipeServer::from_raw_handle(dummy.into_raw_handle()) }.unwrap();
-        let keep = listener.2.replace(brk);
+        let keep = listener.standby.replace(brk);
         let err = listener.accept().await.unwrap_err();
         assert!(err.raw_os_error().is_some());
         drop(keep);
@@ -855,7 +976,7 @@ mod tests {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let srv = tokio::spawn(async move {
             let mut s = listener.accept().await.unwrap();
-            assert!(listener.2.is_some());
+            assert!(listener.standby.is_some());
             let _ = ready_tx.send(());
             let mut captured = capture_peer_process(&s).unwrap();
             let mut buf = [0u8; 4];
@@ -1139,5 +1260,95 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    async fn assert_round_trip(listener: &mut WinPipeListener, pipe: &Path) {
+        let mut client = ClientOptions::new().open(pipe).unwrap();
+        let mut srv = listener.accept().await.unwrap();
+        client.write_all(b"ok").await.unwrap();
+        let mut buf = [0u8; 2];
+        srv.read_exact(&mut buf).await.unwrap();
+        assert_eq!(buf, *b"ok");
+    }
+
+    #[tokio::test]
+    async fn listener_anchor_blocks_rival_and_does_not_listen() {
+        let pipe = generate_pipe_path();
+        let mut l1 = WinPipeListener::bind(pipe.clone()).unwrap();
+        assert_eq!(
+            WinPipeListener::bind(pipe.clone()).unwrap_err().kind(),
+            K::PermissionDenied
+        );
+        l1.standby = None;
+        assert_eq!(
+            WinPipeListener::bind(pipe.clone()).unwrap_err().kind(),
+            K::PermissionDenied
+        );
+        assert_eq!(
+            ClientOptions::new().open(&pipe).unwrap_err().raw_os_error(),
+            Some(231)
+        );
+        l1.ensure_standby().unwrap();
+        assert_round_trip(&mut l1, &pipe).await;
+    }
+
+    #[tokio::test]
+    async fn listener_replenishes_standby_while_duplicated_handle_is_open() {
+        let pipe = generate_pipe_path();
+        let mut l1 = WinPipeListener::bind(pipe.clone()).unwrap();
+        let c1 = ClientOptions::new().open(&pipe).unwrap();
+        let s1 = l1.accept().await.unwrap();
+        let dup = duplicate_pipe_handle(&s1).unwrap();
+        l1.standby = None;
+        drop((s1, c1));
+        l1.ensure_standby().unwrap();
+        assert_round_trip(&mut l1, &pipe).await;
+        drop(dup);
+    }
+
+    #[tokio::test]
+    async fn listener_replenishes_standby_after_cancelled_overlapped_read() {
+        use std::future::Future as _;
+        use std::task::{Context, Poll, Waker};
+
+        let pipe = generate_pipe_path();
+        let mut l1 = WinPipeListener::bind(pipe.clone()).unwrap();
+        let c1 = ClientOptions::new().open(&pipe).unwrap();
+        let mut s1 = l1.accept().await.unwrap();
+        let mut buf = [0u8; 8];
+        {
+            let mut cx = Context::from_waker(Waker::noop());
+            let poll = std::pin::pin!(s1.read(&mut buf)).poll(&mut cx);
+            assert!(matches!(poll, Poll::Pending));
+        }
+        drop(s1);
+        l1.standby = None;
+        l1.ensure_standby().unwrap();
+        assert_round_trip(&mut l1, &pipe).await;
+        drop(c1);
+    }
+
+    #[test]
+    fn listener_drop_releases_pipe_name() {
+        let pipe = generate_pipe_path();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let l0 = WinPipeListener::bind(pipe.clone()).unwrap();
+            drop(l0);
+            let mut l1 = WinPipeListener::bind(pipe.clone()).unwrap();
+            let c1 = ClientOptions::new().open(&pipe).unwrap();
+            let s1 = l1.accept().await.unwrap();
+            drop((s1, c1, l1));
+        });
+        drop(rt);
+        let rt2 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _enter = rt2.enter();
+        let _rebound = WinPipeListener::bind(pipe).unwrap();
     }
 }
