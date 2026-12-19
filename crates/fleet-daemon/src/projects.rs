@@ -750,6 +750,18 @@ impl Inner {
         source: &ProjectSource,
         seed_from: Option<PathBuf>,
     ) -> ServiceResult<Seeding> {
+        let dirs = [
+            self.deps.paths.home.as_path(),
+            self.deps.paths.run_dir.as_path(),
+        ];
+        Self::resolve_seed_against(source, seed_from, dirs).await
+    }
+
+    async fn resolve_seed_against(
+        source: &ProjectSource,
+        seed_from: Option<PathBuf>,
+        dirs: [&Path; 2],
+    ) -> ServiceResult<Seeding> {
         let Some(path) = seed_from else {
             return Ok(Seeding::Off);
         };
@@ -765,11 +777,14 @@ impl Inner {
                 path.display()
             )));
         };
-        self.refuse_fleet_dirs(&canon).await?;
-        let git_path = git_path_for(&canon)
-            .await
-            .map_err(|e| ServiceError::invalid(format!("seed path {}: {e}", path.display())))?;
-        Ok(Seeding::Use(git_path))
+        Self::refuse_dirs(&canon, dirs).await?;
+        match git_path_for(&canon).await {
+            Ok(git_path) => Ok(Seeding::Use(git_path)),
+            Err(e) => Ok(Seeding::Missing(format!(
+                "The local clone at {} cannot be used as a git seed ({e}); cloning from the network instead.",
+                path.display()
+            ))),
+        }
     }
 
     /// Fleet's own data is never "the user's checkout" (the same rule as
@@ -794,7 +809,7 @@ impl Inner {
                 let dir = dir.to_path_buf();
                 tokio::task::spawn_blocking(move || windows_path_within_dir(&canon, &dir))
                     .await
-                    .unwrap_or(false)
+                    .unwrap_or(true)
             };
             #[cfg(not(windows))]
             let inside = {
@@ -1910,7 +1925,35 @@ fn parse_local_file_url_for(url: &str, windows: bool) -> ServiceResult<PathBuf> 
 }
 
 #[cfg(windows)]
-fn path_stable_id(path: &Path) -> std::io::Result<fleet_core::win_fs::StableFileId> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WindowsAuthority {
+    Local,
+    Unc(String),
+}
+
+#[cfg(windows)]
+type WindowsDirId = (WindowsAuthority, fleet_core::win_fs::StableFileId);
+
+#[cfg(windows)]
+fn windows_authority_from_final(final_path: &Path) -> std::io::Result<WindowsAuthority> {
+    use std::path::{Component, Prefix};
+    let bad = |msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
+    let Some(Component::Prefix(p)) = final_path.components().next() else {
+        return Err(bad("missing Windows filesystem authority"));
+    };
+    match p.kind() {
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => Ok(WindowsAuthority::Local),
+        Prefix::UNC(s, _) | Prefix::VerbatimUNC(s, _) => s
+            .to_str()
+            .filter(|h| !h.is_empty())
+            .map(|h| WindowsAuthority::Unc(h.to_ascii_lowercase()))
+            .ok_or_else(|| bad("invalid UNC server authority")),
+        _ => Err(bad("unrecognized Windows filesystem authority")),
+    }
+}
+
+#[cfg(windows)]
+fn path_stable_id(path: &Path) -> std::io::Result<WindowsDirId> {
     use std::os::windows::fs::OpenOptionsExt as _;
 
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -1919,14 +1962,16 @@ fn path_stable_id(path: &Path) -> std::io::Result<fleet_core::win_fs::StableFile
         .share_mode(fleet_core::win_fs::SHARE_ALL)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
-    fleet_core::win_fs::file_identity(&file)?.stable_id()
+    let id = fleet_core::win_fs::file_identity(&file)?.stable_id()?;
+    let final_path = fleet_core::win_fs::handle_final_path(&file)?;
+    Ok((windows_authority_from_final(&final_path)?, id))
 }
 
 #[cfg(windows)]
 fn same_windows_dir_with(
     a: &Path,
     b: &Path,
-    mut id_fn: impl FnMut(&Path) -> std::io::Result<fleet_core::win_fs::StableFileId>,
+    mut id_fn: impl FnMut(&Path) -> std::io::Result<WindowsDirId>,
 ) -> bool {
     matches!((id_fn(a), id_fn(b)), (Ok(ia), Ok(ib)) if ia == ib)
 }
@@ -1941,15 +1986,19 @@ async fn same_windows_dir(a: PathBuf, b: PathBuf) -> bool {
 #[cfg(windows)]
 fn deepest_existing_anchor_with(
     path: &Path,
-    mut id_fn: impl FnMut(&Path) -> std::io::Result<fleet_core::win_fs::StableFileId>,
-) -> std::io::Result<(fleet_core::win_fs::StableFileId, Vec<std::ffi::OsString>)> {
+    mut id_fn: impl FnMut(&Path) -> std::io::Result<WindowsDirId>,
+) -> std::io::Result<(WindowsDirId, Vec<std::ffi::OsString>)> {
     let abs = std::path::absolute(path)?;
     let mut cur = abs.as_path();
     let mut tail = Vec::new();
     loop {
-        if let Ok(id) = id_fn(cur) {
-            tail.reverse();
-            return Ok((id, tail));
+        match id_fn(cur) {
+            Ok(id) => {
+                tail.reverse();
+                return Ok((id, tail));
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            Err(_) => {}
         }
         let Some(name) = cur.file_name() else {
             return Err(std::io::Error::new(
@@ -1972,22 +2021,27 @@ fn deepest_existing_anchor_with(
 fn windows_path_within_dir_with(
     canon: &Path,
     dir: &Path,
-    mut id_fn: impl FnMut(&Path) -> std::io::Result<fleet_core::win_fs::StableFileId>,
+    mut id_fn: impl FnMut(&Path) -> std::io::Result<WindowsDirId>,
 ) -> bool {
     let Ok(abs_canon) = std::path::absolute(canon) else {
-        return false;
+        return true;
     };
-    if let Ok(dir_id) = id_fn(dir) {
-        return abs_canon
-            .ancestors()
-            .any(|anc| id_fn(anc).is_ok_and(|id| id == dir_id));
+    match id_fn(dir) {
+        Ok(dir_id) => {
+            return abs_canon.ancestors().any(|anc| match id_fn(anc) {
+                Ok(id) => id == dir_id,
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            });
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return true,
+        Err(_) => {}
     }
     let Ok((dir_anchor, dir_tail)) = deepest_existing_anchor_with(dir, &mut id_fn) else {
-        return false;
+        return true;
     };
     let Ok((canon_anchor, canon_tail)) = deepest_existing_anchor_with(&abs_canon, &mut id_fn)
     else {
-        return false;
+        return true;
     };
     if dir_anchor != canon_anchor || canon_tail.len() < dir_tail.len() {
         return false;
@@ -2674,6 +2728,23 @@ mod tests {
             path_stable_id(&git_plain).unwrap(),
             path_stable_id(&plain).unwrap()
         );
+
+        let remote = ProjectSource::Remote {
+            url: "https://example.invalid/repo.git".to_owned(),
+        };
+        let home = root_canon.join("FleetHome");
+        let run = home.join("RunDir");
+        std::fs::create_dir_all(&run).unwrap();
+        let dirs = [home.as_path(), run.as_path()];
+        assert!(
+            Inner::resolve_seed_against(&remote, Some(run.clone()), dirs)
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            Inner::resolve_seed_against(&remote, Some(dot.clone()), dirs).await,
+            Ok(Seeding::Missing(note)) if note.contains("cloning from the network instead")
+        ));
     }
 
     #[cfg(windows)]
@@ -2688,9 +2759,18 @@ mod tests {
         assert!(same_windows_dir(dir_a.clone(), dir_a_upper).await);
         assert!(!same_windows_dir(dir_a, dir_b).await);
 
+        let loc = |fid| (WindowsAuthority::Local, (1u64, fid));
+        let unc = |h: &str, fid| (WindowsAuthority::Unc(h.to_owned()), (1u64, fid));
+        assert_eq!(
+            windows_authority_from_final(Path::new(r"\\?\UNC\SrvA\s\r")).unwrap(),
+            windows_authority_from_final(Path::new(r"\\?\UNC\srva\s\r")).unwrap()
+        );
+        assert!(windows_authority_from_final(Path::new(r"\\.\pipe\x")).is_err());
         let lookup = |p: &Path| match p.to_str() {
-            Some(r"C:\cs\Repo\.git" | r"C:\cs\REPO\.git") => Ok((1u64, 100u128)),
-            Some(r"C:\cs\repo\.git") => Ok((1u64, 200u128)),
+            Some(r"C:\cs\Repo\.git" | r"C:\cs\REPO\.git") => Ok(loc(100)),
+            Some(r"C:\cs\repo\.git") => Ok(loc(200)),
+            Some(r"\\srv-a\s\r\.git") => Ok(unc("srv-a", 100)),
+            Some(r"\\srv-b\s\r\.git") => Ok(unc("srv-b", 100)),
             _ => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
         };
         assert!(!same_windows_dir_with(
@@ -2703,17 +2783,26 @@ mod tests {
             Path::new(r"C:\cs\REPO\.git"),
             lookup,
         ));
+        for (a, b) in [
+            (r"C:\cs\Repo\.git", r"\\srv-a\s\r\.git"),
+            (r"\\srv-a\s\r\.git", r"\\srv-b\s\r\.git"),
+        ] {
+            assert!(!same_windows_dir_with(Path::new(a), Path::new(b), lookup));
+        }
     }
 
     #[cfg(windows)]
     #[test]
     fn windows_refuse_dirs_distinguishes_case_sensitive_siblings() {
+        let loc = |fid| (WindowsAuthority::Local, (1u64, fid));
         let lookup = |p: &Path| match p.to_str() {
-            Some(r"C:\cs") => Ok((1u64, 10u128)),
-            Some(r"C:\cs\FleetHome") => Ok((1u64, 100u128)),
-            Some(r"C:\cs\fleethome") => Ok((1u64, 200u128)),
-            Some(r"C:\cs\fleethome\repo") => Ok((1u64, 300u128)),
-            Some(r"C:\cs\missinghome\repo") => Ok((1u64, 400u128)),
+            Some(r"C:\cs") => Ok(loc(10)),
+            Some(r"C:\cs\FleetHome") => Ok(loc(100)),
+            Some(r"C:\cs\fleethome") => Ok(loc(200)),
+            Some(r"C:\cs\fleethome\repo") => Ok(loc(300)),
+            Some(r"C:\cs\missinghome\repo") => Ok(loc(400)),
+            Some(r"C:\cs\DeniedHome\sub") => Ok(loc(500)),
+            Some(r"C:\cs\DeniedHome") => Err(std::io::ErrorKind::PermissionDenied.into()),
             _ => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
         };
         assert!(!windows_path_within_dir_with(
@@ -2734,6 +2823,11 @@ mod tests {
         assert!(windows_path_within_dir_with(
             Path::new(r"C:\cs\missinghome\new_sub"),
             Path::new(r"C:\cs\MissingHome"),
+            lookup,
+        ));
+        assert!(windows_path_within_dir_with(
+            Path::new(r"C:\cs\DeniedHome\sub"),
+            Path::new(r"C:\cs\DeniedHome"),
             lookup,
         ));
     }
