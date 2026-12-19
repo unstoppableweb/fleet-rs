@@ -12,6 +12,7 @@ use std::{
 
 use data_encoding::BASE64URL_NOPAD;
 use fleet_canopy::{CanopyError, Origin};
+use fleet_core::remote::MessagingChannel::{self, Slack};
 use fleet_core::{
     Timestamp,
     remote::{
@@ -43,6 +44,20 @@ use crate::{
 
 const PAIRING_TTL: Duration = Duration::from_secs(180);
 const MAX_PENDING: usize = 16;
+
+const SLACK_OFF: &str = "This computer isn't listening for Slack mentions yet.";
+const MISSING: &str = "Slack target worktree is not available on this computer.";
+const RATE: &str = "Slack message rate limit reached. Try again shortly.";
+const REFUSED: &str = "Slack message could not be delivered.";
+type SlackReply = Result<serde_json::Value, &'static str>;
+
+#[derive(Default)]
+struct SlackState {
+    threads: HashMap<String, fleet_core::SessionId>,
+    recent: std::collections::VecDeque<serde_json::Value>,
+    last: Option<std::time::Instant>,
+    pending: Option<(String, watch::Receiver<Option<SlackReply>>)>,
+}
 
 /// One live host generation. Secret bytes are zeroized and never formatted.
 #[derive(Clone)]
@@ -213,6 +228,7 @@ struct LiveSession {
     end: watch::Sender<Option<LeaseEnd>>,
 }
 struct Inner {
+    slack: SlackState,
     settings: Settings,
     messaging: RemoteMessaging,
     identity: Option<(PublicIdentity, Zeroizing<Vec<u8>>)>,
@@ -242,6 +258,7 @@ struct Inner {
 
 /// Owns durable settings, identity and pins, and the atomic authorization fence.
 pub struct RemoteService {
+    pub(crate) sessions: OnceLock<Weak<crate::sessions::SessionManager>>,
     origin: Origin,
     store: Store,
     vault: Arc<dyn Vault>,
@@ -286,7 +303,11 @@ impl RemoteService {
                 .filter(|stored| !stored.staged)
                 .map(|stored| stored.pin)
                 .collect();
+        let threads = load(&store, format!("remote.slack/{}", origin.key()))
+            .await?
+            .unwrap_or_default();
         let service = Arc::new(Self {
+            sessions: OnceLock::new(),
             origin,
             store,
             vault,
@@ -297,6 +318,10 @@ impl RemoteService {
             run: watch::channel(None).0,
             name: watch::channel(settings.name.clone()).0,
             inner: Mutex::new(Inner {
+                slack: SlackState {
+                    threads,
+                    ..SlackState::default()
+                },
                 settings,
                 messaging,
                 identity: None,
@@ -353,6 +378,191 @@ impl RemoteService {
 
     pub fn get_remote_messaging(&self) -> RemoteMessaging {
         self.inner.lock().messaging.clone()
+    }
+
+    pub fn messaging_active_for_run(&self, run: u64, channel: MessagingChannel) -> bool {
+        let inner = self.inner.lock();
+        Self::live(&inner) && inner.generation == run && inner.messaging.active(channel)
+    }
+
+    pub fn check_slack_text(text: &str) -> Result<(), &'static str> {
+        if text.chars().take(4001).count() > 4000 {
+            return Err("Slack message exceeds the 4,000-character limit.");
+        }
+        Ok(())
+    }
+
+    pub async fn deliver_slack(
+        self: &Arc<Self>,
+        id: &str,
+        thread: &str,
+        message: &str,
+        text: &str,
+        active: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> SlackReply {
+        Self::check_slack_text(text)?;
+        let invalid = |key: &str| !(1..=1024).contains(&key.len());
+        if text.trim().is_empty() || [id, thread, message].into_iter().any(invalid) {
+            return Err(REFUSED);
+        }
+        let (mut result, duplicate) = {
+            let mut inner = self.inner.lock();
+            if inner.stopped || !inner.messaging.active(Slack) {
+                return Err(SLACK_OFF);
+            }
+            let target = inner.messaging.channels.get("slack").ok_or(SLACK_OFF)?;
+            let worktree = target.worktree.ok_or(MISSING)?;
+            let model = target.model.clone();
+            let state = &mut inner.slack;
+            if let Some(reply) = state.recent.iter().find(|reply| reply["commandId"] == id) {
+                return Ok(reply.clone());
+            }
+            if let Some((current, result)) = &state.pending {
+                if current != id {
+                    return Err(RATE);
+                }
+                (result.clone(), true)
+            } else {
+                if state.last.is_some_and(|last| last.elapsed().as_secs() < 2) {
+                    return Err(RATE);
+                }
+                let (done, result) = watch::channel(None);
+                state.pending = Some((id.to_owned(), result.clone()));
+                let owner = Arc::clone(self);
+                let (thread, text) = (thread.to_owned(), text.to_owned());
+                let mut reply = serde_json::json!({"commandId": id, "revision": 0, "worktreeId": worktree,
+                    "messageId": message, "outcome":"already_applied"});
+                self.tasks.spawn(async move {
+                    let send = owner.send_slack(thread, text, worktree, model, active);
+                    let sent = send.await;
+                    let state = &mut owner.inner.lock().slack;
+                    state.pending = None;
+                    done.send_replace(Some(sent.map(|session| {
+                        reply["entityId"] = session.to_string().into();
+                        state.last = Some(std::time::Instant::now());
+                        state.recent.push_front(reply.clone());
+                        state.recent.truncate(256);
+                        reply
+                    })));
+                });
+                (result, false)
+            }
+        };
+        result.changed().await.map_err(|_| REFUSED)?;
+        let mut reply = result.borrow().clone().ok_or(REFUSED)??;
+        if !duplicate {
+            reply["outcome"] = "applied".into();
+            reply["delivery"] = "accepted".into();
+        }
+        Ok(reply)
+    }
+
+    async fn send_slack(
+        self: &Arc<Self>,
+        thread: String,
+        text: String,
+        worktree: fleet_core::WorktreeId,
+        model: Option<String>,
+        active: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<fleet_core::SessionId, &'static str> {
+        use crate::ctx::{Caller, RemoteCaller};
+        use fleet_core::event::TurnInput;
+        use fleet_core::model::{HarnessKind, HarnessRef, WorktreeState};
+        use fleet_core::model::{PermissionMode::Ask, SessionState::Parked};
+        use fleet_protocol::error::ErrorCode::NotFound;
+        let sessions = self.sessions.get().and_then(Weak::upgrade).ok_or(REFUSED)?;
+        let mut threads = self.inner.lock().slack.threads.clone();
+        let target = self
+            .store
+            .read(move |db| fleet_store::worktrees::get(db, worktree))
+            .await
+            .map_err(|_| MISSING)?;
+        if !target.is_some_and(|row| row.state == WorktreeState::Ready) {
+            return Err(MISSING);
+        }
+        let mut ctx = RequestCtx::internal();
+        ctx.caller = Caller::Remote(RemoteCaller { controller: None });
+        let owner = Arc::clone(self);
+        let allowed = Arc::new(move || {
+            let authorized = active();
+            let settings = &owner.inner.lock().messaging;
+            authorized
+                && settings.active(Slack)
+                && settings.channels.get("slack").and_then(|row| row.worktree) == Some(worktree)
+        });
+        for (key, id) in threads.clone() {
+            let keep = match sessions.get(id).await {
+                Ok(row) => !row.hidden && (row.state.is_live() || row.state == Parked),
+                Err(error) if error.code == NotFound => false,
+                Err(_) => return Err(REFUSED),
+            };
+            if !keep {
+                threads.remove(&key);
+            }
+        }
+        let id = if let Some(&id) = threads.get(&thread) {
+            id
+        } else {
+            if threads.len() >= 3 {
+                return Err("Slack reached the limit of 3 sessions on this computer.");
+            }
+            if !allowed() {
+                return Err(SLACK_OFF);
+            }
+            let request = fleet_protocol::request::CreateSession {
+                harness: HarnessRef::new(HarnessKind::Codex),
+                worktree: Some(worktree),
+                model: model.map(Into::into),
+                permission_mode: Some(Ask),
+                initial_prompt: None,
+                cwd: None,
+                select: None,
+                speed: None,
+                reasoning_effort: None,
+                endpoint: None,
+                title: None,
+                labels: fleet_core::session_labels::SessionLabels::default(),
+                mcp_servers: None,
+                no_endpoint: false,
+                plugins: None,
+                disabled_skills: Vec::new(),
+            };
+            let id = match sessions.create(&ctx, request).await {
+                Ok(row) => row.id,
+                Err(error) if error.code == NotFound => return Err(MISSING),
+                Err(_) => return Err(REFUSED),
+            };
+            threads.insert(thread, id);
+            if self.save("slack", &threads).await.is_err() {
+                let _ = sessions.stop(id).await;
+                return Err(REFUSED);
+            }
+            self.inner.lock().slack.threads = threads;
+            id
+        };
+        let mut input = TurnInput::text(text).from_origin(fleet_core::handoff::InputOrigin::Fleet);
+        input.meta.set_source(ctx.sent_source(None).ok_or(REFUSED)?);
+        let manager = Arc::clone(&sessions);
+        let guard: crate::reach::SendGuard = Arc::new(move || {
+            let manager = Arc::clone(&manager);
+            let allowed = Arc::clone(&allowed);
+            Box::pin(async move {
+                let row = manager.get(id).await?;
+                if !allowed()
+                    || row.hidden
+                    || row.worktree_id != Some(worktree)
+                    || manager.autonomy(id, row.permission_mode).ceiling != Ask
+                {
+                    return Err(ServiceError::unavailable(REFUSED));
+                }
+                Ok(())
+            })
+        });
+        sessions
+            .send_turn_as_guarded(&ctx, id, input, ctx.caller.provenance(), Some(guard))
+            .await
+            .map_err(|_| REFUSED)?;
+        Ok(id)
     }
 
     async fn set_remote_messaging(

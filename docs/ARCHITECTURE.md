@@ -11393,8 +11393,15 @@ Expiry closes the session. Removal closes every session attributed to the root.
 Desktop and mobile controllers are refused.
 
 The signed v2 delegation binds `firstPartyClient` to the session. After hello,
-Slack, Telegram, Discord and webhook receive a `rejected` reply to `chat:command`
-with the command ID, revision zero and the client's fixed unavailable reason.
+Telegram, Discord, webhook and disabled Slack reject `chat:command` with a constant reason.
+Only signed Slack sessions can send text to `slack-conversations`. `fleetd` calls the daemon
+directly, outside the remote method list. It checks the worktree in the store, starts Codex at
+`Ask` with the owner's model and checks live host authority and the `Ask` ceiling again at send.
+Text has remote source and system provenance. `remote.slack/<origin key>` maps threads to owned
+sessions across starts. One lock protects the map, the last 256 successful command IDs and limits:
+three active sessions, 4,000 characters per message and one message per two seconds. Replies carry
+`commandId` and `revision: 0`. `applied` adds `entityId`, `messageId`, `worktreeId` and `delivery: accepted`.
+`already_applied` omits delivery. `rejected` gives a reason instead of IDs.
 All other calls, including `pair.revoke`, and all calls from webhook-workflow,
 linear and bot-triggers get `remote_channel_unavailable`. First-party sessions
 cannot read hosted data, activate the mirror or receive stale pushes.

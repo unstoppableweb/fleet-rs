@@ -568,7 +568,11 @@ impl<E: HostEnv> HostHandler<E> {
         ]))
     }
 
-    async fn request(&self, method: String, params: Value) -> Result<Reply, RemoteError> {
+    async fn request(
+        self: &Arc<Self>,
+        method: String,
+        params: Value,
+    ) -> Result<Reply, RemoteError> {
         if self.purpose == Purpose::Control && !self.still_authorized() {
             return Err(refused());
         }
@@ -606,7 +610,7 @@ impl<E: HostEnv> HostHandler<E> {
             ));
         }
         if let Some(client) = self.first_party_client {
-            return first_party_reply(self.env.as_ref(), client, &method, &params);
+            return first_party_reply(self, client, &method, &params).await;
         }
         match method.as_str() {
             "ipc.invoke" => self.invoke(&params).await,
@@ -657,8 +661,8 @@ fn app_version() -> String {
     format!("fleet {}", env!("CARGO_PKG_VERSION"))
 }
 
-fn first_party_reply(
-    env: &impl HostEnv,
+async fn first_party_reply(
+    host: &Arc<HostHandler<impl HostEnv>>,
     client: FirstPartyClient,
     method: &str,
     params: &Value,
@@ -705,11 +709,23 @@ fn first_party_reply(
     if !valid {
         return Err(channel_unavailable());
     }
-    let _active = match client {
+    let env = &host.env;
+    let enabled = match client {
         FirstPartyClient::Slack => env.messaging_active(MessagingChannel::Slack),
         FirstPartyClient::Telegram => env.messaging_active(MessagingChannel::Telegram),
         FirstPartyClient::Discord => env.messaging_active(MessagingChannel::Discord),
         _ => false,
+    };
+    let reason = if enabled && client == FirstPartyClient::Slack {
+        let command = request.get("command").ok_or_else(channel_unavailable)?;
+        let control = Arc::downgrade(host);
+        let active = move || matches!(control.upgrade(), Some(link) if link.still_authorized());
+        match host.env.deliver_slack(id, command, active).await {
+            Ok(value) => return Ok(Reply::Value(value)),
+            Err(reason) => reason,
+        }
+    } else {
+        reason
     };
     Ok(Reply::Value(Value::object([
         ("commandId", command_id.clone()),
