@@ -581,6 +581,8 @@ impl InstanceLock {
             paths,
             #[cfg(windows)]
             || {},
+            #[cfg(windows)]
+            win_pipe::probe_pipe_is_live,
         )
         .await
     }
@@ -620,12 +622,21 @@ impl InstanceLock {
         paths: &crate::config::Paths,
         before_sweep: impl FnOnce() + Send + 'static,
     ) -> Result<Self> {
-        Self::acquire_inner(paths, before_sweep).await
+        Self::acquire_inner(paths, before_sweep, win_pipe::probe_pipe_is_live).await
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) async fn acquire_with_probe_hook(
+        paths: &crate::config::Paths,
+        probe_pipe: impl FnOnce(&Path) -> std::io::Result<bool> + Send + 'static,
+    ) -> Result<Self> {
+        Self::acquire_inner(paths, || {}, probe_pipe).await
     }
 
     async fn acquire_inner(
         paths: &crate::config::Paths,
         #[cfg(windows)] before_sweep: impl FnOnce() + Send + 'static,
+        #[cfg(windows)] probe_pipe: impl FnOnce(&Path) -> std::io::Result<bool> + Send + 'static,
     ) -> Result<Self> {
         #[cfg(windows)]
         let (abs_run, home_id, run_dir_h) = {
@@ -639,13 +650,7 @@ impl InstanceLock {
         #[cfg(unix)]
         files::ensure_run_dir(&paths.run_dir)?;
         #[cfg(windows)]
-        let file = {
-            let lock_socket = win_pipe::read_pipe_name_in_dir(&run_dir_h)
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| paths.socket.clone());
-            files::acquire_lock(&run_dir_h, &paths.run_dir, &lock_socket).await?
-        };
+        let file = files::acquire_lock(&run_dir_h, &paths.run_dir).await?;
         #[cfg(unix)]
         let file = files::acquire_lock(&paths.run_dir, &paths.socket).await?;
         #[cfg(unix)]
@@ -682,14 +687,25 @@ impl InstanceLock {
                 let stored = win_pipe::read_pipe_name_in_dir(&run_dir_h)
                     .map_err(|e| ServerError::io("read named pipe name", &pipe_file, e))?;
                 let (pipe, need_write) = match stored {
-                    Some(p) => (p, false),
+                    Some(p) => match probe_pipe(&p) {
+                        Ok(true) => return Err(ServerError::AlreadyRunning { socket: p }),
+                        Ok(false) => (p, false),
+                        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                            tracing::warn!(
+                                "stored named pipe in run/pipe-name is held by another account; rotating pipe name"
+                            );
+                            (win_pipe::generate_pipe_path(), true)
+                        }
+                        Err(e) => {
+                            return Err(ServerError::io(
+                                "probe named pipe from run/pipe-name",
+                                &p,
+                                e,
+                            ));
+                        }
+                    },
                     None => (win_pipe::generate_pipe_path(), true),
                 };
-                if win_pipe::probe_pipe_is_live(&pipe)
-                    .map_err(|e| ServerError::io("probe named pipe", &pipe, e))?
-                {
-                    return Err(ServerError::AlreadyRunning { socket: pipe });
-                }
                 let swept_shared_session =
                     crate::win_fs::sweep_private_staging_leftovers_in(&run_dir_h)
                         .map_err(|e| ServerError::io("sweep run dir", &run_dir, e))?;
@@ -841,6 +857,23 @@ impl Server {
         mcp_http: Option<&fleet_protocol::McpHttpInfo>,
         lock: InstanceLock,
     ) -> Result<(Listener, FilesGuard, String, peer::Sessions)> {
+        Self::publish_ipc_with(
+            paths,
+            info,
+            mcp_http,
+            lock,
+            #[cfg(windows)]
+            win_pipe::WinPipeListener::bind,
+        )
+    }
+
+    fn publish_ipc_with(
+        paths: &crate::config::Paths,
+        info: &fleet_protocol::DaemonInfo,
+        mcp_http: Option<&fleet_protocol::McpHttpInfo>,
+        lock: InstanceLock,
+        #[cfg(windows)] mut bind_pipe: impl FnMut(PathBuf) -> win_pipe::BindResult,
+    ) -> Result<(Listener, FilesGuard, String, peer::Sessions)> {
         #[cfg(unix)]
         if paths.socket.exists() {
             // We hold the lock and the probe found nobody listening.
@@ -861,17 +894,45 @@ impl Server {
 
         #[cfg(unix)]
         let socket: &Path = &paths.socket;
-        #[cfg(windows)]
-        let socket_buf = lock.pipe_path().to_path_buf();
-        #[cfg(windows)]
-        let socket: &Path = &socket_buf;
-
         #[cfg(unix)]
         let listener = UnixListener::bind(&paths.socket)
             .map_err(|e| ServerError::io("bind socket", &paths.socket, e))?;
         #[cfg(windows)]
-        let listener = win_pipe::WinPipeListener::bind(socket.to_path_buf())
-            .map_err(|e| ServerError::io("bind named pipe", socket, e))?;
+        let (socket_buf, listener, lock) = {
+            let mut lock = lock;
+            let mut socket_buf = lock.pipe_path().to_path_buf();
+            let listener = match bind_pipe(socket_buf.clone()) {
+                Ok(l) => l,
+                Err(e) if e.is_first_instance_denied() => {
+                    tracing::warn!(
+                        "first-instance named pipe creation from run/pipe-name was denied; rotating pipe name"
+                    );
+                    let fresh = win_pipe::generate_pipe_path();
+                    let pf = std::ffi::OsStr::new(win_pipe::PIPE_NAME_FILE);
+                    files::write_atomic_in_dir(
+                        lock.run_dir(),
+                        &paths.pipe_name,
+                        pf,
+                        fresh.to_string_lossy().as_bytes(),
+                    )?;
+                    socket_buf = fresh;
+                    lock.pipe.clone_from(&socket_buf);
+                    bind_pipe(socket_buf.clone()).map_err(|e2| {
+                        ServerError::io("bind named pipe from run/pipe-name", &socket_buf, e2.1)
+                    })?
+                }
+                Err(e) => {
+                    return Err(ServerError::io(
+                        "bind named pipe from run/pipe-name",
+                        &socket_buf,
+                        e.1,
+                    ));
+                }
+            };
+            (socket_buf, listener, lock)
+        };
+        #[cfg(windows)]
+        let socket: &Path = &socket_buf;
         // From here on the guard removes the socket if anything below fails.
         #[cfg_attr(unix, expect(unused_mut, reason = "Windows sets discovery_id below"))]
         let mut files = FilesGuard {
@@ -1275,5 +1336,126 @@ mod win_tests {
         let err = InstanceLock::acquire(&paths).await.unwrap_err();
         assert!(matches!(err, ServerError::AlreadyRunning { .. }), "{err:?}");
         assert!(staged.exists());
+    }
+
+    #[tokio::test]
+    async fn stored_pipe_blocked_rotates_and_already_running_avoids_pipe_name_file() {
+        use std::io::{Error, ErrorKind as K};
+        // Holding `fleetd.lock` before `run/pipe-name` exists reports the lock file, not `run/pipe-name`.
+        let (d0, d1) = (
+            crate::test_tempdir::tempdir().unwrap(),
+            crate::test_tempdir::tempdir().unwrap(),
+        );
+        let (p0, p1) = (
+            crate::config::Paths::new(d0.path()),
+            crate::config::Paths::new(d1.path()),
+        );
+        files::ensure_run_dir(&p0.run_dir).unwrap();
+        let rh = crate::win_fs::open_existing_private_dir(&p0.run_dir).unwrap();
+        let held =
+            fleet_core::win_ipc_acl::open_private_file_in_dir(&rh, "fleetd.lock".as_ref(), true)
+                .unwrap();
+        held.try_lock().unwrap();
+        let ar = InstanceLock::acquire(&p0).await.unwrap_err();
+        assert!(
+            matches!(ar, ServerError::AlreadyRunning { ref socket } if socket != &p0.pipe_name)
+        );
+        drop(held);
+
+        // Once `run/pipe-name` exists, lock contention reports the real pipe path.
+        let lock0 = InstanceLock::acquire(&p0).await.unwrap();
+        let ar2 = InstanceLock::acquire(&p0).await.unwrap_err();
+        assert!(
+            matches!(ar2, ServerError::AlreadyRunning { ref socket } if socket == lock0.pipe_path())
+        );
+        drop(lock0);
+
+        // Probe `PermissionDenied` rotates `run/pipe-name`; `WouldBlock` refuses and names `run/pipe-name`.
+        let first = InstanceLock::acquire(&p1).await.unwrap();
+        let old = first.pipe_path().to_path_buf();
+        drop(first);
+        let rot = InstanceLock::acquire_with_probe_hook(&p1, |_| {
+            Err(Error::new(K::PermissionDenied, "other"))
+        })
+        .await
+        .unwrap();
+        let after = rot.pipe_path().to_path_buf();
+        assert_ne!(after, old);
+        assert_eq!(
+            std::fs::read(&p1.pipe_name).unwrap(),
+            after.to_string_lossy().as_bytes()
+        );
+        drop(rot);
+        let busy =
+            InstanceLock::acquire_with_probe_hook(&p1, |_| Err(Error::new(K::WouldBlock, "busy")))
+                .await
+                .unwrap_err();
+        assert!(busy.to_string().contains("run/pipe-name"), "{busy}");
+        assert_eq!(
+            std::fs::read(&p1.pipe_name).unwrap(),
+            after.to_string_lossy().as_bytes()
+        );
+
+        // First-instance `bind` `ERROR_ACCESS_DENIED` while holding the lock rotates `run/pipe-name` and binds.
+        let lock = InstanceLock::acquire(&p1).await.unwrap();
+        let cur = lock.pipe_path().to_path_buf();
+        let _blocker = win_pipe::WinPipeListener::bind(cur.clone()).unwrap();
+        let info = fleet_protocol::DaemonInfo {
+            pid: std::process::id(),
+            version: "test".into(),
+            started_at: fleet_core::Timestamp::now(),
+            build: None,
+        };
+        let (_l, files, _t, _s) = Server::publish_ipc(&p1, &info, None, lock).unwrap();
+        assert_ne!(files.socket, cur);
+        assert_eq!(
+            std::fs::read(&p1.pipe_name).unwrap(),
+            files.socket.to_string_lossy().as_bytes()
+        );
+        let disc: Discovery =
+            serde_json::from_slice(&std::fs::read(&p1.discovery).unwrap()).unwrap();
+        assert_eq!(disc.socket, files.socket);
+    }
+
+    #[tokio::test]
+    async fn bind_rotation_only_runs_for_first_instance_anchor_denial() {
+        use win_pipe::{BindError, BindStage as S};
+        let d = crate::test_tempdir::tempdir().unwrap();
+        let p = crate::config::Paths::new(d.path());
+        let info = fleet_protocol::DaemonInfo {
+            pid: std::process::id(),
+            version: "test".into(),
+            started_at: fleet_core::Timestamp::now(),
+            build: None,
+        };
+        let cur = InstanceLock::acquire(&p).await.unwrap().pipe.clone();
+        let read = || std::fs::read(&p.pipe_name).unwrap();
+        let e5 = |st| BindError(st, std::io::Error::from_raw_os_error(5));
+        let s = [
+            S::Descriptor,
+            S::AnchorSelfConnect,
+            S::AnchorDisconnect,
+            S::StandbyCreate,
+        ];
+        for stage in s {
+            let (lock, mut calls) = (InstanceLock::acquire(&p).await.unwrap(), 0usize);
+            let err = Server::publish_ipc_with(&p, &info, None, lock, |_| {
+                calls += 1;
+                Err(e5(stage))
+            })
+            .unwrap_err();
+            assert!(matches!(err, ServerError::Io { .. }) && calls == 1);
+            assert_eq!(read(), cur.to_string_lossy().as_bytes());
+        }
+        let (lock, mut calls) = (InstanceLock::acquire(&p).await.unwrap(), 0usize);
+        let (_l, f, _t, _s) = Server::publish_ipc_with(&p, &info, None, lock, |pipe| {
+            calls += 1;
+            match calls {
+                1 => Err(e5(S::AnchorCreate)),
+                _ => win_pipe::WinPipeListener::bind(pipe),
+            }
+        })
+        .unwrap();
+        assert!(calls == 2 && f.socket != cur && read() == f.socket.to_string_lossy().as_bytes());
     }
 }

@@ -59,7 +59,7 @@ pub(super) fn ensure_run_dir(dir: &Path) -> Result<(), ServerError> {
 pub(super) async fn acquire_lock(
     #[cfg(windows)] dir_h: &File,
     dir: &Path,
-    socket: &Path,
+    #[cfg(unix)] socket: &Path,
 ) -> Result<File, ServerError> {
     let path = dir.join(LOCK_FILE);
     #[cfg(unix)]
@@ -94,9 +94,14 @@ pub(super) async fn acquire_lock(
             Ok(()) => return Ok(file),
             Err(None) => {
                 if tokio::time::Instant::now() >= deadline {
-                    return Err(ServerError::AlreadyRunning {
-                        socket: socket.to_owned(),
-                    });
+                    #[cfg(windows)]
+                    let socket = super::win_pipe::read_pipe_name_in_dir(dir_h)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| path.clone());
+                    #[cfg(unix)]
+                    let socket = socket.to_owned();
+                    return Err(ServerError::AlreadyRunning { socket });
                 }
                 tokio::time::sleep_until(
                     (tokio::time::Instant::now() + Duration::from_millis(10)).min(deadline),

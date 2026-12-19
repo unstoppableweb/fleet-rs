@@ -12,6 +12,7 @@ use fleet_core::capabilities::SelectChoice;
 use fleet_core::limits::{LimitKey, LimitSetting};
 use fleet_core::model::{HarnessKind, InterruptionCause, OnRestart, PermissionMode};
 use fleet_core::plugins::SkillRef;
+use fleet_core::remote::MessagingChannel;
 use fleet_core::setting_sources::SettingSources;
 use fleet_protocol::SessionStateKind;
 
@@ -564,11 +565,25 @@ pub(crate) enum McpServerCommand {
     },
 }
 
+pub(crate) const MESSAGING_NOTE: &str = "\
+Master kill switch: ON by default, enables nothing by itself, stops every channel at once when OFF.\n\
+Turning it ON again resumes channels whose own switch is ON and that have a worktree.\n\
+Fleet does not deliver messages yet.";
+
 /// `fleet remote`.
 #[derive(Debug, Subcommand)]
 pub(crate) enum RemoteCommand {
     /// Show the state, paired devices, live sessions and pending code requests.
     Status,
+    /// Show or change messaging settings. Only the person can run this command.
+    ///
+    /// Starting limits: text 4,000 characters, 3 sessions per channel, 1 message per 2 seconds per channel.
+    /// Fleet does not store or enforce these limits.
+    #[command(after_help = MESSAGING_NOTE)]
+    Messaging {
+        #[command(subcommand)]
+        command: Option<MessagingCommand>,
+    },
     /// Enable Remote Control. Only the person can run this command.
     Enable {
         /// The computer name that controllers see.
@@ -596,6 +611,53 @@ pub(crate) enum RemoteCommand {
     /// Stdin must be a terminal unless --json is set. Answers still come from stdin.
     /// EOF and Ctrl-C close the link and leave pending requests unchanged.
     Pair,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum MessagingCommand {
+    /// Show the master switch and all channel settings (default).
+    Show,
+    /// Set the master kill switch without changing channel settings.
+    #[command(after_help = MESSAGING_NOTE)]
+    Master {
+        #[arg(value_enum)]
+        enabled: MessagingSwitch,
+    },
+    /// Change one channel. Omitted options keep their values.
+    #[command(group(ArgGroup::new("change").required(true).multiple(true).args([
+        "enabled", "worktree", "clear_worktree", "model", "clear_model"
+    ])))]
+    Channel {
+        #[arg(value_parser = messaging_channel, value_name = "slack|telegram|discord")]
+        channel: MessagingChannel,
+        #[arg(long, value_enum)]
+        enabled: Option<MessagingSwitch>,
+        #[arg(long, value_name = "ID")]
+        worktree: Option<fleet_core::WorktreeId>,
+        /// Remove the worktree without changing the channel switch.
+        #[arg(long, conflicts_with = "worktree")]
+        clear_worktree: bool,
+        #[arg(long)]
+        model: Option<String>,
+        /// Remove the model choice.
+        #[arg(long, conflicts_with = "model")]
+        clear_model: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum MessagingSwitch {
+    On,
+    Off,
+}
+
+fn messaging_channel(name: &str) -> Result<MessagingChannel, &'static str> {
+    match name {
+        "slack" => Ok(MessagingChannel::Slack),
+        "telegram" => Ok(MessagingChannel::Telegram),
+        "discord" => Ok(MessagingChannel::Discord),
+        _ => Err("Choose slack, telegram or discord."),
+    }
 }
 
 /// `fleet canopy`.
@@ -2069,6 +2131,8 @@ pub(crate) enum SessionCommand {
         #[arg(long = "attach", value_name = "PATH")]
         attach: Vec<PathBuf>,
         /// Only send in these states, checked atomically by the daemon.
+        /// Exactly idle,parked permits holding until idle on a running
+        /// top-level Antigravity session. Use --if-busy reject to check now.
         /// Running and awaiting-approval require --steer.
         #[arg(long, value_enum, value_delimiter = ',', num_args = 1)]
         if_state: Option<Vec<StateArg>>,

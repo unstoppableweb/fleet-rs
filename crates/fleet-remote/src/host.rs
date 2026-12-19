@@ -7,8 +7,8 @@ use std::sync::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fleet_core::remote::{
-    LeaseEnd, MintFailure, PairingOutcome, PairingRequest, RemoteErrorReason, RemoteKind,
-    RemoteState,
+    LeaseEnd, MessagingChannel, MintFailure, PairingOutcome, PairingRequest, RemoteErrorReason,
+    RemoteKind, RemoteState,
 };
 use fleet_relay::{
     DeviceInfo, DeviceKind, Platform,
@@ -606,7 +606,7 @@ impl<E: HostEnv> HostHandler<E> {
             ));
         }
         if let Some(client) = self.first_party_client {
-            return first_party_reply(client, &method, &params);
+            return first_party_reply(self.env.as_ref(), client, &method, &params);
         }
         match method.as_str() {
             "ipc.invoke" => self.invoke(&params).await,
@@ -658,6 +658,7 @@ fn app_version() -> String {
 }
 
 fn first_party_reply(
+    env: &impl HostEnv,
     client: FirstPartyClient,
     method: &str,
     params: &Value,
@@ -704,6 +705,12 @@ fn first_party_reply(
     if !valid {
         return Err(channel_unavailable());
     }
+    let _active = match client {
+        FirstPartyClient::Slack => env.messaging_active(MessagingChannel::Slack),
+        FirstPartyClient::Telegram => env.messaging_active(MessagingChannel::Telegram),
+        FirstPartyClient::Discord => env.messaging_active(MessagingChannel::Discord),
+        _ => false,
+    };
     Ok(Reply::Value(Value::object([
         ("commandId", command_id.clone()),
         ("revision", Value::Number(0.0)),

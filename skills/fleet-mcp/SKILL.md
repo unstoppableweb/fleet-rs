@@ -160,9 +160,12 @@ person's alone: fleetd refuses them to an agent session and to the HTTP endpoint
 `Unauthorized` and words that say to ask the person. Do not work around it.
 Managed MCP server sign-in is one opt-in exception, and it has no MCP tool: when the
 person sets `[mcp_servers] agent_sign_in = true` in fleetd's `config.toml`, an agent
-session may run `fleet mcp-server login <name>` from its shell when the person asks. The
-person still approves in the browser; fleetd audits each call with the session and the
-server. Sign-out and every other person-only action stay the person's, and the HTTP
+session may run `fleet mcp-server login <name>` from its shell when the person asks.
+fleetd must identify the local agent session by its session ID. It must also
+verify the process tree from the caller to the session's harness root.
+fleetd refuses sign-in if it has only a session credential or if the ancestry check fails.
+The person still approves in the browser. fleetd audits each call with the session
+and the server. Sign-out and every other person-only action stay the person's, and the HTTP
 endpoint and Remote Control are still refused. Never turn the setting on yourself.
 Claude loads updated managed stdio MCP configuration at its next open. Until then, it keeps the running servers after catalog removal, credential clearing, or a per-session disable.
 Claude skips managed HTTP MCP servers at every open, including after an OAuth token refresh.

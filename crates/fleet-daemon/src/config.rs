@@ -19,7 +19,11 @@ pub struct Paths {
     /// Runtime dir (0700): socket, discovery file, token, child registry.
     pub run_dir: PathBuf,
     /// Unix socket the daemon listens on.
+    #[cfg(not(windows))]
     pub socket: PathBuf,
+    /// Persisted Windows named-pipe path file (`run/pipe-name`).
+    #[cfg(windows)]
+    pub pipe_name: PathBuf,
     /// Discovery descriptor (`daemon.json`).
     pub discovery: PathBuf,
     /// Auth token file (0600).
@@ -54,11 +58,14 @@ impl Paths {
         let home = home.into();
         let run_dir = home.join("run");
         #[cfg(windows)]
-        let socket = run_dir.join(crate::server::win_pipe::PIPE_NAME_FILE);
+        let pipe_name = run_dir.join(crate::server::win_pipe::PIPE_NAME_FILE);
         #[cfg(not(windows))]
         let socket = run_dir.join("fleetd.sock");
         Self {
+            #[cfg(not(windows))]
             socket,
+            #[cfg(windows)]
+            pipe_name,
             discovery: run_dir.join("daemon.json"),
             token: run_dir.join("token"),
             mcp_token: run_dir.join("mcp.token"),

@@ -58,6 +58,7 @@ impl Drop for Charge {
 struct Entry {
     turn: TurnId,
     input: TurnInput,
+    options: SendOptions,
     charge: Charge,
     applied: Applied,
 }
@@ -75,7 +76,12 @@ impl Queue {
 }
 
 impl Actor {
-    pub(super) fn hold_input(&mut self, turn: TurnId, mut input: TurnInput) -> bool {
+    pub(super) fn hold_input(
+        &mut self,
+        turn: TurnId,
+        mut input: TurnInput,
+        options: &SendOptions,
+    ) -> bool {
         if let Some(settings) = self.live.handle.held_settings() {
             input.meta.set_held_settings(settings);
         }
@@ -98,6 +104,7 @@ impl Actor {
             .push_back(Entry {
                 turn,
                 input,
+                options: options.clone(),
                 charge,
                 applied,
             });
@@ -138,7 +145,7 @@ impl Actor {
                 turn,
                 entry.input,
                 Provenance::Human,
-                Some(&SendOptions::default()),
+                Some(&entry.options),
                 (None, None, false, false, true, false, OpenOrigin::Person),
                 (
                     None,

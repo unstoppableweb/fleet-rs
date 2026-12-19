@@ -3259,6 +3259,20 @@ impl Actor {
         if scheduled && self.is_busy() && !options.is_some_and(|o| o.steer) {
             return Err(CallError::Busy(self.busy_send()));
         }
+        if hold_if_busy
+            && let Some(options) = options
+            && (options.if_state.is_none() || actual == fleet_protocol::SessionStateKind::Running)
+            && !hidden
+            && !self.charged_input_unknown()
+            && !cancel.is_cancelled()
+        {
+            if self.hold_input(turn, input, options) {
+                return Ok(StartTurnOutcome::Held(turn));
+            }
+            super::ops::check_state(self.id, actual, Some(options))
+                .map_err(ServiceError::not_sent)?;
+            return Err(CallError::Busy(self.busy_send()));
+        }
         super::ops::check_state(self.id, actual, options).map_err(ServiceError::not_sent)?;
         if hidden {
             return Err(super::tabs::hidden_conflict(self.id).not_sent().into());
@@ -3269,9 +3283,6 @@ impl Actor {
         let continuation = options.is_some() && additions.dispatch_fence.is_some();
         let steering = !continuation && self.is_busy() && options.is_some_and(|o| o.steer);
         if self.is_busy() && !steering {
-            if hold_if_busy && !cancel.is_cancelled() && self.hold_input(turn, input) {
-                return Ok(StartTurnOutcome::Held(turn));
-            }
             return Err(CallError::Busy(self.busy_send()));
         }
         // Only the raw compact-command refusal precedes steering capability.

@@ -503,12 +503,10 @@ mod platform {
         unsafe_code,
         reason = "proc_pidinfo is a libc syscall wrapper with no safe equivalent in rustix"
     )]
-    fn process_info(pid: u32) -> Result<Option<libc::proc_bsdinfo>> {
-        let Ok(pid) = i32::try_from(pid) else {
-            return Ok(None);
-        };
+    fn process_info(pid: u32) -> io::Result<libc::proc_bsdinfo> {
+        let pid = i32::try_from(pid).map_err(|_| io::Error::from_raw_os_error(libc::ESRCH))?;
         let size = i32::try_from(size_of::<libc::proc_bsdinfo>())
-            .map_err(|_| invalid_data("proc_bsdinfo size exceeds i32"))?;
+            .map_err(|_| io::Error::other("proc_bsdinfo size exceeds i32"))?;
         let mut info = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
         // SAFETY: `info` is a zero-initialized writable C struct of `size`
         // bytes; `proc_pidinfo` writes at most that many bytes and retains no
@@ -525,48 +523,74 @@ mod platform {
         if written == size {
             // SAFETY: the buffer began zero-initialized and the syscall filled
             // the complete all-integer struct, as proven by `written == size`.
-            return Ok(Some(unsafe { info.assume_init() }));
+            return Ok(unsafe { info.assume_init() });
         }
         if written == 0 {
-            let source = io::Error::last_os_error();
-            if source.raw_os_error() == Some(libc::ESRCH) {
-                return Ok(None);
-            }
-            return Err(process_error(
-                pid.cast_unsigned(),
-                "reading BSD process info",
-                &source,
-            ));
+            return Err(io::Error::last_os_error());
         }
-        Err(process_error(
-            pid.cast_unsigned(),
-            "reading BSD process info",
-            &io::Error::new(io::ErrorKind::InvalidData, "short proc_pidinfo result"),
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "short proc_pidinfo result",
         ))
     }
 
     pub(super) fn parent_pid(pid: u32) -> Result<Option<u32>> {
-        Ok(process_info(pid)?.map(|info| info.pbi_ppid))
+        match process_info(pid) {
+            Ok(info) => Ok(Some(info.pbi_ppid)),
+            Err(source) if source.raw_os_error() == Some(libc::ESRCH) => Ok(None),
+            Err(source) if source.raw_os_error() == Some(libc::EPERM) => identity::parent_pid(pid)
+                .map(Some)
+                .ok_or_else(|| process_error(pid, "reading BSD process info", &source)),
+            Err(source) => Err(process_error(pid, "reading BSD process info", &source)),
+        }
     }
 
     pub(super) fn holders(
         checkout: &Path,
         excluded: &HashSet<u32>,
     ) -> Result<Vec<ProcessIdentity>> {
+        let uid_pids = process_ids_by_uid(rustix::process::geteuid().as_raw())?;
+        let pids = process_ids()?
+            .into_iter()
+            .filter(|pid| uid_pids.contains(pid) && !excluded.contains(pid));
+        scan(
+            checkout,
+            pids,
+            process_info,
+            current_dir_path,
+            executable_path,
+        )
+    }
+
+    fn scan(
+        checkout: &Path,
+        pids: impl IntoIterator<Item = u32>,
+        info_for: impl Fn(u32) -> io::Result<libc::proc_bsdinfo>,
+        cwd_for: impl Fn(u32) -> Result<Option<PathBuf>>,
+        executable_for: impl Fn(u32) -> Result<Option<PathBuf>>,
+    ) -> Result<Vec<ProcessIdentity>> {
         let own_uid = rustix::process::getuid().as_raw();
         let own_euid = rustix::process::geteuid().as_raw();
         let mut holders = Vec::new();
-        let uid_pids = process_ids_by_uid(own_euid)?;
-
-        for pid in process_ids()?
-            .into_iter()
-            .filter(|pid| uid_pids.contains(pid))
-        {
-            if excluded.contains(&pid) {
-                continue;
-            }
-            let Some(info) = process_info(pid)? else {
-                continue;
+        for pid in pids {
+            let holds_checkout = || -> Result<bool> {
+                let cwd = canonical_process_path(pid, "cwd", cwd_for(pid)?)?;
+                let executable = canonical_process_path(pid, "executable", executable_for(pid)?)?;
+                Ok([cwd, executable]
+                    .iter()
+                    .flatten()
+                    .any(|path| super::path_is_inside_checkout(path, checkout)))
+            };
+            let info = match info_for(pid) {
+                Ok(info) => info,
+                Err(source) => {
+                    if matches!(source.raw_os_error(), Some(libc::EPERM | libc::ESRCH))
+                        && !holds_checkout()?
+                    {
+                        continue;
+                    }
+                    return Err(process_error(pid, "reading BSD process info", &source));
+                }
             };
             if info.pbi_ruid != own_uid || info.pbi_uid != own_euid {
                 continue;
@@ -574,31 +598,22 @@ mod platform {
             if info.pbi_status == libc::SZOMB || sys::is_own_group(info.pbi_pgid) {
                 continue;
             }
-            let Some(start_time) = start_time(&info) else {
-                return Err(process_error(
-                    pid,
-                    "reading process start time",
-                    &io::Error::new(io::ErrorKind::InvalidData, "invalid BSD start time"),
-                ));
-            };
-
-            let paths = (|| {
-                let cwd = canonical_process_path(pid, "cwd", current_dir_path(pid)?)?;
-                let executable = canonical_process_path(pid, "executable", executable_path(pid)?)?;
-                Ok((cwd, executable))
-            })();
-            if identity::process_start_time(pid) != Some(start_time) {
+            let captured = start_time(&info)?;
+            if !holds_checkout()? {
                 continue;
             }
-            let (cwd, executable) = paths?;
-            let holds_checkout = cwd
-                .as_deref()
-                .is_some_and(|path| super::path_is_inside_checkout(path, checkout))
-                || executable
-                    .as_deref()
-                    .is_some_and(|path| super::path_is_inside_checkout(path, checkout));
-            if holds_checkout {
-                holders.push(ProcessIdentity { pid, start_time });
+            let current = match info_for(pid) {
+                Ok(info) => info,
+                Err(source) if source.raw_os_error() == Some(libc::ESRCH) => continue,
+                Err(source) => {
+                    return Err(process_error(pid, "rechecking BSD process info", &source));
+                }
+            };
+            if start_time(&current)? == captured {
+                holders.push(ProcessIdentity {
+                    pid,
+                    start_time: captured,
+                });
             }
         }
         Ok(holders)
@@ -738,11 +753,7 @@ mod platform {
             )
         };
         if written == 0 {
-            let source = io::Error::last_os_error();
-            if source.raw_os_error() == Some(libc::ESRCH) {
-                return Ok(None);
-            }
-            return Err(process_error(pid, "reading process cwd", &source));
+            return path_error(pid, "reading process cwd", &io::Error::last_os_error());
         }
         if written != size {
             return Err(process_error(
@@ -787,11 +798,7 @@ mod platform {
             };
         }
         if written <= 0 {
-            let source = io::Error::last_os_error();
-            if source.raw_os_error() == Some(libc::ESRCH) {
-                return Ok(None);
-            }
-            return Err(process_error(pid, "reading executable path", &source));
+            return path_error(pid, "reading executable path", &io::Error::last_os_error());
         }
         let length =
             usize::try_from(written).map_err(|_| invalid_data("invalid proc_pidpath result"))?;
@@ -833,10 +840,24 @@ mod platform {
             .map_err(|source| process_error(pid, &format!("canonicalizing {kind} path"), &source))
     }
 
-    fn start_time(info: &libc::proc_bsdinfo) -> Option<StartTime> {
+    fn path_error(pid: u32, operation: &str, source: &io::Error) -> Result<Option<PathBuf>> {
+        match source.raw_os_error() {
+            Some(libc::EPERM | libc::ESRCH) => Ok(None),
+            _ => Err(process_error(pid, operation, source)),
+        }
+    }
+
+    fn start_time(info: &libc::proc_bsdinfo) -> Result<StartTime> {
         info.pbi_start_tvsec
-            .checked_mul(1_000_000)?
-            .checked_add(info.pbi_start_tvusec)
+            .checked_mul(1_000_000)
+            .and_then(|micros| micros.checked_add(info.pbi_start_tvusec))
+            .ok_or_else(|| {
+                process_error(
+                    info.pbi_pid,
+                    "reading process start time",
+                    &io::Error::new(io::ErrorKind::InvalidData, "invalid BSD start time"),
+                )
+            })
     }
 
     fn process_error(pid: u32, operation: &str, source: &io::Error) -> ProcError {
@@ -850,6 +871,86 @@ mod platform {
         ProcError::Io {
             context: "enumerating macOS processes",
             source: io::Error::new(io::ErrorKind::InvalidData, message),
+        }
+    }
+
+    #[cfg(test)]
+    mod probe_tests {
+        use super::*;
+
+        fn readable() -> libc::proc_bsdinfo {
+            libc::proc_bsdinfo {
+                pbi_status: 1,
+                pbi_pid: 42,
+                pbi_uid: rustix::process::geteuid().as_raw(),
+                pbi_ruid: rustix::process::getuid().as_raw(),
+                pbi_start_tvsec: 1,
+                ..libc::proc_bsdinfo::default()
+            }
+        }
+
+        fn with_neighbor(errno: i32) -> Result<Vec<ProcessIdentity>> {
+            let dir = tempfile::tempdir().unwrap();
+            let checkout: &Path = &dir.path().canonicalize().unwrap();
+            scan(
+                checkout,
+                [41, 42],
+                |pid| match pid {
+                    41 => Err(io::Error::from_raw_os_error(errno)),
+                    _ => Ok(readable()),
+                },
+                |pid| Ok((pid == 42).then(|| checkout.to_path_buf())),
+                |_| Ok(Some(PathBuf::from("/"))),
+            )
+        }
+
+        #[test]
+        fn denied_pid_keeps_readable_holder() {
+            let found =
+                with_neighbor(libc::EPERM).expect("unrelated EPERM must not abort the scan");
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].pid, 42);
+            assert_eq!(found[0].start_time, 1_000_000);
+        }
+
+        #[test]
+        fn exited_pid_keeps_readable_holder() {
+            let found = with_neighbor(libc::ESRCH).unwrap();
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].pid, 42);
+        }
+
+        #[test]
+        fn partial_evidence_and_unexpected_errors() {
+            let dir = tempfile::tempdir().unwrap();
+            let checkout: &Path = &dir.path().canonicalize().unwrap();
+            let denied = |pid| path_error(pid, "path", &io::Error::from_raw_os_error(libc::EPERM));
+            let inside = |_| Ok(Some(checkout.join("bin")));
+            let info = |_| Ok(readable());
+            for found in [
+                scan(checkout, [42], info, denied, inside),
+                scan(checkout, [42], info, inside, denied),
+            ] {
+                let found = found.unwrap();
+                assert_eq!(found.len(), 1);
+                assert_eq!(found[0].pid, 42);
+            }
+            for errno in [libc::EPERM, libc::ESRCH] {
+                let no_info = |_| Err(io::Error::from_raw_os_error(errno));
+                for blocked in [
+                    scan(checkout, [41], no_info, denied, inside),
+                    scan(checkout, [41], no_info, inside, denied),
+                ] {
+                    let error = blocked.unwrap_err().to_string();
+                    assert!(error.contains("pid 41: reading BSD process info"));
+                }
+            }
+            for errno in [libc::EIO, libc::ENOMEM] {
+                assert!(with_neighbor(errno).is_err());
+                let failed = |pid| path_error(pid, "path", &io::Error::from_raw_os_error(errno));
+                assert!(scan(checkout, [42], info, failed, inside).is_err());
+                assert!(scan(checkout, [42], info, inside, failed).is_err());
+            }
         }
     }
 }

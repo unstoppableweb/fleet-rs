@@ -196,12 +196,20 @@ mod tests {
             )),
             mcp_http: None,
         };
-        std::fs::write(
+        let wr = |p: &std::path::Path, b: &[u8]| {
+            use std::io::Write as _;
+            let _ = std::fs::remove_file(p);
+            fleet_core::win_ipc_acl::create_private_file_new(p)
+                .unwrap()
+                .write_all(b)
+                .unwrap();
+        };
+        fleet_core::win_ipc_acl::ensure_private_dir(&ctx.paths.run_dir).unwrap();
+        wr(
             &ctx.paths.discovery,
-            serde_json::to_vec(&discovery).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(&ctx.paths.token, b"tok-ctx\n").unwrap();
+            &serde_json::to_vec(&discovery).unwrap(),
+        );
+        wr(&ctx.paths.token, b"tok-ctx\n");
 
         let mut short_opts = Ctx::options();
         short_opts.handshake_timeout = Duration::from_millis(25);

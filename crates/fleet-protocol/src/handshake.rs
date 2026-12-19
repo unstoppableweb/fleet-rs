@@ -341,6 +341,7 @@ pub mod feature {
     /// Session rows, creation and settings honour inference speed.
     pub const SESSION_SPEED: &str = "session.speed";
     pub const SESSION_SELECT: &str = "session.select";
+    pub const SESSION_ROUTED_SELECT: &str = "session.routed_select";
 
     /// `update_session_settings` honours `permission_mode`.
     pub const SESSION_SETTINGS_PERMISSION_MODE: &str = "update_session_settings.permission_mode";
@@ -565,6 +566,7 @@ pub mod feature {
         SESSION_SETTINGS_PERMISSION_MODE,
         SESSION_SPEED,
         SESSION_SELECT,
+        SESSION_ROUTED_SELECT,
         CLAUDE_SETTING_SOURCES,
         DAEMON_LIMITS,
         ACCOUNT_PROXY_CONNECTION,
