@@ -1529,7 +1529,14 @@ mod run_mcp {
             let class = observe(&mut rig.ctx.list_peer);
             rig.ctx.caller = handshake::caller_of(class, Some(proof), authority);
             assert_eq!(rig.sign_in(&rig.ctx).await, ErrorCode::NotFound);
-            assert!(rig.list(&rig.ctx).await.is_ok());
+            let lock = rig.kernel.deps.plugins.selection_lock();
+            let held = lock.lock().await;
+            let list = || rig.list(&rig.ctx);
+            let mut lists = Box::pin(futures::future::join(list(), list()));
+            assert!(futures::poll!(&mut lists).is_pending());
+            drop(held);
+            let (first, second) = lists.await;
+            assert!(first.is_ok() && second.is_ok());
             let change = async {
                 reads = Some(rig.kernel.deps.mcp_servers.read_counts());
                 OBSERVED.with(|seen| seen.change.set(Some(fault)));
@@ -1545,6 +1552,7 @@ mod run_mcp {
             ))
             .await
             .unwrap();
+            let _held = lock.lock().await;
             let admission = rig.list(&rig.ctx).await.err().map(|error| error.code);
             let delivery = reply.result.err().map(|error| error.code);
             let no_read = Some(rig.kernel.deps.mcp_servers.read_counts()) == reads;

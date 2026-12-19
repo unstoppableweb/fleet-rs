@@ -563,7 +563,10 @@ impl McpListGuard {
         generation: Option<u64>,
         write: impl FnOnce() -> T,
     ) -> ServiceResult<T> {
+        self.check_time()?;
         let (authority, selection) = self.epochs.ok_or_else(Self::refused)?;
+        // Sample outside the locks. Only the bounded reverse check stays
+        // inside with_mcp_caller to guard the first byte.
         #[cfg(unix)]
         let recheck = self
             .peer
@@ -628,23 +631,29 @@ impl Kernel {
                 })
                 .await?;
             let lock = self.deps.plugins.selection_lock();
-            let held = lock.lock().await;
-            #[cfg(unix)]
-            if !guard
-                .peer
-                .and_then(|peer| peer.sample(caller))
-                .is_some_and(|recheck| recheck())
-            {
-                return Err(McpListGuard::refused());
-            }
-            guard.check_time()?;
-            let (selection, opened) = self
-                .sessions
-                .with_mcp_caller(caller, generation, epoch, |selection, opened| {
-                    (selection, opened.to_vec())
-                })
-                .ok_or_else(McpListGuard::refused)?;
-            drop(held);
+            let (selection, opened) = loop {
+                guard.check_time()?;
+                #[cfg(unix)]
+                if !guard
+                    .peer
+                    .and_then(|peer| peer.sample(caller))
+                    .is_some_and(|recheck| recheck())
+                {
+                    return Err(McpListGuard::refused());
+                }
+                let snapshot = self
+                    .sessions
+                    .with_mcp_caller(caller, generation, epoch, |selection, opened| {
+                        let _held = lock.try_lock().ok()?;
+                        Some(guard.check_time().map(|()| (selection, opened.to_vec())))
+                    })
+                    .ok_or_else(McpListGuard::refused)?;
+                if let Some(result) = snapshot {
+                    break result?;
+                }
+                drop(lock.lock().await);
+                tokio::task::yield_now().await;
+            };
             let servers = self
                 .deps
                 .mcp_servers
@@ -3077,18 +3086,21 @@ impl Kernel {
 #[tokio::test(start_paused = true)]
 async fn mcp_list_guard_stop_order() {
     use fleet_protocol::ErrorCode::{Timeout, Unavailable};
+    use futures::{StreamExt as _, stream::FuturesUnordered};
 
     let timeout = (Timeout, "managed MCP list deadline exceeded");
     let cancelled = (Unavailable, "managed MCP list cancelled");
     let shutting_down = (Unavailable, "daemon is shutting down");
-    for (shutdown, cancel, expired, expected) in [
-        (false, false, true, timeout),
-        (false, true, true, cancelled),
-        (false, true, false, cancelled),
-        (true, false, false, shutting_down),
-        (true, true, false, shutting_down),
-        (true, false, true, shutting_down),
-        (true, true, true, shutting_down),
+    for (server, shutdown, cancel, expired, expected) in [
+        (false, false, false, true, timeout),
+        (false, false, true, true, cancelled),
+        (false, false, true, false, cancelled),
+        (false, true, false, false, shutting_down),
+        (false, true, true, false, shutting_down),
+        (false, true, false, true, shutting_down),
+        (false, true, true, true, shutting_down),
+        (true, false, false, false, shutting_down),
+        (true, false, true, true, shutting_down),
     ] {
         let guard = McpListGuard {
             #[cfg(unix)]
@@ -3099,8 +3111,9 @@ async fn mcp_list_guard_stop_order() {
             shutdown: CancellationToken::new(),
             epochs: None,
         };
-        let mut stopped = std::pin::pin!(guard.stopped());
-        assert!(futures::poll!(&mut stopped).is_pending());
+        let mut stopped = FuturesUnordered::new();
+        stopped.push(guard.stopped());
+        assert!(futures::poll!(stopped.next()).is_pending());
         if expired {
             tokio::time::advance(Duration::from_secs(1)).await;
         }
@@ -3111,10 +3124,15 @@ async fn mcp_list_guard_stop_order() {
             if shutdown {
                 guard.shutdown.cancel();
             }
+            if server {
+                guard.server_stop.cancel();
+            }
             tokio::time::Instant::now()
         });
         let current = guard.check_time().unwrap_err();
-        for error in [check.unwrap_err(), current, stopped.await] {
+        let wake = stopped.next().await.unwrap();
+        assert!(expired || tokio::time::Instant::now() < guard.deadline);
+        for error in [check.unwrap_err(), current, wake] {
             assert_eq!((error.code, error.message.as_str()), expected);
         }
     }

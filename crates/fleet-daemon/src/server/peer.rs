@@ -60,6 +60,8 @@ pub(crate) enum PeerClass {
     /// the peer's parent chain (the harness process), when the chain still
     /// reaches fleetd; `None` for an orphan known only by its Unix session.
     Agent { root: Option<ProcessIdentity> },
+    /// The Unix walk reached fleetd, but the first hop did not match the
+    /// peer or the reverse check failed, even if the daemon session is unknown.
     #[cfg(unix)]
     FailedDescendant,
     /// In the Unix session the daemon only shares (it did not `setsid()`:
@@ -71,9 +73,8 @@ pub(crate) enum PeerClass {
     /// live Unix session leader, and the peer's identity unchanged across the
     /// walk.
     Outside,
-    /// The daemon could not tell (no peer pid, a lookup failed, the peer
-    /// exited or its pid was reused mid-walk, the walk hit its cap, or the
-    /// peer's Unix session leader is gone).
+    /// The daemon could not classify the peer. On Unix the walk did not
+    /// reach fleetd and the remaining evidence did not establish a class.
     Uncertain,
 }
 
