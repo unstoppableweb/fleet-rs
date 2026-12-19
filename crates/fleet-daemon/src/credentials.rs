@@ -404,6 +404,7 @@ impl Credentials {
     /// earlier one. Dropping the guard revokes it.
     #[must_use]
     pub fn issue(self: &Arc<Self>, session: SessionId) -> (SessionCredential, CredentialGuard) {
+        self.sweep_exited();
         let credential = SessionCredential::generate(session);
         let mut inner = self.inner.lock();
         inner.next_generation += 1;
@@ -440,12 +441,11 @@ impl Credentials {
         floor: PermissionMode,
     ) -> ProcessGuard {
         let identity = ProcessIdentity { pid, start_time };
-        let guard = self.register_process(identity, session, floor);
-        self.sweep_exited();
-        guard
+        self.register_process(identity, session, floor)
     }
 
-    /// Registers a binding without probing. Sweep after releasing the session lock.
+    /// Registers a binding without probing; exited history is reclaimed at
+    /// credential issue and unbind.
     #[must_use]
     pub(crate) fn register_process(
         self: &Arc<Self>,
@@ -1289,18 +1289,21 @@ mod tests {
         first.kill().expect("kill child");
         first.wait().expect("wait child");
         drop(binding);
-        // Unbound first, exits later: the next harness bind reclaims it.
         let (mut second, second_id) = spawn();
         drop(bind(second_id));
+        let _opening = registry.issue(SessionId::new());
+        let launch = registry.authority_generation();
         second.kill().expect("kill child");
         second.wait().expect("wait child");
-        // An idle live process with no sessions keeps its floor.
-        let (mut idle, idle_id) = spawn();
-        drop(bind(idle_id));
+        let idle_id = current_process();
+        let idle_binding = bind(idle_id);
+        assert!(registry.authority_settled(launch));
+        let _next = registry.issue(SessionId::new());
+        assert!(!registry.authority_settled(launch));
+        assert_eq!(registry.process_history_len(), 1);
+        drop(idle_binding);
         assert_eq!(registry.process_history_len(), 1, "only the idle live one");
         assert_eq!(registry.sticky_floor(idle_id), Some(PermissionMode::Ask));
-        idle.kill().expect("kill child");
-        idle.wait().expect("wait child");
     }
 
     /// What the fake probe answers, for the one test that drives it.
