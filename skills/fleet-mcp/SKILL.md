@@ -576,8 +576,10 @@ is absent when the newest visible outcome is completed or none has ended. A loca
 stop or crash is in the transcript and does not replace this field. A refusal does
 not change the native fork point. `fleet_session_wait` on such a
 session answers with that outcome and reason. Read it before sending the same prompt again,
-and do not conclude the agent is ignoring you: a failure with `retryable: false` will fail
-again until its cause (a login, a setting) is fixed. In the transcript, items of `type`
+and check the cause before you retry. Even with `retryable: false`, Fleet can retry a Codex delegate
+after a model capacity refusal. `[daemon].delegate_capacity_retries` defaults to `true`.
+Fleet defers child reports and refuses parent follow-ups while the capacity retry is pending.
+HTTP delegate retries are off by default. See [delegate waits](references/delegation.md). In the transcript, items of `type`
 `turn_end` (`status` is the outcome, `text` the reason) and `notice` (`status` the severity,
 `code`, `text`) mark where a turn stopped and where the harness reported an error.
 For eligible Codex stream disconnects, session output shows `retryable: true` and wait output marks the failure retryable; Fleet does not resend the turn.

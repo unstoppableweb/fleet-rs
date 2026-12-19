@@ -2622,6 +2622,39 @@ async fn failed_park_unload_quarantines_the_thread_and_exits_cleanly() {
     assert_eq!(o.session.native_ref().id.as_deref(), Some("th-1"));
 }
 
+pub(crate) async fn replay_failure(error: Value, early: bool) -> (TurnId, Vec<HarnessEvent>) {
+    let mut rig = rig(test_config());
+    let mut server = None;
+    let mut opened = rig.open(&mut server, spec(), "th-1").await;
+    let server = server.as_mut().unwrap();
+    let mut completion = turn_notice("turn/completed", "th-1", "failed");
+    completion["params"]["turn"]["error"] = error;
+    let turn = TurnId::new();
+    let input = TurnInput::text("work");
+    opened.session.start_turn(turn, input).await.unwrap();
+    let request = server.expect("turn/start").await;
+    let reply = json!({"turn": {"id": "turn-1", "status": "inProgress"}});
+    if early {
+        server.send(completion).await;
+        server.reply(&request, reply).await;
+    } else {
+        server.reply(&request, reply).await;
+        server.send(completion).await;
+    }
+    server.send(compaction_fence("th-1")).await;
+    let mut events = Vec::new();
+    loop {
+        match next_any(&mut opened.events).await {
+            HarnessEvent::Commands(_) => {}
+            HarnessEvent::Event(kind @ EventKind::ItemUpserted { .. }) => {
+                assert!(is_compaction_observation(kind));
+                return (turn, events);
+            }
+            event => events.push(event),
+        }
+    }
+}
+
 #[tokio::test]
 async fn first_turn_content_is_ordered_even_before_the_start_reply() {
     let mut rig = rig(test_config());

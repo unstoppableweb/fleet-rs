@@ -1206,7 +1206,8 @@ daemon restart without a persisted counter or deleted-child records.
     of a person or an agent (`sessions::handoff::may_hand_off`); a
     conditional or scheduled send, a usage-limit retry, a restart
     continuation and a compaction run on the current harness and leave it
-    pending. The actor answers `Reopen` (nothing sent); the send path parks
+    pending. A Codex capacity retry uses the current harness and leaves a queued handoff pending.
+    The actor answers `Reopen` (nothing sent); the send path parks
     the old harness through the existing close path with
     `ClosePolicy::Handoff` (idle only, but also with background work, no
     resume or no in-place park); the cold open then opens the target from a
@@ -1862,8 +1863,8 @@ write-behind, ordered by `Item.order` like any item):
   between. Warnings and info stay events: they are many and rarely the reason
   a session stopped. Messages are clipped to `MAX_OUTCOME_CHARS`.
 
-`retryable: false` is shown as it is; fleet does not retry (that is a
-separate decision).
+Fleet shows `retryable: false` without change. The broker uses a separate
+turn hint for Codex capacity retries. It retains the retry warnings as transcript items.
 
 **Usage-limit notices are marked, not filtered by the client.** A harness's
 usage event (Claude's `rate_limit_event`) becomes a `Notice` whose optional
@@ -9342,14 +9343,20 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     root and the (at most `max_tree_concurrency`) turns it is running, not one
     session per waiting parent. A delegate holding its own background tasks
     still cannot be parked or evicted (§7); the background timeout bounds that hold.
-  - *Retry wait.* The daemon can retry a delegate turn after a short wait if a
-    retryable failure includes a provider retry hint. It allows up to five
+  - *Retry wait.* The daemon can retry a failed delegate turn with an HTTP
+    retry hint or a Codex capacity hint. It allows up to five
     retries. A new turn from the person in the delegate session ends the wait.
     The wait holds no tree slot.
 
-    Automatic delegate retries are off by default. To enable them, set `[daemon].delegate_retries` to `true`. Fleet tracks the known limits of automatic delegate retries as follow-up work.
-
-    When the option is off, the daemon reports the failure without a retry.
+    `[daemon].delegate_retries` defaults to `false` for HTTP hints.
+    `[daemon].delegate_capacity_retries` defaults to `true` for Codex delegates only.
+    The failed completion's `error.message` must equal `Selected model is at capacity. Please try a different model.`
+    The adapter sends the turn ID before the turn ends. The broker keeps the session, model,
+    effort and speed. It refuses a retry if the endpoint ID or native sign-in choice changes.
+    The capacity retry binds the route choice of the session, not the account behind it.
+    Fleet defers child reports and refuses parent follow-ups while the capacity retry is pending.
+    It waits 60, 120, 300, 600 and 600 s, plus less than 30 s each time.
+    The child transcript shows each wait. After six refusals the parent gets one failure with `5 retries; 6 tries`.
     Stopping only the parent ends its delegates' pending retry waits. Other
     delegate work continues. Reopening the parent does not restore a cancelled
     retry. If the daemon cannot tell whether a competing turn started, it keeps

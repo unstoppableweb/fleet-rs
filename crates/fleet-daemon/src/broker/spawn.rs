@@ -1590,6 +1590,7 @@ impl Inner {
                 return;
             };
             let first = run.rec.status == DelegationStatus::Queued;
+            run.retry_sender = authority.clone().map(|auth| (from, auth));
             run.rec.status = DelegationStatus::Running;
             run.rec.phase = DelegationPhase::Starting;
             self.publish_run_update(&mut st, child);
@@ -1637,6 +1638,7 @@ impl Inner {
                 self.reserved_start_guard(child, reservation.clone(), authority_guard, false);
             let owner = Arc::downgrade(&self);
             let dispatch_fence = Some(Arc::new(FollowupDispatch {
+                capacity_retry: retry.as_ref().is_some_and(|wait| wait.capacity.is_some()),
                 retry_cancel: retry.as_ref().map(|retry| retry.cancel.clone()),
                 owner: owner.clone(),
                 attempt,
@@ -1645,9 +1647,11 @@ impl Inner {
                     Arc::from(authority.followups.as_slice())
                 }),
             }));
+            let capacity = retry.as_ref().and_then(|wait| wait.capacity.clone());
             let guard: SendGuard = Arc::new(move || {
                 let owner = owner.clone();
                 let guard = guard.clone();
+                let capacity = capacity.clone();
                 Box::pin(async move {
                     let inner = owner.upgrade().ok_or_else(|| {
                         ServiceError::unavailable("the delegation broker is closing")
@@ -1656,10 +1660,26 @@ impl Inner {
                     if let Some(guard) = guard {
                         guard().await?;
                     }
+                    if let Some(expected) = capacity {
+                        let row = inner.sessions.get(child).await?;
+                        let digest = inner.sessions.route_digest(row.endpoint).await;
+                        if row.harness != expected.harness
+                            || row.endpoint != expected.endpoint
+                            || (row.endpoint.is_some() && digest.is_none())
+                            || digest != expected.route_digest
+                            || row.native_sign_in != expected.native_sign_in
+                            || row.model != expected.model
+                            || row.reasoning_effort != expected.effort
+                            || row.speed != expected.speed
+                        {
+                            return Err(ServiceError::conflict("capacity retry settings changed"));
+                        }
+                    }
                     inner.check_resume_owner(attempt)
                 })
             });
-            let continuation = match self.claim_continuation(attempt, retry.as_ref()).await {
+            let source = retry.as_ref().map(super::state::Continuation::Retry);
+            let continuation = match self.claim_continuation(attempt, source).await {
                 Ok(claim) => claim.map(|(wake, ..)| wake),
                 Err(error) if error.not_sent => {
                     if let Some(retry) = &retry {
@@ -1795,6 +1815,9 @@ impl Inner {
                     // meanwhile: send it all.
                     if let Some(held) = again {
                         (from, text, authority) = *held;
+                        self.update_scoped_run(child, Some(attempt), |run| {
+                            run.retry_sender = authority.clone().map(|auth| (from, auth));
+                        });
                     }
                     conflicts += 1;
                     if !self.pause_resume_retry(deadline, RESUME_RETRY_PAUSE).await {

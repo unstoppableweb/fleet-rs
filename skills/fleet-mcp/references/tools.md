@@ -62,6 +62,10 @@ Fleet checks the reference and sends the allowed path as text. A checked path mu
 A source history checkpoint can postpone a queued handoff.
 `fleet_session_send` uses the current harness in that case, whether or not it
 had to reopen. The session posts a `handoff_checkpoint_pending` notice.
+A Codex capacity retry uses the current harness and leaves a queued handoff pending.
+Fleet refuses the retry if the endpoint ID or native sign-in choice changes.
+For an endpoint, Fleet also refuses the retry if the saved route digest is missing or differs.
+The digest covers only the API, route kind and base URL, not headers, credentials or the model map.
 After confirmed exit, a failed transcript write does not postpone the handoff.
 The session posts `handoff_transcript_gap` if the stored transcript may be incomplete.
 

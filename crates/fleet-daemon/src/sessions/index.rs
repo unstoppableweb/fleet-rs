@@ -318,6 +318,7 @@ pub(super) struct Live {
     /// profile renames nothing. A model switched in place goes through it
     /// like the one the session opened with.
     pub(super) endpoint_models: Option<Arc<BTreeMap<CompactString, CompactString>>>,
+    pub(super) route_digest: Option<u64>,
     /// The skills and commands the harness last reported (before the
     /// plugin selection is laid over them, see `commands.rs`).
     pub(super) commands: Mutex<Option<Arc<CommandReport>>>,
@@ -530,6 +531,7 @@ impl Live {
             settings: Mutex::new(settings),
             turn_mode: Mutex::new(None),
             endpoint_models,
+            route_digest: None,
             commands: Mutex::new(None),
         }
     }

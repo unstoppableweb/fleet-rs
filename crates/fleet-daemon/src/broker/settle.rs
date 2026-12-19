@@ -12,7 +12,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use compact_str::CompactString;
-use fleet_core::event::TurnOutcome;
+use fleet_core::event::{Notice, Severity, TurnOutcome};
 use fleet_core::model::{
     Delegation, DelegationPhase, DelegationResult, DelegationStatus, MAX_RESULT_EXCERPT, Session,
     SessionState,
@@ -33,12 +33,14 @@ use uuid::Uuid;
 use super::persist::{SETTLEMENT_ACK_BUDGET, SettlementProof};
 use super::read::{message_text, truncate_bytes};
 use super::state::{
-    Away, BackgroundWait, Caps, ExpiryPhase, GrantedJob, Hold, Job, Life, NoticeEntry,
-    ReportTiming, ResumeAttempt, ResumeJob, RetryWait, State, TurnStamp,
+    Away, BackgroundWait, Caps, Continuation, ExpiryPhase, GrantedJob, Hold, Job, Life,
+    NoticeEntry, ReportTiming, ResumeAttempt, ResumeJob, RetryWait, State, TurnStamp,
 };
 use super::{HookEvent, Inner};
 use crate::error::{ServiceError, ServiceResult};
-use crate::scheduled::{RETRY_TRIES, short_retry_delay};
+use crate::scheduled::{
+    CAPACITY_RETRY_CODE, RETRY_EXHAUSTED_CODE, RETRY_EXHAUSTED_TEXT, RETRY_TRIES, short_retry_delay,
+};
 use crate::sessions::{OpenGrant, OwnedEnd, Reopen, ReopenId, SessionEnd, TurnEnd, TurnEndSource};
 
 /// Longest failure reason kept in a record, in characters.
@@ -56,6 +58,7 @@ const REOPEN_SETTLEMENT_BUDGET: Duration = Duration::from_secs(60);
 /// A harness must start its background-task follow-up within this wait.
 pub(super) const BACKGROUND_WAIT_LIMIT: Duration = Duration::from_hours(1);
 const RETRY_TEXT: &str = "The provider refused your last turn. Continue where you left off.";
+const CAPACITY_COUNT: &str = "5 retries; 6 tries";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum CutoverSeed {
@@ -201,6 +204,7 @@ impl Inner {
 /// How a generation ends.
 #[derive(Clone)]
 pub(super) struct Outcome {
+    capacity_exhausted: bool,
     pub(super) status: DelegationStatus,
     pub(super) reason: Option<CompactString>,
     pub(super) item: Option<ItemId>,
@@ -213,6 +217,7 @@ pub(super) struct Outcome {
 impl Outcome {
     pub(super) fn new(status: DelegationStatus, reason: Option<CompactString>) -> Self {
         Self {
+            capacity_exhausted: false,
             status,
             reason,
             item: None,
@@ -337,12 +342,21 @@ impl Inner {
     }
 
     pub(super) fn turn_stamp(&self, ev: &TurnEnd) -> Option<TurnStamp> {
+        self.stamp_retry(ev, None)
+    }
+
+    pub(super) fn stamp_retry(
+        &self,
+        ev: &TurnEnd,
+        capacity: Option<super::state::CapacitySettings>,
+    ) -> Option<TurnStamp> {
         let mut st = self.state.lock();
         let State { runs, away, .. } = &mut *st;
         let run = runs.get_mut(&ev.session)?;
         let stamp = run.observed_turn().filter(|stamp| stamp.turn == ev.turn)?;
         if ev.retry && !matches!(away.get(&run.rec.parent), Some(Away::Stopped)) {
-            run.pending_retry = Some(stamp);
+            let sender = capacity.as_ref().and_then(|_| run.retry_sender.take());
+            run.pending_retry = Some((stamp, capacity, sender));
         }
         Some(stamp)
     }
@@ -479,6 +493,22 @@ impl Inner {
         };
         let root = run.rec.root;
         let parent = run.rec.parent;
+        let retries = u32::from(run.retries);
+        let pending = run.pending_retry.as_ref().filter(|(id, ..)| *id == stamp);
+        let capacity = pending.and_then(|(_, settings, _)| settings.clone());
+        let enabled = if capacity.is_some() {
+            self.deps.config.delegate_capacity_retries
+        } else {
+            self.deps.config.delegate_retries
+        };
+        let eligible = enabled
+            && (capacity.is_none() || pending.is_some_and(|(_, _, sender)| sender.is_some()))
+            && pending.is_some()
+            && !ev.closing
+            && matches!(ev.outcome, TurnOutcome::Failed { .. })
+            && matches!(proof.evidence, EndEvidence::Confirmed(_))
+            && !self.closing();
+        let retry_turn = eligible && retries < RETRY_TRIES;
         if let Some(notices) = st.notices.get_mut(&child) {
             notices.unsteer(Some(ev.turn));
         }
@@ -494,15 +524,15 @@ impl Inner {
                 || st.kids_of(child) > 0
                 || Self::report_work(&st, child)
                 || st.has_waiting_person_send(root, child));
-        let retry_turn = self.deps.config.delegate_retries
-            && !ev.closing
-            && matches!(ev.outcome, TurnOutcome::Failed { .. })
-            && matches!(proof.evidence, EndEvidence::Confirmed(_))
-            && !self.closing()
-            && st.runs.get(&child).is_some_and(|run| {
-                run.pending_retry == Some(stamp) && u32::from(run.retries) < RETRY_TRIES
-            });
         if !waiting && !retry_turn {
+            if eligible && capacity.is_some() {
+                outcome.capacity_exhausted = true;
+                if let Some(reason) = &mut outcome.reason {
+                    let suffix = format!(" ({CAPACITY_COUNT})");
+                    let limit = MAX_REASON_CHARS - suffix.len() - 1;
+                    *reason = (fleet_core::event::clip_chars(reason, limit) + &suffix).into();
+                }
+            }
             self.begin_durable_settlement_with(&mut st, child, outcome, Some(proof));
             return;
         }
@@ -513,7 +543,7 @@ impl Inner {
         let Some(run) = st.runs.get_mut(&child) else {
             return;
         };
-        run.pending_retry = None;
+        let sender = run.pending_retry.take().and_then(|(_, _, sender)| sender);
         run.settling = true;
         let wait = Uuid::now_v7();
         let wait = if retry_turn {
@@ -521,7 +551,12 @@ impl Inner {
         } else {
             wait
         };
+        let (from, mut sender) = sender.map_or((parent, None), |(from, auth)| (from, Some(auth)));
+        if let Some(sender) = &mut sender {
+            sender.followups.clear();
+        }
         let retry_wait = retry_turn.then(|| RetryWait {
+            capacity,
             id: wait,
             cancel: self.deps.shutdown.child_token(),
             reopening: false,
@@ -556,6 +591,14 @@ impl Inner {
                         && run.observed_turn() == Some(stamp)
                     {
                         run.settling = false;
+                        if run
+                            .retry_wait
+                            .as_ref()
+                            .is_some_and(|retry| retry.id == wait)
+                        {
+                            run.retry_wait = None;
+                            inner.arm_notice_locked(&mut state, child);
+                        }
                     }
                     tracing::warn!(session = %child, %reason, "exact turn wait was refused");
                     return;
@@ -594,10 +637,10 @@ impl Inner {
                 });
                 let deadline = retry_turn.then(|| {
                     run.retries += 1;
-                    tokio::time::Instant::now()
-                        + Duration::from_millis(
-                            short_retry_delay(u32::from(run.retries), child).cast_unsigned(),
-                        )
+                    let number = u32::from(run.retries);
+                    let delay =
+                        Duration::from_millis(short_retry_delay(number, child).cast_unsigned());
+                    (tokio::time::Instant::now() + delay, number, delay.as_secs())
                 });
                 if background && !retry_turn {
                     inner.wait_for_background(child, run);
@@ -625,9 +668,15 @@ impl Inner {
             };
             inner.launch(launched);
             inner.after_idle(child);
-            let Some((deadline, retry)) = deadline.zip(retry_wait) else {
+            let Some(((deadline, number, seconds), retry)) = deadline.zip(retry_wait) else {
                 return;
             };
+            if retry.capacity.is_some() {
+                let message = format!("Capacity: retry {number}/{RETRY_TRIES} in {seconds} s");
+                inner
+                    .capacity_notice(child, CAPACITY_RETRY_CODE, message)
+                    .await;
+            }
             tokio::select! {
                 () = retry.cancel.cancelled() => {
                     inner.reconcile_retry(child);
@@ -649,16 +698,14 @@ impl Inner {
                             && run.rec.generation == stamp.generation
                             && run.turn == Some(stamp)
                             && run.observed_turn() == Some(stamp)
-                            && run.owned_wait.is_some_and(|end| {
-                                end.turn == proof.turn && end.evidence == EndEvidence::Waiting(wait)
-                            })
+                            && run.owned_wait.is_some_and(|end| end.turn == proof.turn)
                     })
                 {
                     return;
                 }
                 let limits = inner.limits();
                 let caps = Caps::of(&limits);
-                if retry.cancel.is_cancelled()
+                if !st.runs[&child].admits(Some(Continuation::Retry(&retry)))
                     || !parent_visible
                     || st.away.get(&parent) == Some(&Away::Stopped)
                     || st.retry_blocked(root, child)
@@ -674,10 +721,10 @@ impl Inner {
                     Job::Resume(Box::new(ResumeJob {
                         retry: Some(retry),
                         child,
-                        from: parent,
+                        from,
                         text: RETRY_TEXT.into(),
                         restart: None,
-                        authority: None,
+                        authority: sender,
                     })),
                     false,
                 );
@@ -687,6 +734,19 @@ impl Inner {
             };
             inner.launch(launched);
         });
+    }
+
+    async fn capacity_notice(&self, child: SessionId, code: &str, message: String) {
+        let notice = Notice {
+            severity: Severity::Warning,
+            code: code.into(),
+            message,
+            limit: None,
+            compaction: None,
+        };
+        if let Err(error) = self.sessions.post_notice(child, notice).await {
+            tracing::warn!(session = %child, %error, "could not save capacity notice");
+        }
     }
 
     pub(super) fn reconcile_retry(self: &Arc<Self>, child: SessionId) {
@@ -1374,6 +1434,7 @@ impl Inner {
         outcome: Outcome,
         proof: Option<SettlementProof>,
     ) {
+        let exhausted = outcome.capacity_exhausted;
         let Some(record) = self.settlement_record(st, child, outcome) else {
             return;
         };
@@ -1466,6 +1527,12 @@ impl Inner {
                 verdict,
                 SettlementCommit::Committed { .. } | SettlementCommit::ClosedBeforeAdmission
             );
+            let post_exhausted = async {
+                let message = format!("{RETRY_EXHAUSTED_TEXT} ({CAPACITY_COUNT})");
+                inner
+                    .capacity_notice(child, RETRY_EXHAUSTED_CODE, message)
+                    .await;
+            };
             #[cfg(test)]
             inner.gates.settlement_receipt_ready.pause(child).await;
             let finish = |st: &mut State, state| {
@@ -1498,6 +1565,9 @@ impl Inner {
             }
             #[cfg(test)]
             inner.gates.settlement_published.pause(child).await;
+            if exhausted && confirmed {
+                post_exhausted.await;
+            }
         });
     }
 
@@ -1902,6 +1972,10 @@ impl Inner {
             );
             self.interest_changed(st, parent);
         }
+        let recheck = st
+            .runs
+            .get(&child)
+            .is_some_and(|run| run.retries > 0 || !run.admits(Some(Continuation::Report)));
         if continues {
             if let Some(run) = st.runs.get_mut(&child) {
                 run.rec = record.clone();
@@ -1917,6 +1991,7 @@ impl Inner {
                 run.resume_after_stop = false;
                 run.pending_end = None;
                 run.reset_turns(false);
+                run.retry_wait = None;
                 run.background_wait = None;
                 run.wake_queued = false;
                 run.live_ticket = None;
@@ -1932,6 +2007,9 @@ impl Inner {
             if st.remove_kid(parent) == 0 && away == Some(Away::Stopped) {
                 st.away.remove(&parent);
             }
+        }
+        if recheck && st.notices.contains_key(&child) {
+            self.arm_notice_locked(st, child);
         }
         if matches!(durability, SettlementState::Quarantined)
             && !record.notified

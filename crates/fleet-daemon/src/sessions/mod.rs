@@ -2061,6 +2061,10 @@ impl SessionManager {
             .await
     }
 
+    pub(crate) async fn route_digest(&self, id: Option<fleet_core::EndpointId>) -> Option<u64> {
+        self.env.deps.endpoints.route_digest(id).await
+    }
+
     #[cfg(feature = "test-support")]
     pub async fn update_endpoint(
         &self,
