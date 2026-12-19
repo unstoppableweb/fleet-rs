@@ -212,24 +212,31 @@ async fn attach_with_blocked_output(launch: &Launch, pool: &crate::pool::Pool) -
             }),
         )
         .await;
-    let session = attach_on_pool(launch, pool).await;
+    let session = attach_on_pool(launch, pool, None).await;
     staging.finish(end).await.unwrap();
     session
 }
 
-async fn attach_on_pool(launch: &Launch, pool: &crate::pool::Pool) -> Arc<AcpSession> {
+async fn attach_on_pool(
+    launch: &Launch,
+    pool: &crate::pool::Pool,
+    journal: Option<BoundJournal>,
+) -> Arc<AcpSession> {
     let slot = test_slot(pool, &launch.conn, PermissionMode::Ask, None)
         .await
         .unwrap();
     let (inbox, rx) = mpsc::channel(SESSION_INBOX);
     launch
-        .attach(
+        .attach_owned(
             &acp::SessionId::new("synthetic-session"),
             slot,
             &inbox,
             rx,
             false,
-            None,
+            Attachment {
+                journal,
+                ..Attachment::default()
+            },
         )
         .unwrap()
 }
@@ -2077,6 +2084,14 @@ async fn watchdog_fixture(
     stall: Duration,
     hold_setting: bool,
 ) -> (crate::pool::Pool, Arc<AcpSession>, EventStream, PromptPeer) {
+    watchdog_setup(stall, hold_setting, None).await
+}
+
+async fn watchdog_setup(
+    stall: Duration,
+    hold_setting: bool,
+    journal: Option<BoundJournal>,
+) -> (crate::pool::Pool, Arc<AcpSession>, EventStream, PromptPeer) {
     use crate::pool::Pool;
     use fleet_harness::HarnessEvent::LocalTurnEnd;
 
@@ -2089,7 +2104,7 @@ async fn watchdog_fixture(
     let cx = up.cx.clone();
     let (launch, mut events) = launch_in_mode(cx, conn, false, mode);
     let conn = &launch.conn;
-    let session = attach_on_pool(&launch, &pool).await;
+    let session = attach_on_pool(&launch, &pool, journal).await;
     session.shared.ready.store(true, Ordering::Release);
     let turn = TurnId::new();
     let input = TurnInput::text("ping");
@@ -2148,6 +2163,9 @@ async fn watchdog_delivers_reap_after_sink_pressure() {
         session.shared.conn.prompts.exited();
         tokio::time::sleep(hold).await;
         assert!(matches!(events.recv().await, Some(HarnessEvent::Event(_))));
+        if hold >= STORE_TIMEOUT {
+            assert_eq!(session.shared.sink.queued(), 0, "expired send held a slot");
+        }
         let exit = tokio::time::timeout(STALL, events.recv()).await;
         if hold < STORE_TIMEOUT {
             assert!(
@@ -2188,6 +2206,66 @@ async fn watchdog_rechecks_exit_deadline_after_reserving_space() {
         );
         assert_eq!(sink.queued(), 0);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn watchdog_observes_pool_shutdown_after_reap() {
+    let (pool, session, mut events, peer) = watchdog_fixture(STALL, false).await;
+    let sink = &session.shared.sink;
+    let conn = &session.shared.conn;
+    let notice = notice_event(Severity::Info, "test_sink_full", "Test occupied the sink");
+    assert!(sink.try_send(HarnessEvent::Event(notice)));
+    conn.prompts.exited();
+    assert!(peer.wire.await.unwrap().is_err());
+    pool.remove_test_connection(conn);
+
+    let cutoff = Instant::now() + STALL;
+    pool.begin_shutdown(cutoff);
+    pool.begin_shutdown(cutoff + STORE_TIMEOUT);
+    let _ = futures::FutureExt::now_or_never(tokio::time::advance(STALL * 2));
+    assert!(Instant::now() > cutoff);
+    assert!(matches!(events.try_recv(), Some(HarnessEvent::Event(_))));
+    assert_eq!(sink.queued(), 1, "exit sender must own the freed slot");
+    assert!(
+        tokio::time::timeout(STALL, events.recv()).await.is_err(),
+        "watchdog published exit after pool shutdown cutoff"
+    );
+    assert_eq!(sink.queued(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn watchdog_ack_uses_the_remaining_commit_window() {
+    let journal = BoundJournal {
+        journal: Arc::new(RestoreJournal {
+            detach: true,
+            ..Default::default()
+        }),
+        key: NativeKey {
+            namespace: Namespace {
+                agent: ANTIGRAVITY_ID.into(),
+                store: NativeStore::Primary,
+            },
+            native_id: "synthetic-session".into(),
+        },
+        session: SessionId::new(),
+        generation: None,
+    };
+    let (_pool, session, mut events, peer) = watchdog_setup(STALL, false, Some(journal)).await;
+    let notice = notice_event(Severity::Info, "test_sink_full", "Test occupied the sink");
+    assert!(session.shared.sink.try_send(HarnessEvent::Event(notice)));
+    session.shared.conn.prompts.exited();
+    assert!(peer.wire.await.unwrap().is_err());
+    let mut exit = session.take_acp_exit().unwrap();
+    let deadline = Instant::from_std(exit.commit_before);
+    tokio::time::advance(STALL).await;
+    assert!(matches!(events.try_recv(), Some(HarnessEvent::Event(_))));
+    let sent = tokio::time::timeout(STALL, events.recv()).await;
+    assert!(matches!(sent, Ok(Some(HarnessEvent::Exited { .. }))));
+    assert!(!exit.committed.is_closed());
+    tokio::time::timeout_at(deadline + STALL / 2, exit.committed.closed())
+        .await
+        .expect("watchdog restarted the commit window after publication");
+    assert!(Instant::now() >= deadline);
 }
 
 #[tokio::test(start_paused = true)]
@@ -3054,7 +3132,7 @@ async fn stop_before_close_submission(wait_for_cancel: bool) {
         let up = conn.wait_ready().await.unwrap();
         let (launch, mut events) =
             launch_in_mode(up.cx.clone(), Arc::clone(&conn), true, PermissionMode::Ask);
-        let session = attach_on_pool(&launch, &pool).await;
+        let session = attach_on_pool(&launch, &pool, None).await;
         let sibling = Slot::in_memory(Arc::clone(&conn));
         let bridge = conn.publications.as_ref().unwrap();
         let (started, entered) = oneshot::channel();
@@ -3423,6 +3501,7 @@ enum RestoreTraffic {
 
 #[derive(Default)]
 struct RestoreJournal {
+    detach: bool,
     pending: Mutex<Option<OperationId>>,
     completed: AtomicBool,
     unsent: AtomicUsize,
@@ -3457,6 +3536,8 @@ impl AcpJournal for RestoreJournal {
             assert!(matches!(work, AcpWork::Fork));
             entered.add_permits(1);
             ack.acquire().await.unwrap().forget();
+        } else if self.detach {
+            assert!(matches!(work, AcpWork::Detach));
         } else {
             assert!(matches!(work, AcpWork::Restore));
         }

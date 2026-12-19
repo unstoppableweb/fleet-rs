@@ -269,6 +269,7 @@ pub(crate) struct Connection {
     approval_gate: parking_lot::Mutex<()>,
     seal: watch::Sender<Option<Instant>>,
     watchdog_drain: OnceLock<Instant>,
+    pub(crate) pool_cutoff: OnceLock<Arc<parking_lot::Mutex<Option<Instant>>>>,
     #[cfg(test)]
     shutdown_cutoff_without_bridge: parking_lot::Mutex<Option<Instant>>,
     sessions: AtomicU32,
@@ -476,6 +477,7 @@ impl Connection {
             approval_gate: parking_lot::Mutex::new(()),
             seal: watch::channel(None).0,
             watchdog_drain: OnceLock::new(),
+            pool_cutoff: OnceLock::new(),
             shutdown_cutoff_without_bridge: parking_lot::Mutex::default(),
             sessions: AtomicU32::new(0),
             epoch: AtomicU64::new(0),
@@ -554,6 +556,7 @@ impl Connection {
             approval_gate: parking_lot::Mutex::new(()),
             seal: watch::channel(None).0,
             watchdog_drain: OnceLock::new(),
+            pool_cutoff: OnceLock::new(),
             #[cfg(test)]
             shutdown_cutoff_without_bridge: parking_lot::Mutex::default(),
             sessions: AtomicU32::new(0),
@@ -766,6 +769,12 @@ impl Connection {
     }
 
     fn shutdown_cutoff(&self) -> Option<Instant> {
+        let local = self.local_shutdown_cutoff();
+        let pool = self.pool_cutoff.get().and_then(|cutoff| *cutoff.lock());
+        local.into_iter().chain(pool).min()
+    }
+
+    fn local_shutdown_cutoff(&self) -> Option<Instant> {
         #[cfg(test)]
         if self.publications.is_none() {
             return *self.shutdown_cutoff_without_bridge.lock();
@@ -781,7 +790,7 @@ impl Connection {
     }
 
     pub(crate) fn limit_watchdog_drain(&self, deadline: Instant) {
-        if self.sessions.load(Ordering::Acquire) == 1 {
+        if self.sessions.load(Ordering::Acquire) == 1 && self.is_draining() {
             let _ = self.watchdog_drain.set(deadline);
         }
     }
