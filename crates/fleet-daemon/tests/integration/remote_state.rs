@@ -191,7 +191,8 @@ async fn messaging_keeps_unknown_channels_across_store_reopen() {
     let kernel = messaging_kernel(&paths, origin.clone()).await;
     let value = json!({"master":true, "channels":{
         "webhook":{"enabled":true, "worktree":WorktreeId::new(), "extra":1},
-        "other":{"model":"small"}
+        "other":{"model":"small", "options":{"mode":"quiet"}},
+        "slack":{"tags":["team"]}
     }});
     kernel
         .deps
@@ -204,14 +205,24 @@ async fn messaging_keeps_unknown_channels_across_store_reopen() {
         .unwrap();
     kernel.shutdown().await;
     drop(kernel);
-    let change = RequestBody::SetRemoteMessaging(MessagingChange::Master { enabled: false });
-    messaging(&paths, origin.clone(), change).await;
-    let settings = messaging(&paths, origin, RequestBody::GetRemoteMessaging).await;
-    assert_eq!(settings.channels.len(), 5);
-    assert!(settings.channels["webhook"].enabled);
-    assert_eq!(settings.channels["other"].model.as_deref(), Some("small"));
-    for name in ["slack", "telegram", "discord"] {
-        assert!(!settings.channels[name].enabled);
+    let off = RequestBody::SetRemoteMessaging(MessagingChange::Master { enabled: false });
+    let target = slack(Some(true), Change::Set(WorktreeId::new()), Change::Keep);
+    for (change, enabled) in [(off, false), (target, true)] {
+        messaging(&paths, origin.clone(), change).await;
+        let settings = messaging(&paths, origin.clone(), RequestBody::GetRemoteMessaging).await;
+        let channels = &settings.channels;
+        assert_eq!(channels.len(), 5);
+        assert!(channels["webhook"].enabled);
+        assert_eq!(channels["other"].model.as_deref(), Some("small"));
+        assert!(
+            channels["webhook"].extra.get("extra") == Some(&json!(1)),
+            "expected webhook field"
+        );
+        assert_eq!(channels["other"].extra["options"], json!({"mode":"quiet"}));
+        assert_eq!(channels["slack"].extra["tags"], json!(["team"]));
+        assert_eq!(channels["slack"].enabled, enabled);
+        assert!(!settings.master && !settings.active(MessagingChannel::Slack));
+        assert!(!channels["telegram"].enabled && !channels["discord"].enabled);
     }
 }
 

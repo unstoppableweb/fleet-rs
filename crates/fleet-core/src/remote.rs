@@ -36,6 +36,8 @@ pub struct ChannelSettings {
     pub enabled: bool,
     pub worktree: Option<crate::WorktreeId>,
     pub model: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

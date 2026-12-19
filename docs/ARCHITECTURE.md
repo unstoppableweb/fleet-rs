@@ -11334,8 +11334,9 @@ It sends a device update when the name changes.
 - `remote.messaging/<origin key>` stores a master switch (on by default) and
   Slack, Telegram and Discord settings (off, no worktree or model by default).
   A channel needs the master switch, its own switch and a worktree.
-  Missing channels default to off. The host keeps distinct unknown channel keys
-  but cannot activate them. Requests can name only the three supported channels.
+  Missing channels default to off. The daemon settings store keeps distinct
+  unknown channel keys and unknown fields on each channel. Unknown channels
+  never activate. Requests can name only the three supported channels.
 - `remote.identity/<origin key>` stores a stable install UUID and public identity data.
 - `remote.devices/<origin key>` stores public device pins.
   Each pin records its ID, name, platform, kind, public key and pairing time.

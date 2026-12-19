@@ -2310,10 +2310,12 @@ fn delegation_delivery_outcomes_wire_contract() {
 
 #[test]
 fn messaging_accepts_distinct_unknown_channels_only_in_settings() {
+    use fleet_core::remote::MessagingChannel::{self, Discord, Slack, Telegram};
+
     let response = serde_json::json!({"type":"remote_messaging", "data":{
         "master":true, "channels":{
             "webhook":{"enabled":true, "worktree":worktree_id(), "extra":1},
-            "other":{"model":"small"}
+            "other":{"model":"small", "options":{"mode":"quiet"}}
         }
     }});
     let request = serde_json::json!({"method":"set_remote_messaging", "params":{
@@ -2327,6 +2329,21 @@ fn messaging_accepts_distinct_unknown_channels_only_in_settings() {
         assert_eq!(settings.channels.len(), 5);
         assert!(settings.channels["webhook"].enabled);
         assert_eq!(settings.channels["other"].model.as_deref(), Some("small"));
+        assert!(
+            settings.channels["webhook"].extra.get("extra") == Some(&serde_json::json!(1)),
+            "expected webhook field"
+        );
+        assert_eq!(settings.channels["other"].extra["options"]["mode"], "quiet");
+        for channel in [Slack, Telegram, Discord] {
+            assert!(!settings.active(channel));
+        }
+        for name in ["webhook", "other"] {
+            let frame = Frame::encode_message(codec, &name).unwrap();
+            assert!(frame.decode_message::<MessagingChannel>().is_err());
+        }
+        let body = ResponseBody::RemoteMessaging(settings);
+        let frame = Frame::encode_message(codec, &body).unwrap();
+        assert_eq!(frame.decode_message::<ResponseBody>().unwrap(), body);
         let frame = Frame::encode_message(codec, &request).unwrap();
         assert!(frame.decode_message::<RequestBody>().is_err());
     }
