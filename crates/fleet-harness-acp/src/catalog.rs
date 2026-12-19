@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use compact_str::CompactString;
@@ -12,8 +12,9 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncReadExt as _;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::{Instant, timeout_at};
+use tokio_util::task::task_tracker::TaskTrackerToken;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::driver::Changed;
@@ -22,6 +23,7 @@ use crate::{AcpAgentConfig, checked_fleet_home, private_level};
 type Key = (CompactString, [u8; 32]);
 const WORKERS: usize = 2;
 const QUEUE: usize = 32;
+const HELPERS: usize = 8;
 const LADDER: ShutdownLadder = ShutdownLadder {
     grace_stdin: Duration::ZERO,
     grace_term: Duration::from_millis(100),
@@ -50,6 +52,7 @@ fn key(agent: &AcpAgentConfig) -> Option<Key> {
 #[derive(Debug, Default)]
 struct Entry {
     templates: Vec<SelectTemplate>,
+    worker: Weak<TaskTrackerToken>,
     retry: Option<Instant>,
     failures: usize,
 }
@@ -57,18 +60,24 @@ struct Entry {
 #[derive(Debug, Default)]
 struct Cleanup {
     agents: Mutex<HashSet<CompactString>>,
-    tasks: TaskTracker,
+    lifetimes: TaskTracker,
+    #[cfg(all(test, unix))]
+    before_spawn: Mutex<Option<tests::Gate>>,
+    #[cfg(all(test, unix))]
+    before_remove: Mutex<Option<tests::Gate>>,
 }
 
 impl Cleanup {
     fn defer(
         self: &Arc<Self>,
         agent: CompactString,
+        helper: Arc<Helper>,
         finish: impl Future<Output = bool> + Send + 'static,
     ) {
         self.agents.lock().insert(agent.clone());
         let cleanup = self.clone();
-        self.tasks.spawn(async move {
+        tokio::spawn(async move {
+            let _helper = helper;
             if finish.await {
                 cleanup.agents.lock().remove(&agent);
             } else {
@@ -83,6 +92,7 @@ pub(crate) struct Catalog {
     supervisor: Supervisor,
     entries: Arc<Mutex<HashMap<Key, Entry>>>,
     slots: Arc<Semaphore>,
+    helpers: Arc<Semaphore>,
     stop: CancellationToken,
     cutoff: Mutex<Option<Instant>>,
     tasks: TaskTracker,
@@ -95,6 +105,7 @@ impl Catalog {
             supervisor,
             entries: Arc::default(),
             slots: Arc::new(Semaphore::new(WORKERS)),
+            helpers: Arc::new(Semaphore::new(HELPERS)),
             stop: CancellationToken::new(),
             cutoff: Mutex::default(),
             tasks: TaskTracker::new(),
@@ -102,8 +113,9 @@ impl Catalog {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn task_count(&self) -> usize {
-        self.tasks.len() + self.cleanup.tasks.len()
+        self.cleanup.lifetimes.len()
     }
 
     pub(crate) fn get(&self, agent: &AcpAgentConfig) -> Option<Vec<SelectTemplate>> {
@@ -128,27 +140,40 @@ impl Catalog {
         let Some(key) = key(agent) else { return };
         let mut entries = self.entries.lock();
         if self.tasks.is_closed()
-            || self.task_count() >= WORKERS + QUEUE
+            || self.tasks.len() >= WORKERS + QUEUE
             || self.cleanup.agents.lock().contains(&agent.id)
         {
             return;
         }
         if let Some(entry) = entries.get(&key)
-            && entry.retry.is_none_or(|at| at > Instant::now())
+            && (entry.worker.strong_count() != 0
+                || entry.retry.is_some_and(|at| at > Instant::now()))
         {
             return;
         }
-        entries.entry(key.clone()).or_default().retry = None;
+        let reservation = Arc::new(self.tasks.token());
+        entries.entry(key.clone()).or_default().worker = Arc::downgrade(&reservation);
+        let lifetime = self.cleanup.lifetimes.token();
+        drop(entries);
         let cache = self.entries.clone();
         let slots = self.slots.clone();
+        let helpers = self.helpers.clone();
         let stop = self.stop.clone();
         let cleanup = self.cleanup.clone();
         let agent = agent.clone();
         let worker = async move {
+            let _reservation = reservation;
+            let Ok(capacity) = helpers.acquire_owned().await else {
+                return;
+            };
             let Ok(_slot) = slots.acquire().await else {
                 return;
             };
-            let reply = probe(agent, spawn, stop, cleanup).await;
+            let helper = Arc::new(Helper {
+                _capacity: capacity,
+                _lifetime: lifetime,
+            });
+            let reply = probe(agent, spawn, stop, cleanup, helper.clone()).await;
             let mut entries = cache.lock();
             let Some(entry) = entries.get_mut(&key) else {
                 return;
@@ -169,7 +194,7 @@ impl Catalog {
                 changed.notify();
             }
         };
-        self.tasks.spawn_on(worker, &handle);
+        handle.spawn(worker);
     }
 
     pub(crate) fn close(&self, cutoff: Instant) -> Instant {
@@ -178,8 +203,10 @@ impl Catalog {
         let cutoff = deadline.map_or(cutoff, |old| old.min(cutoff));
         *deadline = Some(cutoff);
         self.tasks.close();
+        self.cleanup.lifetimes.close();
         entries.clear();
         self.slots.close();
+        self.helpers.close();
         self.stop.cancel();
         cutoff
     }
@@ -188,8 +215,7 @@ impl Catalog {
         let deadline = self.close(Instant::now() + Duration::from_secs(1));
         let join = async {
             self.tasks.wait().await;
-            self.cleanup.tasks.close();
-            self.cleanup.tasks.wait().await;
+            self.cleanup.lifetimes.wait().await;
         };
         if timeout_at(deadline, join).await.is_err() {
             tracing::warn!("ACP catalog cleanup still supervised at shutdown cutoff");
@@ -203,10 +229,10 @@ impl Drop for Catalog {
     }
 }
 
-struct Scratch(PathBuf);
+struct Scratch(PathBuf, #[cfg(all(test, unix))] Option<tests::Gate>);
 
 impl Scratch {
-    fn create(home: &Path) -> Option<Self> {
+    fn create(home: &Path, #[cfg(all(test, unix))] hooks: &Cleanup) -> Option<Self> {
         let mut dir = checked_fleet_home(home).ok()?;
         for level in ["acp", "catalog"] {
             dir.push(level);
@@ -217,31 +243,40 @@ impl Scratch {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
         builder.create(&dir).ok()?;
-        let home = Self(dir);
+        let home = Self(
+            dir,
+            #[cfg(all(test, unix))]
+            hooks.before_remove.lock().take(),
+        );
         #[cfg(unix)]
         crate::plugin_dir::clear_acl(&home.0).ok()?;
         private_level(&home.0).ok()?;
         Some(home)
     }
-
-    async fn remove(self) {
-        let _ = tokio::task::spawn_blocking(move || drop(self)).await;
-    }
 }
 
 impl Drop for Scratch {
     fn drop(&mut self) {
+        #[cfg(all(test, unix))]
+        if let Some(gate) = self.1.take() {
+            gate.pause();
+        }
         if let Err(error) = std::fs::remove_dir_all(&self.0) {
             tracing::warn!(%error, "could not remove ACP catalog scratch home");
         }
     }
 }
 
-async fn confirm_reap(child: Child, home: Scratch) -> bool {
+struct Helper {
+    _capacity: OwnedSemaphorePermit,
+    _lifetime: TaskTrackerToken,
+}
+
+async fn confirm_reap(child: Child, hold: oneshot::Sender<()>) -> bool {
     let reaped = child.reap_notification();
     drop(child);
     let confirmed = reaped.await.is_some();
-    home.remove().await;
+    drop(hold);
     confirmed
 }
 
@@ -250,12 +285,24 @@ async fn probe(
     spawn: impl FnOnce(SpawnSpec) -> Option<Child> + Send + 'static,
     stop: CancellationToken,
     cleanup: Arc<Cleanup>,
+    helper: Arc<Helper>,
 ) -> Option<Vec<SelectTemplate>> {
     let deadline = Instant::now() + Duration::from_secs(3);
     let cancel = stop.clone();
     let id = agent.id.clone();
-    let mut setup = tokio::task::spawn_blocking(move || {
-        let home = Scratch::create(agent.catalog_home.as_deref()?)?;
+    #[cfg(all(test, unix))]
+    let hooks = cleanup.clone();
+    let handle = tokio::runtime::Handle::current();
+    let (ready, mut setup) = oneshot::channel();
+    let lease = helper.clone();
+    let run = move || {
+        let _helper = lease;
+        let _entered = handle.enter();
+        let home = Scratch::create(
+            agent.catalog_home.as_deref()?,
+            #[cfg(all(test, unix))]
+            &hooks,
+        )?;
         let spec = SpawnSpec::new(agent.catalog_command.as_ref()?)
             .args(&agent.catalog_args)
             .arg("--fleet-catalog-v1")
@@ -265,37 +312,47 @@ async fn probe(
             .stdin(StdioMode::Null)
             .stderr(StdioMode::Null)
             .label("acp-catalog");
-        if cancel.is_cancelled() || Instant::now() >= deadline {
+        #[cfg(all(test, unix))]
+        if let Some(gate) = hooks.before_spawn.lock().take() {
+            gate.pause();
+        }
+        if ready.is_closed() || cancel.is_cancelled() || Instant::now() >= deadline {
             return None;
         }
-        Some((spawn(spec)?, home))
-    });
+        let (hold, released) = oneshot::channel();
+        ready.send((spawn(spec)?, hold)).ok()?;
+        let _ = released.blocking_recv();
+        drop(home);
+        Some(())
+    };
+    let thread = std::thread::Builder::new().name("acp-catalog".into());
+    thread.spawn(run).ok()?;
     let started = tokio::select! {
         () = stop.cancelled() => None,
         result = timeout_at(deadline, &mut setup) => result.ok(),
     };
     let Some(started) = started else {
-        setup.abort();
-        cleanup.defer(id, async move {
-            let Ok(Some((child, home))) = setup.await else {
+        cleanup.defer(id, helper, async move {
+            let Ok((child, hold)) = setup.await else {
                 return true;
             };
             let _ = child.shutdown(LADDER).await;
-            confirm_reap(child, home).await
+            confirm_reap(child, hold).await
         });
         return None;
     };
-    let (mut child, home) = started.ok()??;
+    let (mut child, hold) = started.ok()?;
     let reply = tokio::select! {
         () = stop.cancelled() => None,
         result = timeout_at(deadline, read(&mut child)) => result.ok().flatten(),
-    };
+    }
+    .filter(|_| !stop.is_cancelled() && Instant::now() < deadline);
     if child.shutdown(LADDER).await.is_err() {
-        cleanup.defer(id, confirm_reap(child, home));
+        cleanup.defer(id, helper, confirm_reap(child, hold));
         return None;
     }
-    home.remove().await;
-    reply.filter(|_| !stop.is_cancelled() && Instant::now() < deadline)
+    drop(hold);
+    reply
 }
 
 async fn read(child: &mut Child) -> Option<Vec<SelectTemplate>> {
@@ -401,8 +458,30 @@ fn parse(bytes: &[u8]) -> Option<Vec<SelectTemplate>> {
 #[cfg(unix)]
 mod tests {
     use super::*;
-    use tokio::sync::oneshot;
+    use std::sync::mpsc;
     use tokio::time::advance;
+
+    #[derive(Debug)]
+    pub(super) struct Gate {
+        ready: oneshot::Sender<std::thread::Thread>,
+        resume: mpsc::Receiver<()>,
+    }
+
+    impl Gate {
+        fn arm(
+            slot: &Mutex<Option<Self>>,
+        ) -> (oneshot::Receiver<std::thread::Thread>, mpsc::Sender<()>) {
+            let (ready, started) = oneshot::channel();
+            let (release, resume) = mpsc::channel();
+            *slot.lock() = Some(Self { ready, resume });
+            (started, release)
+        }
+
+        pub(super) fn pause(self) {
+            let _ = self.ready.send(std::thread::current());
+            let _ = self.resume.recv();
+        }
+    }
 
     fn fixture() -> (crate::test_tempdir::TempDir, Arc<AcpAgentConfig>, Catalog) {
         let home = crate::test_tempdir::tempdir().expect("create catalog test home");
@@ -417,6 +496,142 @@ mod tests {
         while !done() {
             assert!(std::time::Instant::now() < limit, "{message}");
             tokio::task::yield_now().await;
+        }
+    }
+
+    #[test]
+    fn setup_outlives_runtime() {
+        let (home, agent, catalog) = fixture();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (started, release) = Gate::arm(&catalog.cleanup.before_spawn);
+        runtime.block_on(async {
+            catalog.warm(&agent, Arc::default());
+            until(|| !started.is_empty(), "setup not reached").await;
+        });
+        let (done, stopped) = mpsc::channel();
+        let shutdown = std::thread::spawn(move || {
+            runtime.shutdown_timeout(Duration::from_secs(30));
+            let _ = done.send(());
+        });
+        let result = stopped.recv_timeout(Duration::from_secs(5));
+        release.send(()).unwrap();
+        shutdown.join().unwrap();
+        result.expect("setup blocked runtime teardown");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while catalog.task_count() != 0 {
+            assert!(std::time::Instant::now() < deadline, "helper did not drain");
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            catalog.supervisor.spawned_total(),
+            0,
+            "abandoned setup spawned"
+        );
+        assert_eq!(
+            std::fs::read_dir(home.path().join("acp/catalog"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_setup_never_spawns() {
+        let (_home, agent, catalog) = fixture();
+        let (started, release) = Gate::arm(&catalog.cleanup.before_spawn);
+        catalog.warm(&agent, Arc::default());
+        until(|| !started.is_empty(), "setup not reached").await;
+        advance(Duration::from_millis(3_001)).await;
+        until(|| catalog.tasks.is_empty(), "setup held a worker").await;
+        release.send(()).unwrap();
+        until(|| catalog.task_count() == 0, "expired setup did not drain").await;
+        assert_eq!(
+            catalog.supervisor.spawned_total(),
+            0,
+            "expired setup spawned"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_removal() {
+        let (_home, agent, catalog) = fixture();
+        let (started, release) = Gate::arm(&catalog.cleanup.before_remove);
+        let supervisor = catalog.supervisor.clone();
+        catalog.warm_with(&agent, Arc::default(), move |_| {
+            let reply = r#"{"version":1,"configOptions":[{"id":"aux","name":"A","type":"select","category":"model","optionsSource":"route_models"}]}"#;
+            supervisor.spawn(SpawnSpec::new("/bin/echo").arg(reply).env(EnvPolicy::clean())).ok()
+        });
+        until(|| !started.is_empty(), "removal not reached").await;
+        until(|| catalog.tasks.is_empty(), "removal held a worker").await;
+        assert_eq!(catalog.slots.available_permits(), WORKERS);
+        assert_ne!(started.await.unwrap().id(), std::thread::current().id());
+        advance(Duration::from_secs(4)).await;
+        assert_eq!(catalog.get(&agent).unwrap().len(), 1, "timely reply lost");
+        release.send(()).unwrap();
+        until(|| catalog.task_count() == 0, "removal did not drain").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn separate_admission() {
+        let (_home, agent, catalog) = fixture();
+        let named = |index| {
+            let mut config = (*agent).clone();
+            config.id = format!("probe-{index}").into();
+            Arc::new(config)
+        };
+        let mut releases = Vec::new();
+        for index in 0..HELPERS {
+            let (ready, started) = oneshot::channel();
+            let (release, gate) = oneshot::channel();
+            releases.push(release);
+            catalog.warm_with(&named(index), Arc::default(), move |_| {
+                ready.send(()).unwrap();
+                let _ = gate.blocking_recv();
+                None
+            });
+            until(|| !started.is_empty(), "helper not reached").await;
+            advance(Duration::from_millis(3_001)).await;
+            until(|| catalog.tasks.is_empty(), "worker retained").await;
+        }
+        for index in 0..=WORKERS + QUEUE {
+            catalog.warm(&named(HELPERS + index), Arc::default());
+        }
+        assert_eq!(
+            catalog.tasks.len(),
+            WORKERS + QUEUE,
+            "deferred work stole admission"
+        );
+        assert_eq!(catalog.helpers.available_permits(), 0, "unbounded helpers");
+        assert_eq!(
+            catalog.slots.available_permits(),
+            WORKERS,
+            "helper limit exceeded"
+        );
+        releases.pop().unwrap().send(()).unwrap();
+        until(
+            || catalog.supervisor.spawned_total() > 0,
+            "healthy probe starved",
+        )
+        .await;
+        catalog.close(Instant::now());
+        drop(releases);
+        until(|| catalog.task_count() == 0, "helpers did not drain").await;
+    }
+
+    #[test]
+    fn dropped_reservation() {
+        let (_home, agent, catalog) = fixture();
+        for _ in 0..2 {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _entered = runtime.enter();
+            catalog.warm(&agent, Arc::default());
+            assert_eq!(catalog.tasks.len(), 1, "dropped worker stranded key");
         }
     }
 
@@ -457,7 +672,7 @@ mod tests {
     async fn failed_setup_releases_home() {
         let (home, agent, catalog) = fixture();
         catalog.warm_with(&agent, Arc::default(), |_| panic!("injected spawn unwind"));
-        until(|| catalog.tasks.is_empty(), "spawn did not unwind").await;
+        until(|| catalog.task_count() == 0, "spawn did not unwind").await;
         let path = home.path().join("acp/catalog");
         assert!(
             std::fs::read_dir(path).unwrap().next().is_none(),
@@ -524,7 +739,7 @@ mod tests {
                 "retry blocked after reap",
             )
             .await;
-            until(|| catalog.tasks.is_empty(), "retry did not finish").await;
+            until(|| catalog.task_count() == 0, "retry did not finish").await;
             assert_eq!(catalog.supervisor.spawned_total(), 2);
         });
     }
