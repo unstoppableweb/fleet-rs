@@ -59,7 +59,7 @@ async fn run_tool_refusal(case: &str) {
     use fleet_protocol::ErrorCode;
 
     let rig = Rig::new().await;
-    let mcp = case == "mcp_contention";
+    let mcp = matches!(case, "mcp_contention" | "mcp_revoke_on_retry");
     let session = if mcp {
         rig.root_with_mode(
             HarnessKind::Claude,
@@ -125,8 +125,13 @@ async fn run_tool_refusal(case: &str) {
         assert_eq!(error.code, ErrorCode::Unauthorized);
     };
     match case {
-        "contention" | "mcp_contention" | "exit_on_retry" => {
-            use crate::credentials::{DURING_LIVENESS, Liveness, ToolRetry};
+        "contention"
+        | "mcp_contention"
+        | "exit_on_retry"
+        | "revoke_on_retry"
+        | "mcp_revoke_on_retry"
+        | "replace_on_retry" => {
+            use crate::credentials::{DURING_LIVENESS, Liveness, TOOL_BUSY_BUDGET, ToolRetry};
             let sessions = Arc::clone(&rig.kernel.sessions);
             let (ready, held) = std::sync::mpsc::channel();
             let (release, wait) = std::sync::mpsc::channel();
@@ -141,6 +146,7 @@ async fn run_tool_refusal(case: &str) {
             let before = entries.load(Ordering::Relaxed);
             let callbacks = AtomicUsize::new(0);
             let list = async || {
+                let epoch = credentials.authority_generation();
                 let mut retry = ToolRetry::default();
                 std::future::poll_fn(|cx| {
                     retry.poll(
@@ -151,7 +157,7 @@ async fn run_tool_refusal(case: &str) {
                                 retry,
                                 &both.caller,
                                 Some(generation),
-                                credentials.authority_generation(),
+                                epoch,
                                 |_, _| callbacks.fetch_add(1, Ordering::Relaxed),
                             )
                         },
@@ -171,38 +177,66 @@ async fn run_tool_refusal(case: &str) {
                     Liveness::Gone
                 }
             };
-            let error = DURING_LIVENESS
-                .scope(Box::new(probe), async {
-                    if mcp {
-                        list().await.unwrap_err()
-                    } else {
-                        call(&both, "fleet_sessions").await.unwrap_err()
-                    }
-                })
-                .await;
-            if exit {
+            let mut request = Box::pin(DURING_LIVENESS.scope(Box::new(probe), async {
+                if mcp {
+                    list().await.unwrap_err()
+                } else {
+                    call(&both, "fleet_sessions").await.unwrap_err()
+                }
+            }));
+            assert!(futures::poll!(&mut request).is_pending());
+            let revoke = matches!(case, "revoke_on_retry" | "mcp_revoke_on_retry");
+            let replace = case == "replace_on_retry";
+            if revoke {
+                credentials.try_revoke_for_test(session).unwrap();
+            }
+            let _replacement = if replace {
+                let newer = credentials.register_process(identity, session, Ask);
+                drop(binding);
+                Some(newer)
+            } else {
+                None
+            };
+            let error = request.await;
+            if revoke || replace {
+                assert_eq!(error.code, ErrorCode::Unauthorized);
+                assert_eq!(probes.load(Ordering::Relaxed), 1);
+                assert!(started.elapsed() < TOOL_BUSY_BUDGET);
+            } else if exit {
                 assert_eq!(error.code, ErrorCode::Unauthorized);
                 assert_eq!(probes.load(Ordering::Relaxed), 2);
             } else {
                 assert_eq!(error.code, ErrorCode::Unavailable);
+                assert_eq!(error.message, "tool caller check is busy");
+                assert!(started.elapsed() >= TOOL_BUSY_BUDGET);
                 assert!(probes.load(Ordering::Relaxed) > 1);
             }
             assert!(started.elapsed() > Duration::ZERO);
             assert_eq!(callbacks.load(Ordering::Relaxed), 0);
             assert_eq!(entries.load(Ordering::Relaxed), before);
-            let mut recovery = std::pin::pin!(async {
-                if mcp {
-                    assert_eq!(list().await.unwrap(), 0);
-                    assert_eq!(callbacks.load(Ordering::Relaxed), 1);
-                } else {
-                    assert_eq!(call(&both, "fleet_sessions").await.unwrap(), accepted);
-                    assert_eq!(entries.load(Ordering::Relaxed), before + 1);
-                }
-            });
-            assert!(futures::poll!(&mut recovery).is_pending());
-            release.send(()).unwrap();
-            holder.join().unwrap();
-            recovery.await;
+            let unlock = || {
+                release.send(()).unwrap();
+                holder.join().unwrap();
+            };
+            if revoke || replace {
+                unlock();
+            } else if mcp {
+                let mut stale = std::pin::pin!(list());
+                assert!(futures::poll!(&mut stale).is_pending());
+                credentials.floor_lowered();
+                let mut recovery = std::pin::pin!(list());
+                assert!(futures::poll!(&mut recovery).is_pending());
+                unlock();
+                assert_eq!(stale.await.unwrap_err().code, ErrorCode::Unauthorized);
+                assert_eq!(recovery.await.unwrap(), 0);
+                assert_eq!(callbacks.load(Ordering::Relaxed), 1);
+            } else {
+                let mut recovery = std::pin::pin!(call(&both, "fleet_sessions"));
+                assert!(futures::poll!(&mut recovery).is_pending());
+                unlock();
+                assert_eq!(recovery.await.unwrap(), accepted);
+                assert_eq!(entries.load(Ordering::Relaxed), before + 1);
+            }
             tokio::time::resume();
         }
         "revoke_during_probe" => {
@@ -378,6 +412,22 @@ async fn run_tool_contention_exhausts_then_recovers() {
 #[tokio::test]
 async fn mcp_caller_contention_exhausts_then_recovers() {
     run_tool_refusal("mcp_contention").await;
+}
+
+#[tokio::test]
+async fn run_tool_contention_refuses_revocation() {
+    run_tool_refusal("revoke_on_retry").await;
+}
+
+#[tokio::test]
+async fn run_tool_contention_refuses_replacement_binding() {
+    run_tool_refusal("replace_on_retry").await;
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn mcp_caller_contention_refuses_revocation() {
+    run_tool_refusal("mcp_revoke_on_retry").await;
 }
 
 #[tokio::test]

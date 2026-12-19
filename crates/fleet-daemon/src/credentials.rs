@@ -52,9 +52,13 @@ pub type Served = Vec<SessionId>;
 pub(crate) struct ToolBusy;
 
 /// Allow short lock handoffs without spending the whole request or write deadline.
-const TOOL_BUSY_BUDGET: Duration = Duration::from_millis(50);
+pub(crate) const TOOL_BUSY_BUDGET: Duration = Duration::from_millis(50);
+
+/// Give the lock owner time to run before repeating the process probe.
+const TOOL_BUSY_DELAY: Duration = Duration::from_millis(1);
 
 /// One authorization attempt, including its original binding ceiling across retries.
+/// Discard this state after `Err`; only a successful check can start another attempt.
 #[derive(Default)]
 pub(crate) struct ToolRetry {
     latest_binding: Option<u64>,
@@ -83,9 +87,7 @@ impl ToolRetry {
             let deadline = now + TOOL_BUSY_BUDGET;
             (deadline, Box::pin(tokio::time::sleep_until(deadline)))
         });
-        delay
-            .as_mut()
-            .reset((*deadline).min(now + Duration::from_millis(1)));
+        delay.as_mut().reset((*deadline).min(now + TOOL_BUSY_DELAY));
         if delay.as_mut().poll(cx).is_ready() {
             cx.waker().wake_by_ref();
         }
@@ -814,9 +816,7 @@ impl Credentials {
         else {
             return Ok(None);
         };
-        let latest_binding = if let Some(binding) = retry.latest_binding {
-            binding
-        } else {
+        let latest_binding = {
             let inner = self.inner.try_lock().ok_or(ToolBusy)?;
             if inner
                 .issued
@@ -825,15 +825,18 @@ impl Credentials {
             {
                 return Ok(None);
             }
-            let Some((_, binding)) = inner
-                .processes
-                .get(root)
-                .and_then(|bound| bound.iter().rfind(|(id, _)| id == session))
-            else {
+            let Some(bound) = inner.processes.get(root) else {
                 return Ok(None);
             };
-            retry.latest_binding = Some(*binding);
-            *binding
+            let Some((_, binding)) = bound.iter().rfind(|(id, binding)| {
+                id == session
+                    && retry
+                        .latest_binding
+                        .is_none_or(|ceiling| *binding <= ceiling)
+            }) else {
+                return Ok(None);
+            };
+            *retry.latest_binding.get_or_insert(*binding)
         };
         if (self.probe)(*root) != Liveness::Current {
             return Ok(None);
