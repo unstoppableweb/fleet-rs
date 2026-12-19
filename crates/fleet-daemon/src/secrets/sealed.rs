@@ -941,13 +941,33 @@ fn seal(key: &LessSafeKey, aad: &[u8], plaintext: &[u8]) -> Result<String, Secre
     Ok(BASE64URL_NOPAD.encode(&sealed))
 }
 
+/// Decodes a base64url sealed payload for `1..=max_plaintext` plaintext bytes.
+pub(super) fn decode_sealed_payload(body: &str, max_plaintext: usize) -> Option<Vec<u8>> {
+    let raw = BASE64URL_NOPAD.decode(body.as_bytes()).ok()?;
+    let oh = NONCE_LEN + AES_256_GCM.tag_len();
+    (oh + 1..=oh.saturating_add(max_plaintext))
+        .contains(&raw.len())
+        .then_some(raw)
+}
+
+/// Validates a non-header vault record's structure without the OS keychain.
+#[cfg(windows)]
+pub(super) fn parse_record_structure(text: &str, max_plaintext: usize) -> bool {
+    if let Some(body) = text
+        .strip_prefix(SEALED_PREFIX)
+        .or_else(|| text.strip_prefix(SEALED_V1_PREFIX))
+    {
+        return decode_sealed_payload(body, max_plaintext).is_some();
+    }
+    text.starts_with('{')
+        && text.len() <= max_plaintext
+        && serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v.is_object())
+}
+
 /// Opens [`seal`]'s form, into a buffer wiped when dropped; `None` when it
 /// fails authentication.
 fn open(key: &LessSafeKey, aad: &[u8], body: &str) -> Option<Zeroizing<Vec<u8>>> {
-    let mut bytes = BASE64URL_NOPAD.decode(body.as_bytes()).ok()?;
-    if bytes.len() < NONCE_LEN {
-        return None;
-    }
+    let mut bytes = decode_sealed_payload(body, usize::MAX)?;
     let mut sealed = Zeroizing::new(bytes.split_off(NONCE_LEN));
     let nonce = Nonce::try_assume_unique_for_key(&bytes).ok()?;
     let len = key

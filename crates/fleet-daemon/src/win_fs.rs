@@ -1299,8 +1299,8 @@ pub(crate) fn is_reserved_prefix(name: &OsStr) -> bool {
     [b".fleet-stage-".as_slice(), b".fleet-move-"]
         .into_iter()
         .any(|p| b.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p)))
-        || b.get(..14)
-            .is_some_and(|s| s.eq_ignore_ascii_case(b".fleet-delete-"))
+        || b.get(..20)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b".fleet-delete-vault-"))
 }
 
 pub(crate) fn check_existing_leaf(requested: &OsStr, actual: &OsStr) -> io::Result<()> {
@@ -2551,23 +2551,26 @@ pub(crate) fn write_delete_marker_in(dir: &File, prefix: &str, leaf: &str) -> io
     }
 }
 
-/// Fails closed if any delete-intent marker `<prefix><leaf>` exists inside `dir`.
-pub(crate) fn check_no_delete_marker_in(dir: &File, prefix: &str, leaf: &str) -> io::Result<()> {
-    verify_private_handle(dir, true, true)?;
-    let (name, acc) = (
-        format!("{prefix}{leaf}"),
-        FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
-    );
-    match open_child_no_follow(
-        dir,
-        OsStr::new(&name),
-        acc,
-        SHARE_ALL,
+/// Returns `Ok(true)` only when marker, backups, and live entry are all absent.
+pub(crate) fn entry_absent_in(
+    dir: &File,
+    pfx: (&str, &str),
+    leaf: &str,
+    ok: impl Fn(&str) -> bool,
+) -> io::Result<bool> {
+    if has_delete_marker_in(dir, pfx.1, leaf)?
+        || collect_move_asides_in(dir, pfx.0, &ok)?.contains_key(&leaf.to_ascii_lowercase())
+    {
+        return Ok(false);
+    }
+    let (a, oe) = (
+        FILE_READ_ATTRIBUTES | SYNCHRONIZE,
         ChildDisposition::OpenExisting,
-        ChildKind::Any,
-    ) {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Ok(_) | Err(_) => Err(denied("pending delete marker")),
+    );
+    match open_child_no_follow(dir, OsStr::new(leaf), a, SHARE_ALL, oe, ChildKind::Any) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(true),
+        Ok(_) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
