@@ -533,7 +533,7 @@ pub(super) fn classify_with_peer(
         return PeerClass::Uncertain;
     };
     let mut path = [(0, 0); MAX_WALK];
-    let changed = match walk(peer, me, &mut path) {
+    match walk(peer, me, &mut path) {
         Walk::Reached { root, depth }
             if path[0].1 == started && revalidate(&path[..=depth], me) =>
         {
@@ -544,31 +544,22 @@ pub(super) fn classify_with_peer(
             *accepted = Some(ListPeer(identity, me));
             return PeerClass::Agent { root: Some(root) };
         }
-        Walk::Reached { .. } => true,
-        Walk::Init => false,
+        Walk::Reached { .. } => return PeerClass::Agent { root: None },
+        Walk::Init => {}
         Walk::Failed => return PeerClass::Uncertain,
-    };
+    }
     // Orphans reparent to init (launchd on macOS), so the walk alone misses
     // them; they stay in fleetd's session unless they call `setsid()`.
-    #[cfg(test)]
-    let session_id = |pid| {
-        if pid == u32::MAX {
-            Some(me)
-        } else {
-            session_id(pid)
-        }
-    };
     let Some(sid) = session_id(peer) else {
         return PeerClass::Uncertain;
     };
     match daemon {
         DaemonSession::Leads(own) if sid == own => {
-            if peer_start(peer) != Some(started) {
+            if process_start_time(peer) != Some(started) {
                 return PeerClass::Uncertain;
             }
             return PeerClass::Agent { root: None };
         }
-        _ if changed => return PeerClass::Uncertain,
         // Sharing a session (a terminal's, or the agent's that started this
         // daemon), its creator and anything else there look the same.
         DaemonSession::Shares(own) if sid == own => {

@@ -546,7 +546,9 @@ impl Conn {
         };
         let task = run_request(
             Arc::clone(&self.shared.kernel),
-            self.shared.kernel.mcp_list_guard(&ctx, &body),
+            self.shared
+                .kernel
+                .mcp_list_guard(&ctx, &body, &self.shared.stop),
             ctx,
             self.lifecycle_caller.clone(),
             id,
@@ -1107,13 +1109,22 @@ async fn queued_reply(
 
     const WAIT: Duration = Duration::from_secs(30);
     let caller = ctx.caller.clone();
+    let cancel = ctx.cancel.clone();
+    let server = if scripted && goodbye && change.is_none() {
+        let opts = super::ServerOptions::default();
+        Some(super::Server::bind(Arc::clone(&kernel), opts).await?)
+    } else {
+        None
+    };
+    let stop = server.as_ref().map(super::Server::stop_token);
+    let stop = stop.as_ref().unwrap_or(&kernel.deps.shutdown);
     let (out, pending) = mpsc::channel(1);
     let permits = || Arc::new(Semaphore::new(1)).try_acquire_owned();
     Box::pin(tokio::time::timeout(
         WAIT,
         run_request(
             Arc::clone(&kernel),
-            kernel.mcp_list_guard(&ctx, &body),
+            kernel.mcp_list_guard(&ctx, &body, stop),
             ctx,
             caller.clone(),
             42,
@@ -1138,9 +1149,14 @@ async fn queued_reply(
     ))
     .await?;
     assert_eq!(pending.len(), 1);
+    let mut draining;
     if scripted && change.is_none() {
-        if goodbye {
-            kernel.deps.shutdown.cancel();
+        if let Some(server) = server {
+            stop.cancel();
+            draining = Box::pin(server.run_with_pre_shutdown(std::future::pending()));
+            assert!(futures::poll!(&mut draining).is_pending());
+            assert!(!kernel.is_shutting_down());
+            cancel.cancel();
         } else {
             tokio::time::pause();
             tokio::time::advance(Duration::from_secs(5)).await;
@@ -1464,17 +1480,17 @@ mod run_mcp {
         use crate::credentials::ProofCheck;
         use crate::server::peer::{Change, OBSERVED, PeerClass, Sessions, classify_with_peer};
 
-        let sessions = Sessions {
+        let mut sessions = Sessions {
             daemon: DaemonSession::Unknown,
             shared_before: vec![],
             shared_unknown: false,
         };
         let observe =
             |peer: &mut _| classify_with_peer(Some(u32::MAX), u32::MAX - 1, &sessions, peer);
+        let proof = ProofCheck::Valid(rig.id, rig.ctx.tool_credential_generation.unwrap());
+        let authority = |root| rig.kernel.deps.credentials.process_authority(root);
         let mut reads = None;
         let result = {
-            let proof = ProofCheck::Valid(rig.id, rig.ctx.tool_credential_generation.unwrap());
-            let authority = |root| rig.kernel.deps.credentials.process_authority(root);
             let class = observe(&mut rig.ctx.list_peer);
             rig.ctx.caller = handshake::caller_of(class, Some(proof), authority);
             assert!(rig.list(&rig.ctx).await.is_ok());
@@ -1500,23 +1516,24 @@ mod run_mcp {
         };
         let denied = Some(ErrorCode::Unauthorized);
         assert_eq!(result, (denied, denied, true), "{fault:?}");
-        assert_eq!(observe(&mut None), PeerClass::Uncertain);
-        if fault != Change::PeerGone {
-            let daemon = u32::MAX - 1;
-            let mut accepted = rig.ctx.list_peer;
-            for (session, expected) in [
-                (daemon, PeerClass::Agent { root: None }),
-                (std::process::id(), PeerClass::Uncertain),
-            ] {
-                let sessions = Sessions {
-                    daemon: DaemonSession::Leads(session),
-                    shared_before: vec![],
-                    shared_unknown: false,
-                };
-                let class = classify_with_peer(Some(u32::MAX), daemon, &sessions, &mut accepted);
-                assert_eq!(class, expected, "{fault:?}");
-                assert!(accepted.is_none());
-            }
+        if fault == Change::PeerGone {
+            assert_eq!(observe(&mut None), PeerClass::Uncertain);
+            return;
+        }
+        let me = u32::MAX - 1;
+        for daemon in [DaemonSession::Shares(42), DaemonSession::Leads(me)] {
+            sessions.daemon = daemon;
+            let class = classify_with_peer(Some(u32::MAX), me, &sessions, &mut rig.ctx.list_peer);
+            rig.ctx.caller = handshake::caller_of(class, Some(proof), authority);
+            let ctx = &rig.ctx;
+            assert!(ctx.list_peer.is_none());
+            assert_eq!(rig.list(ctx).await.err().map(|error| error.code), denied);
+            assert_eq!(Some(rig.kernel.deps.mcp_servers.read_counts()), reads);
+            let kernel = &rig.kernel;
+            let body = RequestBody::ParkSession { id: rig.id };
+            let park = kernel.handle_with_create_id(ctx, body, None, Some(&ctx.caller), None);
+            let error = Box::pin(park).await.unwrap_err();
+            assert!(error.message.contains("caller floor plan"));
         }
     }
 
@@ -1595,6 +1612,8 @@ mod run_mcp {
         if expected == ErrorCode::Unauthorized {
             let refusal = "this session cannot list managed MCP servers";
             assert_eq!(error.message, refusal, "{trigger}");
+        } else if trigger.contains("shutdown") {
+            assert_eq!(error.message, "daemon is shutting down");
         }
     }
 

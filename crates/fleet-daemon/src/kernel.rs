@@ -507,6 +507,7 @@ pub(crate) struct McpListGuard {
     peer: Option<crate::server::ListPeer>,
     deadline: tokio::time::Instant,
     cancel: CancellationToken,
+    server_stop: CancellationToken,
     shutdown: CancellationToken,
     epochs: Option<(u64, u64)>,
 }
@@ -526,7 +527,7 @@ impl McpListGuard {
     fn check_time_with(&self, now: impl FnOnce() -> tokio::time::Instant) -> ServiceResult<()> {
         let expired = now() >= self.deadline;
         let cancelled = self.cancel.is_cancelled();
-        if self.shutdown.is_cancelled() {
+        if self.server_stop.is_cancelled() || self.shutdown.is_cancelled() {
             return Err(ServiceError::unavailable("daemon is shutting down"));
         }
         if cancelled {
@@ -547,6 +548,7 @@ impl McpListGuard {
                 return error;
             }
             tokio::select! {
+                () = self.server_stop.cancelled() => {},
                 () = self.shutdown.cancelled() => {},
                 () = self.cancel.cancelled() => {},
                 () = tokio::time::sleep_until(self.deadline) => {},
@@ -588,6 +590,7 @@ impl Kernel {
         &self,
         ctx: &RequestCtx,
         body: &RequestBody,
+        server_stop: &CancellationToken,
     ) -> Option<McpListGuard> {
         matches!(body, RequestBody::ListSessionMcpServers).then(|| McpListGuard {
             #[cfg(unix)]
@@ -595,6 +598,7 @@ impl Kernel {
             deadline: tokio::time::Instant::now()
                 + Duration::from_millis(ctx.meta.deadline_ms.unwrap_or(5000).min(5000)),
             cancel: ctx.cancel.clone(),
+            server_stop: server_stop.clone(),
             shutdown: self.deps.shutdown.clone(),
             epochs: None,
         })
@@ -1571,7 +1575,7 @@ impl Kernel {
     /// shutdown, subscribe, unsubscribe) are handled by the server and are
     /// rejected here.
     pub async fn handle(&self, ctx: &RequestCtx, body: RequestBody) -> ServiceResult<ResponseBody> {
-        let mut list = self.mcp_list_guard(ctx, &body);
+        let mut list = self.mcp_list_guard(ctx, &body, &self.deps.shutdown);
         Box::pin(self.handle_with_create_id(ctx, body, None, None, list.as_mut())).await
     }
 
@@ -3090,6 +3094,7 @@ async fn mcp_list_guard_stop_order() {
             #[cfg(unix)]
             peer: None,
             deadline: tokio::time::Instant::now() + Duration::from_secs(1),
+            server_stop: CancellationToken::new(),
             cancel: CancellationToken::new(),
             shutdown: CancellationToken::new(),
             epochs: None,
@@ -3108,16 +3113,9 @@ async fn mcp_list_guard_stop_order() {
             }
             tokio::time::Instant::now()
         });
-        for error in [
-            check.unwrap_err(),
-            guard.check_time().unwrap_err(),
-            stopped.await,
-        ] {
-            assert_eq!(
-                (error.code, error.message.as_str()),
-                expected,
-                "shutdown={shutdown} cancel={cancel} expired={expired}"
-            );
+        let current = guard.check_time().unwrap_err();
+        for error in [check.unwrap_err(), current, stopped.await] {
+            assert_eq!((error.code, error.message.as_str()), expected);
         }
     }
 }
