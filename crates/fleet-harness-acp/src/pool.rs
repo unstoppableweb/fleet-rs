@@ -871,7 +871,11 @@ impl PoolInner {
     fn arm_idle_timer(pool: Option<&Arc<Self>>, conn: Arc<Connection>, epoch: u64) {
         let started = Instant::now();
         let deadline = started + pool.map_or(CONFIRM_BUDGET, |pool| pool.config.idle_ttl);
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        let Some(runtime) = conn
+            .cleanup_runtime
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
             return;
         };
         let weak = pool.map_or_else(Weak::new, Arc::downgrade);

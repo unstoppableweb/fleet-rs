@@ -113,7 +113,19 @@ impl InheritedEnv {
 }
 
 pub(crate) fn session_identity(name: &OsStr) -> bool {
-    name == "FLEET_SESSION_ID" || name == SESSION_CREDENTIAL_ENV
+    session_identity_for(name, cfg!(windows))
+}
+
+fn session_identity_for(name: &OsStr, windows: bool) -> bool {
+    ["FLEET_SESSION_ID", SESSION_CREDENTIAL_ENV]
+        .into_iter()
+        .any(|key| {
+            if windows {
+                name.as_encoded_bytes().eq_ignore_ascii_case(key.as_bytes())
+            } else {
+                name == key
+            }
+        })
 }
 
 fn update(hasher: &mut Sha256, vars: &[(OsString, OsString)]) {
@@ -149,6 +161,17 @@ pub fn spawn_env_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_identity_matches_platform_case_rules() {
+        for key in ["Fleet_Session_Id", "fleet_session_credential"] {
+            let name = OsStr::new(key);
+            assert!(session_identity_for(name, true), "wrong identity casing");
+            assert!(!session_identity_for(name, false));
+            assert_eq!(session_identity(name), cfg!(windows));
+        }
+        assert!(!session_identity(OsStr::new("FLEET_SESSION_HOME")));
+    }
 
     fn env() -> Vec<(OsString, OsString)> {
         [

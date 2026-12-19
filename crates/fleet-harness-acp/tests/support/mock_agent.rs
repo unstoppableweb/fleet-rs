@@ -1855,11 +1855,16 @@ async fn script(
         "model" => notify(cx, id, chunk(model))?,
         "effort" => notify(cx, id, chunk(effort))?,
         "unknown" => {
+            let update = if let Ok(value) = std::env::var("MOCK_BAD_USAGE") {
+                serde_json::json!({"sessionUpdate": "usage_update", "used": value, "size": 100})
+            } else {
+                serde_json::json!({"sessionUpdate": "brand_new_update", "x": 1})
+            };
             let raw = UntypedMessage::new(
                 "session/update",
                 serde_json::json!({
                     "sessionId": id.to_string(),
-                    "update": {"sessionUpdate": "brand_new_update", "x": 1},
+                    "update": update,
                 }),
             )?;
             cx.send_notification(raw)?;

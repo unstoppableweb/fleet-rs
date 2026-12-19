@@ -254,6 +254,7 @@ pub(crate) struct ConnParams {
 /// One agent process plus its client connection.
 pub(crate) struct Connection {
     pub(crate) id: u64,
+    pub(crate) cleanup_runtime: Option<tokio::runtime::Handle>,
     pub(crate) key: PoolKey,
     pub(crate) removal_generation: usize,
     pub(crate) agent: Arc<AcpAgentConfig>,
@@ -457,6 +458,7 @@ impl Connection {
         let permission_claims = Arc::new(WireClaims::for_slots(slots));
         Arc::new(Self {
             id: 0,
+            cleanup_runtime: None,
             key: PoolKey::new(&agent, mode, &[], &InheritedEnv::Vars(Vec::new())),
             removal_generation: 0,
             agent,
@@ -551,6 +553,7 @@ impl Connection {
         let (done_tx, done_rx) = watch::channel(false);
         let conn = Arc::new(Self {
             id,
+            cleanup_runtime: credential.map(|_| tokio::runtime::Handle::current()),
             key: key.clone(),
             removal_generation: child.removal_generation(),
             agent: Arc::clone(&agent),

@@ -216,6 +216,53 @@ async fn shared_opens_ignore_stripped_identity_edits() {
 }
 
 #[tokio::test]
+async fn malformed_usage_does_not_log_the_credential() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("off,fleet_harness_acp::session=debug")
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let _trace = tracing::subscriber::set_default(subscriber);
+    let request = dedicated_spec("mock");
+    let value = request.credential.as_ref().unwrap().to_env_value();
+    let agent = mock("mock")
+        .max_sessions_per_process(1)
+        .env("MOCK_BAD_USAGE", &value);
+    let (driver, _) = driver(vec![agent]);
+    let (session, mut stream) = open_spec(&driver, request).await.unwrap();
+    let events = run_turn(&session, &mut stream, "unknown").await;
+    assert_eq!(*outcome(&events), TurnOutcome::Completed);
+    let text = log_text(&log);
+    assert!(text.contains("undecodable session update"));
+    assert!(!text.contains(&value), "unsafe usage diagnostic");
+    driver.shutdown().await;
+}
+
+#[tokio::test]
+async fn dedicated_open_dropped_off_runtime_reaps_the_adapter() {
+    let replay = tempfile::NamedTempFile::new().unwrap();
+    let agent = mock("mock")
+        .max_sessions_per_process(1)
+        .env("MOCK_REPLAY", replay.path().display().to_string());
+    let (driver, supervisor) = driver(vec![agent]);
+    let (sink, _stream) = channel(32);
+    let mut pending = driver.open(dedicated_spec("mock"), sink);
+    tokio::select! {
+        _ = &mut pending => panic!("unexpected initialize reply"),
+        result = tokio::time::timeout(WAIT, async {
+            while supervisor.live_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+        }) => result.unwrap(),
+    }
+    std::thread::scope(|scope| {
+        scope.spawn(move || drop(pending));
+    });
+    wait_for_reap(&supervisor, None).await;
+    driver.shutdown().await;
+}
+
+#[tokio::test]
 async fn dedicated_stop_reaps_after_driver_drop() {
     let (driver, supervisor) = driver(vec![mock("mock").max_sessions_per_process(1)]);
     let (session, _stream) = open_spec(&driver, dedicated_spec("mock")).await.unwrap();

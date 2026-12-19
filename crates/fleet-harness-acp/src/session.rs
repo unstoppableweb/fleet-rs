@@ -7178,69 +7178,56 @@ impl Actor {
     }
 
     fn on_update(&mut self, raw: &serde_json::Value, progress: &mut bool) {
-        match SessionUpdate::deserialize(raw) {
-            Ok(update) => {
-                match &update {
-                    SessionUpdate::AgentMessageChunk(_)
-                    | SessionUpdate::AgentThoughtChunk(_)
-                    | SessionUpdate::ToolCall(_)
-                    | SessionUpdate::ToolCallUpdate(_)
-                    | SessionUpdate::Plan(_) => *progress = true,
-                    SessionUpdate::AvailableCommandsUpdate(u) => {
-                        self.record_commands(u);
-                    }
-                    SessionUpdate::CurrentModeUpdate(u) => {
-                        let id = u.current_mode_id.to_string();
-                        let mut modes = self.shared.modes.lock();
-                        modes.current = Some(id.clone());
-                        modes.confirmed = Some(id.clone());
-                        drop(modes);
-                        self.note_mode_id(&id);
-                    }
-                    SessionUpdate::ConfigOptionUpdate(u) => {
-                        // The cache follows; a guarded prompt still asks.
-                        let mut options = self.shared.options.lock();
-                        options.values.clone_from(&u.config_options);
-                        let cache = &mut *options;
-                        if let Some(choice) = &cache.select {
-                            cache.select_offered = isolate(&mut cache.values, choice);
-                        }
-                        #[cfg(feature = "test-support")]
-                        if let Some(gate) = &self.shared.agent.config_values_gate {
-                            gate(self.shared.options.is_locked());
-                        }
-                        let surface = derive_mode_surface(None, Some(&u.config_options));
-                        if !matches!(surface.kind, ModeKind::None) {
-                            let current = surface.current.clone();
-                            *self.shared.modes.lock() = surface;
-                            drop(options);
-                            if let Some(id) = current {
-                                self.note_mode_id(&id);
-                            }
-                        }
-                    }
-                    SessionUpdate::UsageUpdate(u) => {
-                        self.last_context = Some(u.used);
-                        self.last_context_window = Some(u.size);
-                    }
-                    _ => {}
+        if let Ok(update) = SessionUpdate::deserialize(raw) {
+            match &update {
+                SessionUpdate::AgentMessageChunk(_)
+                | SessionUpdate::AgentThoughtChunk(_)
+                | SessionUpdate::ToolCall(_)
+                | SessionUpdate::ToolCallUpdate(_)
+                | SessionUpdate::Plan(_) => *progress = true,
+                SessionUpdate::AvailableCommandsUpdate(u) => {
+                    self.record_commands(u);
                 }
-                self.norm.update(update, &mut self.out);
+                SessionUpdate::CurrentModeUpdate(u) => {
+                    let id = u.current_mode_id.to_string();
+                    let mut modes = self.shared.modes.lock();
+                    modes.current = Some(id.clone());
+                    modes.confirmed = Some(id.clone());
+                    drop(modes);
+                    self.note_mode_id(&id);
+                }
+                SessionUpdate::ConfigOptionUpdate(u) => {
+                    // The cache follows; a guarded prompt still asks.
+                    let mut options = self.shared.options.lock();
+                    options.values.clone_from(&u.config_options);
+                    let cache = &mut *options;
+                    if let Some(choice) = &cache.select {
+                        cache.select_offered = isolate(&mut cache.values, choice);
+                    }
+                    #[cfg(feature = "test-support")]
+                    if let Some(gate) = &self.shared.agent.config_values_gate {
+                        gate(self.shared.options.is_locked());
+                    }
+                    let surface = derive_mode_surface(None, Some(&u.config_options));
+                    if !matches!(surface.kind, ModeKind::None) {
+                        let current = surface.current.clone();
+                        *self.shared.modes.lock() = surface;
+                        drop(options);
+                        if let Some(id) = current {
+                            self.note_mode_id(&id);
+                        }
+                    }
+                }
+                SessionUpdate::UsageUpdate(u) => {
+                    self.last_context = Some(u.used);
+                    self.last_context_window = Some(u.size);
+                }
+                _ => {}
             }
-            Err(error) => {
-                let kind = raw
-                    .get("sessionUpdate")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("?");
-                tracing::debug!(%error, kind, "undecodable session update");
-                unknown(
-                    &mut self.out,
-                    &format!(
-                        "undecodable session update `{}`",
-                        kind.chars().take(64).collect::<String>()
-                    ),
-                );
-            }
+            self.norm.update(update, &mut self.out);
+        } else {
+            tracing::debug!("undecodable session update");
+            unknown(&mut self.out, "undecodable session update");
         }
     }
 
