@@ -22,7 +22,7 @@ use super::{HeadlessApp, expect};
 use crate::bridge::{Action, ConnState, DaemonSummary, Update};
 use crate::model::{DropTarget, ExpandDefaults, Model, NodeKey, SessionRow, Snapshot};
 use crate::theme::ThemeMode;
-use crate::ui::{ROW_HEIGHT, TAB_BAR_HEIGHT};
+use crate::ui::ROW_HEIGHT;
 
 const SIZE: (f32, f32) = (1100.0, 860.0);
 const POINTER_X: f32 = 160.0;
@@ -390,7 +390,7 @@ impl HeadlessApp {
             clippy::cast_precision_loss,
             reason = "the deterministic fixture has fewer than 20 visible rows"
         )]
-        let row_y = (index as f32 + 0.5) * ROW_HEIGHT + TAB_BAR_HEIGHT;
+        let row_y = (index as f32 + 0.5) * ROW_HEIGHT + crate::views::SIDEBAR_LIST_TOP;
         Ok(point(px(POINTER_X), px(row_y)))
     }
 

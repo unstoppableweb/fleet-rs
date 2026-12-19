@@ -154,6 +154,11 @@ pub enum OverlayRequest {
     AddProject,
     /// The menu behind the sidebar's "+": add a project, import from Canopy.
     ProjectsMenu,
+    /// The sidebar's Filter menu, its top-left corner here.
+    NavFilter {
+        /// Where the menu opens.
+        at: Point<Pixels>,
+    },
     /// The remove-worktree confirmation.
     RemoveWorktree(WorktreeId),
     /// The confirmation that removes a project whose preparation failed.

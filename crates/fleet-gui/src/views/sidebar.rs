@@ -13,11 +13,12 @@ mod tips;
 use fleet_core::model::{PrepareStep, ProjectState, WorktreeState};
 use fleet_core::{SessionId, WorktreeGroupId, WorktreeId};
 use gpui::{
-    AnyElement, AppContext as _, ClickEvent, Context, DragMoveEvent, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent,
-    ParentElement as _, Pixels, Point, Render, Role, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
-    Window, div, point, px, uniform_list,
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, DragMoveEvent, Entity,
+    FocusHandle, Focusable as _, HighlightStyle, InteractiveElement as _, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Pixels, Point,
+    Render, Role, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledText, Subscription, Task, UniformListDecoration, UniformListScrollHandle, Window, div,
+    point, px, uniform_list,
 };
 
 use crate::actions::{
@@ -25,22 +26,34 @@ use crate::actions::{
     SIDEBAR_CONTEXT, SelectFirst, SelectLast, SelectNext, SelectPrev,
 };
 use crate::bridge::Action;
+use crate::model::nav_filter::{NO_PARENT, sticky_stack};
 use crate::model::{
     DiffMark, DropTarget, Model, NodeKey, PrInk, PrMark, Row, SessionRow, queued_label,
 };
 use crate::state::{AppState, OverlayRequest};
 use crate::theme::Theme;
-use crate::theme::{Hairline as _, TextStyle as _, hairline, radius};
+use crate::theme::{Hairline as _, TextStyle as _, hairline, radius, typography};
 use crate::ui::{
-    Badge, Button, ButtonSize, ButtonVariant, Count, CountTone, GlyphState, HarnessMark, Icon,
-    IconName, IconSize, ListRow, ROW_HEIGHT, StatusGlyph, TAB_BAR_HEIGHT, Tooltip, trailing,
+    Badge, Button, ButtonSize, ButtonVariant, Count, CountTone, EmptyState, GlyphState,
+    HarnessMark, Icon, IconName, IconSize, ListRow, ROW_HEIGHT, SEARCH_FIELD_HEIGHT, SearchField,
+    SearchFieldButton, StatusGlyph, TAB_BAR_HEIGHT, TextInput, TextInputEvent, Tooltip, trailing,
 };
+use crate::views::nav_filter::NAV_FILTER_MENU_WIDTH;
 use crate::{clock, format};
 
 use tips::{Changes, RowTip, Scope};
 
 /// Rows moved by PageUp/PageDown.
 const PAGE: isize = 20;
+
+/// Most ancestor rows pinned at the top of the list while it scrolls.
+const STICKY_ROWS: usize = 4;
+
+/// The search row: the field and 8px around it.
+const SEARCH_ROW_HEIGHT: f32 = SEARCH_FIELD_HEIGHT + 16.0;
+/// Where the row list starts, from the top of the sidebar.
+#[cfg(feature = "headless")]
+pub(crate) const LIST_TOP: f32 = TAB_BAR_HEIGHT + SEARCH_ROW_HEIGHT;
 
 /// The label of the row that folds a session's idle delegates.
 const IDLE_GROUP_LABEL: &str = "Idle Agents";
@@ -100,7 +113,12 @@ pub struct Sidebar {
     auto_scroll: Option<Task<()>>,
     /// Focus target for keyboard navigation.
     pub focus: FocusHandle,
+    /// The search field's text (the model owns the query it sets).
+    search: Entity<TextInput>,
+    /// The filter the list was last scrolled to the top for.
+    nav_epoch: u64,
     _observe: Subscription,
+    _search: Subscription,
 }
 
 impl Sidebar {
@@ -117,10 +135,35 @@ impl Sidebar {
             if let Some(ix) = reveal {
                 this.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
             }
+            // A new query or filter shows its results from the top.
+            let epoch = state.read(cx).model.nav_epoch();
+            if epoch != this.nav_epoch {
+                this.nav_epoch = epoch;
+                this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            }
             // Any change of a group's collapsed state (a chevron, a reveal,
             // a keyboard toggle) is saved to gui.json; a no-op otherwise.
             state.update(cx, AppState::sync_group_prefs);
             cx.notify();
+        });
+        let search = cx.new(|cx| {
+            let mut input = TextInput::single_line(cx);
+            input.set_placeholder("Search sessions", cx);
+            input
+        });
+        let search_events = cx.subscribe(&search, |this, input, event: &TextInputEvent, cx| {
+            match event {
+                TextInputEvent::Changed => {
+                    let query = input.read(cx).text().to_owned();
+                    this.state.update(cx, |s, cx| {
+                        s.model.update_nav_filter(|f| f.query = query);
+                        cx.notify();
+                    });
+                }
+                // Escape empties the query (the field keeps the keyboard).
+                TextInputEvent::Cancel => input.update(cx, TextInput::clear),
+                TextInputEvent::Submit => {}
+            }
         });
         Self {
             state,
@@ -128,8 +171,17 @@ impl Sidebar {
             drag: None,
             auto_scroll: None,
             focus: cx.focus_handle(),
+            search,
+            nav_epoch: 0,
             _observe: observe,
+            _search: search_events,
         }
+    }
+
+    /// The search field's input (the headless harness types into it).
+    #[cfg(feature = "headless")]
+    pub(crate) fn search_input(&self) -> Entity<TextInput> {
+        self.search.clone()
     }
 
     /// The cached PR tooltip, also used by the headless sidebar preview.
@@ -149,8 +201,157 @@ impl Sidebar {
             ix
         });
         if let Some(ix) = ix {
+            self.reveal_row(ix, cx);
+        }
+    }
+
+    /// Scrolls `ix` into view. A row above the view, or under the rows
+    /// pinned over it, is brought just below its own pinned ancestors.
+    fn reveal_row(&self, ix: usize, cx: &Context<'_, Self>) {
+        let levels = pinned_levels(self.state.read(cx).model.row_parents(), ix);
+        let offset = self.scroll.0.borrow().base_handle.offset();
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "sidebar row indices are far below f32's exact-integer limit"
+        )]
+        let (top, below, pinned) = (
+            ix as f32 * ROW_HEIGHT,
+            ix.saturating_sub(levels) as f32 * ROW_HEIGHT,
+            levels as f32 * ROW_HEIGHT,
+        );
+        if top < -offset.y.as_f32() + pinned {
+            self.scroll
+                .0
+                .borrow()
+                .base_handle
+                .set_offset(point(offset.x, px(-below)));
+        } else {
             self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
         }
+    }
+
+    /// Opens the Filter menu under the search field, against its end.
+    fn open_filter_menu(&mut self, cx: &mut Context<'_, Self>) {
+        let bounds = self.list_bounds();
+        let at = point(
+            (bounds.right() - px(NAV_FILTER_MENU_WIDTH + 8.)).max(px(8.)),
+            bounds.top(),
+        );
+        self.state.update(cx, |s, cx| {
+            s.overlay = Some(OverlayRequest::NavFilter { at });
+            cx.notify();
+        });
+    }
+
+    /// The search field and its Filter button, under the header.
+    fn search_row(&self, window: &Window, cx: &Context<'_, Self>) -> impl IntoElement {
+        let model = &self.state.read(cx).model;
+        let filter = model.nav_filter();
+        let on = u32::try_from(filter.active_count()).unwrap_or(u32::MAX);
+        let has_query = !filter.query.is_empty();
+        let count = model.nav_counts().map(|(m, n)| format!("{m} of {n}"));
+        let label = if on > 0 {
+            format!("Filters: {on} on")
+        } else {
+            "Filter".to_owned()
+        };
+        let mut field = SearchField::new(self.search.clone())
+            .focused(self.search.focus_handle(cx).is_focused(window))
+            .count(count)
+            .end(
+                SearchFieldButton::new("nav-filter", IconName::ListFilter, label)
+                    .active(on)
+                    .on_click(cx.listener(|this, _, _, cx| this.open_filter_menu(cx))),
+            );
+        if has_query {
+            field = field.on_clear(cx.listener(|this, _, window, cx| {
+                this.search.update(cx, TextInput::clear);
+                window.focus(&this.search.focus_handle(cx), cx);
+            }));
+        }
+        div()
+            .flex_none()
+            .h(px(SEARCH_ROW_HEIGHT))
+            .p(px(8.))
+            .child(field)
+    }
+
+    /// The rows pinned over the list: drawn by [`StickyRows`] at paint from
+    /// the scroll offset, opaque, the outermost on top.
+    fn sticky_rows(
+        &mut self,
+        offset: Point<Pixels>,
+        row_height: Pixels,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let theme = *cx.global::<Theme>();
+        let state = self.state.read(cx);
+        let model = &state.model;
+        let scroll = -offset.y.as_f32();
+        let rows = model.rows();
+        let stack = sticky_stack(
+            rows,
+            model.row_parents(),
+            scroll,
+            row_height.as_f32(),
+            STICKY_ROWS,
+        );
+        let Some(last) = stack.len().checked_sub(1) else {
+            return div().into_any_element();
+        };
+        let env = RowEnvironment {
+            model,
+            hairline: hairline(window),
+            can_reorder: state.can_reorder(),
+            state: &self.state,
+            scroll: &self.scroll,
+            theme: &theme,
+            cx,
+        };
+        let selected_ix = model.selected_ix();
+        let height = stack
+            .iter()
+            .map(|p| p.top + row_height.as_f32())
+            .fold(0.0, f32::max);
+        let pinned: Vec<AnyElement> = stack
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(k, p)| {
+                let mut slot = div()
+                    .absolute()
+                    .top(px(p.top))
+                    .left_0()
+                    .right_0()
+                    .h(row_height)
+                    .bg(theme.bg_primary);
+                if k == last {
+                    slot = slot.hairline_b(env.hairline).border_color(theme.line_base);
+                }
+                slot.child(render_row(
+                    rows[p.ix],
+                    p.ix,
+                    selected_ix == Some(p.ix),
+                    &env,
+                ))
+                .into_any_element()
+            })
+            .collect();
+        div()
+            .size_full()
+            .child(
+                div()
+                    .id("sidebar-sticky")
+                    .absolute()
+                    .top(px(scroll))
+                    .left_0()
+                    .right_0()
+                    .h(px(height))
+                    .occlude()
+                    .children(pinned),
+            )
+            .into_any_element()
     }
 
     fn row_clicked(
@@ -203,7 +404,9 @@ impl Sidebar {
 
     fn chevron_clicked(&mut self, key: NodeKey, window: &mut Window, cx: &mut Context<'_, Self>) {
         window.focus(&self.focus, cx);
-        if let NodeKey::Group(group) = key {
+        if let NodeKey::Group(group) = key
+            && !self.state.read(cx).model.filtering()
+        {
             self.state
                 .update(cx, |state, cx| state.toggle_group(group, cx));
             return;
@@ -450,12 +653,10 @@ fn render_row(row: Row, ix: usize, selected: bool, env: &RowEnvironment<'_>) -> 
                 return base.into_any_element();
             };
             let failure = row_action_error(shown, ix, env);
-            let name = div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .medium()
-                .child(SharedString::from(project.name.to_string()));
+            let name = div().flex_1().min_w_0().truncate().medium().child(matched(
+                SharedString::from(project.name.to_string()),
+                model.nav_hits(shown),
+            ));
             // A mirror that is not made yet: the row says so, and what it is
             // doing, instead of counts that are all zero.
             match &project.state {
@@ -556,7 +757,7 @@ fn render_row(row: Row, ix: usize, selected: bool, env: &RowEnvironment<'_>) -> 
             let mut r = base
                 .child(chevron(model, row.key, theme, cx))
                 .child(worktree_glyph(node, ix, theme))
-                .child(worktree_title(node, ix))
+                .child(worktree_title(node, ix, model.nav_hits(shown)))
                 .children(node.diff_mark.as_ref().map(|mark| diff_stat(mark, theme)));
             if let Some(label) = match &node.worktree.state {
                 WorktreeState::Creating { .. } => Some("Setting up…"),
@@ -693,6 +894,7 @@ fn render_row(row: Row, ix: usize, selected: bool, env: &RowEnvironment<'_>) -> 
                 )
                 .child(session_title(
                     SharedString::from(session.title.to_string()),
+                    model.nav_hits(shown),
                     ended,
                     selected,
                     theme,
@@ -795,13 +997,10 @@ fn render_row(row: Row, ix: usize, selected: bool, env: &RowEnvironment<'_>) -> 
                         .rounded(px(3.))
                         .bg(theme.group_color(group.color)),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(SharedString::from(group.label.to_string())),
-                )
+                .child(div().flex_1().min_w_0().truncate().child(matched(
+                    SharedString::from(group.label.to_string()),
+                    model.nav_hits(shown),
+                )))
                 .child(Count::new(
                     u32::try_from(model.child_count(row.key)).unwrap_or(u32::MAX),
                 ))
@@ -836,7 +1035,7 @@ fn render_row(row: Row, ix: usize, selected: bool, env: &RowEnvironment<'_>) -> 
                         .mono()
                         .text_color(theme.fg_secondary)
                         .tooltip(Tooltip::text(path.display().to_string()))
-                        .child(label.clone()),
+                        .child(matched(label.clone(), model.nav_hits(shown))),
                 )
                 .child(trailing(model.child_count(row.key).to_string(), cx))
                 .into_any_element()
@@ -868,8 +1067,67 @@ fn render_row(row: Row, ix: usize, selected: bool, env: &RowEnvironment<'_>) -> 
     }
 }
 
+/// The sticky parent rows, a decoration of the row list.
+struct StickyRows(Entity<Sidebar>);
+
+impl UniformListDecoration for StickyRows {
+    fn compute(
+        &self,
+        _visible: Range<usize>,
+        _bounds: Bounds<Pixels>,
+        scroll_offset: Point<Pixels>,
+        item_height: Pixels,
+        _item_count: usize,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        self.0.update(cx, |sidebar, cx| {
+            sidebar.sticky_rows(scroll_offset, item_height, window, cx)
+        })
+    }
+}
+
+/// How many ancestors of row `ix` the sticky stack can pin over it.
+fn pinned_levels(parents: &[u32], ix: usize) -> usize {
+    let mut levels = 0;
+    let mut at = ix;
+    while levels < STICKY_ROWS {
+        let Some(parent) = parents
+            .get(at)
+            .filter(|&&p| p != NO_PARENT)
+            .and_then(|&p| usize::try_from(p).ok())
+        else {
+            break;
+        };
+        levels += 1;
+        at = parent;
+    }
+    levels
+}
+
+/// A row's label with the characters a search matched in bold (the weight
+/// the transcript uses for bold).
+fn matched(text: SharedString, hits: Option<&[Range<usize>]>) -> AnyElement {
+    let Some(ranges) = hits.filter(|r| !r.is_empty()) else {
+        return text.into_any_element();
+    };
+    let bold = HighlightStyle {
+        font_weight: Some(typography::MEDIUM),
+        ..HighlightStyle::default()
+    };
+    StyledText::new(text)
+        .with_highlights(ranges.iter().map(|r| (r.clone(), bold)))
+        .into_any_element()
+}
+
 /// Session titles choose their own ink independently of the enclosing `ListRow`.
-fn session_title(title: SharedString, ended: bool, selected: bool, theme: &Theme) -> gpui::Div {
+fn session_title(
+    title: SharedString,
+    hits: Option<&[Range<usize>]>,
+    ended: bool,
+    selected: bool,
+    theme: &Theme,
+) -> gpui::Div {
     div()
         .flex_1()
         .min_w_0()
@@ -881,7 +1139,7 @@ fn session_title(title: SharedString, ended: bool, selected: bool, theme: &Theme
         } else {
             theme.fg_secondary
         })
-        .child(title)
+        .child(matched(title, hits))
 }
 
 fn row_preview(model: &Model, key: NodeKey) -> (IconName, SharedString) {
@@ -1104,7 +1362,11 @@ pub(super) fn pr_ink(ink: PrInk, theme: &Theme) -> gpui::Hsla {
 
 /// A worktree row's title: its label (a name, in the interface font) with
 /// the branch in the tooltip, else the branch itself (an identifier, mono).
-fn worktree_title(node: &crate::model::WorktreeNode, ix: usize) -> AnyElement {
+fn worktree_title(
+    node: &crate::model::WorktreeNode,
+    ix: usize,
+    hits: Option<&[Range<usize>]>,
+) -> AnyElement {
     let title = div()
         .id(("worktree-title", ix))
         .flex_1()
@@ -1113,11 +1375,11 @@ fn worktree_title(node: &crate::model::WorktreeNode, ix: usize) -> AnyElement {
     match node.secondary_branch() {
         Some(branch) => title
             .tooltip(Tooltip::text(branch.to_owned()))
-            .child(SharedString::from(node.title().to_owned()))
+            .child(matched(SharedString::from(node.title().to_owned()), hits))
             .into_any_element(),
         None => title
             .mono()
-            .child(SharedString::from(node.title().to_owned()))
+            .child(matched(SharedString::from(node.title().to_owned()), hits))
             .into_any_element(),
     }
 }
@@ -1447,7 +1709,11 @@ fn chevron(
     theme: &Theme,
     cx: &Context<'_, Sidebar>,
 ) -> gpui::Stateful<gpui::Div> {
-    let has_children = model.child_count(key) > 0 || matches!(key, NodeKey::Group(_));
+    let has_children = if model.filtering() {
+        model.nav_has_kids(key)
+    } else {
+        model.child_count(key) > 0 || matches!(key, NodeKey::Group(_))
+    };
     let slot = div()
         .id(("chevron", chevron_id(key)))
         .flex_none()
@@ -1491,6 +1757,7 @@ impl Render for Sidebar {
         let theme = *cx.global::<Theme>();
         let state = self.state.read(cx);
         let n = state.model.rows().len();
+        let filtering = state.model.filtering();
         if self.drag.is_some() && !cx.has_active_drag() {
             self.drag = None;
             self.auto_scroll = None;
@@ -1602,6 +1869,7 @@ impl Render for Sidebar {
                     .child("Projects")
                     .child(Self::projects_menu_button(cx)),
             )
+            .child(self.search_row(window, cx))
             .child(
                 div()
                     .id("sidebar-row-list")
@@ -1629,9 +1897,27 @@ impl Render for Sidebar {
                     .child(
                         uniform_list("sidebar-rows", n, cx.processor(Self::render_rows))
                             .track_scroll(&self.scroll)
+                            .with_decoration(StickyRows(cx.entity()))
                             .size_full(),
                     )
-                    .children(drag_feedback),
+                    .children(drag_feedback)
+                    .children((n == 0 && filtering).then(|| {
+                        div().absolute().inset_0().child(
+                            EmptyState::new(IconName::Search, "No sessions match.").action(
+                                Button::new("nav-clear-all", "Clear search and filters")
+                                    .size(ButtonSize::Compact)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.search.update(cx, TextInput::clear);
+                                        this.state.update(cx, |s, cx| {
+                                            s.model.update_nav_filter(|f| {
+                                                *f = crate::model::NavFilter::default();
+                                            });
+                                            cx.notify();
+                                        });
+                                    })),
+                            ),
+                        )
+                    })),
             )
             .child(self.plugins_nav(window, cx))
     }
@@ -1753,7 +2039,8 @@ mod tests {
             ] {
                 // Inspect the real title element's explicit override, rather than
                 // a duplicate role selector or the enclosing ListRow's style.
-                let mut title = session_title("Session title".into(), ended, selected, &theme);
+                let mut title =
+                    session_title("Session title".into(), None, ended, selected, &theme);
                 assert_eq!(title.text_style().color, Some(expected));
             }
         }

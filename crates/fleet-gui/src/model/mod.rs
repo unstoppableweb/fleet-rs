@@ -124,6 +124,7 @@ mod interrupted;
 pub mod limits;
 mod mcp_form;
 mod mcp_servers;
+pub mod nav_filter;
 mod origin;
 #[cfg(test)]
 mod origin_tests;
@@ -208,6 +209,7 @@ pub use mcp_servers::{
     PluginServer, Removal as McpRemoval, SignIn, SignInPhase, SignInUpdate, badge as mcp_badge,
     is_oauth, plugin_servers, sign_in_failure, toggles as mcp_toggles,
 };
+pub use nav_filter::NavFilter;
 pub use plugin_manager::{
     EnableOffer, Finished, ManagerModel, Outcome, PluginDone, PluginRequest, Review, Running,
     SourceError, SourceForm, SourceKind, UpdateChange, describe_update, effect_label, layout_label,
@@ -509,6 +511,8 @@ pub struct Model {
     defaults: ExpandDefaults,
     /// Per-node overrides of [`Self::defaults`]: `true` = expanded.
     expansion: IdMap<NodeKey, bool>,
+    /// The sidebar's search and filter (see `nav_filter.rs`).
+    nav: nav_filter::NavState,
 
     rows: Vec<Row>,
     rows_dirty: bool,
@@ -1068,6 +1072,9 @@ impl Model {
     /// Whether `key` is currently expanded.
     #[must_use]
     pub fn is_expanded(&self, key: NodeKey) -> bool {
+        if self.nav.walk_all || self.filtering() {
+            return self.nav_expanded(key);
+        }
         self.expansion.get(&key).copied().unwrap_or(match key {
             NodeKey::Project(_) | NodeKey::Unassigned => self.defaults.projects,
             NodeKey::Worktree(_) | NodeKey::Session(_) | NodeKey::Directory(_) => {
@@ -2069,9 +2076,16 @@ impl Model {
 
     /// Rebuilds [`Self::rows`] from the maps in O(visible rows).
     fn flatten(&mut self) {
+        let filtering = self.filtering();
+        // While filtering, the pinned section is not listed: a selected copy
+        // stands for its node in the tree.
+        if filtering && let Some(NodeKey::Pinned(copy)) = self.selection {
+            self.selection = Some(copy.node());
+        }
         self.reveal_selection();
         let pinned = self.pin_items();
         self.note_pins(&pinned);
+        self.nav.walk_all = filtering;
         let mut flat = Flat {
             rows: mem::take(&mut self.rows),
             want: self.selection,
@@ -2080,7 +2094,9 @@ impl Model {
             pinned: false,
         };
         flat.rows.clear();
-        self.flatten_pins(&mut flat, &pinned);
+        if !filtering {
+            self.flatten_pins(&mut flat, &pinned);
+        }
 
         for &(_, p) in &self.project_order {
             let pkey = NodeKey::Project(p);
@@ -2110,7 +2126,15 @@ impl Model {
                 }
             }
         }
-        let Flat { rows, found, .. } = flat;
+        self.nav.walk_all = false;
+        let Flat {
+            mut rows,
+            mut found,
+            ..
+        } = flat;
+        if filtering {
+            (rows, found) = self.filter_rows(&rows);
+        }
         // The selection rule of the pinned section: a selected copy that is
         // hidden stays selected while its node is in the section (its pinned
         // rows open); a copy whose node left the section (an unpin, a
@@ -2140,7 +2164,10 @@ impl Model {
         self.rows_dirty = false;
         self.structure_generation += 1;
         self.selected_ix = found;
-        if self.selection.is_some() && found.is_none() {
+        self.index_parents();
+        // A filter hides the selected row without choosing another: the
+        // page stays, and the row is found again when the filter clears.
+        if self.selection.is_some() && found.is_none() && !filtering {
             // The selected node vanished or got hidden: stay near where it was.
             match previous_ix.map(|ix| ix.min(self.rows.len().saturating_sub(1))) {
                 Some(ix) if !self.rows.is_empty() => {
@@ -2436,8 +2463,14 @@ impl Model {
         {
             self.selection = Some(key);
         }
-        self.expansion.insert(key, expanded);
-        self.groups.collapsed_changed |= matches!(key, NodeKey::Group(_));
+        if self.filtering() {
+            // The results open and close on their own; the tree keeps its
+            // state for when the filter is cleared.
+            self.nav_set_expanded(key, expanded);
+        } else {
+            self.expansion.insert(key, expanded);
+            self.groups.collapsed_changed |= matches!(key, NodeKey::Group(_));
+        }
         self.bump_structure();
         self.flush();
         self.selected_ix

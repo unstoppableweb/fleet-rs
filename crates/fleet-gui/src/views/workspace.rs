@@ -22,6 +22,7 @@ use crate::views::daemon_notice::{ConfirmRestartDaemon, daemon_notice};
 use crate::views::endpoint_form::{ConfirmRemoveEndpoint, EndpointFormDialog};
 use crate::views::import::ImportDialog;
 use crate::views::mcp_form::{ConfirmRemoveMcpServer, McpFormDialog};
+use crate::views::nav_filter::NavFilterMenu;
 use crate::views::overlay::{
     ConfirmDetachWorktree, ConfirmHandoff, ConfirmRemoveProject, ConfirmRemoveSession,
     ConfirmRemoveWorktree, FormDialog, FormKind, GROUP_EDITOR_MAX_HEIGHT, GroupEditor,
@@ -171,6 +172,13 @@ impl Workspace {
             refocus: None,
             _subscriptions: vec![appearance, overlays, focus_lost],
         }
+    }
+
+    /// The sidebar's search field (the headless harness types into it).
+    #[cfg(feature = "headless")]
+    #[must_use]
+    pub(crate) fn sidebar_search(&self, cx: &gpui::App) -> Entity<ui::TextInput> {
+        self.sidebar.read(cx).search_input()
     }
 
     /// The composer's text input (the headless harness types into it).
@@ -396,6 +404,12 @@ impl Workspace {
                 let focus = e.focus_handle(cx);
                 self.track(&e, cx);
                 (e.into(), Placement::SidebarHeaderRight, focus)
+            }
+            OverlayRequest::NavFilter { at } => {
+                let e = cx.new(|cx| NavFilterMenu::new(state, at, cx));
+                let focus = e.focus_handle(cx);
+                self.track(&e, cx);
+                (e.into(), Placement::At(at), focus)
             }
             OverlayRequest::TabMenu { session, at } => {
                 let e = cx.new(|cx| TabMenu::new(state, session, cx));
