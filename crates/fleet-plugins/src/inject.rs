@@ -306,14 +306,20 @@ fn file_url_for(raw: &str, windows: bool) -> Option<String> {
 }
 
 fn encode_windows_file_url(raw: &str) -> Option<String> {
-    if let Some(rest) = raw.strip_prefix("//") {
+    let bytes = raw.as_bytes();
+    let is_sep = |b: u8| matches!(b, b'/' | b'\\');
+    if bytes.len() >= 2 && is_sep(bytes[0]) && is_sep(bytes[1]) {
+        if raw.starts_with(r"\\?\") {
+            return fleet_core::file_uri::path_to_encoded_uri(Path::new(raw));
+        }
+        let rest = &raw[2..];
         if rest.starts_with(['/', '\\', '?', '.']) {
             return None;
         }
         let normalized = format!(r"\\{rest}");
         return fleet_core::file_uri::path_to_encoded_uri(Path::new(&normalized));
     }
-    if raw.starts_with('/') {
+    if raw.starts_with(['/', '\\']) || !fleet_core::file_uri::is_windows_drive_path(raw) {
         return None;
     }
     fleet_core::file_uri::path_to_encoded_uri(Path::new(raw))
@@ -441,6 +447,9 @@ mod tests {
             ("//server/share/plugins", "file://server/share/plugins"),
             ("//srv/my share/dir a", "file://srv/my%20share/dir%20a"),
             (r"//server\share\plugins", "file://server/share/plugins"),
+            (r"\/server/share/plugins", "file://server/share/plugins"),
+            (r"/\server\share\plugins", "file://server/share/plugins"),
+            (r"\/srv\my share/dir a", "file://srv/my%20share/dir%20a"),
         ] {
             assert_eq!(file_url_for(raw, true).as_deref(), Some(want), "{raw}");
         }
@@ -451,10 +460,18 @@ mod tests {
             "relative/path",
             "///server/share/plugins",
             r"//\server\share\plugins",
+            r"\/\server/share/plugins",
+            r"/\\server\share\plugins",
             "//?/C:/plugins",
             r"//?\C:\plugins",
+            r"\/?/C:/plugins",
+            r"/\?\C:\plugins",
             "//./pipe/x",
+            r"\/./pipe/x",
+            r"/\.\pipe\x",
             "//localhost/share/plugins",
+            r"\/localhost/share/plugins",
+            r"/\localhost\share\plugins",
             "//server/share/a\tb",
             "//server/share/../x",
             "//server/share/CON",
