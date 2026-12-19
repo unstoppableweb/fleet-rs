@@ -187,7 +187,8 @@ async fn messaging_survives_store_restart() {
 async fn messaging_keeps_unknown_channels_across_store_reopen() {
     let temp = tempfile::tempdir().unwrap();
     let paths = Paths::new(temp.path().join("fleet"));
-    let origin = Origin::production();
+    let provider = Provider::new().await;
+    let origin = provider.origin.clone();
     let kernel = messaging_kernel(&paths, origin.clone()).await;
     let value = json!({"master":true, "channels":{
         "webhook":{"enabled":true, "worktree":WorktreeId::new(), "extra":1},
@@ -206,6 +207,7 @@ async fn messaging_keeps_unknown_channels_across_store_reopen() {
     kernel.shutdown().await;
     drop(kernel);
     let kernel = messaging_kernel(&paths, origin.clone()).await;
+    sign_in(&kernel.deps.canopy).await;
     let remote = kernel.remote_control();
     let reply = remote.deliver_slack("one", "chat", "m", "hi", || true);
     let off = Err("This computer isn't listening for Slack mentions yet.");
@@ -352,15 +354,15 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
 
 // Same loopback HTTP protocol as canopy.rs's provider. Its helpers are private
 // to that module; this small provider needs only exchange, revoke and relay mint.
-struct Provider {
-    origin: Origin,
+pub(crate) struct Provider {
+    pub(crate) origin: Origin,
     status: Arc<AtomicU16>,
     // When set, a sign-in returns another account with another key.
-    second_account: Arc<AtomicBool>,
+    pub(crate) second_account: Arc<AtomicBool>,
     stop: CancellationToken,
 }
 impl Provider {
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind loopback Canopy provider");
@@ -608,7 +610,7 @@ impl Rig {
             .expect("remove remote save failure trigger");
     }
 }
-async fn sign_in(canopy: &Arc<CanopyService>) {
+pub(crate) async fn sign_in(canopy: &Arc<CanopyService>) {
     let started = canopy.start().await.expect("start fixture Canopy sign-in");
     let state = started
         .authorize_url
@@ -2462,6 +2464,7 @@ async fn kernel_dispatch_and_restart_keep_identity_and_pins_in_the_shared_sealed
     let lease = remote
         .admit(&pin.device_id, &pin.public_key, pin.kind)
         .unwrap();
+    let before = kernel.deps.credentials.authority_generation();
     kernel
         .handle(
             &ctx,
@@ -2472,6 +2475,7 @@ async fn kernel_dispatch_and_restart_keep_identity_and_pins_in_the_shared_sealed
         .await
         .unwrap();
     assert_eq!(lease.ended().await, LeaseEnd::Disconnected);
+    assert!(!kernel.deps.credentials.authority_settled(before));
     kernel.shutdown().await;
     let kernel = open().await.unwrap();
     let restored = kernel.remote_control();
@@ -2479,6 +2483,7 @@ async fn kernel_dispatch_and_restart_keep_identity_and_pins_in_the_shared_sealed
     let after = restored.run().borrow().clone().unwrap();
     assert_eq!(after.install_id, run.install_id);
     assert_eq!(after.pkcs8.as_slice(), run.pkcs8.as_slice());
+    let before = kernel.deps.credentials.authority_generation();
     kernel
         .handle(
             &ctx,
@@ -2489,6 +2494,7 @@ async fn kernel_dispatch_and_restart_keep_identity_and_pins_in_the_shared_sealed
         .await
         .unwrap();
     assert!(restored.pinned(&pin.device_id).is_none());
+    assert!(!kernel.deps.credentials.authority_settled(before));
     kernel.shutdown().await;
 }
 

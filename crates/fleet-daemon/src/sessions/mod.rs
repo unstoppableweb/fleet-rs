@@ -344,6 +344,10 @@ impl SessionManager {
         self.env.start_acp_recovery();
     }
 
+    pub(crate) async fn wait_for_worktrees(&self) -> ServiceResult<()> {
+        self.env.worktrees.wait_ready().await
+    }
+
     /// Lists sessions.
     pub async fn list(
         &self,

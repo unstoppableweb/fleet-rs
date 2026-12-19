@@ -11397,8 +11397,10 @@ Telegram, Discord, webhook and disabled Slack reject `chat:command` with a const
 Only signed Slack sessions can send text to `slack-conversations`. `fleetd` calls the daemon
 directly, outside the remote method list. It checks the worktree in the store, starts Codex at
 `Ask` with the owner's model and checks live host authority and the `Ask` ceiling again at send.
-Text has remote source and system provenance. `remote.slack/<origin key>` maps threads to owned
-sessions across starts. One lock protects the map, the last 256 successful command IDs and limits:
+Text has remote source and system provenance. `remote.slack/<origin key>` maps each signed-in
+account's threads to its own sessions across starts. Loss of access invalidates pending input.
+Pairing and first-party calls take an answer slot only when the reply is ready.
+One lock protects the map, the last 256 successful command IDs for the current account and limits:
 three active sessions, 4,000 characters per message and one message per two seconds. Replies carry
 `commandId` and `revision: 0`. `applied` adds `entityId`, `messageId`, `worktreeId` and `delivery: accepted`.
 `already_applied` omits delivery. `rejected` gives a reason instead of IDs.

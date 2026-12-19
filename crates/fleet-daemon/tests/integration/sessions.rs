@@ -14475,6 +14475,8 @@ async fn state_filter_is_applied_to_the_live_state_not_the_stored_row() {
 
 mod leases {
     use super::*;
+    use crate::remote_state::{Provider, sign_in};
+    use fleet_canopy::Origin;
     use std::path::PathBuf;
     use std::process::Command;
 
@@ -14518,6 +14520,12 @@ mod leases {
         fake(FakeConfig::default()).with(Arc::new(FocusCodex(FakeDriver::default())))
     }
 
+    async fn slack_rig() -> (WtRig, Provider) {
+        let provider = Provider::new().await;
+        let rig = wt_rig_at(Limits::default(), slack_drivers(), provider.origin.clone()).await;
+        (rig, provider)
+    }
+
     async fn slack_settings(kernel: &Kernel, target: WorktreeId, enabled: bool, master: bool) {
         use fleet_core::{Change::Set, remote::MessagingChange::Master};
         let mut ctx = RequestCtx::internal();
@@ -14531,10 +14539,13 @@ mod leases {
 
     #[tokio::test]
     async fn slack_requires_switches_and_a_present_checkout() {
-        let rig = wt_rig(Limits::default(), slack_drivers()).await;
+        let (rig, _provider) = slack_rig().await;
         let remote = rig.kernel.remote_control();
         let send = || remote.deliver_slack("one", "thread", "msg", "hi", || true);
         let off = Err("This computer isn't listening for Slack mentions yet.");
+        slack_settings(&rig.kernel, rig.worktree, true, true).await;
+        assert_eq!(send().await, off, "Slack signed out");
+        sign_in(&rig.kernel.deps.canopy).await;
         for (enabled, master) in [(true, false), (false, true)] {
             slack_settings(&rig.kernel, rig.worktree, enabled, master).await;
             assert_eq!(send().await, off, "Slack switches");
@@ -14551,12 +14562,83 @@ mod leases {
         rig.kernel.shutdown().await;
     }
 
+    async fn slack_idle(kernel: &Kernel, reply: &serde_json::Value) {
+        let id = reply["entityId"].as_str().unwrap().parse().unwrap();
+        wait_for("Slack idle", || async {
+            (kernel.sessions.get(id).await.unwrap().state == SessionState::Idle).then_some(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn slack_account_owns_threads_and_replies() {
+        let (rig, provider) = slack_rig().await;
+        let remote = rig.kernel.remote_control();
+        let send = || remote.deliver_slack("one", "thread", "msg", "hi", || true);
+        sign_in(&rig.kernel.deps.canopy).await;
+        slack_settings(&rig.kernel, rig.worktree, true, true).await;
+        let first = send().await.unwrap();
+        slack_idle(&rig.kernel, &first).await;
+        provider.second_account.store(true, Ordering::SeqCst);
+        sign_in(&rig.kernel.deps.canopy).await;
+        let second = send().await.unwrap();
+        assert_eq!(second["outcome"], "applied");
+        assert_ne!(first["entityId"], second["entityId"], "Slack account");
+        rig.kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_authority_changes_with_target_and_switches() {
+        let (rig, _provider) = slack_rig().await;
+        let credentials = &rig.kernel.deps.credentials;
+        sign_in(&rig.kernel.deps.canopy).await;
+        for (target, enabled, master) in [
+            (WorktreeId::new(), true, true),
+            (rig.worktree, false, true),
+            (rig.worktree, true, false),
+        ] {
+            slack_settings(&rig.kernel, rig.worktree, true, true).await;
+            let before = credentials.authority_generation();
+            assert!(credentials.authority_settled(before));
+            slack_settings(&rig.kernel, target, enabled, master).await;
+            assert!(!credentials.authority_settled(before), "Slack authority");
+        }
+        rig.kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_stops_new_chat_on_loss_of_access() {
+        let (rig, provider) = slack_rig().await;
+        let kernel = &rig.kernel;
+        sign_in(&kernel.deps.canopy).await;
+        slack_settings(kernel, rig.worktree, true, true).await;
+        let active = std::sync::atomic::AtomicBool::new(true);
+        let remote = kernel.remote_control();
+        let send = remote.deliver_slack("one", "chat", "msg", "hi", move || {
+            active.swap(false, Ordering::SeqCst)
+        });
+        let reply = send.await;
+        let key = format!("remote.slack/{}", provider.origin.key());
+        let store = &kernel.deps.store;
+        let read = store.read(move |db| fleet_store::kv::get(db, &key));
+        assert!(read.await.unwrap().is_none(), "Slack mapping saved");
+        let off = Err("This computer isn't listening for Slack mentions yet.");
+        assert_eq!(reply, off, "Slack post-create");
+        let sessions = &kernel.sessions;
+        let rows = sessions.list(SessionFilter::default(), PageRequest::default());
+        let items = rows.await.unwrap().items;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].state, SessionState::Stopped);
+        kernel.shutdown().await;
+    }
+
     #[tokio::test]
     async fn slack_thread_ownership_and_limits() {
         use crate::send_records::wait_sent;
         use fleet_core::source::MessageSource;
-        let rig = wt_rig(Limits::default(), slack_drivers()).await;
+        let (rig, _provider) = slack_rig().await;
         let kernel = &rig.kernel;
+        sign_in(&kernel.deps.canopy).await;
         let remote = kernel.remote_control();
         slack_settings(kernel, rig.worktree, true, true).await;
         let request = rig.create_in_worktree(None);
@@ -14611,16 +14693,30 @@ mod leases {
                 assert_eq!(accepted["entityId"], reply["entityId"]);
             }
             assert_eq!(refused, rate, "Slack rate");
+            slack_idle(kernel, &accepted).await;
         }
         kernel.shutdown().await;
         let home = &kernel.deps.paths.home;
-        let reopened = open_kernel(home, Limits::default(), slack_drivers()).await;
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let (paths, config) = (Paths::new(home), (*kernel.deps.config).clone());
+        let open = Kernel::open_with_deferred_worktrees;
+        let supervisor = Supervisor::new();
+        let init = open(paths, config, slack_drivers(), supervisor, ready.clone());
+        let reopened = init.await.unwrap();
+        let parked = reopened.sessions.get(id).await.unwrap();
+        assert_eq!(parked.state, SessionState::Parked);
+        let worktrees = Arc::clone(&reopened.worktrees);
+        let boot = tokio::spawn(async move {
+            ready.notified().await;
+            worktrees.start();
+        });
         let restored = reopened.remote_control();
         let more = restored.deliver_slack("more", "new", "m", "hi", || true);
         let full = Err("Slack reached the limit of 3 sessions on this computer.");
         assert_eq!(more.await, full, "Slack capacity");
         let again = restored.deliver_slack("again", &thread, "m", "hi", || true);
         let resumed = again.await.unwrap();
+        boot.await.unwrap();
         assert_eq!(resumed["entityId"], reply["entityId"], "Slack restart");
         reopened.sessions.stop(id).await.unwrap();
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -14630,6 +14726,10 @@ mod leases {
     }
 
     async fn wt_rig(limits: Limits, drivers: DriverRegistry) -> WtRig {
+        wt_rig_at(limits, drivers, DaemonConfig::default().canopy_origin).await
+    }
+
+    async fn wt_rig_at(limits: Limits, drivers: DriverRegistry, canopy_origin: Origin) -> WtRig {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let source = root.join("src");
@@ -14640,6 +14740,7 @@ mod leases {
         git(&source, &["commit", "-q", "-m", "initial"]);
 
         let config = DaemonConfig {
+            canopy_origin,
             limits: limits.into(),
             fetch_interval: Duration::from_hours(24),
             ..DaemonConfig::default()

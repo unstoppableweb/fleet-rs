@@ -769,12 +769,8 @@ struct BudgetedHandler<E> {
 impl<E: HostEnv> Handler for BudgetedHandler<E> {
     async fn request(&self, method: String, params: Value) -> Result<Value, RemoteError> {
         let ended = |_| RemoteError::new("remote_unavailable", "This connection has ended.");
-        // A code pairing waits up to three minutes for the person. It must
-        // not hold one of the host's few answer slots while it waits, so it
-        // takes its slot once its small reply is ready. Every other request
-        // takes the slot first, which bounds the snapshots built at once.
-        let pairing = method == "pair.request";
-        let early = if pairing {
+        let late_slot = method == "pair.request" || self.handler.first_party_client.is_some();
+        let early = if late_slot {
             None
         } else {
             Some(self.transport.answer().await.map_err(ended)?)
