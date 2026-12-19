@@ -7,8 +7,8 @@ use std::sync::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fleet_core::remote::{
-    LeaseEnd, MintFailure, PairingOutcome, PairingRequest, RemoteErrorReason, RemoteKind,
-    RemoteState,
+    LeaseEnd, MessagingChannel, MintFailure, PairingOutcome, PairingRequest, RemoteErrorReason,
+    RemoteKind, RemoteState,
 };
 use fleet_relay::{
     DeviceInfo, DeviceKind, Platform,
@@ -709,7 +709,14 @@ async fn first_party_reply(
     if !valid {
         return Err(channel_unavailable());
     }
-    let reason = if client == FirstPartyClient::Slack {
+    let env = &host.env;
+    let enabled = match client {
+        FirstPartyClient::Slack => env.messaging_active(MessagingChannel::Slack),
+        FirstPartyClient::Telegram => env.messaging_active(MessagingChannel::Telegram),
+        FirstPartyClient::Discord => env.messaging_active(MessagingChannel::Discord),
+        _ => false,
+    };
+    let reason = if enabled && client == FirstPartyClient::Slack {
         let command = request.get("command").ok_or_else(channel_unavailable)?;
         let control = Arc::downgrade(host);
         let active = move || matches!(control.upgrade(), Some(link) if link.still_authorized());

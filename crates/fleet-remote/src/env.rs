@@ -11,8 +11,8 @@ use std::{future::Future, pin::Pin, sync::Arc};
 use fleet_core::{
     Timestamp,
     remote::{
-        AdmitRefusal, LeaseEnd, MintFailure, PairingOutcome, PairingRequest, PinRecord, RemoteKind,
-        RemoteState,
+        AdmitRefusal, LeaseEnd, MessagingChannel, MintFailure, PairingOutcome, PairingRequest,
+        PinRecord, RemoteKind, RemoteState,
     },
 };
 use fleet_relay::Identity;
@@ -89,6 +89,9 @@ pub trait HostEnv: Send + Sync + 'static {
     /// Mints a fresh relay token (`POST /api/v1/device-relay/token`) for one
     /// connection attempt.
     fn mint_token(&self) -> impl Future<Output = Result<MintedToken, MintFailure>> + Send;
+
+    /// Whether the master and channel switches are on and the channel has a worktree.
+    fn messaging_active(&self, channel: MessagingChannel) -> bool;
 
     /// The pin for `device_id`, or `None` when it is not paired or is being
     /// removed. Used by the handshake authorizer; admission re-checks.

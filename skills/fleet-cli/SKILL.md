@@ -2073,6 +2073,19 @@ An agent must never run these commands or try to bypass a daemon refusal.
 Status and devices are reads that an agent can use.
 The daemon's refusal text passes through unchanged.
 
+Only the person can use `fleet remote messaging`, even to view settings. Ask them to run it in their own terminal.
+`fleet remote messaging` and `fleet remote messaging show` show the settings for the current Canopy origin.
+`fleet remote messaging master on|off` changes the master switch without changing channel settings.
+Master kill switch: ON by default, enables nothing by itself, stops every channel at once when OFF.
+Turning it ON again resumes channels whose own switch is ON and that have a worktree.
+`fleet remote messaging channel <slack|telegram|discord> [--enabled on|off] [--worktree ID | --clear-worktree] [--model MODEL | --clear-model]` changes one channel.
+Supply at least one option. Omitted options keep their values. Use the worktree ID from `fleet wt list`.
+`--clear-worktree` removes the worktree. `--clear-model` removes the model choice. Do not set and clear the same field together.
+Each channel starts off and needs both switches on and a worktree. The model is optional.
+Each command shows the master switch and the three supported channels. Use `--json` for the full record.
+The help lists starting limits only: text 4,000 characters, 3 sessions per channel, 1 message per 2 seconds per channel.
+Fleet does not store or enforce these limits. It does not deliver messages yet.
+
 The person runs `fleet remote pair` in their own terminal.
 Pair opens a ten-minute pairing window and prints the link and its expiry on stdout.
 The link contains a secret. Never copy it into logs or error reports.

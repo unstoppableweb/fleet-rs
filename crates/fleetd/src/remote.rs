@@ -8,8 +8,8 @@ use std::{
 };
 
 use fleet_core::remote::{
-    AdmitRefusal, LeaseEnd, MintFailure, PairingOutcome, PairingRequest, PinRecord,
-    RemoteErrorReason, RemoteKind, RemoteState,
+    AdmitRefusal, LeaseEnd, MessagingChannel, MintFailure, PairingOutcome, PairingRequest,
+    PinRecord, RemoteErrorReason, RemoteKind, RemoteState,
 };
 use fleet_daemon::canopy::remote::{RemoteRun, RemoteService, SessionLease};
 use fleet_relay::Identity;
@@ -96,13 +96,15 @@ impl HostEnv for DaemonHostEnv {
         use fleet_relay::codec::Value;
         let field = |key| command.get(key).and_then(Value::as_str).unwrap_or_default();
         RemoteService::check_slack_text(field("text"))?;
-        if !self.service.messaging_active(Slack) {
+        if !self.service.messaging_active_for_run(self.run, Slack) {
             return Err("This computer isn't listening for Slack mentions yet.");
         }
         if !matches!(command, Value::Object(fields) if fields.len() == 4) {
             return Err("Invalid Slack message.");
         }
         let (chat, message) = (field("chatId"), field("userMessageId"));
+        let (svc, run) = (Arc::clone(&self.service), self.run);
+        let active = move || active() && svc.messaging_active_for_run(run, Slack);
         self.service
             .deliver_slack(id, chat, message, field("text"), active)
             .await
@@ -129,6 +131,10 @@ impl HostEnv for DaemonHostEnv {
             relay_url: parts.relay_url,
             expires_at: parts.expires_at,
         })
+    }
+
+    fn messaging_active(&self, channel: MessagingChannel) -> bool {
+        self.service.messaging_active_for_run(self.run, channel)
     }
 
     fn pinned(&self, device_id: &str) -> Option<PinRecord> {
@@ -801,7 +807,8 @@ mod tests {
 
     #[tokio::test]
     async fn install_id_matches_daemon_and_removal_ends_session_then_refuses_handshake() {
-        use fleet_relay::delegation::FirstPartyClient::Slack;
+        use fleet_core::remote::MessagingChannel;
+        use fleet_relay::{DeviceKind::Hosted, delegation::FirstPartyClient::Slack};
         let mut rig = Rig::new().await;
         let device = rig.enable().await;
         // The install id is a hosted channel only (Canopy's browser allowlist
@@ -840,9 +847,7 @@ mod tests {
         let state = rig.state().await;
         assert_eq!(state.sessions.len(), 1);
         assert_eq!(state.sessions[0].device, controller.device_id().as_str());
-        let child = Controller::new(&rig.stub, DeviceKind::Hosted)
-            .await
-            .unwrap();
+        let child = Controller::new(&rig.stub, Hosted).await.unwrap();
         let expiry = fleet_core::Timestamp::now().as_millis().unsigned_abs() + 60_000;
         let claim = controller.delegate_for(*child.public_key(), expiry, Some(Slack));
         let peer = device.device_id.clone();
@@ -858,9 +863,8 @@ mod tests {
             "command":{"type":"chat.send_message","chatId":"thread","userMessageId":"m","text":"hi"}}]});
         let check = async |params: Value, reason: &str| {
             let reply = ask(&slack, "ipc.invoke", params).await.unwrap();
-            let expected =
-                json!({"commandId":"one","revision":0,"outcome":"rejected","reason":reason});
-            assert_eq!(reply.to_json(), expected);
+            let want = json!({"commandId":"one","revision":0,"outcome":"rejected","reason":reason});
+            assert_eq!(reply.to_json(), want);
         };
         let off = "This computer isn't listening for Slack mentions yet.";
         check(command.clone().into(), off).await;
@@ -868,6 +872,11 @@ mod tests {
             "worktree":fleet_core::WorktreeId::new()});
         let change = serde_json::from_value(target).unwrap();
         rig.call(RequestBody::SetRemoteMessaging(change)).await;
+        let svc = rig.kernel.remote_control();
+        let run = svc.run().borrow().as_ref().unwrap().generation;
+        let active = |run| svc.messaging_active_for_run(run, MessagingChannel::Slack);
+        assert!(active(run));
+        assert!(!active(run.wrapping_sub(1)), "stale host accepted Slack");
         let missing = "Slack target worktree is not available on this computer.";
         check(command.clone().into(), missing).await;
         command["args"][0]["command"]["model"] = json!("other");
@@ -876,10 +885,8 @@ mod tests {
             device: controller.device_id().to_string(),
         })
         .await;
-        let notice = tokio::time::timeout(WAIT, notices.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let notice = tokio::time::timeout(WAIT, notices.recv());
+        let notice = notice.await.unwrap().unwrap();
         let reason = notice.get("reason").and_then(Value::as_str);
         assert_eq!(reason, Some("revoked"), "Slack revocation");
         tokio::time::timeout(WAIT, slack.closed()).await.unwrap();

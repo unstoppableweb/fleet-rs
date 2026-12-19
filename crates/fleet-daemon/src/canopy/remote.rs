@@ -12,6 +12,7 @@ use std::{
 
 use data_encoding::BASE64URL_NOPAD;
 use fleet_canopy::{CanopyError, Origin};
+use fleet_core::remote::MessagingChannel::{self, Slack};
 use fleet_core::{
     Timestamp,
     remote::{
@@ -51,7 +52,7 @@ const REFUSED: &str = "Slack message could not be delivered.";
 type SlackReply = Result<serde_json::Value, &'static str>;
 
 #[derive(Default)]
-struct Slack {
+struct SlackState {
     threads: HashMap<String, fleet_core::SessionId>,
     recent: std::collections::VecDeque<serde_json::Value>,
     last: Option<std::time::Instant>,
@@ -227,7 +228,7 @@ struct LiveSession {
     end: watch::Sender<Option<LeaseEnd>>,
 }
 struct Inner {
-    slack: Slack,
+    slack: SlackState,
     settings: Settings,
     messaging: RemoteMessaging,
     identity: Option<(PublicIdentity, Zeroizing<Vec<u8>>)>,
@@ -317,9 +318,9 @@ impl RemoteService {
             run: watch::channel(None).0,
             name: watch::channel(settings.name.clone()).0,
             inner: Mutex::new(Inner {
-                slack: Slack {
+                slack: SlackState {
                     threads,
-                    ..Slack::default()
+                    ..SlackState::default()
                 },
                 settings,
                 messaging,
@@ -379,8 +380,9 @@ impl RemoteService {
         self.inner.lock().messaging.clone()
     }
 
-    pub fn messaging_active(&self, channel: fleet_core::remote::MessagingChannel) -> bool {
-        self.inner.lock().messaging.active(channel)
+    pub fn messaging_active_for_run(&self, run: u64, channel: MessagingChannel) -> bool {
+        let inner = self.inner.lock();
+        Self::live(&inner) && inner.generation == run && inner.messaging.active(channel)
     }
 
     pub fn check_slack_text(text: &str) -> Result<(), &'static str> {
@@ -398,7 +400,6 @@ impl RemoteService {
         text: &str,
         active: impl Fn() -> bool + Send + Sync + 'static,
     ) -> SlackReply {
-        use fleet_core::remote::MessagingChannel::Slack;
         Self::check_slack_text(text)?;
         let invalid = |key: &str| !(1..=1024).contains(&key.len());
         if text.trim().is_empty() || [id, thread, message].into_iter().any(invalid) {
@@ -465,11 +466,9 @@ impl RemoteService {
         active: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<fleet_core::SessionId, &'static str> {
         use crate::ctx::{Caller, RemoteCaller};
-        use fleet_core::{
-            event::TurnInput,
-            model::{HarnessKind, HarnessRef, PermissionMode::Ask, SessionState, WorktreeState},
-            remote::MessagingChannel::Slack,
-        };
+        use fleet_core::event::TurnInput;
+        use fleet_core::model::{HarnessKind, HarnessRef, WorktreeState};
+        use fleet_core::model::{PermissionMode::Ask, SessionState::Parked};
         use fleet_protocol::error::ErrorCode::NotFound;
         let sessions = self.sessions.get().and_then(Weak::upgrade).ok_or(REFUSED)?;
         let mut threads = self.inner.lock().slack.threads.clone();
@@ -485,18 +484,15 @@ impl RemoteService {
         ctx.caller = Caller::Remote(RemoteCaller { controller: None });
         let owner = Arc::clone(self);
         let allowed = Arc::new(move || {
-            if !active() {
-                return false;
-            }
+            let authorized = active();
             let settings = &owner.inner.lock().messaging;
-            settings.active(Slack)
+            authorized
+                && settings.active(Slack)
                 && settings.channels.get("slack").and_then(|row| row.worktree) == Some(worktree)
         });
         for (key, id) in threads.clone() {
             let keep = match sessions.get(id).await {
-                Ok(row) => {
-                    !row.hidden && (row.state.is_live() || row.state == SessionState::Parked)
-                }
+                Ok(row) => !row.hidden && (row.state.is_live() || row.state == Parked),
                 Err(error) if error.code == NotFound => false,
                 Err(_) => return Err(REFUSED),
             };
