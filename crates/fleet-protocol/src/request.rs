@@ -1740,6 +1740,10 @@ pub enum RequestBody {
     /// Reads Remote Control state from memory. Answered with `RemoteControl`.
     /// Manifest-gated.
     GetRemoteControl,
+    /// Reads this origin's messaging settings. Person-only.
+    GetRemoteMessaging,
+    /// Changes the master switch or one channel. Person-only.
+    SetRemoteMessaging(fleet_core::remote::MessagingChange),
     /// Enables or disables Remote Control, and optionally sets the host name.
     /// Answered with `RemoteControl`. Manifest-gated.
     SetRemoteControl {
@@ -1936,6 +1940,8 @@ impl RequestBody {
         "discard_staged_uploads",
         "run_tool",
         "list_session_mcp_servers",
+        "get_remote_messaging",
+        "set_remote_messaging",
     ];
 
     /// Whether `method` names a request this build knows.
@@ -2083,6 +2089,8 @@ impl RequestBody {
             Self::MoveWorktreeGroup { .. } => "move_worktree_group",
             Self::OpenCanopyWeb { .. } => "open_canopy_web",
             Self::GetRemoteControl => "get_remote_control",
+            Self::GetRemoteMessaging => "get_remote_messaging",
+            Self::SetRemoteMessaging(_) => "set_remote_messaging",
             Self::SetRemoteControl { .. } => "set_remote_control",
             Self::DecideRemotePairing { .. } => "decide_remote_pairing",
             Self::RemoveRemoteDevice { .. } => "remove_remote_device",

@@ -1593,6 +1593,8 @@ impl Kernel {
             .map(|caller| (self.reach.as_ref(), caller));
         match body {
             body @ (R::GetRemoteControl
+            | R::GetRemoteMessaging
+            | R::SetRemoteMessaging(_)
             | R::SetRemoteControl { .. }
             | R::OpenRemotePairing
             | R::CloseRemotePairing
