@@ -1299,6 +1299,8 @@ pub(crate) fn is_reserved_prefix(name: &OsStr) -> bool {
     [b".fleet-stage-".as_slice(), b".fleet-move-"]
         .into_iter()
         .any(|p| b.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p)))
+        || b.get(..14)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b".fleet-delete-"))
 }
 
 pub(crate) fn check_existing_leaf(requested: &OsStr, actual: &OsStr) -> io::Result<()> {
@@ -2456,14 +2458,11 @@ fn collect_move_asides_in(
             .filter(|s| s.is_ascii())
             .and_then(|s| s.get(prefix.len()..))
             .and_then(|r| r.len().checked_sub(33).map(|i| (&r[..i], &r[i..])))
-            .filter(|(l, s)| {
-                s.as_bytes()[0] == b'-'
-                    && s[1..]
-                        .bytes()
-                        .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
-                    && valid_leaf(l)
+            .filter(|(_, s)| {
+                s.as_bytes()[0] == b'-' && s[1..].bytes().all(|c| c.is_ascii_hexdigit())
             })
-            .map(|(l, _)| l.to_owned())
+            .map(|(l, _)| l.to_ascii_lowercase())
+            .filter(|l| valid_leaf(l))
             .ok_or_else(|| denied("invalid move-aside leaf"))?;
         groups
             .entry(leaf.to_ascii_lowercase())
@@ -2472,6 +2471,46 @@ fn collect_move_asides_in(
             .push(name);
     }
     Ok(groups)
+}
+
+fn del_private_in(dir: &File, name: &OsStr) -> io::Result<()> {
+    let a = DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+    let (oe, cf) = (ChildDisposition::OpenExisting, ChildKind::File);
+    match open_child_no_follow(dir, name, a, SHARE_NO_DELETE, oe, cf) {
+        Ok(f) => verify_private_handle(&f, false, true).and_then(|()| delete_handle(&f)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Creates or verifies a private delete-intent marker `<prefix><leaf>` inside `dir`.
+pub(crate) fn write_delete_marker_in(dir: &File, prefix: &str, leaf: &str) -> io::Result<()> {
+    verify_private_handle(dir, true, true)?;
+    let (name, sd) = (format!("{prefix}{leaf}"), owner_only_sd(false)?);
+    let (n, cn, cf, raw) = (
+        OsStr::new(&name),
+        ChildDisposition::CreateNew,
+        ChildKind::File,
+        sd.raw_descriptor(),
+    );
+    // SAFETY: `sd` owns a valid Win32 descriptor alive for this call.
+    match unsafe { open_child_no_follow_sd(dir, n, PRIVATE_FILE_ACCESS, SHARE_ALL, cn, cf, raw) } {
+        Ok(f) => verify_private_handle(&f, false, true)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| delete_handle_on_error(&f, e)),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let a = FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+            let f = open_child_no_follow(dir, n, a, SHARE_ALL, ChildDisposition::OpenExisting, cf)?;
+            verify_private_handle(&f, false, true)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Removes a verified private delete-intent marker `<prefix><leaf>` inside `dir` if present.
+pub(crate) fn remove_delete_marker_in(dir: &File, prefix: &str, leaf: &str) -> io::Result<()> {
+    verify_private_handle(dir, true, true)?;
+    del_private_in(dir, OsStr::new(&format!("{prefix}{leaf}")))
 }
 
 /// Removes verified `<prefix><leaf>-<32-hex>` move-aside files for `leaf` in `dir`.
@@ -2497,18 +2536,56 @@ pub(crate) fn remove_move_asides_for_leaf_in(
     Ok(())
 }
 
-/// Recovers `<prefix><leaf>-<32-hex>` move-aside files inside an open strict private directory.
+/// Recovers `<prefix><leaf>-<32-hex>` move-aside files and finishes `<del_prefix><leaf>` deletes.
 pub(crate) fn recover_move_aside_in(
     dir: &File,
     prefix: &str,
+    del_prefix: &str,
     valid_leaf: impl Fn(&str) -> bool,
+    valid_live: impl Fn(&str, &File) -> io::Result<()>,
 ) -> io::Result<()> {
     let m_acc = FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+    let r_acc = FILE_GENERIC_READ | READ_CONTROL;
     let (oe, cf) = (ChildDisposition::OpenExisting, ChildKind::File);
-    for (_, (leaf, names)) in collect_move_asides_in(dir, prefix, valid_leaf)? {
-        match open_child_no_follow(dir, OsStr::new(&leaf), m_acc, SHARE_ALL, oe, cf) {
+    let mut asides = collect_move_asides_in(dir, prefix, &valid_leaf)?;
+    let (dpb, bad, mut markers) = (
+        del_prefix.as_bytes(),
+        FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT,
+        Vec::new(),
+    );
+    for (name, attrs) in enumerate_dir_children(dir)? {
+        let b = name.as_encoded_bytes();
+        if !b
+            .get(..dpb.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(dpb))
+        {
+            continue;
+        }
+        if (attrs & bad) != 0 {
+            return Err(denied("non-file delete marker"));
+        }
+        let key = name
+            .to_str()
+            .filter(|s| s.is_ascii())
+            .and_then(|s| s.get(del_prefix.len()..))
+            .map(str::to_ascii_lowercase)
+            .filter(|k| valid_leaf(k))
+            .ok_or_else(|| denied("invalid delete marker leaf"))?;
+        let m = open_child_no_follow(dir, &name, DELETE | m_acc, SHARE_NO_DELETE, oe, cf)?;
+        verify_private_handle(&m, false, true)?;
+        markers.push((key, m));
+    }
+    for (key, m) in markers {
+        for a in asides.remove(&key).into_iter().flat_map(|(_, n)| n) {
+            del_private_in(dir, &a)?;
+        }
+        del_private_in(dir, OsStr::new(&key))?;
+        delete_handle(&m)?;
+    }
+    for (_, (leaf, names)) in asides {
+        match open_child_no_follow(dir, OsStr::new(&leaf), r_acc, SHARE_ALL, oe, cf) {
             Ok(live) => {
-                verify_private_handle(&live, false, true)?;
+                valid_live(&leaf, &live)?;
                 for name in names {
                     let a =
                         open_child_no_follow(dir, &name, DELETE | m_acc, SHARE_NO_DELETE, oe, cf)?;
@@ -2527,8 +2604,8 @@ pub(crate) fn recover_move_aside_in(
         match rename_handle_to(&aside, dir, OsStr::new(&leaf), false) {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                let live = open_child_no_follow(dir, OsStr::new(&leaf), m_acc, SHARE_ALL, oe, cf)?;
-                verify_private_handle(&live, false, true)?;
+                let live = open_child_no_follow(dir, OsStr::new(&leaf), r_acc, SHARE_ALL, oe, cf)?;
+                valid_live(&leaf, &live)?;
                 delete_handle(&aside)?;
             }
             Err(e) => return Err(e),
@@ -2542,13 +2619,16 @@ pub(crate) fn sweep_private_staging_leftovers_in(dir: &File) -> io::Result<bool>
     verify_private_handle(dir, true, true)?;
     let (mut swept, tag) = (false, b".fleet-move-old-shared-session-".as_slice());
     let vtag = b".fleet-move-old-vault-".as_slice();
+    let dtag = b".fleet-delete-vault-".as_slice();
     for (name, attrs) in enumerate_dir_children(dir)? {
         if is_reserved_prefix(&name) {
             let b = name.as_encoded_bytes();
             if b.get(..vtag.len())
                 .is_some_and(|p| p.eq_ignore_ascii_case(vtag))
+                || b.get(..dtag.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(dtag))
             {
-                return Err(denied("unrecovered vault move-aside entry"));
+                return Err(denied("unrecovered vault entry"));
             }
             swept |= b
                 .get(..tag.len())
