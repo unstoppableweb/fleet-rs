@@ -115,6 +115,58 @@ async fn run_tool_refusal(case: &str) {
         assert_eq!(error.code, ErrorCode::Unauthorized);
     };
     match case {
+        "exit_on_retry" => {
+            use crate::credentials::{DURING_LIVENESS, Liveness};
+            let sessions = &rig.kernel.sessions;
+            let (ready, held) = std::sync::mpsc::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let probes = Arc::new(AtomicUsize::new(0));
+            let calls = Arc::clone(&probes);
+            let probe = move || {
+                if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Liveness::Current
+                } else {
+                    Liveness::Gone
+                }
+            };
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    sessions.hold_tool_row_for_test(session, || {
+                        ready.send(()).unwrap();
+                        let _ = wait.recv_timeout(WAIT);
+                    });
+                });
+                held.recv_timeout(WAIT).unwrap();
+                let reply = DURING_LIVENESS.sync_scope(Box::new(probe), || {
+                    sessions.with_tool_caller(&both.caller, Some(generation), |_| {
+                        panic!("a stale probe must not start the write")
+                    })
+                });
+                release.send(()).unwrap();
+                assert_eq!(reply, None::<()>);
+                assert_eq!(probes.load(Ordering::Relaxed), 2);
+            });
+        }
+        "revoke_during_probe" => {
+            let sessions = Arc::clone(&rig.kernel.sessions);
+            let registry = Arc::clone(credentials);
+            let probe = move || {
+                registry
+                    .try_revoke_for_test(session)
+                    .expect("the liveness probe must not hold the credential lock");
+                sessions.check_tool_locks_free(session);
+                crate::credentials::Liveness::Current
+            };
+            let reply = crate::credentials::DURING_LIVENESS.sync_scope(Box::new(probe), || {
+                rig.kernel
+                    .sessions
+                    .with_tool_caller(&both.caller, Some(generation), |_| {
+                        panic!("a revoked caller must not start the write")
+                    })
+            });
+            assert_eq!(reply, None::<()>);
+            refuse(&both).await;
+        }
         "cross" | "ambiguous" => {
             let other = rig.root().await;
             let _other = credentials.bind_process(pid, start_time, other, Ask);
@@ -256,6 +308,16 @@ async fn run_tool_refuses_exited_root_at_dispatch() {
 #[tokio::test]
 async fn run_tool_refuses_reopen_before_response() {
     run_tool_refusal("reopen_after_dispatch").await;
+}
+
+#[tokio::test]
+async fn run_tool_checks_for_process_exit_after_contention() {
+    run_tool_refusal("exit_on_retry").await;
+}
+
+#[tokio::test]
+async fn run_tool_refuses_revocation_during_unlocked_probe() {
+    run_tool_refusal("revoke_during_probe").await;
 }
 
 #[cfg(unix)]
@@ -8832,6 +8894,65 @@ async fn cutover_committed_dispatch_retries_and_ends_on_its_original_turn() {
             rig.kernel.shutdown().await;
         }),
     )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn watchdog_local_end_keeps_owner_until_exit() {
+    use fleet_core::event::{EventKind, TurnOutcome};
+    use fleet_protocol::event::{EventBody, SubscriptionFilter};
+
+    tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let sink = rig.probe.sink(root);
+        let mut sub = rig
+            .kernel
+            .bus()
+            .subscribe(SubscriptionFilter::default(), None)
+            .unwrap();
+        let turn = rig.send(root, "!wait").await;
+        restart_event(&mut sub, |body| {
+            matches!(body, EventBody::Session { event, .. }
+                if event.session == root && matches!(event.kind,
+                    EventKind::TurnStarted { turn: id, .. }
+                    if id == turn))
+        })
+        .await;
+        let owner = retry_owner(&rig, root).await;
+        assert!(owner.has_execution_fence());
+        assert_eq!(owner.turn.unwrap().turn, turn);
+        sink.send(HarnessEvent::LocalTurnEnd {
+            turn,
+            outcome: TurnOutcome::Failed {
+                message: "run_command timed out".into(),
+                retryable: false,
+            },
+            usage: None,
+        })
+        .await
+        .unwrap();
+        restart_event(&mut sub, |body| {
+            matches!(body, EventBody::Session { event, .. }
+                if event.session == root && matches!(event.kind,
+                    EventKind::TurnEnded { turn: id, .. }
+                    if id == turn))
+        })
+        .await;
+        rig.actor_idle(root).await;
+        assert_eq!(retry_owner(&rig, root).await, owner);
+        sink.send(HarnessEvent::Exited { error: None })
+            .await
+            .unwrap();
+        sink.closed().await;
+        assert_eq!(rig.state(root).await, SessionState::Parked);
+        assert!(!retry_owner(&rig, root).await.has_execution_fence());
+        rig.resume(root).await;
+        assert_ne!(rig.send(root, "continue").await, turn);
+        rig.kernel.shutdown().await;
+    })
     .await
     .unwrap();
 }

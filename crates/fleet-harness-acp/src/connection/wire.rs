@@ -1156,7 +1156,7 @@ mod tests {
                     Ok(())
                 },
             ),
-            conn.shutdown_started(),
+            &conn,
             ADMISSION_BUDGET,
         );
         tokio::pin!(run);
@@ -2863,7 +2863,7 @@ mod tests {
                     Ok(())
                 }
             ),
-            conn.shutdown_started(),
+            &conn,
             budget,
         ));
         assert!(futures::poll!(&mut run).is_pending());

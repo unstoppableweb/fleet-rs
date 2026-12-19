@@ -96,6 +96,7 @@ impl super::SessionManager {
         epoch: u64,
         use_caller: impl FnOnce(u64, &[(compact_str::CompactString, u64)]) -> T,
     ) -> Option<T> {
+        use crate::credentials::ToolBusy;
         use crate::ctx::{Caller, Evidence, SessionCaller};
         use fleet_core::model::PermissionMode::FullAccess;
 
@@ -108,32 +109,35 @@ impl super::SessionManager {
             return None;
         };
         let generation = generation?;
-        self.env.index.with_live(*id, |live| {
-            if !cfg!(any(target_os = "macos", target_os = "linux"))
-                || !live.tool_grant
-                || !live.fleet_tools
-                || live.credential_generation != Some(generation)
-                || live.mode_edits_pending()
-                || live.autonomy().floor != FullAccess
-                || !live.dedicated_root(*root)
-            {
-                return None;
-            }
-            let selection = live.plugins.list_epoch.lock();
-            live.with_shown_row(|session| {
-                if !session.state.is_live()
-                    || session.harness.kind != HarnessKind::Claude
-                    || session.permission_mode != FullAccess
+        let credentials = &self.env.deps.credentials;
+        let mut use_caller = Some(use_caller);
+        credentials.with_tool_probe(caller, generation, |probed| {
+            self.env.index.try_with_live(*id, |live| {
+                if !cfg!(any(target_os = "macos", target_os = "linux"))
+                    || !live.tool_grant
+                    || !live.fleet_tools
+                    || live.credential_generation != Some(generation)
                     || live.mode_edits_pending()
+                    || live.try_autonomy()?.floor != FullAccess
+                    || !live.try_dedicated_root(*root)?
                 {
-                    return None;
+                    return Ok(None);
                 }
-                self.env.deps.credentials.with_tool_authority(
-                    caller,
-                    generation,
-                    Some(epoch),
-                    || use_caller(*selection, &live.plugins.managed_at_open),
-                )
+                let selection = live.plugins.list_epoch.try_lock().ok_or(ToolBusy)?;
+                live.try_with_shown_row(|session| {
+                    if !session.state.is_live()
+                        || session.harness.kind != HarnessKind::Claude
+                        || session.permission_mode != FullAccess
+                        || live.mode_edits_pending()
+                    {
+                        return Ok(None);
+                    }
+                    probed.try_with_authority(Some(epoch), || {
+                        use_caller
+                            .take()
+                            .map(|apply| apply(*selection, &live.plugins.managed_at_open))
+                    })
+                })
             })
         })
     }

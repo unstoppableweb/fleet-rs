@@ -2043,6 +2043,8 @@ fn golden_json_requests() {
             matches!(
                 body,
                 RequestBody::GetRemoteControl
+                    | RequestBody::GetRemoteMessaging
+                    | RequestBody::SetRemoteMessaging(_)
                     | RequestBody::SetRemoteControl { .. }
                     | RequestBody::DecideRemotePairing { .. }
                     | RequestBody::RemoveRemoteDevice { .. }
@@ -2099,6 +2101,10 @@ fn golden_json_requests() {
                 acp_binding_id + 5
             } else if matches!(&body, RequestBody::ListSessionMcpServers) {
                 acp_binding_id + 6
+            } else if matches!(&body, RequestBody::GetRemoteMessaging) {
+                acp_binding_id + 7
+            } else if matches!(&body, RequestBody::SetRemoteMessaging(_)) {
+                acp_binding_id + 8
             } else if matches!(&body, RequestBody::GetSessionUsage { .. }) {
                 token_usage_id
             } else if matches!(&body, RequestBody::RefreshCanopyAccount) {
@@ -2300,6 +2306,78 @@ fn delegation_delivery_outcomes_wire_contract() {
     assert_eq!(row["outcome"], "delivery_unresolved");
     assert_eq!(row["generation"], 7);
     assert_ne!(row["child"], row["parent"]);
+}
+
+#[test]
+fn messaging_accepts_distinct_unknown_channels_only_in_settings() {
+    use fleet_core::remote::MessagingChannel::{self, Discord, Slack, Telegram};
+
+    let response = serde_json::json!({"type":"remote_messaging", "data":{
+        "master":true, "channels":{
+            "webhook":{"enabled":true, "worktree":worktree_id(), "extra":1},
+            "other":{"model":"small", "options":{"mode":"quiet"}}
+        }
+    }});
+    let request = serde_json::json!({"method":"set_remote_messaging", "params":{
+        "scope":"channel", "channel":"webhook", "enabled":true
+    }});
+    for codec in CODECS {
+        let frame = Frame::encode_message(codec, &response).unwrap();
+        let ResponseBody::RemoteMessaging(settings) = frame.decode_message().unwrap() else {
+            panic!("expected messaging settings")
+        };
+        assert_eq!(settings.channels.len(), 5);
+        assert!(settings.channels["webhook"].enabled);
+        assert_eq!(settings.channels["other"].model.as_deref(), Some("small"));
+        assert!(
+            settings.channels["webhook"].extra.get("extra") == Some(&serde_json::json!(1)),
+            "expected webhook field"
+        );
+        assert_eq!(settings.channels["other"].extra["options"]["mode"], "quiet");
+        for channel in [Slack, Telegram, Discord] {
+            assert!(!settings.active(channel));
+        }
+        for name in ["webhook", "other"] {
+            let frame = Frame::encode_message(codec, &name).unwrap();
+            assert!(frame.decode_message::<MessagingChannel>().is_err());
+        }
+        let body = ResponseBody::RemoteMessaging(settings);
+        let frame = Frame::encode_message(codec, &body).unwrap();
+        assert_eq!(frame.decode_message::<ResponseBody>().unwrap(), body);
+        let frame = Frame::encode_message(codec, &request).unwrap();
+        assert!(frame.decode_message::<RequestBody>().is_err());
+    }
+}
+
+#[test]
+fn messaging_distinguishes_absent_null_and_value_in_both_codecs() {
+    use fleet_core::remote::{MessagingChange, MessagingChannel};
+
+    for (worktree, model, fields) in [
+        (Change::Keep, Change::Keep, ""),
+        (
+            Change::Reset,
+            Change::Reset,
+            r#","worktree":null,"model":null"#,
+        ),
+        (
+            Change::Set(worktree_id()),
+            Change::Set("small".into()),
+            r#","worktree":"wt_00000000000000000000000208","model":"small""#,
+        ),
+    ] {
+        let body = RequestBody::SetRemoteMessaging(MessagingChange::Channel {
+            channel: MessagingChannel::Slack,
+            enabled: None,
+            worktree,
+            model,
+        });
+        let wire = format!(
+            r#"{{"method":"set_remote_messaging","params":{{"scope":"channel","channel":"slack"{fields}}}}}"#
+        );
+        assert_eq!(json(&body), wire);
+        round_trip(&body);
+    }
 }
 
 #[test]

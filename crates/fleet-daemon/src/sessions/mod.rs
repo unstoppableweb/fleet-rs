@@ -750,17 +750,33 @@ impl SessionManager {
         let id = *caller.session()?;
         let generation = generation?;
         let credentials = &self.env.deps.credentials;
-        self.env.index.with_live(id, |live| {
-            if !live.tool_grant || live.credential_generation != Some(generation) {
-                return None;
-            }
-            live.with_shown_row(|session| {
-                if !session.state.is_live() {
-                    return None;
+        let mut use_caller = Some(use_caller);
+        credentials.with_tool_probe(caller, generation, |probed| {
+            self.env.index.try_with_live(id, |live| {
+                if !live.tool_grant || live.credential_generation != Some(generation) {
+                    return Ok(None);
                 }
-                credentials.with_run_tool_authority(caller, generation, || use_caller(session))
+                live.try_with_shown_row(|session| {
+                    if !session.state.is_live() {
+                        return Ok(None);
+                    }
+                    probed
+                        .try_with_authority(None, || use_caller.take().map(|apply| apply(session)))
+                })
             })
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_tool_row_for_test(&self, id: SessionId, held: impl FnOnce()) {
+        let live = self.env.index.live(id).unwrap();
+        let _row = live.row.lock();
+        held();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_tool_locks_free(&self, id: SessionId) {
+        self.env.index.check_tool_locks_free(id);
     }
 
     #[cfg(test)]

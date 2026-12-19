@@ -22,6 +22,63 @@ fn status_defaults_to_off_and_devices_are_an_array() {
 }
 
 #[test]
+fn messaging_shows_and_updates_one_channel_at_a_time() {
+    let fleet = Fleet::new_as_person();
+    let help = fleet.ok(&["remote", "messaging", "--help"]);
+    assert!(help.contains("Starting limits"));
+    let initial = fleet.json(&["remote", "messaging"]);
+    assert_eq!(initial["master"], true);
+    assert_eq!(initial, fleet.json(&["remote", "messaging", "show"]));
+    let tree = fleet_core::WorktreeId::new().to_string();
+    let slack = ["remote", "messaging", "channel", "slack"];
+    for options in [
+        &[][..],
+        &["--worktree", tree.as_str(), "--clear-worktree"],
+        &["--clear-model", "--model", "chat"],
+    ] {
+        let invalid = fleet.output(&[&slack[..], options].concat());
+        assert_eq!(invalid.status.code(), Some(2));
+    }
+    fleet.json(&[&slack[..], &["--enabled", "on", "--worktree", &tree]].concat());
+    let updated = fleet.json(&[&slack[..], &["--model", "chat\nmodel"]].concat());
+    assert_eq!(
+        updated["channels"]["slack"],
+        json!({"enabled": true, "worktree": tree, "model": "chat\nmodel"})
+    );
+    let off = fleet.json(&["remote", "messaging", "master", "off"]);
+    assert_eq!(off["master"], false);
+    assert_eq!(off["channels"], updated["channels"]);
+    let text = fleet.ok(&["remote", "messaging"]);
+    assert!(text.contains("master: off"));
+    for output in [&help, &text] {
+        let output = output.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(output.contains("kill switch: ON by default"));
+        assert!(output.contains("enables nothing by itself"));
+        assert!(output.contains("stops every channel at once when OFF"));
+        assert!(output.contains("ON again resumes channels"));
+    }
+    assert!(text.lines().any(|line| {
+        line.split_whitespace()
+            .eq(["slack", "on", &tree, "chat?model"])
+    }));
+    assert_eq!(
+        fleet.json(&["remote", "messaging", "master", "on"]),
+        updated
+    );
+    let no_model = fleet.json(&[&slack[..], &["--clear-model"]].concat());
+    assert_eq!(
+        no_model["channels"]["slack"],
+        json!({"enabled": true, "worktree": tree, "model": null})
+    );
+    let no_tree = fleet.json(&[&slack[..], &["--clear-worktree"]].concat());
+    assert_eq!(
+        no_tree["channels"]["slack"],
+        json!({"enabled": true, "worktree": null, "model": null})
+    );
+    assert_eq!(fleet.json(&["remote", "messaging", "show"]), no_tree);
+}
+
+#[test]
 fn enable_and_disable_round_trip_json_settings() {
     let fleet = Fleet::new();
     let enabled = fleet.json(&["remote", "enable", "--name", "Test computer"]);

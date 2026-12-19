@@ -42,6 +42,49 @@ use crate::ctx::{Caller, Evidence, ProcessIdentity, SessionCaller};
 /// Codex `app-server` or an ACP adapter process.
 pub type Served = Vec<SessionId>;
 
+pub(crate) struct ToolBusy;
+
+pub(crate) struct ProbedToolCaller<'a> {
+    credentials: &'a Credentials,
+    session: SessionId,
+    root: ProcessIdentity,
+    generation: u64,
+    latest_binding: u64,
+}
+
+impl ProbedToolCaller<'_> {
+    pub(crate) fn try_with_authority<T>(
+        &self,
+        mcp_epoch: Option<u64>,
+        use_authority: impl FnOnce() -> Option<T>,
+    ) -> Result<Option<T>, ToolBusy> {
+        let inner = self.credentials.inner.try_lock().ok_or(ToolBusy)?;
+        let Some(bound) = inner.processes.get(&self.root) else {
+            return Ok(None);
+        };
+        if let Some(epoch) = mcp_epoch
+            && (bound.len() != 1
+                || inner
+                    .served_ever
+                    .get(&self.root)
+                    .is_none_or(|ids| ids.len() != 1)
+                || inner.floor(self.root) != Some(PermissionMode::FullAccess)
+                || !self.credentials.authority_settled(epoch))
+        {
+            return Ok(None);
+        }
+        let issued = inner.issued.get(&self.session);
+        if issued.is_none_or(|entry| entry.generation != self.generation)
+            || !bound.iter().any(|&(session, binding)| {
+                session == self.session && binding <= self.latest_binding
+            })
+        {
+            return Ok(None);
+        }
+        Ok(use_authority())
+    }
+}
+
 /// What a session proof turned out to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProofCheck {
@@ -137,10 +180,19 @@ pub(crate) enum Liveness {
     Unknown,
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static DURING_LIVENESS: Box<dyn Fn() -> Liveness>;
+}
+
 /// [`Liveness`] from the OS. A missing start time is `Gone` only when
 /// `kill(pid, 0)` proves the pid absent (`ESRCH`); any other failure to read
 /// it is `Unknown`, never taken for an exit.
 pub(crate) fn os_liveness(identity: ProcessIdentity) -> Liveness {
+    #[cfg(test)]
+    if let Ok(answer) = DURING_LIVENESS.try_with(|check| check()) {
+        return answer;
+    }
     #[cfg(any(target_os = "macos", windows))]
     let observation = fleet_proc::process_start_time_and_exit(identity.pid);
     #[cfg(not(any(target_os = "macos", windows)))]
@@ -177,6 +229,13 @@ pub(crate) fn os_liveness(identity: ProcessIdentity) -> Liveness {
     }
 }
 
+/// The lowest authority and latest binding generation for one process identity.
+#[derive(Debug)]
+struct ProcessFloor {
+    mode: PermissionMode,
+    last_binding: u64,
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     /// Live credentials, by session. The generation tells a guard from an
@@ -186,9 +245,9 @@ struct Inner {
     /// with the generation of the binding, so a guard from an earlier open
     /// cannot remove a later binding.
     processes: HashMap<ProcessIdentity, Vec<(SessionId, u64)>>,
-    /// Lowest floor of every session each process identity has served. Unlike
-    /// `processes`, this survives session unbinding while the process lives.
-    process_floors: HashMap<ProcessIdentity, PermissionMode>,
+    /// Both the sticky floor and `last_binding` survive unbinding until the
+    /// process exits, even when `processes` has no active binding.
+    process_floors: HashMap<ProcessIdentity, ProcessFloor>,
     /// Every distinct session each process identity has served. It shares the
     /// floor's lifetime so approvals remain tied to the process across reopens.
     served_ever: HashMap<ProcessIdentity, HashSet<SessionId>>,
@@ -211,24 +270,22 @@ impl Inner {
         }
     }
 
-    /// Returns the sticky floor for a current process identity, pruning only
-    /// that identity once the OS proves it gone (the pid exited or names a
-    /// later process). When the lookup fails, the history is kept and the
-    /// identity is authorized as `plan`: an unknown answer never erases a
-    /// floor (fail closed).
-    fn checked_floor(
-        &mut self,
-        identity: ProcessIdentity,
-        probe: fn(ProcessIdentity) -> Liveness,
-    ) -> Option<PermissionMode> {
-        let floor = self.process_floors.get(&identity).copied()?;
-        match probe(identity) {
+    fn last_binding(&self, identity: ProcessIdentity) -> Option<u64> {
+        self.process_floors
+            .get(&identity)
+            .map(|floor| floor.last_binding)
+    }
+
+    fn floor(&self, identity: ProcessIdentity) -> Option<PermissionMode> {
+        self.process_floors.get(&identity).map(|floor| floor.mode)
+    }
+
+    fn checked_floor(&self, identity: ProcessIdentity, status: Liveness) -> Option<PermissionMode> {
+        let floor = self.floor(identity)?;
+        match status {
             Liveness::Current => Some(floor),
             Liveness::Unknown => Some(PermissionMode::Plan),
-            Liveness::Gone => {
-                self.prune(identity);
-                None
-            }
+            Liveness::Gone => None,
         }
     }
 }
@@ -384,6 +441,19 @@ impl Credentials {
         floor: PermissionMode,
     ) -> ProcessGuard {
         let identity = ProcessIdentity { pid, start_time };
+        let guard = self.register_process(identity, session, floor);
+        self.sweep_exited();
+        guard
+    }
+
+    /// Registers a binding without probing. Sweep after releasing the session lock.
+    #[must_use]
+    pub(crate) fn register_process(
+        self: &Arc<Self>,
+        identity: ProcessIdentity,
+        session: SessionId,
+        floor: PermissionMode,
+    ) -> ProcessGuard {
         let mut inner = self.inner.lock();
         inner.next_generation += 1;
         let generation = inner.next_generation;
@@ -392,9 +462,16 @@ impl Credentials {
             .entry(identity)
             .or_default()
             .push((session, generation));
-        let sticky_floor = inner.process_floors.entry(identity).or_insert(floor);
-        if floor.within(*sticky_floor) && floor != *sticky_floor {
-            *sticky_floor = floor;
+        let sticky = inner
+            .process_floors
+            .entry(identity)
+            .or_insert(ProcessFloor {
+                mode: floor,
+                last_binding: generation,
+            });
+        sticky.last_binding = generation;
+        if floor.within(sticky.mode) && floor != sticky.mode {
+            sticky.mode = floor;
             // A lower session joined the process: its floor fell (see
             // `lower_floor`).
             self.floor_lowered();
@@ -404,7 +481,6 @@ impl Credentials {
             .entry(identity)
             .or_default()
             .insert(session);
-        drop(inner);
         ProcessGuard {
             registry: Arc::downgrade(self),
             identity,
@@ -416,11 +492,11 @@ impl Credentials {
     /// The sessions harness process `pid` serves, if it is one.
     #[must_use]
     pub fn served_by(&self, pid: u32) -> Option<Served> {
-        let inner = self.inner.lock();
         let identity = ProcessIdentity {
             pid,
             start_time: process_start_time(pid)?,
         };
+        let inner = self.inner.lock();
         let bindings = inner.processes.get(&identity)?;
         let mut served: Served = Vec::with_capacity(bindings.len());
         for (session, _) in bindings {
@@ -431,13 +507,33 @@ impl Credentials {
         Some(served)
     }
 
+    /// Probes without the lock, then checks the binding generation again.
+    /// Only a confirmed exit can remove a previously recorded generation.
+    fn probed_process(
+        &self,
+        identity: ProcessIdentity,
+    ) -> (parking_lot::MutexGuard<'_, Inner>, Liveness) {
+        let binding = self.inner.lock().last_binding(identity);
+        let status = (self.probe)(identity);
+        let mut inner = self.inner.lock();
+        match inner.last_binding(identity) {
+            None if binding.is_some() => return (inner, Liveness::Gone),
+            Some(current) if Some(current) != binding => return (inner, Liveness::Unknown),
+            _ => {}
+        }
+        if status == Liveness::Gone {
+            inner.prune(identity);
+        }
+        (inner, status)
+    }
+
     /// Atomically snapshots a process's active sessions and sticky floor.
     /// Returns `None` when the identity has no history or the OS proves it is
     /// gone. An unknown lookup keeps its history and returns a `plan` floor.
     #[must_use]
     pub fn process_authority(&self, identity: ProcessIdentity) -> Option<(Served, PermissionMode)> {
-        let mut inner = self.inner.lock();
-        let floor = inner.checked_floor(identity, self.probe)?;
+        let (inner, status) = self.probed_process(identity);
+        let floor = inner.checked_floor(identity, status)?;
         let served = inner
             .processes
             .get(&identity)
@@ -463,7 +559,7 @@ impl Credentials {
     /// authorizing a caller.
     #[must_use]
     pub fn recorded_floor(&self, identity: ProcessIdentity) -> Option<PermissionMode> {
-        self.inner.lock().process_floors.get(&identity).copied()
+        self.inner.lock().floor(identity)
     }
 
     /// Returns the distinct sessions this process identity has served, while
@@ -473,10 +569,7 @@ impl Credentials {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn served_ever(&self, identity: ProcessIdentity) -> Served {
-        let mut inner = self.inner.lock();
-        if inner.checked_floor(identity, self.probe).is_none() {
-            return Vec::new();
-        }
+        let (inner, _) = self.probed_process(identity);
         inner
             .served_ever
             .get(&identity)
@@ -490,43 +583,30 @@ impl Credentials {
     /// process is treated as its own approver, which is refused). One OS
     /// lookup, no history copied.
     pub(crate) fn served_or_unknown(&self, identity: ProcessIdentity, session: SessionId) -> bool {
-        let mut inner = self.inner.lock();
-        // One lookup, and its answer kept: only a process confirmed current,
-        // with its history recorded, can say "not mine". An unknown answer
-        // (or a gone process, pruned here as `checked_floor` does) counts
-        // the session as its own, which refuses the approval.
-        match (self.probe)(identity) {
-            Liveness::Current => inner
+        let (inner, status) = self.probed_process(identity);
+        status != Liveness::Current
+            || inner
                 .served_ever
                 .get(&identity)
-                .is_none_or(|sessions| sessions.contains(&session)),
-            Liveness::Unknown => true,
-            Liveness::Gone => {
-                inner.prune(identity);
-                true
-            }
-        }
+                .is_none_or(|sessions| sessions.contains(&session))
     }
 
     /// Returns a process's sticky floor while its identity is current.
     #[must_use]
     pub fn sticky_floor(&self, identity: ProcessIdentity) -> Option<PermissionMode> {
-        self.inner.lock().checked_floor(identity, self.probe)
+        let (inner, status) = self.probed_process(identity);
+        inner.checked_floor(identity, status)
     }
 
     /// Snapshots liveness and the sticky floor together, without a second OS
     /// probe that could mistake an exit between checks for unknown authority.
+    /// A confirmed exit returns `(Gone, None)` because it removes the floor.
     pub(crate) fn queued_process_floor(
         &self,
         identity: ProcessIdentity,
     ) -> (Liveness, Option<PermissionMode>) {
-        let mut inner = self.inner.lock();
-        let liveness = (self.probe)(identity);
-        let floor = inner.process_floors.get(&identity).copied();
-        if liveness == Liveness::Gone {
-            inner.prune(identity);
-        }
-        (liveness, floor)
+        let (inner, status) = self.probed_process(identity);
+        (status, inner.floor(identity))
     }
 
     /// Lowers a process's sticky floor. A floor can never be raised again for
@@ -538,8 +618,8 @@ impl Credentials {
         let Some(sticky_floor) = inner.process_floors.get_mut(&identity) else {
             return;
         };
-        if floor.within(*sticky_floor) && floor != *sticky_floor {
-            *sticky_floor = floor;
+        if floor.within(sticky_floor.mode) && floor != sticky_floor.mode {
+            sticky_floor.mode = floor;
             // Under the lock every floor reader takes: no reader sees the
             // lower floor before the generation moved.
             self.floor_lowered();
@@ -668,21 +748,11 @@ impl Credentials {
         }
     }
 
-    pub(crate) fn with_run_tool_authority<T>(
+    pub(crate) fn with_tool_probe<T>(
         &self,
         caller: &Caller,
         generation: u64,
-        use_authority: impl FnOnce() -> T,
-    ) -> Option<T> {
-        self.with_tool_authority(caller, generation, None, use_authority)
-    }
-
-    pub(crate) fn with_tool_authority<T>(
-        &self,
-        caller: &Caller,
-        generation: u64,
-        mcp_epoch: Option<u64>,
-        use_authority: impl FnOnce() -> T,
+        mut check: impl FnMut(&ProbedToolCaller<'_>) -> Result<Option<T>, ToolBusy>,
     ) -> Option<T> {
         let Caller::Session(SessionCaller {
             session: Some(session),
@@ -692,21 +762,31 @@ impl Credentials {
         else {
             return None;
         };
-        let inner = self.inner.lock();
-        let issued = inner.issued.get(session)?;
-        let bound = inner.processes.get(root)?;
-        if let Some(epoch) = mcp_epoch
-            && (bound.len() != 1
-                || inner.served_ever.get(root)?.len() != 1
-                || inner.process_floors.get(root) != Some(&PermissionMode::FullAccess)
-                || !self.authority_settled(epoch))
-        {
-            return None;
+        let latest_binding = {
+            let inner = self.inner.lock();
+            if inner.issued.get(session)?.generation != generation {
+                return None;
+            }
+            let bound = inner.processes.get(root)?;
+            let (_, binding) = bound.iter().rfind(|(id, _)| id == session)?;
+            *binding
+        };
+        let probed = ProbedToolCaller {
+            credentials: self,
+            session: *session,
+            root: *root,
+            generation,
+            latest_binding,
+        };
+        for _ in 0..=AUTHORITY_RECHECKS {
+            if (self.probe)(*root) != Liveness::Current {
+                return None;
+            }
+            if let Ok(result) = check(&probed) {
+                return result;
+            }
         }
-        (issued.generation == generation
-            && bound.iter().any(|(id, _)| id == session)
-            && (self.probe)(*root) == Liveness::Current)
-            .then(use_authority)
+        None
     }
 
     fn revoke(&self, session: &SessionId, generation: u64) {
@@ -719,7 +799,7 @@ impl Credentials {
         }
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn try_revoke_for_test(&self, session: SessionId) -> Option<()> {
         let mut inner = self.inner.try_lock()?;
         let Some(issued) = inner.issued.get_mut(&session) else {
@@ -730,48 +810,43 @@ impl Credentials {
         Some(())
     }
 
-    fn unbind(&self, identity: ProcessIdentity, session: &SessionId, generation: u64) {
+    fn unbind(&self, identity: ProcessIdentity, session: &SessionId, generation: u64) -> bool {
         let mut inner = self.inner.lock();
-        let mut last = false;
         if let Some(bindings) = inner.processes.get_mut(&identity) {
             bindings.retain(|binding| *binding != (*session, generation));
             if bindings.is_empty() {
                 inner.processes.remove(&identity);
-                last = true;
+                return true;
             }
         }
-        drop(inner);
-        if last {
-            self.sweep_exited();
-        }
+        false
     }
 
     /// Forgets the floor history of processes that serve no session and no
     /// longer run (their pid is gone or names a later process), so history
     /// does not pile up as harness processes come and go. A live process with
     /// no sessions (an idle pooled one) keeps its floor. The OS is asked with
-    /// the lock released, and an entry is removed only if it is still unbound.
-    fn sweep_exited(&self) {
-        let candidates: Vec<ProcessIdentity> = {
+    /// the lock released. Remove an entry only if it is still unbound and
+    /// has not been rebound since the snapshot.
+    pub(crate) fn sweep_exited(&self) {
+        let mut candidates: Vec<_> = {
             let inner = self.inner.lock();
             inner
                 .process_floors
-                .keys()
-                .filter(|identity| !inner.processes.contains_key(identity))
-                .copied()
+                .iter()
+                .filter(|(identity, _)| !inner.processes.contains_key(identity))
+                .map(|(&identity, floor)| (identity, floor.last_binding))
                 .collect()
         };
-        let exited: Vec<ProcessIdentity> = candidates
-            .into_iter()
-            // Only a proven exit or pid reuse: an unknown answer keeps it.
-            .filter(|&identity| (self.probe)(identity) == Liveness::Gone)
-            .collect();
-        if exited.is_empty() {
+        candidates.retain(|&(identity, _)| (self.probe)(identity) == Liveness::Gone);
+        if candidates.is_empty() {
             return;
         }
         let mut inner = self.inner.lock();
-        for identity in exited {
-            if !inner.processes.contains_key(&identity) {
+        for (identity, binding) in candidates {
+            if inner.last_binding(identity) == Some(binding)
+                && !inner.processes.contains_key(&identity)
+            {
                 inner.prune(identity);
             }
         }
@@ -809,10 +884,19 @@ pub struct ProcessGuard {
     generation: u64,
 }
 
+impl ProcessGuard {
+    pub(crate) fn unregister(&mut self) -> Option<Arc<Credentials>> {
+        let registry = std::mem::take(&mut self.registry).upgrade()?;
+        registry
+            .unbind(self.identity, &self.session, self.generation)
+            .then_some(registry)
+    }
+}
+
 impl Drop for ProcessGuard {
     fn drop(&mut self) {
-        if let Some(registry) = self.registry.upgrade() {
-            registry.unbind(self.identity, &self.session, self.generation);
+        if let Some(registry) = self.unregister() {
+            registry.sweep_exited();
         }
     }
 }
@@ -840,6 +924,133 @@ mod tests {
             pid,
             start_time: process_start_time(pid).expect("the current process has a start time"),
         }
+    }
+
+    fn during_probe<T: Send>(
+        answer: Liveness,
+        query: impl FnOnce() -> T + Send,
+        update: impl FnOnce(),
+    ) -> T {
+        use std::sync::mpsc::sync_channel;
+        use std::time::Duration;
+
+        let (started, ready) = sync_channel(1);
+        let (resume, wait) = sync_channel(1);
+        let timeout = Duration::from_secs(10);
+        std::thread::scope(move |scope| {
+            let reader = scope.spawn(move || {
+                let probe = move || {
+                    started.send(()).unwrap();
+                    wait.recv_timeout(timeout).unwrap();
+                    answer
+                };
+                super::DURING_LIVENESS.sync_scope(Box::new(probe), query)
+            });
+            ready.recv_timeout(timeout).unwrap();
+            update();
+            resume.send(()).unwrap();
+            reader.join().unwrap()
+        })
+    }
+
+    #[test]
+    fn process_probes_read_the_latest_floor_without_blocking_lowering() {
+        use PermissionMode::{FullAccess, Plan};
+
+        let identity = current_process();
+        let session = SessionId::new();
+        let registry = Credentials::new();
+        let _guard = registry.bind_process(identity.pid, identity.start_time, session, FullAccess);
+        let query = || registry.process_authority(identity);
+        let expected = Some((vec![session], Plan));
+        assert_eq!(during_probe(Liveness::Unknown, query, || {}), expected);
+        assert_eq!(registry.recorded_floor(identity), Some(FullAccess));
+        let lower = || {
+            assert!(registry.inner.try_lock().is_some());
+            registry.lower_floor(identity, Plan);
+        };
+        assert_eq!(during_probe(Liveness::Current, query, lower), expected);
+        assert_eq!(during_probe(Liveness::Gone, query, || {}), None);
+        assert_eq!(registry.recorded_floor(identity), None);
+    }
+
+    #[test]
+    fn queued_process_probes_recheck_the_floor_and_liveness() {
+        use PermissionMode::{FullAccess, Plan};
+
+        let identity = current_process();
+        let registry = Credentials::new();
+        let _guard = registry.bind_process(
+            identity.pid,
+            identity.start_time,
+            SessionId::new(),
+            FullAccess,
+        );
+        let query = || registry.queued_process_floor(identity);
+        assert_eq!(
+            during_probe(Liveness::Unknown, query, || {}).0,
+            Liveness::Unknown
+        );
+        assert_eq!(registry.recorded_floor(identity), Some(FullAccess));
+        let lower = || {
+            assert!(registry.inner.try_lock().is_some());
+            registry.lower_floor(identity, Plan);
+        };
+        assert_eq!(
+            during_probe(Liveness::Current, query, lower),
+            (Liveness::Current, Some(Plan))
+        );
+        assert_eq!(
+            during_probe(Liveness::Gone, query, || {}),
+            (Liveness::Gone, None)
+        );
+        assert_eq!(registry.recorded_floor(identity), None);
+    }
+
+    #[test]
+    fn process_probes_cannot_prune_a_rebound_identity() {
+        let registry = Credentials::new();
+        let identity = current_process();
+        let bind = || {
+            registry.bind_process(
+                identity.pid,
+                identity.start_time,
+                SessionId::new(),
+                PermissionMode::Ask,
+            )
+        };
+        drop(bind());
+        let rebind = || {
+            assert!(registry.inner.try_lock().is_some());
+            drop(bind());
+        };
+        during_probe(Liveness::Gone, || registry.sweep_exited(), rebind);
+        assert_eq!(registry.recorded_floor(identity), Some(PermissionMode::Ask));
+        let result = during_probe(
+            Liveness::Gone,
+            || registry.queued_process_floor(identity),
+            rebind,
+        );
+        assert_eq!(result.0, Liveness::Unknown);
+        assert_eq!(registry.recorded_floor(identity), Some(PermissionMode::Ask));
+    }
+
+    #[test]
+    fn process_probes_respect_a_concurrent_confirmed_exit() {
+        use Liveness::{Current, Gone, Unknown};
+
+        let registry = Credentials::new();
+        let identity = current_process();
+        let sweep = || {
+            super::DURING_LIVENESS.sync_scope(Box::new(|| Gone), || registry.sweep_exited());
+            assert_eq!(registry.recorded_floor(identity), None);
+        };
+        let results = [Current, Unknown, Gone].map(|answer| {
+            drop(registry.register_process(identity, SessionId::new(), PermissionMode::Ask));
+            assert_eq!(registry.recorded_floor(identity), Some(PermissionMode::Ask));
+            during_probe(answer, || registry.queued_process_floor(identity), sweep)
+        });
+        assert_eq!(results, [(Gone, None); 3]);
     }
 
     fn proof(credential: &SessionCredential, nonce: &Nonce) -> SessionProof {
@@ -1253,8 +1464,17 @@ mod tests {
     }
 
     #[test]
-    fn run_tool_refuses_unknown_process_liveness() {
+    fn run_tool_requires_current_process_liveness() {
+        use Change::{DropNewer, DropOlder, Keep, Replace};
+
         use crate::ctx::{Caller, Evidence, SessionCaller};
+
+        enum Change {
+            Keep,
+            Replace,
+            DropOlder,
+            DropNewer,
+        }
 
         let session = SessionId::new();
         let identity = current_process();
@@ -1263,19 +1483,45 @@ mod tests {
             session: Some(session),
             harness: Some(identity),
         });
-        let authorize = |probe| {
+        let authorize = |probe, change| {
             let registry = Credentials::with_probe(probe);
             let (_, guard) = registry.issue(session);
-            let _binding = registry.bind_process(
-                identity.pid,
-                identity.start_time,
-                session,
-                PermissionMode::Ask,
-            );
-            registry.with_run_tool_authority(&caller, guard.generation, || ())
+            let bind = || {
+                registry.bind_process(
+                    identity.pid,
+                    identity.start_time,
+                    session,
+                    PermissionMode::Ask,
+                )
+            };
+            let mut binding = Some(bind());
+            let mut newer = matches!(change, DropOlder | DropNewer).then(bind);
+            let mut called = false;
+            let result = registry.with_tool_probe(&caller, guard.generation, |probed| {
+                match change {
+                    Keep => {}
+                    Replace => {
+                        drop(binding.take());
+                        binding = Some(bind());
+                    }
+                    DropOlder => drop(binding.take()),
+                    DropNewer => drop(newer.take()),
+                }
+                probed.try_with_authority(None, || {
+                    assert!(registry.inner.try_lock().is_none());
+                    called = true;
+                    Some(())
+                })
+            });
+            assert_eq!(called, result.is_some());
+            result
         };
-        assert_eq!(authorize(|_| Liveness::Current), Some(()));
-        assert_eq!(authorize(|_| Liveness::Unknown), None);
+        assert_eq!(authorize(|_| Liveness::Current, Keep), Some(()));
+        assert_eq!(authorize(|_| Liveness::Current, Replace), None);
+        assert_eq!(authorize(|_| Liveness::Current, DropOlder), Some(()));
+        assert_eq!(authorize(|_| Liveness::Current, DropNewer), Some(()));
+        assert_eq!(authorize(|_| Liveness::Unknown, Keep), None);
+        assert_eq!(authorize(|_| Liveness::Gone, Keep), None);
     }
 
     #[test]

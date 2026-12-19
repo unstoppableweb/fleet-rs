@@ -6,11 +6,122 @@
 //! remote secret never appear here; the one pairing link is redacted in
 //! `Debug`.
 
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 use serde::{Deserialize, Serialize};
 
-use crate::Timestamp;
+use crate::{Change, Timestamp};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessagingChannel {
+    Slack,
+    Telegram,
+    Discord,
+}
+
+impl MessagingChannel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Slack => "slack",
+            Self::Telegram => "telegram",
+            Self::Discord => "discord",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChannelSettings {
+    pub enabled: bool,
+    pub worktree: Option<crate::WorktreeId>,
+    pub model: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteMessaging {
+    pub master: bool,
+    #[serde(
+        default = "default_channels",
+        deserialize_with = "deserialize_channels"
+    )]
+    pub channels: BTreeMap<String, ChannelSettings>,
+}
+
+fn default_channels() -> BTreeMap<String, ChannelSettings> {
+    use MessagingChannel::{Discord, Slack, Telegram};
+    [Slack, Telegram, Discord]
+        .map(|channel| (channel.as_str().to_owned(), ChannelSettings::default()))
+        .into()
+}
+
+fn deserialize_channels<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<BTreeMap<String, ChannelSettings>, D::Error> {
+    let mut channels = default_channels();
+    channels.extend(BTreeMap::<String, ChannelSettings>::deserialize(input)?);
+    Ok(channels)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+pub enum MessagingChange {
+    Master {
+        enabled: bool,
+    },
+    Channel {
+        channel: MessagingChannel,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Change::is_keep")]
+        worktree: Change<crate::WorktreeId>,
+        #[serde(default, skip_serializing_if = "Change::is_keep")]
+        model: Change<String>,
+    },
+}
+
+impl Default for RemoteMessaging {
+    fn default() -> Self {
+        Self {
+            master: true,
+            channels: default_channels(),
+        }
+    }
+}
+
+impl RemoteMessaging {
+    pub fn active(&self, channel: MessagingChannel) -> bool {
+        self.master
+            && self
+                .channels
+                .get(channel.as_str())
+                .is_some_and(|target| target.enabled && target.worktree.is_some())
+    }
+
+    pub fn apply(&mut self, change: MessagingChange) {
+        match change {
+            MessagingChange::Master { enabled } => self.master = enabled,
+            MessagingChange::Channel {
+                channel,
+                enabled,
+                worktree,
+                model,
+            } => {
+                let target = self
+                    .channels
+                    .entry(channel.as_str().to_owned())
+                    .or_default();
+                if let Some(enabled) = enabled {
+                    target.enabled = enabled;
+                }
+                worktree.apply_to(&mut target.worktree);
+                model.apply_to(&mut target.model);
+            }
+        }
+    }
+}
 
 /// Remote Control as `get_remote_control` reports it, from memory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

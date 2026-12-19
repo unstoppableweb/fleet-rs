@@ -251,11 +251,37 @@ impl Mirror {
         else {
             return Ok(empty());
         };
+        #[expect(clippy::match_bool, reason = "Both scope outcomes are explicit.")]
+        let fail = || match lock(&self.state).view.as_ref().is_some_and(visible) {
+            true => Err(unavailable()),
+            false => Ok(empty()),
+        };
+        let session = async |until| {
+            let row = match timeout_at(until, client.get_session(id)).await {
+                Ok(Ok(row)) => row,
+                Ok(Err(error)) if error.is_not_found() => return Ok(None),
+                _ => return Err(()),
+            };
+            Ok(row.worktree_id.filter(|tree| {
+                row.id == id
+                    && !row.hidden
+                    && row.parent.is_none()
+                    && row
+                        .project_id
+                        .is_some_and(|project| request.scope.workspace.admits(&project))
+                    && request.scope.worktree.admits(tree)
+            }))
+        };
         let before = request
             .before
             .map(|order| fleet_protocol::transcript_before(order + 1));
         let mut limit = TRANSCRIPT_BATCH;
         let answer = loop {
+            match session(deadline).await {
+                Ok(Some(_)) => {}
+                Ok(None) => return Ok(empty()),
+                Err(()) => return fail(),
+            }
             let count = limit + u32::from(before.is_some());
             let read = client.transcript_before(id, before.clone(), count);
             let Ok(result) = timeout_at(deadline, read).await else {
@@ -285,30 +311,11 @@ impl Mirror {
             }
         };
         let check = || deadline.max(Instant::now() + Duration::from_secs(1));
-        #[expect(clippy::match_bool, reason = "Both scope outcomes are explicit.")]
-        let fail = || match lock(&self.state).view.as_ref().is_some_and(visible) {
-            true => Err(unavailable()),
-            false => Ok(empty()),
+        let tree = match session(check()).await {
+            Ok(Some(tree)) => tree,
+            Ok(None) => return Ok(empty()),
+            Err(()) => return fail(),
         };
-        let read = client.get_session(id);
-        let row = match timeout_at(check(), read).await {
-            Ok(Ok(row)) => row,
-            Ok(Err(error)) if error.is_not_found() => return Ok(empty()),
-            _ => return fail(),
-        };
-        let Some(tree) = row.worktree_id else {
-            return Ok(empty());
-        };
-        if row.id != id
-            || row.hidden
-            || row.parent.is_some()
-            || !row
-                .project_id
-                .is_some_and(|project| request.scope.workspace.admits(&project))
-            || !request.scope.worktree.admits(&tree)
-        {
-            return Ok(empty());
-        }
         let base = client.get_worktree_base(tree);
         match timeout_at(check(), base).await {
             Ok(Ok(base)) if base.worktree == tree => {}
