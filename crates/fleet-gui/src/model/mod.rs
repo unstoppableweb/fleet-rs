@@ -718,6 +718,8 @@ impl Model {
         self.nav.filter = mem::take(&mut old.nav.filter);
         self.nav.closed = closed;
         self.nav.epoch = old.nav.epoch;
+        // A session kept selected with no row stays kept (same selection).
+        self.nav.hold = old.nav.hold.filter(|&h| selection == Some(h));
         self.expansion = expansion;
         self.selection = selection;
         self.selected_ix = old.selected_ix;
@@ -2078,11 +2080,23 @@ impl Model {
 
     /// Re-flattens if anything structural changed. Returns whether it did.
     pub fn flush(&mut self) -> bool {
-        if !self.rows_dirty {
+        if !self.rows_dirty && !self.hold_lost() {
             return false;
         }
         self.flatten();
         true
+    }
+
+    /// Whether the session kept selected with no row (see `flatten`) was
+    /// closed or removed: a change that may move no row still has to move
+    /// the selection. O(1).
+    fn hold_lost(&self) -> bool {
+        match self.nav.hold {
+            Some(NodeKey::Session(id)) if self.selection == self.nav.hold => {
+                self.sessions.get(&id).is_none_or(|s| s.hidden)
+            }
+            _ => false,
+        }
     }
 
     fn bump_structure(&mut self) {
@@ -2193,6 +2207,10 @@ impl Model {
         let held = self.nav.hold == self.selection
             && matches!(self.selection, Some(NodeKey::Session(id))
                 if self.sessions.get(&id).is_some_and(|s| !s.hidden));
+        // The kept selection ends once its row shows again or it is gone.
+        if found.is_some() || !held {
+            self.nav.hold = None;
+        }
         if self.selection.is_some() && found.is_none() && !filtering && !held {
             // The selected node vanished or got hidden: stay near where it was.
             match previous_ix.map(|ix| ix.min(self.rows.len().saturating_sub(1))) {
