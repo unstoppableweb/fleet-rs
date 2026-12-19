@@ -210,6 +210,7 @@ pub struct HarnessCatalog {
     /// The daemon honours per-session speed selection.
     can_set_speed: bool,
     can_handoff: bool,
+    pub(crate) select_daemon: Option<crate::bridge::DaemonId>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -293,7 +294,21 @@ impl HarnessCatalog {
             can_switch_modes: false,
             can_set_speed: false,
             can_handoff: false,
+            select_daemon: None,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_routed_select(
+        mut self,
+        daemon: crate::bridge::DaemonId,
+        manifest: &fleet_protocol::Manifest,
+    ) -> Self {
+        use fleet_protocol::handshake::feature;
+        let supported = manifest.has_feature(feature::SESSION_SELECT)
+            && manifest.has_feature(feature::SESSION_ROUTED_SELECT);
+        self.select_daemon = supported.then_some(daemon);
+        self
     }
 
     /// Says whether the daemon can change a session's permission mode.

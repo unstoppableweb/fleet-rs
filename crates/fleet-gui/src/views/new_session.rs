@@ -65,7 +65,7 @@ pub(super) struct NewSessionMenu {
     /// Which catalog (and whether the scripted harness is offered) the
     /// dropdowns were last told about: an unrelated state change leaves
     /// them alone.
-    synced: Option<(u64, bool)>,
+    synced: Option<(u64, bool, bool)>,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -112,7 +112,7 @@ impl NewSessionMenu {
             cx.observe(&state, |this, state, cx| {
                 let seen = {
                     let s = state.read(cx);
-                    (s.harnesses_rev, s.dev_harnesses)
+                    (s.harnesses_rev, s.dev_harnesses, s.can_offer_select())
                 };
                 if this.synced != Some(seen) {
                     this.sync(cx);
@@ -186,7 +186,8 @@ impl NewSessionMenu {
         let mut route_changed = false;
         let view = {
             let s = self.state.read(cx);
-            self.synced = Some((s.harnesses_rev, s.dev_harnesses));
+            let can_select = s.can_offer_select();
+            self.synced = Some((s.harnesses_rev, s.dev_harnesses, can_select));
             // The remembered harness may not exist on this daemon (or only
             // as the scripted one): start from one that does.
             if let Some(first) = fallback_harness(&self.harness, &s.harnesses, s.dev_harnesses) {
@@ -197,7 +198,9 @@ impl NewSessionMenu {
             }
             let endpoint = s.harnesses.default_endpoint(&self.harness);
             let entry = s.harnesses.entry_for_session(&self.harness, endpoint);
-            let options = entry.map_or(&[][..], |entry| entry.select_options.as_slice());
+            let options = entry
+                .filter(|_| can_select)
+                .map_or(&[][..], |entry| entry.select_options.as_slice());
             for option in options {
                 for value in &option.values {
                     let label = if options.len() == 1 {

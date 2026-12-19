@@ -686,6 +686,11 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub(crate) fn can_offer_select(&self) -> bool {
+        matches!(&self.conn, ConnState::Connected(daemon)
+            if self.harnesses.select_daemon == Some((daemon.pid, daemon.started_at)))
+    }
+
     /// Whether the connected daemon can fork sessions
     /// (`feature::SESSION_FORK`).
     #[must_use]

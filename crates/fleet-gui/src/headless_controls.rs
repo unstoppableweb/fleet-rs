@@ -11,7 +11,7 @@ use fleet_core::model::{
     SessionState,
 };
 use fleet_core::{ProjectId, SessionId, Slug, Timestamp};
-use fleet_protocol::EventBody;
+use fleet_protocol::{EventBody, Manifest};
 use gpui::{px, size};
 
 use crate::bridge::{Action, ConnState, DaemonSummary, Update};
@@ -805,7 +805,8 @@ fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<
     let cold = fleet_core::EndpointId::new();
     let quick = serde_json::json!({"id": "quick", "name": "Swift"});
     let deep = serde_json::json!({"id": "deep", "name": "Thorough"});
-    let catalog = |route, values: [&serde_json::Value; 2]| -> Result<Update> {
+    let daemon = crate::bridge::demo_daemon_summary();
+    let catalog = |route, values: [&serde_json::Value; 2], manifest: &Manifest| -> Result<Update> {
         let list = serde_json::from_value(serde_json::json!([{
             "kind": "acp", "capabilities": {}, "agents": [{
                 "id": "ri", "display_name": "Ri",
@@ -818,9 +819,22 @@ fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<
                             "default_value": "quick", "values": values}]}]}
             }]
         }]))?;
-        let catalog = crate::model::HarnessCatalog::from_list(list, true);
+        let catalog = crate::model::HarnessCatalog::from_list(list, true)
+            .with_routed_select((daemon.pid, daemon.started_at), manifest);
         Ok(Update::Harnesses(Box::new(catalog)))
     };
+    let legacy = Manifest {
+        features: vec!["session.select".into()],
+        ..Manifest::default()
+    };
+    app.push(&mut vec![catalog(endpoint, [&quick, &deep], &legacy)?]);
+    app.settle();
+    app.open_overlay(OverlayRequest::NewSession(worktree));
+    app.click_at(1200., 176.);
+    app.press("escape")?;
+    assert!(!app.has_overlay(), "unfiltered select choices visible");
+    let current = Manifest::current();
+    let catalog = |route, values| catalog(route, values, &current);
     app.push(&mut vec![catalog(endpoint, [&quick, &deep])?]);
     app.settle();
     app.open_overlay(OverlayRequest::NewSession(worktree));

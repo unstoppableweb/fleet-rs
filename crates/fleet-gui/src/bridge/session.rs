@@ -588,6 +588,7 @@ pub(super) async fn update_plugins(
 pub(super) async fn harnesses(client: Client) -> Option<Update> {
     match client.list_harnesses().await {
         Ok(list) => {
+            let daemon = client.daemon();
             let can_update = client.manifest().serves_method("update_session_settings");
             let can_set_mode = client
                 .manifest()
@@ -600,6 +601,7 @@ pub(super) async fn harnesses(client: Client) -> Option<Update> {
                 .has_feature(fleet_protocol::handshake::feature::SESSION_HANDOFF);
             Some(Update::Harnesses(Box::new(
                 HarnessCatalog::from_list(list, can_update)
+                    .with_routed_select((daemon.pid, daemon.started_at), client.manifest())
                     .with_mode_switching(can_set_mode)
                     .with_speed_selection(can_set_speed)
                     .with_handoff(can_handoff),
