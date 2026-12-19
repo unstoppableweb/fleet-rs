@@ -2080,21 +2080,26 @@ impl Model {
 
     /// Re-flattens if anything structural changed. Returns whether it did.
     pub fn flush(&mut self) -> bool {
-        if !self.rows_dirty && !self.hold_lost() {
+        if !self.rows_dirty && !self.selection_lost() {
             return false;
         }
         self.flatten();
         true
     }
 
-    /// Whether the session kept selected with no row (see `flatten`) was
-    /// closed or removed: a change that may move no row still has to move
-    /// the selection. O(1).
-    fn hold_lost(&self) -> bool {
-        match self.nav.hold {
-            Some(NodeKey::Session(id)) if self.selection == self.nav.hold => {
-                self.sessions.get(&id).is_none_or(|s| s.hidden)
-            }
+    /// Whether the selection has no row (a filter or a closed tree hides
+    /// it) and its node was closed or removed: a change that moves no row
+    /// still has to move the selection. O(1).
+    fn selection_lost(&self) -> bool {
+        self.selected_ix.is_none() && self.selection_closed()
+    }
+
+    /// Whether the selected node is gone, or is a closed session. O(1).
+    fn selection_closed(&self) -> bool {
+        match self.selection {
+            Some(NodeKey::Session(id)) => self.sessions.get(&id).is_none_or(|s| s.hidden),
+            Some(NodeKey::Worktree(w)) => !self.worktrees.contains_key(&w),
+            Some(NodeKey::Project(p)) => !self.projects.contains_key(&p),
             _ => false,
         }
     }
@@ -2211,7 +2216,12 @@ impl Model {
         if found.is_some() || !held {
             self.nav.hold = None;
         }
-        if self.selection.is_some() && found.is_none() && !filtering && !held {
+        // A filter keeps a hidden selection, but not a closed or removed one.
+        if self.selection.is_some()
+            && found.is_none()
+            && (!filtering || self.selection_closed())
+            && !held
+        {
             // The selected node vanished or got hidden: stay near where it was.
             match previous_ix.map(|ix| ix.min(self.rows.len().saturating_sub(1))) {
                 Some(ix) if !self.rows.is_empty() => {
