@@ -32,8 +32,8 @@ use compact_str::CompactString;
 use fleet_core::model::{Delegation, DelegationStatus, DelegationWait, HarnessRef, PermissionMode};
 use fleet_core::{EndpointId, ProjectId, ReservationId, SessionId, Timestamp, TurnId, WorktreeId};
 use fleet_harness::LaunchCancellation;
-use fleet_store::broker_delivery::GenerationId;
 use fleet_store::broker_delivery::cutover::InputCommit;
+use fleet_store::broker_delivery::{EndEvidence, GenerationId, InputOwner};
 use fleet_store::slot_reservation::{ReservationIssuer, SlotReservation, SlotReservationProof};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -344,6 +344,7 @@ pub(crate) struct Run {
     pub(super) retry_wait: Option<RetryWait>,
     pub(super) submitting: Option<TurnStamp>,
     pub(super) wait_completion: Option<(TurnStamp, super::settle::Outcome)>,
+    pub(super) installing: Option<crate::sessions::OwnedEnd>,
     pub(super) owned_wait: Option<crate::sessions::OwnedEnd>,
     pub(super) failed_reports: HashSet<(SessionId, u32)>,
     pub(super) unresolved_delivery: BTreeSet<(SessionId, u32)>,
@@ -420,7 +421,14 @@ pub(super) enum ExpiryPhase {
     Armed,
     Checking,
     CheckingAgain,
+    Applying,
     Deferred,
+}
+
+pub(super) enum WaitView {
+    Installing(InputOwner),
+    Open(InputOwner),
+    Applying,
 }
 
 impl BackgroundWait {
@@ -460,6 +468,7 @@ impl Run {
             retry_wait: None,
             submitting: None,
             wait_completion: None,
+            installing: None,
             owned_wait: None,
             failed_reports: HashSet::new(),
             unresolved_delivery: BTreeSet::new(),
@@ -482,6 +491,56 @@ impl Run {
         let retry = self.retry_wait.as_ref()?;
         retry.cancel.cancel();
         Some(retry.id)
+    }
+
+    pub(super) fn matches_install(&self, end: crate::sessions::OwnedEnd) -> bool {
+        self.matches_owner(end.key)
+            && end.key.life == Some(end.turn.life)
+            && self.observed_turn() == Some(self.stamp(end.turn.turn))
+    }
+
+    pub(super) fn timed_wait(&self) -> Option<WaitView> {
+        if let Some(end) = self.installing
+            && self.matches_install(end)
+        {
+            return Some(WaitView::Installing(end.key));
+        }
+        let end = self.owned_wait?;
+        let wait = self.background_wait.as_ref()?;
+        let mut proof = wait.proof?;
+        if wait.phase == ExpiryPhase::Armed
+            && end.key.life == Some(end.key.revision)
+            && u64::try_from(end.key.revision).ok() == Some(self.reopen_revision)
+        {
+            proof.key.life = end.key.life;
+        }
+        if wait.epoch != self.background_epoch
+            || proof != end
+            || !matches!(end.evidence, EndEvidence::Waiting(_))
+            || end.key.reservation.is_none()
+            || end.key.parent != Some(self.rec.parent)
+            || end.key.generation != Some(self.rec.generation)
+        {
+            return None;
+        }
+        if wait.phase == ExpiryPhase::Applying {
+            return Some(WaitView::Applying);
+        }
+        let (stamp, _) = self.wait_completion.as_ref()?;
+        (stamp.generation == self.rec.generation
+            && stamp.reservation == end.key.reservation
+            && stamp.turn == end.turn.turn
+            && self.observed_turn() == Some(*stamp))
+        .then_some(WaitView::Open(end.key))
+    }
+
+    pub(super) fn another_turn_waits(&self, turn: fleet_store::broker_delivery::TurnStamp) -> bool {
+        match self.timed_wait() {
+            Some(WaitView::Installing(_)) => self.installing,
+            Some(WaitView::Open(_)) => self.owned_wait,
+            _ => None,
+        }
+        .is_some_and(|end| end.turn != turn)
     }
 
     pub(super) fn installed_timed_wait(&self) -> Option<(crate::sessions::OwnedEnd, u64)> {
@@ -556,6 +615,7 @@ impl Run {
                 .unwrap_or_else(|| self.stamp(turn)),
         );
         self.wait_completion = None;
+        self.installing = None;
         self.pending_retry = None;
         self.retry_wait = None;
         self.background_wait = None;
@@ -563,6 +623,7 @@ impl Run {
 
     pub(super) fn reset_turns(&mut self, keep_wait: bool) {
         self.turn_life = Uuid::now_v7();
+        self.installing = None;
         self.delivery_teardown = None;
         self.turn = None;
         self.submitting = None;
@@ -616,7 +677,7 @@ pub(crate) struct NoticeEntry {
     pub(crate) generation: u32,
     pub(crate) status: DelegationStatus,
     pub(crate) title: CompactString,
-    pub(crate) reason: Option<CompactString>,
+    pub(crate) reason: Option<(CompactString, bool)>,
     pub(crate) timing: ReportTiming,
     pub(crate) busy_steer_at: Option<Instant>,
     /// Whether it may be a notice turn of its own (see [`Hold`]).

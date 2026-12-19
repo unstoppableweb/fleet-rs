@@ -505,6 +505,10 @@ pub trait SessionHooks: Send + Sync + 'static {
         let _ = (session, text);
     }
 
+    fn holds_followup(&self, _session: SessionId, _life: Option<(i64, i64)>) -> bool {
+        false
+    }
+
     /// Periodic Park: `None` for no exact wait, `Some(false)` to allow, `Some(true)` to refuse.
     fn protect_idle_wait(&self, _session: SessionId, _writer_life: (i64, i64)) -> Option<bool> {
         None

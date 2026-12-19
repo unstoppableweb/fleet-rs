@@ -192,10 +192,15 @@ The deadline for the background wait is one hour. Stop can end the wait sooner.
 An owned follow-up cancels the timer. A native turn can delay expiry.
 The periodic idle scan protects up to eight timed waits across the
 daemon. Capacity eviction and explicit Park can still close the session. A person send
-without steering returns `Conflict` while a protected delegate runs a native turn. A confirmed
-timeout fails the run with `background_wait_timeout`. After the one-hour deadline, a confirmed
+without steering returns `Conflict` while a protected delegate runs a native turn. Only the wait fails with `background_wait_timeout`.
+A parked session stays parked. Resume adds no second result.
+After settlement the live session accepts input and follow-ups. After the one-hour deadline, a confirmed
 timeout replaces an uncommitted saved success. It does not replace a committed result,
 an owned follow-up that won, or a Stop that won. If a request says
+`Retry this delegate after settlement.`, do not start a new delegate.
+While the broker applies expiry, it refuses follow-ups with `Retry this delegate later.`
+Retry the same delegate when the wait settles.
+If a legacy close returns
 `the wait expired; start a new delegate`, do not resume or send to that delegate.
 If the expiry check is unavailable, retry the request.
 Only Claude reports this work. Codex app-server and ACP

@@ -559,10 +559,15 @@ running and delays the finished notice until a follow-up turn ends with no work 
 The deadline for the wait is one hour. Stop can end the wait sooner. An owned follow-up
 cancels the timer. A native turn can delay expiry. The periodic idle scan protects up to
 eight timed waits across the daemon.
-Capacity eviction and explicit Park can still close the session. A confirmed timeout
-fails the run with `background_wait_timeout`. After the one-hour deadline, a confirmed
+Capacity eviction and explicit Park can still close the session. Only the wait fails with `background_wait_timeout`.
+If the same tasks stay listed for five minutes from expiry, Fleet stops the session
+and its tasks. New work or a change to the task list cancels the stop.
+After settlement the live session accepts input and follow-ups. After the one-hour deadline, a confirmed
 timeout replaces an uncommitted saved success. It does not replace a committed result,
 an owned follow-up that won, or a Stop that won. If a request says
+`Retry this delegate after settlement.` or `Retry this delegate later.`, retry
+the same delegate when the wait settles.
+If a legacy close returns
 `the wait expired; start a new delegate`, do not resume or send to that delegate.
 If the expiry check is unavailable, retry the request.
 Codex and ACP keep their existing turn-end settlement behavior.

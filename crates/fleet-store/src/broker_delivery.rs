@@ -33,6 +33,28 @@ pub use ownership::legacy_recovery::{
 };
 pub use ownership::start_owner;
 
+#[derive(Debug)]
+pub enum WaitExpiryState {
+    Clear,
+    Marked,
+    Legacy,
+}
+
+pub fn wait_expiry_state(conn: &Connection, child: SessionId) -> Result<WaitExpiryState> {
+    let snapshot = conn.unchecked_transaction()?;
+    if !wait_expired(&snapshot, child)? {
+        return Ok(WaitExpiryState::Clear);
+    }
+    if let Some(owner) = owner_snapshot(&snapshot, child)?
+        && owner.phase == OwnerPhase::WaitExpiring
+        && ownership::end::wait_expiry(&snapshot, child, owner)?
+            .is_some_and(|mark| mark.released_only)
+    {
+        return Ok(WaitExpiryState::Marked);
+    }
+    Ok(WaitExpiryState::Legacy)
+}
+
 pub fn wait_expired(conn: &Connection, child: SessionId) -> Result<bool> {
     Ok(conn.prepare_cached(
         "SELECT EXISTS (

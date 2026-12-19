@@ -166,11 +166,20 @@ impl Inner {
                 return Err(continuation_error(error));
             }
             if let Some(run) = inner.state.lock().runs.get_mut(&session) {
+                let open = matches!(run.timed_wait(), Some(super::state::WaitView::Open(_)));
                 run.reopen_revision = mirrored_revision;
                 if let Some(end) = run.owned_wait.as_mut()
                     && end.key == expected.key
                 {
                     end.key = begun.key;
+                    if open
+                        && expected.phase == OwnerPhase::Waiting
+                        && Some(end.turn) == expected.turn
+                        && expected.wait.map(EndEvidence::Waiting) == Some(end.evidence)
+                        && let Some(wait) = &mut run.background_wait
+                    {
+                        wait.proof = Some(*end);
+                    }
                 }
             }
             Ok(WriterReopen {

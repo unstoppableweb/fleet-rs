@@ -67,11 +67,17 @@ impl Inner {
         &self,
         child: SessionId,
     ) -> Result<(MutexGuard<'_, State>, Option<Delegation>), ToolError> {
+        use super::state::WaitView;
+
         let mut snapshot = None;
         for _ in 0..4 {
             let epoch = {
                 let st = self.state.lock();
-                if self.delivery.get().is_none() || st.runs.contains_key(&child) {
+                let run = st.runs.get(&child);
+                if matches!(run.and_then(Run::timed_wait), Some(WaitView::Applying)) {
+                    return Err(ToolError::conflict("Retry this delegate later.").retryable());
+                }
+                if self.delivery.get().is_none() || run.is_some() {
                     return Ok((st, None));
                 }
                 if let Some((epoch, record)) = snapshot.take()

@@ -28,8 +28,8 @@
 //! parent hear about it. Notices therefore travel one level up at a time.
 //! A completed turn with live harness background work also keeps its generation
 //! running/idle until a follow-up ends without work. Clearing the task set alone
-//! does not settle it. A one-hour wait bounds a missing follow-up: expiry stops
-//! the session and fails the run with `background_wait_timeout`.
+//! does not settle it. After one hour the wait fails with `background_wait_timeout`.
+//! The session continues.
 //!
 //! # Where state lives
 //!
@@ -696,8 +696,12 @@ impl SessionHooks for Hooks {
             }
             let check = inner.state.lock().runs.get_mut(&session).and_then(|run| {
                 let proof = run.owned_wait?;
+                let open = matches!(run.timed_wait(), Some(state::WaitView::Open(_)));
                 let wait = run.background_wait.as_mut()?;
                 let same_life = life == Some((proof.key.incarnation, proof.key.life?));
+                if same_life && open {
+                    wait.proof = Some(proof);
+                }
                 if !same_life || wait.proof != Some(proof) || wait.epoch != run.background_epoch {
                     return None;
                 }
@@ -840,6 +844,23 @@ impl SessionHooks for Hooks {
         self.0
             .upgrade()
             .is_some_and(|inner| inner.state.lock().runs.contains_key(&session))
+    }
+
+    fn holds_followup(&self, session: SessionId, life: Option<(i64, i64)>) -> bool {
+        use state::WaitView::{Installing, Open};
+
+        self.0.upgrade().is_some_and(|inner| {
+            let state = inner.state.lock();
+            let run = state.runs.get(&session);
+            if inner.delivery.get().is_none() {
+                return run.is_some_and(|run| !run.settling);
+            }
+            matches!(
+                run.and_then(state::Run::timed_wait),
+                Some(Installing(key) | Open(key))
+                    if life.is_some() && life == key.life.map(|id| (key.incarnation, id))
+            )
+        })
     }
 
     fn protect_idle_wait(&self, session: SessionId, life: (i64, i64)) -> Option<bool> {
