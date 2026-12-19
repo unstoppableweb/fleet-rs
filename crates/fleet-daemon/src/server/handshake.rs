@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use fleet_protocol::{
     Auth, Challenge, ClientMessage, Codec, CodecError, GoodbyeReason, Hello, Manifest, Nonce,
-    ProtocolRange, ServerCodec, ServerMessage, Welcome,
+    ProtocolRange, RemoteSecret, ServerCodec, ServerMessage, Welcome, server_token_proof,
 };
 use futures::StreamExt as _;
 #[cfg(windows)]
@@ -26,7 +26,7 @@ use tokio_util::codec::FramedRead;
 use super::peer::PeerClass;
 use super::writer::write_message;
 use super::{Shared, StreamReadHalf, StreamWriteHalf};
-use crate::credentials::{ProofCheck, Served};
+use crate::credentials::{Credentials, ProofCheck, Served};
 use crate::ctx::{Caller, Evidence, ProcessIdentity, RemoteCaller, SessionCaller};
 
 /// How long a rejection `Goodbye` may take to write.
@@ -262,10 +262,15 @@ async fn exchange(
     let codec = hello.codec;
 
     let nonce = Nonce::random();
-    let challenge = ServerMessage::Challenge(Challenge {
+    let challenge = ServerMessage::Challenge(build_challenge(
+        &hello,
         nonce,
-        server_protocol: ProtocolRange::CURRENT,
-    });
+        shared.kernel.info().pid,
+        shared.instance_id,
+        &shared.token,
+        &shared.kernel.deps.credentials,
+        &shared.kernel.deps.remote_secret,
+    ));
     send_msg(writer, codec, &challenge, deadline).await?;
 
     let ClientMessage::Auth(Auth {
@@ -422,6 +427,46 @@ pub(super) fn caller_of(
             }),
             Some(ProofCheck::Unknown) => UNVERIFIED_CONFLICT,
         },
+    }
+}
+
+/// Builds the `Challenge` frame, binding server proofs when `Hello.client_nonce` is present.
+fn build_challenge(
+    hello: &Hello,
+    nonce: Nonce,
+    daemon_pid: u32,
+    instance_id: Nonce,
+    token: &[u8],
+    credentials: &Credentials,
+    remote_secret: &RemoteSecret,
+) -> Challenge {
+    let Some(client_nonce) = hello.client_nonce else {
+        return Challenge {
+            nonce,
+            server_protocol: ProtocolRange::CURRENT,
+            daemon_pid: None,
+            instance_id: None,
+            server_proof: None,
+            session_server_proof: None,
+            remote_server_proof: None,
+        };
+    };
+    Challenge {
+        nonce,
+        server_protocol: ProtocolRange::CURRENT,
+        daemon_pid: Some(daemon_pid),
+        instance_id: Some(instance_id),
+        server_proof: Some(server_token_proof(
+            token,
+            &client_nonce,
+            &nonce,
+            daemon_pid,
+            &instance_id,
+        )),
+        session_server_proof: hello
+            .session
+            .and_then(|s| credentials.prove_session(s, &client_nonce, &nonce, daemon_pid)),
+        remote_server_proof: Some(remote_secret.server_proof(&client_nonce, &nonce, daemon_pid)),
     }
 }
 
@@ -643,5 +688,80 @@ mod tests {
                 evidence: Evidence::Credential,
             })
         );
+    }
+
+    #[test]
+    fn build_challenge_populates_server_proofs_when_client_nonce_present() {
+        use super::build_challenge;
+        use crate::credentials::Credentials;
+        use fleet_core::session_credential::SessionCredential;
+        use fleet_protocol::{
+            ClientInfo, ClientKind, Codec, Hello, Nonce, ProtocolRange, RemoteSecret,
+            verify_server_session_proof, verify_server_token_proof,
+        };
+
+        let (tok, remote) = (b"daemon-test-token", RemoteSecret::generate());
+        let inherited = SessionCredential::new(
+            s(9),
+            [0x66; fleet_core::session_credential::SESSION_SECRET_LEN],
+        );
+        let creds = Credentials::with_inherited(
+            Some(inherited.clone()),
+            &[std::path::PathBuf::from("other-home")],
+            std::path::Path::new("this-home"),
+        );
+        let (issued, _guard) = creds.issue(s(1));
+        let (cn, sn, inst, pid) = (Nonce([0x12; 32]), Nonce([0x34; 32]), Nonce([0x56; 32]), 777);
+        let base = Hello {
+            protocol: ProtocolRange::CURRENT,
+            codec: Codec::MessagePack,
+            client: ClientInfo {
+                kind: ClientKind::Cli,
+                name: "test".into(),
+                version: "0".into(),
+            },
+            features: Vec::new(),
+            client_nonce: None,
+            session: None,
+        };
+        let without = build_challenge(&base, sn, pid, inst, tok, &creds, &remote);
+        assert_eq!((without.daemon_pid, without.server_proof), (None, None));
+
+        let ch = |session| {
+            let h = Hello {
+                client_nonce: Some(cn),
+                session,
+                ..base.clone()
+            };
+            build_challenge(&h, sn, pid, inst, tok, &creds, &remote)
+        };
+        let c1 = ch(Some(s(1)));
+        assert_eq!((c1.daemon_pid, c1.instance_id), (Some(pid), Some(inst)));
+        assert!(verify_server_token_proof(
+            tok,
+            &cn,
+            &sn,
+            pid,
+            &inst,
+            &c1.server_proof.unwrap()
+        ));
+        assert!(verify_server_session_proof(
+            issued.secret(),
+            &cn,
+            &sn,
+            pid,
+            &c1.session_server_proof.unwrap()
+        ));
+        assert!(remote.verify_server_proof(&cn, &sn, pid, &c1.remote_server_proof.unwrap()));
+
+        let c9 = ch(Some(s(9)));
+        assert!(verify_server_session_proof(
+            inherited.secret(),
+            &cn,
+            &sn,
+            pid,
+            &c9.session_server_proof.unwrap()
+        ));
+        assert_eq!(ch(Some(s(2))).session_server_proof, None);
     }
 }

@@ -44,8 +44,11 @@ pub(crate) struct Script {
     pub(crate) build: Option<compact_str::CompactString>,
     pub(crate) token: Vec<u8>,
     pub(crate) session: Option<(SessionId, [u8; fleet_protocol::auth::AUTH_LEN])>,
+    pub(crate) reject_auth: bool,
     #[cfg(windows)]
     pub(crate) daemon_pid: Option<u32>,
+    #[cfg(windows)]
+    pub(crate) challenge_pid: Option<u32>,
 }
 
 impl Default for Script {
@@ -56,8 +59,11 @@ impl Default for Script {
             build: None,
             token: TOKEN.to_vec(),
             session: None,
+            reject_auth: false,
             #[cfg(windows)]
             daemon_pid: None,
+            #[cfg(windows)]
+            challenge_pid: None,
         }
     }
 }
@@ -79,21 +85,50 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Fake<T> {
         };
         io.codec_mut().set_codec(hello.codec);
         let nonce = fleet_protocol::Nonce::random();
+        #[cfg(windows)]
+        let challenge_pid = script.challenge_pid.or(script.daemon_pid).unwrap_or(4242);
+        #[cfg(not(windows))]
+        let challenge_pid = 4242_u32;
+        let instance_id = fleet_protocol::Nonce::random();
+        let (daemon_pid, inst, server_proof, session_server_proof) =
+            if let Some(cn) = hello.client_nonce {
+                let sp = fleet_protocol::server_token_proof(
+                    &script.token,
+                    &cn,
+                    &nonce,
+                    challenge_pid,
+                    &instance_id,
+                );
+                let ssp = script.session.as_ref().and_then(|(sid, secret)| {
+                    (hello.session == Some(*sid)).then(|| {
+                        fleet_protocol::server_session_proof(secret, &cn, &nonce, challenge_pid)
+                    })
+                });
+                (Some(challenge_pid), Some(instance_id), Some(sp), ssp)
+            } else {
+                (None, None, None, None)
+            };
         io.send(ServerMessage::Challenge(fleet_protocol::Challenge {
             nonce,
             server_protocol: ProtocolRange::CURRENT,
+            daemon_pid,
+            instance_id: inst,
+            server_proof,
+            session_server_proof,
+            remote_server_proof: None,
         }))
         .await
         .unwrap();
         let Some(Ok(Ok(ClientMessage::Auth(auth)))) = io.next().await else {
-            panic!("expected Auth");
+            return Err(());
         };
-        let person_verified = auth.proof.verify(&script.token, &nonce);
-        let session_verified = script.session.as_ref().is_some_and(|(session, secret)| {
-            auth.session.as_ref().is_some_and(|proof| {
-                proof.session == *session && proof.proof.verify(secret, &nonce)
-            })
-        });
+        let person_verified = !script.reject_auth && auth.proof.verify(&script.token, &nonce);
+        let session_verified = !script.reject_auth
+            && script.session.as_ref().is_some_and(|(session, secret)| {
+                auth.session.as_ref().is_some_and(|proof| {
+                    proof.session == *session && proof.proof.verify(secret, &nonce)
+                })
+            });
         if !person_verified && !session_verified {
             io.send(ServerMessage::Goodbye {
                 reason: GoodbyeReason::Unauthorized,

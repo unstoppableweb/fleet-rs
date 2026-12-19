@@ -668,6 +668,8 @@ mod tests {
                 version: "test".into(),
             },
             features: vec![fleet_protocol::handshake::feature::SESSION_ACCOUNTS.into()],
+            client_nonce: None,
+            session: None,
         };
         assert!(
             !account_labels_allowed(&hello, true),

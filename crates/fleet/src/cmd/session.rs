@@ -2406,9 +2406,18 @@ mod tests {
                 panic!("expected Hello");
             };
             io.codec_mut().set_codec(hello.codec);
+            let nonce = fleet_protocol::Nonce::random();
+            let instance_id = fleet_protocol::Nonce::random();
             io.send(ServerMessage::Challenge(fleet_protocol::Challenge {
-                nonce: fleet_protocol::Nonce::random(),
+                nonce,
                 server_protocol: ProtocolRange::CURRENT,
+                daemon_pid: Some(4242),
+                instance_id: Some(instance_id),
+                server_proof: hello.client_nonce.map(|cn| {
+                    fleet_protocol::server_token_proof(b"token", &cn, &nonce, 4242, &instance_id)
+                }),
+                session_server_proof: None,
+                remote_server_proof: None,
             }))
             .await
             .unwrap();

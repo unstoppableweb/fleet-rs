@@ -3086,10 +3086,15 @@ that harness is gone or at its usage limit and costs no model call.
     a shared console, `ERROR_ACCESS_DENIED` ancestors (no snapshot fallback),
     reversed-clock or cyclic walks (`Incomplete`), non-job processes claiming
     the daemon as parent, and indeterminate or agent-started daemon sessions
-    fail closed to `Uncertain`; Windows clients verify the server's
-    `TokenUser` SID, discovery PID, and `Welcome.daemon.pid`, matching Unix
-    same-UID parity while wire-protocol mutual proof in `Welcome` remains a
-    tracked follow-up),
+    fail closed to `Uncertain`; clients send a random `Hello.client_nonce` and
+    verify the daemon's domain-separated `Challenge` server proofs
+    (`server_proof`, `session_server_proof`, `remote_server_proof`) before
+    sending `Auth`. On Windows, `Challenge` proofs are required from initial
+    Windows `fleetd` enablement alongside server `TokenUser` SID, discovery
+    PID, `Challenge.daemon_pid`, and `Welcome.daemon.pid` (stop any earlier
+    pre-proof Windows build with its matching client before starting a new
+    binary). On Unix, proofs are verified whenever present while pre-upgrade
+    daemons omit the new fields),
     `server::peer::classify` decides:
     - **InProcess:** the daemon itself. Tests are the person; the external
       HTTP MCP bridge is `Unverified`.
@@ -3629,7 +3634,10 @@ that harness is gone or at its usage limit and costs no model call.
   none at all (a daemon from before the field), means the daemon is not the
   build the client shipped with. The CLI prints a one-line warning on stderr
   from `fleet status` / `fleet daemon status` and offers `fleet daemon restart`;
-  the GUI shows a persistent notice with **Restart daemon**. A restart is the
+  the GUI shows a persistent notice with **Restart daemon** (on Unix this
+  supports pre-proof upgrades; on Windows it applies from initial proof-enabled
+  `fleetd` builds onward, while any earlier pre-proof build is stopped with its
+  matching client before replacement). A restart is the
   graceful shutdown: every session that can resume is parked (it resumes on
   its next message; a turn in flight is interrupted first and noted), the
   rest are stopped with a reason (`SessionService::shutdown_all`, §3 "Session

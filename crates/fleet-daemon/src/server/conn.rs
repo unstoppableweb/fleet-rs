@@ -2020,6 +2020,8 @@ mod windows_conn_tests {
                 version: "".into(),
             },
             features: vec![],
+            client_nonce: None,
+            session: None,
         };
         enc(&mut frame, cod, &ClientMessage::Hello(h.clone()), 8192).unwrap();
         h.client.name.push_str(&"a".repeat(4096 - frame.len()));
@@ -2151,6 +2153,8 @@ mod windows_conn_tests {
             codec: cod,
             client,
             features: Vec::new(),
+            client_nonce: None,
+            session: None,
         };
         cli.send(ClientMessage::Hello(hello)).await.unwrap();
         let st = lis.accept().await.unwrap();
@@ -2230,6 +2234,11 @@ mod windows_conn_tests {
             let challenge = ServerMessage::Challenge(Challenge {
                 nonce: Nonce::random(),
                 server_protocol: ProtocolRange::CURRENT,
+                daemon_pid: None,
+                instance_id: None,
+                server_proof: None,
+                session_server_proof: None,
+                remote_server_proof: None,
             });
             write_message(
                 &mut write_half,
@@ -2259,6 +2268,8 @@ mod windows_conn_tests {
                     version: "0.0.0".into(),
                 },
                 features: Vec::new(),
+                client_nonce: None,
+                session: None,
             }))
             .await
             .unwrap();
