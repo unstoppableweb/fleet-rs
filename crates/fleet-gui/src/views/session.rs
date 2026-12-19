@@ -3024,9 +3024,7 @@ impl Render for SessionView {
 #[cfg(test)]
 mod tests {
     use fleet_core::TurnId;
-    use fleet_core::model::{HarnessKind, HarnessRef, PermissionMode};
     use fleet_core::question::{QuestionDelivery, QuestionInput};
-    use fleet_protocol::{HarnessAgentInfo, HarnessInfo};
     use gpui::{InputEvent as _, Modifiers, TestAppContext};
 
     use crate::model::{HarnessCatalog, SessionRow};
@@ -3035,7 +3033,7 @@ mod tests {
     use super::*;
 
     fn message_window(
-        cx: &mut gpui::TestAppContext,
+        cx: &mut TestAppContext,
         items: Vec<fleet_core::event::Item>,
     ) -> gpui::WindowHandle<SessionView> {
         let row = SessionRow::from(sample::session(SessionId::new()));
@@ -3089,12 +3087,15 @@ mod tests {
             .expect("offscreen window");
     }
 
+    #[cfg(debug_assertions)]
     #[gpui::test]
     fn hides_mode_control_for_single_mode_acp(cx: &mut TestAppContext) {
         use std::mem;
 
-        use HarnessKind::{Acp, Claude};
-        use PermissionMode::{Ask, FullAccess};
+        use fleet_core::model::HarnessKind::{Acp, Claude};
+        use fleet_core::model::HarnessRef;
+        use fleet_core::model::PermissionMode::{Ask, FullAccess};
+        use fleet_protocol::{HarnessAgentInfo, HarnessInfo};
         use gpui::VisualTestContext;
 
         for (kind, modes, visible) in [
