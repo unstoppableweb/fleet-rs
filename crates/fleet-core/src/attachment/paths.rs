@@ -121,9 +121,7 @@ fn check_in_home(
 ) -> io::Result<PathBuf> {
     let location = SourceLocation::resolve(path)?;
     source_policy(&location, fleet_home, home, checkout, None)?;
-    let real = location.existing()?;
-    check_link_count_path(&real)?;
-    Ok(real)
+    location.verify_existing()
 }
 
 /// A candidate location for attachment source policy.
@@ -132,6 +130,8 @@ pub struct SourceLocation<'a> {
     original: &'a Path,
     real: PathBuf,
     missing: Option<(PathBuf, io::Error)>,
+    #[cfg(windows)]
+    handle: Option<fs::File>,
 }
 
 impl<'a> SourceLocation<'a> {
@@ -147,8 +147,15 @@ impl<'a> SourceLocation<'a> {
             ));
         }
         #[cfg(windows)]
-        check_leaf_reparse_point(path)?;
-        let (real, missing) = match path.canonicalize() {
+        let mut handle = None;
+        #[cfg(windows)]
+        let resolved = open_source_no_follow(path).map(|(file, real)| {
+            handle = Some(file);
+            real
+        });
+        #[cfg(not(windows))]
+        let resolved = path.canonicalize();
+        let (real, missing) = match resolved {
             Ok(real) => (real, None),
             Err(error) if unresolved(&error) => {
                 let (base, name) =
@@ -161,6 +168,8 @@ impl<'a> SourceLocation<'a> {
             original: path,
             real,
             missing,
+            #[cfg(windows)]
+            handle,
         })
     }
 
@@ -172,6 +181,22 @@ impl<'a> SourceLocation<'a> {
 
     fn existing(self) -> io::Result<PathBuf> {
         self.missing.map_or(Ok(self.real), |(_, error)| Err(error))
+    }
+
+    fn verify_existing(self) -> io::Result<PathBuf> {
+        if let Some((_, error)) = self.missing {
+            return Err(error);
+        }
+        #[cfg(not(windows))]
+        check_link_count_path(&self.real)?;
+        #[cfg(windows)]
+        {
+            let file = self.handle.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::PermissionDenied, "missing source handle")
+            })?;
+            check_handle_identity(&file, true)?;
+        }
+        Ok(self.real)
     }
 
     /// Applies source policy for an attachment request.
@@ -199,9 +224,9 @@ impl<'a> SourceLocation<'a> {
             reference_mount(base)?;
             return Ok(None);
         }
-        check_link_count_path(&self.real)?;
-        reference_mount(&self.real)?;
-        Ok(Some(self.real))
+        let real = self.verify_existing()?;
+        reference_mount(&real)?;
+        Ok(Some(real))
     }
 }
 
@@ -442,6 +467,7 @@ fn check_against(
     Ok(())
 }
 
+#[cfg(not(windows))]
 #[cfg_attr(
     not(any(unix, windows)),
     expect(
@@ -454,26 +480,6 @@ fn check_link_count_path(real: &Path) -> io::Result<()> {
     {
         check_link_count(&fs::metadata(real)?)
     }
-    #[cfg(windows)]
-    {
-        let meta = fs::symlink_metadata(real)?;
-        check_not_reparse(&meta)?;
-        if meta.is_dir() {
-            return Ok(());
-        }
-        let file = crate::win_fs::open_file_walk_no_follow(
-            real,
-            crate::win_fs::FILE_READ_ATTRIBUTES,
-            crate::win_fs::SHARE_ALL,
-        )?;
-        if crate::win_fs::file_identity(&file)?.links != 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "a file source must have one link",
-            ));
-        }
-        Ok(())
-    }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = real;
@@ -482,25 +488,31 @@ fn check_link_count_path(real: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn check_not_reparse(meta: &fs::Metadata) -> io::Result<()> {
-    use std::os::windows::fs::MetadataExt as _;
-    if (meta.file_attributes() & crate::win_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "reparse point",
-        ));
-    }
-    Ok(())
+fn open_source_no_follow(path: &Path) -> io::Result<(fs::File, PathBuf)> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let leaf: PathBuf = path.components().collect();
+    let file = fs::OpenOptions::new()
+        .access_mode(crate::win_fs::FILE_READ_ATTRIBUTES)
+        .share_mode(crate::win_fs::SHARE_ALL)
+        .custom_flags(0x0220_0000)
+        .open(&leaf)?;
+    check_handle_identity(&file, false)?;
+    let real = crate::win_fs::handle_final_path(&file)?;
+    Ok((file, real))
 }
 
 #[cfg(windows)]
-fn check_leaf_reparse_point(path: &Path) -> io::Result<()> {
-    let leaf: PathBuf = path.components().collect();
-    match fs::symlink_metadata(&leaf) {
-        Ok(meta) => check_not_reparse(&meta),
-        Err(error) if absent(&error) => Ok(()),
-        Err(error) => Err(error),
+fn check_handle_identity(file: &fs::File, single_link: bool) -> io::Result<()> {
+    let denied = |msg| io::Error::new(io::ErrorKind::PermissionDenied, msg);
+    let id = crate::win_fs::file_identity(file)?;
+    if id.is_reparse_point() {
+        return Err(denied("reparse point"));
     }
+    let _ = id.stable_id()?;
+    if single_link && !id.is_dir() && id.links != 1 {
+        return Err(denied("a file source must have one link"));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1111,22 +1123,15 @@ mod tests {
         open_attachment(&file, home.path())?;
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt as _;
             assert!(
                 open_regular(&file).is_err_and(|error| error.kind() == io::ErrorKind::Unsupported)
             );
+            let dir_loc = SourceLocation::resolve(&sub)?;
+            assert!(dir_loc.handle.is_some() && dir_loc.verify_existing()? == sub);
             let junc = dir.path().join("junc");
-            let out = std::process::Command::new("cmd.exe")
-                .args(["/C", "mklink", "/J"])
-                .arg(&junc)
-                .arg(dir.path().join("folder"))
-                .creation_flags(0x0800_0000)
-                .output()?;
-            assert!(out.status.success(), "{out:?}");
-            assert!(
-                check_link_count_path(&junc)
-                    .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
-            );
+            crate::win_fs::tests::create_ntfs_junction(&junc, &sub)?;
+            let err = SourceLocation::resolve(&junc).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
             for candidate in [junc.as_path(), junc.join("").as_path()] {
                 assert!(
                     checked_path(candidate, home.path())
@@ -1137,7 +1142,13 @@ mod tests {
                         .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
                 );
             }
+            fs::remove_dir(&junc)?;
+            let pinned = SourceLocation::resolve(&file)?;
+            fs::hard_link(&file, root.join("second-name"))?;
+            let err = pinned.verify_existing().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         }
+        #[cfg(not(windows))]
         fs::hard_link(&file, root.join("second-name"))?;
         #[cfg(unix)]
         assert!(
@@ -1223,7 +1234,10 @@ mod tests {
             fs::create_dir_all(file.parent().unwrap())?;
             fs::write(file, b"fixture")?;
         }
-        let run_child = |home_env: &Path, alt_env: Option<&Path>| -> io::Result<()> {
+        let run_child = |home_env: &Path,
+                         profile: &Path,
+                         alt_env: Option<&Path>|
+         -> io::Result<()> {
             let mut cmd = std::process::Command::new(std::env::current_exe()?);
             cmd.args([
                 "--exact",
@@ -1231,7 +1245,7 @@ mod tests {
             ])
             .env(CASE, &root)
             .env("HOME", home_env)
-            .env("USERPROFILE", &root)
+            .env("USERPROFILE", profile)
             .env("XDG_CONFIG_HOME", root.join("xdg"))
             .env("DOCKER_CONFIG", root.join("docker"))
             .env(
@@ -1252,7 +1266,7 @@ mod tests {
             assert!(cmd.status()?.success());
             Ok(())
         };
-        run_child(&root, None)?;
+        run_child(&root, &root, None)?;
         #[cfg(windows)]
         {
             let alt_dir = tempfile::tempdir()?;
@@ -1262,8 +1276,14 @@ mod tests {
                 fs::create_dir_all(file.parent().unwrap())?;
                 fs::write(file, b"fixture")?;
             }
-            run_child(&alt, Some(&alt))?;
-            run_child(Path::new("relative-home"), None)?;
+            let sv = crate::win_fs::strip_verbatim;
+            let plain_root = PathBuf::from(sv(&root.to_string_lossy()).to_ascii_uppercase());
+            let plain_alt = sv(&alt.to_string_lossy());
+            let mixed_alt = PathBuf::from(plain_alt.to_ascii_lowercase());
+            run_child(&alt, &root, Some(&alt))?;
+            run_child(&mixed_alt, &plain_root, Some(&alt))?;
+            run_child(&mixed_alt, &plain_root, Some(Path::new(&plain_alt)))?;
+            run_child(Path::new("relative-home"), &root, None)?;
         }
         Ok(())
     }
