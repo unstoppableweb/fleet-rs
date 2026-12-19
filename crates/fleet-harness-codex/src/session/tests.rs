@@ -2939,7 +2939,7 @@ async fn patch_shim_uses_selected_binary_with_restricted_environment() {
             result.stdout,
             format!("{marker}\n--codex-run-as-apply-patch\npatch text\nstdin text\n").as_bytes()
         );
-        let patch = "*** Begin Patch\n*** Add File: a\n+  $HOME 'é' \\  \n*** End Patch\n\n";
+        let patch = "-n *** Begin Patch\n*** Add File: a\n+  $HOME 'é' \\  \n*** End Patch\n\n";
         let result = run(path, "exec apply_patch", patch.as_bytes());
         assert!(
             result.status.code() == Some(23)
@@ -2947,19 +2947,60 @@ async fn patch_shim_uses_selected_binary_with_restricted_environment() {
                     == format!("{marker}\n--codex-run-as-apply-patch\n{patch}\n\n").as_bytes(),
             "shim did not forward stdin as one exact PATCH argument"
         );
-        for (input, code) in [(b"".as_slice(), 2), (b"bad\xff", 1), (b"a\0b", 1)] {
+        for (input, code, err_needle) in [
+            (b"".as_slice(), 2, "Usage: apply_patch"),
+            (b"bad\xff", 1, "Failed to read PATCH from stdin"),
+            (b"\xf4\x90\x80\x80", 1, "Failed to read PATCH from stdin"),
+            (b"\xf5\x80\x80\x80", 1, "Failed to read PATCH from stdin"),
+            (b"a\0b", 1, "exceeds 131071 bytes or contains NUL"),
+        ] {
             let result = run(path, "exec apply_patch", input);
             assert_eq!(result.status.code(), Some(code));
             assert_eq!(result.stdout, b"");
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains(err_needle),
+                "stderr missing {err_needle:?}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
         }
+        let closed = run(path, "patch=previous exec apply_patch <&-", b"");
+        assert_eq!(closed.status.code(), Some(1));
+        assert_eq!(closed.stdout, b"");
+        let dir_in = run(
+            path,
+            &format!(
+                "patch=previous exec apply_patch < '{}'",
+                temp.path().display()
+            ),
+            b"",
+        );
+        assert_eq!(dir_in.status.code(), Some(1));
+        assert_eq!(dir_in.stdout, b"");
+        let max_valid = "x".repeat(131_071);
+        let at_limit = run(
+            path,
+            "LC_ALL=en_US.UTF-8 exec apply_patch",
+            max_valid.as_bytes(),
+        );
+        assert_eq!(at_limit.status.code(), Some(23));
+        assert_eq!(
+            at_limit.stdout,
+            format!("{marker}\n--codex-run-as-apply-patch\n{max_valid}\n\n").as_bytes()
+        );
         let empty = run(path, "exec apply_patch ''", b"stdin text\n");
+        assert_eq!(empty.status.code(), Some(23));
         assert_eq!(
             empty.stdout,
             format!("{marker}\n--codex-run-as-apply-patch\n\nstdin text\n").as_bytes()
         );
         let extra = run(path, "exec apply_patch one two", b"");
         assert_eq!(extra.status.code(), Some(2));
-        let oversized = run(path, "exec apply_patch", &vec![b'x'; 131_072]);
+        assert_eq!(extra.stdout, b"");
+        let oversized = run(
+            path,
+            "LC_ALL=en_US.UTF-8 exec apply_patch",
+            &vec![b'x'; 131_072],
+        );
         assert_eq!(oversized.status.code(), Some(1));
         assert_eq!(oversized.stdout, b"");
         let shim = std::env::split_paths(path)
