@@ -2040,7 +2040,6 @@ fn ordinary_git_path(canon: &Path) -> std::io::Result<PathBuf> {
     not(windows),
     expect(
         clippy::unused_async,
-        clippy::unnecessary_wraps,
         reason = "Windows checks ordinary path identity on a blocking task"
     )
 )]
