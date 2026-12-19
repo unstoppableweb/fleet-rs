@@ -520,13 +520,19 @@ impl McpListGuard {
     }
 
     fn check_time(&self) -> ServiceResult<()> {
+        self.check_time_with(tokio::time::Instant::now)
+    }
+
+    fn check_time_with(&self, now: impl FnOnce() -> tokio::time::Instant) -> ServiceResult<()> {
+        let expired = now() >= self.deadline;
+        let cancelled = self.cancel.is_cancelled();
         if self.shutdown.is_cancelled() {
             return Err(ServiceError::unavailable("daemon is shutting down"));
         }
-        if self.cancel.is_cancelled() {
+        if cancelled {
             return Err(ServiceError::unavailable("managed MCP list cancelled"));
         }
-        if tokio::time::Instant::now() >= self.deadline {
+        if expired {
             return Err(ServiceError::new(
                 fleet_protocol::ErrorCode::Timeout,
                 "managed MCP list deadline exceeded",
@@ -556,10 +562,15 @@ impl McpListGuard {
         write: impl FnOnce() -> T,
     ) -> ServiceResult<T> {
         let (authority, selection) = self.epochs.ok_or_else(Self::refused)?;
+        #[cfg(unix)]
+        let recheck = self
+            .peer
+            .and_then(|peer| peer.sample(caller))
+            .ok_or_else(Self::refused)?;
         sessions
             .with_mcp_caller(caller, generation, authority, |current, _| {
                 #[cfg(unix)]
-                if !self.peer.is_some_and(|peer| peer.matches(caller)) {
+                if !recheck() {
                     return Err(Self::refused());
                 }
                 self.check_time()?;
@@ -615,7 +626,11 @@ impl Kernel {
             let lock = self.deps.plugins.selection_lock();
             let held = lock.lock().await;
             #[cfg(unix)]
-            if !guard.peer.is_some_and(|peer| peer.matches(caller)) {
+            if !guard
+                .peer
+                .and_then(|peer| peer.sample(caller))
+                .is_some_and(|recheck| recheck())
+            {
                 return Err(McpListGuard::refused());
             }
             guard.check_time()?;
@@ -3064,8 +3079,8 @@ async fn mcp_list_guard_stop_order() {
     let shutting_down = (Unavailable, "daemon is shutting down");
     for (shutdown, cancel, expired, expected) in [
         (false, false, true, timeout),
-        (false, true, false, cancelled),
         (false, true, true, cancelled),
+        (false, true, false, cancelled),
         (true, false, false, shutting_down),
         (true, true, false, shutting_down),
         (true, false, true, shutting_down),
@@ -3084,13 +3099,20 @@ async fn mcp_list_guard_stop_order() {
         if expired {
             tokio::time::advance(Duration::from_secs(1)).await;
         }
-        if cancel {
-            guard.cancel.cancel();
-        }
-        if shutdown {
-            guard.shutdown.cancel();
-        }
-        for error in [guard.check_time().unwrap_err(), stopped.await] {
+        let check = guard.check_time_with(|| {
+            if cancel {
+                guard.cancel.cancel();
+            }
+            if shutdown {
+                guard.shutdown.cancel();
+            }
+            tokio::time::Instant::now()
+        });
+        for error in [
+            check.unwrap_err(),
+            guard.check_time().unwrap_err(),
+            stopped.await,
+        ] {
             assert_eq!(
                 (error.code, error.message.as_str()),
                 expected,

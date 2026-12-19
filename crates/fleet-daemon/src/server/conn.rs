@@ -1462,7 +1462,7 @@ mod run_mcp {
 
     async fn check_observation(rig: &mut Fixture, fault: crate::server::peer::Change) {
         use crate::credentials::ProofCheck;
-        use crate::server::peer::{OBSERVED, PeerClass, Sessions, classify_with_peer};
+        use crate::server::peer::{Change, OBSERVED, PeerClass, Sessions, classify_with_peer};
 
         let sessions = Sessions {
             daemon: DaemonSession::Unknown,
@@ -1501,6 +1501,23 @@ mod run_mcp {
         let denied = Some(ErrorCode::Unauthorized);
         assert_eq!(result, (denied, denied, true), "{fault:?}");
         assert_eq!(observe(&mut None), PeerClass::Uncertain);
+        if fault != Change::PeerGone {
+            let daemon = u32::MAX - 1;
+            let mut accepted = rig.ctx.list_peer;
+            for (session, expected) in [
+                (daemon, PeerClass::Agent { root: None }),
+                (std::process::id(), PeerClass::Uncertain),
+            ] {
+                let sessions = Sessions {
+                    daemon: DaemonSession::Leads(session),
+                    shared_before: vec![],
+                    shared_unknown: false,
+                };
+                let class = classify_with_peer(Some(u32::MAX), daemon, &sessions, &mut accepted);
+                assert_eq!(class, expected, "{fault:?}");
+                assert!(accepted.is_none());
+            }
+        }
     }
 
     #[tokio::test]

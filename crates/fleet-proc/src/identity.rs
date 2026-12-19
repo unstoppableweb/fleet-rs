@@ -9,7 +9,7 @@
 //! - macOS: `proc_pidinfo(PROC_PIDTBSDINFO)` → `pbi_start_tvsec/tvusec`,
 //!   encoded as microseconds since the epoch. If that is refused,
 //!   `KERN_PROC_PID` supplies `kp_proc.p_starttime` in the same encoding.
-//!   Parent pids come from `KERN_PROC_PID`, which is readable across users.
+//!   A walk reads the parent and start together, with the same fallback.
 //! - Linux parent pids come from field 4 of `/proc/<pid>/stat`.
 //! - Windows: `GetProcessTimes` creation time (`FILETIME` 100-ns ticks since
 //!   1601-01-01 UTC). Parent pids come from handle-pinned `NtQueryInformationProcess(ProcessBasicInformation)` with a
@@ -66,6 +66,12 @@ pub fn process_exists(pid: u32) -> Option<bool> {
 #[must_use]
 pub fn parent_pid(pid: u32) -> Option<u32> {
     imp::parent_pid(pid)
+}
+
+#[cfg(unix)]
+#[must_use]
+pub fn parent_and_start_time(pid: u32) -> Option<(u32, StartTime)> {
+    imp::parent_and_start_time(pid)
 }
 
 /// Async version of [`parent_pid`] that offloads blocking OS queries (such as
@@ -277,6 +283,11 @@ mod imp {
         super::parse_proc_stat_ppid(&stat)
     }
 
+    pub(super) fn parent_and_start_time(pid: u32) -> Option<(u32, u64)> {
+        let stat = read_stat(std::path::Path::new(&format!("/proc/{pid}/stat")))?;
+        super::parse_proc_stat_ppid(&stat).zip(super::parse_proc_stat_starttime(&stat))
+    }
+
     /// Reads a `stat` file whatever bytes the process name holds: `comm` is
     /// not necessarily UTF-8, and the numeric fields after its closing `)`
     /// survive a lossy decode unchanged.
@@ -475,16 +486,24 @@ mod imp {
                 0,
             )
         };
-        let required = offset_of!(KinfoProcPrefix, eproc)
-            .checked_add(offset_of!(EprocPrefix, parent_pid))?
-            .checked_add(size_of::<libc::pid_t>())?;
-        if result != 0 || len < required {
+        if result != 0 || len == 0 {
             return None;
         }
 
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(len).ok()?;
         bytes.resize(len, 0);
+        let written = read_kinfo(pid, &mut bytes)?.len();
+        bytes.truncate(written);
+        Some(bytes)
+    }
+
+    fn read_kinfo(pid: libc::pid_t, bytes: &mut [u8]) -> Option<&[u8]> {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+        let mib_len = libc::c_uint::try_from(mib.len()).ok()?;
+        let required = offset_of!(KinfoProcPrefix, eproc)
+            .checked_add(offset_of!(EprocPrefix, parent_pid))?
+            .checked_add(size_of::<libc::pid_t>())?;
         let mut written = bytes.len();
         // SAFETY: `bytes` owns `written` writable bytes for this call; sysctl
         // is given that capacity and cannot retain the pointer afterward.
@@ -501,8 +520,7 @@ mod imp {
         if result != 0 || written < required || written > bytes.len() {
             return None;
         }
-        bytes.truncate(written);
-        Some(bytes)
+        Some(&bytes[..written])
     }
 
     fn start_time_from_kinfo(bytes: &[u8]) -> Option<u64> {
@@ -616,7 +634,19 @@ mod imp {
 
     pub(super) fn parent_pid(pid: u32) -> Option<u32> {
         let pid = libc::pid_t::try_from(pid).ok()?;
-        let bytes = kinfo_proc_bytes(pid)?;
+        parent_from_kinfo(&kinfo_proc_bytes(pid)?)
+    }
+
+    pub(super) fn parent_and_start_time(pid: u32) -> Option<(u32, u64)> {
+        if let Some(info) = bsd_info(pid) {
+            return Some((info.pbi_ppid, bsd_start_time(&info)?));
+        }
+        let mut buffer = [0; 4096];
+        let bytes = read_kinfo(libc::pid_t::try_from(pid).ok()?, &mut buffer)?;
+        parent_from_kinfo(bytes).zip(start_time_from_kinfo(bytes))
+    }
+
+    fn parent_from_kinfo(bytes: &[u8]) -> Option<u32> {
         let offset =
             offset_of!(KinfoProcPrefix, eproc).checked_add(offset_of!(EprocPrefix, parent_pid))?;
         let end = offset.checked_add(size_of::<libc::pid_t>())?;
@@ -993,6 +1023,11 @@ mod imp {
     pub(super) fn parent_pid(_pid: u32) -> Option<u32> {
         None
     }
+
+    #[cfg(unix)]
+    pub(super) fn parent_and_start_time(_pid: u32) -> Option<(u32, u64)> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -1086,6 +1121,10 @@ mod tests {
         // `proc_pidinfo` may be refused for root-owned processes; the kinfo
         // fallback preserves the same microseconds-since-epoch encoding.
         assert!(process_start_time(1).is_some());
+        for pid in [std::process::id(), 1] {
+            let expected = parent_pid(pid).zip(process_start_time(pid));
+            assert_eq!(parent_and_start_time(pid), expected);
+        }
         assert_eq!(
             parent_pid(std::process::id()),
             Some(std::os::unix::process::parent_id())
