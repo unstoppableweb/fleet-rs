@@ -272,6 +272,26 @@ pub(crate) async fn connect_named_pipe(
     deadline: tokio::time::Instant,
     expected: Option<u32>,
 ) -> Result<PipeConn> {
+    let mut opts = tokio::net::windows::named_pipe::ClientOptions::new();
+    opts.security_qos_flags(0x0011_0000); // SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION
+    connect_named_pipe_with(path, deadline, expected, |p| {
+        std::future::ready(opts.open(p))
+    })
+    .await
+}
+
+#[cfg(windows)]
+pub(crate) async fn connect_named_pipe_with<F>(
+    path: &std::path::Path,
+    deadline: tokio::time::Instant,
+    expected: Option<u32>,
+    mut open_fn: impl FnMut(&std::path::Path) -> F,
+) -> Result<PipeConn>
+where
+    F: std::future::Future<
+            Output = std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient>,
+        >,
+{
     use std::io::ErrorKind as K;
     use std::os::windows::io::AsHandle as _;
     let io_err = |op, err| ClientError::io(format!("{op} {}", path.display()), err);
@@ -284,8 +304,6 @@ pub(crate) async fn connect_named_pipe(
     }
     validate_local_pipe_path(path).map_err(|e| ClientError::io("connect local named pipe", e))?;
     let mut delay = Duration::from_millis(5);
-    let mut opts = tokio::net::windows::named_pipe::ClientOptions::new();
-    opts.security_qos_flags(0x0011_0000); // SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION
     loop {
         if tokio::time::Instant::now() >= deadline {
             return Err(ClientError::Timeout {
@@ -293,7 +311,7 @@ pub(crate) async fn connect_named_pipe(
                 after: Duration::ZERO,
             });
         }
-        match opts.open(path) {
+        match open_fn(path).await {
             Ok(cli) => {
                 let r = fleet_core::win_ipc_acl::verify_pipe_server_same_user(
                     cli.as_handle(),
@@ -1384,12 +1402,20 @@ where
     match framed.next().await {
         None => Err(ClientError::Disconnected(DisconnectReason::Eof)),
         Some(Err(e)) => Err(e.into()),
-        Some(Ok(Err(failure))) => Err(ClientError::Protocol(format!(
-            "undecodable message during the handshake: {failure}"
-        ))),
+        Some(Ok(Err(failure))) => {
+            framed
+                .get_ref()
+                .check()
+                .map_err(|e| ClientError::io("handshake", e))?;
+            Err(ClientError::Protocol(format!(
+                "undecodable message during the handshake: {failure}"
+            )))
+        }
         Some(Ok(Ok(message))) => {
-            let io = framed.get_ref();
-            io.check().map_err(|e| ClientError::io("handshake", e))?;
+            framed
+                .get_ref()
+                .check()
+                .map_err(|e| ClientError::io("handshake", e))?;
             match message {
                 ServerMessage::Goodbye { reason } => Err(ClientError::Rejected(reason)),
                 other => Ok(other),

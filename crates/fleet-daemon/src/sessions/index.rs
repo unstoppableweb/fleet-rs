@@ -104,8 +104,10 @@ impl ProcessBindings {
         let floor = state.current_floor;
         let guard = self
             .credentials
-            .bind_process(pid, start_time, self.session, floor);
+            .register_process(identity, self.session, floor);
         state.identities.insert(identity, guard);
+        drop(state);
+        self.credentials.sweep_exited();
     }
 
     /// The harness process identities bound to this session (usually one),
@@ -183,7 +185,14 @@ impl ProcessBindings {
     fn revoke(&self) {
         let mut state = self.state.lock();
         state.active = false;
-        state.identities.clear();
+        let mut sweep = false;
+        for (_, mut guard) in state.identities.drain() {
+            sweep |= guard.unregister().is_some();
+        }
+        drop(state);
+        if sweep {
+            self.credentials.sweep_exited();
+        }
     }
 
     pub(super) fn admission_guard(self: &Arc<Self>) -> ProcessBindingsAdmission {
@@ -1189,6 +1198,37 @@ mod tests {
         }
         async fn close(&self, _: CloseMode) -> Result<NativeRef, HarnessError> {
             Ok(NativeRef::default())
+        }
+    }
+
+    #[test]
+    fn process_probes_leave_binding_state_available_on_bind_and_revoke() {
+        use crate::credentials::{Credentials, DURING_LIVENESS, Liveness};
+
+        let credentials = Credentials::new();
+        let pid = std::process::id();
+        let old = fleet_proc::process_start_time(pid).unwrap().wrapping_add(1);
+        let guard = credentials.bind_process(pid, old, SessionId::new(), PermissionMode::Ask);
+        DURING_LIVENESS.sync_scope(Box::new(|| Liveness::Unknown), || drop(guard));
+        let bindings =
+            ProcessBindings::new(credentials, SessionId::new(), PermissionMode::Ask, true);
+        for active in [true, false] {
+            let (send, receive) = std::sync::mpsc::sync_channel(2);
+            let observer = Arc::clone(&bindings);
+            let probe = move || {
+                let state = observer.state.try_lock().expect("probe held binding state");
+                send.try_send((state.active, state.identities.len()))
+                    .unwrap();
+                Liveness::Current
+            };
+            DURING_LIVENESS.sync_scope(Box::new(probe), || {
+                if active {
+                    bindings.bind(pid);
+                } else {
+                    bindings.revoke();
+                }
+            });
+            assert_eq!(receive.try_recv().unwrap(), (active, usize::from(active)));
         }
     }
 

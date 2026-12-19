@@ -8,7 +8,7 @@
 //! models at all) the pickers fall back to what the model knows without it.
 
 use compact_str::CompactString;
-use fleet_core::capabilities::ModelInfo;
+use fleet_core::capabilities::{ModelInfo, SelectOptionInfo};
 use fleet_core::endpoint::AntigravityPreset;
 use fleet_core::event::TurnOutcome;
 use fleet_core::model::{HarnessKind, HarnessRef, SessionState};
@@ -131,6 +131,7 @@ pub struct HarnessEntry {
     pub caps: Capabilities,
     /// The models on offer, default first when the harness names one.
     pub models: Vec<ModelInfo>,
+    pub select_options: Vec<SelectOptionInfo>,
     /// The reasoning efforts the harness accepts whatever the model, when it
     /// has a fixed set (empty from a daemon that does not say).
     pub effort_levels: Vec<CompactString>,
@@ -209,6 +210,8 @@ pub struct HarnessCatalog {
     /// The daemon honours per-session speed selection.
     can_set_speed: bool,
     can_handoff: bool,
+    pub(crate) select_source: Option<crate::bridge::SelectSource>,
+    pub(crate) awaiting_refresh: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -238,6 +241,7 @@ impl HarnessCatalog {
                     antigravity_preset: None,
                     caps: info.capabilities,
                     models: info.models,
+                    select_options: Vec::new(),
                     effort_levels: info.effort_levels,
                 });
                 continue;
@@ -253,10 +257,12 @@ impl HarnessCatalog {
                     antigravity_preset: agent.antigravity_preset,
                     caps: agent.capabilities,
                     models: agent.models,
+                    select_options: agent.select_options,
                     effort_levels: agent.effort_levels,
                 };
                 if let Some(catalogs) = agent.routed_catalogs {
                     let mut unknown = entry.clone();
+                    unknown.select_options.clear();
                     if !catalogs.shared_models {
                         unknown.models.clear();
                         unknown.effort_levels.clear();
@@ -270,6 +276,7 @@ impl HarnessCatalog {
                             .map(|route| {
                                 let mut entry = unknown.clone();
                                 entry.models = route.models;
+                                entry.select_options = route.select_options;
                                 entry.caps.reasoning_effort = route.reasoning_effort;
                                 (route.endpoint, entry)
                             })
@@ -288,7 +295,25 @@ impl HarnessCatalog {
             can_switch_modes: false,
             can_set_speed: false,
             can_handoff: false,
+            select_source: None,
+            awaiting_refresh: false,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_routed_select(
+        mut self,
+        source: crate::bridge::SelectSource,
+        manifest: &fleet_protocol::Manifest,
+    ) -> Self {
+        self.select_source = Self::supports_select(manifest).then_some(source);
+        self
+    }
+
+    pub(crate) fn supports_select(manifest: &fleet_protocol::Manifest) -> bool {
+        use fleet_protocol::handshake::feature;
+        manifest.has_feature(feature::SESSION_SELECT)
+            && manifest.has_feature(feature::SESSION_ROUTED_SELECT)
     }
 
     /// Says whether the daemon can change a session's permission mode.

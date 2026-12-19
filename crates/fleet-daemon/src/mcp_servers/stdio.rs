@@ -14,9 +14,11 @@ use serde_json::{Value, json};
 use tokio::io::join;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::codec::{Framed, LinesCodec};
 use tokio_util::sync::CancellationToken;
+
+use super::{ServiceError, ServiceResult};
 
 #[cfg(test)]
 #[path = "stdio_tests.rs"]
@@ -24,6 +26,192 @@ mod tests;
 
 const LIMIT: usize = 16;
 const DEADLINE: Duration = Duration::from_secs(60);
+
+#[cfg_attr(
+    not(all(test, unix)),
+    expect(dead_code, reason = "pending daemon caller integration")
+)]
+pub(crate) struct StdioCall {
+    pub(crate) transport: McpTransport,
+    pub(crate) tool: String,
+    pub(crate) arguments: serde_json::Map<String, Value>,
+    pub(crate) deadline: Instant,
+    pub(crate) cancel: CancellationToken,
+    pub(crate) shutdown: CancellationToken,
+}
+
+/// Fleet applies exclusions before it assigns resolved values only to the supervised
+/// child's environment. It discards stderr. Call parameters omit `Debug`. Transport
+/// errors use fixed messages and never echo stdout, stderr or environment values.
+/// As with `admit_stdio`, valid `tools/call` results from the user-configured server
+/// pass through unchanged. The server can include sensitive data in those results.
+///
+/// The caller deadline (at most 60 seconds) bounds the exchange. The shutdown ladder
+/// can add about seven seconds. `Timeout` does not mean the tool did not run.
+#[cfg_attr(
+    not(all(test, unix)),
+    expect(dead_code, reason = "pending daemon caller integration")
+)]
+pub(crate) async fn call_stdio(
+    supervisor: &Supervisor,
+    cwd: &Path,
+    excluded: &[String],
+    call: StdioCall,
+) -> ServiceResult<Value> {
+    let deadline = call.deadline.min(Instant::now() + DEADLINE);
+    let check = || check_call(&call.shutdown, &call.cancel, deadline);
+    check()?;
+    let spec = launch(call.transport, cwd, excluded)
+        .filter(|spec| Path::new(spec.program()).is_absolute())
+        .ok_or_else(call_failed)?;
+    let mut child = supervisor.spawn(spec).map_err(|_| call_failed())?;
+    let result = tokio::select! {
+        biased;
+        () = call.shutdown.cancelled() => Err(call_failed()),
+        () = call.cancel.cancelled() => Err(call_failed()),
+        () = sleep_until(deadline) => Err(call_failed()),
+        result = async {
+            let mut pipe = framed(&mut child).ok_or_else(call_failed)?;
+            let (sender, requests) = mpsc::channel(1);
+            let mut exchange = std::pin::pin!(exchange(sender, call.tool, call.arguments));
+            tokio::select! {
+                result = &mut exchange => result,
+                () = run_stdio(&mut pipe, requests, |_| {}, true) => exchange.await,
+            }
+        } => result,
+    };
+    let reaped = child.shutdown(ShutdownLadder::default()).await;
+    finish_call(check(), reaped, result)
+}
+
+fn check_call(
+    shutdown: &CancellationToken,
+    cancel: &CancellationToken,
+    deadline: Instant,
+) -> ServiceResult<()> {
+    if shutdown.is_cancelled() {
+        Err(ServiceError::unavailable("daemon is shutting down"))
+    } else if cancel.is_cancelled() {
+        Err(ServiceError::unavailable("managed MCP call cancelled"))
+    } else if Instant::now() >= deadline {
+        Err(ServiceError::new(
+            fleet_protocol::ErrorCode::Timeout,
+            "managed MCP call deadline exceeded",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn finish_call(
+    stop: ServiceResult<()>,
+    reaped: fleet_proc::Result<fleet_proc::ShutdownOutcome>,
+    result: ServiceResult<Value>,
+) -> ServiceResult<Value> {
+    stop?;
+    reaped.map_err(|_| call_failed())?;
+    result
+}
+
+fn call_failed() -> ServiceError {
+    ServiceError::unavailable(MANAGED_STDIO_UNAVAILABLE)
+}
+
+async fn exchange(
+    sender: mpsc::Sender<ManagedMcpRequest>,
+    tool: String,
+    arguments: serde_json::Map<String, Value>,
+) -> ServiceResult<Value> {
+    const VERSION: &str = "2025-11-25";
+    let request = async |message| {
+        let (reply, response) = oneshot::channel();
+        let cancel = CancellationToken::new();
+        sender
+            .send(ManagedMcpRequest {
+                message,
+                reply,
+                cancel,
+            })
+            .await
+            .map_err(|_| call_failed())?;
+        let mut response = response.await.map_err(|_| call_failed())?;
+        if response.get("error").is_some() || !response["result"].is_object() {
+            return Err(call_failed());
+        }
+        Ok(response["result"].take())
+    };
+    let init = request(
+        json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
+            "protocolVersion":VERSION, "capabilities":{},
+            "clientInfo":{"name":"fleetd","version":env!("CARGO_PKG_VERSION")}
+        }}),
+    )
+    .await?;
+    if init["protocolVersion"] != VERSION
+        || !init["capabilities"]["tools"].is_object()
+        || !init["serverInfo"]["name"].is_string()
+        || !init["serverInfo"]["version"].is_string()
+    {
+        return Err(call_failed());
+    }
+    request(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await?;
+    let mut call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool}});
+    call["params"]["arguments"] = Value::Object(arguments);
+    let result = request(call).await?;
+    let content = result["content"].as_array().ok_or_else(call_failed)?;
+    if !content.iter().all(valid_block)
+        || result.get("isError").is_some_and(|flag| !flag.is_boolean())
+        || result
+            .get("structuredContent")
+            .is_some_and(|data| !data.is_object())
+    {
+        return Err(call_failed());
+    }
+    Ok(result)
+}
+
+fn valid_block(block: &Value) -> bool {
+    match block["type"].as_str() {
+        Some("text") => block["text"].is_string(),
+        Some("image" | "audio") => block["data"].is_string() && block["mimeType"].is_string(),
+        Some("resource_link") => block["uri"].is_string() && block["name"].is_string(),
+        Some("resource") => {
+            let resource = &block["resource"];
+            resource["uri"].is_string()
+                && (resource["text"].is_string() || resource["blob"].is_string())
+        }
+        _ => false,
+    }
+}
+
+fn launch(transport: McpTransport, cwd: &Path, excluded: &[String]) -> Option<SpawnSpec> {
+    let McpTransport::Stdio { command, args, env } = transport else {
+        return None;
+    };
+    let policy = excluded
+        .iter()
+        .fold(EnvPolicy::safe_defaults(), EnvPolicy::remove);
+    let policy = env
+        .into_iter()
+        .fold(policy, |policy, (key, value)| policy.set(key, value));
+    Some(
+        SpawnSpec::new(command)
+            .args(args)
+            .cwd(cwd)
+            .env(policy)
+            .label("mcp-stdio")
+            .stderr(StdioMode::Null),
+    )
+}
+
+type Pipe = tokio::io::Join<tokio::process::ChildStdout, tokio::process::ChildStdin>;
+
+fn framed(child: &mut fleet_proc::Child) -> Option<Framed<Pipe, LinesCodec>> {
+    Some(Framed::new(
+        join(child.take_stdout()?, child.take_stdin()?),
+        LinesCodec::new_with_max_length(MAX_MANAGED_MCP_LINE),
+    ))
+}
 
 struct Pending {
     id: Value,
@@ -91,28 +279,16 @@ pub(crate) fn admit_stdio(
     let (notifications, reverse) = mpsc::channel(LIMIT);
     let mut servers = Vec::new();
     for spec in specs {
-        let McpTransport::Stdio { command, args, env } = spec.transport else {
+        let Some(launch) = launch(spec.transport, cwd, excluded) else {
             continue;
         };
-        let policy = excluded
-            .iter()
-            .fold(EnvPolicy::safe_defaults(), EnvPolicy::remove);
-        let policy = env
-            .into_iter()
-            .fold(policy, |policy, (key, value)| policy.set(key, value));
-        let launch = SpawnSpec::new(command)
-            .args(args)
-            .cwd(cwd)
-            .env(policy)
-            .label("mcp-stdio")
-            .stderr(StdioMode::Null);
         let Ok(mut child) = supervisor.spawn(launch) else {
             notices.push(super::managed_skipped_notice(
                 MANAGED_STDIO_UNAVAILABLE.into(),
             ));
             continue;
         };
-        let (Some(stdout), Some(stdin)) = (child.take_stdout(), child.take_stdin()) else {
+        let Some(mut pipe) = framed(&mut child) else {
             notices.push(super::managed_skipped_notice(
                 MANAGED_STDIO_UNAVAILABLE.into(),
             ));
@@ -121,10 +297,6 @@ pub(crate) fn admit_stdio(
             }));
             continue;
         };
-        let mut pipe = Framed::new(
-            join(stdout, stdin),
-            LinesCodec::new_with_max_length(MAX_MANAGED_MCP_LINE),
-        );
         let (requests, receiver) = mpsc::channel(LIMIT + 1);
         servers.push((spec.name.clone(), requests));
         let name = spec.name;
@@ -137,7 +309,7 @@ pub(crate) fn admit_stdio(
                 () = cancel.cancelled() => false,
                 () = run_stdio(&mut pipe, receiver, |message| {
                     let _ = reverse.try_send((name.clone(), message));
-                }) => true,
+                }, false) => true,
             };
             drop(pipe);
             let announce = async {
@@ -173,6 +345,7 @@ async fn run_stdio<P: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     pipe: &mut Framed<P, LinesCodec>,
     mut requests: mpsc::Receiver<ManagedMcpRequest>,
     mut notify: impl FnMut(Value),
+    one_shot: bool,
 ) {
     let mut pending = HashMap::new();
     let mut watches = JoinSet::new();
@@ -190,12 +363,18 @@ async fn run_stdio<P: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 let Ok(mut message): Result<Value, _> = serde_json::from_str(&line) else { return };
                 if message["jsonrpc"] != "2.0" { return }
                 let method = message.get("method").and_then(Value::as_str);
+                if one_shot && message.get("method").is_some() && (method.is_none()
+                    || message.get("result").is_some() || message.get("error").is_some()) {
+                    return;
+                }
                 let outgoing = match (method, message.get("id")) {
                     (None, Some(id)) => {
                         if let Some(active) = id.as_u64().and_then(|wire| pending.remove(&wire)) {
                             active.watch.abort();
                             message["id"] = active.id;
                             let _ = active.reply.send(message);
+                        } else if one_shot {
+                            return;
                         }
                         continue;
                     }

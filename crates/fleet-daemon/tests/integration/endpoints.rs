@@ -101,6 +101,7 @@ struct Recorder {
     applied_model: Option<&'static str>,
     default_antigravity: Arc<AtomicBool>,
     register_antigravity: bool,
+    select_agents: bool,
     antigravity_preset: Option<Box<AcpAgentConfig>>,
     lineage_open_gate: Option<Arc<OpenGate>>,
     lineage_model_gate: Option<Arc<OpenGate>>,
@@ -283,6 +284,17 @@ impl HarnessDriver for Recorder {
     }
 
     fn agents(&self) -> Vec<AgentInfo> {
+        if self.select_agents {
+            return ["required-default", "guarded"]
+                .into_iter()
+                .map(|id| AgentInfo {
+                    id: id.into(),
+                    display_name: id.into(),
+                    unavailable_reason: None,
+                    antigravity_preset: None,
+                })
+                .collect();
+        }
         if !self.register_antigravity {
             return Vec::new();
         }
@@ -292,6 +304,28 @@ impl HarnessDriver for Recorder {
             unavailable_reason: None,
             antigravity_preset: Some(AntigravityPreset::Explicit),
         }]
+    }
+
+    fn confirms_settings(&self, agent: Option<&str>) -> bool {
+        agent == Some("guarded")
+    }
+
+    fn catalog_routes(&self, agent: &str) -> Option<Vec<EndpointId>> {
+        (agent == "guarded").then(|| vec![profile_id("cpa-claude")])
+    }
+
+    fn select_options_for_route(
+        &self,
+        agent: Option<&str>,
+        endpoint: Option<EndpointId>,
+    ) -> Vec<fleet_core::capabilities::SelectOptionInfo> {
+        if !self.select_agents || (endpoint.is_some() && agent != Some("guarded")) {
+            return Vec::new();
+        }
+        serde_json::from_value(serde_json::json!([{
+            "id": "review", "name": "Review", "values": [{"id": "quick", "name": "Swift"}]
+        }]))
+        .unwrap()
     }
 
     fn default_agent(&self) -> Option<String> {
@@ -1409,6 +1443,29 @@ async fn rig_for(routing: RoutingConfig, kind: HarnessKind) -> Rig {
     rig_with_recorder(routing, recorder).await
 }
 
+#[tokio::test]
+async fn cold_proxy_catalog_names_the_endpoint_used_by_create() {
+    let rig = required_proxy_rig().await;
+    let list = rig.kernel.harnesses().await;
+    let agent = &list[0].agents[0];
+    assert_eq!(agent.select_options.len(), 1);
+    let row = create_routed(&rig, "required-default", "").await.unwrap();
+    rig.kernel.shutdown().await;
+    let catalog = agent.routed_catalogs.as_ref().expect("cold proxy default");
+    assert_eq!(catalog.default_endpoint, row.endpoint);
+    assert_eq!(catalog.routes.len(), 0);
+}
+
+#[tokio::test]
+async fn guarded_agent_omits_native_and_routed_select_choices() {
+    let rig = required_proxy_rig().await;
+    let list = rig.kernel.harnesses().await;
+    rig.kernel.shutdown().await;
+    let agent = &list[0].agents[1];
+    let routes = &agent.routed_catalogs.as_ref().unwrap().routes;
+    assert!(agent.select_options.is_empty() && routes[0].select_options.is_empty());
+}
+
 async fn required_proxy_rig() -> Rig {
     let url = "http://127.0.0.1:1";
     let direct = config_profile("direct", url, EndpointAuth::None, EndpointVia::Direct);
@@ -1421,7 +1478,12 @@ async fn required_proxy_rig() -> Rig {
         ],
         ..RoutingConfig::default()
     };
-    rig_for(routing, HarnessKind::Acp).await
+    let recorder = Recorder {
+        kind: Some(HarnessKind::Acp),
+        select_agents: true,
+        ..Recorder::default()
+    };
+    rig_with_recorder(routing, recorder).await
 }
 async fn create_routed(rig: &Rig, agent: &str, profile: &str) -> Result<Session, ServiceError> {
     rig.create(|req| {

@@ -44,6 +44,7 @@ pub(super) struct Data {
     stall_transcript: bool,
     hide_on_stall: bool,
     fail_session: Option<tokio::sync::oneshot::Receiver<()>>,
+    fail_session_after_transcript: bool,
     drop_tree_on_session: bool,
     detail_states: Vec<Session>,
     during_load: Vec<EventBody>,
@@ -402,7 +403,10 @@ async fn serve_daemon(
                             if io.send(ServerMessage::Response(Response::err(request.id, error))).await.is_err() { break; }
                             continue;
                         }
-                        let data = data.lock().unwrap();
+                        let mut data = data.lock().unwrap();
+                        if std::mem::take(&mut data.fail_session_after_transcript) {
+                            data.fail_session = Some(tokio::sync::oneshot::channel().1);
+                        }
                         let items = data.transcripts.get(&session).map_or(&[][..], Vec::as_slice);
                         let upper = if cursor.is_empty() { u64::MAX } else { cursor.parse().unwrap() };
                         let end = items.partition_point(|item| item.order.unwrap() < upper);
@@ -1326,6 +1330,17 @@ async fn hosted_transcript_scope_and_wire() {
     daemon.data.lock().unwrap().missing_transcript = true;
     let page = ask(&rpc, "ipc.invoke", page_request(1)).await.unwrap();
     assert_eq!(fleet_relay::codec::write(&page).unwrap(), empty);
+    {
+        let mut data = daemon.data.lock().expect("daemon data");
+        data.page_calls.clear();
+        data.fail_session_after_transcript = true;
+    }
+    let result = ask(&rpc, "ipc.invoke", page_request(1)).await;
+    assert_eq!(
+        daemon.data.lock().unwrap().page_calls,
+        ["GetSession", "GetTranscript", "GetSession"]
+    );
+    error_code(result, "remote_snapshot_unavailable");
     daemon.data.lock().unwrap().fail_session = Some(tokio::sync::oneshot::channel().1);
     let result = ask(&rpc, "ipc.invoke", page_request(2)).await;
     error_code(result, "remote_snapshot_unavailable");

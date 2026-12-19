@@ -383,7 +383,7 @@ pub fn run_catalog_check() -> Result<Vec<CatalogStep>> {
         vec![relist()],
         Notify::Allowed,
         &[
-            Command::ListHarnesses,
+            Command::ListHarnesses(0),
             Command::LoadOnRestart,
             Command::LoadUsageResume,
             Command::LoadScheduled,
@@ -402,7 +402,7 @@ pub fn run_catalog_check() -> Result<Vec<CatalogStep>> {
         Notify::Allowed,
         &[
             Command::ListEndpoints,
-            Command::ListHarnesses,
+            Command::ListHarnesses(0),
             Command::LoadOnRestart,
             Command::LoadUsageResume,
             Command::LoadScheduled,
@@ -427,7 +427,7 @@ pub fn run_catalog_check() -> Result<Vec<CatalogStep>> {
         &[
             Command::ListPlugins,
             Command::LoadProjectPlugins(project),
-            Command::ListHarnesses,
+            Command::ListHarnesses(0),
             Command::ListMcpServers,
             Command::LoadOnRestart,
             Command::LoadUsageResume,
@@ -448,7 +448,7 @@ pub fn run_catalog_check() -> Result<Vec<CatalogStep>> {
         "harness models",
         events(&[Catalog::Harnesses], 5),
         Notify::Never,
-        &[Command::ListHarnesses],
+        &[Command::ListHarnesses(0)],
     )?;
     Ok(check.steps)
 }

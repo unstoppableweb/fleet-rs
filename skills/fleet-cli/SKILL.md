@@ -479,11 +479,14 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   it. `canopy open` hands the caller a single-use link to the signed-in web account.
   One opt-in: when the person sets `[mcp_servers] agent_sign_in = true` in fleetd's
   `config.toml`, an agent session may run `fleet mcp-server login <name>` (start, wait,
-  finish with a pasted callback, cancel) when the person asks for it. The person still
-  approves the sign-in in the browser, and fleetd audits each call with your session and
-  the server. `fleet mcp-server logout`, every Canopy command and every other person-only
-  command stay refused, and so does any caller over Remote Control or one fleetd cannot
-  verify. Never turn the setting on yourself: it is the person's to set.
+  finish with a pasted callback, cancel) when the person asks for it.
+  fleetd must identify the local agent session by its session ID. It must also
+  verify the process tree from the caller to the session's harness root.
+  fleetd refuses sign-in if it has only a session credential or if the ancestry check fails.
+  The person still approves the sign-in in the browser. fleetd audits each call
+  with your session and the server. This exception does not include `fleet mcp-server
+  logout`, Canopy commands or other person-only commands. fleetd still refuses
+  Remote Control and unverified callers. Never enable the setting yourself.
 - There are no idempotency keys on the CLI (the MCP tools have them). Re-running
   `fleet project add` for the same path creates a second project, so list first.
 - Output on `--wait`: assistant text streams to stdout; tool calls, approval
@@ -556,7 +559,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 | Plugins and managed MCP selection | `fleet project plugins <p> --enable X --enable-mcp NAME`, `fleet session plugins <ses> --disable-mcp NAME`, `fleet session new --mcp-server NAME` |
 | List managed and plugin servers | `fleet mcp-server list [--json]` |
 | Show one server | `fleet mcp-server show <name> [--json]` |
-| Sign in to OAuth (only when the person asks; agents only with `[mcp_servers] agent_sign_in`) | `fleet mcp-server login <name> [--no-browser] [--json]` |
+| Sign in to OAuth when the person asks. Agents need `[mcp_servers] agent_sign_in` and a verified local session (see Ground rules). | `fleet mcp-server login <name> [--no-browser] [--json]` |
 | Sign out of OAuth | `fleet mcp-server logout <name> [--json]` |
 | Show auth state and readiness | `fleet mcp-server status [<name>] [--json]` |
 | Add stdio server | `fleet mcp-server add <name> --command CMD [--arg ARG]... [--env KEY[=<ref>]]... [--description TEXT] [--json]` |
@@ -2072,6 +2075,19 @@ An agent must ask the person to run these commands in their own terminal.
 An agent must never run these commands or try to bypass a daemon refusal.
 Status and devices are reads that an agent can use.
 The daemon's refusal text passes through unchanged.
+
+Only the person can use `fleet remote messaging`, even to view settings. Ask them to run it in their own terminal.
+`fleet remote messaging` and `fleet remote messaging show` show the settings for the current Canopy origin.
+`fleet remote messaging master on|off` changes the master switch without changing channel settings.
+Master kill switch: ON by default, enables nothing by itself, stops every channel at once when OFF.
+Turning it ON again resumes channels whose own switch is ON and that have a worktree.
+`fleet remote messaging channel <slack|telegram|discord> [--enabled on|off] [--worktree ID | --clear-worktree] [--model MODEL | --clear-model]` changes one channel.
+Supply at least one option. Omitted options keep their values. Use the worktree ID from `fleet wt list`.
+`--clear-worktree` removes the worktree. `--clear-model` removes the model choice. Do not set and clear the same field together.
+Each channel starts off and needs both switches on and a worktree. The model is optional.
+Each command shows the master switch and the three supported channels. Use `--json` for the full record.
+The help lists starting limits only: text 4,000 characters, 3 sessions per channel, 1 message per 2 seconds per channel.
+Fleet does not store or enforce these limits. It does not deliver messages yet.
 
 The person runs `fleet remote pair` in their own terminal.
 Pair opens a ten-minute pairing window and prints the link and its expiry on stdout.

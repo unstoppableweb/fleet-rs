@@ -620,6 +620,8 @@ pub struct AppState {
     pub dev_harnesses: bool,
     /// The harness list is due: the connection just came up.
     harnesses_due: bool,
+    pub(crate) harnesses_failed: bool,
+    harnesses_seen: u64,
     /// Every action the UI asked for, in order (the headless harness checks
     /// what a click sends, and so do the GUI tests; there is no bridge to
     /// receive it).
@@ -686,6 +688,21 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub(crate) fn picker_ready(&self) -> bool {
+        let ConnState::Connected(daemon) = &self.conn else {
+            return false;
+        };
+        !self.harnesses.awaiting_refresh
+            && self
+                .harnesses
+                .select_source
+                .is_none_or(|source| source == daemon.select_source())
+    }
+
+    pub(crate) fn can_offer_select(&self) -> bool {
+        self.harnesses.select_source.is_some() && self.picker_ready()
+    }
+
     /// Whether the connected daemon can fork sessions
     /// (`feature::SESSION_FORK`).
     #[must_use]
@@ -942,6 +959,8 @@ impl AppState {
             added_project: None,
             dev_harnesses: demo,
             harnesses_due: false,
+            harnesses_failed: false,
+            harnesses_seen: 0,
             import: ImportFlow::new(),
             daemon_outdated: false,
             seen_daemon: None,
@@ -1146,7 +1165,18 @@ impl AppState {
                     self.plugins.apply_project(project, selection);
                     true
                 }
-                Update::Harnesses(catalog) => {
+                Update::Harnesses(seq, _) | Update::HarnessesFailed(seq)
+                    if seq <= self.harnesses_seen =>
+                {
+                    false
+                }
+                Update::HarnessesFailed(seq) => {
+                    self.harnesses_seen = seq;
+                    self.harnesses_failed = true;
+                    true
+                }
+                Update::Harnesses(seq, catalog) => {
+                    self.harnesses_seen = seq;
                     // A re-read after a `harnesses` change that brought the
                     // same list changes nothing shown.
                     let differs = *catalog != self.harnesses;
@@ -1154,7 +1184,7 @@ impl AppState {
                         self.harnesses = *catalog;
                         self.harnesses_rev += 1;
                     }
-                    differs
+                    std::mem::take(&mut self.harnesses_failed) || differs
                 }
                 Update::SettingSources(result) => {
                     self.settings.setting_sources.loaded(result);
@@ -1635,6 +1665,7 @@ impl AppState {
         // The harness list comes with every new connection (a restarted
         // daemon may have other agents and models).
         if fresh {
+            self.harnesses.awaiting_refresh = self.harnesses.select_source.is_some();
             self.harnesses_due = true;
             // A refusal was about the daemon of the last connection: a new
             // or restarted one may serve Focus Mode, so the toggle tries again.
@@ -2138,10 +2169,8 @@ impl AppState {
     /// Asks the daemon for its harnesses and their models (cheap: it answers
     /// from caches). Called when the connection comes up and whenever a
     /// picker opens, so a model list the daemon refreshed meanwhile shows.
-    pub fn refresh_harnesses(&self, cx: &mut Context<'_, Self>) {
-        if let Some(bridge) = cx.try_global::<Bridge>() {
-            bridge.send(Command::ListHarnesses);
-        }
+    pub fn refresh_harnesses(&mut self, cx: &mut Context<'_, Self>) {
+        self.send_command(Command::list_harnesses(), cx);
     }
 
     /// Opens the import flow: looks for Canopy data (an import still running
@@ -2346,7 +2375,7 @@ impl AppState {
             endpoints.then_some(Command::ListEndpoints),
             setting_sources.then_some(Command::LoadSettingSources),
             limits.then_some(Command::LoadLimits),
-            harnesses.then_some(Command::ListHarnesses),
+            harnesses.then(Command::list_harnesses),
             mcp_servers.then_some(Command::ListMcpServers),
             on_restart.then_some(Command::LoadOnRestart),
             usage_resume.then_some(Command::LoadUsageResume),
