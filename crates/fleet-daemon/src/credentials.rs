@@ -510,7 +510,9 @@ impl Credentials {
         let binding = self.inner.lock().last_binding(identity);
         let status = (self.probe)(identity);
         let mut inner = self.inner.lock();
-        if inner.last_binding(identity) != binding {
+        if let Some(current) = inner.last_binding(identity)
+            && Some(current) != binding
+        {
             return (inner, Liveness::Unknown);
         }
         if status == Liveness::Gone {
@@ -1020,6 +1022,18 @@ mod tests {
         );
         assert_eq!(result.0, Liveness::Unknown);
         assert_eq!(registry.recorded_floor(identity), Some(PermissionMode::Ask));
+
+        let sweep = || {
+            super::DURING_LIVENESS
+                .sync_scope(Box::new(|| Liveness::Gone), || registry.sweep_exited());
+            assert_eq!(registry.recorded_floor(identity), None);
+        };
+        let result = during_probe(
+            Liveness::Gone,
+            || registry.queued_process_floor(identity),
+            sweep,
+        );
+        assert_eq!(result.0, Liveness::Gone);
     }
 
     fn proof(credential: &SessionCredential, nonce: &Nonce) -> SessionProof {
