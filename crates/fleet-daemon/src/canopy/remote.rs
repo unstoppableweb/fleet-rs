@@ -357,13 +357,31 @@ impl RemoteService {
 
     async fn set_remote_messaging(
         self: &Arc<Self>,
-        change: MessagingChange,
+        mut change: MessagingChange,
     ) -> ServiceResult<RemoteMessaging> {
+        if let MessagingChange::Channel {
+            model: fleet_core::Change::Set(model),
+            ..
+        } = &mut change
+        {
+            let trimmed = model.trim();
+            if !(1..=256).contains(&trimmed.len()) {
+                return Err(ServiceError::invalid(
+                    "Model must contain 1 to 256 UTF-8 bytes",
+                ));
+            }
+            if trimmed.len() != model.len() {
+                *model = trimmed.to_owned();
+            }
+        }
         let owner = Arc::clone(self);
         self.finish(async move {
             let _commit = owner.commit.lock().await;
             let mut settings = owner.get_remote_messaging();
             settings.apply(change);
+            if settings == owner.inner.lock().messaging {
+                return Ok(settings);
+            }
             owner.save("messaging", &settings).await?;
             owner.inner.lock().messaging.clone_from(&settings);
             owner.announce();

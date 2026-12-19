@@ -13,6 +13,7 @@ use fleet_protocol::{RequestBody, ResponseBody};
 use data_encoding::BASE64URL_NOPAD;
 use fleet_canopy::Origin;
 use fleet_core::{
+    Change, WorktreeId,
     canopy::CanopySignInResult,
     remote::{
         AdmitRefusal, LeaseEnd, MintFailure, PairingOutcome, PairingRequest, RemoteErrorReason,
@@ -58,7 +59,7 @@ async fn messaging_defaults_have_no_targets() {
     let settings = rig.remote.get_remote_messaging();
     assert!(settings.master);
     for channel in [Slack, Telegram, Discord] {
-        let target = &settings.channels[&channel];
+        let target = &settings.channels[channel.as_str()];
         assert!(!target.enabled);
         assert_eq!(target.worktree, None);
         assert_eq!(target.model, None);
@@ -70,9 +71,9 @@ async fn messaging_defaults_have_no_targets() {
 fn messaging_needs_master_channel_and_worktree() {
     let mut settings = RemoteMessaging::default();
     let channel = MessagingChannel::Telegram;
-    settings.channels.get_mut(&channel).unwrap().enabled = true;
+    settings.channels.get_mut("telegram").unwrap().enabled = true;
     assert!(!settings.active(channel));
-    settings.channels.get_mut(&channel).unwrap().worktree = Some(fleet_core::WorktreeId::new());
+    settings.channels.get_mut("telegram").unwrap().worktree = Some(WorktreeId::new());
     assert!(settings.active(channel));
     settings.master = false;
     assert!(!settings.active(channel));
@@ -82,17 +83,17 @@ fn messaging_needs_master_channel_and_worktree() {
 fn messaging_master_leaves_channels_off() {
     let mut settings = RemoteMessaging::default();
     let channel = MessagingChannel::Discord;
-    settings.channels.get_mut(&channel).unwrap().worktree = Some(fleet_core::WorktreeId::new());
+    settings.channels.get_mut("discord").unwrap().worktree = Some(WorktreeId::new());
     for enabled in [false, true] {
         settings.apply(MessagingChange::Master { enabled });
         assert_eq!(settings.master, enabled);
         assert!(!settings.active(channel));
-        assert!(!settings.channels[&channel].enabled);
+        assert!(!settings.channels["discord"].enabled);
     }
 }
 
-async fn messaging(paths: &Paths, canopy_origin: Origin, body: RequestBody) -> RemoteMessaging {
-    let kernel = fleet_daemon::test_support::open(
+async fn messaging_kernel(paths: &Paths, canopy_origin: Origin) -> Arc<fleet_daemon::Kernel> {
+    fleet_daemon::test_support::open(
         paths.clone(),
         DaemonConfig {
             canopy_origin,
@@ -102,8 +103,11 @@ async fn messaging(paths: &Paths, canopy_origin: Origin, body: RequestBody) -> R
         Supervisor::new(),
     )
     .await
-    .expect("open messaging test kernel");
-    let mut events = kernel
+    .expect("open messaging test kernel")
+}
+
+fn messaging_events(kernel: &fleet_daemon::Kernel) -> fleet_daemon::bus::Subscription {
+    kernel
         .bus()
         .subscribe(
             SubscriptionFilter {
@@ -112,7 +116,12 @@ async fn messaging(paths: &Paths, canopy_origin: Origin, body: RequestBody) -> R
             },
             None,
         )
-        .expect("subscribe to catalog changes");
+        .expect("subscribe to catalog changes")
+}
+
+async fn messaging(paths: &Paths, canopy_origin: Origin, body: RequestBody) -> RemoteMessaging {
+    let kernel = messaging_kernel(paths, canopy_origin).await;
+    let mut events = messaging_events(&kernel);
     let mut ctx = RequestCtx::internal();
     ctx.caller = fleet_daemon::ctx::Caller::Person;
     let write = matches!(body, RequestBody::SetRemoteMessaging(_));
@@ -131,25 +140,138 @@ async fn messaging(paths: &Paths, canopy_origin: Origin, body: RequestBody) -> R
     settings
 }
 
+fn slack(
+    enabled: Option<bool>,
+    worktree: Change<WorktreeId>,
+    model: Change<String>,
+) -> RequestBody {
+    RequestBody::SetRemoteMessaging(MessagingChange::Channel {
+        channel: MessagingChannel::Slack,
+        enabled,
+        worktree,
+        model,
+    })
+}
+
 #[tokio::test]
 async fn messaging_survives_store_restart() {
     let temp = tempfile::tempdir().unwrap();
     let paths = Paths::new(temp.path().join("fleet"));
-    let channel = MessagingChannel::Slack;
-    let worktree = Some(fleet_core::WorktreeId::new());
-    let change = RequestBody::SetRemoteMessaging(MessagingChange::Channel {
-        channel,
-        enabled: Some(true),
-        worktree,
-        model: Some("small".into()),
-    });
+    let worktree = WorktreeId::new();
+    let change = slack(
+        Some(true),
+        Change::Set(worktree),
+        Change::Set("small".into()),
+    );
     let origin = Origin::production();
     let saved = messaging(&paths, origin.clone(), change).await;
-    let settings = messaging(&paths, origin, RequestBody::GetRemoteMessaging).await;
-    assert!(settings.active(channel));
-    assert_eq!(settings.channels[&channel].worktree, worktree);
-    assert_eq!(settings.channels[&channel].model.as_deref(), Some("small"));
+    let settings = messaging(&paths, origin.clone(), RequestBody::GetRemoteMessaging).await;
+    assert!(settings.active(MessagingChannel::Slack));
+    assert_eq!(settings.channels["slack"].worktree, Some(worktree));
+    assert_eq!(settings.channels["slack"].model.as_deref(), Some("small"));
     assert_eq!(settings, saved);
+    let keep = slack(Some(false), Change::Keep, Change::Keep);
+    let off = messaging(&paths, origin.clone(), keep).await;
+    assert_eq!(off.channels["slack"].worktree, Some(worktree));
+    assert_eq!(off.channels["slack"].model.as_deref(), Some("small"));
+    let clear = slack(None, Change::Reset, Change::Reset);
+    let reset = messaging(&paths, origin.clone(), clear).await;
+    assert_eq!(reset, RemoteMessaging::default());
+    assert_eq!(
+        messaging(&paths, origin, RequestBody::GetRemoteMessaging).await,
+        reset
+    );
+}
+
+#[tokio::test]
+async fn messaging_keeps_unknown_channels_across_store_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(temp.path().join("fleet"));
+    let origin = Origin::production();
+    let kernel = messaging_kernel(&paths, origin.clone()).await;
+    let value = json!({"master":true, "channels":{
+        "webhook":{"enabled":true, "worktree":WorktreeId::new(), "extra":1},
+        "other":{"model":"small"}
+    }});
+    kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::PutKv {
+            key: format!("remote.messaging/{}", origin.key()),
+            value: serde_json::to_vec(&value).unwrap(),
+        })
+        .await
+        .unwrap();
+    kernel.shutdown().await;
+    drop(kernel);
+    let change = RequestBody::SetRemoteMessaging(MessagingChange::Master { enabled: false });
+    messaging(&paths, origin.clone(), change).await;
+    let settings = messaging(&paths, origin, RequestBody::GetRemoteMessaging).await;
+    assert_eq!(settings.channels.len(), 5);
+    assert!(settings.channels["webhook"].enabled);
+    assert_eq!(settings.channels["other"].model.as_deref(), Some("small"));
+    for name in ["slack", "telegram", "discord"] {
+        assert!(!settings.channels[name].enabled);
+    }
+}
+
+#[tokio::test]
+async fn messaging_model_uses_trimmed_utf8_bytes() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(temp.path().join("fleet"));
+    let origin = Origin::production();
+    let model = "é".repeat(128);
+    let set = |value| slack(None, Change::Keep, Change::Set(value));
+    let saved = messaging(&paths, origin.clone(), set(format!(" {model} "))).await;
+    assert_eq!(saved.channels["slack"].model.as_ref(), Some(&model));
+    let kernel = messaging_kernel(&paths, origin.clone()).await;
+    for invalid in [String::new(), " \t\n".into(), format!("{model}a")] {
+        let result = kernel.handle(&RequestCtx::internal(), set(invalid)).await;
+        assert_eq!(
+            result.err().map(|error| error.code),
+            Some(ErrorCode::InvalidRequest)
+        );
+        assert_eq!(kernel.remote_control().get_remote_messaging(), saved);
+    }
+    kernel.shutdown().await;
+    drop(kernel);
+    assert_eq!(
+        messaging(&paths, origin, RequestBody::GetRemoteMessaging).await,
+        saved
+    );
+}
+
+#[tokio::test]
+async fn messaging_unchanged_requests_skip_save_and_notice() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(temp.path().join("fleet"));
+    let kernel = messaging_kernel(&paths, Origin::production()).await;
+    let ctx = RequestCtx::internal();
+    let set = slack(Some(true), Change::Keep, Change::Set("small".into()));
+    let saved = kernel.handle(&ctx, set.clone()).await.unwrap();
+    kernel.deps.catalogs.flush_now();
+    let mut events = messaging_events(&kernel);
+    rusqlite::Connection::open(&paths.db).unwrap().execute_batch(
+        "CREATE TRIGGER watch_messaging BEFORE INSERT ON kv WHEN NEW.key LIKE 'remote.messaging/%'
+         BEGIN SELECT RAISE(ABORT, 'unexpected settings write'); END;",
+    ).unwrap();
+    for body in [set, slack(None, Change::Keep, Change::Keep)] {
+        let reply = kernel.handle(&ctx, body).await;
+        assert_eq!(reply, Ok(saved.clone()));
+        kernel.deps.catalogs.flush_now();
+        while let Some(Some(delivery)) = events.next().now_or_never() {
+            if let Delivery::Event(event) = delivery {
+                assert!(
+                    !matches!(
+                        *event.body,
+                        EventBody::CatalogChanged(fleet_protocol::Catalog::RemoteControl)
+                    ),
+                    "unexpected remote notice"
+                );
+            }
+        }
+    }
+    kernel.shutdown().await;
 }
 
 #[tokio::test]

@@ -2309,6 +2309,61 @@ fn delegation_delivery_outcomes_wire_contract() {
 }
 
 #[test]
+fn messaging_accepts_distinct_unknown_channels_only_in_settings() {
+    let response = serde_json::json!({"type":"remote_messaging", "data":{
+        "master":true, "channels":{
+            "webhook":{"enabled":true, "worktree":worktree_id(), "extra":1},
+            "other":{"model":"small"}
+        }
+    }});
+    let request = serde_json::json!({"method":"set_remote_messaging", "params":{
+        "scope":"channel", "channel":"webhook", "enabled":true
+    }});
+    for codec in CODECS {
+        let frame = Frame::encode_message(codec, &response).unwrap();
+        let ResponseBody::RemoteMessaging(settings) = frame.decode_message().unwrap() else {
+            panic!("expected messaging settings")
+        };
+        assert_eq!(settings.channels.len(), 5);
+        assert!(settings.channels["webhook"].enabled);
+        assert_eq!(settings.channels["other"].model.as_deref(), Some("small"));
+        let frame = Frame::encode_message(codec, &request).unwrap();
+        assert!(frame.decode_message::<RequestBody>().is_err());
+    }
+}
+
+#[test]
+fn messaging_distinguishes_absent_null_and_value_in_both_codecs() {
+    use fleet_core::remote::{MessagingChange, MessagingChannel};
+
+    for (worktree, model, fields) in [
+        (Change::Keep, Change::Keep, ""),
+        (
+            Change::Reset,
+            Change::Reset,
+            r#","worktree":null,"model":null"#,
+        ),
+        (
+            Change::Set(worktree_id()),
+            Change::Set("small".into()),
+            r#","worktree":"wt_00000000000000000000000208","model":"small""#,
+        ),
+    ] {
+        let body = RequestBody::SetRemoteMessaging(MessagingChange::Channel {
+            channel: MessagingChannel::Slack,
+            enabled: None,
+            worktree,
+            model,
+        });
+        let wire = format!(
+            r#"{{"method":"set_remote_messaging","params":{{"scope":"channel","channel":"slack"{fields}}}}}"#
+        );
+        assert_eq!(json(&body), wire);
+        round_trip(&body);
+    }
+}
+
+#[test]
 fn remote_control_wire_shape_is_golden() {
     assert_eq!(
         json(&remote_control()),

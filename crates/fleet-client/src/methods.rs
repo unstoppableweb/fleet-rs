@@ -1195,6 +1195,8 @@ impl Client {
         expect!(self, RequestBody::GetRemoteMessaging, ResponseBody::RemoteMessaging(settings) => settings)
     }
 
+    /// For channel worktree and model, `Change::Keep` leaves the value in place,
+    /// `Change::Reset` clears it and `Change::Set` supplies a value.
     pub async fn set_remote_messaging(&self, change: MessagingChange) -> Result<RemoteMessaging> {
         expect!(self, RequestBody::SetRemoteMessaging(change), ResponseBody::RemoteMessaging(settings) => settings)
     }

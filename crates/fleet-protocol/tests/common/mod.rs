@@ -1126,9 +1126,9 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
         RequestBody::GetRemoteMessaging,
         RequestBody::SetRemoteMessaging(fleet_core::remote::MessagingChange::Channel {
             channel: fleet_core::remote::MessagingChannel::Slack,
-            enabled: Some(true),
-            worktree: Some(worktree_id()),
-            model: Some("small".into()),
+            enabled: None,
+            worktree: fleet_core::Change::Set(worktree_id()),
+            model: fleet_core::Change::Reset,
         }),
     ]
 }
