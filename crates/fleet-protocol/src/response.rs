@@ -948,6 +948,8 @@ pub enum ResponseBody {
     CanopyAccount(fleet_core::canopy::CanopyAccount),
     /// Answer to the Remote Control methods.
     RemoteControl(fleet_core::remote::RemoteControl),
+    /// Answer to `get_remote_messaging` and `set_remote_messaging`.
+    RemoteMessaging(fleet_core::remote::RemoteMessaging),
     /// The one-time answer to `open_remote_pairing`. `Debug` redacts the link.
     RemotePairingLink(fleet_core::remote::RemotePairingLink),
     /// Authorization URL and attempt deadline.

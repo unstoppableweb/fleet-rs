@@ -345,7 +345,7 @@ impl NewSessionMenu {
             .read(cx)
             .harnesses
             .entry_for_session(&self.harness, self.endpoint)
-            .filter(|entry| ri_fixed_mode(entry))
+            .filter(|entry| single_mode_acp(entry))
             .map_or(&[], |entry| entry.caps.permission_modes.as_slice())
     }
 
@@ -702,10 +702,9 @@ impl Render for NewSessionMenu {
     }
 }
 
-pub(super) fn ri_fixed_mode(entry: &HarnessEntry) -> bool {
-    entry.harness.kind == HarnessKind::Acp
-        && entry.harness.agent.as_deref() == Some("ri")
-        && entry.caps.permission_modes.as_slice() == [PermissionMode::FullAccess]
+pub(super) fn single_mode_acp(entry: &HarnessEntry) -> bool {
+    let single = entry.caps.permission_modes.len() == 1;
+    entry.harness.kind == HarnessKind::Acp && single
 }
 
 fn selected_permission(offered: &[PermissionMode], remembered: PermissionMode) -> PermissionMode {

@@ -469,6 +469,7 @@ async fn open_acp_lifecycle_kernel(
     let mut known = KnownAgentCaps::default();
     known.resume = !matches!(resume, AcpFixtureResume::Unsupported);
     let mut agent = AcpAgentConfig::new("lifecycle-fixture", "/bin/sh")
+        .permission_modes(vec![PermissionMode::Ask, PermissionMode::Plan])
         .args([
             "-c",
             script,

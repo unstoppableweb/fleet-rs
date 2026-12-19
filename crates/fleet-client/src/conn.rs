@@ -126,6 +126,8 @@ pub(crate) struct Shared {
     closed: watch::Sender<Option<DisconnectReason>>,
     /// Cancelled when the connection is closed, for either task.
     cancel: CancellationToken,
+    #[cfg(windows)]
+    pub(crate) pipe: Mutex<Option<std::os::windows::io::OwnedHandle>>,
 }
 
 impl Shared {
@@ -140,6 +142,8 @@ impl Shared {
             out,
             closed: watch::channel(None).0,
             cancel: CancellationToken::new(),
+            #[cfg(windows)]
+            pipe: Mutex::new(None),
         })
     }
 
@@ -214,6 +218,8 @@ impl Shared {
             let _ = reply.send(Err(ClientError::Disconnected(reason.clone())));
         }
         drop(subs); // closes every subscription queue
+        #[cfg(windows)]
+        drop(self.pipe.lock().take());
         self.closed.send_replace(Some(reason));
         self.cancel.cancel();
     }

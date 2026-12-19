@@ -8854,13 +8854,14 @@ impl Actor {
             .stall_timeout()
             .min(Duration::from_secs(10));
         let reply_limit = self.tuning.close_timeout.min(Duration::from_secs(5));
+        let end = started + STORE_TIMEOUT + local_limit + reply_limit;
         let mut attempt = None;
         let mut exit_settlement = None;
         if let Some(journal) = &self.shared.journal
             && !self.shared.unresolved_open.load(Ordering::Acquire)
         {
-            let bound = (started + STORE_TIMEOUT + local_limit + reply_limit + STORE_TIMEOUT)
-                .saturating_duration_since(Instant::now());
+            let due = end + STORE_TIMEOUT;
+            let bound = due.saturating_duration_since(Instant::now());
             let deadline = fleet_core::Timestamp(
                 fleet_core::Timestamp::now()
                     .0
@@ -8891,6 +8892,9 @@ impl Actor {
         let deadline = self.shared.conn.control_deadline(
             (Instant::now() + local_limit).min(started + STORE_TIMEOUT + local_limit),
         );
+        if timed_out {
+            self.shared.conn.limit_watchdog_drain(deadline);
+        }
         let (unstarted, drained) = self
             .drain_queue(rx, process, connection_lost, &mut waiters, deadline)
             .await;
@@ -8989,8 +8993,7 @@ impl Actor {
                 .await
                 .unwrap_or(false);
         }
-        let reply_deadline =
-            (Instant::now() + reply_limit).min(started + STORE_TIMEOUT + local_limit + reply_limit);
+        let reply_deadline = (Instant::now() + reply_limit).min(end);
         let mut settled = !native_close;
         let mut close_dispatched = false;
         let mut close_confirmed = false;
@@ -9070,6 +9073,13 @@ impl Actor {
         {
             journal.journal.remember_closed(key, *id);
         }
+        if timed_out && emit && !close_confirmed {
+            self.shared.release_wire();
+            let until = self.shared.conn.control_deadline(end);
+            let reap = self.shared.conn.prompts.wait_for_exit();
+            let _ = tokio::time::timeout_at(until, reap).await;
+        }
+        let commit_by = Instant::now().min(end) + STORE_TIMEOUT;
         let committed = attempt.map(|(key, attempt)| {
             let (committed, received) = oneshot::channel();
             let outcome = error.as_ref().map_or(Ok(()), |reason| {
@@ -9082,9 +9092,7 @@ impl Actor {
                 key: key.clone(),
                 attempt,
                 outcome,
-                commit_before: (Instant::now() + STORE_TIMEOUT)
-                    .min(started + STORE_TIMEOUT + local_limit + reply_limit + STORE_TIMEOUT)
-                    .into_std(),
+                commit_before: commit_by.into_std(),
                 committed,
             });
             (received, key, attempt)
@@ -9094,7 +9102,17 @@ impl Actor {
         }
         if emit {
             let event = self.shared.conn.prompts.exit_event(close_confirmed, error);
-            emit = if Instant::now() >= deadline {
+            emit = if timed_out && matches!(event, HarnessEvent::Exited { .. }) {
+                let conn = &self.shared.conn;
+                let mut sent = false;
+                let send = self.sink.send_durable_with(|| {
+                    let cutoff = conn.control_deadline(commit_by);
+                    sent = Instant::now() < cutoff;
+                    sent.then_some(event)
+                });
+                let _ = tokio::time::timeout_at(conn.control_deadline(commit_by), send).await;
+                sent
+            } else if Instant::now() >= deadline {
                 self.sink.try_send(event)
             } else {
                 matches!(
@@ -9104,9 +9122,14 @@ impl Actor {
             };
         }
         if let Some((committed, key, attempt)) = committed {
+            let ack_by = if timed_out {
+                commit_by
+            } else {
+                Instant::now() + STORE_TIMEOUT
+            };
             let confirmed = emit
                 && matches!(
-                    tokio::time::timeout(STORE_TIMEOUT, committed).await,
+                    tokio::time::timeout_at(ack_by, committed).await,
                     Ok(Ok(true))
                 );
             if let Some(journal) = &self.shared.journal {

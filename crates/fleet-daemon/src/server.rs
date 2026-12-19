@@ -1207,13 +1207,20 @@ mod win_tests {
             build: None,
         };
         let (me, other) = (std::process::id(), u32::MAX - 7);
-        let (_, h) = win_pipe::verify_peer_and_job(me, None).unwrap();
+        let h = fleet_core::win_ipc_acl::verify_process_same_user_access(me, 0x0010_1000).unwrap();
+        let no = std::sync::atomic::AtomicBool::new(false);
         for _ in 0..2 {
             let lock = InstanceLock::acquire(&paths).await.unwrap();
             let (_l, _f, _t, mut s) = Server::publish_ipc(&paths, &info, None, lock).unwrap();
             (s.daemon, s.shared_before_started) = (peer::DaemonSession::Leads(other), vec![]);
-            let cls =
-                peer::classify_windows_blocking(Some(me), Some(h.as_handle()), other, false, &s);
+            let cls = peer::classify_windows_blocking(
+                Some(me),
+                Some(h.as_handle()),
+                other,
+                false,
+                &s,
+                &no,
+            );
             let rec = std::fs::read_to_string(paths.run_dir.join("shared-session")).unwrap();
             assert!(!old.exists() && s.shared_unknown && cls == peer::PeerClass::Uncertain);
             assert!(rec.lines().any(|line| line == "unknown leader"));

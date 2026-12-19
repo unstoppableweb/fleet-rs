@@ -326,6 +326,10 @@ Create and change things:
   `permission_modes = ["full_access"]` support only
   `permission_mode: "full_access"`. Fleet uses that mode when the field is
   omitted, subject to the caller's permission floor.
+  Use `fleet harnesses --json` where CLI access is available to inspect
+  each ACP agent's permission modes.
+  If the agent lists one mode, an explicit request for a different mode
+  returns `InvalidRequest` without launching the agent.
 
   To enable the ri preset, set `[ri].binary` to the absolute path of the ri
   executable and restart `fleetd`. Fleet launches the preset from that path and

@@ -3074,18 +3074,22 @@ that harness is gone or at its usage limit and costs no model call.
     Every non-read remote request, and every remote refusal, is audited
     with its device and kind.
   - *Process tree (authority).* From the peer pid (`LOCAL_PEERPID` /
-    `SO_PEERCRED` on Unix; `GetNamedPipeClientProcessId` with a pinned peer
-    handle on Windows, where `agents_job` Job Object membership establishes
-    `Agent` and a complete handle-pinned `NtQueryInformationProcess` ancestry
-    walk to a kernel root — or `ParentGone` only when the daemon is detached
-    (`Leads`) with no current or prior shared console (`shared-session` empty)
-    and no wall-clock reliance — establishes `Outside`, while `ParentGone`
-    under any current or prior shared console, `ERROR_ACCESS_DENIED` hops,
-    reversed-clock or reused parents, incomplete walks, and indeterminate or
-    agent-started daemon sessions fail closed to `Uncertain`; Windows clients
-    verify the server's `TokenUser` SID, discovery PID, and
-    `Welcome.daemon.pid`, matching Unix same-UID parity while wire-protocol
-    mutual proof in `Welcome` remains a tracked follow-up),
+    `SO_PEERCRED` on Unix; on Windows, `GetNamedPipeClientProcessId` with a
+    pinned peer handle captured at accept and verified alive after the first
+    client read via `ImpersonateNamedPipeClient` `TokenUser` SID and
+    `TokenStatistics` `AuthenticationId`, where `agents_job` Job Object
+    membership is required for `Agent` and a handle-pinned
+    `NtQueryInformationProcess` ancestry walk to a
+    kernel root, or `ParentGone` from an absent or exited parent only when the
+    daemon is detached (`Leads`) with no current or prior shared console
+    (`shared-session` empty), establishes `Outside`, while `ParentGone` under
+    a shared console, `ERROR_ACCESS_DENIED` ancestors (no snapshot fallback),
+    reversed-clock or cyclic walks (`Incomplete`), non-job processes claiming
+    the daemon as parent, and indeterminate or agent-started daemon sessions
+    fail closed to `Uncertain`; Windows clients verify the server's
+    `TokenUser` SID, discovery PID, and `Welcome.daemon.pid`, matching Unix
+    same-UID parity while wire-protocol mutual proof in `Welcome` remains a
+    tracked follow-up),
     `server::peer::classify` decides:
     - **InProcess:** the daemon itself. Tests are the person; the external
       HTTP MCP bridge is `Unverified`.
@@ -4959,8 +4963,13 @@ updates instead:
      build-id check. A same-uid process whose location cannot be read
      (Linux hides `/proc/<pid>/{cwd,exe}` of a non-dumpable process such as
      `ssh-agent`, even from its owner) is skipped, not a refusal; it would
-     otherwise fail every reuse on such a machine. Any other enumeration
-     failure, or a survivor, leaves the old row as it was.
+     otherwise fail every reuse on such a machine. On macOS, if the
+     initial BSD process info read returns `EPERM` or `ESRCH`, the
+     sweep skips the PID only if neither cwd nor executable points
+     inside the checkout. If either points inside, reuse stops because
+     the sweep cannot verify the process identity. Unexpected probe
+     errors, other enumeration failures, and surviving holders also
+     stop reuse and leave the old row unchanged.
   5. The new branch is created alone (`git branch -- <b> <oid>`, which proves
      ownership; never `switch -C`).
   6. One store batch writes the durable intent (an operation:
@@ -6721,7 +6730,7 @@ a paused clock and injected reaper outcomes; no live agent calls or sleeps.
 | 5. Stop at the seal limit | Strictly seal the route when Stop commits, not its right to send terminal controls. The seal was already charged at binding, so closing the route cannot overflow the ledger. Detaching dispatch does not release the ID or terminal lease. When supported, submit `session/close` after the cancel publication barrier and correlate the reply to that lease within #167's original close bound. Missing a native close response is not a successful native Stop; confirmed reap proves process exit, not durable native close success. Peers keep running. | Stop the route whose binding filled the ledger and hold the close reply. Assert the exact native close is sent once and the lease is retained. Run the success and deadline-expiry branches with the same fixture; only matching success confirms native close. |
 | 6. Seals and route drain | Keep PR 220's three separate seals under its one publication gate. Interrupt seals automatic admission on the current route and sweeps held work. Strict-route seal at committed Stop/Park and connection seal at planned wire shutdown or loss cut admission for the route and stream respectively. Seal automatic admission before any output drain. On a still-reserved sealed route, new requests can only get correlated cancellation or refusal; they cannot reach session dispatch. After the route reservation ends, drop new permission requests for that ID and refuse new SDK-owned requests on the old stream. After the connection seal, admit no new requests. Publish held replies (including forms) before `session/cancel` when needed; require cancel publication before `session/close`. Park does not send native close. Use #167 and PR 220's existing bounds: native close has its own budget after route drain, clipped to the shutdown cutoff. No control can overtake a missing acknowledgment. On expiry keep unresolved native work fenced without replaying replies or closing a sibling's transport. | Race an ingress-held form against the last lease's Park with the writer gated. Assert its cancellation precedes any cancel and EOF, with no native close. Verify post-interrupt arrivals can only be cancelled or refused; after a strict route seal a new form gets a correlated refusal and a pooled peer stays live. Stall the same fixture past the drain deadline and assert no control overtakes a held reply. |
 | 7. Monotone retirement | A committed Park marks the source process `Retiring` under the placement gate, even without a subsequent resume. It takes no new reservations and never becomes idle-reusable; bound peers keep working. Park releases the drained route before publishing its terminal event. The last lease release starts one idle epoch; once reply/control drains and settings holds allow it, retire promptly rather than waiting out the TTL. An ordinary, non-retiring empty process remains reusable up to its TTL. | Repeat Park/resume with barriers around last release. Block the terminal event and verify the drained route detaches first. Check the old empty process is retired without advancing the five-minute clock, a still-leased peer keeps working, and a competing placement cannot attach to the retiring process or reset its deadline. |
-| 8. Holds and proof | An unanswered guarded settings request, prompt, or native close cannot be made safe by choosing a fresh stream. A guarded settings reply holds an empty retiring process open until reply or the original empty-process TTL; at expiry it may tear down, but EOF or timeout is not proof. A fenced key or unconfirmed reap stays fail-closed: no attach or permit release without matching proof. Coalesce one background proof pass per native attempt or child identity, bounded by one pool stall budget from its scheduling; expiry leaves the blocker in place. Further supervisor evidence or an allowed #167 owner recheck may supply proof, never reset the original deadline or turn an expired call into success. Show the owner the reason and next action: wait for confirmed reap before retrying placement, or use `fleet session acp-fences` and its eligible bounded `--retry <attempt>` recheck. | Park the last lease with a guarded settings reply held; check no early EOF or resume. Expire the idle and proof clocks with no reply or confirmed reap. Verify retries preserve the deadline, fence, permit and visible guidance; only matching reply or reap proof resolves its own hold, and any separate native close failure still needs #167 proof. |
+| 8. Holds and proof | An unanswered guarded settings request, prompt, or native close cannot be made safe by choosing a fresh stream. A guarded settings reply holds an empty retiring process open until reply or the original empty-process TTL, except that a sole watchdog retirement uses the earlier route drain deadline; at expiry it may tear down, but EOF or timeout is not proof. A fenced key or unconfirmed reap stays fail-closed: no attach or permit release without matching proof. Coalesce one background proof pass per native attempt or child identity, bounded by one pool stall budget from its scheduling; expiry leaves the blocker in place. Further supervisor evidence or an allowed #167 owner recheck may supply proof, never reset the original deadline or turn an expired call into success. Show the owner the reason and next action: wait for confirmed reap before retrying placement, or use `fleet session acp-fences` and its eligible bounded `--retry <attempt>` recheck. | Park the last lease with a guarded settings reply held; check no early EOF or resume. Expire the idle and proof clocks with no reply or confirmed reap. Verify retries preserve the deadline, fence, permit and visible guidance; only matching reply or reap proof resolves its own hold, and any separate native close failure still needs #167 proof. |
 | 9. Placement before cap | Check native holds before inserting a pool key. Reserve both an eligible process slot and the adapter's native ID under the placement gate before leaving it. Index ownership by adapter and native ID across placement keys. Transfer the claim to the registered route; final detach or confirmed reap removes the matching owner. A definite pre-dispatch failure releases the claim; an ambiguous restore retains it until reap. An ID used on one stream does not disqualify another eligible never-used stream. If New or Fork returns a duplicate ID, refuse it without replay and exclude that process from later New or Fork placement, not Continue or its live routes. No further placement after ambiguous failure; switching streams cannot bypass #167 ownership or proof. | Pause Continue after acquiring its slot but before registration. A second Continue for the same ID is busy with either the same key or a different key. Verify refused placements leave no empty keys and an eligible never-used stream can still be selected at the cap. Check indexed duplicate, detach and reap, and the next placement after a duplicate New or Fork reply. |
 | 10. Cap includes retirement | Reserve process capacity before spawn under the placement gate. Count children per placement key across all environment-policy generations. For multiplexing, each key has at most 16 children, including starting, draining, stopping and unconfirmed children. For isolation, a key can host a child per session up to the supported live-session ceiling. Keep at most 16 idle children per key and retire the excess. Retiring children count against their key until confirmed reap. Proven no-child launch failure also releases a permit. EOF and route-seal cleanup do not. With no eligible process at the limit, retire an empty child if needed and wait for reap within the original stall bound. Distinguish a full pool from pending reap. Never retire a leased child for capacity. | Open more than 16 simultaneous sessions with one isolated key. Release them and check that excess children are reaped before the idle timer expires. At the key's limit, grow the removal set and distinguish all slots leased from a pending reap. Release one permit with proof and observe at most one new child. Verify that draining children do not block admission for another key. |
 | 11. Route-local overload | Before PR 220's shared SDK queue, charge route traffic, including notifications, to per-route frame and byte quotas that leave capacity for siblings and controls. Claim the request that trips a quota under the publication gate before sealing. Publish a peer-visible error per unsettled claim using its original typed request ID. Do not drop a pending request or shut a shared stream for route overload. Share only when a verified adapter request window fits the reply budget; otherwise use an isolated stream before dispatch. On isolated overload, start the existing drain deadline at seal, settle claimed work and close only that stream so unresolved RPCs see EOF. | Hold SDK dispatch and observe the correlated reply to the request crossing the exact count and byte boundaries. On an isolated stream hold a claim through overload, observe its reply before EOF, and verify a separate stream keeps responding. |
@@ -6898,9 +6907,16 @@ its answer must belong to the same sole active prompt.
 For Antigravity, a turn with an active `run_command` times out after 60 minutes
 without turn progress. The timer counts only time outside approval waits.
 Fleet requests cancellation, fails the turn, and marks the unfinished tool
-call failed. Fleet retires the adapter when its lease is released and preserves
-the existing process-exit checks. Running the command again requires a new
-request.
+call failed. Fleet retires the adapter and releases its wire slot
+before reporting exit so the pool can reap the idle process. Without
+a confirmed native close, Fleet waits for that process to exit.
+For the last lease, settings, saturated outbound requests and a silent
+peer share the route drain deadline (at most 10 seconds after intent).
+Fleet uses the remaining teardown budget for reap up to the shutdown
+cutoff. A confirmed exit can wait for event queue space within the
+existing store commit window and shutdown cutoff. The local end and
+cancel do not release the broker owner. If exit remains unconfirmed, the owner
+stays fenced. Running the command again requires a new request.
 
 A `/compact` prompt has 120 seconds to reply by default. The actor checks
 its queued replies before enforcing the deadline. If there is no reply,
@@ -7578,6 +7594,7 @@ repair and that dispatch-block repair cannot clear the native fence.
 
 **Custom ACP agents.** An agent with `permission_modes = ["full_access"]` opens, and retries a cold close, only in Full Access.
 Other modes are refused before launch. The agent must advertise steering to use `fleet session steer`.
+If an ACP agent lists exactly one mode, create refuses an explicit request for a different mode.
 Set `require_model = true` in `[[acp.custom]]` to check the model for each
 prompt. The key defaults to false. Fleet refuses the prompt if the setter
 fails or the agent reports a different model.
@@ -11337,6 +11354,12 @@ It sends a device update when the name changes.
 
 - `remote.settings/<origin key>` stores `{enabled, name}`.
   The default name is `<hostname> (fleet)`.
+- `remote.messaging/<origin key>` stores a master switch (on by default) and
+  Slack, Telegram and Discord settings (off, no worktree or model by default).
+  A channel needs the master switch, its own switch and a worktree.
+  Missing channels default to off. The daemon settings store keeps distinct
+  unknown channel keys and unknown fields on each channel. Unknown channels
+  never activate. Requests can name only the three supported channels.
 - `remote.identity/<origin key>` stores a stable install UUID and public identity data.
 - `remote.devices/<origin key>` stores public device pins.
   Each pin records its ID, name, platform, kind, public key and pairing time.
@@ -11389,6 +11412,11 @@ The state never contains the link or its secret.
 States are `off`, `signed_out`, `connecting`, `online` and `error`.
 An error carries a public `reason` and optional `detail`.
 Devices include their kind. Sessions include the device name, kind and start time.
+`get_remote_messaging` and `set_remote_messaging` return the origin's messaging
+settings. A change applies to the master switch or one channel. Omitted fields
+keep their values. A null worktree or model clears that field. The daemon trims
+the model and accepts 1 to 256 UTF-8 bytes. Unchanged settings cause no write
+or catalog event. Only the person can call these two methods.
 `set_remote_control`, `open_remote_pairing`, `close_remote_pairing`,
 `decide_remote_pairing`, `remove_remote_device` and `disconnect_remote_session`
 are person-only methods.
@@ -11480,6 +11508,7 @@ than an unknown chat; the page bytes are equal.
 The hosted read follows the daemon's worktree index until the daemon refreshes it.
 
 The host requests at most 8 items plus the cursor item with `get_transcript`.
+A single raw transcript row over the daemon frame limit can make the page unavailable.
 The page is unavailable if the newest eligible item and the cursor item,
 when present, exceed the 8 MiB daemon frame limit together.
 If the cursor ordinal is absent and earlier rows exceed the frame limit,
@@ -11499,8 +11528,8 @@ or environment data, paths, attachments, reasoning, or system messages.
 Message text is not scrubbed and may itself contain sensitive information.
 The host cuts text at a UTF-8 boundary within 16 KiB including the visible
 `[text cut at 16384 bytes]` marker. The encoded page limit is 256 KiB.
-Only the visible marker identifies cut text, and the page has no structured
-truncation flag.
+When the host cuts text, it also sets `textTruncated: true` on the message
+alongside `blocks`. It omits the field when the text fits.
 The host keeps whole messages for the next page when the byte budget is
 full. The mirror does not cache transcript text.
 
@@ -11730,8 +11759,14 @@ controller code over the stub relay.
   A request that expires before the decision prints `That request expired.`.
   Status shows `link open until <time>` while the window is open.
   Text status never shows a pairing code.
+  `fleet remote messaging [show]` shows the messaging settings for the current Canopy origin.
+  `fleet remote messaging master on|off` changes the master switch without changing channel settings.
+  `fleet remote messaging channel <slack|telegram|discord>` sets one or more options for one channel:
+  `--enabled on|off`, `--worktree ID` or `--clear-worktree`, and `--model MODEL` or `--clear-model`.
+  Omitted fields keep their values. A command cannot set and clear the same field.
   Every remote command accepts `--json`.
-  Status and changes return the full `RemoteControl` object.
+  `fleet remote status` and Remote Control changes return the full `RemoteControl` object.
+  All `fleet remote messaging` commands return the full `RemoteMessaging` object.
   Devices returns an array.
   Pair first returns `{link, expires_at}` as one JSON line.
   It then returns one JSON line per decision: `{request, approved, result: ok | expired}`.
@@ -11740,7 +11775,7 @@ controller code over the stub relay.
   Failures return exit code 1. With `--json`, stdout carries `{error: <message>}`.
   A daemon refusal also carries its `code`.
   An unknown device returns `Remote device not found` with `code: not_found`.
-  Enable, disable, pair, remove and disconnect are person-only commands.
+  Enable, disable, pair, remove, disconnect and messaging are person-only commands.
   Agents may run only status and devices.
   The CLI preserves the daemon's refusal text.
   `fleet watch` opts into catalog changes (§4) unless `--session` narrows it to

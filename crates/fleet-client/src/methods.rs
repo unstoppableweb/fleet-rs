@@ -27,7 +27,7 @@ use fleet_core::plugins::{
     MarketplacePreview, PluginEntry, PluginPatch, PluginSelection, PluginSource, PluginUpdate,
     PluginUsage, SessionPluginsInfo, SkillRef,
 };
-use fleet_core::remote::{RemoteControl, RemotePairingLink};
+use fleet_core::remote::{MessagingChange, RemoteControl, RemoteMessaging, RemotePairingLink};
 use fleet_core::setting_sources::SettingSources;
 use fleet_core::{
     Change, EndpointId, OperationId, ProjectId, RequestId, SessionId, Slug, TurnId,
@@ -1189,6 +1189,16 @@ impl Client {
             RequestBody::OpenCanopyWeb { path },
             ResponseBody::CanopyWebLink(link) => link
         )
+    }
+
+    pub async fn get_remote_messaging(&self) -> Result<RemoteMessaging> {
+        expect!(self, RequestBody::GetRemoteMessaging, ResponseBody::RemoteMessaging(settings) => settings)
+    }
+
+    /// For channel worktree and model, `Change::Keep` leaves the value in place,
+    /// `Change::Reset` clears it and `Change::Set` supplies a value.
+    pub async fn set_remote_messaging(&self, change: MessagingChange) -> Result<RemoteMessaging> {
+        expect!(self, RequestBody::SetRemoteMessaging(change), ResponseBody::RemoteMessaging(settings) => settings)
     }
 
     /// Reads Remote Control state from memory.

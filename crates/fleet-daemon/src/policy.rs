@@ -191,6 +191,8 @@ pub fn authority(body: &RequestBody) -> Authority {
         | R::CancelCanopySignIn { .. }
         | R::CanopySignOut(..)
         | R::SetRemoteControl { .. }
+        | R::GetRemoteMessaging
+        | R::SetRemoteMessaging(_)
         | R::OpenRemotePairing
         | R::CloseRemotePairing
         | R::DecideRemotePairing { .. }
