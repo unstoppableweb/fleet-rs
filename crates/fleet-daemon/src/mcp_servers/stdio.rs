@@ -79,11 +79,10 @@ pub(crate) async fn call_stdio(
             }
         } => result,
     };
-    child
-        .shutdown(ShutdownLadder::default())
-        .await
-        .map_err(|_| call_failed())?;
-    check().and(result)
+    let reaped = child.shutdown(ShutdownLadder::default()).await;
+    check()?;
+    reaped.map_err(|_| call_failed())?;
+    result
 }
 
 fn call_failed() -> ServiceError {
@@ -131,7 +130,8 @@ async fn exchange(
     let mut call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool}});
     call["params"]["arguments"] = Value::Object(arguments);
     let result = request(call).await?;
-    if !result["content"].is_array()
+    let content = result["content"].as_array().ok_or_else(call_failed)?;
+    if !content.iter().all(valid_block)
         || result.get("isError").is_some_and(|flag| !flag.is_boolean())
         || result
             .get("structuredContent")
@@ -140,6 +140,20 @@ async fn exchange(
         return Err(call_failed());
     }
     Ok(result)
+}
+
+fn valid_block(block: &Value) -> bool {
+    match block["type"].as_str() {
+        Some("text") => block["text"].is_string(),
+        Some("image" | "audio") => block["data"].is_string() && block["mimeType"].is_string(),
+        Some("resource_link") => block["uri"].is_string() && block["name"].is_string(),
+        Some("resource") => {
+            let resource = &block["resource"];
+            resource["uri"].is_string()
+                && (resource["text"].is_string() || resource["blob"].is_string())
+        }
+        _ => false,
+    }
 }
 
 fn launch(transport: McpTransport, cwd: &Path, excluded: &[String]) -> Option<SpawnSpec> {

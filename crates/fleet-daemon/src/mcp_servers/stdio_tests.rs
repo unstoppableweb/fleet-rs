@@ -37,6 +37,8 @@ assert 'id' not in receive('notifications/initialized')
 call = receive('tools/call')
 assert case == 'outgoing' or call['params'] == dict(name='read', arguments=dict(count=3))
 reply = dict(jsonrpc='2.0', id=call['id'], result=dict(content=[]))
+if case == 'ok': reply['result']['content'] = [dict(type='text', text='done')]
+if case == 'block': reply['result']['content'] = [dict(type='text')]
 if case == 'content': reply['result']['content'] = marker
 if case == 'reap': signal.signal(signal.SIGTERM, lambda *_: open('ready', 'w').close())
 if case == 'exit': sys.exit()
@@ -115,47 +117,39 @@ time.sleep(30)
 
     #[tokio::test]
     async fn handshake_calls_once_and_reaps_the_group() {
-        assert_eq!(run("ok", None).await.unwrap(), json!({"content":[]}));
+        let result = run("ok", None).await.unwrap();
+        assert_eq!(result, json!({"content":[{"type":"text","text":"done"}]}));
     }
 
     #[tokio::test]
     async fn rejects_bad_replies_and_large_frames_without_disclosing_values() {
         for case in [
-            "missing", "content", "bad-init", "wrong", "invalid", "garbage", "both", "error",
-            "exit", "huge", "outgoing",
+            "block", "missing", "content", "bad-init", "wrong", "invalid", "garbage", "both",
+            "error", "exit", "huge", "outgoing",
         ] {
-            assert_eq!(
-                run(case, None).await.unwrap_err().code,
-                ErrorCode::Unavailable,
-                "{case}"
-            );
+            let error = run(case, None).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unavailable, "{case}");
         }
     }
 
     #[tokio::test]
     async fn stop_priority_during_requests_and_cleanup() {
+        let shutdown = "daemon is shutting down";
+        let cancel = "managed MCP call cancelled";
         let error = run("reap", Some("shutdown")).await.unwrap_err();
-        assert_eq!(error.message, "daemon is shutting down");
+        assert_eq!(error.message, shutdown);
         for case in ["initialize", "tools/call"] {
-            for stop in [
-                "shutdown",
-                "cancel",
-                "deadline",
-                "cancel+deadline",
-                "shutdown+cancel+deadline",
+            let error = run(case, Some("deadline")).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Timeout);
+            for (stop, expected) in [
+                ("shutdown", shutdown),
+                ("cancel", cancel),
+                ("cancel+deadline", cancel),
+                ("shutdown+cancel+deadline", shutdown),
             ] {
                 let error = run(case, Some(stop)).await.unwrap_err();
-                if stop == "deadline" {
-                    assert_eq!(error.code, ErrorCode::Timeout);
-                } else {
-                    assert_eq!(error.code, ErrorCode::Unavailable);
-                    let expected = if stop.contains("shutdown") {
-                        "daemon is shutting down"
-                    } else {
-                        "managed MCP call cancelled"
-                    };
-                    assert_eq!(error.message, expected);
-                }
+                assert_eq!(error.code, ErrorCode::Unavailable);
+                assert_eq!(error.message, expected);
             }
         }
     }
