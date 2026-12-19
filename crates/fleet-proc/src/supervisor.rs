@@ -528,6 +528,8 @@ impl Supervisor {
                 }
             }
         }
+        #[cfg(unix)]
+        reaper::drain_deferred_unowned_reaps();
         signalled
     }
 
@@ -586,6 +588,8 @@ impl Supervisor {
         if let Some(orphans) = &self.inner.config.orphans {
             orphans.flush().await;
         }
+        #[cfg(unix)]
+        reaper::drain_deferred_unowned_reaps();
         report
     }
 }

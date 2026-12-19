@@ -172,16 +172,89 @@ impl Drop for PolledLeader {
 }
 
 /// Unowned children whose reaper thread could not be spawned; drained via
-/// nonblocking `try_wait` on later reap paths so callers never block.
+/// nonblocking `try_wait` from a coalesced background sweeper thread and on
+/// supervisor shutdown / later reap paths so callers never block.
 #[cfg(unix)]
 static DEFERRED_UNOWNED_REAPS: parking_lot::Mutex<Vec<std::process::Child>> =
     parking_lot::Mutex::new(Vec::new());
 
-/// Reaps any already-exited deferred unowned children without blocking.
+/// True while the coalesced deferred-reap sweeper thread is running.
 #[cfg(unix)]
-fn drain_deferred_unowned_reaps() {
-    let mut deferred = DEFERRED_UNOWNED_REAPS.lock();
-    deferred.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+static DEFERRED_DRAIN_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Returns whether a child must stay parked after `try_wait()`: reaped
+/// (`Ok(Some)`) and confirmed `ECHILD` drop the handle, while still-running
+/// (`Ok(None)`) and inconclusive wait errors retain it for retry.
+#[cfg(unix)]
+fn keep_after_try_wait(result: &io::Result<Option<ExitStatus>>) -> bool {
+    match result {
+        Ok(Some(_)) => false,
+        Ok(None) => true,
+        Err(err) => err.raw_os_error() != Some(rustix::io::Errno::CHILD.raw_os_error()),
+    }
+}
+
+/// Starts a single coalesced background sweeper when deferred unowned children
+/// are parked so exited children are reaped without waiting for another spawn.
+#[cfg(unix)]
+fn ensure_deferred_drain_started() {
+    use std::sync::atomic::Ordering;
+
+    struct ActiveGuard(bool);
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                DEFERRED_DRAIN_ACTIVE.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    if DEFERRED_UNOWNED_REAPS.lock().is_empty() {
+        return;
+    }
+    if DEFERRED_DRAIN_ACTIVE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let started = std::thread::Builder::new()
+        .name("fleet-proc-deferred-reap".into())
+        .spawn(|| {
+            let mut guard = ActiveGuard(true);
+            loop {
+                {
+                    let mut deferred = DEFERRED_UNOWNED_REAPS.lock();
+                    deferred.retain_mut(|child| keep_after_try_wait(&child.try_wait()));
+                    if deferred.is_empty() {
+                        // Clear while holding the lock and disarm the guard so
+                        // a fresh sweeper's flag cannot be clobbered on return.
+                        DEFERRED_DRAIN_ACTIVE.store(false, Ordering::Release);
+                        guard.0 = false;
+                        return;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        });
+    if started.is_err() {
+        DEFERRED_DRAIN_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+/// Reaps any already-exited deferred unowned children without blocking, and
+/// ensures the background sweeper is running if any remain live.
+#[cfg(unix)]
+pub(crate) fn drain_deferred_unowned_reaps() {
+    let remaining = {
+        let mut deferred = DEFERRED_UNOWNED_REAPS.lock();
+        deferred.retain_mut(|child| keep_after_try_wait(&child.try_wait()));
+        !deferred.is_empty()
+    };
+    if remaining {
+        ensure_deferred_drain_started();
+    }
 }
 
 /// Fallback when no reaper thread can be started. Reaps inline only when
@@ -195,9 +268,10 @@ fn fallback_reap_dropped_child(
     if owned {
         kill_and_reap(slot, true);
     } else if let Some(mut child) = slot.lock().take()
-        && matches!(child.try_wait(), Ok(None))
+        && keep_after_try_wait(&child.try_wait())
     {
         DEFERRED_UNOWNED_REAPS.lock().push(child);
+        ensure_deferred_drain_started();
     }
 }
 
@@ -564,13 +638,27 @@ fn unowned_fallback_does_not_block_and_defers_reap() {
     drop(stdin);
     let deadline = Instant::now() + Duration::from_secs(2);
     while child_state(pid) != ChildState::NotOurs && Instant::now() < deadline {
-        drain_deferred_unowned_reaps();
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(
         child_state(pid),
         ChildState::NotOurs,
-        "deferred unowned child must be reaped after exit"
+        "deferred unowned child must be reaped automatically after exit"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn non_echild_wait_error_retains_handle() {
+    let eintr = io::Error::from_raw_os_error(rustix::io::Errno::INTR.raw_os_error());
+    let echild = io::Error::from_raw_os_error(rustix::io::Errno::CHILD.raw_os_error());
+    assert!(
+        keep_after_try_wait(&Err(eintr)),
+        "non-ECHILD wait error must retain child handle"
+    );
+    assert!(
+        !keep_after_try_wait(&Err(echild)),
+        "confirmed ECHILD should drop child handle"
     );
 }
 
