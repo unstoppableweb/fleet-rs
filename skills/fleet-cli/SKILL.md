@@ -1674,8 +1674,9 @@ children. The receiving delegate can read the child's result with
 A delegate with status `running` and phase `idle` is waiting on delegates of its
 own or its harness's background tasks. For reported background work, a completed
 turn keeps the same generation running and delays the completion notice until a
-follow-up turn ends without background work (or other delegates) left. The deadline
-for a background wait is one hour. A native turn can delay expiry. Stop can end the
+follow-up turn ends without background work (or other delegates) left. The one-hour expiry is not renewed by
+output alone; at each expiry, a started direct child that runs renews the wait.
+A queued child does not. A native turn can delay expiry. Stop can end the
 wait sooner. The periodic idle scan protects up to eight timed waits across the
 daemon. Capacity eviction and explicit Park can still close the session. A person send without steering
 returns `Conflict` while a protected delegate runs a native turn. A confirmed timeout

@@ -188,7 +188,7 @@ the delegation record that the CLI's `--json` and the app see says
 stays `running` in the same generation after a completed turn. No finished notice
 is sent until a follow-up turn ends without background work or active delegates.
 An empty task set alone does not settle it: the follow-up may be about to start.
-The deadline for the background wait is one hour. Stop can end the wait sooner.
+Each hour, a running direct child renews the wait. A queued child does not. Stop can end the wait sooner.
 An owned follow-up cancels the timer. A native turn can delay expiry.
 The periodic idle scan protects up to eight timed waits across the
 daemon. Capacity eviction and explicit Park can still close the session. A person send

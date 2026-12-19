@@ -18096,6 +18096,154 @@ async fn cutover_idle_control_plain_session_parks() {
 }
 
 #[tokio::test]
+async fn owned_background_wait_keeps_a_delegate_with_a_live_child_running() {
+    check_background_wait(true, false, false, Settling::No).await;
+}
+
+#[tokio::test]
+async fn unowned_background_wait_keeps_a_delegate_with_a_live_child_running() {
+    check_background_wait(false, false, false, Settling::No).await;
+}
+
+#[tokio::test]
+async fn background_wait_ignores_queued_children_and_siblings() {
+    check_background_wait(false, false, true, Settling::No).await;
+    check_background_wait(false, true, false, Settling::No).await;
+}
+
+#[tokio::test]
+async fn background_wait_checks_child_states() {
+    use Settling::{Armed, Ended, Yes};
+    for state in [Armed, Yes, Ended] {
+        check_background_wait(state != Ended, false, false, state).await;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Settling {
+    No,
+    Yes,
+    Armed,
+    Ended,
+}
+
+async fn check_background_wait(owned: bool, sibling: bool, queued: bool, settling: Settling) {
+    use DelegationStatus::{Completed, Failed, Running};
+
+    let (rig, root) = if queued {
+        delegate_open_fixture(None).await
+    } else {
+        let rig = Rig::new().await;
+        if owned {
+            enable_cutover(&rig).await;
+        }
+        let root = rig.root().await;
+        (rig, root)
+    };
+    let inner = rig.inner();
+    let prompt = "!wait\n!background shell build";
+    let parent = rig.delegate(root, "fake:chunks=1,steer=1", prompt).await;
+    let owner = if sibling { root } else { parent };
+    let child = if queued {
+        rig.send(root, "!wait").await;
+        let args = json!({"agent": "fake:chunks=1", "prompt": "!wait"});
+        let out = rig.tool(owner, "fleet_delegate", args).await;
+        assert_eq!(out["status"], "queued");
+        out["delegate"].as_str().unwrap().parse().unwrap()
+    } else if settling == Settling::Armed {
+        start_background(&rig, owner).await
+    } else {
+        rig.delegate(owner, "fake:chunks=1", "!wait").await
+    };
+    *inner.background_wait_limit.lock() = Duration::from_secs(1);
+    let input = TurnInput::text("finish");
+    rig.kernel.sessions.steer(parent, input).await.unwrap();
+    background_idle(&rig, root, parent).await;
+    rig.actor_idle(parent).await;
+    let release = if settling == Settling::Yes {
+        let (reached, release) = inner.gates.settlement_receipt_ready.arm(child);
+        rig.kernel.sessions.interrupt(child).await.unwrap();
+        tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+        Some(release)
+    } else {
+        if settling == Settling::Ended {
+            let mut end = stopped(child);
+            end.parent = Some(parent);
+            inner.left(&end, false);
+            assert!(inner.state.lock().ends.contains_key(&child));
+        }
+        None
+    };
+    let timer = |run: &super::state::Run| run.background_wait.as_ref().map(|wait| wait.epoch);
+    for _ in 0..2 {
+        let previous = timer(&inner.state.lock().runs[&parent]).unwrap();
+        if queued {
+            assert_eq!(
+                inner.state.lock().runs[&child].rec.phase,
+                DelegationPhase::Queued
+            );
+        } else if settling == Settling::No {
+            assert!(matches!(
+                rig.state(child).await,
+                SessionState::Running { .. }
+            ));
+        }
+        #[cfg(feature = "test-support")]
+        let checked = owned.then(|| inner.gates.background_checked.arm(parent));
+        tokio::task::yield_now().await;
+        advance_retry_time(Duration::from_millis(1001)).await;
+        #[cfg(feature = "test-support")]
+        if let Some((checked, _release)) = checked {
+            tokio::time::timeout(WAIT, checked).await.unwrap().unwrap();
+        }
+        wait_for("timer renewal or settlement", || async {
+            let state = inner.state.lock();
+            let run = state.runs.get(&parent);
+            run.is_none_or(|run| timer(run).is_some_and(|epoch| epoch != previous))
+                .then_some(())
+        })
+        .await;
+        let rec = record(&rig, root, parent).await;
+        let result = (rec.status, rec.reason.as_deref());
+        if release.is_some() || settling == Settling::Ended {
+            assert_eq!(
+                result,
+                (Failed, Some("background_wait_timeout")),
+                "the child cannot renew the wait"
+            );
+            drop(release);
+            break;
+        }
+        if sibling || queued {
+            assert_eq!(result, (Failed, Some("background_wait_timeout")));
+            break;
+        }
+        assert_eq!(result, (Running, None));
+        assert!(rec.results.is_empty() && rig.queued(root).is_empty());
+        assert_eq!(rig.state(parent).await, SessionState::Idle);
+    }
+    if !sibling && !queued && settling == Settling::No {
+        let previous = timer(&inner.state.lock().runs[&parent]).unwrap();
+        clear_background(&rig, parent).await;
+        rig.finish(parent, child).await;
+        wait_for("one hour for the notice", || async {
+            let state = inner.state.lock();
+            timer(&state.runs[&parent]).filter(|epoch| *epoch > previous)
+        })
+        .await;
+        wait_for("child notice", || inner.deliver_now(parent)).await;
+        assert_retry_report(&rig, root, parent, Completed, "completed").await;
+    }
+    if settling == Settling::Yes {
+        wait_for("child settlement", || async {
+            rig.delegation_settled(parent, child).await.then_some(())
+        })
+        .await;
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn cutover_idle_control_wait_without_timer_parks() {
     let rig = Rig::new().await;
     enable_cutover(&rig).await;

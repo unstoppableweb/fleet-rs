@@ -1515,6 +1515,7 @@ impl SessionManager {
         proof: OwnedEnd,
         operation: uuid::Uuid,
         confirming: bool,
+        renew: impl FnOnce() -> bool + Send + 'static,
         committed: impl FnOnce() + Send + 'static,
     ) -> ServiceResult<()> {
         self.env
@@ -1523,6 +1524,7 @@ impl SessionManager {
                     proof,
                     operation,
                     confirming,
+                    renew: Box::new(renew),
                     committed: Box::new(committed),
                     reply,
                 }))
