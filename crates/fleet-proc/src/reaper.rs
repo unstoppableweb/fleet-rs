@@ -167,16 +167,24 @@ impl Drop for PolledLeader {
             return;
         };
         let owned = self.gate.kill_and_close();
-        // `spawn` drops its closure when it fails: the handle stays here.
-        let slot = Arc::new(parking_lot::Mutex::new(Some(child)));
-        let for_thread = Arc::clone(&slot);
-        let started = std::thread::Builder::new()
-            .name("fleet-proc-reap".into())
-            .spawn(move || kill_and_reap(&for_thread, owned));
-        if let Err(error) = started {
-            tracing::warn!(%error, "no thread to reap a dropped child; reaping it inline");
-            kill_and_reap(&slot, owned);
-        }
+        reap_dropped_child(child, owned);
+    }
+}
+
+/// Hands an unreaped child to a short-lived reaper thread so it is never
+/// dropped without eventual reaping, falling back to inline reaping only when
+/// no thread can be spawned. Sends `SIGKILL` only when `owned` is true.
+#[cfg(unix)]
+fn reap_dropped_child(child: std::process::Child, owned: bool) {
+    // `spawn` drops its closure when it fails: the handle stays here.
+    let slot = Arc::new(parking_lot::Mutex::new(Some(child)));
+    let for_thread = Arc::clone(&slot);
+    let started = std::thread::Builder::new()
+        .name("fleet-proc-reap".into())
+        .spawn(move || kill_and_reap(&for_thread, owned));
+    if let Err(error) = started {
+        tracing::warn!(%error, "no thread to reap a dropped child; reaping it inline");
+        kill_and_reap(&slot, owned);
     }
 }
 
@@ -434,12 +442,12 @@ pub(crate) fn register(child: RawChild, kind: ReaperKind) -> io::Result<Spawned>
 type Pipes = (Option<ChildStdin>, Option<ChildStdout>, Option<ChildStderr>);
 
 #[cfg(unix)]
-fn cleanup_registration(child: &mut RawChild, owned: bool) {
+fn cleanup_registration(mut child: RawChild, owned: bool) {
     if owned {
         let _ = child.kill();
         let _ = child.wait();
-    } else {
-        let _ = child.try_wait();
+    } else if !matches!(child.try_wait(), Ok(Some(_))) {
+        reap_dropped_child(child, false);
     }
 }
 
@@ -449,29 +457,38 @@ fn registration_cleanup_respects_ownership() {
     use crate::sys::{ChildState, child_state, owned_by_handle};
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
     for state in [ChildState::Running, ChildState::Unknown] {
         let mut child = Command::new("/bin/cat")
             .stdin(Stdio::piped())
             .spawn()
             .expect("start fixture");
+        let pid = child.id();
         let stdin = child.stdin.take().expect("hold stdin open");
         let (done, finished) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            cleanup_registration(&mut child, owned_by_handle(state));
-            let _ = done.send(child_state(child.id()));
-            child.wait().expect("reap fixture")
+            cleanup_registration(child, owned_by_handle(state));
+            let _ = done.send(child_state(pid));
         });
-        let observed = finished.recv_timeout(std::time::Duration::from_secs(1));
-        drop(stdin);
-        let exit = worker.join().expect("cleanup thread");
+        let observed = finished.recv_timeout(Duration::from_secs(1));
+        worker.join().expect("cleanup thread");
         let observed = observed.expect("cleanup blocked on unknown ownership");
         if state == ChildState::Running {
+            drop(stdin);
             assert_eq!(observed, ChildState::NotOurs);
-            assert_eq!(crate::ExitKind::from(exit), crate::ExitKind::Signal(9));
         } else {
             assert_eq!(observed, ChildState::Running);
-            assert!(exit.success());
+            drop(stdin);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while child_state(pid) != ChildState::NotOurs && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                child_state(pid),
+                ChildState::NotOurs,
+                "unknown-ownership child must be reaped without caller wait()"
+            );
         }
     }
 }
@@ -491,7 +508,7 @@ fn register_pipes(mut child: RawChild) -> io::Result<(RawChild, Pipes)> {
         Ok(pipes) => Ok((child, pipes)),
         Err(error) => {
             let owned = Gate::new(child.id()).kill_and_close();
-            cleanup_registration(&mut child, owned);
+            cleanup_registration(child, owned);
             Err(error)
         }
     }

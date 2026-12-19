@@ -3779,8 +3779,10 @@ that harness is gone or at its usage limit and costs no model call.
   - Both stop paths close spawn admission before taking the child snapshot.
     `kill_all_now` waits up to 50 ms for admitted launches. `shutdown_all`
     waits up to the sum of the `ShutdownLadder` grace periods (50 ms minimum),
-    then runs the snapshot's ladders concurrently. A late registration kills
-    its own tree and remains supervised for reaping outside the snapshot.
+    then runs the snapshot's ladders concurrently. A launch that finishes
+    registering while `closing` is set kills its own tree immediately with
+    `SIGKILL` and remains supervised for reaping; if it registered before the
+    snapshot, `shutdown_all` also waits for its reap.
     If a launch stays wedged past the graceful budget and the daemon exits
     before registration, neither the late kill nor orphan recording runs.
   - Invariants: no signal after the reap. A group signal goes only to the
