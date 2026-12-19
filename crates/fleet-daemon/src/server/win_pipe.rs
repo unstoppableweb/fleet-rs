@@ -45,7 +45,22 @@ use windows_sys::Win32::System::Threading::{
 
 /// File inside `run/` persisting the home's random 128-bit Windows named-pipe path.
 pub(crate) const PIPE_NAME_FILE: &str = "pipe-name";
+pub(super) const PIPE_IN_BUF_SIZE: u32 = 4096;
 const PIPE_PREFIX: &[u8] = br"\\.\pipe\fleetd-";
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetSystemTimePreciseAsFileTime(ft: *mut FILETIME);
+}
+
+pub(super) fn system_time_precise_filetime() -> u64 {
+    let mut ft = MaybeUninit::<FILETIME>::zeroed();
+    // SAFETY: `ft` is a valid writable `FILETIME`.
+    unsafe { GetSystemTimePreciseAsFileTime(ft.as_mut_ptr()) };
+    // SAFETY: `GetSystemTimePreciseAsFileTime` initialized `ft`.
+    let ft = unsafe { ft.assume_init() };
+    (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
+}
 const PIPE_HEX_LEN: usize = 32;
 const PIPE_PATH_LEN: usize = PIPE_PREFIX.len() + PIPE_HEX_LEN;
 
@@ -177,13 +192,13 @@ impl WinPipeListener {
             .as_mut()
             .ok_or_else(|| io::Error::other("no pipe"))
     }
-
-    pub(super) async fn accept(&mut self) -> io::Result<NamedPipeServer> {
+    pub(super) async fn accept(&mut self) -> io::Result<(NamedPipeServer, u64)> {
         let srv = self.ensure_standby()?;
         if let Err(err) = srv.connect().await {
             self.standby = mk_pipe(&self.pipe, &self.sd).ok();
             return Err(err);
         }
+        let accepted_at = system_time_precise_filetime();
         let conn = self
             .standby
             .take()
@@ -192,7 +207,7 @@ impl WinPipeListener {
             Ok(next) => self.standby = Some(next),
             Err(error) => tracing::debug!(%error, "deferred next named-pipe instance"),
         }
-        Ok(conn)
+        Ok((conn, accepted_at))
     }
 }
 
@@ -215,7 +230,7 @@ fn bind_anchor(pipe: &Path, sd: &OwnerOnlySd) -> Result<OwnedHandle, BindError> 
             pipe_mode,
             PIPE_UNLIMITED_INSTANCES,
             4096,
-            4096,
+            PIPE_IN_BUF_SIZE,
             0,
             (&raw mut sa).cast(),
         )
@@ -261,7 +276,9 @@ fn mk_pipe(pipe: &Path, sd: &OwnerOnlySd) -> io::Result<NamedPipeServer> {
         bInheritHandle: 0,
     };
     let mut opts = ServerOptions::new();
-    opts.first_pipe_instance(false).reject_remote_clients(true);
+    opts.first_pipe_instance(false)
+        .reject_remote_clients(true)
+        .in_buffer_size(PIPE_IN_BUF_SIZE);
     // SAFETY: `sa` points to a valid `SECURITY_ATTRIBUTES` for the synchronous `CreateNamedPipeW` call.
     unsafe { opts.create_with_security_attributes_raw(pipe, (&raw mut sa).cast()) }
 }
@@ -293,6 +310,7 @@ pub(super) enum PeerReject {
     SidMismatch,
     AuthIdMismatch,
     NotAlive,
+    CreatedAfterAccept { pid: u32 },
     Io { pid: Option<u32>, error: io::Error },
 }
 
@@ -333,9 +351,22 @@ pub(super) fn handle_is_alive(handle: BorrowedHandle<'_>) -> bool {
     unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) == WAIT_TIMEOUT }
 }
 
+pub(super) fn check_created_not_after_accept(
+    pid: u32,
+    created: u64,
+    accepted_at: u64,
+) -> Result<(), PeerReject> {
+    (created <= accepted_at)
+        .then_some(())
+        .ok_or(PeerReject::CreatedAfterAccept { pid })
+}
+
 // Peer liveness and identity use the pinned kernel handle and token state.
 /// Synchronously captures the peer PID and process handle at accept time.
-pub(super) fn capture_peer_process(pipe: &NamedPipeServer) -> Result<CapturedPeer, PeerReject> {
+pub(super) fn capture_peer_process(
+    pipe: &NamedPipeServer,
+    accepted_at: u64,
+) -> Result<CapturedPeer, PeerReject> {
     let pid = pipe_client_pid(pipe).map_err(PeerReject::PidUnavailable)?;
     if pid == 0 {
         return Err(PeerReject::InvalidPid);
@@ -370,6 +401,7 @@ pub(super) fn capture_peer_process(pipe: &NamedPipeServer) -> Result<CapturedPee
             error: io::Error::other("zero process creation time"),
         });
     }
+    check_created_not_after_accept(pid, created, accepted_at)?;
     Ok(CapturedPeer {
         pid,
         handle,
@@ -566,7 +598,7 @@ pub(super) fn verify_captured_peer_binding(
     pipe: BorrowedHandle<'_>,
     captured: &CapturedPeer,
     job: Option<&OwnedHandle>,
-) -> Result<bool, PeerReject> {
+) -> Result<Option<bool>, PeerReject> {
     if !handle_is_alive(captured.handle.as_handle()) {
         return Err(PeerReject::NotAlive);
     }
@@ -589,14 +621,17 @@ pub(super) fn verify_captured_peer_binding(
 }
 
 /// Checks whether process `h` belongs to `job`.
-pub(super) fn process_in_job(h: BorrowedHandle<'_>, job: Option<&OwnedHandle>) -> io::Result<bool> {
+pub(super) fn process_in_job(
+    h: BorrowedHandle<'_>,
+    job: Option<&OwnedHandle>,
+) -> io::Result<Option<bool>> {
     let Some(job) = job else {
-        return Ok(false);
+        return Ok(None);
     };
     let (mut in_job, p, j) = (0i32, h.as_raw_handle().cast(), job.as_raw_handle().cast());
     // SAFETY: Both handles are valid kernel handles and `in_job` is writable.
     let ok = unsafe { IsProcessInJob(p, j, &raw mut in_job) } != 0;
-    ok.then_some(in_job != 0)
+    ok.then_some(Some(in_job != 0))
         .ok_or_else(io::Error::last_os_error)
 }
 /// Returns PIDs attached to the current console (`Some(vec![])` only when verified headless).
@@ -814,7 +849,7 @@ mod tests {
         assert!(err.raw_os_error().is_some());
         drop(keep);
         let srv = tokio::spawn(async move {
-            let (mut s, mut buf) = (listener.accept().await.unwrap(), [0u8; 4]);
+            let ((mut s, _), mut buf) = (listener.accept().await.unwrap(), [0u8; 4]);
             s.read_exact(&mut buf).await.unwrap();
             s.write_all(b"pong").await.unwrap();
             (pipe_client_pid(&s).unwrap(), buf)
@@ -829,7 +864,12 @@ mod tests {
         assert_eq!((pid, &got, &resp), (std::process::id(), b"ping", b"pong"));
         let ph =
             fleet_core::win_ipc_acl::verify_process_same_user_access(pid, 0x0010_1000).unwrap();
-        assert!(!process_in_job(ph.as_handle(), None).unwrap());
+        assert_eq!(process_in_job(ph.as_handle(), None).unwrap(), None);
+        assert!(check_created_not_after_accept(7, 100, 100).is_ok());
+        assert!(matches!(
+            check_created_not_after_accept(7, 101, 100),
+            Err(PeerReject::CreatedAfterAccept { pid: 7 })
+        ));
     }
 
     const HELPER_ENV: &str = "FLEET_WIN_PIPE_TEST_HELPER";
@@ -975,10 +1015,10 @@ mod tests {
         let j_srv = std::sync::Arc::clone(&job);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let srv = tokio::spawn(async move {
-            let mut s = listener.accept().await.unwrap();
+            let (mut s, t1) = listener.accept().await.unwrap();
             assert!(listener.standby.is_some());
             let _ = ready_tx.send(());
-            let mut captured = capture_peer_process(&s).unwrap();
+            let mut captured = capture_peer_process(&s, t1).unwrap();
             let mut buf = [0u8; 4];
             s.read_exact(&mut buf).await.unwrap();
             let j1 = std::sync::Arc::clone(&j_srv);
@@ -992,8 +1032,8 @@ mod tests {
             .unwrap()
             .unwrap();
             let s2 = tokio::time::timeout(Duration::from_secs(10), listener.accept());
-            let mut s2 = s2.await.unwrap().unwrap();
-            let c2 = capture_peer_process(&s2).unwrap();
+            let (mut s2, t2) = s2.await.unwrap().unwrap();
+            let c2 = capture_peer_process(&s2, t2).unwrap();
             let mut b2 = [0u8; 4];
             s2.read_exact(&mut b2).await.unwrap();
             let pos = tokio::task::spawn_blocking(move || {
@@ -1021,7 +1061,10 @@ mod tests {
             )
             .unwrap();
         let (buf, in_job, b2, pos) = srv.await.unwrap();
-        assert_eq!((&buf, in_job, &b2, pos), (b"ping", false, b"ping", true));
+        assert_eq!(
+            (&buf, in_job, &b2, pos),
+            (b"ping", Some(false), b"ping", Some(true))
+        );
         drop(cli);
         child.kill_tree().unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
@@ -1067,8 +1110,8 @@ mod tests {
         let lim = Duration::from_secs(10);
         let mut cg = ChildGuard(child.stdin.take(), Some(child));
 
-        let mut server = timeout(lim, listener.accept()).await.unwrap().unwrap();
-        let captured = capture_peer_process(&server).expect("capture connecting peer");
+        let (mut server, accepted_at) = timeout(lim, listener.accept()).await.unwrap().unwrap();
+        let captured = capture_peer_process(&server, accepted_at).expect("capture connecting peer");
         assert_eq!(captured.pid, cg.1.as_ref().unwrap().id());
 
         let mut buf = [0u8; 4];
@@ -1109,7 +1152,7 @@ mod tests {
                 Some(captured.pid),
                 Some(captured.handle.as_handle()),
                 me,
-                false,
+                Some(false),
                 &sessions,
                 &std::sync::atomic::AtomicBool::new(false),
             );
@@ -1264,7 +1307,7 @@ mod tests {
 
     async fn assert_round_trip(listener: &mut WinPipeListener, pipe: &Path) {
         let mut client = ClientOptions::new().open(pipe).unwrap();
-        let mut srv = listener.accept().await.unwrap();
+        let (mut srv, _) = listener.accept().await.unwrap();
         client.write_all(b"ok").await.unwrap();
         let mut buf = [0u8; 2];
         srv.read_exact(&mut buf).await.unwrap();
@@ -1297,7 +1340,7 @@ mod tests {
         let pipe = generate_pipe_path();
         let mut l1 = WinPipeListener::bind(pipe.clone()).unwrap();
         let c1 = ClientOptions::new().open(&pipe).unwrap();
-        let s1 = l1.accept().await.unwrap();
+        let (s1, _) = l1.accept().await.unwrap();
         let dup = duplicate_pipe_handle(&s1).unwrap();
         l1.standby = None;
         drop((s1, c1));
@@ -1314,7 +1357,7 @@ mod tests {
         let pipe = generate_pipe_path();
         let mut l1 = WinPipeListener::bind(pipe.clone()).unwrap();
         let c1 = ClientOptions::new().open(&pipe).unwrap();
-        let mut s1 = l1.accept().await.unwrap();
+        let (mut s1, _) = l1.accept().await.unwrap();
         let mut buf = [0u8; 8];
         {
             let mut cx = Context::from_waker(Waker::noop());
@@ -1340,7 +1383,7 @@ mod tests {
             drop(l0);
             let mut l1 = WinPipeListener::bind(pipe.clone()).unwrap();
             let c1 = ClientOptions::new().open(&pipe).unwrap();
-            let s1 = l1.accept().await.unwrap();
+            let (s1, _) = l1.accept().await.unwrap();
             drop((s1, c1, l1));
         });
         drop(rt);

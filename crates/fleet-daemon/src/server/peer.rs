@@ -573,7 +573,7 @@ pub(crate) fn classify_windows_blocking(
     peer: Option<u32>,
     peer_handle: Option<std::os::windows::io::BorrowedHandle<'_>>,
     me: u32,
-    in_agents_job: bool,
+    in_agents_job: Option<bool>,
     sessions: &Sessions,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> PeerClass {
@@ -584,6 +584,9 @@ pub(crate) fn classify_windows_blocking(
     if peer == me {
         return PeerClass::InProcess;
     }
+    let Some(in_agents_job) = in_agents_job else {
+        return PeerClass::Uncertain;
+    };
     let Some(h) = peer_handle else {
         return PeerClass::Uncertain;
     };
@@ -1146,7 +1149,7 @@ mod win_tests {
         };
         let det = mk(D::Leads(me), me_st, vec![], vec![], false);
         let no = std::sync::atomic::AtomicBool::new(false);
-        let c0 = |p| classify_windows_blocking(p, None, me, false, &det, &no);
+        let c0 = |p| classify_windows_blocking(p, None, me, None, &det, &no);
         assert_eq!(c0(Some(me)), P::InProcess);
         assert_eq!((c0(None), c0(Some(0))), (P::Uncertain, P::Uncertain));
 
@@ -1195,7 +1198,7 @@ mod win_tests {
             Ok::<_, std::io::Error>((in_job, ph))
         });
         let (in_job, ph) = jh.await.unwrap().unwrap();
-        assert!(in_job);
+        assert_eq!(in_job, Some(true));
         let tmp = tempfile::tempdir().unwrap();
         let run_dir = tmp.path().join("run");
         crate::server::files::ensure_run_dir(&run_dir).unwrap();
@@ -1225,11 +1228,18 @@ mod win_tests {
             pid: cpid,
             start_time: cst,
         });
-        let (a1, a2) = (live(me, in_job, &det), live(other, true, &olead));
+        let (a1, a2) = (live(me, in_job, &det), live(other, Some(true), &olead));
         assert_eq!((a1, a2), (P::Agent { root }, P::Agent { root: None }));
-        assert_eq!(live(other, false, &mshar), P::SharedSession);
+        assert_eq!(live(other, Some(false), &mshar), P::SharedSession);
         assert_eq!(
-            (live(other, false, &pme), live(other, false, &punk)),
+            (
+                live(other, Some(false), &pme),
+                live(other, Some(false), &punk)
+            ),
+            (P::Uncertain, P::Uncertain)
+        );
+        assert_eq!(
+            (live(other, None, &olead), live(me, None, &det)),
             (P::Uncertain, P::Uncertain)
         );
         let walk = |m, stop, chain, s: &Sessions, ic, so: fn(u32) -> Option<u64>| {
@@ -1541,7 +1551,7 @@ mod win_tests {
 
         let no = std::sync::atomic::AtomicBool::new(false);
         let h = query_h.as_handle();
-        let class = classify_windows_blocking(Some(child_pid), Some(h), me, false, &det, &no);
+        let class = classify_windows_blocking(Some(child_pid), Some(h), me, Some(false), &det, &no);
         assert_eq!(class, P::Uncertain);
     }
 
@@ -1561,7 +1571,7 @@ mod win_tests {
         );
         let mk_st = || WinStartup(DaemonSession::Leads(other), 1, vec![], false);
         let cls = |s: &Sessions| {
-            classify_windows_blocking(Some(me), Some(my_h.as_handle()), other, false, s, &no)
+            classify_windows_blocking(Some(me), Some(my_h.as_handle()), other, Some(false), s, &no)
         };
         let check = || {
             let s = sessions_at_start(&run_dir, Some(&run_h), false, mk_st()).unwrap();

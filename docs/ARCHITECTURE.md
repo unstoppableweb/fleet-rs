@@ -3075,22 +3075,26 @@ that harness is gone or at its usage limit and costs no model call.
     with its device and kind.
   - *Process tree (authority).* From the peer pid (`LOCAL_PEERPID` /
     `SO_PEERCRED` on Unix; on Windows, `GetNamedPipeClientProcessId` with a
-    pinned peer handle captured at accept and verified alive after the first
-    client read via `ImpersonateNamedPipeClient` `TokenUser` SID and
-    `TokenStatistics` `AuthenticationId`, where `agents_job` Job Object
-    membership is required for `Agent` and a handle-pinned
-    `NtQueryInformationProcess` ancestry walk to a
-    kernel root, or `ParentGone` from an absent or exited parent only when the
-    daemon is detached (`Leads`) with no current or prior shared console
+    pinned peer handle captured at accept, bounded by
+    `GetSystemTimePreciseAsFileTime` (`created <= accepted_at`, leaving only
+    pre-accept PID reuse), and verified alive after a 0-byte
+    `stream.readable()` binds `ImpersonateNamedPipeClient` to the first write
+    packet before buffered reads run (`TokenUser` SID and `TokenStatistics`
+    `AuthenticationId`). `agents_job` Job Object membership establishes
+    `Agent`, and a missing `agents_job` fails non-daemon callers closed to
+    `Uncertain`. Only the peer handle is pinned while ancestors are checked by
+    PID and creation time via `NtQueryInformationProcess`: a walk to a kernel
+    root, or `ParentGone` from an absent, exited, or reused parent only when
+    the daemon is detached (`Leads`) with no current or prior shared console
     (`shared-session` empty), establishes `Outside`, while `ParentGone` under
     a shared console, `ERROR_ACCESS_DENIED` ancestors (no snapshot fallback),
-    reversed-clock or cyclic walks (`Incomplete`), non-job processes claiming
-    the daemon as parent, and indeterminate or agent-started daemon sessions
-    fail closed to `Uncertain`; Windows clients verify the server's
-    `TokenUser` SID, discovery PID, and `Welcome.daemon.pid`, matching Unix
-    same-UID parity while wire-protocol mutual proof in `Welcome` remains a
-    tracked follow-up),
-    `server::peer::classify` decides:
+    zero-time or cyclic walks (`Incomplete`), non-job processes claiming the
+    daemon as parent, and indeterminate or agent-started daemon sessions fail
+    closed to `Uncertain`; Windows clients verify the server's `TokenUser`
+    SID, discovery PID, and `Welcome.daemon.pid`, matching Unix same-UID
+    parity while wire-protocol mutual proof in `Welcome` remains a tracked
+    follow-up), `server::peer::classify_with_peer` (Unix) and
+    `server::peer::classify_windows_blocking` (Windows) decide:
     - **InProcess:** the daemon itself. Tests are the person; the external
       HTTP MCP bridge is `Unverified`.
 
@@ -3233,7 +3237,10 @@ that harness is gone or at its usage limit and costs no model call.
     - **Process-tree escape.** An agent that scrubs its environment, leaves
       both fleetd's tree and its Unix session (`setsid()` plus a double fork,
       `launchctl`, `open -a Terminal`), and reads `run/token` can still act as
-      the person. So can one that kills fleetd and starts its own.
+      the person. On Windows, an unsandboxed same-account process that spawns
+      outside `agents_job` (via Task Scheduler, WMI, COM, or the shell) and
+      reads `run/token`, or relies on pre-accept PID reuse, has the same
+      reach. So can one that kills fleetd and starts its own.
     - **File and configuration edits.** An agent never needs the socket to
       change what the person-only methods guard: it can edit
       `$FLEET_HOME/config.toml` (harness binaries and arguments, setting

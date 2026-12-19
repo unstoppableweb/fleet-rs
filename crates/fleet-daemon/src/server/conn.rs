@@ -68,11 +68,12 @@ pub(super) fn serve(
     stream: Stream,
     id: u64,
     guard: ConnGuard,
+    #[cfg(windows)] accepted_at: u64,
 ) -> impl std::future::Future<Output = ()> + Send {
     #[cfg(windows)]
     let handshake_deadline = Instant::now() + shared.opts.handshake_timeout;
     #[cfg(windows)]
-    let captured = super::win_pipe::capture_peer_process(&stream);
+    let captured = super::win_pipe::capture_peer_process(&stream, accepted_at);
     let span = tracing::info_span!(
         "conn",
         id,
@@ -100,6 +101,9 @@ fn windows_peer_reject_message(reject: &super::win_pipe::PeerReject) -> &'static
         R::SidMismatch => "rejecting connection: peer belongs to another user (SID mismatch)",
         R::AuthIdMismatch => "rejecting connection: peer token logon session mismatch",
         R::NotAlive => "rejecting connection: peer process exited before verification",
+        R::CreatedAfterAccept { .. } => {
+            "rejecting connection: peer process created after pipe accept"
+        }
         R::Io { .. } => "rejecting connection: peer verification failed",
     }
 }
@@ -165,6 +169,7 @@ fn log_windows_peer_reject(peer_pid: Option<u32>, reject: &super::win_pipe::Peer
         R::SidMismatch | R::AuthIdMismatch | R::NotAlive => {
             tracing::warn!(?peer_pid, "{message}");
         }
+        R::CreatedAfterAccept { pid } => tracing::warn!(peer_pid = Some(*pid), "{message}"),
         R::Io { pid, error } => {
             tracing::warn!(peer_pid = pid.or(peer_pid), %error, "{message}");
         }
@@ -1994,7 +1999,7 @@ mod windows_conn_tests {
     use super::handshake::DeadlineIo;
     use super::{HandshakeError, win_verify, windows_peer_reject_message};
     use crate::server::win_pipe::{
-        PeerReject, WinPipeListener, capture_peer_process, duplicate_pipe_handle,
+        PIPE_IN_BUF_SIZE, PeerReject, WinPipeListener, capture_peer_process, duplicate_pipe_handle,
         generate_pipe_path, verify_captured_peer_binding,
     };
     use crate::server::writer::write_message;
@@ -2021,11 +2026,13 @@ mod windows_conn_tests {
             },
             features: vec![],
         };
+        // Fill the server input buffer so the first write reaches the kernel before the second write.
+        let target = PIPE_IN_BUF_SIZE as usize;
         enc(&mut frame, cod, &ClientMessage::Hello(h.clone()), 8192).unwrap();
-        h.client.name.push_str(&"a".repeat(4096 - frame.len()));
+        h.client.name.push_str(&"a".repeat(target - frame.len()));
         frame.clear();
         enc(&mut frame, cod, &ClientMessage::Hello(h), 8192).unwrap();
-        assert_eq!(frame.len(), 4096);
+        assert_eq!(frame.len(), target);
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true).write(true).security_qos_flags(0x0015_0000);
         let pipe = generate_pipe_path();
@@ -2041,8 +2048,8 @@ mod windows_conn_tests {
             let _ = (w1.unwrap(), cli.write_all(b"2").unwrap(), tx.send(()));
             cli.read(&mut [0u8; 1])
         });
-        let stream = lis.accept().await.unwrap();
-        let cap = capture_peer_process(&stream).unwrap();
+        let (stream, accepted_at) = lis.accept().await.unwrap();
+        let cap = capture_peer_process(&stream, accepted_at).unwrap();
         let dup = duplicate_pipe_handle(&stream).unwrap();
         rx.recv().unwrap();
         let dl = super::Instant::now() + Duration::from_secs(5);
@@ -2062,8 +2069,9 @@ mod windows_conn_tests {
             error: std::io::Error::from_raw_os_error(5),
         });
         let sid_msg = windows_peer_reject_message(&PeerReject::SidMismatch);
+        let after_msg = windows_peer_reject_message(&PeerReject::CreatedAfterAccept { pid: 7 });
         assert!(access_msg.contains("different user or elevation level"));
-        assert!(sid_msg.contains("another user"));
+        assert!(sid_msg.contains("another user") && after_msg.contains("after pipe accept"));
         assert_ne!(access_msg, sid_msg);
     }
 
@@ -2088,11 +2096,23 @@ mod windows_conn_tests {
                 Poll::Ready(Ok(()))
             }
         }
+        struct PendingWriter;
+        impl tokio::io::AsyncWrite for PendingWriter {
+            fn poll_write(self: Pin<&mut Self>, _: &mut Ctx<'_>, _: &[u8]) -> IoP<usize> {
+                Poll::Pending
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Ctx<'_>) -> IoP<()> {
+                Poll::Pending
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Ctx<'_>) -> IoP<()> {
+                Poll::Pending
+            }
+        }
         let pipe = generate_pipe_path();
         let mut lis = WinPipeListener::bind(pipe.clone()).unwrap();
         let mut cli = ClientOptions::new().open(&pipe).unwrap();
         cli.write_all(&[0, 0, 0, 2, b'{', b'}']).await.unwrap();
-        let (rh, wh) = tokio::io::split(lis.accept().await.unwrap());
+        let (rh, wh) = tokio::io::split(lis.accept().await.unwrap().0);
         let (cod, exp) = (Codec::MessagePack, super::Instant::now());
         let mut rd = FramedRead::new(DeadlineIo(rh, Some(exp)), ServerCodec::pre_auth(cod));
         let res = super::handshake::next_message(&mut rd, cod, exp).await;
@@ -2133,6 +2153,17 @@ mod windows_conn_tests {
         let d2 = super::Instant::now() + Duration::from_millis(10);
         let mut aw = DeadlineIo(Adv(Duration::from_millis(20)), Some(d2));
         assert!(aw.say_goodbye_until(cod, why, d2).await);
+        let t0 = super::Instant::now();
+        let d5 = t0 + Duration::from_secs(5);
+        assert!(
+            !DeadlineIo(PendingWriter, Some(d5))
+                .say_goodbye_until(cod, why, d5)
+                .await
+        );
+        assert_eq!(
+            super::Instant::now().duration_since(t0),
+            Duration::from_secs(1)
+        );
     }
 
     #[tokio::test]
@@ -2153,7 +2184,7 @@ mod windows_conn_tests {
             features: Vec::new(),
         };
         cli.send(ClientMessage::Hello(hello)).await.unwrap();
-        let st = lis.accept().await.unwrap();
+        let (st, _) = lis.accept().await.unwrap();
         st.readable().await.unwrap();
         let (rh, wh) = tokio::io::split(st);
         let dl = super::Instant::now() + Duration::from_secs(5);
@@ -2175,10 +2206,10 @@ mod windows_conn_tests {
         let mut lis = WinPipeListener::bind(pipe.clone()).unwrap();
         let mut cli = ClientOptions::new().open(&pipe).unwrap();
         cli.write_all(b"x").await.unwrap();
-        let mut srv = lis.accept().await.unwrap();
+        let (mut srv, accepted_at) = lis.accept().await.unwrap();
         srv.read_exact(&mut [0u8; 1]).await.unwrap();
         let dup = duplicate_pipe_handle(&srv).unwrap();
-        let cap = capture_peer_process(&srv).unwrap();
+        let cap = capture_peer_process(&srv, accepted_at).unwrap();
         let dl = super::Instant::now() + Duration::from_secs(1);
         let m = super::Arc::new(crate::server::Metrics::default());
         let ((stx, srx), (rtx, rrx), (dtx, drx)) = (channel(), channel::<()>(), channel());
@@ -2207,8 +2238,8 @@ mod windows_conn_tests {
         let mut listener = WinPipeListener::bind(pipe.clone()).unwrap();
 
         let srv = tokio::spawn(async move {
-            let stream = listener.accept().await.unwrap();
-            let captured = capture_peer_process(&stream).unwrap();
+            let (stream, accepted_at) = listener.accept().await.unwrap();
+            let captured = capture_peer_process(&stream, accepted_at).unwrap();
             let dup_pipe = duplicate_pipe_handle(&stream).unwrap();
             stream.readable().await.unwrap();
 
@@ -2217,7 +2248,7 @@ mod windows_conn_tests {
             })
             .await
             .unwrap();
-            assert!(!in_job.unwrap());
+            assert_eq!(in_job.unwrap(), None);
             let (read_half, mut write_half) = tokio::io::split(stream);
             let mut reader = FramedRead::new(read_half, ServerCodec::pre_auth(Codec::MessagePack));
 
