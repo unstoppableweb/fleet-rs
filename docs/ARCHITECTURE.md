@@ -4963,8 +4963,13 @@ updates instead:
      build-id check. A same-uid process whose location cannot be read
      (Linux hides `/proc/<pid>/{cwd,exe}` of a non-dumpable process such as
      `ssh-agent`, even from its owner) is skipped, not a refusal; it would
-     otherwise fail every reuse on such a machine. Any other enumeration
-     failure, or a survivor, leaves the old row as it was.
+     otherwise fail every reuse on such a machine. On macOS, if the
+     initial BSD process info read returns `EPERM` or `ESRCH`, the
+     sweep skips the PID only if neither cwd nor executable points
+     inside the checkout. If either points inside, reuse stops because
+     the sweep cannot verify the process identity. Unexpected probe
+     errors, other enumeration failures, and surviving holders also
+     stop reuse and leave the old row unchanged.
   5. The new branch is created alone (`git branch -- <b> <oid>`, which proves
      ownership; never `switch -C`).
   6. One store batch writes the durable intent (an operation:

@@ -890,14 +890,16 @@ mod platform {
         }
 
         fn with_neighbor(errno: i32) -> Result<Vec<ProcessIdentity>> {
+            let dir = tempfile::tempdir().unwrap();
+            let checkout: &Path = &dir.path().canonicalize().unwrap();
             scan(
-                Path::new("/checkout"),
+                checkout,
                 [41, 42],
                 |pid| match pid {
                     41 => Err(io::Error::from_raw_os_error(errno)),
                     _ => Ok(readable()),
                 },
-                |pid| Ok((pid == 42).then(|| PathBuf::from("/checkout"))),
+                |pid| Ok((pid == 42).then(|| checkout.to_path_buf())),
                 |_| Ok(Some(PathBuf::from("/"))),
             )
         }
@@ -920,7 +922,8 @@ mod platform {
 
         #[test]
         fn partial_evidence_and_unexpected_errors() {
-            let checkout = Path::new("/checkout");
+            let dir = tempfile::tempdir().unwrap();
+            let checkout: &Path = &dir.path().canonicalize().unwrap();
             let denied = |pid| path_error(pid, "path", &io::Error::from_raw_os_error(libc::EPERM));
             let inside = |_| Ok(Some(checkout.join("bin")));
             let info = |_| Ok(readable());
