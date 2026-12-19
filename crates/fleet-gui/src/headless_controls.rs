@@ -803,7 +803,9 @@ fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<
         .context("demo worktree")?;
     let endpoint = fleet_core::EndpointId::new();
     let cold = fleet_core::EndpointId::new();
-    let catalog = |route| -> Result<Update> {
+    let quick = serde_json::json!({"id": "quick", "name": "Swift"});
+    let deep = serde_json::json!({"id": "deep", "name": "Thorough"});
+    let catalog = |route, values: [&serde_json::Value; 2]| -> Result<Update> {
         let list = serde_json::from_value(serde_json::json!([{
             "kind": "acp", "capabilities": {}, "agents": [{
                 "id": "ri", "display_name": "Ri",
@@ -813,16 +815,13 @@ fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<
                 "routed_catalogs": {"shared_models": true, "default_endpoint": route,
                     "routes": [{"endpoint": endpoint, "reasoning_effort": false,
                         "select_options": [{"id": "review", "name": "Review model",
-                            "default_value": "quick", "values": [
-                                {"id": "quick", "name": "Swift"},
-                                {"id": "deep", "name": "Thorough"}
-                            ]}]}]}
+                            "default_value": "quick", "values": values}]}]}
             }]
         }]))?;
         let catalog = crate::model::HarnessCatalog::from_list(list, true);
         Ok(Update::Harnesses(Box::new(catalog)))
     };
-    app.push(&mut vec![catalog(endpoint)?]);
+    app.push(&mut vec![catalog(endpoint, [&quick, &deep])?]);
     app.settle();
     app.open_overlay(OverlayRequest::NewSession(worktree));
     app.click_at(1200., 176.);
@@ -841,8 +840,14 @@ fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<
             app.click_at(1200., 176.);
             app.press(keys)?;
         }
+        if expected == Some("deep") {
+            app.click_at(1200., 176.);
+            app.push(&mut vec![catalog(endpoint, [&deep, &quick])?]);
+            app.settle();
+            app.press("enter")?;
+        }
         if route == cold {
-            app.push(&mut vec![catalog(cold)?]);
+            app.push(&mut vec![catalog(cold, [&quick, &deep])?]);
             app.settle();
         }
         app.click_at(1286., if route == cold { 254. } else { 306. });

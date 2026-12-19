@@ -54,7 +54,7 @@ pub(super) struct NewSessionMenu {
     select_menu: Entity<Dropdown>,
     select_label: Option<SharedString>,
     select_choices: Vec<SelectChoice>,
-    select_index: Option<usize>,
+    select: Option<SelectChoice>,
     effort_menu: Entity<Dropdown>,
     /// The chosen model (`None`: the harness default).
     model: Option<SharedString>,
@@ -126,7 +126,10 @@ impl NewSessionMenu {
             }),
             cx.subscribe(&select_menu, |this, _, event: &DropdownEvent, cx| {
                 let DropdownEvent::Changed(value) = event;
-                this.select_index = value.as_ref().and_then(|key| key.parse().ok());
+                this.select = value
+                    .as_ref()
+                    .and_then(|key| key.parse::<usize>().ok())
+                    .and_then(|index| this.select_choices.get(index).cloned());
                 this.sync(cx);
             }),
             cx.subscribe(&effort_menu, |this, _, event: &DropdownEvent, cx| {
@@ -144,7 +147,7 @@ impl NewSessionMenu {
             select_menu,
             select_label: None,
             select_choices: Vec::new(),
-            select_index: None,
+            select: None,
             effort_menu,
             model: (!defaults.model.is_empty()).then(|| defaults.model.into()),
             endpoint: defaults.endpoint,
@@ -180,6 +183,7 @@ impl NewSessionMenu {
     fn sync(&mut self, cx: &mut Context<'_, Self>) {
         let mut rows = Vec::new();
         let mut choices = Vec::new();
+        let mut route_changed = false;
         let view = {
             let s = self.state.read(cx);
             self.synced = Some((s.harnesses_rev, s.dev_harnesses));
@@ -187,7 +191,7 @@ impl NewSessionMenu {
             // as the scripted one): start from one that does.
             if let Some(first) = fallback_harness(&self.harness, &s.harnesses, s.dev_harnesses) {
                 self.harness = first;
-                self.select_index = None;
+                route_changed = true;
                 self.model = None;
                 self.effort = None;
             }
@@ -208,9 +212,9 @@ impl NewSessionMenu {
                     });
                 }
             }
-            if endpoint != self.endpoint || choices != self.select_choices {
-                self.select_index = None;
-                self.select_choices = choices;
+            route_changed |= endpoint != self.endpoint;
+            if route_changed {
+                self.select = None;
             }
             self.select_label = match options {
                 _ if rows.is_empty() => None,
@@ -242,10 +246,20 @@ impl NewSessionMenu {
             dropdown.set_disabled(view.model_off, cx);
             dropdown.set_value(model, cx);
         });
+        let selected = choices
+            .iter()
+            .position(|choice| Some(choice) == self.select.as_ref());
+        if selected.is_none() {
+            self.select = None;
+        }
         self.select_menu.update(cx, |dropdown, cx| {
+            if route_changed || choices != self.select_choices {
+                dropdown.close(cx);
+            }
             dropdown.set_options(rows, cx);
-            dropdown.set_value(self.select_index.map(|index| index.to_string().into()), cx);
+            dropdown.set_value(selected.map(|index| index.to_string().into()), cx);
         });
+        self.select_choices = choices;
         self.effort_menu.update(cx, |dropdown, cx| {
             dropdown.set_options(view.efforts, cx);
             dropdown.set_default_hint(view.default_effort, cx);
@@ -257,7 +271,8 @@ impl NewSessionMenu {
     fn pick_harness(&mut self, harness: HarnessRef, cx: &mut Context<'_, Self>) {
         if self.harness != harness {
             self.harness = harness;
-            self.select_index = None;
+            self.select = None;
+            self.select_menu.update(cx, Dropdown::close);
             // A model id and an effort belong to one harness's vocabulary.
             self.model = None;
             self.effort = None;
@@ -292,11 +307,7 @@ impl NewSessionMenu {
             worktree: self.worktree,
             harness: self.harness.clone(),
             route,
-            select: self
-                .select_index
-                .and_then(|index| self.select_choices.get(index))
-                .cloned()
-                .map(Box::new),
+            select: self.select.clone().map(Box::new),
             model: model.clone().map(Into::into),
             reasoning_effort: effort.clone().map(Into::into),
             permission_mode: Some(selected_permission(
