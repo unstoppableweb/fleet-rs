@@ -573,6 +573,14 @@ impl McpListGuard {
         Poll::Ready(result)
     }
 
+    fn check_release(&self, peer_current: bool, selection_current: bool) -> ServiceResult<()> {
+        self.check_time()?;
+        if !peer_current || !selection_current {
+            return Err(Self::refused());
+        }
+        Ok(())
+    }
+
     pub(crate) fn release<T>(
         &self,
         cx: &mut Context<'_>,
@@ -589,15 +597,10 @@ impl McpListGuard {
             let Some(recheck) = self.peer.and_then(|peer| peer.sample(caller)) else {
                 return Ok(None);
             };
+            #[cfg(not(unix))]
+            let recheck = || true;
             sessions.with_mcp_caller(retry, caller, generation, authority, |current, _| {
-                #[cfg(unix)]
-                if !recheck() {
-                    return Err(Self::refused());
-                }
-                self.check_time()?;
-                if selection != current {
-                    return Err(Self::refused());
-                }
+                self.check_release(recheck(), selection == current)?;
                 Ok(write(cx))
             })
         })
@@ -3161,7 +3164,8 @@ async fn mcp_list_guard_stop_order() {
         let current = guard.check_time().unwrap_err();
         let wake = stopped.next().await.unwrap();
         assert!(expired || tokio::time::Instant::now() < guard.deadline);
-        for error in [check.unwrap_err(), current, wake] {
+        let peer_refused = guard.check_release(false, true).unwrap_err();
+        for error in [check.unwrap_err(), current, wake, peer_refused] {
             assert_eq!((error.code, error.message.as_str()), expected);
         }
     }
