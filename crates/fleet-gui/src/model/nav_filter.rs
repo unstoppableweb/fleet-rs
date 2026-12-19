@@ -3,8 +3,9 @@
 //! The filter is one more step of [`Model::flatten`]: while a query or a
 //! filter is on, the tree is walked with every container open, then only the
 //! rows that match and their ancestors are kept (the ancestors are open,
-//! siblings that do not match are dropped). It runs only when the query, a
-//! filter or the model's structure changes, never per frame.
+//! siblings that do not match are dropped). It runs when the query or a
+//! filter changes and, while filtering, once per applied event batch; never
+//! per frame.
 //!
 //! The sticky stack is computed at paint from the scroll offset and a parent
 //! index per row, so it costs O(depth) per frame and keeps no state.

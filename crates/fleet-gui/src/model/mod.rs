@@ -718,9 +718,20 @@ impl Model {
         self.nav.filter = mem::take(&mut old.nav.filter);
         self.nav.closed = closed;
         self.nav.epoch = old.nav.epoch;
-        // A session kept selected with no row stays kept (same selection).
-        self.nav.hold = old.nav.hold.filter(|&h| selection == Some(h));
-        self.nav.pinned_from = old.nav.pinned_from.filter(|c| selection == Some(c.node()));
+        // The kept selection and the selected copy follow it by path.
+        self.nav.hold = old
+            .nav
+            .hold
+            .and_then(remap)
+            .filter(|&h| selection == Some(h));
+        self.nav.pinned_from = old
+            .nav
+            .pinned_from
+            .and_then(|c| match remap(NodeKey::Pinned(c))? {
+                NodeKey::Pinned(c) => Some(c),
+                _ => None,
+            })
+            .filter(|c| selection == Some(c.node()));
         self.expansion = expansion;
         self.selection = selection;
         self.selected_ix = old.selected_ix;
@@ -2092,8 +2103,9 @@ impl Model {
     //
     // State: `filtering` (a query or filter is on); `selection` (a node, or
     // while filtering the node of a pinned copy, whose copy is kept in
-    // `nav.pinned_from`); `expansion` (the tree's, owned by the person and
-    // never written while filtering); `nav.closed` (results the person
+    // `nav.pinned_from`); `expansion` (the tree's; while filtering only the
+    // idle auto-collapse and Expand/Collapse All write it, never a reveal, a
+    // chevron or a key); `nav.closed` (results the person
     // closed, written only by `set_expanded` while filtering, cleared by a
     // query or filter change); `nav.hold` (a live selection with no row).
     //
@@ -2102,8 +2114,10 @@ impl Model {
     // the tree hides; a chevron or Left/Right changes `nav.closed` while
     // filtering, else `expansion`; a reveal (a tab chosen, the keyboard)
     // opens `expansion` only when not filtering and never `nav.closed`; a
-    // relist carries all of it for the same selection; a close or removal
-    // moves the selection once the node is no longer live (`node_live`).
+    // relist carries all of it for the same selection, directory ids
+    // remapped by path; a close or removal moves the selection once the node
+    // is no longer live (`node_live`: a row of the tree or the pinned section
+    // with every row open).
 
     /// Whether the selection has no row and its node is no longer live: a
     /// change that moves no row still has to move the selection. O(depth).
@@ -2111,16 +2125,27 @@ impl Model {
         self.selected_ix.is_none() && self.selection_closed()
     }
 
-    /// Whether the selected node is no longer a row of the tree.
+    /// Whether the selected row is no longer live, judged as the pinned copy
+    /// it stands for while filtering (`nav.pinned_from`).
     fn selection_closed(&self) -> bool {
-        self.selection.is_some_and(|key| !self.node_live(key))
+        let key = match (self.selection, self.nav.pinned_from) {
+            (Some(node), Some(copy)) if node == copy.node() => Some(NodeKey::Pinned(copy)),
+            (key, _) => key,
+        };
+        key.is_some_and(|key| !self.node_live(key))
     }
 
-    /// Whether `key` is a row of the unfiltered tree with every container
-    /// open: its node exists (a closed session does not) and so does every
-    /// visual ancestor; an "Idle Agents" row also needs idle delegates and
-    /// no outer group around its session (groups never nest). O(depth).
+    /// Whether `key` is a row of the unfiltered tree, or of the pinned
+    /// section, with every container open: its node exists (a closed session
+    /// does not) and so does every visual ancestor; an "Idle Agents" row also
+    /// needs idle delegates and no outer group around its session (groups
+    /// never nest). O(depth).
     fn node_live(&self, key: NodeKey) -> bool {
+        match key {
+            NodeKey::PinnedOthers(place) => return self.pinned_others_live(place),
+            NodeKey::Pinned(PinnedKey::IdleGroup(s)) if self.pinned_idle_live(s) => return true,
+            _ => {}
+        }
         let mut cur = key.unpinned();
         for _ in 0..=MAX_ROW_DEPTH {
             let own = match cur {
@@ -2135,7 +2160,7 @@ impl Model {
                     self.session_children
                         .get(&s)
                         .is_some_and(|k| !k.idle.is_empty())
-                        && !self.in_idle_group(s)
+                        && !self.in_idle_group(s, false)
                 }
                 NodeKey::Queued(c) => self.queued.contains_key(&c),
                 NodeKey::Directory(d) => return self.dirs.listed_at(d).is_ok(),
@@ -2153,10 +2178,14 @@ impl Model {
     }
 
     /// Whether session `s`, or a session above it, is a member of its
-    /// parent's "Idle Agents" row. O(depth log delegates).
-    fn in_idle_group(&self, s: SessionId) -> bool {
+    /// parent's "Idle Agents" row. In the pinned section (`pinned`) the chain
+    /// starts again at a pinned session. O(depth log delegates).
+    fn in_idle_group(&self, s: SessionId, pinned: bool) -> bool {
         let mut cur = s;
         for _ in 0..=MAX_DEPTH {
+            if pinned && self.pinned_session(cur) {
+                return false;
+            }
             let Some(parent) = self.nested_parent(cur) else {
                 return false;
             };
@@ -2892,14 +2921,9 @@ impl Model {
         // default: it outlives a bulk expand or collapse.
         self.expansion
             .retain(|key, _| matches!(key, NodeKey::Group(_)));
-        // The pinned section's rows open by their own defaults: close them.
-        let pinned: Vec<NodeKey> = self
-            .rows
-            .iter()
-            .map(|r| r.key)
-            .filter(|k| k.in_pinned_section() && k.is_container())
-            .collect();
-        for key in pinned {
+        // The pinned section's places open by their own defaults: close them,
+        // also while a filter hides the section.
+        for key in self.pinned_places() {
             self.expansion.insert(key, false);
         }
         self.bump_structure();

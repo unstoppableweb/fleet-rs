@@ -141,7 +141,8 @@ thousands. These rules exist only here.
   header narrows the tree by a fuzzy query and one Filter menu (project,
   status, harness, model, pull request, worktree group). Results keep their
   ancestors; matched characters are bold. It is one pass of the same
-  flatten, run only when the query, a filter or the tree changes. See
+  flatten, run when the query or a filter changes and, while filtering,
+  once per applied event batch; never per frame. See
   [search](docs/design/search.md#sidebar-search).
 - **Sticky parent rows.** While the list scrolls, the ancestors of the top
   row (at most four: project, group or worktree, parent sessions) stay

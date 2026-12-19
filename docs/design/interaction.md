@@ -441,13 +441,17 @@ tree shows results:
   changes); the tree's expansion and group collapse in `gui.json` do not
   change, so clearing the filter shows the tree as it was. A row chosen
   elsewhere (a tab) opens nothing in the results or the tree: under a
-  closed result it stays selected with no row.
+  closed result it stays selected with no row. Expand All, Collapse All and
+  the idle auto-collapse still act on the tree while filtering; the change
+  shows when the filter clears, and the `Idle Agents` row above a selected
+  delegate opens then, as in the tree.
 - **The selection never moves for a filter.** A selected row the filter
   hides stays selected (its page stays) and is found again when the filter
   clears. A row selected in the results that the restored tree hides (a
   closed project, group or worktree above it) stays selected, with no row,
   until it is gone or closed. A selected pinned copy stands for its node
-  while filtering and is selected again when the filter clears.
+  while filtering, and a selected pinned `Other Sessions` row stays selected
+  with no row; both are selected again when the filter clears.
 - **No pinned section** while filtering: pinned rows are listed at their
   place in the results.
 - A new query or filter scrolls the list to the top.
