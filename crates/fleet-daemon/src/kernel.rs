@@ -40,7 +40,7 @@ use crate::broker::Broker;
 use crate::bus::{BusConfig, EventBus};
 use crate::catalog_events::CatalogEvents;
 use crate::config::{DaemonConfig, Paths};
-use crate::credentials::ToolRetry;
+use crate::credentials::{ToolBusy, ToolRetry};
 use crate::ctx::{Caller, RequestCtx};
 use crate::endpoints::{EndpointService, RoutingConfig};
 use crate::error::{ServiceError, ServiceResult};
@@ -563,30 +563,10 @@ impl McpListGuard {
         &self,
         cx: &mut Context<'_>,
         retry: &mut ToolRetry,
-        sessions: &SessionManager,
-        caller: &Caller,
-        (generation, authority): (Option<u64>, u64),
-        apply: impl FnOnce(&mut Context<'_>, u64, &[(compact_str::CompactString, u64)]) -> T,
+        check: impl FnOnce(&mut ToolRetry, &mut Context<'_>) -> Result<Option<T>, ToolBusy>,
     ) -> Poll<ServiceResult<T>> {
         self.check_time()?;
-        let result = ready!(retry.poll(cx, Self::refused, |retry, cx| {
-            #[cfg(unix)]
-            let current = || {
-                self.peer
-                    .and_then(|peer| peer.sample(caller))
-                    .is_some_and(|check| check())
-            };
-            #[cfg(not(unix))]
-            let current = || true;
-            sessions.with_mcp_caller(
-                retry,
-                caller,
-                generation,
-                authority,
-                current,
-                |epoch, opened| apply(cx, epoch, opened),
-            )
-        }));
+        let result = ready!(retry.poll(cx, Self::refused, check));
         if result.is_err() {
             self.check_time()?;
         }
@@ -604,20 +584,23 @@ impl McpListGuard {
     ) -> Poll<ServiceResult<T>> {
         self.check_time()?;
         let (authority, selection) = self.epochs.ok_or_else(Self::refused)?;
-        self.poll_caller(
-            cx,
-            retry,
-            sessions,
-            caller,
-            (generation, authority),
-            |cx, current, _| {
+        self.poll_caller(cx, retry, |retry, cx| {
+            #[cfg(unix)]
+            let Some(recheck) = self.peer.and_then(|peer| peer.sample(caller)) else {
+                return Ok(None);
+            };
+            sessions.with_mcp_caller(retry, caller, generation, authority, |current, _| {
+                #[cfg(unix)]
+                if !recheck() {
+                    return Err(Self::refused());
+                }
                 self.check_time()?;
                 if selection != current {
                     return Err(Self::refused());
                 }
                 Ok(write(cx))
-            },
-        )
+            })
+        })
         .map(Result::flatten)
     }
 }
@@ -668,17 +651,26 @@ impl Kernel {
             let mut retry = ToolRetry::default();
             let (selection, opened) = loop {
                 let snapshot = poll_fn(|cx| {
-                    guard.poll_caller(
-                        cx,
-                        &mut retry,
-                        &self.sessions,
-                        caller,
-                        (generation, epoch),
-                        |_, selection, opened| {
-                            let _held = lock.try_lock().ok()?;
-                            Some(guard.check_time().map(|()| (selection, opened.to_vec())))
-                        },
-                    )
+                    guard.poll_caller(cx, &mut retry, |retry, _| {
+                        #[cfg(unix)]
+                        if !guard
+                            .peer
+                            .and_then(|peer| peer.sample(caller))
+                            .is_some_and(|recheck| recheck())
+                        {
+                            return Ok(None);
+                        }
+                        self.sessions.with_mcp_caller(
+                            retry,
+                            caller,
+                            generation,
+                            epoch,
+                            |selection, opened| {
+                                let _held = lock.try_lock().ok()?;
+                                Some(guard.check_time().map(|()| (selection, opened.to_vec())))
+                            },
+                        )
+                    })
                 })
                 .await?;
                 if let Some(result) = snapshot {

@@ -96,7 +96,6 @@ impl super::SessionManager {
         caller: &crate::ctx::Caller,
         generation: Option<u64>,
         epoch: u64,
-        check_peer: impl FnOnce() -> bool,
         use_caller: impl FnOnce(u64, &[(compact_str::CompactString, u64)]) -> T,
     ) -> Result<Option<T>, ToolBusy> {
         use crate::ctx::{Caller, Evidence, SessionCaller};
@@ -115,9 +114,6 @@ impl super::SessionManager {
         };
         let credentials = &self.env.deps.credentials;
         credentials.with_tool_probe(retry, caller, generation, |probed| {
-            if !check_peer() {
-                return Ok(None);
-            }
             self.env.index.try_with_live(*id, |live| {
                 if !cfg!(any(target_os = "macos", target_os = "linux"))
                     || !live.tool_grant

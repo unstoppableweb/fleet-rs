@@ -152,7 +152,6 @@ async fn run_tool_refusal(case: &str) {
                                 &both.caller,
                                 Some(generation),
                                 credentials.authority_generation(),
-                                || true,
                                 |_, _| callbacks.fetch_add(1, Ordering::Relaxed),
                             )
                         },
@@ -189,17 +188,22 @@ async fn run_tool_refusal(case: &str) {
                 assert!(probes.load(Ordering::Relaxed) > 1);
             }
             assert!(started.elapsed() > Duration::ZERO);
-            tokio::time::resume();
             assert_eq!(callbacks.load(Ordering::Relaxed), 0);
             assert_eq!(entries.load(Ordering::Relaxed), before);
+            let mut recovery = std::pin::pin!(async {
+                if mcp {
+                    assert_eq!(list().await.unwrap(), 0);
+                    assert_eq!(callbacks.load(Ordering::Relaxed), 1);
+                } else {
+                    assert_eq!(call(&both, "fleet_sessions").await.unwrap(), accepted);
+                    assert_eq!(entries.load(Ordering::Relaxed), before + 1);
+                }
+            });
+            assert!(futures::poll!(&mut recovery).is_pending());
             release.send(()).unwrap();
             holder.join().unwrap();
-            if mcp {
-                assert_eq!(list().await.unwrap(), 0);
-                assert_eq!(callbacks.load(Ordering::Relaxed), 1);
-            }
-            assert_eq!(call(&both, "fleet_sessions").await.unwrap(), accepted);
-            assert_eq!(entries.load(Ordering::Relaxed), before + 1);
+            recovery.await;
+            tokio::time::resume();
         }
         "revoke_during_probe" => {
             let sessions = Arc::clone(&rig.kernel.sessions);
