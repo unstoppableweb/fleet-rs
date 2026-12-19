@@ -219,7 +219,11 @@ impl Paths {
 
     /// Reads the discovery descriptor; `None` when the file does not exist.
     pub(crate) fn read_discovery(&self) -> Result<Option<Discovery>> {
-        self.decode_discovery(std::fs::read(&self.discovery))
+        #[cfg(windows)]
+        let res = read_file_checked(&self.discovery, &|| true);
+        #[cfg(not(windows))]
+        let res = std::fs::read(&self.discovery);
+        self.decode_discovery(res)
     }
 
     fn decode_discovery(&self, res: io::Result<Vec<u8>>) -> Result<Option<Discovery>> {
@@ -283,23 +287,43 @@ impl Paths {
 }
 
 #[cfg(windows)]
+const MAX_RUNTIME_FILE_BYTES: u64 = 64 * 1024;
+
+#[cfg(windows)]
+fn runtime_read_timeout() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "runtime file read timed out")
+}
+
+#[cfg(windows)]
 pub(crate) fn read_file_checked(p: &Path, active: &dyn Fn() -> bool) -> io::Result<Vec<u8>> {
     use std::io::Read as _;
-    let check = || {
-        active()
-            .then_some(())
-            .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
+    let check = || active().then_some(()).ok_or_else(runtime_read_timeout);
+    let too_big = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "runtime file exceeds size limit",
+        )
     };
+    let mut f = fleet_core::win_ipc_acl::open_private_read_no_retry_checked(p, active)?;
     check()?;
-    let mut f = std::fs::File::open(p)?;
-    check()?;
-    let cap = usize::try_from(f.metadata().map_or(0, |m| m.len())).unwrap_or(0);
-    let (mut buf, mut chunk) = (Vec::with_capacity(cap.min(64 * 1024)), [0u8; 8192]);
+    let len = f.metadata()?.len();
+    if len > MAX_RUNTIME_FILE_BYTES {
+        return Err(too_big());
+    }
+    let cap = usize::try_from(len).unwrap_or(0);
+    let (mut buf, mut chunk) = (Vec::with_capacity(cap), [0u8; 8192]);
     loop {
         check()?;
         match f.read(&mut chunk)? {
             0 => return Ok(buf),
-            n => buf.extend_from_slice(&chunk[..n]),
+            n => {
+                if u64::try_from(buf.len().saturating_add(n)).unwrap_or(u64::MAX)
+                    > MAX_RUNTIME_FILE_BYTES
+                {
+                    return Err(too_big());
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
         }
     }
 }
@@ -357,10 +381,7 @@ pub(crate) async fn read_runtime_file_with(
     let read_op = Arc::new(read_op);
     let mut delay = std::time::Duration::from_millis(2);
     let mut last_sharing: Option<io::Error> = None;
-    let expired = |last: &mut Option<io::Error>| {
-        last.take()
-            .unwrap_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
-    };
+    let expired = |last: &mut Option<io::Error>| last.take().unwrap_or_else(runtime_read_timeout);
     loop {
         if tokio::time::Instant::now() >= deadline {
             return Err(expired(&mut last_sharing));

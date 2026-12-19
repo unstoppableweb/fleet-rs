@@ -224,3 +224,16 @@ pub(crate) fn snapshot(
         body: EventBody::SnapshotRequired { reason },
     })
 }
+
+#[cfg(windows)]
+pub(crate) fn write_private_test_file(path: &std::path::Path, bytes: &[u8]) {
+    use std::io::Write as _;
+    if let Some(parent) = path.parent() {
+        fleet_core::win_ipc_acl::ensure_private_dir(parent).unwrap();
+    }
+    let _ = std::fs::remove_file(path);
+    fleet_core::win_ipc_acl::create_private_file_new(path)
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
+}

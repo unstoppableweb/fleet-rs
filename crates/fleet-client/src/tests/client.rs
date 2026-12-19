@@ -2529,8 +2529,8 @@ async fn windows_connect_until_cancels_on_sharing_violation() {
         socket: std::path::PathBuf::from(&pipe),
         mcp_http: None,
     };
-    std::fs::write(&paths.discovery, serde_json::to_vec(&discovery).unwrap()).unwrap();
-    std::fs::write(&paths.token, b"tok-connect-until\n").unwrap();
+    super::write_private_test_file(&paths.discovery, &serde_json::to_vec(&discovery).unwrap());
+    super::write_private_test_file(&paths.token, b"tok-connect-until\n");
     let connector = crate::Connector::new(paths.clone(), ConnectOptions::default());
     let mut open = OpenOptions::new();
     let held = open.read(true).share_mode(0).open(&paths.discovery);
@@ -2563,8 +2563,8 @@ async fn windows_connect_until_bounds_handshake_by_deadline() {
         "pid": std::process::id(), "started_at": fleet_core::Timestamp(0),
         "version": "0.1.0", "protocol": fleet_protocol::ProtocolRange::CURRENT, "socket": pipe
     });
-    std::fs::write(&paths.discovery, disc.to_string()).unwrap();
-    std::fs::write(&paths.token, b"tok\n").unwrap();
+    super::write_private_test_file(&paths.discovery, disc.to_string().as_bytes());
+    super::write_private_test_file(&paths.token, b"tok\n");
     let (acc_tx, acc_rx) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         srv.connect().await.unwrap();
@@ -2598,8 +2598,8 @@ async fn windows_expired_deadline_stops_before_discovery_and_pipe_open() {
         "pid": pid, "started_at": fleet_core::Timestamp(0),
         "version": "0.1.0", "protocol": fleet_protocol::ProtocolRange::CURRENT, "socket": pipe
     });
-    std::fs::write(&paths.discovery, disc.to_string()).unwrap();
-    std::fs::write(&paths.token, b"tok\n").unwrap();
+    super::write_private_test_file(&paths.discovery, disc.to_string().as_bytes());
+    super::write_private_test_file(&paths.token, b"tok\n");
     let now = tokio::time::Instant::now();
     let conn = crate::Connector::new(paths.clone(), ConnectOptions::default());
     let is_to = |e| {
@@ -2641,8 +2641,8 @@ fn win_pipe_fixture(tag: u32) -> (tempfile::TempDir, crate::Paths, WinPipe) {
         .create(&pipe)
         .unwrap();
     let disc = serde_json::json!({"pid": pid, "started_at": fleet_core::Timestamp(0), "version": "0.1.0", "protocol": fleet_protocol::ProtocolRange::CURRENT, "socket": pipe});
-    std::fs::write(&paths.discovery, disc.to_string()).unwrap();
-    std::fs::write(&paths.token, TOKEN).unwrap();
+    super::write_private_test_file(&paths.discovery, disc.to_string().as_bytes());
+    super::write_private_test_file(&paths.token, TOKEN);
     (home, paths, srv)
 }
 
@@ -2664,7 +2664,7 @@ async fn windows_read_runtime_file_cancels_before_open_and_keeps_sharing_error()
     let s5 = Duration::from_secs(5);
     let e0 = read_with(&p, Instant::now(), |_, _| panic!("opened")).await;
     assert_eq!(e0.unwrap_err().kind(), ErrorKind::TimedOut);
-    std::fs::write(&real, b"x").unwrap();
+    super::write_private_test_file(&real, b"x");
     let n = AtomicUsize::new(0);
     let er = read_file_checked(&real, &|| n.fetch_add(1, Relaxed) == 0);
     assert_eq!(er.unwrap_err().kind(), ErrorKind::TimedOut);
@@ -2793,16 +2793,22 @@ async fn windows_connect_or_spawn_retries_first_probe_timeout_within_startup_dea
 async fn windows_handshake_write_stops_after_deadline() {
     use std::io::ErrorKind::BrokenPipe;
     use std::pin::Pin;
-    use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering};
+    use std::sync::{Arc, atomic::AtomicBool, atomic::AtomicUsize, atomic::Ordering};
     use std::task::{Context as C, Poll, Waker};
     use tokio::io::ReadBuf as R;
     type P<T> = Poll<std::io::Result<T>>;
-    struct GatedWriteIo(Arc<AtomicUsize>, Option<tokio::time::Instant>);
+    type Flag = Option<Arc<AtomicBool>>;
+    struct GatedWriteIo(Arc<AtomicUsize>, Option<tokio::time::Instant>, Flag);
     impl tokio::io::AsyncRead for GatedWriteIo {
-        fn poll_read(self: Pin<&mut Self>, _: &mut C<'_>, _: &mut R<'_>) -> P<()> {
+        fn poll_read(self: Pin<&mut Self>, cx: &mut C<'_>, b: &mut R<'_>) -> P<()> {
             if let Some(dl) = self.1 {
-                while tokio::time::Instant::now() < dl {
-                    std::thread::sleep(dl.saturating_duration_since(tokio::time::Instant::now()));
+                let d = dl.saturating_duration_since(tokio::time::Instant::now());
+                let _ = std::pin::pin!(tokio::time::advance(d + Duration::from_millis(1))).poll(cx);
+                assert!(tokio::time::Instant::now() >= dl);
+                if let Some(ran) = &self.2 {
+                    b.put_slice(&[0, 0, 0, 2, Codec::MessagePack.tag(), 0xc1]);
+                    ran.store(true, Ordering::Release);
+                    return Poll::Ready(Ok(()));
                 }
                 return Poll::Ready(Err(BrokenPipe.into()));
             }
@@ -2826,7 +2832,7 @@ async fn windows_handshake_write_stops_after_deadline() {
     }
     let (state, opts) = (Arc::new(AtomicUsize::new(0)), ConnectOptions::default());
     let dl = Some(tokio::time::Instant::now() + Duration::from_millis(50));
-    let io = GatedWriteIo(Arc::clone(&state), None);
+    let io = GatedWriteIo(Arc::clone(&state), None, None);
     let mut fut = Box::pin(Client::start(io, Some(TOKEN), &opts, None, dl, None));
     let mut cx = C::from_waker(Waker::noop());
     assert!(fut.as_mut().poll(&mut cx).is_pending());
@@ -2834,9 +2840,53 @@ async fn windows_handshake_write_stops_after_deadline() {
     state.store(1, Ordering::Release);
     assert!(matches!(fut.await, Err(ClientError::Timeout { method, .. }) if method == "handshake"));
     assert_eq!(state.load(Ordering::Relaxed), 1);
-    tokio::time::resume();
-    let dl2 = tokio::time::Instant::now() + Duration::from_millis(150);
-    let io2 = GatedWriteIo(Arc::new(AtomicUsize::new(1)), Some(dl2));
+    let one = || Arc::new(AtomicUsize::new(1));
+    let dl2 = tokio::time::Instant::now() + Duration::from_millis(50);
+    let io2 = GatedWriteIo(one(), Some(dl2), None);
     let e2 = Client::start(io2, Some(TOKEN), &opts, None, Some(dl2), None).await;
     assert!(matches!(e2, Err(ClientError::Io { source, .. }) if source.kind() == BrokenPipe));
+    let read_ran = Arc::new(AtomicBool::new(false));
+    let dl3 = tokio::time::Instant::now() + Duration::from_millis(50);
+    let io3 = GatedWriteIo(one(), Some(dl3), Some(Arc::clone(&read_ran)));
+    let e3 = Client::start(io3, Some(TOKEN), &opts, None, Some(dl3), None).await;
+    assert!(read_ran.load(Ordering::Acquire));
+    assert!(matches!(e3, Err(ClientError::Timeout { method, .. }) if method == "handshake"));
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn windows_runtime_file_guards_and_inflight_pipe_not_found() {
+    use crate::paths::read_file_checked as read_chk;
+    use std::io::ErrorKind as K;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (plain, priv_dir) = (dir.path().join("plain"), dir.path().join("priv"));
+    std::fs::write(&plain, b"x").unwrap();
+    let rd = |p| read_chk(p, &|| true).unwrap_err().kind();
+    let (hl_src, big, ch) = (priv_dir.join("s"), priv_dir.join("b"), priv_dir.join("c"));
+    super::write_private_test_file(&hl_src, b"x");
+    std::fs::hard_link(&hl_src, priv_dir.join("hl")).unwrap();
+    super::write_private_test_file(&big, &vec![b'a'; 65_537]);
+    super::write_private_test_file(&ch, &vec![b'b'; 16_384]);
+    assert_eq!(rd(&plain), K::PermissionDenied);
+    assert_eq!(rd(&hl_src), K::PermissionDenied);
+    assert_eq!(rd(&priv_dir), K::PermissionDenied);
+    assert_eq!(rd(&big), K::InvalidData);
+    let (n, c) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let pre = read_chk(&big, &|| n.fetch_add(1, Relaxed) != 4).unwrap_err();
+    assert_eq!(pre.kind(), K::TimedOut);
+    assert_eq!(pre.to_string(), "runtime file read timed out");
+    let mid = read_chk(&ch, &|| c.fetch_add(1, Relaxed) != 6).unwrap_err();
+    assert_eq!(mid.kind(), K::TimedOut);
+
+    let pipe = format!(r"\\.\pipe\fleetd-{:016x}", std::process::id() ^ 0x7777);
+    let dl = tokio::time::Instant::now() + Duration::from_secs(1);
+    let nf = crate::client::connect_named_pipe_with(pipe.as_ref(), dl, Some(1), |_| async {
+        tokio::time::advance(Duration::from_secs(2)).await;
+        Err(std::io::Error::from(K::NotFound))
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(nf, ClientError::Timeout { method, .. } if method == "connect"));
 }

@@ -54,11 +54,18 @@ fn mk_disc(pid: u32, socket: std::path::PathBuf) -> Vec<u8> {
     serde_json::to_vec(&d).unwrap()
 }
 
+fn write_test_file(path: &std::path::Path, bytes: &[u8]) {
+    #[cfg(windows)]
+    super::write_private_test_file(path, bytes);
+    #[cfg(not(windows))]
+    std::fs::write(path, bytes).unwrap();
+}
+
 fn write_discovery_atomic(path: &std::path::Path, pid: u32, socket: std::path::PathBuf) {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("json.{}.{n}.tmp", std::process::id()));
-    std::fs::write(&tmp, mk_disc(pid, socket)).unwrap();
+    write_test_file(&tmp, &mk_disc(pid, socket));
     for attempt in 0..20 {
         match std::fs::rename(&tmp, path) {
             Ok(()) => return,
@@ -90,11 +97,8 @@ impl FakeDaemon {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(dir.path());
         std::fs::create_dir_all(&paths.run_dir).unwrap();
-        std::fs::write(
-            &paths.token,
-            format!("{}\n", String::from_utf8_lossy(TOKEN)),
-        )
-        .unwrap();
+        let tok = format!("{}\n", String::from_utf8_lossy(TOKEN));
+        write_test_file(&paths.token, tok.as_bytes());
         #[cfg(unix)]
         let (listener, socket_path) = {
             let listener = UnixListener::bind(&paths.socket).unwrap();
@@ -126,11 +130,8 @@ impl FakeDaemon {
         let paths = Paths::new(dir.path().join("home"));
         fleet_core::win_ipc_acl::ensure_private_dir(&paths.home).unwrap();
         fleet_core::win_ipc_acl::ensure_private_dir(&paths.run_dir).unwrap();
-        std::fs::write(
-            &paths.token,
-            format!("{}\n", String::from_utf8_lossy(TOKEN)),
-        )
-        .unwrap();
+        let tok = format!("{}\n", String::from_utf8_lossy(TOKEN));
+        write_test_file(&paths.token, tok.as_bytes());
         let (pid, n) = (
             std::process::id(),
             PRIVATE_COUNTER.fetch_add(1, Ordering::Relaxed),
@@ -387,7 +388,7 @@ async fn connect_or_spawn_fails_immediately_on_unauthorized_and_marks_server_ide
     )));
     assert!(!crate::resumable::is_fatal(&ClientError::io("v", ab)));
     let daemon = FakeDaemon::start();
-    std::fs::write(&daemon.paths.token, "wrong-token\n").unwrap();
+    write_test_file(&daemon.paths.token, b"wrong-token\n");
     let opts = crate::SpawnOptions {
         timeout: Duration::from_secs(10),
         ..Default::default()
@@ -617,7 +618,7 @@ async fn connect_or_spawn_wait_loop_fails_fast_on_persistent_unauthorized() {
     use fleet_protocol::GoodbyeReason::Unauthorized;
 
     let daemon = FakeDaemon::start_private();
-    std::fs::write(&daemon.paths.token, "wrong-token\n").unwrap();
+    write_test_file(&daemon.paths.token, b"wrong-token\n");
     // Remove discovery; the initial connect returns NotRunning and acquires spawn.lock.
     std::fs::remove_file(&daemon.paths.discovery).unwrap();
 
