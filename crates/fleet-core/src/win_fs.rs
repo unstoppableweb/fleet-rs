@@ -411,6 +411,7 @@ unsafe fn open_rel_raw_checked(
     (access, share, disp, kind, obj_attrs): (u32, u32, ChildDisposition, ChildKind, u32),
     sd: *mut c_void,
     sync: bool,
+    chk: Step<'_>,
     validate: impl FnOnce(&File) -> io::Result<()>,
 ) -> io::Result<File> {
     if (share & !SHARE_ALL) != 0 || (disp == ChildDisposition::CreateNew && kind == ChildKind::Any)
@@ -450,6 +451,7 @@ unsafe fn open_rel_raw_checked(
     let is_dir = kind == ChildKind::Directory;
     let a = if is_dir { 0x10 } else { 0x80 };
     let (hp, oap, ip, dp) = (&raw mut h, &raw mut oa, &raw mut iosb, disp as u32);
+    chk()?;
     // SAFETY: `dir`, `oa`, `us`, and caller-supplied `sd` remain valid across the call.
     let st = unsafe { NtCreateFile(hp, acc, oap, ip, null_mut(), a, share, dp, opt, n0, 0) };
     if st < 0 {
@@ -468,18 +470,18 @@ unsafe fn open_rel_raw_checked(
 }
 
 type Step<'a> = &'a dyn Fn() -> io::Result<()>;
+const NOOP: Step<'static> = &|| Ok(());
 pub(crate) fn open_rel_checked(
     dir: &File,
     name: Option<&OsStr>,
     (acc, share, kind, ci): (u32, u32, ChildKind, bool),
     chk: Step<'_>,
 ) -> io::Result<File> {
-    chk()?;
     let oa = u32::from(ci) * OBJ_CASE_INSENSITIVE;
     let sp = (acc, share, ChildDisposition::OpenExisting, kind, oa);
     // SAFETY: Null security descriptor is always valid for `open_rel_raw_checked`.
     unsafe {
-        open_rel_raw_checked(dir, name, sp, null_mut(), true, |f| {
+        open_rel_raw_checked(dir, name, sp, null_mut(), true, chk, |f| {
             validate_opened_identity(file_identity_checked(f, chk)?, kind).map(|_| ())
         })
     }
@@ -493,7 +495,7 @@ unsafe fn open_rel_raw(
 ) -> io::Result<File> {
     let check = |f: &File| file_identity(f).and_then(|id| validate_opened_identity(id, spec.3));
     // SAFETY: Caller guarantees `sd` is null or points to a valid security descriptor.
-    unsafe { open_rel_raw_checked(dir, name, spec, sd, true, |f| check(f).map(|_| ())) }
+    unsafe { open_rel_raw_checked(dir, name, spec, sd, true, NOOP, |f| check(f).map(|_| ())) }
 }
 
 unsafe fn open_child_raw(
@@ -565,7 +567,7 @@ pub fn open_child_no_follow_raw(
 ) -> io::Result<File> {
     let sp = (a, s, d, k, OBJ_CASE_INSENSITIVE);
     // SAFETY: Null security descriptor is valid for `open_rel_raw_checked`.
-    unsafe { open_rel_raw_checked(dir, Some(name), sp, null_mut(), true, |_| Ok(())) }
+    unsafe { open_rel_raw_checked(dir, Some(name), sp, null_mut(), true, NOOP, |_| Ok(())) }
 }
 
 /// Opens or creates a child for overlapped I/O without following reparse points or identity checks.
@@ -580,7 +582,7 @@ pub unsafe fn open_child_no_follow_sd_async(
 ) -> io::Result<File> {
     let sp = (a, s, d, k, OBJ_CASE_INSENSITIVE);
     // SAFETY: Caller guarantees `sd` is null or points to a valid security descriptor.
-    unsafe { open_rel_raw_checked(dir, Some(name), sp, sd, false, |_| Ok(())) }
+    unsafe { open_rel_raw_checked(dir, Some(name), sp, sd, false, NOOP, |_| Ok(())) }
 }
 
 /// Opens a child for metadata and security queries without following reparse points.
@@ -673,8 +675,8 @@ fn parse_unc_walk(rest: &[u16]) -> io::Result<(Vec<u16>, &[u16])> {
 }
 
 fn open_root_no_follow(root_w: &[u16], acc: u32, share: u32, chk: Step<'_>) -> io::Result<File> {
-    chk()?;
     let (p, fl) = (root_w.as_ptr(), 0x0220_0000); // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+    chk()?;
     // SAFETY: `root_w` is NUL-terminated UTF-16.
     let raw = unsafe { CreateFileW(p, acc, share, ptr::null(), 3, fl, null_mut()) };
     if raw == INVALID_H {
@@ -720,7 +722,11 @@ fn check_component_long_name_checked(
         .file_name()
         .ok_or_else(|| io::Error::other("missing final leaf"))?;
     let ok = if ci {
-        path_eq_ci(Path::new(req), Path::new(leaf))
+        let (na, nb) = (
+            norm_sep_wide(Path::new(req)),
+            norm_sep_wide(Path::new(leaf)),
+        );
+        eq_wide_ci_checked(trim_norm_wide(&na), trim_norm_wide(&nb), chk)?
     } else {
         req == leaf
     };
@@ -954,9 +960,9 @@ pub(crate) fn handle_final_path_checked(file: &File, chk: Step<'_>) -> io::Resul
 fn handle_final_path_cap(file: &File, mut cap: usize, chk: Step<'_>) -> io::Result<PathBuf> {
     let h = file.as_raw_handle();
     for _ in 0..4 {
-        chk()?;
         let mut buf = vec![0u16; cap];
         let c = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        chk()?;
         // SAFETY: `buf` holds `c` UTF-16 code units (`FILE_NAME_NORMALIZED | VOLUME_NAME_DOS`).
         let len = unsafe { GetFinalPathNameByHandleW(h, buf.as_mut_ptr(), c, 0) };
         if len == 0 {
@@ -1233,6 +1239,12 @@ fn eq_wide_ci(a: &[u16], b: &[u16]) -> bool {
     };
     // SAFETY: `a` and `b` both hold `n` valid UTF-16 code units; `CSTR_EQUAL` is `2`.
     unsafe { CompareStringOrdinal(a.as_ptr(), n, b.as_ptr(), n, 1) == 2 }
+}
+fn eq_wide_ci_checked(a: &[u16], b: &[u16], chk: Step<'_>) -> io::Result<bool> {
+    if a.len() == b.len() && !a.is_empty() && i32::try_from(a.len()).is_ok() {
+        chk()?;
+    }
+    Ok(eq_wide_ci(a, b))
 }
 
 fn norm_sep_wide(path: &Path) -> Vec<u16> {
@@ -2316,6 +2328,7 @@ pub(crate) mod tests {
                     (acc, s, d, fk, 0),
                     null_mut(),
                     true,
+                    &|| Ok(()),
                     fail,
                 )
             }
@@ -2454,5 +2467,21 @@ pub(crate) mod tests {
         let _ = file_identity_checked(&f, &step(2, &c1)).unwrap();
         let _ = handle_final_path_cap(&f, 4, &step(2, &c2)).unwrap();
         assert_eq!((c1.load(Relaxed), c2.load(Relaxed)), (2, 2));
+        let dh = open_dir_walk_no_follow(root.path()).unwrap();
+        let sp = (FILE_GENERIC_READ, SHARE_ALL, ChildKind::File, true);
+        let c = AtomicUsize::new(0);
+        let bad = open_rel_checked(&dh, Some(OsStr::new(r"a\b")), sp, &step(0, &c));
+        assert!(bad.unwrap_err().kind() == ErrorKind::InvalidInput && c.load(Relaxed) == 0);
+        for stop in 0..3 {
+            let c = AtomicUsize::new(0);
+            let e = open_rel_checked(&dh, Some(OsStr::new("check.txt")), sp, &step(stop, &c));
+            assert!(e.unwrap_err().kind() == ErrorKind::TimedOut && c.load(Relaxed) == stop + 1);
+        }
+        let c = AtomicUsize::new(0);
+        let e = check_component_long_name_checked(&f, OsStr::new("check.txt"), true, &step(1, &c));
+        assert!(e.unwrap_err().kind() == ErrorKind::TimedOut && c.load(Relaxed) == 2);
+        let c = AtomicUsize::new(0);
+        check_component_long_name_checked(&f, OsStr::new("check.txt"), true, &step(2, &c)).unwrap();
+        assert_eq!(c.load(Relaxed), 2);
     }
 }
