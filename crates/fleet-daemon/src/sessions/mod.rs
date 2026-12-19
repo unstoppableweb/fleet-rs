@@ -138,6 +138,8 @@ pub use turn_signal::{
     TurnSignalTap,
 };
 
+type ModelEffort = (Option<CompactString>, Option<CompactString>);
+
 #[cfg(test)]
 pub(crate) static FAIL_WAIT_EXPIRY_READ: std::sync::LazyLock<crate::test_gate::FailOnce> =
     std::sync::LazyLock::new(crate::test_gate::FailOnce::default);
@@ -546,6 +548,11 @@ impl SessionManager {
     #[cfg(test)]
     pub(crate) fn barrier_gate(&self) -> &crate::test_gate::Gate {
         &self.env.barrier_gate
+    }
+
+    #[cfg(test)]
+    pub(crate) fn before_settings_edit(&self) -> &crate::test_gate::Gate {
+        &self.env.before_settings_edit
     }
 
     /// Drops every kept implement attempt outcome, as the pruning timer does
@@ -1905,6 +1912,26 @@ impl SessionManager {
             .await
     }
 
+    pub(crate) async fn restore_followup_settings(
+        &self,
+        id: SessionId,
+        (model, effort): ModelEffort,
+        expected: ModelEffort,
+    ) -> ServiceResult<Session> {
+        self.env
+            .update_settings_from(
+                id,
+                model.map_or(Change::Reset, Change::Set),
+                effort.map_or(Change::Reset, Change::Set),
+                None,
+                None,
+                None,
+                (false, crate::ctx::OpenOrigin::Internal),
+                Some(expected),
+            )
+            .await
+    }
+
     /// [`SessionManager::update_settings`] from a request: `by_person` is the
     /// caller's class (`Caller::is_person`), never a flag the caller sets.
     /// Only the person's model choice ends a harness's model fault.
@@ -1948,6 +1975,7 @@ impl SessionManager {
                 speed,
                 None,
                 (caller.is_person(), caller.open_origin()),
+                None,
             )
             .await
     }
@@ -2045,8 +2073,10 @@ impl SessionManager {
             .await
     }
 
-    pub(crate) async fn route_digest(&self, id: Option<fleet_core::EndpointId>) -> Option<u64> {
-        self.env.deps.endpoints.route_digest(id).await
+    pub(crate) async fn retry_route(&self, row: &Session) -> Option<(Option<u64>, CompactString)> {
+        let endpoints = &self.env.deps.endpoints;
+        let model = row.model.as_ref()?;
+        endpoints.retry_route(row.endpoint, model).await
     }
 
     #[cfg(feature = "test-support")]

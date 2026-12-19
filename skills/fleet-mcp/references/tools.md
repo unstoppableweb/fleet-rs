@@ -66,6 +66,12 @@ A Codex capacity retry uses the current harness and leaves a queued handoff pend
 Fleet refuses the retry if the endpoint ID or native sign-in choice changes.
 For an endpoint, Fleet also refuses the retry if the saved route digest is missing or differs.
 The digest covers only the API, route kind and base URL, not headers, credentials or the model map.
+Fleet separately checks the failed attempt's effective permission mode and
+resolved model after endpoint mapping. It refuses a retry if either changes
+or is unknown. Each scheduled retry adds a notice to the parent transcript
+without waking the parent. Completion or exhaustion produces one final result.
+On `delegate_retry_wait`, Fleet atomically restores the prior model and effort
+only if both still match the values the refused follow-up applied.
 After confirmed exit, a failed transcript write does not postpone the handoff.
 The session posts `handoff_transcript_gap` if the stored transcript may be incomplete.
 

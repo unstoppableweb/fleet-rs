@@ -219,14 +219,22 @@ pub(crate) struct ResumeJob {
 pub(super) type RetrySender = (SessionId, QueuedAuthority);
 
 #[derive(Clone)]
-pub(super) struct CapacitySettings {
+pub(crate) struct CapacitySettings {
     pub(super) harness: HarnessRef,
     pub(super) endpoint: Option<EndpointId>,
     pub(super) native_sign_in: Option<bool>,
-    pub(super) route_digest: Option<u64>,
-    pub(super) model: Option<CompactString>,
+    pub(crate) route_digest: Option<u64>,
+    pub(crate) model: CompactString,
+    pub(crate) resolved: CompactString,
+    pub(super) mode: PermissionMode,
     pub(super) effort: Option<CompactString>,
     pub(super) speed: fleet_core::SessionSpeed,
+}
+
+impl CapacitySettings {
+    pub(crate) fn matches_mode(&self, requested: PermissionMode, applied: PermissionMode) -> bool {
+        requested == self.mode && applied == self.mode
+    }
 }
 
 #[derive(Clone)]
@@ -361,6 +369,7 @@ pub(crate) struct Run {
     pub(super) reopen_revision: u64,
     pub(super) turn: Option<TurnStamp>,
     pub(super) retries: u8,
+    capacity_progress: Option<(u32, u32)>,
     pub(super) retry_sender: Option<RetrySender>,
     pub(super) pending_retry: Option<(TurnStamp, Option<CapacitySettings>, Option<RetrySender>)>,
     pub(super) retry_wait: Option<RetryWait>,
@@ -478,6 +487,7 @@ impl Run {
             reopen_revision: 0,
             turn: None,
             retries: 0,
+            capacity_progress: None,
             retry_sender: None,
             pending_retry: None,
             retry_wait: None,
@@ -498,6 +508,24 @@ impl Run {
 
     pub(super) fn observed_turn(&self) -> Option<TurnStamp> {
         self.submitting.or(self.turn)
+    }
+
+    pub(super) fn claim_capacity_progress(
+        &mut self,
+        stamp: TurnStamp,
+        number: u32,
+    ) -> Option<SessionId> {
+        self.retry_wait.as_ref()?.capacity.as_ref()?;
+        let key = (stamp.generation, number);
+        if self.rec.generation != stamp.generation
+            || self.observed_turn() != Some(stamp)
+            || u32::from(self.retries) != number
+            || self.capacity_progress >= Some(key)
+        {
+            return None;
+        }
+        self.capacity_progress = Some(key);
+        Some(self.rec.parent)
     }
 
     pub(super) fn admits(&self, source: Option<Continuation<'_>>) -> bool {

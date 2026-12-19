@@ -9323,9 +9323,16 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     The adapter sends the turn ID before the turn ends. The broker keeps the session, model,
     effort and speed. It refuses a retry if the endpoint ID or native sign-in choice changes.
     The capacity retry binds the route choice of the session, not the account behind it.
+    Fleet also requires the failed attempt's effective permission mode and
+    resolved model, including endpoint mapping. If either changes or is
+    unknown, Fleet refuses the retry.
     Fleet defers child reports and refuses parent follow-ups while the capacity retry is pending.
+    On refusal, Fleet atomically restores both settings only if the model
+    and effort still match the values the follow-up applied.
     It waits 60, 120, 300, 600 and 600 s, plus less than 30 s each time.
-    The child transcript shows each wait. After six refusals the parent gets one failure with `5 retries; 6 tries`.
+    Each scheduled retry posts a notice in both transcripts without waking
+    the parent. The parent gets one final result on completion or exhaustion
+    (`5 retries; 6 tries` after six refusals).
     Stopping only the parent ends its delegates' pending retry waits. Other
     delegate work continues. Reopening the parent does not restore a cancelled
     retry. If the daemon cannot tell whether a competing turn started, it keeps

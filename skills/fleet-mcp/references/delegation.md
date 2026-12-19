@@ -212,11 +212,17 @@ runs. The result echoes the effective `model` / `reasoning_effort` when you pass
 By default, Fleet retries a failed Codex delegate turn if the provider message is exactly:
 `Selected model is at capacity. Please try a different model.` This does not apply to Claude or ACP.
 Fleet keeps the session, model and effort. It waits 60, 120, 300, 600 and 600 s, plus less than 30 s each time.
-The transcript shows `Capacity: retry n/5 in N s`. After six refusals the parent gets one failure with `5 retries; 6 tries`.
+Fleet refuses a retry if the failed attempt's effective permission mode or
+resolved model (including endpoint mapping) changes or is unknown.
+Each scheduled retry posts `Capacity: retry n/5 in N s` in the child and
+parent transcripts without waking the parent. The parent gets one final
+result on completion or exhaustion (`5 retries; 6 tries` after six refusals).
 Set `[daemon].delegate_capacity_retries` to `false` to disable these retries.
 The separate HTTP switch, `[daemon].delegate_retries`, defaults to `false`.
 
 While a delegate waits to retry, Fleet refuses new parent follow-ups with the retryable error `delegate_retry_wait`. Fleet leaves the follow-up unsent. You can send it again after the wait ends.
+Fleet atomically restores the previous model and effort only if both still
+match the values the refused follow-up applied. Concurrent edits take priority.
 During the wait, Fleet reports plain peer messages as accepted and queued.
 These messages and all previously queued peer mail stay queued after the wait ends.
 Fleet delivers them at the next event that wakes the session, not at the end of the wait. Fleet gives no delivery time.

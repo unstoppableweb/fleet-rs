@@ -1528,9 +1528,17 @@ impl EndpointService {
         Ok(info)
     }
 
-    pub(crate) async fn route_digest(&self, id: Option<EndpointId>) -> Option<u64> {
-        let profile = self.get_for_use(id?).await.ok()?;
-        Some(profile_route_digest(&profile))
+    pub(crate) async fn retry_route(
+        &self,
+        id: Option<EndpointId>,
+        model: &CompactString,
+    ) -> Option<(Option<u64>, CompactString)> {
+        let Some(id) = id else {
+            return Some((None, model.clone()));
+        };
+        let profile = self.get_for_use(id).await.ok()?;
+        let resolved = profile.model_map.get(model).unwrap_or(model);
+        Some((Some(profile_route_digest(&profile)), resolved.clone()))
     }
 
     pub(crate) async fn inherited_endpoint(

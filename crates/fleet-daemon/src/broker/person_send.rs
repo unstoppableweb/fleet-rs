@@ -406,7 +406,7 @@ impl Inner {
                         input,
                         options,
                         Arc::new(FollowupDispatch {
-                            capacity_retry: false,
+                            capacity: None,
                             retry_cancel: None,
                             owner: Arc::downgrade(&self),
                             attempt,

@@ -872,7 +872,7 @@ impl Env {
         let mut plan = plan;
         let pending = session.handoff.as_ref().and_then(|h| h.pending.as_ref());
         plan.hand_off = pending.is_some()
-            && !matches!(&plan.dispatch_fence, Some(fence) if fence.capacity_retry)
+            && !matches!(&plan.dispatch_fence, Some(fence) if fence.capacity.is_some())
             && super::handoff::may_hand_off(
                 &provenance,
                 options.is_some_and(|o| o.if_state.is_some()),
@@ -1093,7 +1093,8 @@ impl Env {
             .live(id)
             .map_or(session.permission_mode, |live| live.autonomy().ceiling);
         let preflight_input = Box::new(input.clone());
-        let capacity_retry = matches!(&plan.dispatch_fence, Some(fence) if fence.capacity_retry);
+        let capacity_retry =
+            matches!(&plan.dispatch_fence, Some(fence) if fence.capacity.is_some());
         let prepared = if capacity_retry {
             PreparedTurn::unchanged(input)
         } else if plan.held_first() {

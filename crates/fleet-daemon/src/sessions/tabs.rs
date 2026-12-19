@@ -80,6 +80,7 @@ pub(super) struct RowPatch {
     pub(super) permission_mode: Option<PermissionMode>,
     pub(super) speed: Option<fleet_core::SessionSpeed>,
     pub(super) validated_settings: Option<ValidatedSettings>,
+    pub(super) expected_pair: Option<super::ModelEffort>,
     /// The person asked for it (`Caller::is_person`); only such a model
     /// choice ends a harness's model fault.
     pub(super) by_person: bool,
@@ -108,6 +109,12 @@ impl ValidatedSettings {
 }
 
 impl RowPatch {
+    pub(super) fn superseded(&self, row: &Session) -> bool {
+        self.expected_pair
+            .as_ref()
+            .is_some_and(|(model, effort)| model != &row.model || effort != &row.reasoning_effort)
+    }
+
     pub(super) fn check_live_focus(
         &self,
         row: &Session,
@@ -559,6 +566,9 @@ impl Env {
     ) -> ServiceResult<Session> {
         patch.refuse_at_shutdown(self.is_closing())?;
         let mut row = self.load(id).await?;
+        if patch.superseded(&row) {
+            return Ok(row);
+        }
         patch.check_settings(&row, false)?;
         // After the load's await, until no floor was lowered while the check
         // ran, and with none before the write.
@@ -690,6 +700,7 @@ pub(super) mod tests {
                 focus: Some(row.focus),
                 speed: Some(row.speed),
                 validated_settings: None,
+                expected_pair: None,
                 interruption: None,
                 title: Some(row.title.clone()),
                 hidden: Some(row.hidden),

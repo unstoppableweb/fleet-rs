@@ -640,7 +640,9 @@ impl Inner {
                     let number = u32::from(run.retries);
                     let delay =
                         Duration::from_millis(short_retry_delay(number, child).cast_unsigned());
-                    (tokio::time::Instant::now() + delay, number, delay.as_secs())
+                    let recipient = run.claim_capacity_progress(stamp, number);
+                    let at = tokio::time::Instant::now() + delay;
+                    (at, number, delay.as_secs(), recipient)
                 });
                 if background && !retry_turn {
                     inner.wait_for_background(child, run);
@@ -668,11 +670,21 @@ impl Inner {
             };
             inner.launch(launched);
             inner.after_idle(child);
-            let Some(((deadline, number, seconds), retry)) = deadline.zip(retry_wait) else {
+            let Some(((deadline, number, seconds, recipient), retry)) = deadline.zip(retry_wait)
+            else {
                 return;
             };
             if retry.capacity.is_some() {
                 let message = format!("Capacity: retry {number}/{RETRY_TRIES} in {seconds} s");
+                if let Some(recipient) = recipient {
+                    let progress = format!(
+                        "Delegate {child} generation {}: {message}",
+                        stamp.generation
+                    );
+                    inner
+                        .capacity_notice(recipient, CAPACITY_RETRY_CODE, progress)
+                        .await;
+                }
                 inner
                     .capacity_notice(child, CAPACITY_RETRY_CODE, message)
                     .await;

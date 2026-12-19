@@ -1637,8 +1637,12 @@ impl Inner {
             let guard =
                 self.reserved_start_guard(child, reservation.clone(), authority_guard, false);
             let owner = Arc::downgrade(&self);
+            let capacity = retry
+                .as_ref()
+                .and_then(|wait| wait.capacity.clone())
+                .map(Arc::new);
             let dispatch_fence = Some(Arc::new(FollowupDispatch {
-                capacity_retry: retry.as_ref().is_some_and(|wait| wait.capacity.is_some()),
+                capacity: capacity.clone(),
                 retry_cancel: retry.as_ref().map(|retry| retry.cancel.clone()),
                 owner: owner.clone(),
                 attempt,
@@ -1647,7 +1651,6 @@ impl Inner {
                     Arc::from(authority.followups.as_slice())
                 }),
             }));
-            let capacity = retry.as_ref().and_then(|wait| wait.capacity.clone());
             let guard: SendGuard = Arc::new(move || {
                 let owner = owner.clone();
                 let guard = guard.clone();
@@ -1662,13 +1665,18 @@ impl Inner {
                     }
                     if let Some(expected) = capacity {
                         let row = inner.sessions.get(child).await?;
-                        let digest = inner.sessions.route_digest(row.endpoint).await;
+                        let Some((digest, resolved)) = inner.sessions.retry_route(&row).await
+                        else {
+                            return Err(ServiceError::conflict("capacity retry route unknown"));
+                        };
+                        let modes = inner.sessions.autonomy(child, row.permission_mode);
                         if row.harness != expected.harness
                             || row.endpoint != expected.endpoint
-                            || (row.endpoint.is_some() && digest.is_none())
+                            || !expected.matches_mode(modes.floor, modes.ceiling)
                             || digest != expected.route_digest
+                            || resolved != expected.resolved
                             || row.native_sign_in != expected.native_sign_in
-                            || row.model != expected.model
+                            || row.model.as_ref() != Some(&expected.model)
                             || row.reasoning_effort != expected.effort
                             || row.speed != expected.speed
                         {

@@ -1256,7 +1256,7 @@ impl ActiveTurn {
         Some(IngestCapture {
             started_at: self.started_at,
             delegations: self.delegations,
-            model: self.model.take(),
+            model: self.model.take().as_deref().map(clip_model),
         })
     }
 }
@@ -2973,10 +2973,13 @@ impl Actor {
         patch: &RowPatch,
         mode_edit: Option<super::index::ModeEditPending>,
     ) -> Result<Session, CallError> {
-        patch.check_settings(
-            &self.live.row.lock(),
-            self.live.background_truncated.load(Ordering::Acquire),
-        )?;
+        {
+            let row = self.live.row.lock();
+            if patch.superseded(&row) {
+                return Ok(row.clone());
+            }
+            patch.check_settings(&row, self.live.background_truncated.load(Ordering::Acquire))?;
+        }
         let model_edit = !(patch.model.is_keep() && patch.reasoning_effort.is_keep());
         let mut adjusted: Option<RowPatch> = None;
         // Daemon change for the model guard (PR #173): during a model fault,
@@ -3055,6 +3058,9 @@ impl Actor {
         }
         let (snapshot, changes_model_settings, previous_handoff) = {
             let mut guard = self.live.row.lock();
+            if patch.superseded(&guard) {
+                return Ok(guard.clone());
+            }
             patch.check_live_focus(
                 &guard,
                 self.env.deps.config.delegation,
@@ -3299,7 +3305,7 @@ impl Actor {
         // A pending harness handoff: the caller parks this harness and the
         // open that follows applies it (nothing is sent here).
         let capacity_retry =
-            matches!(&additions.dispatch_fence, Some(fence) if fence.capacity_retry);
+            matches!(&additions.dispatch_fence, Some(fence) if fence.capacity.is_some());
         let handoff_pending = hands_off
             && !capacity_retry
             && !steering
@@ -4363,10 +4369,25 @@ impl Actor {
                     let generation = self.env.deps.credentials.authority_generation();
                     let verdicts =
                         futures::future::join_all(riders.iter().map(|rider| (rider.guard)())).await;
-                    let own = match &guard {
+                    let mut own = match &guard {
                         Some(guard) => guard().await,
                         None => Ok(()),
                     };
+                    if own.is_ok()
+                        && let Some(expected) = dispatch_fence
+                            .as_ref()
+                            .and_then(|fence| fence.capacity.as_ref())
+                    {
+                        let requested = self.live.row.lock().permission_mode;
+                        let applied = self.live.settings.lock();
+                        if !expected.matches_mode(requested, applied.mode)
+                            || applied.model.as_ref() != Some(&expected.model)
+                            || self.live.route_digest != expected.route_digest
+                            || self.model_sent(&expected.model) != expected.resolved
+                        {
+                            own = Err(ServiceError::conflict("capacity retry settings changed"));
+                        }
+                    }
                     let checked = (own, verdicts);
                     #[cfg(feature = "test-support")]
                     self.env.verdicts_pause.pause(self.id).await;
@@ -8113,11 +8134,7 @@ impl Actor {
         self.last_error = None;
         let (model, effort, speed) = {
             let applied = self.live.settings.lock();
-            (
-                applied.model.as_deref().map(clip_model),
-                applied.effort.clone(),
-                applied.speed,
-            )
+            (applied.model.clone(), applied.effort.clone(), applied.speed)
         };
         self.turn = Some(ActiveTurn {
             id: turn,
@@ -9869,7 +9886,16 @@ impl Actor {
                     && matches!(outcome, TurnOutcome::Failed { .. })
                     && self.live.row.lock().harness.kind == HarnessKind::Codex
             })
-            .map(|active| (active.model.clone(), active.effort.clone(), active.speed));
+            .and_then(|active| {
+                let mode = (*self.live.turn_mode.lock())?;
+                let model = active.model.as_ref()?;
+                let resolved = self.model_sent(model);
+                if model.trim().is_empty() || resolved.trim().is_empty() {
+                    return None;
+                }
+                let models = (model.clone(), resolved);
+                Some((models, active.effort.clone(), (mode, active.speed)))
+            });
         let (shutting_down, hit) = if let Some((resets_at, limit_kind, short_retry_after)) =
             stop_evidence.filter(|(reset, _, short)| !(interrupted && reset.is_none() && *short))
         {
@@ -10024,7 +10050,7 @@ impl Actor {
                 parent,
                 turn,
                 outcome,
-                retry: (retry_hinted || capacity.is_some()) && !interrupted,
+                retry: (capacity.is_some() || retry_hinted && !capacity_hint) && !interrupted,
                 source,
                 owned,
                 final_message,
@@ -10032,10 +10058,10 @@ impl Actor {
                 report_wait_close: self.closing_report_wait(),
                 background,
             };
-            if let Some((model, effort, speed)) = capacity {
+            if let Some((models, effort, settings)) = capacity {
                 let harness = self.live.row.lock().harness.clone();
                 let route = (native_sign_in, self.live.route_digest);
-                hooks.capacity_turn_ended(event, harness, model, effort, speed, route);
+                hooks.capacity_turn_ended(event, harness, models, effort, settings, route);
             } else {
                 hooks.turn_ended(event);
             }

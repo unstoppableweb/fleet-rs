@@ -507,6 +507,7 @@ impl Env {
             speed,
             guard,
             (by_person, crate::ctx::OpenOrigin::Internal),
+            None,
         )
         .await
     }
@@ -524,6 +525,7 @@ impl Env {
         speed: Option<fleet_core::SessionSpeed>,
         guard: Option<crate::reach::SendGuard>,
         (by_person, origin): (bool, crate::ctx::OpenOrigin),
+        expected_pair: Option<super::ModelEffort>,
     ) -> ServiceResult<Session> {
         self.check_open()?;
         let (model, reasoning_effort) = (tidy(model), tidy(reasoning_effort));
@@ -609,6 +611,8 @@ impl Env {
         if let Some(guard) = &guard {
             guard().await?;
         }
+        #[cfg(test)]
+        self.before_settings_edit.pause(id).await;
         self.edit_row_from(
             id,
             &RowPatch {
@@ -617,6 +621,7 @@ impl Env {
                 permission_mode,
                 speed,
                 validated_settings,
+                expected_pair,
                 by_person,
                 ..RowPatch::default()
             },
