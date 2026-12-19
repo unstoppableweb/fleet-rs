@@ -520,24 +520,31 @@ impl McpListGuard {
     }
 
     fn check_time(&self) -> ServiceResult<()> {
+        if self.shutdown.is_cancelled() {
+            return Err(ServiceError::unavailable("daemon is shutting down"));
+        }
+        if self.cancel.is_cancelled() {
+            return Err(ServiceError::unavailable("managed MCP list cancelled"));
+        }
         if tokio::time::Instant::now() >= self.deadline {
             return Err(ServiceError::new(
                 fleet_protocol::ErrorCode::Timeout,
                 "managed MCP list deadline exceeded",
             ));
         }
-        if self.cancel.is_cancelled() || self.shutdown.is_cancelled() {
-            return Err(ServiceError::unavailable("managed MCP list cancelled"));
-        }
         Ok(())
     }
 
     pub(crate) async fn stopped(&self) -> ServiceError {
-        tokio::select! {
-            biased;
-            () = self.cancel.cancelled() => ServiceError::unavailable("managed MCP list cancelled"),
-            () = self.shutdown.cancelled() => ServiceError::unavailable("daemon is shutting down"),
-            () = tokio::time::sleep_until(self.deadline) => ServiceError::new(fleet_protocol::ErrorCode::Timeout, "managed MCP list deadline exceeded"),
+        loop {
+            if let Err(error) = self.check_time() {
+                return error;
+            }
+            tokio::select! {
+                () = self.shutdown.cancelled() => {},
+                () = self.cancel.cancelled() => {},
+                () = tokio::time::sleep_until(self.deadline) => {},
+            }
         }
     }
 
@@ -3044,6 +3051,52 @@ impl Kernel {
             )
             .await
             .map(ResponseBody::Session)
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn mcp_list_guard_stop_order() {
+    use fleet_protocol::ErrorCode::{Timeout, Unavailable};
+
+    let timeout = (Timeout, "managed MCP list deadline exceeded");
+    let cancelled = (Unavailable, "managed MCP list cancelled");
+    let shutting_down = (Unavailable, "daemon is shutting down");
+    for (shutdown, cancel, expired, expected) in [
+        (false, false, true, timeout),
+        (false, true, false, cancelled),
+        (false, true, true, cancelled),
+        (true, false, false, shutting_down),
+        (true, true, false, shutting_down),
+        (true, false, true, shutting_down),
+        (true, true, true, shutting_down),
+    ] {
+        let guard = McpListGuard {
+            #[cfg(unix)]
+            peer: None,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(1),
+            cancel: CancellationToken::new(),
+            shutdown: CancellationToken::new(),
+            epochs: None,
+        };
+        let mut stopped = std::pin::pin!(guard.stopped());
+        assert!(futures::poll!(&mut stopped).is_pending());
+        if expired {
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        if cancel {
+            guard.cancel.cancel();
+        }
+        if shutdown {
+            guard.shutdown.cancel();
+        }
+        for error in [guard.check_time().unwrap_err(), stopped.await] {
+            assert_eq!(
+                (error.code, error.message.as_str()),
+                expected,
+                "shutdown={shutdown} cancel={cancel} expired={expired}"
+            );
+        }
     }
 }
 

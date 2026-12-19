@@ -1444,10 +1444,26 @@ mod run_mcp {
 
     #[tokio::test]
     async fn list_peer_observation() {
+        use crate::server::peer::{Change, OBSERVED, Observation};
+
+        let mut rig = Fixture::open(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
+        for fault in [
+            Change::PeerGone,
+            Change::Reparented,
+            Change::Reused,
+            Change::Unreadable,
+        ] {
+            OBSERVED
+                .scope(Observation::default(), check_observation(&mut rig, fault))
+                .await;
+        }
+        rig.kernel.shutdown().await;
+    }
+
+    async fn check_observation(rig: &mut Fixture, fault: crate::server::peer::Change) {
         use crate::credentials::ProofCheck;
         use crate::server::peer::{OBSERVED, PeerClass, Sessions, classify_with_peer};
 
-        let mut rig = Fixture::open(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
         let sessions = Sessions {
             daemon: DaemonSession::Unknown,
             shared_before: vec![],
@@ -1455,16 +1471,16 @@ mod run_mcp {
         };
         let observe =
             |peer: &mut _| classify_with_peer(Some(u32::MAX), u32::MAX - 1, &sessions, peer);
-        let observed = (rig.root, std::cell::Cell::new(Some(1)));
-        let check = async {
+        let mut reads = None;
+        let result = {
             let proof = ProofCheck::Valid(rig.id, rig.ctx.tool_credential_generation.unwrap());
             let authority = |root| rig.kernel.deps.credentials.process_authority(root);
             let class = observe(&mut rig.ctx.list_peer);
             rig.ctx.caller = handshake::caller_of(class, Some(proof), authority);
             assert!(rig.list(&rig.ctx).await.is_ok());
             let change = async {
-                OBSERVED.with(|(_, start)| start.set(None));
-                assert_eq!(observe(&mut None), PeerClass::Uncertain);
+                reads = Some(rig.kernel.deps.mcp_servers.read_counts());
+                OBSERVED.with(|seen| seen.change.set(Some(fault)));
                 Ok(())
             };
             let reply = Box::pin(queued_reply(
@@ -1477,16 +1493,36 @@ mod run_mcp {
             ))
             .await
             .unwrap();
-            let reads = rig.kernel.deps.mcp_servers.read_counts();
             let admission = rig.list(&rig.ctx).await.err().map(|error| error.code);
             let delivery = reply.result.err().map(|error| error.code);
-            let no_read = rig.kernel.deps.mcp_servers.read_counts() == reads;
+            let no_read = Some(rig.kernel.deps.mcp_servers.read_counts()) == reads;
             (admission, delivery, no_read)
         };
-        let result = OBSERVED.scope(observed, check).await;
-        rig.kernel.shutdown().await;
         let denied = Some(ErrorCode::Unauthorized);
-        assert_eq!(result, (denied, denied, true), "peer observation");
+        assert_eq!(result, (denied, denied, true), "{fault:?}");
+        assert_eq!(observe(&mut None), PeerClass::Uncertain);
+    }
+
+    #[tokio::test]
+    async fn active_duplicate_binding() {
+        let rig = Fixture::open(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
+        let credentials = &rig.kernel.deps.credentials;
+        assert!(rig.list(&rig.ctx).await.is_ok());
+        let duplicate = credentials.bind_process(
+            rig.root.pid,
+            rig.root.start_time,
+            rig.id,
+            PermissionMode::FullAccess,
+        );
+        assert_eq!(credentials.served_ever(rig.root), [rig.id]);
+        let reads = rig.kernel.deps.mcp_servers.read_counts();
+        let refusal = rig.list(&rig.ctx).await;
+        assert_eq!(refusal.unwrap_err().code, ErrorCode::Unauthorized);
+        assert_eq!(rig.kernel.deps.mcp_servers.read_counts(), reads);
+        drop(duplicate);
+        assert!(rig.list(&rig.ctx).await.is_ok());
+        assert!(rig.kernel.deps.mcp_servers.read_counts().0 > reads.0);
+        rig.kernel.shutdown().await;
     }
 
     async fn pending_list(trigger: &str, expected: ErrorCode, pending: bool) {
@@ -1497,20 +1533,22 @@ mod run_mcp {
         let credentials = &rig.kernel.deps.credentials;
         let mut replacement = None;
         let change = async {
-            match trigger {
-                "kind" => rig.kernel.sessions.change_list_kind(rig.id),
-                "floor" => credentials.lower_floor(rig.root, PermissionMode::Ask),
-                "generation" => replacement = Some(credentials.issue(rig.id).1),
-                "root" => drop(credentials.bind_process(
-                    rig.root.pid,
-                    rig.root.start_time,
-                    SessionId::new(),
-                    PermissionMode::FullAccess,
-                )),
-                "deadline" => tokio::time::advance(Duration::from_secs(5)).await,
-                "shutdown" => rig.kernel.deps.shutdown.cancel(),
-                "cancel" => rig.ctx.cancel.cancel(),
-                _ => unreachable!(),
+            for event in trigger.split('+') {
+                match event {
+                    "kind" => rig.kernel.sessions.change_list_kind(rig.id),
+                    "floor" => credentials.lower_floor(rig.root, PermissionMode::Ask),
+                    "generation" => replacement = Some(credentials.issue(rig.id).1),
+                    "root" => drop(credentials.bind_process(
+                        rig.root.pid,
+                        rig.root.start_time,
+                        SessionId::new(),
+                        PermissionMode::FullAccess,
+                    )),
+                    "deadline" => tokio::time::advance(Duration::from_secs(5)).await,
+                    "shutdown" => rig.kernel.deps.shutdown.cancel(),
+                    "cancel" => rig.ctx.cancel.cancel(),
+                    _ => unreachable!(),
+                }
             }
             Ok(())
         };
@@ -1518,12 +1556,21 @@ mod run_mcp {
             Arc::clone(&rig.kernel),
             rig.ctx.clone(),
             RequestBody::ListSessionMcpServers,
-            trigger == "shutdown",
+            trigger.contains("shutdown"),
             expected != ErrorCode::Unauthorized,
             pending.then_some(change),
         ))
         .await;
         drop(replacement);
+        if pending && expected != ErrorCode::Unauthorized {
+            if trigger.contains("deadline") {
+                rig.ctx.meta.deadline_ms = Some(0);
+            }
+            let admission = rig.list(&rig.ctx).await.unwrap_err();
+            assert_eq!(admission.code, expected, "{trigger}");
+            let delivery = reply.as_ref().unwrap().result.as_ref().unwrap_err();
+            assert_eq!(delivery.message, admission.message, "{trigger}");
+        }
         rig.kernel.shutdown().await;
         let reply = reply.unwrap_or_else(|error| panic!("{trigger}: {error}"));
         let error = reply.result.unwrap_err();
@@ -1554,6 +1601,18 @@ mod run_mcp {
     #[tokio::test]
     async fn pending_cancel() {
         pending_list("cancel", ErrorCode::Unavailable, true).await;
+    }
+
+    #[tokio::test]
+    async fn pending_stop_precedence() {
+        for trigger in [
+            "cancel+deadline",
+            "shutdown+deadline",
+            "shutdown+cancel",
+            "shutdown+cancel+deadline",
+        ] {
+            pending_list(trigger, ErrorCode::Unavailable, true).await;
+        }
     }
 
     #[tokio::test]

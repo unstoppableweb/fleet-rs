@@ -10,8 +10,8 @@
 //! `setpgid()` does not leave it. So a peer is an agent when fleetd is its
 //! ancestor, or when it is in fleetd's session.
 //!
-//! The classification runs once per connection, before the handshake: at most
-//! about 70 small syscalls (`sysctl` / `/proc` reads, `getsid`, `getpgid`;
+//! The classification runs once per connection, before the handshake. Each
+//! hop takes up to four small syscalls or reads (`sysctl` / `/proc`;
 //! reads only, never a signal, not even a signal-0 probe), each a few
 //! microseconds, so it runs inline on the connection task.
 //! Every lookup works for any user's process: the person's terminal chain
@@ -25,8 +25,27 @@ use crate::ctx::ProcessIdentity;
 
 #[cfg(all(test, unix))]
 tokio::task_local! {
-    pub(super) static OBSERVED: (ProcessIdentity, std::cell::Cell<Option<u64>>);
+    pub(super) static OBSERVED: Observation;
 }
+
+#[cfg(all(test, unix))]
+#[derive(Default)]
+pub(super) struct Observation {
+    pub(super) change: std::cell::Cell<Option<Change>>,
+    reached: std::cell::Cell<bool>,
+}
+
+#[cfg(all(test, unix))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Change {
+    PeerGone,
+    Reparented,
+    Reused,
+    Unreadable,
+}
+
+#[cfg(all(test, unix))]
+const INTERMEDIATE: u32 = u32::MAX - 2;
 
 /// Most parent links followed before giving up (and calling the peer
 /// [`PeerClass::Uncertain`]). Real process trees are a dozen deep at most.
@@ -479,8 +498,20 @@ impl ListPeer {
 #[cfg(unix)]
 fn peer_start(pid: u32) -> Option<u64> {
     #[cfg(test)]
-    if pid == u32::MAX {
-        return OBSERVED.try_with(|(_, start)| start.get()).ok().flatten();
+    if pid == u32::MAX || pid == INTERMEDIATE {
+        return OBSERVED
+            .try_with(|seen| {
+                if pid == u32::MAX {
+                    return (seen.change.get() != Some(Change::PeerGone)).then_some(1);
+                }
+                match seen.change.get() {
+                    Some(Change::Reused) if seen.reached.get() => Some(3),
+                    Some(Change::Unreadable) if seen.reached.get() => None,
+                    _ => Some(2),
+                }
+            })
+            .ok()
+            .flatten();
     }
     process_start_time(pid)
 }
@@ -711,14 +742,27 @@ enum Walk {
 #[cfg(unix)]
 fn walk(peer: u32, me: u32) -> Walk {
     #[cfg(test)]
-    let parent_pid = |pid| match OBSERVED.try_with(|(root, _)| root.pid) {
-        Ok(root) if pid == u32::MAX => Some(root),
-        Ok(root) if pid == root => Some(me),
-        _ if me == u32::MAX - 1 && pid == std::process::id() => Some(me),
+    let _ = OBSERVED.try_with(|seen| seen.reached.set(false));
+    #[cfg(test)]
+    let parent_pid = |pid| match pid {
+        u32::MAX => Some(INTERMEDIATE),
+        INTERMEDIATE => OBSERVED.with(|seen| {
+            if seen.reached.get() && seen.change.get() == Some(Change::Reparented) {
+                Some(1)
+            } else {
+                Some(std::process::id())
+            }
+        }),
+        _ if me == u32::MAX - 1 && pid == std::process::id() => {
+            let _ = OBSERVED.try_with(|seen| seen.reached.set(true));
+            Some(me)
+        }
         _ => parent_pid(pid),
     };
+    let mut path = [(0, None); MAX_WALK];
     let mut current = peer;
-    for _ in 0..MAX_WALK {
+    for depth in 0..MAX_WALK {
+        let started = peer_start(current);
         let Some(parent) = parent_pid(current) else {
             // The peer itself must be readable. An ancestor that is not is
             // another user's (Linux `hidepid` hides those; this user's own
@@ -730,12 +774,20 @@ fn walk(peer: u32, me: u32) -> Walk {
                 Walk::Init
             };
         };
+        path[depth] = (current, started);
         if parent == me {
-            let Some(start_time) = process_start_time(current) else {
+            let Some(start_time) = started else {
                 return Walk::Failed;
             };
-            if parent_pid(current) != Some(me) || process_start_time(current) != Some(start_time) {
-                return Walk::Failed;
+            let mut expected_parent = me;
+            for &(pid, sampled) in path[..=depth].iter().rev() {
+                if sampled.is_none()
+                    || parent_pid(pid) != Some(expected_parent)
+                    || peer_start(pid) != sampled
+                {
+                    return Walk::Failed;
+                }
+                expected_parent = pid;
             }
             return Walk::Reached {
                 root: ProcessIdentity {
