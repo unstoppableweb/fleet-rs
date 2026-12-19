@@ -8,8 +8,8 @@ use std::{
 };
 
 use fleet_core::remote::{
-    AdmitRefusal, LeaseEnd, MintFailure, PairingOutcome, PairingRequest, PinRecord,
-    RemoteErrorReason, RemoteKind, RemoteState,
+    AdmitRefusal, LeaseEnd, MessagingChannel, MintFailure, PairingOutcome, PairingRequest,
+    PinRecord, RemoteErrorReason, RemoteKind, RemoteState,
 };
 use fleet_daemon::canopy::remote::{RemoteRun, RemoteService, SessionLease};
 use fleet_relay::Identity;
@@ -106,6 +106,10 @@ impl HostEnv for DaemonHostEnv {
             relay_url: parts.relay_url,
             expires_at: parts.expires_at,
         })
+    }
+
+    fn messaging_active(&self, channel: MessagingChannel) -> bool {
+        self.service.get_remote_messaging().active(channel)
     }
 
     fn pinned(&self, device_id: &str) -> Option<PinRecord> {
