@@ -3024,8 +3024,13 @@ impl Render for SessionView {
 #[cfg(test)]
 mod tests {
     use fleet_core::TurnId;
+    use fleet_core::model::{HarnessKind, HarnessRef, PermissionMode};
     use fleet_core::question::{QuestionDelivery, QuestionInput};
-    use gpui::{InputEvent as _, Modifiers};
+    use fleet_protocol::{HarnessAgentInfo, HarnessInfo};
+    use gpui::{InputEvent as _, Modifiers, TestAppContext};
+
+    use crate::model::{HarnessCatalog, SessionRow};
+    use crate::transcript::sample;
 
     use super::*;
 
@@ -3033,11 +3038,21 @@ mod tests {
         cx: &mut gpui::TestAppContext,
         items: Vec<fleet_core::event::Item>,
     ) -> gpui::WindowHandle<SessionView> {
+        let row = SessionRow::from(sample::session(SessionId::new()));
+        session_window(cx, items, row, HarnessCatalog::default())
+    }
+
+    fn session_window(
+        cx: &mut gpui::TestAppContext,
+        items: Vec<fleet_core::event::Item>,
+        row: SessionRow,
+        catalog: HarnessCatalog,
+    ) -> gpui::WindowHandle<SessionView> {
         use crate::bridge::{MAILBOX_CAPACITY, Mailbox};
-        use crate::model::{ExpandDefaults, SessionRow};
+        use crate::model::ExpandDefaults;
         use crate::perf::Perf;
         use crate::theme::ThemeMode;
-        let id = SessionId::new();
+        let id = row.id;
         let state = cx.update(|cx| {
             cx.set_global(Theme::resolve(
                 ThemeMode::Dark,
@@ -3052,12 +3067,10 @@ mod tests {
                     ExpandDefaults::default(),
                     true,
                 );
-                state
-                    .model
-                    .upsert_session(SessionRow::from(crate::transcript::sample::session(id)));
-                state.session = Some(SessionSlot::with_model(
-                    crate::transcript::sample::model_for(id, items, None),
-                ));
+                state.harnesses = catalog;
+                state.model.upsert_session(row);
+                let model = sample::model_for(id, items, None);
+                state.session = Some(SessionSlot::with_model(model));
                 state
             })
         });
@@ -3074,6 +3087,63 @@ mod tests {
         cx.run_until_parked();
         cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
             .expect("offscreen window");
+    }
+
+    #[gpui::test]
+    fn hides_mode_control_for_single_mode_acp(cx: &mut TestAppContext) {
+        use std::mem;
+
+        use HarnessKind::{Acp, Claude};
+        use PermissionMode::{Ask, FullAccess};
+        use gpui::VisualTestContext;
+
+        for (kind, modes, visible) in [
+            (Acp, vec![Ask, FullAccess], true),
+            (Acp, vec![], true),
+            (Claude, vec![FullAccess], true),
+            (Acp, vec![FullAccess], false),
+        ] {
+            let mut row = sample::session(SessionId::new());
+            row.harness = HarnessRef::new(kind);
+            row.permission_mode = FullAccess;
+            let mut info = HarnessInfo {
+                kind,
+                agents: Vec::new(),
+                default_agent: None,
+                capabilities: fleet_core::Capabilities {
+                    permission_modes: modes,
+                    ..Default::default()
+                },
+                models: Vec::new(),
+                effort_levels: Vec::new(),
+            };
+            if kind == Acp {
+                row.harness.agent = Some("admiral".into());
+                let capabilities = mem::take(&mut info.capabilities);
+                info.agents.push(HarnessAgentInfo {
+                    id: "admiral".into(),
+                    display_name: "Admiral".into(),
+                    capabilities,
+                    select_options: Vec::new(),
+                    unavailable_reason: None,
+                    antigravity_preset: None,
+                    models: Vec::new(),
+                    effort_levels: Vec::new(),
+                    routed_catalogs: None,
+                });
+            }
+            let catalog = HarnessCatalog::from_list(vec![info], true);
+            let catalog = catalog.with_mode_switching(true);
+            let row = row.into();
+            let win = session_window(cx, vec![], row, catalog).into();
+            let mut visual = VisualTestContext::from_window(win, cx);
+            assert!(visual.debug_bounds("session-harness").is_some());
+            assert_eq!(
+                visual.debug_bounds("session-mode").is_some(),
+                visible,
+                "Permission mode control visibility for {kind:?}"
+            );
+        }
     }
 
     fn message_window_with_keys(
