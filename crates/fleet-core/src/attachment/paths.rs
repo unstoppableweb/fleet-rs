@@ -146,6 +146,8 @@ impl<'a> SourceLocation<'a> {
                 "the path must be absolute",
             ));
         }
+        #[cfg(windows)]
+        check_leaf_reparse_point(path)?;
         let (real, missing) = match path.canonicalize() {
             Ok(real) => (real, None),
             Err(error) if unresolved(&error) => {
@@ -454,14 +456,8 @@ fn check_link_count_path(real: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt as _;
         let meta = fs::symlink_metadata(real)?;
-        if (meta.file_attributes() & crate::win_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "reparse point",
-            ));
-        }
+        check_not_reparse(&meta)?;
         if meta.is_dir() {
             return Ok(());
         }
@@ -482,6 +478,28 @@ fn check_link_count_path(real: &Path) -> io::Result<()> {
     {
         let _ = real;
         Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn check_not_reparse(meta: &fs::Metadata) -> io::Result<()> {
+    use std::os::windows::fs::MetadataExt as _;
+    if (meta.file_attributes() & crate::win_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "reparse point",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn check_leaf_reparse_point(path: &Path) -> io::Result<()> {
+    let leaf: PathBuf = path.components().collect();
+    match fs::symlink_metadata(&leaf) {
+        Ok(meta) => check_not_reparse(&meta),
+        Err(error) if absent(&error) => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -1109,6 +1127,16 @@ mod tests {
                 check_link_count_path(&junc)
                     .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
             );
+            for candidate in [junc.as_path(), junc.join("").as_path()] {
+                assert!(
+                    checked_path(candidate, home.path())
+                        .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+                );
+                assert!(
+                    checked_reference(candidate, home.path(), None)
+                        .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+                );
+            }
         }
         fs::hard_link(&file, root.join("second-name"))?;
         #[cfg(unix)]
