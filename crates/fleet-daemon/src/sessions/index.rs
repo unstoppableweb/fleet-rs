@@ -34,6 +34,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::actor::{CallError, Command};
 use super::compact::CompactionMarker;
+use crate::credentials::ToolBusy;
 use crate::error::ServiceResult;
 
 /// Process identities served by one live session and its current autonomy
@@ -422,13 +423,23 @@ impl Live {
         self.process_bindings.identities()
     }
 
-    pub(super) fn dedicated_root(&self, root: crate::ctx::ProcessIdentity) -> bool {
-        let state = self.process_bindings.state.lock();
-        state.active
+    pub(super) fn try_autonomy(&self) -> Result<super::settings::Autonomy, ToolBusy> {
+        let row = self.row.try_lock().ok_or(ToolBusy)?.permission_mode;
+        let applied = self.settings.try_lock().ok_or(ToolBusy)?.mode;
+        let turn = *self.turn_mode.try_lock().ok_or(ToolBusy)?;
+        Ok(super::settings::Autonomy::of(row, applied, turn))
+    }
+
+    pub(super) fn try_dedicated_root(
+        &self,
+        root: crate::ctx::ProcessIdentity,
+    ) -> Result<bool, ToolBusy> {
+        let state = self.process_bindings.state.try_lock().ok_or(ToolBusy)?;
+        Ok(state.active
             && !state.pooled
             && !state.unresolved
             && state.identities.len() == 1
-            && state.identities.contains_key(&root)
+            && state.identities.contains_key(&root))
     }
 
     pub(super) fn bound_harness_process(&self, pid: u32) -> Option<crate::ctx::ProcessIdentity> {
@@ -536,6 +547,19 @@ impl Live {
     /// committed yet, else the live one.
     pub(super) fn shown_row(&self) -> Session {
         self.with_shown_row(Session::clone)
+    }
+
+    pub(super) fn try_with_shown_row<T>(
+        &self,
+        use_row: impl FnOnce(&Session) -> Result<Option<T>, ToolBusy>,
+    ) -> Result<Option<T>, ToolBusy> {
+        let provisional = self.provisional.try_lock().ok_or(ToolBusy)?;
+        if let Some(row) = provisional.as_deref() {
+            use_row(row)
+        } else {
+            let row = self.row.try_lock().ok_or(ToolBusy)?;
+            use_row(&row)
+        }
     }
 
     pub(super) fn with_shown_row<T>(&self, use_row: impl FnOnce(&Session) -> T) -> T {
@@ -760,14 +784,24 @@ impl Index {
         }
     }
 
-    pub(super) fn with_live<T>(
+    #[cfg(test)]
+    pub(super) fn check_tool_locks_free(&self, id: SessionId) {
+        let map = self.map.try_write().expect("the live index must be free");
+        let Some(Slot::Live(live)) = map.get(&id) else {
+            panic!("expected a live session");
+        };
+        assert!(live.provisional.try_lock().is_some());
+        assert!(live.row.try_lock().is_some());
+    }
+
+    pub(super) fn try_with_live<T>(
         &self,
         id: SessionId,
-        use_live: impl FnOnce(&Live) -> Option<T>,
-    ) -> Option<T> {
-        match self.map.read().get(&id) {
+        use_live: impl FnOnce(&Live) -> Result<Option<T>, ToolBusy>,
+    ) -> Result<Option<T>, ToolBusy> {
+        match self.map.try_read().ok_or(ToolBusy)?.get(&id) {
             Some(Slot::Live(live)) => use_live(live),
-            _ => None,
+            _ => Ok(None),
         }
     }
 
