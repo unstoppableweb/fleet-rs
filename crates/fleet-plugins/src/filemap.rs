@@ -138,9 +138,10 @@ fn map_extension_error(component: bool, error: &FileMapError) -> ExtensionError 
     match error {
         FileMapError::FileTooLarge { .. } if component => ExtensionError::ComponentTooLarge,
         FileMapError::FileTooLarge { .. } => ExtensionError::ManifestTooLarge,
-        FileMapError::PluginTooLarge { .. } | FileMapError::TooManyFiles { .. } => {
-            ExtensionError::MemberOverBudget
-        }
+        FileMapError::PluginTooLarge { .. }
+        | FileMapError::TooManyFiles { .. }
+        | FileMapError::TooManyEntries { .. }
+        | FileMapError::MaxDepthExceeded { .. } => ExtensionError::MemberOverBudget,
         FileMapError::NotRegular(_) | FileMapError::Path(_) => ExtensionError::UnsafePath,
         _ => ExtensionError::UnreadableMember,
     }
@@ -345,6 +346,30 @@ fn map_win_open(path: &Path, err: std::io::Error) -> FileMapError {
 }
 
 #[cfg(windows)]
+const MAX_WALK_DEPTH: usize = 64;
+
+#[cfg(windows)]
+const MAX_WALK_ENTRIES: usize = 100_000;
+
+#[cfg(windows)]
+struct WinWalk<'a> {
+    opts: &'a ReadDirOptions,
+    files: &'a mut FileMap,
+    total: &'a mut u64,
+    entries: usize,
+    max_entries: usize,
+    max_depth: usize,
+}
+
+#[cfg(windows)]
+fn max_entries_for(limits: &FileMapLimits) -> usize {
+    limits
+        .max_files
+        .saturating_mul(2)
+        .clamp(256, MAX_WALK_ENTRIES)
+}
+
+#[cfg(windows)]
 fn walk_root(
     root: &Path,
     options: &ReadDirOptions,
@@ -360,15 +385,15 @@ fn walk_root(
             io_err("read directory", root)(err)
         }
     })?;
-    walk_windows(
-        &dir_handle,
-        root,
-        "",
-        options,
+    let mut walk = WinWalk {
+        opts: options,
         files,
         total,
-        extension_problem,
-    )
+        entries: 0,
+        max_entries: max_entries_for(&options.limits),
+        max_depth: MAX_WALK_DEPTH,
+    };
+    walk_windows(&dir_handle, root, "", 0, &mut walk, extension_problem)
 }
 
 #[cfg(windows)]
@@ -376,35 +401,49 @@ fn walk_windows(
     dir_h: &fs::File,
     dir: &Path,
     prefix: &str,
-    opts: &ReadDirOptions,
-    files: &mut FileMap,
-    total: &mut u64,
+    depth: usize,
+    walk: &mut WinWalk<'_>,
     mut extension_problem: Option<&mut Option<ExtensionError>>,
 ) -> Result<(), FileMapError> {
     use fleet_core::win_fs as w;
 
-    let final_dir = w::handle_final_path(dir_h).map_err(io_err("read directory", dir))?;
-    let mut entries = fs::read_dir(&final_dir)
-        .map_err(io_err("read directory", dir))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(io_err("read directory", dir))?;
+    let mut entries = Vec::new();
+    let mut limit_err = None;
+    w::visit_dir_entries(dir_h, |name, attrs| {
+        walk.entries = walk.entries.saturating_add(1);
+        if walk.entries > walk.max_entries {
+            limit_err = Some(FileMapError::TooManyEntries {
+                count: walk.entries,
+                limit: walk.max_entries,
+            });
+            return false;
+        }
+        entries.push((name, attrs));
+        true
+    })
+    .map_err(io_err("read directory", dir))?;
+    if let Some(err) = limit_err {
+        return Err(err);
+    }
     extension_problem = extension_problem.filter(|_| {
-        entries.iter().any(|entry| {
-            entry.file_name() == MANIFEST && !entry.file_type().is_ok_and(|kind| kind.is_dir())
+        entries.iter().any(|(name, attrs)| {
+            name == MANIFEST
+                && ((attrs & w::FILE_ATTRIBUTE_DIRECTORY) == 0
+                    || (attrs & w::FILE_ATTRIBUTE_REPARSE_POINT) != 0)
         })
     });
-    entries.sort_by_key(|entry| {
-        let name = entry.file_name();
-        let deferred = extension_problem.is_some() && name.to_str().is_some_and(is_extension_file);
-        (deferred, name)
+    let defer = extension_problem.is_some();
+    entries.sort_by(|(a, _), (b, _)| {
+        let a_key = (defer && a.to_str().is_some_and(is_extension_file), a);
+        let b_key = (defer && b.to_str().is_some_and(is_extension_file), b);
+        a_key.cmp(&b_key)
     });
-    for entry in entries {
-        let os_name = entry.file_name();
+    for (os_name, attrs) in entries {
         let path = dir.join(&os_name);
         let Ok(name) = os_name.clone().into_string() else {
             return Err(FileMapError::NonUtf8Name(path));
         };
-        if opts.exclude_names.contains(&name) {
+        if walk.opts.exclude_names.contains(&name) {
             continue;
         }
         if let Some(problem) = extension_problem.as_deref_mut()
@@ -416,9 +455,9 @@ fn walk_windows(
                     &os_name,
                     &path,
                     name,
-                    &opts.limits,
-                    files,
-                    total,
+                    &walk.opts.limits,
+                    walk.files,
+                    walk.total,
                 )
                 .err();
             }
@@ -429,7 +468,8 @@ fn walk_windows(
         } else {
             format!("{prefix}/{name}")
         };
-        let dir_hint = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        let dir_hint = (attrs & w::FILE_ATTRIBUTE_DIRECTORY) != 0
+            && (attrs & w::FILE_ATTRIBUTE_REPARSE_POINT) == 0;
         let acc = if dir_hint {
             w::DIR_READ_ACCESS
         } else {
@@ -449,15 +489,29 @@ fn walk_windows(
             return Err(FileMapError::NotRegular(path));
         }
         if id.is_dir() {
+            if depth >= walk.max_depth {
+                return Err(FileMapError::MaxDepthExceeded {
+                    depth: depth + 1,
+                    limit: walk.max_depth,
+                });
+            }
             let dir_child = if dir_hint {
                 child
             } else {
                 w::reopen_dir_handle_no_follow(&child, w::DIR_READ_ACCESS, w::SHARE_ALL)
                     .map_err(|err| map_win_open(&path, err))?
             };
-            walk_windows(&dir_child, &path, &rel, opts, files, total, None)?;
+            walk_windows(&dir_child, &path, &rel, depth + 1, walk, None)?;
         } else {
-            read_win_handle(&child, id.size, &path, rel, &opts.limits, files, total)?;
+            read_win_handle(
+                &child,
+                id.size,
+                &path,
+                rel,
+                &walk.opts.limits,
+                walk.files,
+                walk.total,
+            )?;
         }
     }
     Ok(())
@@ -501,6 +555,17 @@ fn read_win_extension_entry(
 }
 
 #[cfg(windows)]
+fn read_handle_capped(file: &fs::File, path: &Path, cap: u64) -> Result<Vec<u8>, FileMapError> {
+    use std::io::Read as _;
+
+    let mut bytes = Vec::new();
+    file.take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(io_err("read", path))?;
+    Ok(bytes)
+}
+
+#[cfg(windows)]
 fn read_win_handle(
     child: &fs::File,
     size: u64,
@@ -510,8 +575,6 @@ fn read_win_handle(
     files: &mut FileMap,
     total: &mut u64,
 ) -> Result<(), FileMapError> {
-    use std::io::Read as _;
-
     let check_size = |sz: u64| {
         if sz > limits.max_file_bytes {
             Err(FileMapError::FileTooLarge {
@@ -538,11 +601,7 @@ fn read_win_handle(
     let cap = limits
         .max_file_bytes
         .min(limits.max_total_bytes.saturating_sub(*total));
-    let mut bytes = Vec::new();
-    child
-        .take(cap.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(io_err("read", path))?;
+    let bytes = read_handle_capped(child, path, cap)?;
     let read = bytes.len() as u64;
     check_size(read)?;
     files.insert(RelPath::new(rel)?, Bytes::from(bytes));
@@ -553,16 +612,11 @@ fn read_win_handle(
 #[cfg(all(windows, test))]
 fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, FileMapError> {
     use fleet_core::win_fs as w;
-    use std::io::Read as _;
 
     let abs = std::path::absolute(path).map_err(io_err("open", path))?;
     let file = w::open_file_walk_no_follow(&abs, w::FILE_GENERIC_READ, w::SHARE_ALL)
         .map_err(|err| map_win_open(path, err))?;
-    let mut bytes = Vec::new();
-    file.take(cap.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(io_err("read", path))?;
-    Ok(bytes)
+    read_handle_capped(&file, path, cap)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -849,5 +903,137 @@ mod tests {
         assert_eq!(files.text("a.md"), Some("A"));
         assert!(matches!(problem, Some(ExtensionError::UnsafePath)));
         fs::remove_dir(&ext_junc).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_walk_uses_opened_directory_handle() {
+        let root = tempfile::tempdir().unwrap();
+        let orig = root.path().join("orig");
+        let moved = root.path().join("moved");
+        write(&orig, "inside.md", "original");
+
+        let abs = std::path::absolute(&orig).unwrap();
+        let dir_h = fleet_core::win_fs::open_dir_walk_no_follow(&abs).unwrap();
+        fs::rename(&orig, &moved).unwrap();
+        write(&orig, "other.md", "replacement");
+
+        let opts = ReadDirOptions::default();
+        let mut files = FileMap::new();
+        let mut total = 0u64;
+        let mut walk = WinWalk {
+            opts: &opts,
+            files: &mut files,
+            total: &mut total,
+            entries: 0,
+            max_entries: max_entries_for(&opts.limits),
+            max_depth: MAX_WALK_DEPTH,
+        };
+        walk_windows(&dir_h, &orig, "", 0, &mut walk, None).unwrap();
+        assert_eq!(
+            files.keys().map(RelPath::as_str).collect::<Vec<_>>(),
+            ["inside.md"]
+        );
+        assert_eq!(files.text("inside.md"), Some("original"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_walk_enforces_entry_and_depth_budgets() {
+        let deep = tempfile::tempdir().unwrap();
+        let mut cur = deep.path().to_path_buf();
+        for _ in 0..65 {
+            cur = cur.join("a");
+        }
+        fs::create_dir_all(&cur).unwrap();
+        assert!(matches!(
+            read_dir(deep.path(), &ReadDirOptions::default()),
+            Err(FileMapError::MaxDepthExceeded {
+                depth: 65,
+                limit: 64
+            })
+        ));
+
+        let wide = tempfile::tempdir().unwrap();
+        for i in 0..260 {
+            fs::create_dir(wide.path().join(format!("d{i:03}"))).unwrap();
+        }
+        let few = ReadDirOptions {
+            limits: FileMapLimits {
+                max_files: 1,
+                ..FileMapLimits::default()
+            },
+            ..ReadDirOptions::default()
+        };
+        assert!(matches!(
+            read_dir(wide.path(), &few),
+            Err(FileMapError::TooManyEntries {
+                count: 257,
+                limit: 256
+            })
+        ));
+
+        let small = tempfile::tempdir().unwrap();
+        for i in 0..10 {
+            fs::create_dir(small.path().join(format!("e{i:02}"))).unwrap();
+        }
+        let abs = std::path::absolute(small.path()).unwrap();
+        let dir_h = fleet_core::win_fs::open_dir_walk_no_follow(&abs).unwrap();
+        let opts = ReadDirOptions::default();
+        let mut files = FileMap::new();
+        let mut total = 0u64;
+        let mut walk = WinWalk {
+            opts: &opts,
+            files: &mut files,
+            total: &mut total,
+            entries: 0,
+            max_entries: 4,
+            max_depth: 2,
+        };
+        let err = walk_windows(&dir_h, small.path(), "", 0, &mut walk, None).unwrap_err();
+        assert!(matches!(
+            err,
+            FileMapError::TooManyEntries { count: 5, limit: 4 }
+        ));
+        assert_eq!(walk.entries, 5);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_read_handle_enforces_byte_cap_on_growing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("growing.bin");
+        fs::write(&path, "x".repeat(200)).unwrap();
+        let abs = std::path::absolute(&path).unwrap();
+        let file = fleet_core::win_fs::open_file_walk_no_follow(
+            &abs,
+            fleet_core::win_fs::FILE_GENERIC_READ,
+            fleet_core::win_fs::SHARE_ALL,
+        )
+        .unwrap();
+        let limits = FileMapLimits {
+            max_file_bytes: 50,
+            ..FileMapLimits::default()
+        };
+        let mut files = FileMap::new();
+        let mut total = 0u64;
+        let err = read_win_handle(
+            &file,
+            0,
+            &path,
+            "growing.bin".to_owned(),
+            &limits,
+            &mut files,
+            &mut total,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            FileMapError::FileTooLarge {
+                size: 51,
+                limit: 50,
+                ..
+            }
+        ));
     }
 }
