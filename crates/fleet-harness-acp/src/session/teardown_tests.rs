@@ -2112,7 +2112,7 @@ async fn watchdog_waits_for_reap_before_exit() {
     assert_eq!(ended.unwrap(), turn);
     assert!(started.elapsed() >= limit);
     assert_eq!(peer.recv().await["method"], "session/cancel");
-    let held = STALL + STALL / 2;
+    let held = STALL * 4;
     let early = tokio::time::timeout(held, events.recv()).await;
     assert!(early.is_err(), "watchdog published exit before reap");
     assert!(conn.is_empty() && conn.is_dead());
@@ -2120,7 +2120,7 @@ async fn watchdog_waits_for_reap_before_exit() {
     conn.prompts.exited();
     let exit = events.recv().await.unwrap();
     assert!(matches!(exit, HarnessEvent::Exited { error: None }));
-    assert!(started.elapsed() < limit + STALL * 2);
+    assert!(started.elapsed() < limit + held + STALL);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2128,6 +2128,7 @@ async fn silent_agy_run_command_fails_turn_and_retires_route() {
     use fleet_core::event::ToolStatus;
 
     let limit = Duration::from_hours(1);
+    let budget = STORE_TIMEOUT + STALL * 3;
     for (name, progress) in [
         ("other_tool", false),
         ("run_command", true),
@@ -2202,16 +2203,17 @@ async fn silent_agy_run_command_fails_turn_and_retires_route() {
                 outcome: TurnOutcome::Failed { message, retryable: false }, ..
             }) if message == "Fleet detected 60 minutes without turn progress while run_command was active. Fleet ended the turn and requested cancellation.")
             );
+            let started = session.shared.close_started.get().unwrap();
             assert!(matches!(
                 events.recv().await,
                 Some(HarnessEvent::UnconfirmedExit { .. })
             ));
+            assert!(started.elapsed() >= budget);
             assert!(conn.is_draining());
             assert!(tokio::time::timeout(STALL / 2, peer.recv()).await.is_err());
         };
-        tokio::time::timeout(limit + STALL * 4, exercise)
-            .await
-            .unwrap();
+        let bound = limit + budget + STALL;
+        tokio::time::timeout(bound, exercise).await.unwrap();
     }
 }
 

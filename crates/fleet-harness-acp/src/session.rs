@@ -9072,8 +9072,7 @@ impl Actor {
         }
         if timed_out && emit && !close_confirmed {
             self.shared.release_wire();
-            let until = end.min(deadline + local_limit);
-            let until = self.shared.conn.control_deadline(until);
+            let until = self.shared.conn.control_deadline(end);
             let reap = self.shared.conn.prompts.wait_for_exit();
             let _ = tokio::time::timeout_at(until, reap).await;
         }

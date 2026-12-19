@@ -6906,8 +6906,8 @@ call failed. Fleet retires the adapter and releases its wire slot
 before reporting exit so the pool can reap the idle process. Without
 a confirmed native close, Fleet waits for that process to exit.
 A silent peer can use the whole wire drain budget before forced
-shutdown starts. Allow one more drain interval for reap within the
-existing exit and shutdown cutoffs. The local end and cancel do not
+shutdown starts. Fleet uses the remaining teardown budget for reap
+up to the shutdown cutoff. The local end and cancel do not
 release the broker owner. If exit remains unconfirmed, the owner
 stays fenced. Running the command again requires a new request.
 
