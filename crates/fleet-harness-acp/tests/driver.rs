@@ -358,9 +358,11 @@ async fn dedicated_crash_redacts_stderr_before_reporting() {
     let _trace = tracing::subscriber::set_default(subscriber);
     let request = dedicated_spec("mock");
     let value = request.credential.as_ref().unwrap().to_env_value();
+    let (_, bare) = value.split_once('.').unwrap();
+    let wrapped = format!("{}\n{}", &bare[..23], &bare[23..]);
     let agent = mock("mock")
         .max_sessions_per_process(1)
-        .env("MOCK_ROUTE_VALUE", format!("crash {value}"));
+        .env("MOCK_ROUTE_VALUE", format!("crash {value} / {wrapped}"));
     let (driver, _) = driver(vec![agent]);
     let (session, mut stream) = open_spec(&driver, request).await.unwrap();
     session
@@ -370,7 +372,7 @@ async fn dedicated_crash_redacts_stderr_before_reporting() {
     let (_, error) = wait_for_exit(&mut stream).await;
     let message = error.unwrap();
     assert!(
-        message.contains("crash [redacted]") && !message.contains(&value),
+        message.contains("crash [redacted] / [redacted]") && !message.contains(&bare[..16]),
         "unsafe crash error"
     );
     assert!(!log_text(&log).contains(&value), "unsafe stderr log");

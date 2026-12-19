@@ -1638,6 +1638,24 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn dedicated_drain_stops_at_four_seconds_without_losing_the_fence() {
+        let pool = test_pool(Supervisor::new());
+        let mut conn = Connection::in_memory(TEST_STALL);
+        Arc::get_mut(&mut conn).unwrap().key.dedicated = true;
+        conn.reserve_unchecked();
+        conn.settings_fence.enter("pending");
+        drop(Slot::placed(&pool.inner, Arc::clone(&conn), None));
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(3999)).await;
+        tokio::task::yield_now().await;
+        assert!(!conn.is_dead());
+        tokio::time::advance(Duration::from_millis(2)).await;
+        tokio::task::yield_now().await;
+        assert!(conn.is_dead(), "dedicated drain exceeded four seconds");
+        assert!(conn.settings_fence.unsettled("pending"));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn retire_keeps_a_guarded_setting_until_its_reply_or_the_idle_cutoff() {
         let pool = test_pool(Supervisor::new());
         let agent = Arc::new(agent());
