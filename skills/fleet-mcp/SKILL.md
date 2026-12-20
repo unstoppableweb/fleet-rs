@@ -954,6 +954,9 @@ If it already has a blocking approval, `wait` returns `awaiting_approval`
 with the existing requests promptly; steering does not grant them.
 An older daemon refuses either new option with `Unsupported`; restart fleetd.
 When a pending plugin, model, or effort change requires a restart, Fleet parks and resumes the idle session before sending. A send that matched `idle` keeps that match across the park it starts.
+If a plugin reload times out or publishes only some links, Fleet refuses the send
+unless it can restart first. Retry after background work and delegates finish, or
+stop and resume the session. If it cannot resume, stop it and start a new session.
 
 ## Scheduled sends
 

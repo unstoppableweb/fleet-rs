@@ -652,20 +652,7 @@ async fn open_session_inner(
             }
         },
     };
-    let plugins = match env.plugins_for_open(&session, &caps).await {
-        Ok(plugins) => plugins,
-        Err(error) => {
-            return fail(
-                &env,
-                handoff.map_or(session, |_| starting.clone()),
-                emitter,
-                on_failure,
-                Some(SessionState::Starting),
-                error,
-            )
-            .await;
-        }
-    };
+    let plugins = env.plugins_for_open(&session, &caps).await;
     notices.extend(plugins.notices);
     admitted.replace_mcp_routes(plugins.route_guards);
     admitted.attach(Arc::clone(&plugins.state.lease));

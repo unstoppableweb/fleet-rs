@@ -10720,12 +10720,22 @@ generation immediately; a running turn is never touched. Right before the next
 turn starts, the session actor materializes the stored selection and brings the
 harness up to date (`sessions/plugins.rs`): `HarnessSession::apply_plugins`, or,
 when the harness answers `Unsupported`, park + resume with the new set in the
-`SessionSpec` (restart + resume). A session that is busy with background work
-or cannot resume keeps its old plugins and emits `plugins_deferred`. The
-lease stages pins without changing live links and publishes the links only on
-open or after acceptance. A timeout or a partial publish keeps both sets pinned
-until the harness closes. A failed publish refuses the turn. The managed MCP
+`SessionSpec` (restart + resume). If the harness declines the switch and cannot
+restart safely, it keeps its known old plugins and emits `plugins_deferred`.
+The lease stages pins without changing live links and publishes the links only
+on open or after acceptance. On open or resume, no harness has seen the new
+links yet. If publication fails, Fleet discards the entire new lease, emits
+`plugins_failed` and starts without plugins, with the selection still pending.
+
+A live reload timeout or partial link publication leaves the loaded set
+unknown. Fleet keeps both sets pinned until the harness closes and never sends
+the current or a later turn to that process. It parks and resumes before
+dispatch if the session is idle, resumable and parkable, with no background
+work or live delegates. Otherwise it refuses the send. Retry after the work
+and delegates finish, or stop and resume the session to get a fresh process.
+If the session cannot resume, stop it and start a new session. The managed MCP
 checks for Claude are described below.
+
 The one thing that does *not* wait for the boundary is the list of skills and
 commands the composer offers (§7): it follows the stored selection at once, so
 a skill switched off disappears from the `/` menu when it is clicked, not when

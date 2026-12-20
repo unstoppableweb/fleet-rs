@@ -1558,6 +1558,7 @@ pub(super) struct Actor {
     /// (fleet set it again, or the harness withdrew it mid-connection): the
     /// agent is restarted before its next turn when nothing blocks that.
     full_access_restart: bool,
+    plugins_indeterminate: bool,
     /// The harness install changed under this process; said once.
     install_warned: bool,
     /// The turn being started is a person's plain send: check the install.
@@ -1774,6 +1775,7 @@ impl Actor {
             // Granted only to a session opened in full access.
             automatic_withdrawn: !full_access_allowed,
             full_access_restart: false,
+            plugins_indeterminate: false,
             install_warned: false,
             install_check: false,
             harness_withdrawal_seen: false,
@@ -5089,20 +5091,16 @@ impl Actor {
 
     /// Brings the harness up to date with the stored plugin selection, right
     /// before a turn starts (see `sessions::plugins`). `Err(Reopen)` asks the
-    /// caller to park and resume the session. A partial publish refuses the turn.
+    /// caller to park and resume the session before dispatch.
     async fn settle_plugins(&mut self) -> Result<(), CallError> {
         const MANAGED_RESTART: &str =
             "Restart the Claude session to apply this managed MCP selection.";
+        if self.plugins_indeterminate {
+            return Err(self.plugin_restart_required());
+        }
         let desired = self.live.plugins.desired.load(Ordering::Acquire);
         if desired == self.live.plugins.evaluated.load(Ordering::Acquire) {
             return Ok(());
-        }
-        if self.live.plugins.lease.needs_restart() {
-            return if self.can_restart_for_plugins() {
-                Err(CallError::Reopen)
-            } else {
-                Err(ServiceError::conflict("Restart the session to reload its plugins.").into())
-            };
         }
         let prepared =
             super::plugins::prepare(&self.env, &self.live, &self.caps, self.admitted.as_ref())
@@ -5161,12 +5159,19 @@ impl Actor {
             self.drive(async move { handle.apply_plugins(set).await }, CALL_TIMEOUT)
                 .await
         };
-        if let Some(change) = change {
-            match &applied {
-                Ok(()) => change.commit().await?,
-                Err(HarnessError::Timeout(_)) => change.retain_both_pins(),
-                Err(_) => super::plugins::discard_change(Some(change)).await,
+        match (&applied, change) {
+            (Ok(()), Some(change)) => {
+                if let Err(error) = change.commit().await {
+                    return Err(self.indeterminate_plugins(&error.message));
+                }
             }
+            (Err(error @ HarnessError::Timeout(_)), change) => {
+                if let Some(change) = change {
+                    change.retain_both_pins();
+                }
+                return Err(self.indeterminate_plugins(&error.to_string()));
+            }
+            (_, change) => super::plugins::discard_change(change).await,
         }
         match applied {
             Ok(()) => {
@@ -5202,20 +5207,40 @@ impl Actor {
                     Ok(())
                 }
             }
-            Err(e) => {
-                tracing::warn!(session = %self.id, error = %e, "switching plugins failed");
-                self.emitter.emit(EventKind::Notice {
-                    notice: Notice {
-                        severity: Severity::Warning,
-                        code: "plugins_failed".into(),
-                        message: format!("the plugin selection could not be applied: {e}"),
-                        limit: None,
-                        compaction: None,
-                    },
-                });
+            Err(error) => {
+                self.plugin_failure_notice(&error.to_string());
                 Ok(())
             }
         }
+    }
+
+    fn plugin_failure_notice(&mut self, reason: &str) {
+        tracing::warn!(session = %self.id, error = %reason, "switching plugins failed");
+        self.emitter.emit(EventKind::Notice {
+            notice: super::plugins::notice(
+                Severity::Warning,
+                "plugins_failed",
+                format!("the plugin selection could not be applied: {reason}"),
+            ),
+        });
+    }
+
+    fn indeterminate_plugins(&mut self, reason: &str) -> CallError {
+        self.plugins_indeterminate = true;
+        self.plugin_failure_notice(reason);
+        self.plugin_restart_required()
+    }
+
+    fn plugin_restart_required(&self) -> CallError {
+        if self.can_restart_for_plugins() {
+            return CallError::Reopen;
+        }
+        let action = if self.live.resumable.load(Ordering::Relaxed) {
+            "Wait for background work and delegates to finish and retry, or stop and resume the session."
+        } else {
+            "This session cannot resume. Stop it and start a new session."
+        };
+        ServiceError::conflict(format!("The loaded plugin set is unknown. {action}")).into()
     }
 
     fn can_restart_for_plugins(&self) -> bool {

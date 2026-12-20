@@ -122,6 +122,7 @@ struct LogInner {
     install: u64,
     install_checks: usize,
     install_hangs: bool,
+    park_blocked: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -250,7 +251,7 @@ impl HarnessSession for RecSession {
     }
 
     fn parkable(&self) -> bool {
-        self.switch != Switch::Deferred
+        self.switch != Switch::Deferred && !self.log.0.lock().park_blocked
     }
 
     async fn close(&self, mode: CloseMode) -> Result<fleet_core::model::NativeRef, HarnessError> {
@@ -2186,7 +2187,7 @@ async fn default_gc_keeps_recent_and_pinned_roots() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deferred_switch_keeps_the_running_harness_links_and_pins() {
-    for switch in [Switch::Deferred, Switch::Failed, Switch::Timeout] {
+    for switch in [Switch::Deferred, Switch::Failed] {
         check_unaccepted_switch(switch).await;
     }
 }
@@ -2218,17 +2219,68 @@ async fn check_unaccepted_switch(switch: Switch) {
     let plugins = &rig.kernel.deps.plugins;
     plugins.gc_older_than(Duration::ZERO).await.unwrap();
     assert_eq!(opened.roots[0].canonicalize().unwrap(), original);
-    assert_eq!(
-        effective_roots(&rig, plugins.store(), &source).len(),
-        if switch == Switch::Timeout { 2 } else { 1 }
-    );
+    assert_eq!(effective_roots(&rig, plugins.store(), &source).len(), 1);
+}
+
+#[tokio::test]
+async fn a_reload_timeout_requires_resume_before_dispatch() {
+    for blocked in [false, true] {
+        let rig = rig_with(Options {
+            switch: Switch::Timeout,
+            ..Options::default()
+        })
+        .await;
+        let source = fleet_plugins_ref(&rig.add("claude").await);
+        let session = rig.create(Some(vec![CODEWORD]), &[]).await;
+        rig.turn(session.id).await;
+        rig.patch(
+            session.id,
+            PluginPatch {
+                disable_skills: vec![SkillRef::new(CODEWORD, "codeword-beta")],
+                ..PluginPatch::default()
+            },
+        )
+        .await;
+        if blocked {
+            rig.log.0.lock().park_blocked = true;
+            for _ in 0..2 {
+                let error = rig.send(session.id).await.unwrap_err();
+                assert_eq!(error.code, ErrorCode::Conflict);
+                assert!(error.message.contains("stop and resume"), "{error}");
+            }
+            assert_eq!(rig.log.turns().len(), 1);
+            assert!(rig.info(session.id).await.pending);
+            let plugins = &rig.kernel.deps.plugins;
+            plugins.gc_older_than(Duration::ZERO).await.unwrap();
+            assert_eq!(effective_roots(&rig, plugins.store(), &source).len(), 2);
+            let opened = &rig.log.opens()[0];
+            assert_eq!(view_of(&opened.roots), opened.view);
+            rig.log.0.lock().park_blocked = false;
+        }
+        rig.turn(session.id).await;
+        let opens = rig.log.opens();
+        assert_eq!(opens.len(), 2);
+        assert!(opens[1].resumed);
+        assert_ne!(opens[0].view, opens[1].view);
+        assert_eq!(rig.log.0.lock().during_apply.len(), 1);
+        assert_eq!(rig.log.0.lock().during_apply[0], opens[0].view);
+        assert_eq!(rig.log.turns().len(), 2);
+        assert_eq!(rig.log.turns()[1].view, opens[1].view);
+        assert!(!rig.info(session.id).await.pending);
+    }
 }
 
 #[tokio::test]
 async fn a_partial_link_publish_keeps_both_roots_and_refuses_the_turn() {
     let rig = rig().await;
     let source = fleet_plugins_ref(&rig.add("claude").await);
-    let session = rig.create(Some(vec![CODEWORD]), &[]).await;
+    let request = rig.req("fake:resume=0", Some(vec![CODEWORD]), &[]);
+    let session = rig
+        .kernel
+        .sessions
+        .create(&RequestCtx::internal(), request)
+        .await
+        .unwrap();
     let link = &rig.log.opens()[0].roots[0];
     std::fs::create_dir(link.with_file_name("fleet-tools")).unwrap();
     rig.patch(
@@ -2240,8 +2292,12 @@ async fn a_partial_link_publish_keeps_both_roots_and_refuses_the_turn() {
         },
     )
     .await;
-    let error = rig.send(session.id).await.unwrap_err();
-    assert!(error.message.contains("fleet-tools"), "{error}");
+    for _ in 0..2 {
+        let error = rig.send(session.id).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(error.message.contains("new session"), "{error}");
+    }
+    assert_eq!(rig.log.applies().len(), 1);
     assert_eq!(rig.log.turns().len(), 0);
     let plugins = &rig.kernel.deps.plugins;
     plugins.gc_older_than(Duration::ZERO).await.unwrap();

@@ -22,8 +22,8 @@
 //!   spec (Codex rebuilds the conversation under the new capability roots at
 //!   that point; ACP loads the session again with the new plugin metadata).
 //!
-//! A selection that cannot be materialized stays pending. Failure to publish
-//! accepted links refuses the turn because the loaded set is no longer known.
+//! A selection that cannot be materialized stays pending. A reload timeout or
+//! partial live publication requires a fresh harness before the next turn.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -277,7 +277,7 @@ fn auth_state_fingerprint(state: &McpAuthState) -> u8 {
     }
 }
 
-fn notice(severity: Severity, code: &str, message: impl Into<String>) -> Notice {
+pub(super) fn notice(severity: Severity, code: &str, message: impl Into<String>) -> Notice {
     Notice {
         severity,
         code: code.into(),
@@ -304,12 +304,13 @@ fn warning_notices(warnings: &[String]) -> impl Iterator<Item = Notice> + '_ {
 
 impl Env {
     /// Reads and materializes the stored selection of `session` for opening
-    /// its harness.
+    /// its harness. A failed publication discards the unopened lease and
+    /// leaves the selection pending rather than failing the open.
     pub(super) async fn plugins_for_open(
         self: &Arc<Self>,
         session: &Session,
         caps: &Capabilities,
-    ) -> ServiceResult<OpenPlugins> {
+    ) -> OpenPlugins {
         let service = &self.deps.plugins;
         let claude = session.harness.kind == HarnessKind::Claude;
         let selection = service.session_selection(session.id).await;
@@ -322,7 +323,6 @@ impl Env {
                 SelectionRecord::default()
             }
         };
-        let lease = PluginLease::new(service, session.id);
         let generation = record.generation;
         let observed = if loaded { generation } else { NEVER };
         let mut out = OpenPlugins {
@@ -344,12 +344,12 @@ impl Env {
                 auth_sign_in_ids: Mutex::new(None),
                 loads_plugins: AtomicBool::new(false),
                 command_selection: None,
-                lease: Arc::clone(&lease),
+                lease: PluginLease::new(service, session.id),
             },
             notices: Vec::new(),
         };
         if record.selection.enabled.is_empty() && record.selection.mcp_servers.is_empty() {
-            return Ok(out);
+            return out;
         }
         let mut plugin_mcp = Vec::new();
         let mut plugin_fingerprint = None;
@@ -362,14 +362,16 @@ impl Env {
             ));
         } else if !record.selection.enabled.is_empty() {
             let target = Target::for_harness(&session.harness);
-            match service.materialize(&lease, target, &record.selection).await {
-                Ok(Materialized {
-                    change,
-                    mut set,
-                    warnings,
-                    command_selection,
-                }) => {
-                    change.commit().await?;
+            let prepared: ServiceResult<_> = async {
+                let built = service
+                    .materialize(&out.state.lease, target, &record.selection)
+                    .await?;
+                built.change.commit().await?;
+                Ok((built.set, built.warnings, built.command_selection))
+            }
+            .await;
+            match prepared {
+                Ok((mut set, warnings, command_selection)) => {
                     if claude {
                         out.state.claude_launch_links.clone_from(&set.roots);
                     }
@@ -383,6 +385,11 @@ impl Env {
                     plugin_mcp = set.mcp_servers;
                 }
                 Err(e) => {
+                    let lease = std::mem::replace(
+                        &mut out.state.lease,
+                        PluginLease::new(service, session.id),
+                    );
+                    let _ = tokio::task::spawn_blocking(move || drop(lease)).await;
                     tracing::warn!(session = %session.id, error = %e.message, "materializing plugins failed");
                     out.notices.push(notice(
                         Severity::Warning,
@@ -457,7 +464,7 @@ impl Env {
             out.state.applied.store(NEVER, Ordering::Release);
             out.state.evaluated.store(NEVER, Ordering::Release);
         }
-        Ok(out)
+        out
     }
 
     /// The selection a new session starts with: project defaults with plugin

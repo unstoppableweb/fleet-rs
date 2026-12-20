@@ -24,7 +24,8 @@
 //! A [`PluginLease`] ties the result to the harness's lifetime: it pins the
 //! roots in use (unpinned when the selection changes or the harness is gone)
 //! and, for harnesses that re-read plugin directories while they run, owns the
-//! session's [`LinkFarm`] of stable paths that are re-pointed on a change.
+//! session's [`LinkFarm`]. Links are published only at open or after the
+//! harness accepts a change. Claude restarts to replace a loaded directory.
 
 mod builtin;
 
@@ -79,9 +80,9 @@ const MAX_MCP_KEY: usize = 48;
 pub(crate) struct Target {
     /// The layout its roots must be in (`Agy` also accepts Claude roots).
     pub(crate) layout: Layout,
-    /// Whether it is launched with stable link paths that are re-pointed on a
-    /// change (it can re-read plugin directories while it runs) instead of
-    /// the content-addressed root paths themselves.
+    /// Whether the harness launches with stable links instead of immutable
+    /// root paths. Claude uses immutable paths for live additions and must
+    /// restart to replace or remove a loaded directory.
     pub(crate) links: bool,
 }
 
@@ -1631,7 +1632,6 @@ struct LeaseState {
     pinned: Vec<PluginRef>,
     farm: Option<LinkFarm>,
     linked: BTreeMap<String, PathBuf>,
-    needs_restart: bool,
 }
 
 impl LeaseState {
@@ -1651,7 +1651,6 @@ impl LeaseState {
     }
 
     fn retain_both_pins(&mut self, staged: &mut Vec<PluginRef>) {
-        self.needs_restart = true;
         self.pinned.append(staged);
         self.pinned.sort_by_key(PluginRef::id);
         self.pinned.dedup_by_key(|pin| pin.id());
@@ -1723,10 +1722,6 @@ impl Drop for LeaseChange {
 }
 
 impl PluginLease {
-    pub(crate) fn needs_restart(&self) -> bool {
-        self.state.lock().needs_restart
-    }
-
     /// A lease for `session` with nothing pinned yet.
     pub(crate) fn new(service: &PluginService, session: SessionId) -> Arc<Self> {
         use std::sync::atomic::{AtomicU64, Ordering};
