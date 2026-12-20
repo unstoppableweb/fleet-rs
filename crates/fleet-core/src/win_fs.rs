@@ -794,6 +794,40 @@ pub fn open_dir_walk_pinned_no_follow(path: &Path) -> io::Result<PinnedParent> {
     })
 }
 
+/// Opens a file or directory by walking every component without following reparse points,
+/// pinning intermediate directories (`SHARE_NO_DELETE`).
+///
+/// When `allow_leaf_reparse` is `true`, the leaf entry is opened without traversing reparse
+/// points so callers can inspect reparse identity; intermediate reparse points are always refused.
+pub(crate) fn open_entry_walk_pinned_no_follow(
+    path: &Path,
+    allow_leaf_reparse: bool,
+) -> io::Result<(Option<PinnedParent>, File)> {
+    let (root_w, mut parts) = parse_walk_path(path)?;
+    let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    let Some(leaf) = parts.pop() else {
+        let root = open_root_no_follow(&root_w, mid, SHARE_ALL, &|| Ok(()))?;
+        return Ok((None, root));
+    };
+    let ancestors = walk_dirs_pinned(&root_w, &parts, mid, SHARE_NO_DELETE, OBJ_CASE_INSENSITIVE)?;
+    let parent = PinnedParent { ancestors };
+    let entry = if allow_leaf_reparse {
+        open_child_metadata_allow_reparse(parent.dir(), &leaf)?
+    } else {
+        let f = open_child_no_follow(
+            parent.dir(),
+            &leaf,
+            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            SHARE_ALL,
+            ChildDisposition::OpenExisting,
+            ChildKind::Any,
+        )?;
+        check_component_long_name(&f, &leaf, true)?;
+        f
+    };
+    Ok((Some(parent), entry))
+}
+
 /// Walks every parent component without following reparse points, returning `(parent, leaf)`.
 ///
 /// # Errors
@@ -1006,6 +1040,51 @@ fn parse_same_authority(tp: &Path, rp: &Path) -> io::Result<Option<SameAuthority
 pub struct ContainedGuard {
     _held: Vec<File>,
     _reached: File,
+}
+
+/// Reports `Ok(true)` only when `target` is proven outside directory `root` without following
+/// reparse points; access, sharing, reparse, or path-change failures return `Err` (inconclusive).
+pub(crate) fn is_proven_outside_dir_handle(target: &File, root: &File) -> io::Result<bool> {
+    let (tinfo, rinfo) = (file_identity(target)?, file_identity(root)?);
+    if tinfo.is_reparse_point() || rinfo.is_reparse_point() || !rinfo.is_dir() {
+        return Err(err_k(
+            ErrorKind::PermissionDenied,
+            "invalid containment handle",
+        ));
+    }
+    let (tid, rid) = (tinfo.stable_id()?, rinfo.stable_id()?);
+    if tid == rid {
+        return Ok(false);
+    }
+    if tid.0 != rid.0 {
+        return Ok(true);
+    }
+    let (tp, rp) = (handle_final_path(target)?, handle_final_path(root)?);
+    let Some((t_root, t_parts, r_parts)) = parse_same_authority(&tp, &rp)? else {
+        return Ok(true);
+    };
+    let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    let stable = || -> io::Result<bool> {
+        Ok(handle_final_path(target)? == tp && handle_final_path(root)? == rp)
+    };
+    if t_parts.len() <= r_parts.len() {
+        let parent_len = t_parts.len().saturating_sub(1);
+        let _pinned = walk_dirs_pinned(&t_root, &t_parts[..parent_len], mid, SHARE_NO_DELETE, 0)?;
+        let _root_pin = reopen_dir_handle_no_follow(root, mid, SHARE_NO_DELETE)?;
+        if !stable()? {
+            return Err(io::Error::other("containment path changed"));
+        }
+        return Ok(true);
+    }
+    let prefix = walk_dirs_pinned(&t_root, &t_parts[..r_parts.len()], mid, SHARE_NO_DELETE, 0)?;
+    let boundary = prefix
+        .last()
+        .ok_or_else(|| io::Error::other("no boundary"))?;
+    let boundary_id = file_identity(boundary)?.stable_id()?;
+    if !stable()? {
+        return Err(io::Error::other("containment path changed"));
+    }
+    Ok(boundary_id != rid)
 }
 
 /// Reports a point-in-time observation of whether `target` resides inside `root`.
