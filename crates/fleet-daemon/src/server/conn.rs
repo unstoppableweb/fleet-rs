@@ -2513,15 +2513,6 @@ mod windows_conn_tests {
     const CONN_HELPER_ENV: &str = "FLEET_WIN_CONN_SPEC";
     const CONN_HELPER_TEST: &str = "server::conn::windows_conn_tests::win_conn_child_helper";
 
-    struct ChildGuard(Option<std::process::Child>);
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            if let Some(mut c) = self.0.take() {
-                let _ = (c.kill(), c.wait());
-            }
-        }
-    }
-
     #[test]
     fn win_conn_child_helper() {
         use fleet_protocol::{
@@ -2639,13 +2630,68 @@ mod windows_conn_tests {
         use crate::kernel::{DriverRegistry, Kernel};
         use crate::secrets::sealed::VaultKeys;
         use crate::server::{Server, ServerOptions};
-        use fleet_core::model::PermissionMode;
         use fleet_harness::fake::{FakeConfig, FakeDriver};
-        use fleet_proc::{EnvPolicy, SpawnSpec, StdioMode, Supervisor, SupervisorConfig};
+        use fleet_proc::{Supervisor, SupervisorConfig};
         use fleet_protocol::request::CreateSession;
-        use std::io::{Read as _, Write as _};
-        use std::os::windows::process::CommandExt as _;
-        use std::process::{Command, Stdio};
+
+        async fn run_bound_helper(
+            kernel: &Kernel,
+            sid: fleet_core::SessionId,
+            spec_env: String,
+            limit: Duration,
+        ) {
+            use fleet_core::model::PermissionMode;
+            use fleet_proc::{EnvPolicy, SpawnSpec, StdioMode};
+
+            let spec = SpawnSpec::new(std::env::current_exe().unwrap())
+                .args(["--exact", CONN_HELPER_TEST, "--nocapture"])
+                .env(EnvPolicy::inherit().set(CONN_HELPER_ENV, spec_env))
+                .stdin(StdioMode::Piped)
+                .stdout(StdioMode::Piped)
+                .stderr(StdioMode::Null);
+            let mut child = kernel.deps.supervisor.spawn(spec).unwrap();
+            let pid = child.pid();
+            let st = fleet_proc::live_process_start_time(pid).unwrap();
+            let _bind =
+                kernel
+                    .deps
+                    .credentials
+                    .bind_process(pid, st, sid, PermissionMode::FullAccess);
+            let (mut c_in, mut c_out, mut buf) = (
+                child.take_stdin().unwrap(),
+                child.take_stdout().unwrap(),
+                Vec::new(),
+            );
+            let wrote = tokio::time::timeout(limit, async {
+                c_in.write_all(b"go\n").await?;
+                c_in.flush().await
+            })
+            .await;
+            drop(c_in);
+            if !matches!(wrote, Ok(Ok(()))) {
+                let _ = child.kill_tree();
+                let _ = tokio::time::timeout(limit, child.wait()).await;
+                panic!("helper stdin timed out or failed: {wrote:?}");
+            }
+            let read = tokio::time::timeout(limit, c_out.read_to_end(&mut buf)).await;
+            if !matches!(read, Ok(Ok(_))) {
+                let _ = child.kill_tree();
+                let _ = tokio::time::timeout(limit, child.wait()).await;
+                panic!("helper stdout timed out or failed: {read:?}");
+            }
+            let exit = match tokio::time::timeout(limit, child.wait()).await {
+                Ok(Ok(exit)) => exit,
+                other => {
+                    let _ = child.kill_tree();
+                    let _ = tokio::time::timeout(limit, child.wait()).await;
+                    panic!("helper wait timed out or failed: {other:?}");
+                }
+            };
+            assert!(
+                exit.success() && String::from_utf8_lossy(&buf).contains("HELPER_OK=1"),
+                "helper exit={exit:?}"
+            );
+        }
 
         let (home, t10) = (
             crate::test_tempdir::tempdir().unwrap(),
@@ -2684,38 +2730,10 @@ mod windows_conn_tests {
 
         // Phase 1: Normal accept through Server::bind for a child inside agents_job.
         let s1 = format!("{}|{tok}|session:{sid}|{sid}|conflict", pipe.display());
-        let spec = SpawnSpec::new(std::env::current_exe().unwrap())
-            .args(["--exact", CONN_HELPER_TEST, "--nocapture"])
-            .env(EnvPolicy::inherit().set(CONN_HELPER_ENV, s1))
-            .stdin(StdioMode::Piped)
-            .stdout(StdioMode::Piped)
-            .stderr(StdioMode::Null);
-        let mut child = kernel.deps.supervisor.spawn(spec).unwrap();
-        let pid = child.pid();
-        let st = fleet_proc::live_process_start_time(pid).unwrap();
-        let _bind = kernel
-            .deps
-            .credentials
-            .bind_process(pid, st, sid, PermissionMode::FullAccess);
-        let (mut c_in, mut c_out, mut buf) = (
-            child.take_stdin().unwrap(),
-            child.take_stdout().unwrap(),
-            Vec::new(),
-        );
-        c_in.write_all(b"go\n").await.unwrap();
-        c_in.flush().await.unwrap();
-        tokio::time::timeout(t10, c_out.read_to_end(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        drop(c_in);
-        let exit = tokio::time::timeout(t10, child.wait())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(exit.success() && String::from_utf8_lossy(&buf).contains("HELPER_OK=1"));
+        run_bound_helper(&kernel, sid, s1, t10).await;
 
-        // Phase 2: Accept-skew downgrade (accepted_at = 0) through real serve_inner.
+        // Phase 2: Accept-skew downgrade (accepted_at = 0) through real serve_inner
+        // for a child enrolled in agents_job and bound to the test session.
         let skew_pipe = generate_pipe_path();
         let mut lis = WinPipeListener::bind(skew_pipe.clone()).unwrap();
         let s2 = super::Arc::clone(&shared);
@@ -2727,29 +2745,7 @@ mod windows_conn_tests {
             super::serve_inner(s2, stream, 99, grd, cap, super::Instant::now() + t10).await;
         });
         let s2_env = format!("{}|{tok}|unverified|{sid}|unauth", skew_pipe.display());
-        let mut raw = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", CONN_HELPER_TEST, "--nocapture"])
-            .env(CONN_HELPER_ENV, s2_env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(0x0800_0000)
-            .spawn()
-            .unwrap();
-        let (mut r_in, mut r_out) = (raw.stdin.take().unwrap(), raw.stdout.take().unwrap());
-        let mut guard = ChildGuard(Some(raw));
-        r_in.write_all(b"go\n").unwrap();
-        r_in.flush().unwrap();
-        let out2 = tokio::task::spawn_blocking(move || {
-            let mut b = Vec::new();
-            r_out.read_to_end(&mut b).unwrap();
-            b
-        })
-        .await
-        .unwrap();
-        drop(r_in);
-        let st2 = guard.0.take().unwrap().wait().unwrap();
-        assert!(st2.success() && String::from_utf8_lossy(&out2).contains("HELPER_OK=1"));
+        run_bound_helper(&kernel, sid, s2_env, t10).await;
 
         tokio::time::timeout(t10, skew_srv).await.unwrap().unwrap();
         stop.cancel();
