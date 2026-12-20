@@ -622,6 +622,12 @@ impl HarnessSession for CodexSession {
         self.os_pid
     }
 
+    async fn wait_history_process_exit(&self) -> bool {
+        let mut stop = self.process_floor.stop.clone();
+        let result = stop.wait_for(Option::is_some).await;
+        matches!(result.as_deref(), Ok(Some(Ok(()))))
+    }
+
     async fn start_turn(&self, turn: TurnId, input: TurnInput) -> Result<(), HarnessError> {
         match self.start_turn_checked(turn, input, None).await {
             Err(HarnessError::NotDispatched(cause)) => Err(*cause),

@@ -843,11 +843,18 @@ impl SessionHooks for Hooks {
         }
     }
 
-    fn report_wait_exit_unconfirmed(&self, session: SessionId) {
+    fn report_wait_exit(&self, session: SessionId, parked: bool) {
         if let Some(inner) = self.0.upgrade() {
             inner.routes.revoke(session);
             let mut st = inner.state.lock();
             st.senders.remove(&session);
+            if parked {
+                if let Some(run) = st.runs.get_mut(&session) {
+                    run.report_park_pending = run.reservation.is_some();
+                }
+                st.park_mail(session);
+                return;
+            }
             st.away.insert(session, state::Away::Stopped);
             st.drop_batch(session);
             st.take_mail(session);

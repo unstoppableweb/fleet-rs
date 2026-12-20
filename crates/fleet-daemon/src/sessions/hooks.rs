@@ -58,6 +58,7 @@ pub struct OpenGrant {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnEndSource {
     Provider,
+    ReportPark,
     AdapterLocal,
     DefinitelyUnsent,
 }
@@ -439,8 +440,8 @@ pub trait SessionHooks: Send + Sync + 'static {
     /// A session ended.
     fn session_ended(&self, event: SessionEnd);
 
-    /// A report-wait actor retired without proof that its turn ended.
-    fn report_wait_exit_unconfirmed(&self, session: SessionId) {
+    /// Revoke the report route without releasing the turn.
+    fn report_wait_exit(&self, session: SessionId, _parked: bool) {
         let _ = session;
     }
 
