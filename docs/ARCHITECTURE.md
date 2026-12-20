@@ -4248,7 +4248,7 @@ that harness is gone or at its usage limit and costs no model call.
   a protected owner-only DACL on `$FLEET_HOME/secrets` without tightening an
   existing directory; if `$FLEET_HOME/secrets` fails that check, inspect and fix
   its ACL or back up existing entries before moving aside an empty unprotected
-  directory. Private move helpers remain unwired for the attachments follow-up.
+  directory. Attachment workspaces use the private move helpers on Windows.
 
 ## 5. Persistence (`fleet-store`)
 
@@ -12372,8 +12372,11 @@ Windows does not recover named jobs after a supervisor restart. Daemon IPC
 uses local named pipes with owner-only protected DACLs, mutual `TokenUser`
 SID checks, file-based startup and instance locks, and fail-closed caller
 classification. Windows `FileVault` and daemon runtime file writes use
-`StagedPrivateFile` and handle-relative no-reparse checks; attachment storage,
-git worktrees, harness adapters, and the GUI follow in later changes.
+`StagedPrivateFile` and handle-relative no-reparse checks. `fleet-daemon`
+implements the Windows NTFS attachment directory workspace and cleanup sweeps,
+while public upload staging and attachment delivery remain unsupported on
+Windows until `fleet-core` Windows delivery preparation lands; git worktrees,
+harness adapters, and the GUI follow in later changes.
 
 **Secure storage needs an OS keychain** (owner decision, 2026-11-10).
 - The vault's key-encryption key lives in the macOS login Keychain or the

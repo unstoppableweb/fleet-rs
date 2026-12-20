@@ -356,7 +356,7 @@ impl Attachments {
     pub(crate) async fn resolve_with_privacy(
         &self,
         session: SessionId,
-        mut input: TurnInput,
+        input: TurnInput,
         hide_diagnostics: bool,
         receiver: Option<ReferenceReceiver>,
     ) -> ServiceResult<Resolved> {
@@ -368,6 +368,22 @@ impl Attachments {
                 undo: Undo::default(),
             });
         }
+        if !cfg!(unix) {
+            return Err(ServiceError::unsupported(
+                "attachment delivery is unavailable on this platform",
+            ));
+        }
+        self.resolve_local(session, input, hide_diagnostics, receiver)
+            .await
+    }
+
+    async fn resolve_local(
+        &self,
+        session: SessionId,
+        mut input: TurnInput,
+        hide_diagnostics: bool,
+        receiver: Option<ReferenceReceiver>,
+    ) -> ServiceResult<Resolved> {
         if input.attachments.len() > MAX_PER_MESSAGE {
             return Err(ServiceError::invalid(format!(
                 "{} files attached; a message can carry at most {MAX_PER_MESSAGE}",
@@ -730,6 +746,19 @@ impl Attachments {
         if matches!(&send, Some(files) if files.is_empty()) {
             return Ok(None);
         }
+        if !cfg!(unix) && send.is_some() {
+            return Err(ServiceError::unsupported(
+                "attachment delivery is unavailable on this platform",
+            ));
+        }
+        self.staged_uploads_local(session, send).await
+    }
+
+    async fn staged_uploads_local(
+        &self,
+        session: SessionId,
+        send: Option<Vec<AttachmentRequest>>,
+    ) -> ServiceResult<Option<FileLock<Arc<File>>>> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
             if let Some(files) = send {
@@ -1202,10 +1231,16 @@ mod tests {
         let lock = folder.dir.try_lock_staged_exclusive().unwrap();
         folder.stop().unwrap();
         let files = || Some(vec![AttachmentRequest::new(&upload.path)]);
-        let busy = store.staged_uploads(session, files()).await.unwrap_err();
+        let busy = store
+            .staged_uploads_local(session, files())
+            .await
+            .unwrap_err();
         assert_eq!(busy.code, ErrorCode::Conflict);
         drop((lock, folder));
-        let missing = store.staged_uploads(session, files()).await.unwrap_err();
+        let missing = store
+            .staged_uploads_local(session, files())
+            .await
+            .unwrap_err();
         assert_eq!(missing.code, ErrorCode::InvalidRequest);
         assert!(missing.not_sent);
     }
@@ -1418,9 +1453,11 @@ mod tests {
             .await
             .unwrap();
         match store
-            .resolve(
+            .resolve_local(
                 session,
                 TurnInput::text("s").with_attachments(vec![AttachmentRequest::new(&up.path)]),
+                false,
+                None,
             )
             .await
         {
@@ -1444,9 +1481,11 @@ mod tests {
         }
 
         match store
-            .resolve(
+            .resolve_local(
                 session,
                 TurnInput::text("e").with_attachments(vec![AttachmentRequest::new(&ext_file)]),
+                false,
+                None,
             )
             .await
         {
@@ -1482,12 +1521,14 @@ mod tests {
         assert!(!ops.exists());
         let missing = ext.path().join("missing.txt");
         let err = store
-            .resolve(
+            .resolve_local(
                 rb_sess,
                 TurnInput::text("r").with_attachments(vec![
                     AttachmentRequest::new(&rb_up.path),
                     AttachmentRequest::new(&missing),
                 ]),
+                false,
+                None,
             )
             .await
             .unwrap_err();
@@ -1595,5 +1636,40 @@ mod tests {
             Some(first_id)
         );
         assert_eq!(fs::read(&second.path).unwrap(), b"second");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_public_attachment_requests_reject_unc_before_access() {
+        let (base, session) = (tempfile::tempdir().unwrap(), SessionId::new());
+        let store = Attachments::new(&Paths::new(base.path()));
+        let unc = AttachmentRequest::new(r"\\192.0.2.1\share\file.txt");
+        let input = TurnInput::text("u").with_attachments(vec![unc.clone()]);
+        assert_eq!(
+            store.resolve(session, input).await.unwrap_err().code,
+            fleet_protocol::ErrorCode::Unsupported
+        );
+        assert_eq!(
+            store
+                .staged_uploads(session, Some(vec![unc]))
+                .await
+                .unwrap_err()
+                .code,
+            fleet_protocol::ErrorCode::Unsupported
+        );
+        assert!(!store.session_dir(session).exists());
+        assert!(
+            store
+                .resolve(session, TurnInput::text("plain"))
+                .await
+                .is_ok()
+        );
+        assert!(
+            store
+                .staged_uploads(session, Some(Vec::new()))
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }
