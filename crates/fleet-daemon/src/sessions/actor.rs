@@ -5075,8 +5075,7 @@ impl Actor {
 
     /// Brings the harness up to date with the stored plugin selection, right
     /// before a turn starts (see `sessions::plugins`). `Err(Reopen)` asks the
-    /// caller to park and resume the session; every other problem is reported
-    /// as a notice and the turn goes ahead with what the harness has.
+    /// caller to park and resume the session. A partial publish refuses the turn.
     async fn settle_plugins(&mut self) -> Result<(), CallError> {
         const MANAGED_RESTART: &str =
             "Restart the Claude session to apply this managed MCP selection.";
@@ -5084,10 +5083,17 @@ impl Actor {
         if desired == self.live.plugins.evaluated.load(Ordering::Acquire) {
             return Ok(());
         }
+        if self.live.plugins.lease.needs_restart() {
+            return if self.can_restart_for_plugins() {
+                Err(CallError::Reopen)
+            } else {
+                Err(ServiceError::conflict("Restart the session to reload its plugins.").into())
+            };
+        }
         let prepared =
             super::plugins::prepare(&self.env, &self.live, &self.caps, self.admitted.as_ref())
                 .await;
-        let (generation, change, set, notices, route_guards, auth_changed) = match prepared {
+        let (generation, change, set, notices, route_guards, restart) = match prepared {
             super::plugins::Prepared::Current { generation } => {
                 let fingerprint = self.live.plugins.fingerprint.lock().clone();
                 super::plugins::mark_applied(&self.live, generation, fingerprint);
@@ -5126,8 +5132,8 @@ impl Actor {
                 set,
                 notices,
                 route_guards,
-                auth_changed,
-            } => (generation, change, set, notices, route_guards, auth_changed),
+                restart,
+            } => (generation, change, set, notices, route_guards, restart),
         };
         for notice in notices {
             self.emitter.emit(EventKind::Notice { notice });
@@ -5135,25 +5141,18 @@ impl Actor {
         let fingerprint = set.fingerprint.clone();
         let roots = set.roots.len();
         let handle = Arc::clone(&self.live.handle);
-        let applied = if auth_changed {
-            // A new OAuth sign-in can represent a different account and may
-            // invalidate the upstream MCP session-id. Rebuild the harness
-            // process even when it supports live plugin changes.
-            Err(HarnessError::Unsupported(
-                "MCP OAuth sign-in identity changed",
-            ))
+        let applied = if let Some(reason) = restart {
+            Err(HarnessError::Unsupported(reason))
         } else {
             self.drive(async move { handle.apply_plugins(set).await }, CALL_TIMEOUT)
                 .await
         };
         if let Some(change) = change {
-            let accepted = applied.is_ok();
-            let _ = tokio::task::spawn_blocking(move || {
-                if accepted {
-                    change.commit();
-                }
-            })
-            .await;
+            match &applied {
+                Ok(()) => change.commit().await?,
+                Err(HarnessError::Timeout(_)) => change.retain_both_pins(),
+                Err(_) => super::plugins::discard_change(Some(change)).await,
+            }
         }
         match applied {
             Ok(()) => {

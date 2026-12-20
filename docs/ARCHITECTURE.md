@@ -10679,9 +10679,10 @@ harness up to date (`sessions/plugins.rs`): `HarnessSession::apply_plugins`, or,
 when the harness answers `Unsupported`, park + resume with the new set in the
 `SessionSpec` (restart + resume). A session that is busy with background work
 or cannot resume keeps its old plugins and emits `plugins_deferred`. The
-lease keeps the old roots pinned until the harness accepts the switch. A
-failed or deferred switch restores the prior link targets before the turn. The
-managed MCP checks for Claude are described below.
+lease stages pins without changing live links and publishes the links only on
+open or after acceptance. A timeout or a partial publish keeps both sets pinned
+until the harness closes. A failed publish refuses the turn. The managed MCP
+checks for Claude are described below.
 The one thing that does *not* wait for the boundary is the list of skills and
 commands the composer offers (§7): it follows the stored selection at once, so
 a skill switched off disappears from the `/` menu when it is clicked, not when
@@ -10692,7 +10693,7 @@ compatible selection, not just whether it selected any plugin.
 
 | Harness | Mechanism | Verified |
 |---|---|---|
-| Claude Code | Launched with `--plugin-dir <link>` per enabled plugin, where each link is a symlink in the session's **link farm** (`plugins/live/<digest>/<plugin>` → content-addressed root). A change re-points links (atomic rename; a switched-off plugin points at an empty stub root) and sends the control request `reload_plugins` (`add_plugins` for links the process has not seen). A changed plugin-MCP set needs a restart + `--resume`. | Live against 2.1.316: `reload_plugins` re-reads `--plugin-dir`s (skill removed, link re-pointed, link removed, link re-added), `add_plugins` loads a new directory; end to end in `tests/live_plugins.rs` |
+| Claude Code | Launched with `--plugin-dir <link>` per enabled plugin in `plugins/live/<digest>/`. `reload_plugins` reads directories before acknowledging and cannot forget old paths. Fleet passes immutable roots for additions (`add_plugins`) and uses restart + `--resume` for replacements, removals and plugin MCP changes. A background reader never sees a proposed replacement through a launch link. | `crates/fleet-daemon/tests/integration/plugins.rs` and `crates/fleet-daemon/tests/live_plugins.rs` |
 | Codex | `selectedCapabilityRoots` + `features.plugins=true` on `thread/start` (roots are Codex-layout, MCP stripped; the user's own `~/.codex` plugins also load for these threads). `thread/resume` cannot change capabilities, so a changed selection is Canopy's **capability transition** at open: `thread/start` with the new roots, the old thread's model-visible history replayed with `thread/inject_items`, the new thread id becomes the session's native ref. The applied fingerprint lives in `NativeRef.extra`. | `crates/fleet-harness-codex/tests/live.rs` (roots + transition), `crates/fleet-daemon/tests/live_plugins.rs` |
 | ACP | `_meta.claudeCode.options.plugins` on `session/new`/`session/load` for `claude-agent-acp` (`AcpAgentConfig::claude_code_plugins`); for `agy` (`AcpAgentConfig::agents_dir_plugins`) a read-only per-selection copy in `.agents/` passed as `additionalDirectories` on `session/new`/`load`/`resume` (§7, Antigravity preset). A change is a new `session/load` or `session/resume`. Other agents: `plugins_unsupported` warning. | mock agent; `agy` 1.5.13 lists the copied skills at `session/new` (live, phase 09) |
 

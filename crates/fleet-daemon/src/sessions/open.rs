@@ -652,9 +652,20 @@ async fn open_session_inner(
             }
         },
     };
-    // The session's stored plugin selection, materialized for this harness.
-    // Never fails the open: problems become notices and a pending selection.
-    let plugins = env.plugins_for_open(&session, &caps).await;
+    let plugins = match env.plugins_for_open(&session, &caps).await {
+        Ok(plugins) => plugins,
+        Err(error) => {
+            return fail(
+                &env,
+                handoff.map_or(session, |_| starting.clone()),
+                emitter,
+                on_failure,
+                Some(SessionState::Starting),
+                error,
+            )
+            .await;
+        }
+    };
     notices.extend(plugins.notices);
     admitted.replace_mcp_routes(plugins.route_guards);
     admitted.attach(Arc::clone(&plugins.state.lease));

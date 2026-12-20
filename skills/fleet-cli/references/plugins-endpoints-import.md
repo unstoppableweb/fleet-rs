@@ -100,8 +100,9 @@ creation, independently of `--plugin`.
   (`fleet session commands <ses>`) follows the stored selection immediately and
   overlays only plugins that the harness can load.
 - Disabling a skill does not disable separately selected skills nested under it.
-- Some harness/plugin combinations restart the agent process (and resume it) to apply a
-  change; a busy session keeps its old plugins and says so in a notice.
+- Claude can add plugin directories in place. Replacing or removing a loaded
+  directory (including a skill toggle) or changing plugin MCP servers requires
+  restart and resume. A busy session keeps its old plugins and reports a notice.
 
 ## The account proxy (`fleet proxy`)
 

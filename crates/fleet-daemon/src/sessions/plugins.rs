@@ -16,14 +16,14 @@
 //! differ it materializes the stored selection for its harness and:
 //!
 //! * asks the live harness to switch ([`HarnessSession::apply_plugins`]) —
-//!   Claude re-points the session's link farm and issues `reload_plugins`;
+//!   Claude can add immutable roots but must restart to replace a loaded one;
 //! * or, when the harness cannot do that in place, answers the turn request
 //!   with `Reopen`: the session is parked and resumed with the new set in its
 //!   spec (Codex rebuilds the conversation under the new capability roots at
 //!   that point; ACP loads the session again with the new plugin metadata).
 //!
-//! Nothing here can fail a session: a selection that cannot be materialized
-//! is reported as a warning notice and stays pending.
+//! A selection that cannot be materialized stays pending. Failure to publish
+//! accepted links refuses the turn because the loaded set is no longer known.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -59,6 +59,7 @@ pub(super) struct PluginState {
     pub(super) applied: AtomicU64,
     pub(super) evaluated: AtomicU64,
     managed_at_open: Vec<(compact_str::CompactString, u64)>,
+    claude_launch_links: Vec<std::path::PathBuf>,
     list_epoch: Mutex<u64>,
     managed_pending: AtomicBool,
     /// Fingerprint of the set the harness runs (plugins and managed MCP).
@@ -152,6 +153,7 @@ impl PluginState {
             applied: AtomicU64::new(0),
             evaluated: AtomicU64::new(0),
             managed_at_open: Vec::new(),
+            claude_launch_links: Vec::new(),
             list_epoch: Mutex::new(0),
             managed_pending: AtomicBool::new(false),
             fingerprint: Mutex::new(None),
@@ -307,7 +309,7 @@ impl Env {
         self: &Arc<Self>,
         session: &Session,
         caps: &Capabilities,
-    ) -> OpenPlugins {
+    ) -> ServiceResult<OpenPlugins> {
         let service = &self.deps.plugins;
         let claude = session.harness.kind == HarnessKind::Claude;
         let selection = service.session_selection(session.id).await;
@@ -335,6 +337,7 @@ impl Env {
                 applied: AtomicU64::new(observed),
                 evaluated: AtomicU64::new(observed),
                 managed_at_open: Vec::new(),
+                claude_launch_links: Vec::new(),
                 list_epoch: Mutex::new(0),
                 managed_pending: AtomicBool::new(false),
                 fingerprint: Mutex::new(None),
@@ -346,7 +349,7 @@ impl Env {
             notices: Vec::new(),
         };
         if record.selection.enabled.is_empty() && record.selection.mcp_servers.is_empty() {
-            return out;
+            return Ok(out);
         }
         let mut plugin_mcp = Vec::new();
         let mut plugin_fingerprint = None;
@@ -366,7 +369,10 @@ impl Env {
                     warnings,
                     command_selection,
                 }) => {
-                    change.commit();
+                    change.commit().await?;
+                    if claude {
+                        out.state.claude_launch_links.clone_from(&set.roots);
+                    }
                     out.notices.extend(warning_notices(&warnings));
                     plugin_fingerprint = materialized_fingerprint(&mut set);
                     out.state.command_selection = command_selection;
@@ -451,7 +457,7 @@ impl Env {
             out.state.applied.store(NEVER, Ordering::Release);
             out.state.evaluated.store(NEVER, Ordering::Release);
         }
-        out
+        Ok(out)
     }
 
     /// The selection a new session starts with: project defaults with plugin
@@ -610,7 +616,7 @@ pub(super) enum Prepared {
         set: PluginSet,
         notices: Vec<Notice>,
         route_guards: Vec<crate::mcp_servers::McpSessionRoute>,
-        auth_changed: bool,
+        restart: Option<&'static str>,
     },
     ManagedRestart {
         known: bool,
@@ -624,7 +630,7 @@ pub(super) enum Prepared {
     },
 }
 
-async fn discard_change(change: Option<crate::plugins::LeaseChange>) {
+pub(super) async fn discard_change(change: Option<crate::plugins::LeaseChange>) {
     if let Some(change) = change {
         let _ = tokio::task::spawn_blocking(move || drop(change)).await;
     }
@@ -786,7 +792,7 @@ pub(super) async fn prepare(
         managed.auth_sign_in_ids.as_deref(),
     )
     .unwrap_or_default();
-    let set = PluginSet {
+    let mut set = PluginSet {
         fingerprint,
         roots,
         mcp_servers: mcp,
@@ -808,13 +814,20 @@ pub(super) async fn prepare(
             }
         };
     }
+    let mut restart = auth_changed.then_some("MCP OAuth sign-in identity changed");
+    if claude && let Some(staged) = &change {
+        match staged.claude_roots(&live.plugins.claude_launch_links) {
+            Some(roots) if roots.len() == set.roots.len() => set.roots = roots,
+            _ => restart = Some("Claude must restart to replace loaded plugin directories"),
+        }
+    }
     Prepared::Switch {
         generation,
         change,
         set,
         notices,
         route_guards: managed.route_guards,
-        auth_changed,
+        restart,
     }
 }
 
