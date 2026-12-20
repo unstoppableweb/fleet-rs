@@ -907,6 +907,7 @@ impl Conn {
             include_commands,
             // A session view needs no catalog changes.
             include_catalogs: false,
+            include_jobs: false,
             topics: Topics {
                 sessions: true,
                 projects: false,

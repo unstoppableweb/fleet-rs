@@ -3015,6 +3015,8 @@ impl Actor {
         {
             // A downgrade withdraws automatic authority before anything else.
             self.automatic_withdrawn = true;
+            self.live.jobs_revoked.store(true, Ordering::Release);
+            self.env.jobs.stop(self.id).await;
         }
         let deferred_mode = match patch.permission_mode {
             Some(mode) if mode != self.live.settings.lock().mode => {
@@ -3093,7 +3095,7 @@ impl Actor {
             // once it is stored: a listing never shows a pin the store has
             // not kept, and a refused write leaves nothing to undo.
             guard.pinned = previous_pinned;
-            self.env.mode_changed(before, guard.permission_mode);
+            self.env.mode_changed(&self.live, before, &guard);
             (snapshot, changes_model_settings, previous_handoff)
         };
         // This is the requested row mode, including a mode that only takes
@@ -6575,7 +6577,7 @@ impl Actor {
             if row.permission_mode != implement.target {
                 row.set_permission_mode(implement.target);
                 self.env
-                    .mode_changed(previous.permission_mode, implement.target);
+                    .mode_changed(&self.live, previous.permission_mode, &row);
             }
             row.pending_plan = Some(PendingPlan {
                 implementing: Some(PlanImplement {
@@ -6892,7 +6894,7 @@ impl Actor {
             let mut row = self.live.row.lock();
             let before = row.permission_mode;
             row.set_permission_mode(mode);
-            self.env.mode_changed(before, mode);
+            self.env.mode_changed(&self.live, before, &row);
             row.clone()
         };
         self.live.sync_process_floor();
@@ -7294,6 +7296,9 @@ impl Actor {
             });
         }
         self.live.set_phase(Phase::Closing);
+        if mode == CloseMode::Stop || policy == ClosePolicy::Handoff {
+            self.env.jobs.stop(self.id).await;
+        }
         if let ClosePolicy::Shutdown { mid_turn } = policy {
             self.refresh_shutdown_interruption(mode, mid_turn);
             Box::pin(self.prepare_shutdown(mode, cutoff)).await;
@@ -7875,6 +7880,8 @@ impl Actor {
         if std::mem::replace(&mut self.harness_withdrawal_seen, true) {
             return;
         }
+        self.live.jobs_revoked.store(true, Ordering::Release);
+        self.env.jobs.revoke(self.id);
         self.automatic_withdrawn = true;
         if self.live.row.lock().permission_mode != PermissionMode::FullAccess {
             return;
@@ -10925,7 +10932,7 @@ impl Actor {
                     row.authorized_mode = Some(authorized);
                     raised_above = Some(authorized);
                 }
-                self.env.mode_changed(before, mode);
+                self.env.mode_changed(&self.live, before, &row);
                 Some(row.clone())
             }
         };
@@ -11294,6 +11301,10 @@ impl Actor {
             },
         };
         self.drop_background();
+        if terminal != SessionState::Parked || requested.is_none() {
+            self.live.jobs_revoked.store(true, Ordering::Release);
+            self.env.jobs.stop(self.id).await;
+        }
         if terminal == SessionState::Parked
             && self
                 .closing

@@ -1224,6 +1224,7 @@ impl Model {
             | EventBody::SessionCommands(_)
             | EventBody::CatalogChanged(_)
             | EventBody::ScheduledSendUpserted(_)
+            | EventBody::BackgroundJobFinished { .. }
             | EventBody::SnapshotRequired { .. } => Applied::Ignored,
             EventBody::WorktreeGroupUpserted(g) => self.upsert_group(g),
             EventBody::WorktreeGroupRemoved { id, .. } => self.remove_group(id),

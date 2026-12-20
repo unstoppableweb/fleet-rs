@@ -2114,6 +2114,11 @@ impl Kernel {
                     .await
                     .map(|()| S::Ok)
             }
+            R::BackgroundJob { session, action } => self
+                .sessions
+                .background_job(&self.reach, &ctx.caller, session, action)
+                .await
+                .map(S::BackgroundJob),
             R::ParkSession { id } => self
                 .sessions
                 .close_from_request(
@@ -2967,6 +2972,9 @@ impl Kernel {
             return Err(error);
         }
         self.sessions.acp_binding_released();
+        if !force {
+            self.sessions.stop_worktree_jobs(id).await;
+        }
         if let Err(error) = self.sessions.clear_removed_worktree_usage(id).await {
             tracing::warn!(worktree = %id, %error, "could not clear usage limits after worktree removal");
         }

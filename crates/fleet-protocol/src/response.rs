@@ -30,6 +30,38 @@ use crate::handshake::DaemonInfo;
 use crate::page::Page;
 use crate::routing::{AccountProxy, AccountProxyResult, EndpointInfo, EndpointTest, SessionRoute};
 
+/// Daemon job state. Exit code zero means success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    Running,
+    Exited(i32),
+    Signaled(i32),
+    Unknown,
+    TimedOut,
+    ReapUnconfirmed,
+}
+
+/// Owner-only result. Output tails are empty until completion.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundJob {
+    pub id: String,
+    pub status: JobStatus,
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_cut: bool,
+    pub stderr_cut: bool,
+}
+
+impl std::fmt::Debug for BackgroundJob {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("BackgroundJob")
+            .field("id", &self.id)
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Coarse readiness of a permitted managed MCP server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -756,6 +788,8 @@ pub struct AcpFencePage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ResponseBody {
+    /// Answer to `background_job`.
+    BackgroundJob(BackgroundJob),
     /// Answer to `ping`.
     Pong,
     /// Generic success with no payload.

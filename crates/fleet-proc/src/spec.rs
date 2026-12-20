@@ -376,8 +376,7 @@ impl SpawnSpec {
     #[must_use]
     pub fn private_stderr(mut self) -> Self {
         self.private_stderr = true;
-        self.log_stderr = false;
-        self
+        self.capture_only_stderr()
     }
 
     /// The program being run.

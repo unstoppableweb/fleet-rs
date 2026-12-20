@@ -243,6 +243,10 @@ pub fn authority(body: &RequestBody) -> Authority {
         | R::RunTool { .. }
         | R::ListSessionMcpServers
         | R::GetSession { .. }
+        | R::BackgroundJob {
+            action: fleet_protocol::request::BackgroundAction::Get { .. },
+            ..
+        }
         | R::GetSessionUsage { .. }
         | R::GetTranscript { .. }
         | R::OpenSession { .. }
@@ -298,6 +302,10 @@ pub fn authority(body: &RequestBody) -> Authority {
         | R::RespondApproval { .. }
         | R::ParkSession { .. }
         | R::StopSession { .. }
+        | R::BackgroundJob {
+            action: fleet_protocol::request::BackgroundAction::Start { .. },
+            ..
+        }
         | R::UpdateSession { .. }
         | R::UpdateSessionSettings { .. }
         | R::UpdateSessionEndpoint { .. }

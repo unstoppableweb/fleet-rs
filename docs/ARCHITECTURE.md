@@ -5997,9 +5997,22 @@ Shell syntax alone does not register work. Neither `cmd &` nor
 `nohup cmd &` by itself blocks idle parking or wakes the seat.
 A park does not prove exit. Check before restarting the command.
 
-**Internal job runner (not connected to sessions).** No client can
-start a job through this runner. It does not change park or wake
-behavior. A pool admits 64 jobs, at most four per open. Authorization
+**Daemon jobs (Linux and macOS).** `fleet bg <session> -- <argv...>` and
+`fleet bg <session> --get <id>` use `background_job` (`start` / `get`).
+Only a local person or the verified owning agent at full access can use it.
+Starts require a live full-access session: this is not a sandbox. The child
+gets the session cwd, null stdin and only `PATH=/usr/bin:/bin`.
+
+The session manager owns one pool. A bounded mailbox routes requests to
+one registry per logical owner (session ID, random epoch), allocated on
+demand and retired when empty. The registry holds the checkout while work
+runs, not a harness permit: idle parking and eviction release the harness
+without revoking jobs. Stop (including cold stop), handoff, permission
+withdrawal, forced checkout removal and shutdown cancel work. Completion
+publishes `background_job_finished` to `include_jobs` subscribers and tries
+a guarded `System` turn, rechecking the owner epoch at launch and dispatch.
+A busy or unavailable seat may miss the turn; use `--get` for the result.
+Neither notification contains output. The pool admits 64 jobs, four per owner. Authorization
 must honor cancellation. After five seconds the worker reports an
 authorization timeout; on close it stops without reporting a result.
 In either case a detached waiter holds both the pool and open slots
@@ -6013,7 +6026,7 @@ or the initial child wait errors, the worker reports `ReapUnconfirmed`
 Confirmed reap releases both slots. If the detached wait itself errors,
 both slots are permanently forfeited because the child may still live.
 Close does not join either detached waiter.
-Each open retains up to 16 results for 15 minutes, with up to 4 KiB
+Each owner retains up to 16 results for 15 minutes, with up to 4 KiB
 per output stream. Results do not survive restart. The supervisor
 records the group in the orphan registry. After a crash, the sweep
 reports survivors but does not stop them. A descendant that leaves
