@@ -1572,6 +1572,32 @@ pub(crate) mod tests {
             ov: H,
         ) -> i32;
         fn LocalFree(mem: H) -> H;
+        fn GetCurrentProcess() -> H;
+        fn GetProcessMitigationPolicy(h: H, policy: i32, buf: *mut c_void, len: usize) -> i32;
+        fn SetProcessMitigationPolicy(policy: i32, buf: *const c_void, len: usize) -> i32;
+    }
+
+    const PROCESS_REDIRECTION_TRUST_POLICY: i32 = 16;
+    const ERROR_UNTRUSTED_MOUNT_POINT: i32 = 448;
+
+    pub(crate) fn redirection_trust_enforced() -> bool {
+        let mut flags = 0u32;
+        // SAFETY: `GetCurrentProcess` returns the current pseudo-handle; `flags` is 4 bytes.
+        let ok = unsafe {
+            GetProcessMitigationPolicy(
+                GetCurrentProcess(),
+                PROCESS_REDIRECTION_TRUST_POLICY,
+                (&raw mut flags).cast(),
+                size_of::<u32>(),
+            )
+        };
+        ok != 0 && (flags & 1) != 0
+    }
+
+    pub(crate) fn junction_follow_blocked_by_redirection_trust(junc: &Path) -> bool {
+        redirection_trust_enforced()
+            && std::fs::canonicalize(junc)
+                .is_err_and(|e| e.raw_os_error() == Some(ERROR_UNTRUSTED_MOUNT_POINT))
     }
     #[link(name = "advapi32")]
     unsafe extern "system" {
@@ -2558,5 +2584,49 @@ pub(crate) mod tests {
         })
         .unwrap();
         assert_eq!(stopped, 1);
+    }
+
+    #[test]
+    fn redirection_trust_enforced_child_exercises_junction_guards() {
+        use std::os::windows::process::CommandExt as _;
+        const ENV: &str = "FLEET_TEST_REDIRECTION_TRUST_CHILD";
+        if std::env::var_os(ENV).is_some() {
+            if !redirection_trust_enforced() {
+                let flags = 1u32;
+                // SAFETY: `flags` is a valid 4-byte redirection-trust policy mask.
+                let ok = unsafe {
+                    SetProcessMitigationPolicy(
+                        PROCESS_REDIRECTION_TRUST_POLICY,
+                        (&raw const flags).cast(),
+                        size_of::<u32>(),
+                    )
+                };
+                assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+            }
+            assert!(redirection_trust_enforced());
+            let (dir, tgt) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let junc = dir.path().join("junc");
+            create_ntfs_junction(&junc, tgt.path()).unwrap();
+            assert_eq!(
+                std::fs::canonicalize(&junc).unwrap_err().raw_os_error(),
+                Some(ERROR_UNTRUSTED_MOUNT_POINT)
+            );
+            assert!(junction_follow_blocked_by_redirection_trust(&junc));
+            std::fs::remove_dir(&junc).unwrap();
+            ntfs_junction_walk_rejects_intermediate_and_leaf_reparse_points();
+            crate::session_credential::tests::same_dir_matches_identical_and_missing_paths_and_rejects_distinct();
+            crate::session_credential::tests::same_dir_windows_falls_back_on_identity_errors();
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "win_fs::tests::redirection_trust_enforced_child_exercises_junction_guards",
+            ])
+            .env(ENV, "1")
+            .creation_flags(0x0800_0000)
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 }
