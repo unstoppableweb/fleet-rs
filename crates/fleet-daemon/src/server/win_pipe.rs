@@ -622,6 +622,25 @@ pub(super) fn verify_captured_peer_binding(
     Ok(in_job)
 }
 
+pub(super) fn verify_and_classify_peer(
+    pipe: BorrowedHandle<'_>,
+    cap: &CapturedPeer,
+    me: u32,
+    job: Option<&OwnedHandle>,
+    sess: &super::peer::Sessions,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<super::peer::PeerClass, PeerReject> {
+    let in_job = verify_captured_peer_binding(pipe, cap, job)?;
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(PeerReject::NotAlive);
+    }
+    let (pid, h) = (Some(cap.pid), Some(cap.handle.as_handle()));
+    let j = effective_job_for_peer(in_job, cap.created_after_accept);
+    Ok(super::peer::classify_windows_blocking(
+        pid, h, me, j, sess, cancel,
+    ))
+}
+
 /// Checks whether process `h` belongs to `job`.
 pub(super) fn process_in_job(
     h: BorrowedHandle<'_>,
@@ -1069,9 +1088,25 @@ mod tests {
             let s2 = tokio::time::timeout(Duration::from_secs(10), listener.accept());
             let (mut s2, t2) = s2.await.unwrap().unwrap();
             let c2 = capture_peer_process(&s2, t2).unwrap();
+            let c2_skew = capture_peer_process(&s2, 1).unwrap();
+            assert!(!c2.created_after_accept && c2_skew.created_after_accept);
             let mut b2 = [0u8; 4];
             s2.read_exact(&mut b2).await.unwrap();
             let pos = tokio::task::spawn_blocking(move || {
+                use super::super::peer::{DaemonSession, PeerClass as P, Sessions};
+                let me = std::process::id();
+                let z = std::sync::atomic::AtomicBool::new(false);
+                let s = Sessions {
+                    daemon: DaemonSession::Leads(me),
+                    me_start: fleet_proc::process_start_time(me).unwrap(),
+                    shared_before: vec![],
+                    shared_unknown: false,
+                    shared_console_members: vec![],
+                    shared_console_unknown: false,
+                    shared_before_started: vec![],
+                };
+                let run = |c| verify_and_classify_peer(s2.as_handle(), c, me, Some(&j_srv), &s, &z);
+                assert!(matches!(run(&c2)?, P::Agent { .. }) && run(&c2_skew)? == P::Uncertain);
                 verify_captured_peer_binding(s2.as_handle(), &c2, Some(&j_srv))
             })
             .await

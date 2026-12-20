@@ -3077,7 +3077,8 @@ that harness is gone or at its usage limit and costs no model call.
     `SO_PEERCRED` on Unix; on Windows, `GetNamedPipeClientProcessId` with a
     pinned peer handle captured at accept, compared with
     `GetSystemTimePreciseAsFileTime` (`created > accepted_at` leaves
-    non-daemon classification `Uncertain` without rejecting live clients),
+    non-daemon classification `Uncertain` while retaining lifecycle
+    target-autonomy admission without rejecting live clients),
     and verified alive after `stream.readable()` observes readability once
     Mio has submitted the initial kernel overlapped read and before Fleet
     consumes the buffered bytes (`ImpersonateNamedPipeClient` checks
@@ -3085,15 +3086,17 @@ that harness is gone or at its usage limit and costs no model call.
     full `PIPE_IN_BUF_SIZE` first write under dynamic SQOS before a second
     write). `agents_job` Job Object membership establishes
     `Agent`, and a missing `agents_job` fails non-daemon callers closed to
-    `Uncertain`. Only the peer handle is pinned while ancestors are checked by
-    PID and creation time via `NtQueryInformationProcess`: a walk to a kernel
+    `Uncertain`. Only the peer handle is pinned while each parent is queried
+    via a temporary handle (`GetProcessTimes` for creation time,
+    `NtQueryInformationProcess` for PIDs); if `Agent` and `SharedSession` do
+    not match first, a walk to a kernel
     root, or `ParentGone` from an absent or exited parent only when
     the daemon is detached (`Leads`) with no current or prior shared console
     (`shared-session` empty), establishes `Outside`, while `ParentGone` under
     a shared console, `ERROR_ACCESS_DENIED` ancestors (no snapshot fallback),
     zero-time, reversed-time, or cyclic walks (`Incomplete`), non-job processes claiming the
-    daemon as parent, and indeterminate or agent-started daemon sessions fail
-    closed to `Uncertain`; Windows clients verify the server's `TokenUser`
+    daemon as parent, and indeterminate or agent-started daemon sessions
+    prevent the `Outside` fallback and leave `Uncertain`; Windows clients verify the server's `TokenUser`
     SID, discovery PID, and `Welcome.daemon.pid`, matching Unix same-UID
     parity while wire-protocol mutual proof in `Welcome` remains a tracked
     follow-up), `server::peer::classify_with_peer` (Unix) and

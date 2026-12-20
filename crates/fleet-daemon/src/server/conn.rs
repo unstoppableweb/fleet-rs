@@ -154,6 +154,18 @@ async fn win_verify<T: Send + 'static>(
 }
 
 #[cfg(windows)]
+fn lifecycle_caller_for_accept_skew(c: crate::ctx::Caller, skew: bool) -> crate::ctx::Caller {
+    let u = crate::ctx::Caller::Unverified {
+        conflicting_session_evidence: true,
+    };
+    if skew && matches!(c, crate::ctx::Caller::Unverified { .. }) {
+        u
+    } else {
+        c
+    }
+}
+
+#[cfg(windows)]
 fn log_windows_peer_reject(peer_pid: Option<u32>, reject: &super::win_pipe::PeerReject) {
     use super::win_pipe::PeerReject as R;
     let message = windows_peer_reject_message(reject);
@@ -232,7 +244,7 @@ async fn serve_inner(
         )
     };
     #[cfg(windows)]
-    let (mut reader, mut write_half, peer, uid, _guard) = {
+    let (mut reader, mut write_half, (peer, skew), uid, _guard) = {
         let captured = match captured {
             Ok(captured) => captured,
             Err(reject) => {
@@ -240,7 +252,7 @@ async fn serve_inner(
                 return;
             }
         };
-        let peer_pid = captured.pid;
+        let (peer_pid, skew) = (captured.pid, captured.created_after_accept);
         let dup_pipe = match super::win_pipe::duplicate_pipe_handle(&stream) {
             Ok(dup) => dup,
             Err(error) => {
@@ -258,24 +270,8 @@ async fn serve_inner(
         let sess = shared.sessions.clone();
         let run_verify = move |cancel: Arc<std::sync::atomic::AtomicBool>| {
             use std::os::windows::io::AsHandle as _;
-            super::win_pipe::verify_captured_peer_binding(
-                dup_pipe.as_handle(),
-                &captured,
-                job.as_deref(),
-            )
-            .and_then(|in_job| {
-                if cancel.load(Ordering::Acquire) {
-                    return Err(super::win_pipe::PeerReject::NotAlive);
-                }
-                Ok(super::peer::classify_windows_blocking(
-                    Some(captured.pid),
-                    Some(captured.handle.as_handle()),
-                    me,
-                    super::win_pipe::effective_job_for_peer(in_job, captured.created_after_accept),
-                    &sess,
-                    &cancel,
-                ))
-            })
+            let (p, j) = (dup_pipe.as_handle(), job.as_deref());
+            super::win_pipe::verify_and_classify_peer(p, &captured, me, j, &sess, &cancel)
         };
         let dl = handshake_deadline;
         let (class, guard) = match win_verify(&stream, guard, dl, true, run_verify).await {
@@ -289,7 +285,8 @@ async fn serve_inner(
         let (rh, wh) = tokio::io::split(stream);
         let (dl, c) = (Some(handshake_deadline), fleet_protocol::Codec::MessagePack);
         let rd = FramedRead::new(handshake::DeadlineIo(rh, dl), ServerCodec::pre_auth(c));
-        (rd, handshake::DeadlineIo(wh, dl), class, 0u32, guard)
+        let wh = handshake::DeadlineIo(wh, dl);
+        (rd, wh, (class, skew), 0u32, guard)
     };
     // While processes of an earlier fleetd run may be alive, no caller
     // outside this daemon's own tree and session is the person.
@@ -396,6 +393,10 @@ async fn serve_inner(
             .then(|| Arc::new(crate::ctx::LocalRepair::new(uid))),
         earlier_run_hint,
     };
+    #[cfg(windows)]
+    {
+        conn.lifecycle_caller = lifecycle_caller_for_accept_skew(conn.lifecycle_caller, skew);
+    }
 
     let idle = tokio::time::sleep(opts.idle_timeout);
     tokio::pin!(idle);
@@ -2045,6 +2046,7 @@ mod windows_conn_tests {
             cli.read(&mut [0u8; 1])
         });
         let (stream, accepted_at) = lis.accept().await.unwrap();
+        assert_eq!(stream.info().unwrap().in_buffer_size, PIPE_IN_BUF_SIZE);
         let cap = capture_peer_process(&stream, accepted_at).unwrap();
         let dup = duplicate_pipe_handle(&stream).unwrap();
         rx.recv().unwrap();
@@ -2301,5 +2303,44 @@ mod windows_conn_tests {
             .await
             .unwrap();
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn accept_skew_downgrade_retains_lifecycle_admission() {
+        use crate::ctx::{Caller, RemoteCaller};
+        use crate::policy::{self, AgentGrants};
+        use crate::reach::{CallerAuthority, OwnSessions, Reach};
+        use fleet_core::model::PermissionMode as M;
+        use fleet_protocol::{ErrorCode, RequestBody as R, StopScope};
+        let map = super::lifecycle_caller_for_accept_skew;
+        let cls = crate::server::peer::PeerClass::Uncertain;
+        let unv = super::handshake::caller_of(cls, None, |_| None);
+        let rem = Caller::Remote(RemoteCaller { controller: None });
+        assert!(map(unv.clone(), false) == unv && map(Caller::Person, true) == Caller::Person);
+        assert_eq!(map(rem.clone(), true), rem);
+        let lc = map(unv.clone(), true);
+        assert_eq!(
+            lc,
+            Caller::Unverified {
+                conflicting_session_evidence: true
+            }
+        );
+        let (grants, ses) = (AgentGrants::default(), fleet_core::SessionId::new());
+        let cli = serde_json::from_str(r#"{"kind":"cli","name":"t","version":""}"#).unwrap();
+        let stop = R::Interrupt {
+            session: ses,
+            scope: StopScope::Session,
+        };
+        let allow = |m, b| policy::enforce(&unv, 1, &cli, m, policy::authority(b), &grants).is_ok();
+        assert!(allow("ping", &R::Ping) && allow("interrupt", &stop));
+        let own = OwnSessions::default();
+        let auth = CallerAuthority {
+            floor: Some(M::Plan),
+            tree: vec![],
+            process: None,
+            own,
+        };
+        let err = Reach::check_target_mode(&auth, ses, M::FullAccess).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unauthorized);
     }
 }
