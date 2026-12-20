@@ -42,8 +42,7 @@ fn poll_stdin(cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
 
 pub(crate) struct StdioCall {
     pub(crate) transport: McpTransport,
-    pub(crate) tool: String,
-    pub(crate) arguments: serde_json::Map<String, Value>,
+    pub(crate) line: String,
     pub(crate) deadline: Instant,
     pub(crate) cancel: CancellationToken,
     pub(crate) shutdown: CancellationToken,
@@ -140,7 +139,7 @@ pub(crate) async fn call_stdio(
         () = sleep_until(deadline) => Err(call_failed()),
         result = async {
             let pipe = pipe.as_mut().ok_or_else(call_failed)?;
-            exchange(pipe, dispatch, call.tool, call.arguments).await
+            exchange(pipe, dispatch, call.line).await
         } => result,
     };
     let ladder = ShutdownLadder::default();
@@ -201,11 +200,19 @@ fn call_failed() -> ServiceError {
     ServiceError::unavailable(MANAGED_STDIO_UNAVAILABLE)
 }
 
+const CALL_ID: u64 = 1;
+
+pub(crate) fn call_line(tool: &str, arguments: serde_json::Map<String, Value>) -> String {
+    let mut call =
+        json!({"jsonrpc":"2.0","id":CALL_ID,"method":"tools/call","params":{"name":tool}});
+    call["params"]["arguments"] = Value::Object(arguments);
+    call.to_string()
+}
+
 async fn exchange(
     pipe: &mut (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
     dispatch: Dispatch<'_>,
-    tool: String,
-    arguments: serde_json::Map<String, Value>,
+    line: String,
 ) -> ServiceResult<Value> {
     const VERSION: &str = "2025-11-25";
     let mut stdout = FramedRead::new(
@@ -213,12 +220,13 @@ async fn exchange(
         LinesCodec::new_with_max_length(MAX_MANAGED_MCP_LINE),
     );
     let mut inbox = CallInbox::default();
+    let stdin = &mut pipe.1;
     let initialize = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
         "protocolVersion":VERSION, "capabilities":{},
         "clientInfo":{"name":"fleetd","version":env!("CARGO_PKG_VERSION")}
     }});
     let init = inbox
-        .request(&mut stdout, &mut pipe.1, None, initialize)
+        .request(&mut stdout, stdin, None, Some(0), initialize.to_string())
         .await?;
     inbox.batches = match init["protocolVersion"].as_str() {
         Some("2025-03-26") => true,
@@ -237,12 +245,10 @@ async fn exchange(
     }
     let initialized = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
     inbox
-        .request(&mut stdout, &mut pipe.1, None, initialized)
+        .request(&mut stdout, stdin, None, None, initialized.to_string())
         .await?;
-    let mut call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool}});
-    call["params"]["arguments"] = Value::Object(arguments);
     let result = inbox
-        .request(&mut stdout, &mut pipe.1, Some(dispatch), call)
+        .request(&mut stdout, stdin, Some(dispatch), Some(CALL_ID), line)
         .await?;
     let content = result["content"].as_array().ok_or_else(call_failed)?;
     if !content.iter().all(valid_block)
@@ -444,7 +450,7 @@ impl CallInbox {
         &mut self,
         stdout: &mut FramedRead<impl AsyncRead + Unpin, LinesCodec>,
         expected: Option<u64>,
-    ) -> ServiceResult<()> {
+    ) -> ServiceResult<Option<Value>> {
         let Some(Ok(line)) = stdout.next().await else {
             return Err(call_failed());
         };
@@ -480,6 +486,9 @@ impl CallInbox {
                 self.result = Some(message["result"].take());
             }
         }
+        if expected == Some(CALL_ID) && self.result.is_some() {
+            return Ok(self.result.take());
+        }
         if !replies.is_empty() {
             let line = if batch {
                 Value::Array(replies).to_string()
@@ -491,7 +500,7 @@ impl CallInbox {
             }
             self.replies.push_back(line);
         }
-        Ok(())
+        Ok(None)
     }
 
     async fn request(
@@ -499,11 +508,11 @@ impl CallInbox {
         stdout: &mut FramedRead<impl AsyncRead + Unpin, LinesCodec>,
         stdin: &mut (impl AsyncWrite + Unpin),
         mut dispatch: Option<Dispatch<'_>>,
-        message: Value,
+        id: Option<u64>,
+        line: String,
     ) -> ServiceResult<Value> {
-        let id = message["id"].as_u64();
         let mut expected = None;
-        self.replies.push_back(message.to_string());
+        self.replies.push_back(line);
         loop {
             while let Some(mut line) = self.replies.pop_front() {
                 if line.len() > MAX_MANAGED_MCP_LINE {
@@ -524,7 +533,11 @@ impl CallInbox {
                     tokio::select! {
                         biased;
                         result = &mut write => { result?; break; }
-                        received = self.receive(stdout, expected) => received?,
+                        received = self.receive(stdout, expected) => {
+                            if let Some(result) = received? {
+                                return Ok(result);
+                            }
+                        }
                     }
                 }
                 expected = id;
@@ -532,7 +545,9 @@ impl CallInbox {
             if id.is_none() || self.result.is_some() {
                 return Ok(self.result.take().unwrap_or_default());
             }
-            self.receive(stdout, expected).await?;
+            if let Some(result) = self.receive(stdout, expected).await? {
+                return Ok(result);
+            }
         }
     }
 }

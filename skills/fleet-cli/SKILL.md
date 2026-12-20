@@ -298,7 +298,11 @@ Fleet rechecks permission and selection until it starts writing the tool request
 The 60-second deadline includes up to one second for the server to exit after stdin closes.
 Cleanup can add about seven seconds.
 Fleet can report `unavailable` if the caller check stays busy, even after the tool runs.
-After a timeout or `unavailable`, check the outcome before you retry.
+Fleet can refuse delivery (`Unauthorized`) after the tool returns a result, including when the session starts to close.
+After a timeout, `unavailable` or `refused`, check the outcome before you retry.
+Only MCP `2025-03-26` permits nonempty batches after initialization. Fleet sends one reply array per batch with requests.
+Notifications alone get no reply. Fleet queues at most 16 reply frames for server requests.
+A valid tool result ends the exchange, even in a batch. Fleet discards pending replies.
 
 ## Tracked worktree base
 

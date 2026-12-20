@@ -7550,6 +7550,8 @@ impl Actor {
             let _ = reply.send(Err(crate::credentials::authority_unsettled().into()));
             return;
         }
+        self.live
+            .with_shown_row(|_| self.live.set_phase(Phase::Closing));
         self.close_started = Some(started);
         self.closing = Some(Closing {
             mode,
@@ -7573,7 +7575,8 @@ impl Actor {
                 result: tokio::sync::watch::Sender::new(None),
             });
         }
-        self.live.set_phase(Phase::Closing);
+        #[cfg(test)]
+        self.env.close_started_gate.pause(self.id).await;
         if mode == CloseMode::Stop || policy == ClosePolicy::Handoff {
             self.env.jobs.stop(self.id).await;
         }

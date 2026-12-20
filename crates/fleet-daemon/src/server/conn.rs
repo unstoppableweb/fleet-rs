@@ -1907,6 +1907,98 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
     }
 
     #[tokio::test]
+    async fn call_during_session_stop() {
+        let rig = Fixture::for_calls().await;
+        let kernel = &rig.kernel;
+        let service = &kernel.deps.mcp_servers;
+        let before = kernel.deps.supervisor.spawned_total();
+        std::os::unix::fs::symlink("/usr/bin/python3", rig.dir.path().join("python3")).unwrap();
+        let lock = service.lock_for_migration(&"docs".parse().unwrap());
+        let held = lock.mutex.lock().await;
+        let request = || kernel.handle(&rig.ctx, call("docs", "search", false));
+        let mut pending = Box::pin(request());
+        loop {
+            assert!(futures::poll!(&mut pending).is_pending());
+            if service.calls.admit(rig.id).is_err() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let (closing, release) = kernel.sessions.close_started_gate().arm(rig.id);
+        let check = async {
+            closing.await.unwrap();
+            tokio::time::pause();
+            let denied = request().await.unwrap_err();
+            tokio::time::resume();
+            drop(held);
+            let start = pending.await.unwrap_err();
+            assert_eq!(kernel.deps.supervisor.spawned_total(), before);
+            for error in [denied, start] {
+                assert_eq!(error.code, ErrorCode::Unauthorized);
+                assert_eq!(
+                    error.message,
+                    "this session cannot call this managed MCP tool"
+                );
+            }
+            release.send(()).unwrap();
+        };
+        let (stop, ()) = tokio::join!(kernel.sessions.stop(rig.id), check);
+        stop.unwrap();
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn call_bounds_the_complete_request() {
+        use fleet_harness::managed_mcp::MAX_MANAGED_MCP_LINE;
+
+        let rig = Fixture::for_calls().await;
+        let kernel = &rig.kernel;
+        let before = kernel.deps.supervisor.spawned_total();
+        let reads = kernel.deps.mcp_servers.read_counts();
+        std::os::unix::fs::symlink("/usr/bin/python3", rig.dir.path().join("python3")).unwrap();
+        let RequestBody::CallSessionMcpTool(mut body) = call("docs", "search", false) else {
+            unreachable!()
+        };
+        body.arguments
+            .insert("text".into(), json!("a".repeat(MAX_MANAGED_MCP_LINE - 32)));
+        assert!(serde_json::to_vec(&body.arguments).unwrap().len() < MAX_MANAGED_MCP_LINE);
+        let request = RequestBody::CallSessionMcpTool(body);
+        let error = kernel.handle(&rig.ctx, request).await.unwrap_err();
+        assert_eq!(kernel.deps.supervisor.spawned_total(), before);
+        assert_eq!(kernel.deps.mcp_servers.read_counts(), reads);
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn call_audits_only_the_admitted_names() {
+        let rig = Fixture::for_calls().await;
+        let output = rig.dir.path().join("audit.jsonl");
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(std::fs::File::create(&output).unwrap())
+            .json()
+            .finish();
+        let capture = tracing::subscriber::set_default(subscriber);
+        let request = serde_json::from_value(json!({"method":"call_session_mcp_tool","params":{
+            "server":"docs","tool":"search","arguments":{"query":"argument-marker"}
+        }}))
+        .unwrap();
+        let error = rig.kernel.handle(&rig.ctx, request).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        drop(capture);
+        let log = std::fs::read_to_string(output).unwrap();
+        let mut lines = log.lines().filter(|line| line.contains("fleet::audit"));
+        let line = lines.next().unwrap();
+        assert!(lines.next().is_none());
+        assert!(!line.contains("argument-marker") && !line.contains("query"));
+        let event: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(event["fields"]["session"], rig.id.to_string());
+        assert_eq!(event["fields"]["server"], "docs");
+        assert_eq!(event["fields"]["tool"], "search");
+        rig.kernel.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn call_start_policy() {
         use crate::mcp_servers::stdio::START_ATTEMPT;
         use std::sync::atomic::{AtomicUsize, Ordering};

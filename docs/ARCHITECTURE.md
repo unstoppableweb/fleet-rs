@@ -11001,6 +11001,9 @@ It releases the guards before waiting. If the authority generation changed,
 Fleet can refresh this caller's authority up to three times per check. The
 selection epoch stays fixed at admission. Fleet admits one call per session
 and at most 16 per daemon. It rejects excess calls without a queue.
+Fleet refuses access when session close starts. At admission, `fleet::audit`
+records the session, server and tool, never the arguments.
+Fleet checks the complete `tools/call` line before it resolves secrets.
 
 Arguments default to `{}`. Use `-` to read one JSON object from stdin.
 The input and each complete stdio message must fit in 1 MiB each. Fleet
@@ -11009,11 +11012,16 @@ It rejects other versions before `tools/call`. Each call starts a fresh
 server. After a valid result, Fleet closes stdin and discards further stdout
 while it waits up to one second for exit. The deadline, cancellation or
 shutdown ends this wait.
+Only `2025-03-26` permits nonempty batches after initialization. Fleet
+replies to requests in one array per batch. Notifications alone get no reply.
+Fleet queues up to 16 reply frames for server requests. A valid tool result
+ends the exchange, even in a batch. Fleet discards pending replies.
 Fleet waits for child cleanup even after cancellation or shutdown.
 Cleanup can add about seven seconds to the deadline. The CLI waits up to
 75 seconds. The list and call retry a busy caller check for up to 50 ms
 per check. If contention persists, Fleet returns `Unavailable` and does not
-repeat the tool call. A `Timeout` or `Unavailable` during delivery does
+repeat the tool call. Fleet can refuse delivery with `Unauthorized` after
+the tool returns a result. A `Timeout` or `Unavailable` during delivery does
 not prove that the tool did not run.
 
 Fleet checks authority, selection and stop state again before it releases

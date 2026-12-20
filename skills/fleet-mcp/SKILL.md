@@ -174,6 +174,7 @@ endpoint and Remote Control are still refused. Never turn the setting on yoursel
 Claude loads updated managed stdio MCP configuration at its next open. Until then, it keeps the running servers after catalog removal, credential clearing, or a per-session disable.
 Claude skips managed HTTP MCP servers at every open, including after an OAuth token refresh.
 The separate CLI command `fleet run mcp` lists permitted managed stdio names and static readiness only.
+Fleet refuses the list when the session starts to close.
 It requires an identified, dedicated local Claude session on macOS or Linux with Fleet tools and full access.
 The session selection and revision at open must match an operator rule and the current catalog revision.
 No rule means an empty list. Server hints do not grant access. The list starts no server and adds no MCP tool.

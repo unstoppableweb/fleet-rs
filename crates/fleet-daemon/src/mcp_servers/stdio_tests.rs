@@ -118,8 +118,7 @@ time.sleep(30)
                 args: vec!["-c".into(), SERVER.into(), case.into()],
                 env: vec![("MARKER".into(), marker.into())],
             },
-            tool: "read".into(),
-            arguments,
+            line: call_line("read", arguments),
             deadline: Instant::now() + DEADLINE,
             cancel: cancel.clone(),
             shutdown: shutdown.clone(),
@@ -280,20 +279,26 @@ async fn read(peer: &mut Framed<DuplexStream, LinesCodec>) -> Value {
 
 #[tokio::test(start_paused = true)]
 async fn call_with_server_notifications() {
-    exchange_call("2025-11-25", false).await;
+    exchange_call("2025-11-25", false, false).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn call_with_server_requests() {
-    exchange_call("2025-06-18", true).await;
+    exchange_call("2025-06-18", true, false).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn call_with_march_messages() {
-    exchange_call("2025-03-26", false).await;
+    exchange_call("2025-03-26", false, false).await;
 }
 
-async fn exchange_call(version: &str, large_reply: bool) {
+#[tokio::test(start_paused = true)]
+async fn call_result_ends_blocked_replies() {
+    exchange_call("2025-11-25", true, true).await;
+    exchange_call("2025-03-26", false, true).await;
+}
+
+async fn exchange_call(version: &str, large_reply: bool, blocked: bool) {
     use tokio::io::AsyncReadExt as _;
 
     let batches = version == "2025-03-26";
@@ -333,11 +338,20 @@ async fn exchange_call(version: &str, large_reply: bool) {
         let call = read(&mut peer).await;
         assert_eq!(call["method"], "tools/call");
         let result = json!({"jsonrpc":"2.0","id":call["id"],"result":{"content":[]}});
+        if blocked {
+            let ping = json!({"jsonrpc":"2.0","id":"x".repeat(8192),"method":"ping"});
+            let line = if batches {
+                json!([ping, result]).to_string()
+            } else {
+                result.to_string()
+            };
+            peer.send(line).await.unwrap();
+            return;
+        }
         if large_reply {
             peer.send(notice.to_string()).await.unwrap();
             let next = json!({"jsonrpc":"2.0","id":9,"method":"ping"});
             peer.send(next.to_string()).await.unwrap();
-            peer.send(result.to_string()).await.unwrap();
         }
         let reply = read(&mut peer).await;
         if batches {
@@ -358,13 +372,12 @@ async fn exchange_call(version: &str, large_reply: bool) {
         }
         if large_reply {
             assert_eq!(read(&mut peer).await["id"], 9);
-        } else {
-            peer.send(result.to_string()).await.unwrap();
         }
+        peer.send(result.to_string()).await.unwrap();
     };
     let arguments = serde_json::Map::from_iter([("text".into(), json!("b".repeat(65_536)))]);
     let session = async {
-        let client = exchange(&mut pipe, Dispatch::Fixture, "read".into(), arguments);
+        let client = exchange(&mut pipe, Dispatch::Fixture, call_line("read", arguments));
         let (result, ()) = tokio::join!(async { client.await.unwrap() }, child);
         assert_eq!(result, json!({"content":[]}));
     };

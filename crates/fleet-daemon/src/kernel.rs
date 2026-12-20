@@ -518,6 +518,21 @@ pub(crate) struct McpListGuard {
 }
 
 impl McpListGuard {
+    fn call_refused() -> ServiceError {
+        ServiceError::new(
+            fleet_protocol::ErrorCode::Unauthorized,
+            "this session cannot call this managed MCP tool",
+        )
+    }
+
+    fn request_error(&self, error: ServiceError) -> ServiceError {
+        if self.call.is_some() && error.code == fleet_protocol::ErrorCode::Unauthorized {
+            Self::call_refused()
+        } else {
+            error
+        }
+    }
+
     fn refused() -> ServiceError {
         ServiceError::new(
             fleet_protocol::ErrorCode::Unauthorized,
@@ -619,6 +634,7 @@ impl McpListGuard {
             ready!(guard.release(cx, retry, sessions, caller, generation, &mut write))?.map(Ok)
         })
         .await
+        .map_err(|error| self.request_error(error))
     }
 
     pub(crate) async fn spawn(
@@ -651,6 +667,7 @@ impl McpListGuard {
             }))
         })
         .await
+        .map_err(|error| self.request_error(error))
     }
 
     async fn retry_guarded<T>(
@@ -836,23 +853,35 @@ impl Kernel {
         &self,
         ctx: &RequestCtx,
         guard: &mut McpListGuard,
-        call: fleet_protocol::CallSessionMcpTool,
+        mut call: fleet_protocol::CallSessionMcpTool,
     ) -> ServiceResult<ResponseBody> {
-        use crate::mcp_servers::stdio::{Dispatch, StdioCall, call_stdio};
+        use crate::mcp_servers::stdio::{Dispatch, StdioCall, call_line, call_stdio};
 
-        let (id, opened) = self.admit_session_mcp(ctx, guard).await?;
+        let (id, opened) = self
+            .admit_session_mcp(ctx, guard)
+            .await
+            .map_err(|error| guard.request_error(error))?;
         let service = &self.deps.mcp_servers;
         let _permit = service.calls.admit(id)?;
+        let line = call_line(&call.tool, std::mem::take(&mut call.arguments));
+        if line.len() > fleet_harness::managed_mcp::MAX_MANAGED_MCP_LINE {
+            return Err(ServiceError::invalid("invalid managed MCP payload"));
+        }
         let grants = &self.deps.config.agent_grants.mcp_cli_read;
         let (cwd, excluded, transport) = tokio::select! {
             biased;
             error = guard.stopped() => return Err(error),
             result = service.prepare_call(id, &opened, grants, &call) => result?,
         };
+        tracing::info!(
+            target: "fleet::audit",
+            method = "call_session_mcp_tool", session = %id, server = %call.server,
+            tool = %call.tool, caller = ctx.caller.kind(), conn = ctx.conn,
+            "allowed: managed MCP tool call"
+        );
         let call = StdioCall {
             transport,
-            tool: call.tool,
-            arguments: call.arguments,
+            line,
             deadline: guard.deadline,
             cancel: guard.cancel.clone(),
             shutdown: guard.shutdown.clone(),
@@ -2108,7 +2137,7 @@ impl Kernel {
             R::CallSessionMcpTool(call) => {
                 Box::pin(self.call_session_mcp_tool(
                     ctx,
-                    list.ok_or_else(McpListGuard::refused)?,
+                    list.ok_or_else(McpListGuard::call_refused)?,
                     call,
                 ))
                 .await
