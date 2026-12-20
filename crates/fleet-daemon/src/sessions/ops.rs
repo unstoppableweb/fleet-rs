@@ -1203,18 +1203,7 @@ impl Env {
             }
             .await;
             if result.is_err() {
-                for turn in rollover.unsent() {
-                    let notice = Notice {
-                        severity: fleet_core::event::Severity::Warning,
-                        code: "held_turn_not_sent".into(),
-                        message: format!(
-                            "Fleet could not reopen the agent. Held turn {turn} was not sent."
-                        ),
-                        limit: None,
-                        compaction: None,
-                    };
-                    let _ = self.post_notice(id, notice).await;
-                }
+                rollover.report_unsent(self, id).await;
             }
         })
     }
@@ -1333,6 +1322,15 @@ impl Env {
         id: SessionId,
         notice: Notice,
     ) -> ServiceResult<()> {
+        self.post_session_notice(id, notice, None).await
+    }
+
+    pub(super) async fn post_session_notice(
+        self: &Arc<Self>,
+        id: SessionId,
+        notice: Notice,
+        turn: Option<TurnId>,
+    ) -> ServiceResult<()> {
         loop {
             let changed = self.index.slot_changed();
             tokio::pin!(changed);
@@ -1342,6 +1340,7 @@ impl Env {
                     match live
                         .call(|reply| Command::Notice {
                             notice: Box::new(notice.clone()),
+                            turn,
                             reply: Some(reply),
                         })
                         .await
@@ -1368,8 +1367,8 @@ impl Env {
                             floor,
                             Timestamp::now(),
                         );
-                        if crate::scheduled::retain_retry_notice(&notice) {
-                            return emitter.retain_notice(self.store(), notice).await;
+                        if turn.is_some() || crate::scheduled::retain_retry_notice(&notice) {
+                            return emitter.retain_notice(self.store(), notice, turn).await;
                         }
                         emitter.emit(EventKind::Notice { notice });
                         self.store()
@@ -1755,6 +1754,7 @@ impl Env {
             caps,
             notices: open_notices,
             first_turn: first.map(|f| FirstTurn {
+                origin,
                 initial_copies: f.initial_copies,
                 turn: f.turn,
                 input: f.input,

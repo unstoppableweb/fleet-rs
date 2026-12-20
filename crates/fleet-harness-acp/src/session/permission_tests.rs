@@ -1942,20 +1942,117 @@ async fn agy_overflow_denial_leaves_no_duplicate_card() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn agy_overflow_terminal_tool_retires_card_and_rejects_late_allow() {
+async fn agy_ineligible_overflow_request_consumes_the_tool_id() {
     run_agy_full_access(async |peer| {
         peer.session.refused.seed_permission_history(8192);
-        for (id, tool) in [(1, TOOL), (2, "failed-tool")] {
+        peer.announce(TOOL, "run_command").await;
+        peer.ask_with_options(
+            1,
+            TOOL,
+            &json!([{"optionId":"deny","name":"Deny","kind":"reject_once"}]),
+        );
+        for id in [1, 2] {
+            if id == 2 {
+                peer.ask(id, TOOL, target(), false);
+            }
+            assert!(matches!(
+                peer.event().await,
+                HarnessEvent::Event(EventKind::Notice { notice })
+                    if notice.code == "permission_request_cancelled"
+                        && (id == 1 || notice.message.contains("already"))
+            ));
+            assert_eq!(
+                peer.reply(id).await["result"]["outcome"]["outcome"],
+                "cancelled"
+            );
+            assert!(peer.session.shared.pending.lock().is_empty());
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn agy_deferred_terminal_refusal_blocks_manual_allow_at_ingress() {
+    run_agy_full_access(async |peer| {
+        peer.session.refused.seed_permission_history(8192);
+        peer.announce(TOOL, "run_command").await;
+        occupy_sink(peer);
+        let inbox = peer.session.tx.clone();
+        let reserved: Vec<_> = (1..SESSION_INBOX)
+            .map(|_| inbox.try_reserve().unwrap())
+            .collect();
+        peer.ask(1, TOOL, target(), false);
+        peer.queue_dispatch_marker(2).await;
+        let last = tokio::time::timeout(WAIT, inbox.reserve())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(peer.session.shared.pending.lock().requests.len(), 1);
+        peer.send(
+            json!({"jsonrpc":"2.0", "id":3, "method":"session/request_permission", "params":{
+                "sessionId":"synthetic-session", "options":null,
+                "toolCall":{"toolCallId":TOOL,"status":"completed"}
+            }}),
+        );
+        assert_eq!(peer.reply(3).await["error"]["code"], -32602);
+        let (_, deferred) = peer.session.refused.take(true);
+        assert_eq!(deferred.deferred.len(), 1);
+        drop((reserved, last));
+        let card = peer.card(Some("history")).await;
+        let answer = peer
+            .session
+            .respond_with_outcome(
+                card.id,
+                Decision::Selected {
+                    option: "allow".into(),
+                    effect: DecisionEffect::AllowOnce,
+                    message: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(answer, Decision::Cancelled));
+        peer.reply_without_card(1, json!({"outcome":"cancelled"}))
+            .await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn agy_overflow_terminal_tool_retires_card_and_rejects_late_allow() {
+    check_terminal_manual_approval(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn agy_rollover_terminal_tool_retires_card_and_rejects_late_allow() {
+    check_terminal_manual_approval(true).await;
+}
+
+async fn check_terminal_manual_approval(rollover: bool) {
+    run_agy_full_access(async |peer| {
+        let reason = if rollover {
+            peer.session.refused.seed_permission_history(4096);
+            peer.finish().await;
+            peer.start().await;
+            assert!(peer.session.route_rollover_pending());
+            None
+        } else {
+            peer.session.refused.seed_permission_history(8192);
+            Some("history")
+        };
+        for (id, tool) in [(1, TOOL), (2, "failed-tool"), (5, "finished-tool")] {
             peer.announce(tool, "run_command").await;
             peer.ask(id, tool, target(), false);
-            let card = peer.card(Some("history")).await;
-            if id == 1 {
-                peer.send(json!({"jsonrpc":"2.0", "method":"session/update", "params":{
-                    "sessionId":"synthetic-session", "update":{"sessionUpdate":"tool_call_update",
-                        "toolCallId":tool, "status":"completed"}
-                }}));
-            } else {
+            let card = peer.card(reason).await;
+            if id == 2 {
                 peer.ask(3, tool, json!({"status":"failed"}), false);
+            } else {
+                let kind = if id == 1 { "tool_call_update" } else { "tool_call" };
+                peer.send(json!({"jsonrpc":"2.0", "method":"session/update", "params":{
+                    "sessionId":"synthetic-session", "update":{"sessionUpdate":kind,
+                        "toolCallId":tool, "title":"Finished", "kind":"edit", "status":"completed"}
+                }}));
             }
             while !matches!(
                 peer.event().await,
@@ -1978,7 +2075,7 @@ async fn agy_overflow_terminal_tool_retires_card_and_rejects_late_allow() {
         }
         peer.announce("stale", "run_command").await;
         peer.ask(4, "stale", target(), false);
-        let card = peer.card(Some("history")).await;
+        let card = peer.card(reason).await;
         let mut stale = Normalizer::default();
         stale.begin_turn(card.turn, String::new());
         let mut resolution = None;

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fleet_core::event::{Item, ItemBody, Notice, Provenance, Severity, TurnInput};
 use fleet_core::model::{PermissionMode, SessionState};
-use fleet_core::{ItemId, TurnId};
+use fleet_core::{ItemId, SessionId, TurnId};
 use fleet_harness::CloseMode;
 use fleet_protocol::request::SendOptions;
 use parking_lot::Mutex;
@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Actor, ClosePolicy, TurnAdditions};
 use crate::ctx::OpenOrigin;
-use crate::sessions::env::Claim;
+use crate::sessions::env::{Claim, Env};
 use crate::sessions::settings::Applied;
 
 const BYTES: u64 = 1024 * 1024;
@@ -84,14 +84,20 @@ impl std::fmt::Debug for Rollover {
 }
 
 impl Rollover {
-    pub(in crate::sessions) fn unsent(&self) -> Vec<TurnId> {
-        self.0
-            .lock()
-            .take()
-            .into_iter()
-            .flat_map(|queue| queue.entries)
-            .map(|entry| entry.turn)
-            .collect()
+    pub(in crate::sessions) async fn report_unsent(&self, env: &Arc<Env>, id: SessionId) {
+        let Some(queue) = self.0.lock().take() else {
+            return;
+        };
+        for entry in &queue.entries {
+            let turn = entry.turn;
+            let notice = held_notice(
+                "held_turn_not_sent",
+                "Fleet could not reopen the agent. Fleet did not send the message.",
+            );
+            if let Err(error) = env.post_session_notice(id, notice, Some(turn)).await {
+                tracing::warn!(session = %id, %turn, %error, "could not record unsent held turn");
+            }
+        }
     }
 }
 
@@ -196,7 +202,7 @@ impl Actor {
         let mut queue = self.held_input.take()?;
         if self.can_rollover_held() {
             let (reply, _receiver) = oneshot::channel();
-            self.close(CloseMode::Park, ClosePolicy::IdleOnly, reply, None, None)
+            self.close(CloseMode::Park, ClosePolicy::Rollover, reply, None, None)
                 .await;
             if self.close_reply.is_some() {
                 return Some(Rollover(Arc::new(Mutex::new(Some(queue)))));
@@ -256,22 +262,30 @@ impl Actor {
     }
 
     pub(super) async fn held_input_notice(&mut self, turn: TurnId, code: &str, message: &str) {
-        self.on_item(Item {
-            id: ItemId::from_uuid(turn.as_uuid()),
-            turn: Some(turn),
-            body: ItemBody::Notice(Notice {
-                severity: Severity::Warning,
-                code: code.into(),
-                message: message.into(),
-                limit: None,
-                compaction: None,
-            }),
-            native_id: None,
-            parent: None,
-            order: None,
-            created_at: None,
-            source: None,
-        })
-        .await;
+        self.on_item(notice_item(Some(turn), held_notice(code, message)))
+            .await;
+    }
+}
+
+fn held_notice(code: &str, message: &str) -> Notice {
+    Notice {
+        severity: Severity::Warning,
+        code: code.into(),
+        message: message.into(),
+        limit: None,
+        compaction: None,
+    }
+}
+
+pub(super) fn notice_item(turn: Option<TurnId>, notice: Notice) -> Item {
+    Item {
+        id: turn.map_or_else(ItemId::new, |turn| ItemId::from_uuid(turn.as_uuid())),
+        turn,
+        body: ItemBody::Notice(notice),
+        native_id: None,
+        parent: None,
+        order: None,
+        created_at: None,
+        source: None,
     }
 }

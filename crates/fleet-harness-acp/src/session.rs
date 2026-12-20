@@ -257,9 +257,16 @@ pub(crate) enum Setting {
     },
 }
 
+enum PermissionAttempt {
+    First,
+    Unverified,
+    Overflow,
+    Refuse(&'static str),
+}
+
 struct PendingApproval {
     responder: PermissionResponder,
-    overflow: bool,
+    live_tool: Option<Arc<RefusalWatch>>,
     options: Vec<(CompactString, DecisionEffect)>,
     tool: ApprovalTool,
     prompt: Option<PromptKey>,
@@ -366,7 +373,7 @@ impl PendingApprovals {
     fn retire_tool(
         &mut self,
         key: &str,
-        overflow_only: bool,
+        guarded_only: bool,
         norm: &mut Normalizer,
         out: &mut Output,
     ) {
@@ -374,7 +381,7 @@ impl PendingApprovals {
             .requests
             .iter()
             .filter_map(|(request, approval)| {
-                (approval.tool.key == key && (!overflow_only || approval.overflow))
+                (approval.tool.key == key && (!guarded_only || approval.live_tool.is_some()))
                     .then_some(*request)
             })
             .collect();
@@ -410,7 +417,7 @@ pub(crate) fn store_permission_for_test(responder: PermissionResponder) -> impl 
         request,
         PendingApproval {
             responder,
-            overflow: false,
+            live_tool: None,
             options: Vec::new(),
             tool: tool.approval,
             prompt: None,
@@ -1488,18 +1495,22 @@ impl Shared {
             }
         }
         let expected = pending.prompt;
+        let live_tool = pending.live_tool.clone();
         // The agent withdrew the request (`$/cancel_request`): nothing but
         // `cancelled` may go out for it.
         #[cfg(test)]
         let mut replies = Vec::new();
         let commit = |eligible: bool| {
+            let terminal = live_tool.as_ref().map(|watch| watch.terminal.lock());
             if !eligible
                 || pending.responder.is_cancelled()
-                || pending.overflow
-                    && norm
-                        .turn()
-                        .and_then(|turn| norm.tool_item(&pending.tool.key, turn))
-                        != Some(pending.tool.item)
+                || terminal.as_ref().is_some_and(|terminal| {
+                    **terminal
+                        || norm
+                            .turn()
+                            .and_then(|turn| norm.tool_item(&pending.tool.key, turn))
+                            != Some(pending.tool.item)
+                })
             {
                 decision = Decision::Cancelled;
             }
@@ -7971,32 +7982,37 @@ impl Actor {
         tool: Option<&acp::ToolCallId>,
         status: Option<acp::ToolCallStatus>,
         first_generation: Option<u64>,
-    ) -> bool {
+    ) -> PermissionAttempt {
         if self.norm.turn().is_none() {
-            return false;
+            return PermissionAttempt::Unverified;
         }
         let turns = &mut *self.shared.turns.lock();
         let before_cap = Self::count_permissions(turns, 1, &mut self.out);
         let agy = turns.agy_permissions;
+        let automatic = turns.automatic;
         let agy_full_access = turns.agy_full_access();
         let Some(turn) = turns.active.as_mut().filter(|turn| !turn.cancelled) else {
-            return false;
+            return PermissionAttempt::Unverified;
         };
         let Some(key) = tool
             .map(|tool| tool.0.as_ref())
             .filter(|key| key.len() <= MAX_LABEL_BYTES)
         else {
-            return false;
+            return PermissionAttempt::Unverified;
         };
         let first = if agy {
             first_generation == Some(turn.first_sequence)
         } else {
             before_cap && turn.permission_tools.insert(CompactString::from(key))
         };
+        let overflow = agy
+            && !first
+            && (automatic || turn.permission_tools.contains(key))
+            && self.refused.permission_history_overflowed_for(key);
         if let Some(status) = status
             .map(crate::translate::map_status)
             .filter(|status| status.is_terminal())
-            && (!agy_full_access || first || self.refused.permission_history_overflowed_for(key))
+            && (!agy_full_access || first || overflow)
         {
             self.norm.permission_terminal(key, status, &mut self.out);
             self.shared
@@ -8004,7 +8020,18 @@ impl Actor {
                 .lock()
                 .retire_tool(key, false, &mut self.norm, &mut self.out);
         }
-        first
+        if first {
+            PermissionAttempt::First
+        } else if !overflow {
+            PermissionAttempt::Unverified
+        } else if turn.permission_tools.contains(key) {
+            PermissionAttempt::Refuse("this tool already requested permission in this turn")
+        } else if turn.permission_tools.len() >= MAX_OVERFLOW_TOOLS_PER_TURN {
+            PermissionAttempt::Refuse("the overflow approval limit for this turn was reached")
+        } else {
+            turn.permission_tools.insert(CompactString::from(key));
+            PermissionAttempt::Overflow
+        }
     }
 
     async fn on_permission(
@@ -8033,7 +8060,9 @@ impl Actor {
             tool_call, options, ..
         } = request;
         let status = tool_call.fields.status;
-        let first = self.note_permission(Some(&tool_call.tool_call_id), status, first_generation);
+        let attempt = self.note_permission(Some(&tool_call.tool_call_id), status, first_generation);
+        let first = matches!(attempt, PermissionAttempt::First);
+        let history_overflow = matches!(attempt, PermissionAttempt::Overflow);
         let mut ids = std::collections::HashSet::with_capacity(options.len());
         if !options.iter().all(|o| ids.insert(o.option_id.0.as_ref())) {
             cancel_permission(responder);
@@ -8074,7 +8103,7 @@ impl Actor {
             })
             .collect();
         let prepared = 'prepare: {
-            let mut turns = self.shared.turns.lock();
+            let turns = self.shared.turns.lock();
             let active = turns.active.as_ref();
             let agy_full_access = turns.agy_full_access();
             if self.shared.conn.is_dead()
@@ -8140,19 +8169,16 @@ impl Actor {
                 None
             };
             let target = target.filter(|_| !routed);
-            let key = tool_call.tool_call_id.0.as_ref();
-            let history_overflow = antigravity
-                && !first
-                && (turns.automatic
-                    || active.is_some_and(|turn| turn.permission_tools.contains(key)))
-                && self.refused.permission_history_overflowed_for(key);
+            let rollover = antigravity && turns.automatic && turns.route_rollover;
+            let terminal =
+                status.is_some_and(|status| crate::translate::map_status(status).is_terminal());
             let show_overflow = history_overflow
                 && announced
                 && once.is_some()
                 && !routed
                 && !self.defer_flush
                 && self.compact_deadline.is_none()
-                && !status.is_some_and(|status| crate::translate::map_status(status).is_terminal());
+                && !terminal;
             let proof = if history_overflow {
                 Err("the agent's tool permission history is full")
             } else if !first && antigravity {
@@ -8179,19 +8205,13 @@ impl Actor {
                 )
             };
             let generation = self.shared.permission_prompt(prompt, active);
-            let cancel = match turns.active.as_mut() {
-                Some(turn) if history_overflow => {
-                    if turn.permission_tools.contains(key) {
-                        Some("this tool already requested permission in this turn")
-                    } else if !show_overflow {
-                        Some("the tool permission history is full and the request cannot be shown")
-                    } else if turn.permission_tools.len() >= MAX_OVERFLOW_TOOLS_PER_TURN {
-                        Some("the overflow approval limit for this turn was reached")
-                    } else {
-                        turn.permission_tools.insert(CompactString::from(key));
-                        None
-                    }
+            let cancel = match attempt {
+                PermissionAttempt::Refuse(why) => Some(why),
+                PermissionAttempt::Overflow if !show_overflow => {
+                    Some("the tool permission history is full and the request cannot be shown")
                 }
+                PermissionAttempt::Overflow => None,
+                _ if rollover && terminal => Some("the tool has already finished"),
                 _ if agy_full_access => automatic
                     .as_ref()
                     .and_then(|result| result.as_ref().err().copied()),
@@ -8223,7 +8243,7 @@ impl Actor {
             };
             let approval = PendingApproval {
                 responder,
-                overflow: history_overflow,
+                live_tool: (history_overflow || rollover).then(|| Arc::clone(&watch)),
                 options: option_effects,
                 tool: tool.approval,
                 prompt: generation,

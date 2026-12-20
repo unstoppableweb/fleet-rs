@@ -822,7 +822,10 @@ impl Env {
         live: &Arc<super::index::Live>,
         rollover: super::actor::Rollover,
     ) -> Option<Claim> {
-        let _close = live.acp_close.lock();
+        let close = live.acp_close.lock();
+        if !close.as_ref()?.rollover || live.park_pending() {
+            return None;
+        }
         Some(Claim {
             env: Arc::clone(self),
             id: live.id,

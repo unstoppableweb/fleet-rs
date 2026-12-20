@@ -261,6 +261,7 @@ pub(super) struct Live {
     pub(super) acp_close: Mutex<Option<AcpClose>>,
     mailbox_close: AtomicU8,
     pending_sends: Mutex<usize>,
+    pending_parks: Mutex<usize>,
     pub(super) compaction_markers: Mutex<Vec<CompactionMarker>>,
     /// Wall-clock millis of the last turn start/end or command.
     pub(super) last_active: AtomicI64,
@@ -337,6 +338,7 @@ pub(super) struct Live {
 
 pub(super) struct AcpClose {
     pub(super) mode: CloseMode,
+    pub(super) rollover: bool,
     pub(super) tree_stop_admitted: bool,
     pub(super) result: watch::Sender<Option<ServiceResult<()>>>,
 }
@@ -355,9 +357,9 @@ pub(super) struct ModeEditPending {
     pub(super) mode: fleet_core::model::PermissionMode,
 }
 
-pub(super) struct PendingSend<'a>(&'a Mutex<usize>);
+pub(super) struct PendingCall<'a>(&'a Mutex<usize>);
 
-impl Drop for PendingSend<'_> {
+impl Drop for PendingCall<'_> {
     fn drop(&mut self) {
         *self.0.lock() -= 1;
     }
@@ -373,9 +375,18 @@ impl Drop for ModeEditPending {
 }
 
 impl Live {
-    pub(super) fn pending_send(&self) -> PendingSend<'_> {
+    pub(super) fn pending_send(&self) -> PendingCall<'_> {
         *self.pending_sends.lock() += 1;
-        PendingSend(&self.pending_sends)
+        PendingCall(&self.pending_sends)
+    }
+
+    pub(super) fn pending_park(&self) -> PendingCall<'_> {
+        *self.pending_parks.lock() += 1;
+        PendingCall(&self.pending_parks)
+    }
+
+    pub(super) fn park_pending(&self) -> bool {
+        *self.pending_parks.lock() != 0
     }
 
     pub(super) fn idle_without_input(&self) -> bool {
@@ -523,6 +534,7 @@ impl Live {
             acp_close: Mutex::default(),
             mailbox_close: AtomicU8::new(MailboxClose::Other as u8),
             pending_sends: Mutex::new(0),
+            pending_parks: Mutex::new(0),
             compaction_markers: Mutex::new(Vec::new()),
             last_active: AtomicI64::new(session.last_active_at.as_millis()),
             opened: AtomicI64::new(0),

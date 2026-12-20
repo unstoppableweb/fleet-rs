@@ -1469,6 +1469,7 @@ async fn open_session_inner(
             let _ = live
                 .call(|reply| Command::Notice {
                     notice: Box::new(initial_prompt_failed(e)),
+                    turn: None,
                     reply: Some(reply),
                 })
                 .await;

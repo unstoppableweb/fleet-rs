@@ -1663,7 +1663,11 @@ daemon restart without a persisted counter or deleted-child records.
     including the original turn IDs, options, settings snapshots and pool
     charges. It runs the same checks before dispatch. If parking is blocked,
     held messages can run on the old route with automatic approvals paused.
-    If the send cannot start, Fleet posts a notice. If pending delegate reports
+    An explicit park joining the maintenance close wins over replacement.
+    After replacement is reserved, a park cannot claim the old close as its
+    own. If parking wins or the replacement fails to open, Fleet stores and
+    publishes a `held_turn_not_sent` item keyed to each original turn ID.
+    If pending delegate reports
     prevent the send, Fleet refuses the message without changing when those
     reports can run.
     If Fleet refuses the oldest held message, it refuses all messages held behind it and posts one notice for each message.
@@ -7092,14 +7096,19 @@ Never treat lack of storage as a previous denial.
 
 Route maintenance is not `AutomaticWithdrawn`: it leaves the permission mode,
 daemon-owned jobs and retained job results intact. A real withdrawal during
-maintenance still revokes authority and jobs.
+maintenance still revokes authority and jobs. If the send origin cannot launch
+a replacement, an otherwise eligible live route can still take the turn with
+manual approvals. This never bypasses a required restart.
 
 Remember up to 4,096 overflow tool IDs per turn, without eviction or
-automatic eligibility. The usual open card and byte limits still apply.
+automatic eligibility. The first request consumes its entry even if it cannot
+open a card. The usual open card and byte limits still apply.
 Cancel repeats (including after denial) and requests beyond this bound with
-`permission_request_cancelled`. A terminal tool update or permission frame
-retires the card. At answer commit, the same tool item must still be live in
-the current turn.
+`permission_request_cancelled`. For both overflow and rollover fallback cards,
+a terminal tool update or permission frame retires the card. At answer commit,
+the same tool item must still be live in the current turn. The router marks
+terminal status on matching queued or pending request watches before delivery,
+so even a deferred terminal refusal blocks an allow.
 
 A running delegate keeps its mode after its parent is downgraded.
 An oversized reject-only permission request can receive a JSON-RPC internal error instead of `cancelled`.
