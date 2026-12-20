@@ -10678,6 +10678,10 @@ change. `GetSessionDetail.plugins` and `session_plugins` events carry it plus
 `pending` (a live harness still runs an older generation). Old-shape
 `SetSessionPlugins` and `SetProjectPlugins` writes leave managed MCP choices
 unchanged; an explicitly present `mcp_servers` list replaces them.
+Management MCP's `fleet_session_create` passes `plugins` through to
+`CreateSession`: omission inherits project plugins and disabled skills, while
+an explicit list replaces the plugins and clears inherited disabled skills.
+An empty list selects no plugins, just like `fleet session new --no-plugins`.
 
 **Effective roots.** What a harness loads is derived per plugin, per selection
 (`fleet_plugins::build_effective`): read the stored root in the layout nearest

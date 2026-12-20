@@ -326,6 +326,10 @@ Create and change things:
   Use `worktree` for project membership. A session started with `cwd` has no project
   even inside a registered checkout. Its session tool `fleet_sessions` needs
   `scope: "tree"` or `scope: "children"` instead of the default `project`.
+  Omit `plugins` to inherit the project's plugins and disabled skills. Pass
+  `plugins: ["fleet-tools"]` to enable only that catalog plugin, or `plugins: []`
+  for none. Either list clears inherited skill exclusions for this session
+  without changing managed MCP server defaults.
   For `harness: "acp", agent: "antigravity"`, a standalone create accepts `effort`
   before Fleet learns the model levels. If Antigravity does not offer the level,
   the tool returns an error before any prompt.

@@ -857,7 +857,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_create",
-        description = "Start a new agent session in a worktree (or an absolute cwd) with a harness (claude, codex, acp, fake), optional model, permission mode and title. With `prompt`, check `initial_turn_status` and `initial_turn_error` before waiting. Call fleet_session_wait for the reply when the status is `started`. Do not combine `select` and `prompt`. Create the session with `select`, then call `fleet_session_send`.",
+        description = "Start a new agent session in a worktree (or an absolute cwd) with a harness (claude, codex, acp, fake), optional model, permission mode, plugins and title. With `prompt`, check `initial_turn_status` and `initial_turn_error` before waiting. Call fleet_session_wait for the reply when the status is `started`. Do not combine `select` and `prompt`. Create the session with `select`, then call `fleet_session_send`.",
         annotations(
             title = "Create session",
             read_only_hint = false,
@@ -1889,7 +1889,9 @@ impl FleetMcp {
             endpoint: None,
             title: opt_text(args.title).map(Into::into),
             no_endpoint: false,
-            plugins: None,
+            plugins: args
+                .plugins
+                .map(|names| names.into_iter().map(Into::into).collect()),
             mcp_servers: None,
             disabled_skills: Vec::new(),
             initial_prompt: opt_text(args.prompt).map(TurnInput::text),
