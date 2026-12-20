@@ -37,6 +37,7 @@
 //! in a spawned task.
 
 pub mod agents;
+mod catalog;
 mod connection;
 mod driver;
 mod env;

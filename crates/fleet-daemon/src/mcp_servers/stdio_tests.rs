@@ -1,6 +1,217 @@
 use super::*;
 use tokio::io::{DuplexStream, duplex};
 
+#[test]
+fn stops_override_cleanup_failure_which_overrides_success() {
+    let shutdown = CancellationToken::new();
+    let cancel = CancellationToken::new();
+    let failure = |deadline| {
+        let stop = check_call(&shutdown, &cancel, deadline);
+        let cleanup = Err(fleet_proc::ProcError::ShuttingDown);
+        finish_call(stop, cleanup, Ok(json!({"content":[]}))).unwrap_err()
+    };
+    let now = Instant::now();
+    let error = failure(now + DEADLINE);
+    assert_eq!(error.code, fleet_protocol::ErrorCode::Unavailable);
+    assert_eq!(error.message, MANAGED_STDIO_UNAVAILABLE);
+    assert_eq!(failure(now).code, fleet_protocol::ErrorCode::Timeout);
+    cancel.cancel();
+    assert_eq!(failure(now).message, "managed MCP call cancelled");
+    shutdown.cancel();
+    assert_eq!(failure(now).message, "daemon is shutting down");
+}
+
+#[cfg(unix)]
+mod one_shot {
+    use super::*;
+    use fleet_protocol::ErrorCode;
+    use tokio::time::{Instant, sleep};
+
+    const SERVER: &str = r"
+import fcntl, json, os, signal, sys, time
+case = sys.argv[1]
+marker = os.environ['MARKER']
+assert 'PATH' not in os.environ
+assert os.path.samestat(os.fstat(2), os.stat(os.devnull))
+print(marker, file=sys.stderr, flush=True)
+lock = open('group', 'w')
+fcntl.flock(lock, fcntl.LOCK_EX)
+if not os.fork():
+    time.sleep(30)
+    sys.exit()
+def receive(method):
+    frame = json.loads(input())
+    assert frame['jsonrpc'] == '2.0' and frame['method'] == method
+    if case == method:
+        open('ready', 'w').close()
+        time.sleep(30)
+    return frame
+init = receive('initialize')
+assert init['params']['clientInfo']['name'] and init['params']['capabilities'] == {}
+version = init['params']['protocolVersion']
+if case == 'bad-init': version = marker
+info = dict(protocolVersion=version, capabilities={'tools':{}}, serverInfo=dict(name='local', version='1'))
+if case == 'missing': del info['serverInfo']
+if case == 'tools': del info['capabilities']['tools']
+if case == 'name': del info['serverInfo']['name']
+if case == 'version': del info['serverInfo']['version']
+print(json.dumps(dict(jsonrpc='2.0', id=init['id'], result=info)), flush=True)
+assert 'id' not in receive('notifications/initialized')
+call = receive('tools/call')
+assert case == 'outgoing' or call['params'] == dict(name='read', arguments=dict(count=3))
+reply = dict(jsonrpc='2.0', id=call['id'], result=dict(content=[]))
+if case.startswith('{'): reply['result'] = json.loads(case)
+if case == 'method': print(json.dumps(dict(reply, method='ping')), flush=True)
+if case == 'flag': reply['result']['isError'] = marker
+if case == 'object': reply['result']['structuredContent'] = marker
+if case == 'content': reply['result']['content'] = marker
+def wait_for_stop(*_):
+    open('ready', 'w').close()
+    while not os.path.exists('stopped'): time.sleep(0.005)
+    sys.exit()
+if case == 'reap': signal.signal(signal.SIGTERM, wait_for_stop)
+if case == 'exit': sys.exit()
+if case == 'wrong': reply['id'] = init['id']
+if case == 'invalid': reply['jsonrpc'] = marker
+if case == 'both': reply['error'] = dict(code=-1, message=marker)
+if case == 'error': reply = dict(jsonrpc='2.0', id=call['id'], error=dict(code=-1, message=marker))
+if case == 'huge': reply['result']['text'] = marker * 80000
+print(marker if case == 'garbage' else json.dumps(reply), flush=True)
+time.sleep(30)
+";
+
+    async fn run(case: &str, stop: Option<&str>) -> ServiceResult<Value> {
+        let dir = crate::test_tempdir::tempdir().unwrap();
+        let supervisor = Supervisor::new();
+        let cancel = CancellationToken::new();
+        let shutdown = CancellationToken::new();
+        let marker = "private-marker";
+        let mut arguments = serde_json::Map::new();
+        arguments.insert("count".into(), json!(3));
+        if case == "outgoing" {
+            let text = "a".repeat(MAX_MANAGED_MCP_LINE);
+            arguments.insert("text".into(), Value::String(text));
+        }
+        let call = StdioCall {
+            transport: McpTransport::Stdio {
+                command: "/usr/bin/python3".into(),
+                args: vec!["-c".into(), SERVER.into(), case.into()],
+                env: vec![("MARKER".into(), marker.into())],
+            },
+            tool: "read".into(),
+            arguments,
+            deadline: Instant::now() + DEADLINE,
+            cancel: cancel.clone(),
+            shutdown: shutdown.clone(),
+        };
+        let excluded = ["PATH".into(), "MARKER".into()];
+        let mut result = std::pin::pin!(call_stdio(&supervisor, dir.path(), &excluded, call));
+        if let Some(stop) = stop {
+            tokio::select! {
+                biased;
+                () = async {
+                    while !dir.path().join("ready").exists() {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                } => {},
+                _ = &mut result => panic!("{case} ended before {stop}"),
+            }
+            if stop.contains("deadline") {
+                tokio::time::pause();
+                tokio::time::advance(DEADLINE).await;
+                tokio::time::resume();
+            }
+            if stop.contains("cancel") {
+                cancel.cancel();
+            }
+            if stop.contains("shutdown") {
+                shutdown.cancel();
+            }
+            if case == "reap" {
+                std::fs::write(dir.path().join("stopped"), []).unwrap();
+            }
+        }
+        let result = timeout(Duration::from_secs(10), result).await.unwrap();
+        assert_eq!(supervisor.spawned_total(), 1, "{case}");
+        assert_eq!(supervisor.live_count(), 0, "{case}");
+        let lock = std::fs::File::open(dir.path().join("group")).unwrap();
+        timeout(Duration::from_secs(3), async {
+            while lock.try_lock().is_err() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if let Err(error) = &result {
+            assert!(!format!("{error} {error:?}").contains(marker));
+        }
+        result
+    }
+
+    #[tokio::test]
+    async fn handshake_calls_once_and_reaps_the_group() {
+        let result = json!({"isError":false, "structuredContent":{"count":3}, "content":[
+            {"type":"text","text":"done"},
+            {"type":"image","data":"YQ==","mimeType":"image/png"},
+            {"type":"audio","data":"YQ==","mimeType":"audio/wav"},
+            {"type":"resource_link","uri":"test:data","name":"data"},
+            {"type":"resource","resource":{"uri":"test:data","text":"done"}},
+            {"type":"resource","resource":{"uri":"test:data","blob":"YQ=="}}
+        ]});
+        assert_eq!(run(&result.to_string(), None).await.unwrap(), result);
+    }
+
+    #[tokio::test]
+    async fn rejects_bad_replies_and_large_frames_without_disclosing_values() {
+        for case in [
+            "missing", "tools", "name", "version", "method", "flag", "object", "content",
+            "bad-init", "wrong", "invalid", "garbage", "both", "error", "exit", "huge", "outgoing",
+        ] {
+            let error = run(case, None).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unavailable, "{case}");
+        }
+        for block in [
+            json!({"type":"text"}),
+            json!({"type":"image","data":"YQ=="}),
+            json!({"type":"image","mimeType":"image/png"}),
+            json!({"type":"audio","data":"YQ=="}),
+            json!({"type":"audio","mimeType":"audio/wav"}),
+            json!({"type":"resource_link","uri":"test:data"}),
+            json!({"type":"resource_link","name":"data"}),
+            json!({"type":"resource","resource":{"text":"done"}}),
+            json!({"type":"resource","resource":{"blob":"YQ=="}}),
+            json!({"type":"resource","resource":{"uri":"test:data"}}),
+            json!({"type":"unknown"}),
+        ] {
+            let case = json!({"content":[block]}).to_string();
+            let error = run(&case, None).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unavailable, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_priority_during_requests_and_cleanup() {
+        let shutdown = "daemon is shutting down";
+        let cancel = "managed MCP call cancelled";
+        let error = run("reap", Some("shutdown")).await.unwrap_err();
+        assert_eq!(error.message, shutdown);
+        for case in ["initialize", "tools/call"] {
+            let error = run(case, Some("deadline")).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Timeout);
+            for (stop, expected) in [
+                ("shutdown", shutdown),
+                ("cancel", cancel),
+                ("cancel+deadline", cancel),
+                ("shutdown+cancel+deadline", shutdown),
+            ] {
+                let error = run(case, Some(stop)).await.unwrap_err();
+                assert_eq!(error.code, ErrorCode::Unavailable);
+                assert_eq!(error.message, expected);
+            }
+        }
+    }
+}
+
 async fn read(peer: &mut Framed<DuplexStream, LinesCodec>) -> Value {
     serde_json::from_str(&peer.next().await.unwrap().unwrap()).unwrap()
 }
@@ -13,7 +224,7 @@ async fn managed_stdio_deadline_and_cancellation_keep_the_pipe_open() {
         let (sender, requests) = mpsc::channel(LIMIT + 1);
         tokio::spawn(async move {
             let mut relay = Framed::new(relay, LinesCodec::new());
-            run_stdio(&mut relay, requests, |_| {}).await;
+            run_stdio(&mut relay, requests, |_| {}, false).await;
         });
         let issue = |message| {
             let (reply, result) = oneshot::channel();

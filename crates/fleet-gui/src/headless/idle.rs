@@ -586,9 +586,10 @@ pub fn run_idle_check(sessions: usize, seconds: u64) -> Result<Vec<IdleScene>> {
         fleet_core::model::HarnessKind::Claude,
         "opus",
     ));
-    app.mailbox.push(Update::Harnesses(Box::new(
-        crate::bridge::demo_harnesses().with_handoff(true),
-    )));
+    app.mailbox.push(Update::Harnesses(
+        crate::bridge::next_harness_read(),
+        Box::new(crate::bridge::demo_harnesses().with_handoff(true)),
+    ));
     app.state.update(&mut app.cx, |state, cx| {
         state.model.upsert_session(session.clone());
         cx.notify();
@@ -764,6 +765,20 @@ pub fn run_idle_check(sessions: usize, seconds: u64) -> Result<Vec<IdleScene>> {
 
     app.show_idle_agents()?;
     scenes.push(app.count("idle-agents", seconds, false));
+
+    // A query and a filter on: still nothing to draw while nothing changes.
+    app.state.update(&mut app.cx, |state, cx| {
+        state.model.update_nav_filter(|f| {
+            "fix".clone_into(&mut f.query);
+            f.states = vec![
+                crate::model::StateKind::Running,
+                crate::model::StateKind::Idle,
+            ];
+        });
+        cx.notify();
+    });
+    app.run(TICK);
+    scenes.push(app.count("nav-filter", seconds, false));
     Ok(scenes)
 }
 

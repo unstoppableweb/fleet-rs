@@ -37,11 +37,14 @@ pub(super) struct Data {
     trees: Vec<WorktreeEntry>,
     sessions: Vec<Session>,
     transcripts: HashMap<SessionId, Vec<Item>>,
+    page_calls: Vec<&'static str>,
     missing_transcript: bool,
     oversized_transcript: bool,
+    hide_on_oversize: Option<SessionId>,
     stall_transcript: bool,
     hide_on_stall: bool,
     fail_session: Option<tokio::sync::oneshot::Receiver<()>>,
+    fail_session_after_transcript: bool,
     drop_tree_on_session: bool,
     detail_states: Vec<Session>,
     during_load: Vec<EventBody>,
@@ -358,8 +361,17 @@ async fn serve_daemon(
                     RequestBody::ListWorktrees { project, page, .. } => { assert!(subscribed && project.is_none()); assert_eq!(page.limit, 500); ResponseBody::Worktrees(page_of(&data.lock().unwrap().trees, &page)) },
                     RequestBody::ListSessions { filter, page } => { assert!(subscribed && filter.top_level && !filter.include_hidden); assert_eq!(page.limit, 500); ResponseBody::Sessions(page_of(&data.lock().unwrap().sessions, &page)) },
                     RequestBody::GetSession { id } => {
-                        let mut data = data.lock().unwrap();
-                        let row = data.sessions.iter().find(|row| row.id == id).unwrap().clone();
+                        let row = {
+                            let mut data = data.lock().expect("daemon data");
+                            data.page_calls.push("GetSession");
+                            data.sessions.iter().find(|row| row.id == id).cloned()
+                        };
+                        let Some(row) = row else {
+                            let error = fleet_protocol::ProtoError::not_found("session");
+                            if io.send(ServerMessage::Response(Response::err(request.id, error))).await.is_err() { break; }
+                            continue;
+                        };
+                        let mut data = data.lock().expect("daemon data");
                         if std::mem::take(&mut data.drop_tree_on_session) {
                             data.trees.retain(|entry| Some(entry.worktree.id) != row.worktree_id);
                         }
@@ -375,6 +387,7 @@ async fn serve_daemon(
                         ResponseBody::WorktreeBase(base)
                     },
                     RequestBody::GetTranscript { session, page, before: Some(cursor) } => {
+                        data.lock().expect("daemon data").page_calls.push("GetTranscript");
                         if std::mem::take(&mut data.lock().unwrap().stall_transcript) {
                             if std::mem::take(&mut data.lock().unwrap().hide_on_stall) {
                                 let mut data = data.lock().unwrap();
@@ -390,7 +403,10 @@ async fn serve_daemon(
                             if io.send(ServerMessage::Response(Response::err(request.id, error))).await.is_err() { break; }
                             continue;
                         }
-                        let data = data.lock().unwrap();
+                        let mut data = data.lock().unwrap();
+                        if std::mem::take(&mut data.fail_session_after_transcript) {
+                            data.fail_session = Some(tokio::sync::oneshot::channel().1);
+                        }
                         let items = data.transcripts.get(&session).map_or(&[][..], Vec::as_slice);
                         let upper = if cursor.is_empty() { u64::MAX } else { cursor.parse().unwrap() };
                         let end = items.partition_point(|item| item.order.unwrap() < upper);
@@ -432,6 +448,11 @@ async fn serve_daemon(
                 if matches!(&response.result, Ok(ResponseBody::Transcript(_)))
                     && (data.lock().unwrap().oversized_transcript
                         || serde_json::to_vec(&response).is_ok_and(|bytes| bytes.len() > fleet_protocol::MAX_FRAME_LEN)) {
+                    let mut data = data.lock().expect("daemon data");
+                    if let Some(id) = data.hide_on_oversize.take() {
+                        data.sessions.iter_mut().find(|row| row.id == id).expect("session").hidden = true;
+                        data.oversized_transcript = false;
+                    }
                     let error = fleet_protocol::ProtoError::internal("response could not be encoded (too large)");
                     response = Response::err(request.id, error);
                 }
@@ -873,6 +894,50 @@ async fn a_read_woken_by_a_stale_push_sees_the_change() {
     finish(host, controller).await;
 }
 
+#[tokio::test]
+async fn delegated_hosted_wait_reads_turn_start_and_end_on_stale_pushes() {
+    let (env, host, root) = setup_kind(DeviceKind::Hosted).await;
+    let (data, mut row) = one_chat();
+    let args = json!({
+        "workspaceLocalId": row.project_id,
+        "worktreeLocalId": data.trees[0].worktree.id.as_uuid(),
+        "includeChatSummaries": true,
+    });
+    let daemon = Daemon::start(&env, data);
+    pair(&env, &root).await;
+    let child = Controller::new(&env.stub, DeviceKind::Hosted)
+        .await
+        .unwrap();
+    let incoming = delegated_incoming(&env, &root, &child, now_ms() + 60_000).await;
+    let (rpc, mut events) = capture(incoming);
+    let answer = ask(&rpc, "session.hello", web_hello(child.kind()))
+        .await
+        .unwrap();
+    check_answer(&answer);
+    let baseline = snapshot(&rpc, args.clone()).await;
+    assert_eq!(baseline["chatSummaries"][0]["turnActive"], false);
+    stale(&mut events).await;
+
+    let (turn, item) = (TurnId::new(), ItemId::new());
+    daemon.data.lock().unwrap().items.insert(turn, item);
+    row.state = SessionState::Running { turn };
+    daemon.upsert(&row).await;
+    stale(&mut events).await;
+    let running = snapshot(&rpc, args.clone()).await;
+    assert_eq!(running["chatSummaries"][0]["turnActive"], true);
+
+    row.state = SessionState::Idle;
+    row.last_turn = Some(LastTurn::new(turn, ENDED, &TurnOutcome::Completed));
+    daemon.upsert(&row).await;
+    stale(&mut events).await;
+    let idle = snapshot(&rpc, args).await;
+    let summary = &idle["chatSummaries"][0];
+    assert_eq!(summary["turnActive"], false);
+    assert_eq!(summary["lastTurnEnd"]["userMessageId"], item.to_string());
+    assert_eq!(summary["lastTurnEnd"]["outcome"], "completed");
+    finish(host, root).await;
+}
+
 /// Polls the summary of a one-chat worktree until `done` holds, and checks
 /// that no summary on the way serves `closed`.
 async fn poll(
@@ -1218,20 +1283,64 @@ async fn hosted_transcript_scope_and_wire() {
     }
     assert_eq!(daemon.calls.load(Ordering::SeqCst), calls);
     assert_eq!(daemon.connects.load(Ordering::SeqCst), 1);
-    daemon.data.lock().unwrap().sessions[0].hidden = true;
+    {
+        let mut data = daemon.data.lock().expect("daemon data");
+        data.sessions[0].hidden = true;
+        data.page_calls.clear();
+    }
     let page = ask(&rpc, "ipc.invoke", page_request(1)).await.unwrap();
     let empty = empty.unwrap();
     assert_eq!(fleet_relay::codec::write(&page).unwrap(), empty);
+    let session = {
+        let mut data = daemon.data.lock().expect("daemon data");
+        assert_eq!(data.page_calls, ["GetSession"]);
+        data.page_calls.clear();
+        data.sessions.remove(0)
+    };
+    let page = ask(&rpc, "ipc.invoke", page_request(1)).await.unwrap();
+    assert_eq!(fleet_relay::codec::write(&page).unwrap(), empty);
+    {
+        let mut data = daemon.data.lock().expect("daemon data");
+        assert_eq!(data.page_calls, ["GetSession"]);
+        data.sessions.insert(0, session);
+    }
     daemon.data.lock().unwrap().oversized_transcript = true;
     let page = ask(&rpc, "ipc.invoke", page_request(1)).await.unwrap();
     assert_eq!(fleet_relay::codec::write(&page).unwrap(), empty);
-    daemon.data.lock().unwrap().sessions[0].hidden = false;
+    {
+        let mut data = daemon.data.lock().expect("daemon data");
+        data.sessions[0].hidden = false;
+        data.hide_on_oversize = Some(data.sessions[0].id);
+        data.page_calls.clear();
+    }
+    let page = ask(&rpc, "ipc.invoke", page_request(1)).await.unwrap();
+    assert_eq!(fleet_relay::codec::write(&page).unwrap(), empty);
+    {
+        let mut data = daemon.data.lock().expect("daemon data");
+        assert_eq!(
+            data.page_calls,
+            ["GetSession", "GetTranscript", "GetSession"]
+        );
+        data.sessions[0].hidden = false;
+        data.oversized_transcript = true;
+    }
     let result = ask(&rpc, "ipc.invoke", page_request(1)).await;
     error_code(result, "remote_snapshot_unavailable");
     daemon.data.lock().unwrap().oversized_transcript = false;
     daemon.data.lock().unwrap().missing_transcript = true;
     let page = ask(&rpc, "ipc.invoke", page_request(1)).await.unwrap();
     assert_eq!(fleet_relay::codec::write(&page).unwrap(), empty);
+    {
+        let mut data = daemon.data.lock().expect("daemon data");
+        data.page_calls.clear();
+        data.fail_session_after_transcript = true;
+    }
+    let result = ask(&rpc, "ipc.invoke", page_request(1)).await;
+    assert_eq!(
+        daemon.data.lock().unwrap().page_calls,
+        ["GetSession", "GetTranscript", "GetSession"]
+    );
+    error_code(result, "remote_snapshot_unavailable");
     daemon.data.lock().unwrap().fail_session = Some(tokio::sync::oneshot::channel().1);
     let result = ask(&rpc, "ipc.invoke", page_request(2)).await;
     error_code(result, "remote_snapshot_unavailable");
@@ -1370,6 +1479,9 @@ async fn hosted_transcript_bounds_and_exclusive_order() {
                     let shown = row["blocks"][0]["text"].as_str().unwrap();
                     let prefix = shown.strip_suffix("[text cut at 16384 bytes]").unwrap();
                     assert!(text.starts_with(prefix) && (16_382..=16_384).contains(&shown.len()));
+                    assert_eq!(row["textTruncated"], true);
+                } else if chat == 1 {
+                    assert!(row.get("textTruncated").is_none());
                 }
                 remaining -= 1;
             }

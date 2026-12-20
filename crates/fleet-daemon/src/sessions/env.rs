@@ -143,6 +143,8 @@ pub(super) struct Env {
     /// Pauses `Env::wait_for_attempt` right before its barrier.
     #[cfg(test)]
     pub(crate) barrier_gate: crate::test_gate::Gate,
+    #[cfg(test)]
+    pub(crate) before_settings_edit: crate::test_gate::Gate,
     /// Pauses `Env::respond_live` after the actor answered, before it reads
     /// the row.
     #[cfg(test)]
@@ -636,6 +638,8 @@ impl Env {
             refused_handoff_sends: Mutex::default(),
             #[cfg(test)]
             barrier_gate: crate::test_gate::Gate::default(),
+            #[cfg(test)]
+            before_settings_edit: crate::test_gate::Gate::default(),
             #[cfg(test)]
             answered_gate: crate::test_gate::Gate::default(),
             #[cfg(test)]

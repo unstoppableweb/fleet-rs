@@ -103,8 +103,17 @@ const USAGE_RESUME_BACKOFF_MS: i64 = 5 * 60_000;
 const USAGE_RESUME_MAX_BACKOFF_MS: i64 = 60 * 60_000;
 pub(crate) const RETRY_TRIES: u32 = 5;
 pub(crate) const RETRY_EXHAUSTED_CODE: &str = "retry_exhausted";
-const RETRY_EXHAUSTED_TEXT: &str =
+pub(crate) const RETRY_EXHAUSTED_TEXT: &str =
     "The provider kept refusing the turn; there are no more automatic tries.";
+pub(crate) const CAPACITY_RETRY_CODE: &str = "capacity_retry";
+
+pub(crate) fn retain_retry_notice(notice: &Notice) -> bool {
+    matches!(
+        notice.code.as_str(),
+        RETRY_EXHAUSTED_CODE | CAPACITY_RETRY_CODE
+    )
+}
+
 /// Probe turns that do not end within this window hand the endpoint to the
 /// next held retry.
 const USAGE_PROBE_TIMEOUT_MS: i64 = 30 * 60_000;

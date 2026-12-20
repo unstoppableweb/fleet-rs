@@ -60,6 +60,10 @@ name = "headless_pins"
 required-features = ["headless"]
 
 [[example]]
+name = "headless_nav_filter"
+required-features = ["headless"]
+
+[[example]]
 name = "headless_controls"
 required-features = ["headless"]
 

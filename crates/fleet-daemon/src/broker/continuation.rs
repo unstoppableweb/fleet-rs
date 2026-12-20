@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::state::ExpiryPhase;
+use super::state::{Continuation, ExpiryPhase};
 use super::{Inner, ResumeAttempt};
 use crate::error::{ServiceError, ServiceResult};
 
@@ -227,7 +227,7 @@ impl Inner {
     pub(super) async fn claim_continuation(
         &self,
         attempt: ResumeAttempt,
-        retry: Option<&super::state::RetryWait>,
+        source: Option<Continuation<'_>>,
     ) -> ServiceResult<Option<WakeClaim>> {
         let child = attempt.key.child;
         let (proof, end, scope) = {
@@ -235,18 +235,12 @@ impl Inner {
             let run = state
                 .runs
                 .get(&child)
-                .filter(|run| attempt.can_send(run))
+                .filter(|run| attempt.can_send(run) && run.admits(source))
                 .ok_or_else(stale)?;
             let grant = run.reservation.as_ref().ok_or_else(stale)?;
             let scope = (run.turn_life, run.rec.root, run.background_epoch);
             (grant.proof(), run.owned_wait, scope)
         };
-        if retry.is_some_and(|retry| {
-            retry.cancel.is_cancelled()
-                || !end.is_some_and(|end| end.evidence == EndEvidence::Waiting(retry.id))
-        }) {
-            return Err(stale());
-        }
         let Some(end) = end else {
             return Ok(None);
         };

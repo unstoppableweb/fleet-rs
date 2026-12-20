@@ -84,6 +84,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use compact_str::CompactString;
+use fleet_core::capabilities::SelectOptionInfo;
 use fleet_core::endpoint::{
     EndpointApi, EndpointAuth, EndpointCompat, EndpointProfile, EndpointVia, SecretRef,
 };
@@ -94,10 +95,12 @@ use fleet_gateway::{
     Credential, CredentialSource, Gateway, GatewayConfig, HeaderName, HeaderValue, RequestTiming,
     RouteHandle, RouteSpec,
 };
+use fleet_harness::HarnessDriver;
 use fleet_harness::endpoint::{
     GatewayEnvNames, RESERVED_CODEX_ENV_NAMES, ResolvedAuth, ResolvedEndpoint, Secret,
     opaque_session_id,
 };
+use fleet_harness::spi::SelectTemplateSource;
 use fleet_protocol::routing::{
     EndpointInfo, EndpointSource, EndpointTest, RouteAccount, RouteAttribution, SessionRoute,
     TestFailure,
@@ -326,11 +329,22 @@ pub struct Prepared {
     base: ResolvedEndpoint,
 }
 
+fn profile_route_digest(profile: &EndpointProfile) -> u64 {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+    let mut hasher = DefaultHasher::new();
+    (profile.api, profile.via, &profile.base_url).hash(&mut hasher);
+    hasher.finish()
+}
+
 impl Prepared {
     /// The profile id (recorded on the session).
     #[must_use]
     pub fn id(&self) -> EndpointId {
         self.profile.id
+    }
+
+    pub(crate) fn route_digest(&self) -> u64 {
+        profile_route_digest(&self.profile)
     }
 
     pub(crate) fn gateway_credential_env(&self) -> Option<&str> {
@@ -784,6 +798,7 @@ pub struct EndpointService {
     gateway_env_names: GatewayEnvNames,
     defaults: EndpointDefaults,
     antigravity_default: Option<EndpointId>,
+    acp_proxy_defaults: BTreeSet<EndpointId>,
     gateway: OnceCell<Arc<Gateway>>,
     /// Settings the gateway is bound with (first routed session).
     gateway_config: GatewayConfig,
@@ -1106,6 +1121,7 @@ impl EndpointService {
             gateway_env_names: Arc::new(RwLock::new(startup_env_names)),
             defaults,
             antigravity_default,
+            acp_proxy_defaults: BTreeSet::new(),
             gateway: OnceCell::new(),
             gateway_config,
             table: Arc::new(RouteTable::new(
@@ -1127,6 +1143,17 @@ impl EndpointService {
         if let Some(name) = name {
             self.gateway_env_names.write().insert(name.to_owned());
         }
+    }
+
+    pub(crate) fn with_acp_defaults(mut self, driver: Option<&dyn HarnessDriver>) -> Self {
+        if let Some(driver) = driver {
+            for agent in driver.agents() {
+                if let Some((_, Some(name))) = driver.required_account_proxy(Some(&agent.id)) {
+                    self.acp_proxy_defaults.insert(config_profile_id(name));
+                }
+            }
+        }
+        self
     }
 
     /// Uses the daemon's clock for gateway rate-limit reset parsing.
@@ -1517,6 +1544,25 @@ impl EndpointService {
         Ok(info)
     }
 
+    pub(crate) async fn retry_route(
+        &self,
+        id: Option<EndpointId>,
+        model: Option<&CompactString>,
+    ) -> Option<(Option<u64>, Option<CompactString>)> {
+        if model.is_some_and(|name| name.trim().is_empty()) {
+            return None;
+        }
+        let Some(id) = id else {
+            return Some((None, model.cloned()));
+        };
+        let profile = self.get_for_use(id).await.ok()?;
+        let resolved = model.map(|name| profile.model_map.get(name).unwrap_or(name));
+        if resolved.is_some_and(|name| name.trim().is_empty()) {
+            return None;
+        }
+        Some((Some(profile_route_digest(&profile)), resolved.cloned()))
+    }
+
     pub(crate) async fn inherited_endpoint(
         &self,
         id: EndpointId,
@@ -1716,6 +1762,61 @@ impl EndpointService {
             .await?;
         self.endpoint_catalog_changed();
         Ok(())
+    }
+
+    pub(crate) fn select_options(
+        &self,
+        driver: &dyn HarnessDriver,
+        agent: Option<&str>,
+        endpoint: Option<EndpointId>,
+    ) -> Vec<SelectOptionInfo> {
+        if driver.confirms_settings(agent) {
+            return Vec::new();
+        }
+        if let Some(observed) = driver.observed_select_options(agent, endpoint) {
+            return observed;
+        }
+        let templates = agent
+            .map(|id| driver.select_templates(id))
+            .unwrap_or_default();
+        if templates.is_empty() {
+            return driver.select_options_for_route(agent, endpoint);
+        }
+        let required = driver.required_account_proxy(agent).map(|(api, _)| api);
+        let models = endpoint.and_then(|id| self.proxy_select_values(id, required));
+        if required.is_some() && models.is_none() {
+            return Vec::new();
+        }
+        templates
+            .into_iter()
+            .filter_map(|template| {
+                let values = match template.source {
+                    SelectTemplateSource::Static(values) => values,
+                    SelectTemplateSource::RouteModels => models.as_ref()?.clone(),
+                };
+                let default_value = template
+                    .current_value
+                    .filter(|id| values.iter().any(|value| &value.id == id));
+                (!values.is_empty()).then_some(SelectOptionInfo {
+                    id: template.id,
+                    name: template.name,
+                    values,
+                    default_value,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) async fn default_for_create(
+        &self,
+        harness: &HarnessRef,
+        required: Option<(EndpointApi, Option<&str>)>,
+    ) -> ServiceResult<Option<EndpointId>> {
+        match required {
+            Some((_, Some(name))) => Ok(self.find_by_name(name).await?.map(|info| info.profile.id)),
+            Some((_, None)) => Ok(None),
+            None => self.default_for(harness).await,
+        }
     }
 
     /// The default profile for `harness`, if the config names one.

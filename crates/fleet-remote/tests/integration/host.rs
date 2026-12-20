@@ -13,10 +13,10 @@ use std::{
 };
 
 use fleet_core::{
-    Timestamp,
+    Timestamp, WorktreeId,
     remote::{
-        AdmitRefusal, LeaseEnd, MintFailure, PairingOutcome, PairingRequest, PinRecord, RemoteKind,
-        RemoteState,
+        AdmitRefusal, LeaseEnd, MessagingChannel, MintFailure, PairingOutcome, PairingRequest,
+        PinRecord, RemoteKind, RemoteMessaging, RemoteState,
     },
 };
 use fleet_relay::{
@@ -56,6 +56,7 @@ struct Env {
     admitted: Mutex<Vec<Admitted>>,
     daemon_connector: Mutex<Option<fleet_client::Connector>>,
     daemon_calls: AtomicUsize,
+    messaging_checks: Mutex<Vec<(MessagingChannel, bool)>>,
 }
 
 struct Admitted {
@@ -134,6 +135,21 @@ impl HostEnv for Env {
             relay_url: token.relay_url,
             expires_at: Timestamp::now(),
         }))
+    }
+    fn messaging_active(&self, channel: MessagingChannel) -> bool {
+        let mut settings = RemoteMessaging::default();
+        let slack = settings
+            .channels
+            .entry(MessagingChannel::Slack.as_str().to_owned())
+            .or_default();
+        slack.enabled = true;
+        slack.worktree = Some(WorktreeId::new());
+        let active = settings.active(channel);
+        self.messaging_checks
+            .lock()
+            .expect("messaging checks lock")
+            .push((channel, active));
+        active
     }
     fn pinned(&self, device_id: &str) -> Option<PinRecord> {
         self.pin_reads.fetch_add(1, Ordering::SeqCst);
@@ -312,6 +328,7 @@ async fn setup_kind(kind: DeviceKind) -> (Arc<Env>, HostHandle, Controller) {
         admitted: Mutex::default(),
         daemon_connector: Mutex::default(),
         daemon_calls: AtomicUsize::new(0),
+        messaging_checks: Mutex::default(),
     });
     let host = Host::start(Arc::clone(&env));
     wait(|| {
@@ -926,14 +943,14 @@ fn now_ms() -> u64 {
     .unwrap()
 }
 
-async fn delegated_control(
+async fn delegated_incoming(
     env: &Env,
     root: &Controller,
     child: &Controller,
     expiry: u64,
-) -> (RpcHandle, mpsc::Receiver<Value>) {
+) -> IncomingSession {
     let claim = root.delegate(*child.public_key(), expiry);
-    let incoming = child
+    child
         .connect_raw_with_delegation(
             env.identity.device_id(),
             Purpose::Control,
@@ -941,7 +958,16 @@ async fn delegated_control(
             serde_json::to_value(claim).unwrap(),
         )
         .await
-        .expect("delegated handshake");
+        .expect("delegated handshake")
+}
+
+async fn delegated_control(
+    env: &Env,
+    root: &Controller,
+    child: &Controller,
+    expiry: u64,
+) -> (RpcHandle, mpsc::Receiver<Value>) {
+    let incoming = delegated_incoming(env, root, child, expiry).await;
     let (rpc, events) = rpc_session(incoming);
     let answer = ask(&rpc, "session.hello", web_hello(child.kind()))
         .await
@@ -1025,7 +1051,7 @@ async fn malformed_delegations_never_fall_back_to_a_pinned_controller() {
 }
 
 #[tokio::test]
-async fn v2_shaped_delegation_is_refused_as_malformed() {
+async fn a_v1_signature_cannot_authorize_a_first_party_client() {
     let (env, host, root) = setup_kind(DeviceKind::Hosted).await;
     pair(&env, &root).await;
     let child = Controller::new(&env.stub, DeviceKind::Hosted)
@@ -1034,21 +1060,116 @@ async fn v2_shaped_delegation_is_refused_as_malformed() {
     let mut claim =
         serde_json::to_value(root.delegate(*child.public_key(), now_ms() + 60_000)).unwrap();
     claim["firstPartyClient"] = serde_json::json!("slack");
-    assert!(
-        matches!(
-            serde_json::from_value(claim.clone()),
-            Ok(fleet_relay::delegation::DelegationClaim::Invalid)
-        ),
-        "v2-shaped delegation must be malformed"
-    );
     let result = child
         .connect_raw_with_delegation(env.identity.device_id(), Purpose::Control, None, claim)
         .await;
-    let error = result.expect_err("v2-shaped delegation must be refused");
+    let error = result.expect_err("signature does not bind the client");
     assert_eq!(
         error.abort_message(),
         Some("This computer has not allowed that device.")
     );
+    finish(host, root).await;
+}
+
+#[tokio::test]
+async fn first_party_sessions_only_answer_messaging_commands() {
+    use serde_json::json;
+    let (env, host, root) = setup_kind(DeviceKind::Hosted).await;
+    pair(&env, &root).await;
+    let child = Controller::new(&env.stub, DeviceKind::Hosted)
+        .await
+        .unwrap();
+    for (name, subject) in [
+        ("slack", Some("Slack mentions")),
+        ("telegram", Some("Telegram messages")),
+        ("discord", Some("Discord messages")),
+        ("webhook", Some("webhook messages")),
+        ("webhook-workflow", None),
+        ("linear", None),
+        ("bot-triggers", None),
+    ] {
+        let client = serde_json::from_value(json!(name)).unwrap();
+        let claim = root.delegate_for(*child.public_key(), now_ms() + 60_000, Some(client));
+        let wire = serde_json::to_value(claim).unwrap();
+        assert_eq!(wire["firstPartyClient"], name);
+        let incoming = child
+            .connect_raw_with_delegation(env.identity.device_id(), Purpose::Control, None, wire)
+            .await
+            .unwrap();
+        let (rpc, _) = rpc_session(incoming);
+        check_answer(
+            &ask(&rpc, "session.hello", web_hello(child.kind()))
+                .await
+                .unwrap(),
+        );
+        let command_id = "é".repeat(256);
+        let mut command = json!({"channel":"chat:command", "args":[{
+            "schemaVersion":1, "commandId":command_id, "projectId":"app-advisor",
+            "worktreeId":format!("{name}-conversations"),
+            "command":{"type":"chat.send_message", "chatId":"c", "userMessageId":"m", "text":"hi"}
+        }]});
+        let result = ask(&rpc, "ipc.invoke", command.clone().into()).await;
+        if let Some(subject) = subject {
+            assert_eq!(
+                result.unwrap().to_json(),
+                json!({
+                    "commandId": command_id, "revision": 0, "outcome": "rejected",
+                    "reason": format!("This computer isn't listening for {subject} yet.")
+                })
+            );
+        } else {
+            error_code(result, rpc::codes::CHANNEL_UNAVAILABLE);
+        }
+        let other = if name == "slack" { "telegram" } else { "slack" };
+        for (field, value) in [
+            ("commandId", json!("x".repeat(257))),
+            ("commandId", json!("")),
+            ("schemaVersion", json!(2)),
+            ("projectId", json!("other")),
+            ("worktreeId", json!(format!("{other}-conversations"))),
+            ("command", json!({"type":"chat.create"})),
+        ] {
+            let mut invalid = command.clone();
+            invalid["args"][0][field] = value;
+            let result = ask(&rpc, "ipc.invoke", invalid.into()).await;
+            error_code(result, rpc::codes::CHANNEL_UNAVAILABLE);
+        }
+        let request = command["args"][0].as_object_mut().unwrap();
+        request.remove("worktreeId");
+        for params in [
+            command.into(),
+            channel("remote-control:install-id"),
+            channel("desktop:session-snapshot"),
+            channel("desktop:session-snapshot-invalidate"),
+            channel("app-advisor:messaging-turn-status"),
+            channel("app-advisor:slack-turn-status"),
+            channel("app-advisor:slack-relevance"),
+            channel("chat:command"),
+            json!({"channel":"chat:command", "args":[{"commandId":1}]}).into(),
+            json!({"channel":"chat:command", "args":[{"commandId":"id"}, {}]}).into(),
+            #[cfg(unix)]
+            tier0::page_request(1),
+        ] {
+            error_code(
+                ask(&rpc, "ipc.invoke", params).await,
+                rpc::codes::CHANNEL_UNAVAILABLE,
+            );
+        }
+        error_code(
+            ask(&rpc, "pair.revoke", json!({}).into()).await,
+            rpc::codes::CHANNEL_UNAVAILABLE,
+        );
+        rpc.close(CloseReason::Closed);
+    }
+    assert_eq!(
+        *env.messaging_checks.lock().expect("messaging checks lock"),
+        [
+            (MessagingChannel::Slack, true),
+            (MessagingChannel::Telegram, false),
+            (MessagingChannel::Discord, false),
+        ]
+    );
+    assert_eq!(env.daemon_calls.load(Ordering::SeqCst), 0);
     finish(host, root).await;
 }
 

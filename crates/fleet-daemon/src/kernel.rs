@@ -6,7 +6,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::future::poll_fn;
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use fleet_core::capabilities::SelectOptionInfo;
@@ -38,6 +40,7 @@ use crate::broker::Broker;
 use crate::bus::{BusConfig, EventBus};
 use crate::catalog_events::CatalogEvents;
 use crate::config::{DaemonConfig, Paths};
+use crate::credentials::{ToolBusy, ToolRetry};
 use crate::ctx::{Caller, RequestCtx};
 use crate::endpoints::{EndpointService, RoutingConfig};
 use crate::error::{ServiceError, ServiceResult};
@@ -507,6 +510,7 @@ pub(crate) struct McpListGuard {
     peer: Option<crate::server::ListPeer>,
     deadline: tokio::time::Instant,
     cancel: CancellationToken,
+    server_stop: CancellationToken,
     shutdown: CancellationToken,
     epochs: Option<(u64, u64)>,
 }
@@ -520,48 +524,87 @@ impl McpListGuard {
     }
 
     fn check_time(&self) -> ServiceResult<()> {
-        if tokio::time::Instant::now() >= self.deadline {
+        self.check_time_with(tokio::time::Instant::now)
+    }
+
+    fn check_time_with(&self, now: impl FnOnce() -> tokio::time::Instant) -> ServiceResult<()> {
+        let expired = now() >= self.deadline;
+        let cancelled = self.cancel.is_cancelled();
+        if self.server_stop.is_cancelled() || self.shutdown.is_cancelled() {
+            return Err(ServiceError::unavailable("daemon is shutting down"));
+        }
+        if cancelled {
+            return Err(ServiceError::unavailable("managed MCP list cancelled"));
+        }
+        if expired {
             return Err(ServiceError::new(
                 fleet_protocol::ErrorCode::Timeout,
                 "managed MCP list deadline exceeded",
             ));
         }
-        if self.cancel.is_cancelled() || self.shutdown.is_cancelled() {
-            return Err(ServiceError::unavailable("managed MCP list cancelled"));
-        }
         Ok(())
     }
 
     pub(crate) async fn stopped(&self) -> ServiceError {
-        tokio::select! {
-            biased;
-            () = self.cancel.cancelled() => ServiceError::unavailable("managed MCP list cancelled"),
-            () = self.shutdown.cancelled() => ServiceError::unavailable("daemon is shutting down"),
-            () = tokio::time::sleep_until(self.deadline) => ServiceError::new(fleet_protocol::ErrorCode::Timeout, "managed MCP list deadline exceeded"),
+        loop {
+            if let Err(error) = self.check_time() {
+                return error;
+            }
+            tokio::select! {
+                () = self.server_stop.cancelled() => {},
+                () = self.shutdown.cancelled() => {},
+                () = self.cancel.cancelled() => {},
+                () = tokio::time::sleep_until(self.deadline) => {},
+            }
         }
+    }
+
+    fn poll_caller<T>(
+        &self,
+        cx: &mut Context<'_>,
+        retry: &mut ToolRetry,
+        check: impl FnOnce(&mut ToolRetry, &mut Context<'_>) -> Result<Option<T>, ToolBusy>,
+    ) -> Poll<ServiceResult<T>> {
+        self.check_time()?;
+        let result = ready!(retry.poll(cx, Self::refused, check));
+        if result.is_err() {
+            self.check_time()?;
+        }
+        Poll::Ready(result)
+    }
+
+    fn check_release(&self, peer_current: bool, selection_current: bool) -> ServiceResult<()> {
+        self.check_time()?;
+        if !peer_current || !selection_current {
+            return Err(Self::refused());
+        }
+        Ok(())
     }
 
     pub(crate) fn release<T>(
         &self,
+        cx: &mut Context<'_>,
+        retry: &mut ToolRetry,
         sessions: &SessionManager,
         caller: &Caller,
         generation: Option<u64>,
-        write: impl FnOnce() -> T,
-    ) -> ServiceResult<T> {
+        write: impl FnOnce(&mut Context<'_>) -> T,
+    ) -> Poll<ServiceResult<T>> {
+        self.check_time()?;
         let (authority, selection) = self.epochs.ok_or_else(Self::refused)?;
-        sessions
-            .with_mcp_caller(caller, generation, authority, |current, _| {
-                #[cfg(unix)]
-                if !self.peer.is_some_and(|peer| peer.matches(caller)) {
-                    return Err(Self::refused());
-                }
-                self.check_time()?;
-                if selection != current {
-                    return Err(Self::refused());
-                }
-                Ok(write())
+        self.poll_caller(cx, retry, |retry, cx| {
+            #[cfg(unix)]
+            let Some(recheck) = self.peer.and_then(|peer| peer.sample(caller)) else {
+                return Ok(None);
+            };
+            #[cfg(not(unix))]
+            let recheck = || true;
+            sessions.with_mcp_caller(retry, caller, generation, authority, |current, _| {
+                self.check_release(recheck(), selection == current)?;
+                Ok(write(cx))
             })
-            .ok_or_else(Self::refused)?
+        })
+        .map(Result::flatten)
     }
 }
 
@@ -570,6 +613,7 @@ impl Kernel {
         &self,
         ctx: &RequestCtx,
         body: &RequestBody,
+        server_stop: &CancellationToken,
     ) -> Option<McpListGuard> {
         matches!(body, RequestBody::ListSessionMcpServers).then(|| McpListGuard {
             #[cfg(unix)]
@@ -577,6 +621,7 @@ impl Kernel {
             deadline: tokio::time::Instant::now()
                 + Duration::from_millis(ctx.meta.deadline_ms.unwrap_or(5000).min(5000)),
             cancel: ctx.cancel.clone(),
+            server_stop: server_stop.clone(),
             shutdown: self.deps.shutdown.clone(),
             epochs: None,
         })
@@ -606,19 +651,37 @@ impl Kernel {
                 })
                 .await?;
             let lock = self.deps.plugins.selection_lock();
-            let held = lock.lock().await;
-            #[cfg(unix)]
-            if !guard.peer.is_some_and(|peer| peer.matches(caller)) {
-                return Err(McpListGuard::refused());
-            }
-            guard.check_time()?;
-            let (selection, opened) = self
-                .sessions
-                .with_mcp_caller(caller, generation, epoch, |selection, opened| {
-                    (selection, opened.to_vec())
+            let mut retry = ToolRetry::default();
+            let (selection, opened) = loop {
+                let snapshot = poll_fn(|cx| {
+                    guard.poll_caller(cx, &mut retry, |retry, _| {
+                        #[cfg(unix)]
+                        if !guard
+                            .peer
+                            .and_then(|peer| peer.sample(caller))
+                            .is_some_and(|recheck| recheck())
+                        {
+                            return Ok(None);
+                        }
+                        self.sessions.with_mcp_caller(
+                            retry,
+                            caller,
+                            generation,
+                            epoch,
+                            |selection, opened| {
+                                let _held = lock.try_lock().ok()?;
+                                Some(guard.check_time().map(|()| (selection, opened.to_vec())))
+                            },
+                        )
+                    })
                 })
-                .ok_or_else(McpListGuard::refused)?;
-            drop(held);
+                .await?;
+                if let Some(result) = snapshot {
+                    break result?;
+                }
+                drop(lock.lock().await);
+                tokio::task::yield_now().await;
+            };
             let servers = self
                 .deps
                 .mcp_servers
@@ -632,9 +695,12 @@ impl Kernel {
             result = read => result?,
         };
         guard.epochs = Some((epoch, selection));
-        guard.release(&self.sessions, caller, generation, || {
-            ResponseBody::SessionMcpServers(fleet_protocol::SessionMcpServers { servers })
-        })
+        let mut retry = ToolRetry::default();
+        poll_fn(|cx| guard.release(cx, &mut retry, &self.sessions, caller, generation, |_| ()))
+            .await?;
+        Ok(ResponseBody::SessionMcpServers(
+            fleet_protocol::SessionMcpServers { servers },
+        ))
     }
 
     /// Origin-scoped Remote Control state for fleetd's host adapter.
@@ -1004,14 +1070,22 @@ impl Kernel {
                 catalogs.clone(),
             )
             .await?
+            .with_acp_defaults(drivers.get(HarnessKind::Acp).map(Arc::as_ref))
             .with_clock(Arc::clone(&clock)),
         );
         let vault_dir = paths.secrets.clone();
         let vault = tokio::task::spawn_blocking(move || {
             let vault = FileVault::open(vault_dir)?;
             #[cfg(windows)]
-            if let Some(guard) = vault_sweep_lock {
-                vault.sweep_with_guard(&guard)?;
+            if let Some(guard) = vault_sweep_lock
+                && let Err(err) = vault.sweep_with_guard(&guard)
+            {
+                tracing::warn!(
+                    step = "vault_startup_sweep",
+                    error = %err,
+                    "MCP vault startup sweep failed"
+                );
+                return Err(err);
             }
             Ok::<_, crate::secrets::SecretError>(vault)
         })
@@ -1331,23 +1405,52 @@ impl Kernel {
             futures::future::join_all(self.drivers.iter().map(|driver| async move {
                 let agents = futures::future::join_all(driver.agents().into_iter().map(
                     |agent| async move {
-                        let routed_catalogs = if let Some(ids) = driver.catalog_routes(&agent.id) {
-                            let harness = fleet_core::model::HarnessRef {
-                                kind: driver.kind(),
-                                agent: Some(agent.id.as_str().into()),
-                            };
-                            let default_endpoint = self
-                                .deps
-                                .endpoints
-                                .default_for(&harness)
-                                .await
-                                .ok()
-                                .flatten();
+                        let harness = HarnessRef {
+                            kind: driver.kind(),
+                            agent: Some(agent.id.as_str().into()),
+                        };
+                        let required = driver.required_account_proxy(Some(&agent.id));
+                        let default_endpoint = self
+                            .deps
+                            .endpoints
+                            .default_for_create(&harness, required)
+                            .await
+                            .ok()
+                            .flatten();
+                        if !driver.confirms_settings(Some(&agent.id)) {
+                            driver.warm_select_catalog(&agent.id);
+                        }
+                        let selects = |endpoint| {
+                            self.deps.endpoints.select_options(
+                                driver.as_ref(),
+                                Some(&agent.id),
+                                endpoint,
+                            )
+                        };
+                        let ids = driver.catalog_routes(&agent.id);
+                        let explicit = match required {
+                            Some((api, None)) if !driver.select_templates(&agent.id).is_empty() => {
+                                self.deps.endpoints.proxy_routes_for_api(api)
+                            }
+                            _ => Vec::new(),
+                        };
+                        let routed_catalogs = if ids.is_some()
+                            || default_endpoint.is_some()
+                            || !explicit.is_empty()
+                        {
+                            let ids = ids.unwrap_or_default();
+                            let cold = default_endpoint
+                                .into_iter()
+                                .chain(explicit)
+                                .filter(|id| !ids.contains(id));
                             let mut routes = Vec::with_capacity(ids.len());
-                            for endpoint in ids {
+                            for (index, endpoint) in ids.iter().copied().chain(cold).enumerate() {
+                                let select_options = selects(Some(endpoint));
+                                if index >= ids.len() && select_options.is_empty() {
+                                    continue;
+                                }
                                 routes.push(RoutedCatalog {
-                                    select_options: driver
-                                        .select_options_for_route(Some(&agent.id), Some(endpoint)),
+                                    select_options,
                                     endpoint,
                                     models: driver
                                         .models_for_route(Some(&agent.id), Some(endpoint))
@@ -1368,7 +1471,7 @@ impl Kernel {
                         let mut capabilities = driver.capabilities(Some(&agent.id));
                         capabilities.reasoning_effort |= agent.antigravity_preset.is_some();
                         HarnessAgentInfo {
-                            select_options: driver.select_options_for_route(Some(&agent.id), None),
+                            select_options: selects(None),
                             capabilities,
                             models: driver.models(Some(&agent.id)).await,
                             effort_levels: effort_levels(driver.effort_levels(Some(&agent.id))),
@@ -1542,7 +1645,7 @@ impl Kernel {
     /// shutdown, subscribe, unsubscribe) are handled by the server and are
     /// rejected here.
     pub async fn handle(&self, ctx: &RequestCtx, body: RequestBody) -> ServiceResult<ResponseBody> {
-        let mut list = self.mcp_list_guard(ctx, &body);
+        let mut list = self.mcp_list_guard(ctx, &body, &self.deps.shutdown);
         Box::pin(self.handle_with_create_id(ctx, body, None, None, list.as_mut())).await
     }
 
@@ -1586,6 +1689,8 @@ impl Kernel {
             .map(|caller| (self.reach.as_ref(), caller));
         match body {
             body @ (R::GetRemoteControl
+            | R::GetRemoteMessaging
+            | R::SetRemoteMessaging(_)
             | R::SetRemoteControl { .. }
             | R::OpenRemotePairing
             | R::CloseRemotePairing
@@ -1832,8 +1937,7 @@ impl Kernel {
                     .await
             }
             R::RunTool { name, args } => {
-                let result = self.broker.run_read_tool(ctx, &name, args).await;
-                let result = result.ok_or_else(ServiceError::run_tool_unauthorized)?;
+                let result = self.broker.run_read_tool(ctx, &name, args).await?;
                 Ok(S::ToolResult {
                     text: result.text,
                     is_error: result.is_error,
@@ -3037,6 +3141,63 @@ impl Kernel {
             )
             .await
             .map(ResponseBody::Session)
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn mcp_list_guard_stop_order() {
+    use fleet_protocol::ErrorCode::{Timeout, Unavailable};
+    use futures::{StreamExt as _, stream::FuturesUnordered};
+
+    let timeout = (Timeout, "managed MCP list deadline exceeded");
+    let cancelled = (Unavailable, "managed MCP list cancelled");
+    let shutting_down = (Unavailable, "daemon is shutting down");
+    for (server, shutdown, cancel, expired, expected) in [
+        (false, false, false, true, timeout),
+        (false, false, true, true, cancelled),
+        (false, false, true, false, cancelled),
+        (false, true, false, false, shutting_down),
+        (false, true, true, false, shutting_down),
+        (false, true, false, true, shutting_down),
+        (false, true, true, true, shutting_down),
+        (true, false, false, false, shutting_down),
+        (true, false, true, true, shutting_down),
+    ] {
+        let guard = McpListGuard {
+            #[cfg(unix)]
+            peer: None,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(1),
+            server_stop: CancellationToken::new(),
+            cancel: CancellationToken::new(),
+            shutdown: CancellationToken::new(),
+            epochs: None,
+        };
+        let mut stopped = FuturesUnordered::new();
+        stopped.push(guard.stopped());
+        assert!(futures::poll!(stopped.next()).is_pending());
+        if expired {
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        let check = guard.check_time_with(|| {
+            if cancel {
+                guard.cancel.cancel();
+            }
+            if shutdown {
+                guard.shutdown.cancel();
+            }
+            if server {
+                guard.server_stop.cancel();
+            }
+            tokio::time::Instant::now()
+        });
+        let current = guard.check_time().unwrap_err();
+        let wake = stopped.next().await.unwrap();
+        assert!(expired || tokio::time::Instant::now() < guard.deadline);
+        let peer_refused = guard.check_release(false, true).unwrap_err();
+        for error in [check.unwrap_err(), current, wake, peer_refused] {
+            assert_eq!((error.code, error.message.as_str()), expected);
+        }
     }
 }
 

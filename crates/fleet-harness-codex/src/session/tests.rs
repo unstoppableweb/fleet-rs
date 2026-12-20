@@ -88,6 +88,7 @@ impl Connector for ChannelConnector {
         let (cr, cw) = split(client_io);
         let (sr, sw) = split(server_io);
         let mut server = Server::new(LineReader::new(sr, 1 << 20), sw);
+        server.auto_config();
         let cfg = ConnectionConfig {
             stall_timeout: Duration::from_millis(500),
             thread_inbox_capacity: self.inbox_capacity,
@@ -444,8 +445,12 @@ async fn open_sends_thread_start_with_policy_instructions_and_config() {
     let driver = rig.driver.clone();
     let open = tokio::spawn(async move { driver.open(s, sink).await });
     let mut server = rig.servers.recv().await.unwrap();
-    let params = server.answer_thread_start("th-1").await;
+    let mut params = server.answer_thread_start("th-1").await;
     let session = open.await.unwrap().unwrap();
+    params["config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("shell_environment_policy.set.PATH");
     assert_eq!(
         params,
         json!({
@@ -2622,6 +2627,39 @@ async fn failed_park_unload_quarantines_the_thread_and_exits_cleanly() {
     assert_eq!(o.session.native_ref().id.as_deref(), Some("th-1"));
 }
 
+pub(crate) async fn replay_failure(error: Value, early: bool) -> (TurnId, Vec<HarnessEvent>) {
+    let mut rig = rig(test_config());
+    let mut server = None;
+    let mut opened = rig.open(&mut server, spec(), "th-1").await;
+    let server = server.as_mut().unwrap();
+    let mut completion = turn_notice("turn/completed", "th-1", "failed");
+    completion["params"]["turn"]["error"] = error;
+    let turn = TurnId::new();
+    let input = TurnInput::text("work");
+    opened.session.start_turn(turn, input).await.unwrap();
+    let request = server.expect("turn/start").await;
+    let reply = json!({"turn": {"id": "turn-1", "status": "inProgress"}});
+    if early {
+        server.send(completion).await;
+        server.reply(&request, reply).await;
+    } else {
+        server.reply(&request, reply).await;
+        server.send(completion).await;
+    }
+    server.send(compaction_fence("th-1")).await;
+    let mut events = Vec::new();
+    loop {
+        match next_any(&mut opened.events).await {
+            HarnessEvent::Commands(_) => {}
+            HarnessEvent::Event(kind @ EventKind::ItemUpserted { .. }) => {
+                assert!(is_compaction_observation(kind));
+                return (turn, events);
+            }
+            event => events.push(event),
+        }
+    }
+}
+
 #[tokio::test]
 async fn first_turn_content_is_ordered_even_before_the_start_reply() {
     let mut rig = rig(test_config());
@@ -2840,7 +2878,10 @@ async fn patch_shim_thread_config(cfg: CodexConfig, spec: SessionSpec) -> Value 
 async fn patch_shim_preserves_configured_shell_path() {
     const PATH_KEY: &str = "shell_environment_policy.set.PATH";
     let temp = tempfile::tempdir().unwrap();
-    for (ferric, expected) in [(false, "/thread/bin"), (true, "/ferric/bin:/bin")] {
+    for (ferric, expected) in [
+        (false, "/thread/bin:/opt/homebrew/bin:/usr/local/bin"),
+        (true, "/ferric/bin:/bin:/opt/homebrew/bin:/usr/local/bin"),
+    ] {
         let cfg = CodexConfig {
             binary: "sh".into(),
             patch_bin: Some(temp.path().to_owned()),
@@ -2912,9 +2953,9 @@ async fn patch_shim_uses_selected_binary_with_restricted_environment() {
             .to_owned();
         targets.push((binary, marker, path));
     }
-    let run = |path: &str| {
+    let run = |path: &str, command: &str, input: &[u8]| {
         let mut child = Command::new("/bin/sh")
-            .args(["-c", "exec apply_patch 'patch text'"])
+            .args(["-c", command])
             .env_clear()
             .env("PATH", path)
             .env("HOME", temp.path())
@@ -2923,11 +2964,12 @@ async fn patch_shim_uses_selected_binary_with_restricted_environment() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let _ = child.stdin.take().unwrap().write_all(b"stdin text\n");
+        let _ = child.stdin.take().unwrap().write_all(input);
         child.wait_with_output().unwrap()
     };
+    let with_arg = |path: &str| run(path, "exec apply_patch 'patch text'", b"stdin text\n");
     for (_, marker, path) in &targets {
-        let result = run(path);
+        let result = with_arg(path);
         assert_eq!(
             result.status.code(),
             Some(23),
@@ -2938,6 +2980,70 @@ async fn patch_shim_uses_selected_binary_with_restricted_environment() {
             result.stdout,
             format!("{marker}\n--codex-run-as-apply-patch\npatch text\nstdin text\n").as_bytes()
         );
+        let patch = "-n *** Begin Patch\n*** Add File: a\n+  $HOME 'é' \\  \n*** End Patch\n\n";
+        let result = run(path, "exec apply_patch", patch.as_bytes());
+        assert!(
+            result.status.code() == Some(23)
+                && result.stdout
+                    == format!("{marker}\n--codex-run-as-apply-patch\n{patch}\n\n").as_bytes(),
+            "shim did not forward stdin as one exact PATCH argument"
+        );
+        for (input, code, err_needle) in [
+            (b"".as_slice(), 2, "Usage: apply_patch"),
+            (b"bad\xff", 1, "Failed to read PATCH from stdin"),
+            (b"\xf4\x90\x80\x80", 1, "Failed to read PATCH from stdin"),
+            (b"\xf5\x80\x80\x80", 1, "Failed to read PATCH from stdin"),
+            (b"a\0b", 1, "exceeds 131071 bytes or contains NUL"),
+        ] {
+            let result = run(path, "exec apply_patch", input);
+            assert_eq!(result.status.code(), Some(code));
+            assert_eq!(result.stdout, b"");
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains(err_needle),
+                "stderr missing {err_needle:?}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        let closed = run(path, "patch=previous exec apply_patch <&-", b"");
+        assert_eq!(closed.status.code(), Some(1));
+        assert_eq!(closed.stdout, b"");
+        let dir_in = run(
+            path,
+            &format!(
+                "patch=previous exec apply_patch < '{}'",
+                temp.path().display()
+            ),
+            b"",
+        );
+        assert_eq!(dir_in.status.code(), Some(1));
+        assert_eq!(dir_in.stdout, b"");
+        let max_valid = "x".repeat(131_071);
+        let at_limit = run(
+            path,
+            "LC_ALL=en_US.UTF-8 exec apply_patch",
+            max_valid.as_bytes(),
+        );
+        assert_eq!(at_limit.status.code(), Some(23));
+        assert_eq!(
+            at_limit.stdout,
+            format!("{marker}\n--codex-run-as-apply-patch\n{max_valid}\n\n").as_bytes()
+        );
+        let empty = run(path, "exec apply_patch ''", b"stdin text\n");
+        assert_eq!(empty.status.code(), Some(23));
+        assert_eq!(
+            empty.stdout,
+            format!("{marker}\n--codex-run-as-apply-patch\n\nstdin text\n").as_bytes()
+        );
+        let extra = run(path, "exec apply_patch one two", b"");
+        assert_eq!(extra.status.code(), Some(2));
+        assert_eq!(extra.stdout, b"");
+        let oversized = run(
+            path,
+            "LC_ALL=en_US.UTF-8 exec apply_patch",
+            &vec![b'x'; 131_072],
+        );
+        assert_eq!(oversized.status.code(), Some(1));
+        assert_eq!(oversized.stdout, b"");
         let shim = std::env::split_paths(path)
             .next()
             .unwrap()
@@ -2947,7 +3053,7 @@ async fn patch_shim_uses_selected_binary_with_restricted_environment() {
     assert_ne!(targets[0].2, targets[1].2);
     let (missing, _, path) = &targets[0];
     fs::rename(missing, temp.path().join("moved-codex")).unwrap();
-    let result = run(path);
+    let result = with_arg(path);
     assert!(!result.status.success());
     let error = String::from_utf8_lossy(&result.stderr);
     assert!(error.contains(missing.to_str().unwrap()), "{error}");
@@ -3422,7 +3528,8 @@ async fn ambient_mcp_servers_are_disabled_per_thread() {
     });
     let (sink, _events) = channel(16);
     let driver = rig.driver.clone();
-    let s = spec();
+    let mut s = spec();
+    s.env.push(("PATH".into(), Some("/fixture/bin".into())));
     let open = tokio::spawn(async move { driver.open(s, sink).await });
     let mut server = rig.servers.recv().await.unwrap();
     let read = server.expect("config/read").await;
@@ -3430,7 +3537,7 @@ async fn ambient_mcp_servers_are_disabled_per_thread() {
     server
         .reply(
             &read,
-            json!({"config": {"mcp_servers": {
+            json!({"config": {"shell_environment_policy": {"exclude": ["PATH"]}, "mcp_servers": {
                 "node_repl": {"command": "x", "enabled": true},
                 "off": {"command": "y", "enabled": false},
                 "fleet": {"url": "http://x", "enabled": true},
@@ -3454,7 +3561,8 @@ async fn config_read_failure_does_not_fail_the_open() {
     });
     let (sink, _events) = channel(16);
     let driver = rig.driver.clone();
-    let s = spec();
+    let mut s = spec();
+    s.env.push(("PATH".into(), Some("/fixture/bin".into())));
     let open = tokio::spawn(async move { driver.open(s, sink).await });
     let mut server = rig.servers.recv().await.unwrap();
     let read = server.expect("config/read").await;
@@ -3467,6 +3575,68 @@ async fn config_read_failure_does_not_fail_the_open() {
         params["config"],
         json!({"features.plugins": false, "features.apps": false})
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inherited_shell_path_respects_native_policy_with_ambient_mcp_enabled() {
+    const FIXTURE: &str = "FLEET_CODEX_NATIVE_POLICY_FIXTURE";
+    if std::env::var_os(FIXTURE).is_none() {
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "session::tests::inherited_shell_path_respects_native_policy_with_ambient_mcp_enabled",
+            ])
+            .env_clear()
+            .env(FIXTURE, "1")
+            .env("PATH", "/fixture/bin")
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    for (policy, expected) in [
+        (json!({"inherit": "none"}), None),
+        (json!({"exclude": ["PATH"]}), None),
+        (
+            json!({"set": {"PATH": "/native/bin:/usr/local/bin"}}),
+            Some("/native/bin:/usr/local/bin:/opt/homebrew/bin"),
+        ),
+        (Value::Null, None),
+    ] {
+        let Rig {
+            driver,
+            mut servers,
+            ..
+        } = rig(test_config());
+        let (sink, _events) = channel(16);
+        let open = tokio::spawn(async move { driver.open(spec(), sink).await });
+        let mut server = servers.recv().await.unwrap();
+        let read = server.expect("config/read").await;
+        if policy.is_null() {
+            server
+                .send(json!({"id": read["id"], "error": {"code": -32603, "message": "boom"}}))
+                .await;
+        } else {
+            server
+                .reply(
+                    &read,
+                    json!({"config": {"shell_environment_policy": policy}}),
+                )
+                .await;
+        }
+        let params = server.answer_thread_start("th-1").await;
+        open.await.unwrap().unwrap();
+        assert_eq!(
+            params["config"]["shell_environment_policy.set.PATH"].as_str(),
+            expected
+        );
+    }
 }
 
 #[tokio::test]
@@ -3587,6 +3757,7 @@ async fn auto_server(mut server: Server) {
         let req = server.recv().await;
         let method = req["method"].as_str().unwrap_or_default().to_owned();
         match method.as_str() {
+            "config/read" => server.reply(&req, json!({"config": {}})).await,
             "thread/start" => {
                 threads += 1;
                 server
@@ -4214,6 +4385,7 @@ async fn explicit_mcp_servers_survive_the_ambient_cleanup() {
     let (sink, _events) = channel(16);
     let driver = rig.driver.clone();
     let mut s = spec();
+    s.env.push(("PATH".into(), None));
     s.mcp_servers = vec![McpServerSpec {
         name: "node_repl".into(),
         transport: McpTransport::Stdio {
@@ -4584,16 +4756,20 @@ async fn a_failed_replay_drops_the_new_thread_and_leaves_the_old_one_alone() {
 #[tokio::test]
 async fn a_missing_history_file_is_an_error_before_anything_is_started() {
     let home = tempfile::tempdir().unwrap();
-    let mut rig = rig(home_config(home.path()));
+    let mut cfg = home_config(home.path());
+    cfg.extra_env
+        .push(("PATH".into(), Some("/fixture/bin".into())));
+    let mut rig = rig(cfg);
     let (sink, _events) = channel(16);
     let driver = rig.driver.clone();
-    let err = tokio::spawn(async move { driver.open(transition_spec(), sink).await });
+    let mut open = tokio::spawn(async move { driver.open(transition_spec(), sink).await });
     let mut server = rig.servers.recv().await.unwrap();
-    // The driver gives up without a single thread request.
-    let outcome = tokio::time::timeout(Duration::from_secs(5), err)
-        .await
-        .expect("open must fail promptly")
-        .unwrap();
+    // History validation precedes both config reads and thread requests.
+    let outcome = tokio::select! {
+        result = &mut open => result.unwrap(),
+        request = server.recv() => panic!("request before history validation: {}", request["method"]),
+        () = tokio::time::sleep(Duration::from_secs(5)) => panic!("open must fail promptly"),
+    };
     let message = match outcome {
         Err(HarnessError::Protocol(m)) => m,
         other => panic!("expected a protocol error, got {other:?}"),

@@ -139,6 +139,301 @@ fn spec(agent: &str) -> SessionSpec {
     spec
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_shell_inherits_only_its_session_identity() {
+    let single = mock("mock")
+        .max_sessions_per_process(1)
+        .env("FLEET_SESSION_ID", "stale");
+    let shared = mock("shared")
+        .max_sessions_per_process(2)
+        .env("FLEET_SESSION_ID", "stale")
+        .env("FLEET_SESSION_CREDENTIAL", "stale");
+    let (driver, supervisor) = driver(vec![single, shared]);
+    for _ in 0..2 {
+        let mut spec = dedicated_spec("mock");
+        let prompt = format!("shell-identity:{}", spec.session);
+        spec.env
+            .push(("FLEET_SESSION_HOME".into(), Some("probe-home".into())));
+        let (session, mut stream) = open_spec(&driver, spec).await.unwrap();
+        let events = run_turn(&session, &mut stream, &prompt).await;
+        assert_eq!(assistant_texts(&events), ["", "identity matches"]);
+        session.close(CloseMode::Stop).await.unwrap();
+        wait_for_reap(&supervisor, None).await;
+    }
+    let mut spec = dedicated_spec("shared");
+    spec.env_inherit = EnvInherit::All;
+    let (session, mut stream) = open_spec(&driver, spec).await.unwrap();
+    let events = run_turn(&session, &mut stream, "shell-identity:shared").await;
+    assert_eq!(
+        assistant_texts(&events),
+        ["", "identity matches"],
+        "shared identity"
+    );
+    session.close(CloseMode::Park).await.unwrap();
+    driver.shutdown().await;
+}
+
+async fn wait_for_reap(
+    supervisor: &Supervisor,
+    fence: Option<&fleet_harness::sink::ModelChoiceFence>,
+) {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while supervisor.live_count() != 0 {
+            if let Some(fence) = fence {
+                assert!(fence.unsettled() || supervisor.live_count() == 0);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("dedicated process still running");
+}
+
+fn dedicated_spec(agent: &str) -> SessionSpec {
+    let mut request = spec(agent);
+    request.credential = Some(fleet_core::session_credential::SessionCredential::new(
+        request.session,
+        [0; 32],
+    ));
+    request
+}
+
+#[tokio::test]
+async fn shared_opens_ignore_stripped_identity_edits() {
+    let (driver, supervisor) = driver(vec![mock("mock").max_sessions_per_process(2)]);
+    let request = |value: &str| {
+        let mut request = dedicated_spec("mock");
+        for key in ["FLEET_SESSION_ID", "FLEET_SESSION_CREDENTIAL"] {
+            request.env.push((key.into(), Some(value.into())));
+        }
+        request
+    };
+    let _first = open_spec(&driver, request("first")).await.unwrap();
+    let _second = open_spec(&driver, request("second")).await.unwrap();
+    assert_eq!(supervisor.spawned_total(), 1, "split shared pool");
+    driver.shutdown().await;
+}
+
+#[tokio::test]
+async fn malformed_usage_does_not_log_the_credential() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("off,fleet_harness_acp::session=debug")
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let _trace = tracing::subscriber::set_default(subscriber);
+    let request = dedicated_spec("mock");
+    let value = request.credential.as_ref().unwrap().to_env_value();
+    let agent = mock("mock")
+        .max_sessions_per_process(1)
+        .env("MOCK_BAD_USAGE", &value);
+    let (driver, _) = driver(vec![agent]);
+    let (session, mut stream) = open_spec(&driver, request).await.unwrap();
+    let events = run_turn(&session, &mut stream, "unknown").await;
+    assert_eq!(*outcome(&events), TurnOutcome::Completed);
+    let text = log_text(&log);
+    assert!(text.contains("undecodable session update"));
+    assert!(!text.contains(&value), "unsafe usage diagnostic");
+    driver.shutdown().await;
+}
+
+#[tokio::test]
+async fn dedicated_open_dropped_off_runtime_reaps_the_adapter() {
+    let replay = tempfile::NamedTempFile::new().unwrap();
+    let agent = mock("mock")
+        .max_sessions_per_process(1)
+        .env("MOCK_REPLAY", replay.path().display().to_string());
+    let (driver, supervisor) = driver(vec![agent]);
+    let (sink, _stream) = channel(32);
+    let mut pending = driver.open(dedicated_spec("mock"), sink);
+    tokio::select! {
+        _ = &mut pending => panic!("unexpected initialize reply"),
+        result = tokio::time::timeout(WAIT, async {
+            while supervisor.live_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+        }) => result.unwrap(),
+    }
+    std::thread::scope(|scope| {
+        scope.spawn(move || drop(pending));
+    });
+    wait_for_reap(&supervisor, None).await;
+    driver.shutdown().await;
+}
+
+#[tokio::test]
+async fn dedicated_stop_reaps_after_driver_drop() {
+    let (driver, supervisor) = driver(vec![mock("mock").max_sessions_per_process(1)]);
+    let (session, _stream) = open_spec(&driver, dedicated_spec("mock")).await.unwrap();
+    drop(driver);
+    session.close(CloseMode::Stop).await.unwrap();
+    wait_for_reap(&supervisor, None).await;
+}
+
+async fn dedicated_diagnostics(malformed: bool) -> (String, String, String) {
+    use serde_json::json;
+
+    let request = dedicated_spec("mock");
+    let value = request.credential.as_ref().unwrap().to_env_value();
+    let replay = tempfile::NamedTempFile::new().unwrap();
+    let init = json!({
+        "protocolVersion": 1, "agentCapabilities": {},
+        "agentInfo": {"name": format!("agent {value}"), "version": value},
+        "authMethods": [{"id": value, "name": format!("key {value}")}]
+    });
+    let reply = if malformed {
+        json!({"jsonrpc":"2.0", "id":2, "result":format!("bad {value}")})
+    } else {
+        json!({"jsonrpc":"2.0", "id":2, "error":{"code":-32000,"message":"auth"}})
+    };
+    let script = format!(
+        r#"{{"dir":"in","msg":{{"id":1,"method":"initialize"}}}}
+{{"dir":"out","msg":{{"jsonrpc":"2.0","id":1,"result":{init}}}}}
+{{"dir":"in","msg":{{"id":2,"method":"session/new"}}}}
+{{"dir":"out","msg":{reply}}}"#
+    );
+    std::fs::write(replay.path(), script).unwrap();
+    let agent = mock("mock")
+        .max_sessions_per_process(1)
+        .env("MOCK_REPLAY", replay.path().display().to_string());
+    let (driver, _) = driver(vec![agent]);
+    let error = open_spec(&driver, request).await.err().unwrap().to_string();
+    let caps = format!("{:?}", driver.advertised_caps("mock").unwrap());
+    driver.shutdown().await;
+    (value, caps, error)
+}
+
+#[tokio::test]
+async fn dedicated_metadata_redacts_the_credential() {
+    let (value, caps, _) = dedicated_diagnostics(false).await;
+    assert!(
+        caps.contains("agent [redacted]") && !caps.contains(&value),
+        "unsafe metadata"
+    );
+}
+
+#[tokio::test]
+async fn dedicated_auth_methods_redact_the_credential() {
+    let (value, _, error) = dedicated_diagnostics(false).await;
+    assert!(
+        error.contains("[redacted] (key [redacted])") && !error.contains(&value),
+        "unsafe auth methods"
+    );
+}
+
+#[tokio::test]
+async fn dedicated_malformed_result_redacts_the_credential() {
+    let (value, _, error) = dedicated_diagnostics(true).await;
+    assert!(
+        error.contains("bad [redacted]") && !error.contains(&value),
+        "unsafe result error"
+    );
+}
+
+#[tokio::test]
+async fn dedicated_initialize_error_redacts_the_credential() {
+    let request = dedicated_spec("mock");
+    let value = request.credential.as_ref().unwrap().to_env_value();
+    let agent = mock("mock")
+        .max_sessions_per_process(1)
+        .env("MOCK_INIT_ERROR", "1")
+        .env("MOCK_ROUTE_VALUE", format!("init {value}"));
+    let (driver, _) = driver(vec![agent]);
+    let error = open_spec(&driver, request).await.err().unwrap().to_string();
+    assert!(
+        error.contains("init [redacted]") && !error.contains(&value),
+        "unsafe init error"
+    );
+    driver.shutdown().await;
+}
+
+#[tokio::test]
+async fn dedicated_crash_redacts_stderr_before_reporting() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("off,fleet_proc::stderr=debug")
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let _trace = tracing::subscriber::set_default(subscriber);
+    let request = dedicated_spec("mock");
+    let value = request.credential.as_ref().unwrap().to_env_value();
+    let (_, bare) = value.split_once('.').unwrap();
+    let wrapped = format!("{}\n{}", &bare[..23], &bare[23..]);
+    let agent = mock("mock")
+        .max_sessions_per_process(1)
+        .env("MOCK_ROUTE_VALUE", format!("crash {value} / {wrapped}"));
+    let (driver, _) = driver(vec![agent]);
+    let (session, mut stream) = open_spec(&driver, request).await.unwrap();
+    session
+        .start_turn(TurnId::new(), TurnInput::text("crashroute"))
+        .await
+        .unwrap();
+    let (_, error) = wait_for_exit(&mut stream).await;
+    let message = error.unwrap();
+    assert!(
+        message.contains("crash [redacted] / [redacted]") && !message.contains(&bare[..16]),
+        "unsafe crash error"
+    );
+    assert!(!log_text(&log).contains(&value), "unsafe stderr log");
+    driver.shutdown().await;
+}
+
+#[tokio::test]
+async fn dedicated_startup_timeout_reaps_the_provisional_adapter() {
+    let agent = agy_effort_mock()
+        .max_sessions_per_process(1)
+        .env("MOCK_EFFORTS", "1")
+        .env("MOCK_HOLD_CONFIG_ACK", "1");
+    let (driver, supervisor) = driver(vec![agent]);
+    let mut request = dedicated_spec("antigravity");
+    request.model = Some("smart".into());
+    request.reasoning_effort = Some("high".into());
+    request.startup_effort_check = StartupEffortCheck::Open;
+    let error = open_spec(&driver, request).await.err().unwrap();
+    assert!(error.to_string().contains("still unanswered"));
+    wait_for_reap(&supervisor, None).await;
+    driver.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelled_dedicated_restore_keeps_the_fence_until_exit() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let agent = agy_effort_mock()
+        .max_sessions_per_process(1)
+        .env("MOCK_LOG", log.path().display().to_string())
+        .env("MOCK_HOLD_CONFIG_ACK", "1");
+    let (driver, supervisor) = driver(vec![agent]);
+    let capabilities = driver.capabilities(Some("antigravity"));
+    assert_eq!(capabilities.sessions_per_process, 1);
+    let mut request = dedicated_spec("antigravity");
+    request.resume = Some(NativeRef {
+        id: Some("old".into()),
+        ..NativeRef::default()
+    });
+    request.model = Some("smart".into());
+    let mut hold = ModelHold::new("pending", Some("smart".into()), None);
+    hold.chosen = true;
+    request.model_hold = Some(hold);
+    let (sink, stream) = channel(32);
+    tokio::select! {
+        _ = driver.open(request, sink) => panic!("restore ended before cancellation"),
+        () = wait_for_log(&log, "set_config model") => {}
+    }
+    let fence = stream.open_model_choice_fence().unwrap();
+    assert!(fence.unsettled());
+    assert_eq!(supervisor.spawned_total(), 1);
+    wait_for_reap(&supervisor, Some(fence)).await;
+    tokio::time::timeout(WAIT, async {
+        while fence.unsettled() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    driver.shutdown().await;
+}
+
 async fn open(driver: &AcpDriver, agent: &str) -> (Session, EventStream) {
     open_spec(driver, spec(agent)).await.expect("open")
 }
@@ -210,6 +505,7 @@ async fn next_kind(stream: &mut EventStream) -> EventKind {
             | HarnessEvent::AutomaticWithdrawn { .. }
             | HarnessEvent::ModelFault { .. }
             | HarnessEvent::RetryHint { .. }
+            | HarnessEvent::CapacityHint { .. }
             | HarnessEvent::HistoryTurnClosed(_)
             | HarnessEvent::InputSettled { .. } => {}
             other @ (HarnessEvent::Exited { .. }
@@ -358,6 +654,7 @@ async fn wait_for_terminal(stream: &mut EventStream) -> (Vec<EventKind>, Harness
             | HarnessEvent::AutomaticWithdrawn { .. }
             | HarnessEvent::ModelFault { .. }
             | HarnessEvent::RetryHint { .. }
+            | HarnessEvent::CapacityHint { .. }
             | HarnessEvent::HistoryTurnClosed(_)
             | HarnessEvent::InputSettled { .. } => {}
             terminal @ (HarnessEvent::Exited { .. } | HarnessEvent::UnconfirmedExit { .. }) => {
@@ -4091,6 +4388,286 @@ fn endpoint(base: &str) -> ResolvedEndpoint {
     }
 }
 
+#[cfg(unix)]
+mod catalog {
+    use super::*;
+    use fleet_harness::spi::SelectTemplateSource;
+    use rustix::fs::{Mode, OFlags, open};
+    use std::fs;
+
+    const VALID: &str = r#"{"version":1,"configOptions":[
+      {"id":"a","name":"A","type":"select","category":"model","optionsSource":"route_models"},
+      {"id":"b","name":"B","type":"select","category":"model","optionsSource":"route_models","currentValue":"one"},
+      {"id":"c","name":"C","type":"select","category":"thought_level","options":[{"value":"lo","name":"Low"}]}
+    ]}"#;
+
+    fn setup(script: &str) -> (tempfile::TempDir, Arc<AcpDriver>, Supervisor) {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        fs::write(root.join("probe"), script).unwrap();
+        let mut agent = mock("probe")
+            .args(["session-only"])
+            .env("MOCK_TOKEN", "sentinel");
+        agent.catalog_command = Some("/bin/sh".into());
+        agent.catalog_args = vec![
+            root.join("probe").display().to_string(),
+            root.display().to_string(),
+        ];
+        agent.catalog_home = Some(root);
+        let (driver, supervisor) = driver(vec![agent]);
+        (home, driver, supervisor)
+    }
+
+    async fn until(ready: impl FnMut() -> bool) {
+        until_named(ready, "catalog sync point").await;
+    }
+
+    async fn until_named(mut ready: impl FnMut() -> bool, message: &str) {
+        let deadline = std::time::Instant::now() + WAIT;
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "{message}");
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn fifo(home: &tempfile::TempDir) -> PathBuf {
+        let path = home.path().join("gate");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        path
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn single_flight() {
+        let (home, driver, supervisor) = setup(
+            r#"
+            set -eu
+            test "$#:$2:$3" = '3:--fleet-catalog-v1:probe'
+            test -z "${MOCK_TOKEN+x}${CARGO_MANIFEST_DIR+x}"
+            test "$HOME" = "$(pwd -P)"
+            test "${HOME%/*}" = "$1/acp/catalog"
+            /bin/cat "$1/gate"
+        "#,
+        );
+        let gate = fifo(&home);
+        let changes = Arc::new(AtomicU64::new(0));
+        let counter = changes.clone();
+        driver.on_list_changed(Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }));
+        let barrier = Arc::new(tokio::sync::Barrier::new(100));
+        let readers = (0..100).map(|_| {
+            let (driver, barrier) = (driver.clone(), barrier.clone());
+            tokio::spawn(async move {
+                barrier.wait().await;
+                driver.warm_select_catalog("probe");
+                assert_eq!(driver.select_templates("probe"), Vec::new());
+            })
+        });
+        for reader in futures::future::join_all(readers).await {
+            reader.unwrap();
+        }
+        assert_eq!(driver.catalog_tasks(), 1, "single-flight admission");
+        for count in 1..=2 {
+            until(|| {
+                assert_ne!(driver.catalog_tasks(), 0, "isolated catalog invocation");
+                let Ok(writer) = open(&gate, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty())
+                else {
+                    return false;
+                };
+                assert_eq!(
+                    rustix::io::write(writer, VALID.as_bytes()).unwrap(),
+                    VALID.len()
+                );
+                true
+            })
+            .await;
+            until(|| driver.catalog_tasks() == 0).await;
+            assert_eq!(driver.process_count(), 0);
+            let found = driver.select_templates("probe");
+            assert_eq!(found.len(), 3, "isolated catalog reply");
+            assert_eq!(found[0].source, SelectTemplateSource::RouteModels);
+            assert_eq!(found[0].current_value, None);
+            assert_eq!(found[1].current_value.as_deref(), Some("one"));
+            assert!(
+                matches!(&found[2].source, SelectTemplateSource::Static(values) if values[0].id == "lo")
+            );
+            assert_eq!(changes.load(Ordering::Relaxed), 1);
+            assert_eq!(supervisor.spawned_total(), count);
+            if count == 1 {
+                tokio::time::advance(Duration::from_secs(300)).await;
+                driver.warm_select_catalog("probe");
+                assert_eq!(driver.select_templates("probe"), found);
+            }
+        }
+        driver.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejection_and_backoff() {
+        let (home, driver, supervisor) = setup(r#"/bin/cat "$1/reply"; test ! -f "$1/fail""#);
+        for (index, data) in [
+            "{".into(),
+            VALID.replace("\"version\":1", "\"version\":2"),
+            VALID.replace("\"b\"", "\"a\""),
+            VALID.replace("\"a\"", "\"mode\""),
+            VALID.replace(
+                "\"options\":",
+                "\"optionsSource\":\"route_models\",\"options\":",
+            ),
+            VALID.replace("\"A\"", &format!("\"{}\"", "é".repeat(129))),
+            format!("{VALID}{}", " ".repeat(262_145 - VALID.len())),
+            VALID.into(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if data == VALID {
+                fs::write(home.path().join("fail"), "").unwrap();
+            }
+            fs::write(home.path().join("reply"), data).unwrap();
+            driver.warm_select_catalog("probe");
+            until(|| driver.catalog_tasks() == 0).await;
+            assert!(
+                driver.select_templates("probe").is_empty(),
+                "accepted case {index}"
+            );
+            assert_eq!(supervisor.live_count(), 0);
+            let delay = [60, 120, 240, 300][index.min(3)];
+            tokio::time::advance(Duration::from_secs(delay - 1)).await;
+            driver.warm_select_catalog("probe");
+            assert_eq!(driver.catalog_tasks(), 0, "retry before backoff elapsed");
+            assert_eq!(supervisor.spawned_total(), index as u64 + 1);
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn warm_without_runtime() {
+        let (_home, driver, supervisor) = setup("exit 0");
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| driver.warm_select_catalog("probe"))
+                .join()
+                .expect("off-runtime warm");
+        });
+        driver.warm_select_catalog("probe");
+        until(|| driver.catalog_tasks() == 0).await;
+        assert_eq!(
+            supervisor.spawned_total(),
+            1,
+            "off-runtime warm reserved the key"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn streaming_overflow() {
+        let (home, driver, supervisor) = setup(
+            r#"
+            exec 3< "$1/gate"
+            /bin/cat "$1/reply"
+            exec /bin/cat <&3
+        "#,
+        );
+        let gate = fifo(&home);
+        fs::write(home.path().join("reply"), vec![b' '; 256 * 1024 + 1]).unwrap();
+        let start = tokio::time::Instant::now();
+        driver.warm_select_catalog("probe");
+        let mut writer = None;
+        until(|| {
+            writer = open(&gate, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty()).ok();
+            writer.is_some()
+        })
+        .await;
+        until_named(|| driver.catalog_tasks() == 0, "overflow waited for EOF").await;
+        drop(writer);
+        assert_eq!(supervisor.spawned_total(), 1);
+        assert_eq!(supervisor.live_count(), 0);
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "overflow waited for EOF"
+        );
+        assert_eq!(driver.select_templates("probe"), Vec::new());
+        assert_eq!(
+            fs::read_dir(home.path().join("acp/catalog"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reap() {
+        use fleet_proc::{process_exists, process_is_zombie};
+        for cancel in [false, true] {
+            let (home, driver, supervisor) = setup(
+                r#"
+                trap '' TERM
+                /bin/cat "$1/reply"
+                /bin/cat "$1/gate" &
+                descendant=$!
+                trap 'echo term > "$1/term"; wait "$descendant"' TERM
+                echo "$descendant" > "$1/pid"
+                /bin/mv "$1/pid" "$1/ready"
+                wait "$descendant"
+            "#,
+            );
+            fifo(&home);
+            fs::write(home.path().join("reply"), VALID).unwrap();
+            driver.warm_select_catalog("probe");
+            until(|| supervisor.live_count() == 1 && home.path().join("ready").exists()).await;
+            let child = &supervisor.children()[0];
+            assert_eq!(child.pid, child.pgid);
+            let descendant = fs::read_to_string(home.path().join("ready"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert_eq!(process_is_zombie(descendant), Some(false));
+            if cancel {
+                driver.begin_shutdown(tokio::time::Instant::now() + Duration::from_secs(1));
+            } else {
+                tokio::time::advance(Duration::from_millis(3_001)).await;
+            }
+            let term = home.path().join("term");
+            until(|| term.exists() || driver.catalog_tasks() == 0).await;
+            assert!(term.exists(), "fixture did not survive TERM");
+            assert_eq!(supervisor.live_count(), 1);
+            assert_eq!(process_is_zombie(descendant), Some(false));
+            tokio::time::advance(Duration::from_millis(101)).await;
+            until_named(
+                || driver.catalog_tasks() == 0,
+                "no escalation after TERM grace",
+            )
+            .await;
+            if cancel {
+                driver.shutdown().await;
+                driver.warm_select_catalog("probe");
+            }
+            assert_eq!(driver.catalog_tasks(), 0);
+            assert_eq!(supervisor.live_count(), 0);
+            assert_eq!(
+                fs::read_dir(home.path().join("acp/catalog"))
+                    .unwrap()
+                    .count(),
+                0
+            );
+            assert_eq!(process_exists(child.pid), Some(false));
+            until(|| {
+                process_exists(descendant) == Some(false)
+                    || process_is_zombie(descendant) == Some(true)
+            })
+            .await;
+            assert_eq!(driver.select_templates("probe"), Vec::new());
+        }
+    }
+}
+
 #[tokio::test]
 async fn select_catalog_does_not_fall_back_to_native() {
     let agent = mock("mock")
@@ -4130,6 +4707,10 @@ async fn select_catalog_does_not_fall_back_to_native() {
     assert_eq!(catalog[0].default_value, None);
     assert_eq!(selects(None)[0].values[0].id, "native-only");
     catalog_token.cancel();
+    assert_eq!(
+        driver.observed_select_options(Some("mock"), Some(route)),
+        None
+    );
     assert_eq!(selects(Some(route)).as_slice(), &[]);
     let caps = driver.capabilities_for_route(Some("mock"), Some(route));
     assert!(caps.reasoning_effort);
@@ -4146,10 +4727,21 @@ async fn non_gemini_route_exposes_its_own_selects() {
             api_key: None,
         });
     let (driver, _supervisor) = driver(vec![agent]);
+    assert_eq!(driver.observed_select_options(Some("mock"), None), None);
+    let (_native, _events) = open_spec(&driver, spec("mock")).await.unwrap();
+    assert_eq!(
+        driver.observed_select_options(Some("mock"), None),
+        Some(vec![]),
+        "explicitly empty offers are known"
+    );
     let route = fleet_core::EndpointId::new();
     let mut request = spec("mock");
     request.endpoint_id = Some(route);
     request.endpoint = Some(endpoint("http://127.0.0.1:9/synthetic"));
+    let generation = tokio_util::sync::CancellationToken::new();
+    request.endpoint_catalog = Some(generation.clone());
+    let mut empty = request.clone();
+    empty.session = SessionId::new();
     request
         .env
         .push(("MOCK_SELECT_VALUE".into(), Some("routed".into())));
@@ -4159,6 +4751,18 @@ async fn non_gemini_route_exposes_its_own_selects() {
         driver.select_options_for_route(Some("mock"), Some(route))[0].values[0].id,
         "routed"
     );
+    let (_empty, _events) = open_spec(&driver, empty).await.unwrap();
+    assert_eq!(
+        driver.observed_select_options(Some("mock"), Some(route)),
+        Some(vec![])
+    );
+    assert_eq!(
+        driver.catalog_routes("mock"),
+        Some(vec![route]),
+        "lost enumerated route"
+    );
+    generation.cancel();
+    assert_eq!(driver.catalog_routes("mock"), None);
     assert_eq!(
         driver
             .select_options_for_route(Some("mock"), None)
@@ -4868,6 +5472,7 @@ async fn handle_methods_return_while_the_consumer_is_backed_up() {
             | HarnessEvent::AutomaticWithdrawn { .. }
             | HarnessEvent::ModelFault { .. }
             | HarnessEvent::RetryHint { .. }
+            | HarnessEvent::CapacityHint { .. }
             | HarnessEvent::HistoryTurnClosed(_)
             | HarnessEvent::InputSettled { .. } => {}
             other @ HarnessEvent::SteerEcho { .. } => panic!("unexpected {other:?}"),

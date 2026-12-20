@@ -20,11 +20,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
-use fleet_core::Timestamp;
+use fleet_core::capabilities::SelectValueInfo;
 use fleet_core::endpoint::{
     EndpointApi, EndpointAuth, EndpointCompat, EndpointProfile, EndpointVia, SecretRef,
 };
 use fleet_core::model::HarnessKind;
+use fleet_core::{EndpointId, Timestamp};
 use fleet_gateway::{ProbeError, probe_get};
 use fleet_protocol::Catalog;
 use fleet_protocol::routing::{
@@ -602,6 +603,48 @@ impl EndpointService {
             .collect()
     }
 
+    pub(crate) fn proxy_routes_for_api(&self, api: EndpointApi) -> Vec<EndpointId> {
+        let state = self.proxy.lock();
+        state
+            .config
+            .iter()
+            .chain(&state.stored)
+            .flat_map(|conn| &conn.profiles)
+            .filter(|(profile, _)| profile.api == api)
+            .map(|(profile, _)| profile.id)
+            .collect()
+    }
+
+    pub(super) fn proxy_select_values(
+        &self,
+        endpoint: EndpointId,
+        required: Option<EndpointApi>,
+    ) -> Option<Vec<SelectValueInfo>> {
+        let state = self.proxy.lock();
+        let connection = state
+            .config
+            .iter()
+            .chain(&state.stored)
+            .find(|connection| {
+                connection.profiles.iter().any(|(profile, _)| {
+                    profile.id == endpoint && required.is_none_or(|api| profile.api == api)
+                })
+            })?;
+        Some(
+            state
+                .cached(connection)
+                .into_iter()
+                .flat_map(|cache| &cache.models)
+                .filter(|model| !model.id.trim().is_empty())
+                .take(32)
+                .map(|model| SelectValueInfo {
+                    id: model.id.to_string(),
+                    name: model.id.to_string(),
+                })
+                .collect(),
+        )
+    }
+
     /// The models of the last ok check of the native harness's default
     /// connection. ACP model catalogs come from the agent instead. No I/O.
     #[must_use]
@@ -728,7 +771,14 @@ impl EndpointService {
                 .config
                 .iter()
                 .enumerate()
-                .filter(|(index, conn)| *index == 0 || !self.proxy_routes(conn).is_empty())
+                .filter(|(index, conn)| {
+                    *index == 0
+                        || !self.proxy_routes(conn).is_empty()
+                        || conn
+                            .profiles
+                            .iter()
+                            .any(|(profile, _)| self.acp_proxy_defaults.contains(&profile.id))
+                })
                 .map(|(_, conn)| conn.clone())
                 .collect::<Vec<_>>()
         };

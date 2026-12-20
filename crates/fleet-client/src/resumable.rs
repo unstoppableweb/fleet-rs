@@ -108,8 +108,7 @@ impl ResumableSubscription {
     /// The next item. Reconnects (with backoff) as needed; `None` only when
     /// reconnecting has been given up on.
     pub async fn next(&mut self) -> Option<SubscriptionItem> {
-        #[cfg(windows)]
-        if matches!(self.error, Some(ClientError::ServerIdentity(_))) {
+        if self.error.is_some() {
             return None;
         }
         loop {
@@ -214,7 +213,10 @@ impl ResumableSubscription {
         let (client, same_client) = match &self.client {
             Some(client) if client.is_connected() => (client.clone(), true),
             _ => match &self.options.spawn {
-                Some(spawn) => (self.connector.connect_or_spawn(spawn).await?, false),
+                Some(spawn) => (
+                    crate::spawn::connect_or_spawn_with_limit(&self.connector, spawn, 0).await?,
+                    false,
+                ),
                 None => (self.connector.connect().await?, false),
             },
         };
@@ -232,15 +234,15 @@ pub(crate) fn is_fatal(error: &ClientError) -> bool {
         | ClientError::Unsupported { .. }
         | ClientError::NamedForceUnsupported
         | ClientError::SelectUnsupported
+        | ClientError::ServerIdentity(_)
+        | ClientError::SessionCredentialOnlyRejected(_)
         | ClientError::Spawn(SpawnError::NotFound { .. } | SpawnError::Launch { .. }) => true,
-        #[cfg(windows)]
-        ClientError::ServerIdentity(_) => true,
-        ClientError::Rejected(reason) | ClientError::SessionCredentialOnlyRejected(reason) => {
-            matches!(
-                reason,
-                GoodbyeReason::VersionMismatch | GoodbyeReason::ProtocolViolation
-            )
-        }
+        ClientError::Rejected(reason) => matches!(
+            reason,
+            GoodbyeReason::Unauthorized
+                | GoodbyeReason::VersionMismatch
+                | GoodbyeReason::ProtocolViolation
+        ),
         ClientError::Daemon(e) => {
             matches!(e.code, ErrorCode::InvalidRequest | ErrorCode::Unsupported)
         }

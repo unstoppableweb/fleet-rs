@@ -764,14 +764,25 @@ pub struct ConfigReadResponse {
 }
 
 /// The part of the effective config we read.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct ConfigView {
     /// Native provider selected by the effective config; absent means `OpenAI`.
     #[serde(default)]
     pub model_provider: Option<String>,
+    /// Explicit native shell environment policy, if present.
+    pub shell_environment_policy: Option<Value>,
     /// Configured MCP servers by name.
     #[serde(default)]
     pub mcp_servers: BTreeMap<String, McpServerView>,
+}
+
+impl fmt::Debug for ConfigView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfigView")
+            .field("model_provider", &self.model_provider)
+            .field("mcp_servers", &self.mcp_servers)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One configured MCP server.

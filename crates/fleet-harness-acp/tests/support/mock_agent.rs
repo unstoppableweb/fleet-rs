@@ -1816,6 +1816,29 @@ async fn script(
             )?;
             notify(cx, id, chunk("switched"))?;
         }
+        #[cfg(unix)]
+        probe if probe.starts_with("shell-identity:") => {
+            let check = r#"
+                if test "$1" = shared; then
+                    test -z "${FLEET_SESSION_ID+x}" &&
+                    test -z "${FLEET_SESSION_CREDENTIAL+x}"
+                    exit $?
+                fi
+                test "$FLEET_SESSION_ID" = "$1" &&
+                test "$FLEET_SESSION_HOME" = probe-home &&
+                test "$FLEET_SESSION_CREDENTIAL" = "$1.$(printf %064d 0)"
+            "#;
+            let status = tokio::process::Command::new("/bin/sh")
+                .args(["-c", check, "probe", &probe["shell-identity:".len()..]])
+                .status()
+                .await;
+            let reply = if status.is_ok_and(|exit| exit.success()) {
+                "identity matches"
+            } else {
+                "identity mismatch"
+            };
+            notify(cx, id, chunk(reply))?;
+        }
         env if env.starts_with("env:") => {
             let report: Vec<String> = env["env:".len()..]
                 .split(',')
@@ -1832,11 +1855,16 @@ async fn script(
         "model" => notify(cx, id, chunk(model))?,
         "effort" => notify(cx, id, chunk(effort))?,
         "unknown" => {
+            let update = if let Ok(value) = std::env::var("MOCK_BAD_USAGE") {
+                serde_json::json!({"sessionUpdate": "usage_update", "used": value, "size": 100})
+            } else {
+                serde_json::json!({"sessionUpdate": "brand_new_update", "x": 1})
+            };
             let raw = UntypedMessage::new(
                 "session/update",
                 serde_json::json!({
                     "sessionId": id.to_string(),
-                    "update": {"sessionUpdate": "brand_new_update", "x": 1},
+                    "update": update,
                 }),
             )?;
             cx.send_notification(raw)?;

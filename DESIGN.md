@@ -137,6 +137,19 @@ thousands. These rules exist only here.
   sidebar with their ancestry, then a divider and the tree. It is built in the
   same flatten pass from a small index of pins. See
   [interaction](docs/design/interaction.md#pinned-section).
+- **Sidebar search and filter.** A `SearchField` under the `Projects`
+  header narrows the tree by a fuzzy query and one Filter menu (project,
+  status, harness, model, pull request, worktree group). Results keep their
+  ancestors; matched characters are bold. It is one pass of the same
+  flatten, run when the query or a filter changes and, while filtering,
+  once per applied event batch; never per frame. See
+  [search](docs/design/search.md#sidebar-search).
+- **Sticky parent rows.** While the list scrolls, the ancestors of the top
+  row (at most four: project, group or worktree, parent sessions) stay
+  pinned over it, with or without a filter. They are a `uniform_list`
+  decoration computed from the scroll offset at paint: O(depth) per frame,
+  no state, no timer. See
+  [interaction](docs/design/interaction.md#sticky-parent-rows).
 - **Delegates in another worktree.** A delegate that works in a different
   worktree (or directory) from its parent is listed under that place, after the
   place's own sessions, not under the parent. Its origin gutter links back to

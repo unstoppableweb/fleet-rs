@@ -131,7 +131,7 @@ pub const DEFAULT_STDERR_TAIL_BYTES: usize = 16 * 1024;
 /// flight (grandchildren may hold the pipe open forever).
 const POST_EXIT_DRAIN: Duration = Duration::from_millis(250);
 const READ_BUF: usize = 4096;
-const EMERGENCY_ADMISSION_WAIT: Duration = Duration::from_millis(50);
+const ADMISSION_WAIT: Duration = Duration::from_millis(50);
 
 /// Supervisor configuration.
 #[derive(Debug, Clone)]
@@ -356,6 +356,12 @@ impl Supervisor {
         if test_start.is_some() {
             return Err(ProcError::Unsupported("test process start"));
         }
+        #[cfg(all(test, unix))]
+        if let Some(test) =
+            test_admission.take_if(|test| test.point == crate::tests::SpawnPause::Admitted)
+        {
+            test.pause();
+        }
 
         #[cfg(not(windows))]
         let (
@@ -431,6 +437,7 @@ impl Supervisor {
         let buf = StderrBuf::new(
             spec.stderr_tail_bytes
                 .unwrap_or(self.inner.config.stderr_tail_bytes),
+            spec.private_stderr,
         );
         let (tx, rx) = watch::channel(None);
         let shared = Arc::new(ChildShared {
@@ -482,7 +489,8 @@ impl Supervisor {
                 orphans.record_tracked(record)
             })
         });
-        runtime.spawn(run_child(leader, stderr, buf, tx, deregister, label));
+        let lines = (spec.log_stderr && !spec.private_stderr).then(|| LineLogger::new(label));
+        runtime.spawn(run_child(leader, stderr, buf, tx, deregister, lines));
         tracing::debug!(label = %shared.label, pid, "spawned child");
         Ok(Child {
             shared,
@@ -493,7 +501,7 @@ impl Supervisor {
 
     fn close_and_snapshot(&self) -> Vec<Arc<ChildShared>> {
         self.inner.closing.store(true, Ordering::Release);
-        drop(self.inner.admission.write());
+        drop(self.inner.admission.try_write_for(ADMISSION_WAIT));
         self.snapshot()
     }
 
@@ -505,7 +513,6 @@ impl Supervisor {
     /// New spawns fail at once with `ShuttingDown`.
     /// Kill the process groups in the snapshot and return the number signalled.
     /// A late registration kills its own tree.
-    /// Graceful stop waits for admitted launches. Emergency stop waits up to 50 ms for them.
     /// Emergency stop: SIGKILL the process group of every live child, right
     /// now, synchronously (no ladder, no awaiting, no allocation beyond a
     /// small list). For a daemon that must exit immediately (second signal)
@@ -513,9 +520,7 @@ impl Supervisor {
     /// new spawns. Returns how many groups were signalled. A child reaped
     /// meanwhile is skipped by its gate.
     pub fn kill_all_now(&self) -> usize {
-        self.inner.closing.store(true, Ordering::Release);
-        drop(self.inner.admission.try_write_for(EMERGENCY_ADMISSION_WAIT));
-        let victims = self.snapshot();
+        let victims = self.close_and_snapshot();
         let mut signalled = 0;
         for victim in victims {
             match victim.kill_tree() {
@@ -525,17 +530,36 @@ impl Supervisor {
                 }
             }
         }
+        #[cfg(unix)]
+        reaper::drain_deferred_unowned_reaps();
         signalled
     }
 
-    /// Stop every live child concurrently with the ladder, then flush the
+    /// Wait one ladder budget (at least 50 ms) for admitted launches, then stop the snapshot's
+    /// children concurrently with the ladder. Late registrations kill their
+    /// own trees and are reaped outside the report. Finally flush the
     /// orphan registry. After this call the supervisor refuses new spawns
     /// ([`ProcError::ShuttingDown`]).
     ///
     /// Stdin pipes the caller took via [`Child::take_stdin`] cannot be closed
     /// from here; those children are stopped by SIGTERM/SIGKILL.
     pub async fn shutdown_all(&self, ladder: ShutdownLadder) -> ShutdownAllReport {
-        let victims = self.close_and_snapshot();
+        self.inner.closing.store(true, Ordering::Release);
+        if self.inner.admission.try_write().is_none() {
+            let wait = ladder
+                .grace_stdin
+                .saturating_add(ladder.grace_term)
+                .saturating_add(ladder.grace_kill)
+                .max(ADMISSION_WAIT);
+            let start = Instant::now();
+            let inner = Arc::clone(&self.inner);
+            let drain = tokio::task::spawn_blocking(move || {
+                let remaining = wait.saturating_sub(start.elapsed());
+                drop(inner.admission.try_write_for(remaining));
+            });
+            let _ = tokio::time::timeout(wait, drain).await;
+        }
+        let victims = self.snapshot();
         let mut report = ShutdownAllReport {
             total: victims.len(),
             ..ShutdownAllReport::default()
@@ -566,6 +590,8 @@ impl Supervisor {
         if let Some(orphans) = &self.inner.config.orphans {
             orphans.flush().await;
         }
+        #[cfg(unix)]
+        reaper::drain_deferred_unowned_reaps();
         report
     }
 }
@@ -596,9 +622,8 @@ async fn run_child(
     buf: Arc<StderrBuf>,
     tx: watch::Sender<Option<ExitResult>>,
     deregister: Deregister,
-    label: Arc<str>,
+    mut lines: Option<LineLogger>,
 ) {
-    let mut lines = LineLogger::new(label);
     let mut chunk = vec![0u8; READ_BUF];
     let mut exit: Option<ExitResult> = None;
     let mut drain_deadline: Option<tokio::time::Instant> = None;
@@ -621,10 +646,16 @@ async fn run_child(
                 }
             }, if stderr.is_some() => {
                 match read {
-                    Ok(0) | Err(_) => stderr = None,
+                    Ok(0) => stderr = None,
+                    Err(_) => {
+                        buf.mark_truncated();
+                        stderr = None;
+                    }
                     Ok(n) => {
                         buf.push(&chunk[..n]);
-                        lines.feed(&chunk[..n]);
+                        if let Some(lines) = &mut lines {
+                            lines.feed(&chunk[..n]);
+                        }
                     }
                 }
             }
@@ -633,10 +664,15 @@ async fn run_child(
                     Some(d) => tokio::time::sleep_until(d).await,
                     None => std::future::pending().await,
                 }
-            }, if drain_deadline.is_some() => break,
+            }, if drain_deadline.is_some() => {
+                buf.mark_truncated();
+                break;
+            }
         }
     }
-    lines.finish();
+    if let Some(mut lines) = lines {
+        lines.finish();
+    }
     // Deregister before publishing so that `wait()` returning implies the
     // supervisor no longer counts the child as live.
     drop(deregister);
@@ -707,6 +743,7 @@ mod spawn_tests {
     use std::mem::MaybeUninit;
     use std::process::Command;
     use std::ptr;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     use crate::tests::{SpawnPause, pause_spawn};
@@ -775,7 +812,7 @@ mod spawn_tests {
     }
 
     #[tokio::test]
-    async fn emergency_stop_signals_children_while_graceful_stop_waits() {
+    async fn emergency_stop_signals_children_during_graceful_shutdown() {
         let supervisor = super::Supervisor::new();
         let (resume, registered) = pause_spawn(&supervisor, SpawnPause::Registration).await;
         resume.send(()).unwrap();
@@ -785,7 +822,7 @@ mod spawn_tests {
         let graceful = tokio::task::spawn_blocking(move || graceful.close_and_snapshot());
         let deadline = Duration::from_secs(1);
         let waiting = tokio::time::timeout(deadline, async {
-            while supervisor.inner.admission.try_read().is_some() {
+            while !supervisor.inner.closing.load(Ordering::Acquire) {
                 tokio::task::yield_now().await;
             }
         })
@@ -806,8 +843,7 @@ mod spawn_tests {
         );
         let gate = &child.shared.gate;
         assert!(
-            gate.kill_requested
-                .load(std::sync::atomic::Ordering::Relaxed),
+            gate.kill_requested.load(Ordering::Relaxed),
             "expected late child to request a kill"
         );
     }

@@ -224,7 +224,7 @@ impl RemoteError {
     pub fn unknown_method(method: &str) -> Self {
         Self::new(
             codes::UNKNOWN_METHOD,
-            format!("Unknown remote method {method}."),
+            format!("Unknown remote method {method:.256}."),
         )
     }
 }
@@ -1343,6 +1343,8 @@ mod tests {
             RemoteError::unknown_method("missing"),
             RemoteError::new(codes::UNKNOWN_METHOD, "Unknown remote method missing.")
         );
+        let limit = RemoteError::unknown_method(&"x".repeat(256));
+        assert_eq!(limit, RemoteError::unknown_method(&"x".repeat(257)));
         handle.close(CloseReason::Closed);
         assert_eq!(handle.closed().await, CloseReason::Closed);
     }

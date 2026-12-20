@@ -219,8 +219,8 @@ async fn windows_discovery_and_token_reads_retry_sharing_violation_until_deadlin
         socket: std::path::PathBuf::from(r"\\.\pipe\fleet-test"),
         mcp_http: None,
     };
-    std::fs::write(&paths.discovery, serde_json::to_vec(&sample).unwrap()).unwrap();
-    std::fs::write(&paths.token, b"tok123\n").unwrap();
+    write_private_file(&paths.discovery, &serde_json::to_vec(&sample).unwrap());
+    write_private_file(&paths.token, b"tok123\n");
 
     let hold_exclusive = |path: std::path::PathBuf, hold: Duration| {
         let (tx, rx) = mpsc::channel();

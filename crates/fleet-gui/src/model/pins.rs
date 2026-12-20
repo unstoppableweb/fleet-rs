@@ -560,6 +560,39 @@ impl Model {
         }
     }
 
+    /// Whether the pinned section lists the "Other Sessions" row of `place`:
+    /// the place holds pinned sessions and unpinned ones.
+    pub(super) fn pinned_others_live(&self, place: PinPlace) -> bool {
+        let key = NodeKey::PinnedOthers(place);
+        let holds = match place {
+            PinPlace::Worktree(w) => self.pin_holder(w),
+            _ => true,
+        };
+        holds && self.pin_shows(key) && self.pins.children.get(&key).is_some_and(|&n| n > 0)
+    }
+
+    /// Whether the pinned section lists the "Idle Agents" row of session `s`
+    /// (it starts a chain again at a pinned session, so the tree may not).
+    pub(super) fn pinned_idle_live(&self, s: SessionId) -> bool {
+        self.pin_shows(NodeKey::IdleGroup(s))
+            && self.node_live(NodeKey::Session(s))
+            && self
+                .session_children
+                .get(&s)
+                .is_some_and(|k| self.unpinned_kids(&k.idle) > 0)
+            && !self.in_idle_group(s, true)
+    }
+
+    /// The pinned section's place rows (open by default), listed or not.
+    pub(super) fn pinned_places(&self) -> Vec<NodeKey> {
+        self.pins
+            .shown
+            .iter()
+            .map(|&k| k.pinned_copy())
+            .filter(|k| matches!(k, NodeKey::Pinned(_)))
+            .collect()
+    }
+
     /// How many rows an "Other Sessions" row of the pinned section holds.
     pub(super) fn others_count(&self, place: PinPlace) -> usize {
         let (own, away) = match place {

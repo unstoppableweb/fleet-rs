@@ -173,6 +173,7 @@ pub fn render_readiness_shots(dir: &Path) -> Result<Vec<PathBuf>> {
                 worktree: id,
                 harness: s.new_session.harness.clone(),
                 route: NewSessionRoute::Default,
+                select: None,
                 model: None,
                 reasoning_effort: None,
                 permission_mode: None,

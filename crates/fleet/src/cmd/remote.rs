@@ -8,10 +8,13 @@ use std::process::ExitCode;
 use anyhow::Context as _;
 use anyhow::{Result, bail};
 use fleet_client::{Client, ClientError};
-use fleet_core::remote::{RemoteControl, RemoteDevice, RemoteKind, RemoteState};
+use fleet_core::Change;
+use fleet_core::remote::{
+    MessagingChange, MessagingChannel, RemoteControl, RemoteDevice, RemoteKind, RemoteState,
+};
 use fleet_protocol::{ErrorCode, SubscriptionFilter, Topics};
 
-use crate::cli::RemoteCommand;
+use crate::cli::{MESSAGING_NOTE, MessagingCommand, MessagingSwitch, RemoteCommand};
 use crate::ctx::Ctx;
 use crate::out::{Table, json, line, note};
 use crate::render::terminal_safe;
@@ -57,6 +60,9 @@ async fn execute(ctx: &Ctx, command: RemoteCommand) -> Result<()> {
     let client = ctx.client().await?;
     let remote = match command {
         RemoteCommand::Status => client.get_remote_control().await?,
+        RemoteCommand::Messaging { command } => {
+            return messaging(ctx, &client, command.unwrap_or(MessagingCommand::Show)).await;
+        }
         RemoteCommand::Enable { name } => client.set_remote_control(Some(true), name).await?,
         RemoteCommand::Disable => client.set_remote_control(Some(false), None).await?,
         RemoteCommand::Remove { device } => client.remove_remote_device(device).await?,
@@ -76,6 +82,65 @@ async fn execute(ctx: &Ctx, command: RemoteCommand) -> Result<()> {
     } else {
         print_status(&remote)?;
     }
+    Ok(())
+}
+
+fn setting<T>(value: Option<T>, clear: bool) -> Change<T> {
+    if clear {
+        Change::Reset
+    } else {
+        value.map_or(Change::Keep, Change::Set)
+    }
+}
+
+async fn messaging(ctx: &Ctx, client: &Client, command: MessagingCommand) -> Result<()> {
+    use MessagingChannel::{Discord, Slack, Telegram};
+
+    let change = match command {
+        MessagingCommand::Show => None,
+        MessagingCommand::Master { enabled } => Some(MessagingChange::Master {
+            enabled: enabled == MessagingSwitch::On,
+        }),
+        MessagingCommand::Channel {
+            channel,
+            enabled,
+            worktree,
+            clear_worktree,
+            model,
+            clear_model,
+        } => Some(MessagingChange::Channel {
+            channel,
+            enabled: enabled.map(|value| value == MessagingSwitch::On),
+            worktree: setting(worktree, clear_worktree),
+            model: setting(model, clear_model),
+        }),
+    };
+    let settings = match change {
+        Some(change) => client.set_remote_messaging(change).await?,
+        None => client.get_remote_messaging().await?,
+    };
+    if ctx.json {
+        return json(&settings).map_err(Into::into);
+    }
+    let switch = |enabled| if enabled { "on" } else { "off" };
+    line(&format!("master: {}", switch(settings.master)))?;
+    let mut table = Table::new(&["CHANNEL", "ENABLED", "WORKTREE", "MODEL"]);
+    for channel in [Slack, Telegram, Discord] {
+        let name = channel.as_str();
+        let Some(target) = settings.channels.get(name) else {
+            continue;
+        };
+        table.row(vec![
+            name.to_owned(),
+            switch(target.enabled).to_owned(),
+            target
+                .worktree
+                .map_or_else(|| "-".into(), |id| id.to_string()),
+            printable(target.model.as_deref().unwrap_or("-")),
+        ]);
+    }
+    table.print("No messaging channels.")?;
+    line(MESSAGING_NOTE)?;
     Ok(())
 }
 

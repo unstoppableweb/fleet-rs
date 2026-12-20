@@ -10,6 +10,7 @@ mod idle_agents;
 mod import;
 mod interrupted;
 mod mcp_form;
+mod nav_filter;
 mod new_session;
 mod overlay;
 mod plugin_forms;
@@ -45,6 +46,8 @@ pub use question::{
 };
 pub use session::{SessionView, bind_keys as bind_transcript_keys};
 pub use session_controls::SessionControls;
+#[cfg(feature = "headless")]
+pub(crate) use sidebar::LIST_TOP as SIDEBAR_LIST_TOP;
 pub use sidebar::Sidebar;
 pub use status_bar::StatusBar;
 pub use tabs::tab_bar;

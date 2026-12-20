@@ -16,6 +16,7 @@ use fleet_core::{Capabilities, EndpointId, OperationId, SessionId, Timestamp};
 use fleet_harness::acp::{AcpFailure, ForkDiscard};
 use fleet_harness::agent_build::{reserved_var, retired_path_edit, valid_path_entry};
 use fleet_harness::endpoint::{GatewayEnvNames, ResolvedAuth, ResolvedEndpoint};
+use fleet_harness::spi::SelectTemplate;
 use fleet_harness::{
     AgentInfo, EventSink, HarnessDriver, HarnessError, HarnessSession, ListChanged, SessionSpec,
 };
@@ -25,6 +26,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::agents::{AcpAgentConfig, EndpointEnvMapping};
+use crate::catalog::Catalog;
 use crate::connection::AgentCaps;
 use crate::env::InheritedEnv;
 use crate::lifecycle::{
@@ -177,12 +179,13 @@ pub struct AcpDriver {
     /// has).
     offers: Mutex<HashMap<(CompactString, Option<EndpointId>), Offers>>,
     /// The daemon's "what `list_harnesses` answers changed" callback.
-    changed: Changed,
+    changed: Arc<Changed>,
+    catalog: Catalog,
 }
 
 /// The registered [`ListChanged`] callback, if any.
 #[derive(Default)]
-struct Changed(Mutex<Option<ListChanged>>);
+pub(crate) struct Changed(Mutex<Option<ListChanged>>);
 
 impl std::fmt::Debug for Changed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -196,7 +199,7 @@ impl std::fmt::Debug for Changed {
 
 impl Changed {
     /// Calls the callback (outside the lock).
-    fn notify(&self) {
+    pub(crate) fn notify(&self) {
         let callback = self.0.lock().clone();
         if let Some(callback) = callback {
             callback();
@@ -210,7 +213,8 @@ struct Offers {
     catalog: CancellationToken,
     models: Vec<ModelInfo>,
     effort: bool,
-    selects: Vec<SelectOptionInfo>,
+    advertised_selects: bool,
+    selects: Option<Vec<SelectOptionInfo>>,
 }
 
 fn offer_key(
@@ -256,12 +260,11 @@ impl AcpDriver {
             }
         }
         let key = (agent.id.clone(), endpoint);
-        if let Some(mut selects) = selects
-            && (!selects.is_empty() || offers.contains_key(&key))
-        {
+        if let Some(mut selects) = selects {
             let current = offers.entry(key).or_default();
             if current.catalog.is_cancelled() {
-                current.selects.clear();
+                current.selects = None;
+                current.advertised_selects = false;
             }
             current.catalog = catalog;
             if !defaults_known {
@@ -269,14 +272,19 @@ impl AcpDriver {
                     option.default_value = current
                         .selects
                         .iter()
+                        .flatten()
                         .find(|old| old.id == option.id)
                         .and_then(|old| old.default_value.as_ref())
                         .filter(|default| option.values.iter().any(|value| &value.id == *default))
                         .cloned();
                 }
             }
-            changed |= current.selects != selects;
-            current.selects = selects;
+            changed |= current.selects.as_ref().map_or_else(
+                || !selects.is_empty() || agent.catalog_command.is_some(),
+                |old| old != &selects,
+            );
+            current.advertised_selects |= !selects.is_empty();
+            current.selects = Some(selects);
         }
         changed
     }
@@ -326,11 +334,13 @@ impl AcpDriver {
         {
             tracing::warn!(agent = %agent.id, "peer_request_window is not supported; using one session per process");
         }
+        let supervisor = supervisor.unwrap_or_default();
         Self {
             agents,
             default_agent,
+            catalog: Catalog::new(supervisor.clone()),
             pool: Pool::new(
-                supervisor.unwrap_or_default(),
+                supervisor,
                 PoolConfig {
                     idle_ttl,
                     init_timeout,
@@ -348,8 +358,13 @@ impl AcpDriver {
             learned: Mutex::new(HashMap::new()),
             lifecycle: Arc::default(),
             offers: Mutex::new(HashMap::new()),
-            changed: Changed::default(),
+            changed: Arc::default(),
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn catalog_tasks(&self) -> usize {
+        self.catalog.task_count()
     }
 
     /// Live agent processes currently pooled.
@@ -518,6 +533,7 @@ fn valid_proxy_mapping(mapping: &EndpointEnvMapping, windows: bool, env_key: Opt
                         let folded = windows.then(|| name.to_ascii_uppercase());
                         let key = folded.as_deref().unwrap_or(name);
                         !reserved_var(key)
+                            && key != "FLEET_SESSION_ID"
                             && !matches!(key, SESSION_HOME_ENV | SESSION_CREDENTIAL_ENV)
                     }
             };
@@ -844,20 +860,30 @@ impl HarnessDriver for AcpDriver {
             .unwrap_or_default()
     }
 
-    fn select_options_for_route(
+    fn warm_select_catalog(&self, agent: &str) {
+        if let Ok(config) = self.resolve(Some(agent)) {
+            self.catalog.warm(config, self.changed.clone());
+        }
+    }
+
+    fn select_templates(&self, agent: &str) -> Vec<SelectTemplate> {
+        self.agents
+            .get(agent)
+            .and_then(|config| self.catalog.get(config))
+            .unwrap_or_default()
+    }
+
+    fn observed_select_options(
         &self,
         agent: Option<&str>,
         endpoint: Option<EndpointId>,
-    ) -> Vec<SelectOptionInfo> {
-        let Ok(config) = self.resolve(agent) else {
-            return Vec::new();
-        };
+    ) -> Option<Vec<SelectOptionInfo>> {
+        let config = self.resolve(agent).ok()?;
         self.offers
             .lock()
             .get(&(config.id.clone(), endpoint))
             .filter(|offers| !offers.catalog.is_cancelled())
-            .map(|offers| offers.selects.clone())
-            .unwrap_or_default()
+            .and_then(|offers| offers.selects.clone())
     }
 
     fn catalog_routes(&self, agent: &str) -> Option<Vec<EndpointId>> {
@@ -868,7 +894,8 @@ impl HarnessDriver for AcpDriver {
             .iter()
             .filter(|((id, _), offers)| {
                 id == agent
-                    && (!offers.catalog.is_cancelled()
+                    && ((!offers.catalog.is_cancelled()
+                        && (config.catalog_command.is_some() || offers.advertised_selects))
                         || !offers.models.is_empty()
                         || offers.effort)
             })
@@ -1018,6 +1045,7 @@ impl HarnessDriver for AcpDriver {
                     },
                     spec.launch_check().as_ref(),
                     Some(spec.session),
+                    spec.credential.as_ref(),
                 )
                 .await?;
             let conn = slot.connection();
@@ -1097,11 +1125,12 @@ impl HarnessDriver for AcpDriver {
     }
 
     fn begin_shutdown(&self, cutoff: tokio::time::Instant) {
+        self.catalog.close(cutoff);
         self.pool.begin_shutdown(cutoff);
     }
 
     async fn shutdown(&self) {
-        self.pool.shutdown().await;
+        tokio::join!(self.pool.shutdown(), self.catalog.shutdown());
     }
 }
 
@@ -1308,6 +1337,41 @@ mod close_retry_tests {
             "{error}"
         );
         assert!(!home.path().join("acp").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_close_recovery_strips_session_identity() {
+        let home = tempfile::tempdir().unwrap();
+        let marker = home.path().join("checked");
+        let script = r#"
+            test -z "${FLEET_SESSION_ID+x}" &&
+            test -z "${FLEET_SESSION_CREDENTIAL+x}" &&
+            test "$FLEET_SESSION_HOME" = probe && : > "$1"
+        "#;
+        let agent = AcpAgentConfig::new("fixture", "/bin/sh")
+            .args(["-c", script, "fixture", marker.to_str().unwrap()])
+            .env("FLEET_SESSION_ID", "stale")
+            .env("FLEET_SESSION_CREDENTIAL", "stale");
+        let driver = AcpDriver::new(AcpDriverConfig::new().agent(agent));
+        let mut spec = SessionSpec::new(SessionId::new(), HarnessKind::Acp, home.path().into());
+        spec.env_inherit = fleet_harness::EnvInherit::All;
+        spec.env
+            .push(("FLEET_SESSION_HOME".into(), Some("probe".into())));
+        spec.acp_journal = Some(Arc::new(RetryJournal {
+            store: Store::open(home.path().join("fleet.db"), StoreConfig::default()).unwrap(),
+            saturate_after_begin: None,
+        }));
+        let key = NativeKey {
+            namespace: Namespace {
+                agent: "fixture".into(),
+                store: NativeStore::Primary,
+            },
+            native_id: "synthetic".into(),
+        };
+        let _ = driver.retry_acp_close(spec, key, OperationId::new()).await;
+        driver.shutdown().await;
+        assert!(marker.exists(), "unsafe recovery environment");
     }
 
     struct RetryJournal {

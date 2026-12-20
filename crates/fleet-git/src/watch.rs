@@ -55,10 +55,12 @@
 //! directory is probed: that proves the stream live but cannot reveal a dead
 //! repository root. The caller covers that case by rescanning until
 //! [`MirrorWatcher::has_delivered`] says the stream has delivered a real
-//! event for each root it depends on (tracked per [`Roots`]; a mirror whose
-//! probe gave up is in the same state). A re-watch (the stream is rebuilt when `worktrees/` is deleted and
-//! recreated) is established and probed the same way, and the batch that caused
-//! it is delivered, with its `Overflow` that tells the consumer to rescan, only
+//! event for each root it depends on (tracked per [`Roots`]). A mirror whose
+//! probe gave up is also rescanned. Its first real event per root includes an
+//! [`WatchEvent::Overflow`] to cover changes missed before delivery began.
+//! A re-watch (the stream is rebuilt when `worktrees/` is deleted and recreated)
+//! is established and probed the same way, and the batch that caused it is
+//! delivered, with its `Overflow` that tells the consumer to rescan, only
 //! afterwards.
 //!
 //! Every build registers all its paths with one `commit()`, so it is one stream
@@ -213,8 +215,8 @@ pub enum WatchEvent {
     /// Exact non-remote refs that moved (branches, tags, stash, notes, etc.).
     /// Consumers refresh only explicit comparison-base dependents.
     LocalRefsChanged(Vec<CompactString>),
-    /// Events may have been lost (OS overflow, watcher error, or the
-    /// `worktrees` directory itself was removed): rescan everything.
+    /// Events may have been lost (OS overflow, watcher error, an unproven
+    /// start, or removal of `worktrees/`): rescan everything.
     Overflow,
 }
 
@@ -295,6 +297,10 @@ const PROBE_PREFIX: &str = ".fleet-probe-";
 
 /// How many streams `start` builds before giving up on one that is dead.
 const ATTEMPTS: u32 = 3;
+
+/// In `Shared::delivered`, request a rescan when a root first reports an
+/// event after a mirror probe gave up. The low bits hold the proven roots.
+const RESCAN_ON_FIRST_DELIVERY: u8 = 1 << 3;
 
 /// Distinguishes the probe files of one attempt from those of any other.
 static NONCE: AtomicU64 = AtomicU64::new(0);
@@ -483,7 +489,7 @@ struct Shared {
     probe: Option<Probe>,
     /// The roots the stream is known to deliver for: a root is in when a real
     /// event (not a probe file) arrived from under it, and all of a mirror's
-    /// when its probe heard them all.
+    /// when its probe heard them all. Also holds `RESCAN_ON_FIRST_DELIVERY`.
     delivered: AtomicU8,
     /// Which directory `worktrees/` was when the stream was built (device,
     /// inode, birth time), `None` if it did not exist.
@@ -560,7 +566,13 @@ impl Shared {
                             continue;
                         }
                         if let Ok(rel) = path.strip_prefix(&self.mirror) {
-                            self.delivered.fetch_or(Roots::of(rel).0, Ordering::Release);
+                            let root = Roots::of(rel).0;
+                            let previous = self.delivered.fetch_or(root, Ordering::Release);
+                            let first_delivery = previous & root == 0;
+                            if first_delivery && previous & RESCAN_ON_FIRST_DELIVERY != 0 {
+                                p.overflow = true;
+                                touched = true;
+                            }
                         }
                         match classify(&self.mirror, path, self.layout) {
                             Some(Hit::Worktree(name)) => {
@@ -706,14 +718,21 @@ fn establish_with(
             Liveness::Live => {
                 // A mirror's probe heard every root it watches.
                 if shared.layout == Layout::Mirror {
-                    shared.delivered.fetch_or(Roots::ALL.0, Ordering::Release);
+                    shared.delivered.store(Roots::ALL.0, Ordering::Release);
                 }
-                break;
+                return Ok(());
             }
             Liveness::Silent => break,
             Liveness::Dead if attempt == ATTEMPTS => break,
             Liveness::Dead => {}
         }
+    }
+    if probe.is_some() && shared.layout == Layout::Mirror {
+        // Events from before this point (possibly from a discarded stream)
+        // cannot cover writes the caller makes after an unproven start.
+        shared
+            .delivered
+            .store(RESCAN_ON_FIRST_DELIVERY, Ordering::Release);
     }
     Ok(())
 }
@@ -774,9 +793,9 @@ impl MirrorWatcher {
     /// missing), that joins the stream so that hearing from it proves the
     /// stream live (see the module docs).
     ///
-    /// On macOS this returns once the watch is effective, which can take
-    /// seconds on a loaded machine and at most [`WatchConfig::probe_wait`]:
-    /// call it where blocking is fine (`spawn_blocking`).
+    /// On macOS this waits up to [`WatchConfig::probe_wait`] for the watch to
+    /// prove it is effective. Check [`Self::has_delivered`] before relying on
+    /// per-path events alone. Call it where blocking is fine (`spawn_blocking`).
     pub fn start(
         mirror: &Path,
         control_dir: &Path,
@@ -871,7 +890,7 @@ impl MirrorWatcher {
     #[must_use]
     pub fn has_delivered(&self, roots: Roots) -> bool {
         !cfg!(target_os = "macos")
-            || Roots(self.shared.delivered.load(Ordering::Acquire)).contains(roots)
+            || Roots(self.shared.delivered.load(Ordering::Acquire) & Roots::ALL.0).contains(roots)
     }
 }
 
@@ -1325,7 +1344,7 @@ mod tests {
     }
 
     fn delivered(shared: &Shared) -> Roots {
-        Roots(shared.delivered.load(Ordering::Acquire))
+        Roots(shared.delivered.load(Ordering::Acquire) & Roots::ALL.0)
     }
 
     #[test]
@@ -1363,10 +1382,11 @@ mod tests {
             shared,
             Duration::from_secs(30),
             true,
-            |s| {
+            |_| {
                 built += 1;
                 if builds.pop().expect("a build was not expected") {
-                    build_watcher(s)
+                    notify::recommended_watcher(|_: notify::Result<Event>| {})
+                        .map_err(|e| GitError::Watch(e.to_string()))
                 } else {
                     Err(GitError::Watch("worktrees/ was pruned meanwhile".into()))
                 }
@@ -1429,6 +1449,34 @@ mod tests {
         let (out, _) = establish_judged(&user, vec![true], vec![Liveness::Live]);
         assert!(out.is_ok());
         assert_eq!(delivered(&user), Roots::NONE);
+    }
+
+    #[test]
+    fn first_delivery_after_an_unproven_mirror_start_requests_a_rescan() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (shared, _, root) = probed(tmp.path());
+        let (out, _) = establish_judged(&shared, vec![true], vec![Liveness::Silent]);
+        out.expect("the unproven stream is kept");
+        assert!(!delivered(&shared).contains(Roots::WORKTREES));
+
+        // The stream misses an early write and only reports a later change
+        // from another worktree. A rescan must cover the missed write before
+        // the consumer can rely on the stream alone.
+        let late_change = || created(root.join("worktrees/late/index"));
+        shared.on_event(Ok(late_change()));
+        assert!(delivered(&shared).contains(Roots::WORKTREES));
+        let batch = shared.take();
+        assert!(batch.dirty.contains("late"));
+        assert!(
+            batch.overflow,
+            "the first delivery must cover the startup gap"
+        );
+
+        shared.on_event(Ok(late_change()));
+        assert!(
+            !shared.take().overflow,
+            "the rescan is needed once per root"
+        );
     }
 
     #[test]

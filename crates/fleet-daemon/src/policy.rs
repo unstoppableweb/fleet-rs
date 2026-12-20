@@ -15,7 +15,7 @@ use fleet_protocol::RequestBody;
 use fleet_protocol::error::ErrorCode;
 use fleet_protocol::handshake::ClientInfo;
 
-use crate::ctx::Caller;
+use crate::ctx::{Caller, Evidence};
 use crate::error::{ServiceError, ServiceResult};
 
 /// The only reads Remote Control may call. They read rows the mirror and
@@ -45,8 +45,9 @@ pub const REMOTE_READS: &[&str] = &[
 /// Until then, every remote change fails closed.
 pub const REMOTE_CHANGES: &[&str] = &[];
 
-/// The person-only methods a local agent session (`Caller::Session`) may call
-/// when the person opted in with `[mcp_servers] agent_sign_in = true` in
+/// These methods require a local agent's session ID, harness root and verified
+/// process tree for the opt-in exception. The person enables it with
+/// `[mcp_servers] agent_sign_in = true` in
 /// `config.toml` ([`AgentGrants::mcp_sign_in`]): starting, waiting for,
 /// finishing and cancelling a managed MCP server's OAuth sign-in. The person
 /// still approves the sign-in in the browser. Signing out (`mcp_sign_out`)
@@ -191,6 +192,8 @@ pub fn authority(body: &RequestBody) -> Authority {
         | R::CancelCanopySignIn { .. }
         | R::CanopySignOut(..)
         | R::SetRemoteControl { .. }
+        | R::GetRemoteMessaging
+        | R::SetRemoteMessaging(_)
         | R::OpenRemotePairing
         | R::CloseRemotePairing
         | R::DecideRemotePairing { .. }
@@ -471,7 +474,10 @@ pub fn enforce(
     // caller, whatever the person opted in to.
     if grants.mcp_sign_in
         && why == PersonOnly::AccountBinding
-        && matches!(caller, Caller::Session(_))
+        && let Caller::Session(agent) = caller
+        && agent.session.is_some()
+        && agent.harness.is_some()
+        && matches!(agent.evidence, Evidence::Tree | Evidence::Both)
         && AGENT_MCP_SIGN_IN.contains(&method)
     {
         return Ok(Admitted::AgentMcpSignIn);

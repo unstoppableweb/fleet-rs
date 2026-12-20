@@ -79,7 +79,7 @@ impl EnvPolicy {
         Self::allowlist(SAFE_ENV_ALLOWLIST)
     }
 
-    /// Add the fixed Unix search directories before applying later launch edits.
+    /// Append missing Unix fallback directories to the effective nonempty PATH.
     #[must_use]
     pub fn with_harness_path(self) -> Self {
         let path = match self.ops.iter().rev().find(|op| match op {
@@ -94,8 +94,8 @@ impl EnvPolicy {
             },
         };
         match path.as_deref().and_then(harness_path) {
-            Some(path) => self.set("PATH", path),
-            None => self,
+            Some(normalized) if path.as_ref() != Some(&normalized) => self.set("PATH", normalized),
+            _ => self,
         }
     }
 
@@ -246,6 +246,8 @@ pub struct SpawnSpec {
     pub(crate) label: Option<String>,
     pub(crate) priority: Priority,
     pub(crate) stderr_tail_bytes: Option<usize>,
+    pub(crate) log_stderr: bool,
+    pub(crate) private_stderr: bool,
 }
 
 impl SpawnSpec {
@@ -263,6 +265,8 @@ impl SpawnSpec {
             label: None,
             priority: Priority::Normal,
             stderr_tail_bytes: None,
+            log_stderr: true,
+            private_stderr: false,
         }
     }
 
@@ -361,6 +365,21 @@ impl SpawnSpec {
         self
     }
 
+    /// Capture stderr for caller-side redaction without forwarding debug lines.
+    #[must_use]
+    pub fn capture_only_stderr(mut self) -> Self {
+        self.log_stderr = false;
+        self
+    }
+
+    /// Keep the full byte tail without forwarding stderr to tracing.
+    #[must_use]
+    pub fn private_stderr(mut self) -> Self {
+        self.private_stderr = true;
+        self.log_stderr = false;
+        self
+    }
+
     /// The program being run.
     #[must_use]
     pub fn program(&self) -> &OsStr {
@@ -454,6 +473,10 @@ mod tests {
             env_of(&policy).get("PATH").is_none_or(Option::is_none),
             "explicit PATH removal must win"
         );
+        let policy = EnvPolicy::inherit()
+            .set("PATH", "/fixture/bin")
+            .remove("PATH");
+        assert_eq!(env_of(&policy.with_harness_path()).get("PATH"), Some(&None));
     }
 
     #[test]
