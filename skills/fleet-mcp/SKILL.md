@@ -631,8 +631,11 @@ turn until `fleet_session_approve` is called.
 Antigravity `full_access` works like Claude and Codex: it trusts the configured agent
 binary and its working directory. Fleet does not check the tool kind, title, command,
 MCP server, or arguments for automatic approval. Fleet selects `allow_once` for the
-first request of a live tool with unambiguous turn ownership. It cancels other
-permission requests without a card. This includes requests with no `allow_once` option.
+first request of a live tool with unambiguous turn ownership. Fleet reopens the
+agent between turns when its tool ID history needs renewal and it is safe to do so.
+If history fills mid-turn, new live commands offering `allow_once` need a person.
+Approvals also go to a person while a reopen is blocked. During automatic approval,
+repeats for tracked IDs and missing `allow_once` cancel with a notice, not a card.
 Actual question forms still need the person. A running delegate keeps its mode after
 its parent is downgraded.
 

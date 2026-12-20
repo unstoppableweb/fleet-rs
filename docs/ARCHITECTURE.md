@@ -7066,14 +7066,24 @@ Antigravity FullAccess works like Claude and Codex: it trusts the configured
 agent binary and its working directory. Fleet does not check the tool kind,
 title, command, MCP server, or arguments for automatic approval. Fleet selects
 `allow_once` only for the first permission request of a live, announced tool
-with unambiguous turn ownership. It cancels other permission requests without
-a card, including when `allow_once` is missing or the tool ID recurs in a later
-turn. A later refusal cannot block an otherwise eligible first request. Fleet
-keeps a bounded history of tool IDs for the session. If it cannot track a new
-ID, it cancels the request. The 32-request turn limit does not apply to
+with unambiguous turn ownership. Missing `allow_once`, repeated requests and
+recurring tool IDs cancel with a notice, not a card. A later refusal cannot
+block an otherwise eligible first request. The 32-request turn limit does not apply to
 Antigravity. This policy also covers permission requests for `AskUserQuestion`
 and `ExitPlanMode`; actual question forms still require a person. The adapter's
 `permission_auto_approved` notice stays internal.
+
+The Antigravity router owns tool IDs for one route. The first observation
+binds the ID to a prompt generation; the first request consumes its chance
+even on refusal. Never evict an ID on that route: a replay could look new.
+Never treat lack of storage as a previous denial.
+
+| Route history | Action |
+| --- | --- |
+| Below 4,096 IDs | Check first request, live announcement and authority as usual. |
+| At or above 4,096 IDs | Finish the turn with room for up to 8,192 IDs total. Before releasing the turn, the adapter withdraws automatic authority. The daemon reopens before the next FullAccess turn when safe. Until then approvals go to the person. Only a fresh route starts with empty history. |
+| No room for a new ID during the turn | Never grant automatically. For a live announced tool offering `allow_once` that can be shown, show a blocking approval with the reason. Keep `AskUserQuestion` and `ExitPlanMode` permission requests on the cardless path. Tracked IDs keep their original checks. |
+
 A running delegate keeps its mode after its parent is downgraded.
 An oversized reject-only permission request can receive a JSON-RPC internal error instead of `cancelled`.
 A duplicate permission request is answered when the event sink takes its cancellation.

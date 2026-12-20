@@ -1856,6 +1856,61 @@ async fn agy_full_access_does_not_ask_at_the_turn_permission_cap() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn agy_full_access_crosses_the_history_boundary_then_requests_reopen() {
+    run_agy_full_access(async |peer| {
+        peer.session.shared.turns.lock().opening = false;
+        peer.announce("earlier", "run_command").await;
+        peer.finish().await;
+        peer.start().await;
+        peer.announce(TOOL, "run_command").await;
+        peer.ask(1, TOOL, target(), false);
+        peer.reply_without_card(1, json!({"outcome":"selected","optionId":"allow"}))
+            .await;
+        peer.session.refused.seed_permission_history(4094);
+        peer.announce("fresh", "run_command").await;
+        peer.ask(2, "fresh", target(), false);
+        peer.reply_without_card(2, json!({"outcome":"selected","optionId":"allow"}))
+            .await;
+        peer.ask(3, TOOL, target(), false);
+        peer.reply_without_card(3, json!({"outcome":"cancelled"}))
+            .await;
+        assert_eq!(peer.session.automatic_withdrawal(), None);
+        peer.finish().await;
+        assert_eq!(peer.session.automatic_withdrawal(), Some(false));
+        assert!(matches!(
+            peer.event().await,
+            HarnessEvent::AutomaticWithdrawn { at_open: false }
+        ));
+        peer.start().await;
+        peer.announce("waiting-for-reopen", "run_command").await;
+        peer.ask(4, "waiting-for-reopen", target(), false);
+        peer.manual(4, None).await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn agy_full_access_shows_untracked_live_requests_instead_of_denying_them() {
+    run_agy_full_access(async |peer| {
+        peer.announce("tracked", "run_command").await;
+        peer.session.refused.seed_permission_history(8191);
+        peer.ask(1, "tracked", target(), false);
+        peer.reply_without_card(1, json!({"outcome":"selected","optionId":"allow"}))
+            .await;
+        peer.ask(2, "tracked", target(), false);
+        peer.reply_without_card(2, json!({"outcome":"cancelled"}))
+            .await;
+        peer.announce(TOOL, "run_command").await;
+        peer.ask(3, TOOL, target(), false);
+        peer.manual(3, Some("history")).await;
+        peer.announce("another", "run_command").await;
+        peer.ask(4, "another", target(), false);
+        peer.manual(4, Some("history")).await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn agy_full_access_cancels_a_late_request_for_a_recurring_tool_id() {
     run_agy_full_access(async |peer| {
         peer.announce(TOOL, "write_file").await;
@@ -1863,8 +1918,12 @@ async fn agy_full_access_cancels_a_late_request_for_a_recurring_tool_id() {
         peer.start().await;
         peer.announce(TOOL, "write_file").await;
         peer.ask(1, TOOL, target(), false);
-        peer.reply_without_card(1, json!({"outcome":"cancelled"}))
-            .await;
+        assert_eq!(peer.reply(1).await["result"]["outcome"]["outcome"], "cancelled");
+        assert!(matches!(
+            peer.event().await,
+            HarnessEvent::Event(EventKind::Notice { notice })
+                if notice.code == "permission_request_cancelled" && notice.severity == Severity::Error
+        ));
     })
     .await;
 }

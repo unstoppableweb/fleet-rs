@@ -8081,7 +8081,23 @@ impl Actor {
                 None
             };
             let target = target.filter(|_| !routed);
-            let proof = if !first {
+            let history_overflow = agy_full_access
+                && !first
+                && self
+                    .refused
+                    .permission_history_overflowed_for(tool_call.tool_call_id.0.as_ref());
+            let show_overflow = history_overflow
+                && announced
+                && once.is_some()
+                && !routed
+                && !self.defer_flush
+                && self.compact_deadline.is_none()
+                && !status.is_some_and(|status| crate::translate::map_status(status).is_terminal());
+            let proof = if history_overflow {
+                Err("the agent's tool permission history is full")
+            } else if !first && antigravity {
+                Err("this tool ID was already used or belongs to another turn")
+            } else if !first {
                 Err("this tool already had a permission request in this turn")
             } else if !announced {
                 Err("this turn did not announce a live tool call")
@@ -8101,8 +8117,16 @@ impl Actor {
                         .and_then(|()| once.ok_or("the agent did not offer a one-time allow")),
                 )
             };
-            if agy_full_access && automatic.as_ref().is_some_and(Result::is_err) {
+            if agy_full_access
+                && !show_overflow
+                && let Some(Err(why)) = automatic
+            {
                 cancel_permission(responder);
+                self.out.push(notice_event(
+                    Severity::Error,
+                    "permission_request_cancelled",
+                    format!("Full-access tool permission cancelled: {why}"),
+                ));
                 break 'prepare None;
             }
             let tool = self
@@ -8195,6 +8219,12 @@ impl Actor {
                                     Severity::Info,
                                     "permission_auto_approved",
                                     "Tool permission auto-approved in full access",
+                                ));
+                            } else if antigravity && matches!(result, Ok(Decision::Cancelled)) {
+                                self.out.push(notice_event(
+                                    Severity::Warning,
+                                    "permission_request_cancelled",
+                                    "Full-access tool permission was cancelled before the allow could be sent",
                                 ));
                             } else if matches!(result, Err(HarnessError::Closed)) {
                                 self.out.push(notice_event(Severity::Warning, "permission_auto_approve_failed", "A full-access tool permission could not be answered: the connection is gone"));
@@ -8627,6 +8657,17 @@ impl Actor {
     fn clear_turn(&mut self) -> Option<ActiveTurn> {
         self.collect_refusals();
         self.cancel_pending_approvals();
+        if self.refused.permission_history_needs_reopen() {
+            let mut turns = self.shared.turns.lock();
+            if turns.automatic {
+                turns.withdraw();
+                self.out.push(notice_event(
+                    Severity::Info,
+                    "permission_history_reopen",
+                    "Antigravity needs a fresh connection to continue automatic approvals after this turn",
+                ));
+            }
+        }
         let mut active = self.shared.take_turn();
         if let Some(active) = active.as_mut() {
             self.record_cancelled_approvals(std::mem::take(&mut active.cancelled_approvals));
