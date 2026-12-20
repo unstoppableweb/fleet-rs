@@ -44,6 +44,7 @@ use fleet_core::attachment::{
     disk_name,
 };
 use fleet_core::event::{ContentBlock, TurnInput};
+use fleet_core::file_lock::FileLock;
 use fleet_protocol::StagedAttachment;
 
 use crate::config::Paths;
@@ -623,6 +624,7 @@ impl Attachments {
                 fs::TryLockError::WouldBlock => ServiceError::conflict("staged uploads are in use"),
                 fs::TryLockError::Error(error) => internal("lock the uploads folder", &error),
             })?;
+            let _shared = FileLock::adopt(Arc::clone(&parent.fd));
             let dir = parent.child(STAGED).map_err(|e| internal("create the uploads folder", &e))?;
             let waiting = dir.count().map_err(|e| internal("list the uploads folder", &e))?;
             if waiting >= MAX_STAGED_PER_SESSION {
@@ -669,7 +671,7 @@ impl Attachments {
         &self,
         session: SessionId,
         send: Option<Vec<AttachmentRequest>>,
-    ) -> ServiceResult<Option<Arc<File>>> {
+    ) -> ServiceResult<Option<FileLock<Arc<File>>>> {
         if matches!(&send, Some(files) if files.is_empty()) {
             return Ok(None);
         }
@@ -704,12 +706,13 @@ impl Attachments {
                     return Ok(None);
                 }
                 dir.fd.try_lock_shared()?;
+                let lock = FileLock::adopt(dir.fd);
                 if uploads.into_iter().any(|(path, resolved)| {
                     resolved.is_none() || path.canonicalize().ok() != resolved
                 }) {
                     return Err(io::ErrorKind::InvalidInput.into());
                 }
-                return Ok(Some(dir.fd));
+                return Ok(Some(lock));
             }
             let folder = match store
                 .cleanup_root()

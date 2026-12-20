@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
+use fleet_core::file_lock::FileLock;
 #[cfg(unix)]
 use rustix::fs::{FlockOperation, flock};
 use tokio::time::Instant;
@@ -131,7 +132,7 @@ fn is_executable(path: &Path) -> bool {
 /// Exclusive advisory lock serializing daemon spawns. Released on drop.
 #[derive(Debug)]
 struct SpawnLock {
-    _file: File,
+    _file: FileLock,
 }
 
 impl SpawnLock {
@@ -155,7 +156,9 @@ impl SpawnLock {
             .open(&paths.spawn_lock)
             .map_err(lock_err)?;
         match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(Some(Self { _file: file })),
+            Ok(()) => Ok(Some(Self {
+                _file: FileLock::adopt(file),
+            })),
             Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
             Err(errno) => Err(lock_err(errno.into())),
         }
@@ -184,7 +187,9 @@ impl SpawnLock {
         let file =
             acl::open_private_file_until(&paths.spawn_lock, true, deadline).map_err(lock_err)?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(Self { _file: file })),
+            Ok(()) => Ok(Some(Self {
+                _file: FileLock::adopt(file),
+            })),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(error)) => Err(lock_err(error)),
         }
