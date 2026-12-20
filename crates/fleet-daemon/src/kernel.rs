@@ -507,7 +507,7 @@ fn bound_harness_selects(harnesses: &mut [HarnessInfo]) {
 
 #[derive(Debug)]
 pub(crate) struct McpListGuard {
-    call: bool,
+    call: Option<Arc<crate::reach::Reach>>,
     #[cfg(unix)]
     peer: Option<crate::server::ListPeer>,
     deadline: tokio::time::Instant,
@@ -531,7 +531,7 @@ impl McpListGuard {
 
     fn check_time_with(&self, now: impl FnOnce() -> tokio::time::Instant) -> ServiceResult<()> {
         let expired = now() >= self.deadline;
-        if self.call {
+        if self.call.is_some() {
             return crate::mcp_servers::stdio::check_call(
                 &self.shutdown,
                 &self.server_stop,
@@ -591,7 +591,53 @@ impl McpListGuard {
         Ok(())
     }
 
-    pub(crate) fn release<T>(
+    async fn refresh_authority(&mut self, caller: &Caller) -> ServiceResult<bool> {
+        let (Some(reach), Some((epoch, _))) = (&self.call, self.epochs) else {
+            return Ok(false);
+        };
+        if reach.authority_settled(epoch) {
+            return Ok(false);
+        }
+        let current = tokio::select! {
+            biased;
+            error = self.stopped() => return Err(error),
+            current = Kernel::mcp_authority(reach, caller) => current,
+        };
+        self.check_time()?;
+        self.epochs.as_mut().ok_or_else(Self::refused)?.0 = current?;
+        Ok(true)
+    }
+
+    pub(crate) async fn guarded<T>(
+        &mut self,
+        sessions: &SessionManager,
+        caller: &Caller,
+        generation: Option<u64>,
+        mut write: impl FnMut(&mut Context<'_>) -> Poll<T>,
+    ) -> ServiceResult<T> {
+        let mut refreshes = 0;
+        let mut retry = ToolRetry::default();
+        loop {
+            let result: ServiceResult<T> = tokio::select! {
+                biased;
+                error = self.stopped() => return Err(error),
+                result = poll_fn(|cx| {
+                    ready!(self.release(cx, &mut retry, sessions, caller, generation, &mut write))?.map(Ok)
+                }) => result,
+            };
+            if let Err(error) = &result
+                && error.code == fleet_protocol::ErrorCode::Unauthorized
+                && refreshes < crate::credentials::AUTHORITY_RECHECKS
+                && self.refresh_authority(caller).await?
+            {
+                refreshes += 1;
+                continue;
+            }
+            return result;
+        }
+    }
+
+    fn release<T>(
         &self,
         cx: &mut Context<'_>,
         retry: &mut ToolRetry,
@@ -631,7 +677,8 @@ impl Kernel {
             _ => return None,
         };
         Some(McpListGuard {
-            call: matches!(body, RequestBody::CallSessionMcpTool(_)),
+            call: matches!(body, RequestBody::CallSessionMcpTool(_))
+                .then(|| Arc::clone(&self.reach)),
             #[cfg(unix)]
             peer: ctx.list_peer,
             deadline: tokio::time::Instant::now()
@@ -643,11 +690,11 @@ impl Kernel {
         })
     }
 
-    async fn mcp_authority(&self, caller: &Caller) -> ServiceResult<u64> {
+    async fn mcp_authority(reach: &crate::reach::Reach, caller: &Caller) -> ServiceResult<u64> {
         let id = *caller.session().ok_or_else(McpListGuard::refused)?;
-        self.reach
+        reach
             .settled_check(|| async {
-                let authority = self.reach.authority(caller).await;
+                let authority = reach.authority(caller).await;
                 if authority.tree != [id]
                     || authority.floor != Some(fleet_core::model::PermissionMode::FullAccess)
                 {
@@ -668,7 +715,7 @@ impl Kernel {
         let id = *caller.session().ok_or_else(McpListGuard::refused)?;
         let generation = ctx.tool_credential_generation;
         let read = async {
-            let epoch = self.mcp_authority(caller).await?;
+            let epoch = Self::mcp_authority(&self.reach, caller).await?;
             let lock = self.deps.plugins.selection_lock();
             let mut retry = ToolRetry::default();
             let (selection, opened) = loop {
@@ -717,22 +764,13 @@ impl Kernel {
         ctx: &RequestCtx,
         guard: &mut McpListGuard,
     ) -> ServiceResult<()> {
-        let caller = &ctx.caller;
-        let generation = ctx.tool_credential_generation;
-        if guard.call
-            && let Some((epoch, selection)) = guard.epochs
-            && !self.deps.credentials.authority_settled(epoch)
-        {
-            let current = tokio::select! {
-                biased;
-                error = guard.stopped() => return Err(error),
-                current = self.mcp_authority(caller) => current,
-            };
-            guard.check_time()?;
-            guard.epochs = Some((current?, selection));
-        }
-        let mut retry = ToolRetry::default();
-        poll_fn(|cx| guard.release(cx, &mut retry, &self.sessions, caller, generation, |_| ()))
+        guard
+            .guarded(
+                &self.sessions,
+                &ctx.caller,
+                ctx.tool_credential_generation,
+                |_| Poll::Ready(()),
+            )
             .await
     }
 
@@ -759,7 +797,7 @@ impl Kernel {
         guard: &mut McpListGuard,
         call: fleet_protocol::CallSessionMcpTool,
     ) -> ServiceResult<ResponseBody> {
-        use crate::mcp_servers::stdio::{StdioCall, call_stdio};
+        use crate::mcp_servers::stdio::{Dispatch, StdioCall, call_stdio};
 
         let (id, opened) = self.admit_session_mcp(ctx, guard).await?;
         let service = &self.deps.mcp_servers;
@@ -785,7 +823,7 @@ impl Kernel {
             &cwd,
             &excluded,
             call,
-            self.recheck_session_mcp(ctx, guard),
+            Dispatch::Guarded(guard, &self.sessions, ctx),
         )
         .await?;
         let result = serde_json::from_value(result)
@@ -3270,7 +3308,7 @@ async fn mcp_list_guard_stop_order() {
         (true, false, true, true, shutting_down),
     ] {
         let guard = McpListGuard {
-            call: false,
+            call: None,
             #[cfg(unix)]
             peer: None,
             deadline: tokio::time::Instant::now() + Duration::from_secs(1),

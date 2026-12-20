@@ -11,7 +11,7 @@ use fleet_harness::{EventSink, McpServerSpec, McpTransport};
 use fleet_proc::{EnvPolicy, ShutdownLadder, SpawnSpec, StdioMode, Supervisor};
 use futures::{SinkExt as _, StreamExt as _};
 use serde_json::{Value, json};
-use tokio::io::join;
+use tokio::io::{AsyncWrite, AsyncWriteExt as _, join};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep_until, timeout};
@@ -27,6 +27,18 @@ mod tests;
 const LIMIT: usize = 16;
 const DEADLINE: Duration = Duration::from_secs(60);
 
+#[cfg(all(test, unix))]
+tokio::task_local! {
+    pub(crate) static STDIN_POLL: std::cell::RefCell<futures::future::BoxFuture<'static, ()>>;
+}
+
+#[cfg(all(test, unix))]
+fn poll_stdin(cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+    STDIN_POLL
+        .try_with(|probe| probe.borrow_mut().as_mut().poll(cx))
+        .unwrap_or(std::task::Poll::Ready(()))
+}
+
 pub(crate) struct StdioCall {
     pub(crate) transport: McpTransport,
     pub(crate) tool: String,
@@ -35,6 +47,44 @@ pub(crate) struct StdioCall {
     pub(crate) cancel: CancellationToken,
     pub(crate) shutdown: CancellationToken,
     pub(crate) server_stop: CancellationToken,
+}
+
+pub(crate) enum Dispatch<'a> {
+    Guarded(
+        &'a mut crate::kernel::McpListGuard,
+        &'a crate::sessions::SessionManager,
+        &'a crate::ctx::RequestCtx,
+    ),
+    #[cfg(test)]
+    Fixture,
+}
+
+impl Dispatch<'_> {
+    async fn send(self, stdin: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> ServiceResult<()> {
+        let write = |cx: &mut std::task::Context<'_>| {
+            #[cfg(all(test, unix))]
+            std::task::ready!(poll_stdin(cx));
+            std::pin::Pin::new(&mut *stdin).poll_write(cx, bytes)
+        };
+        let written = match self {
+            Self::Guarded(guard, sessions, ctx) => {
+                guard
+                    .guarded(sessions, &ctx.caller, ctx.tool_credential_generation, write)
+                    .await?
+            }
+            #[cfg(test)]
+            Self::Fixture => std::future::poll_fn(write).await,
+        };
+        let count = written.map_err(|_| call_failed())?;
+        if count == 0 {
+            return Err(call_failed());
+        }
+        stdin
+            .write_all(&bytes[count..])
+            .await
+            .map_err(|_| call_failed())?;
+        stdin.flush().await.map_err(|_| call_failed())
+    }
 }
 
 /// Fleet applies exclusions before it assigns resolved values only to the supervised
@@ -50,7 +100,7 @@ pub(crate) async fn call_stdio(
     cwd: &Path,
     excluded: &[String],
     call: StdioCall,
-    authorize: impl Future<Output = ServiceResult<()>> + Send,
+    dispatch: Dispatch<'_>,
 ) -> ServiceResult<Value> {
     let deadline = call.deadline.min(Instant::now() + DEADLINE);
     let check = || {
@@ -66,6 +116,7 @@ pub(crate) async fn call_stdio(
         .filter(|spec| Path::new(spec.program()).is_absolute())
         .ok_or_else(call_failed)?;
     let mut child = supervisor.spawn(spec).map_err(|_| call_failed())?;
+    let mut pipe = framed(&mut child);
     let result = tokio::select! {
         biased;
         () = call.shutdown.cancelled() => Err(call_failed()),
@@ -73,16 +124,12 @@ pub(crate) async fn call_stdio(
         () = call.cancel.cancelled() => Err(call_failed()),
         () = sleep_until(deadline) => Err(call_failed()),
         result = async {
-            let mut pipe = framed(&mut child).ok_or_else(call_failed)?;
+            let pipe = pipe.as_mut().ok_or_else(call_failed)?;
             let (sender, requests) = mpsc::channel(1);
             let mut exchange = std::pin::pin!(exchange(sender, call.tool, call.arguments));
-            let dispatch = async {
-                authorize.await?;
-                check()
-            };
             tokio::select! {
                 result = &mut exchange => result,
-                relay = run_stdio(&mut pipe, requests, |_| {}, Some(Box::pin(dispatch))) => {
+                relay = run_stdio(pipe, requests, |_| {}, Some(dispatch)) => {
                     relay?;
                     exchange.await
                 },
@@ -90,7 +137,14 @@ pub(crate) async fn call_stdio(
         } => result,
     };
     let ladder = ShutdownLadder::default();
-    if result.is_ok() && check().is_ok() {
+    if let Some(mut stdout) = pipe.map(|pipe| pipe.into_inner().into_inner().0)
+        && result.is_ok()
+        && check().is_ok()
+    {
+        let drain = async {
+            let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
+            std::future::pending::<()>().await;
+        };
         tokio::select! {
             biased;
             () = call.shutdown.cancelled() => {},
@@ -98,6 +152,7 @@ pub(crate) async fn call_stdio(
             () = call.cancel.cancelled() => {},
             () = sleep_until(deadline) => {},
             _ = timeout(ladder.grace_stdin, child.wait()) => {},
+            () = drain => {},
         }
     }
     let reaped = child.shutdown(ladder).await;
@@ -374,9 +429,9 @@ async fn run_stdio<P: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     pipe: &mut Framed<P, LinesCodec>,
     mut requests: mpsc::Receiver<ManagedMcpRequest>,
     mut notify: impl FnMut(Value),
-    mut authorize: Option<futures::future::BoxFuture<'_, ServiceResult<()>>>,
+    mut dispatch: Option<Dispatch<'_>>,
 ) -> ServiceResult<()> {
-    let one_shot = authorize.is_some();
+    let one_shot = dispatch.is_some();
     let mut pending = HashMap::new();
     let mut watches = JoinSet::new();
     let mut sequence = 0u64;
@@ -436,15 +491,12 @@ async fn run_stdio<P: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 } else {
                     let wire = sequence;
                     if id.is_some() { message["id"] = json!(wire); }
-                    let line = message.to_string();
+                    let mut line = message.to_string();
                     if line.len() > MAX_MANAGED_MCP_LINE || id.as_ref().is_some_and(|id|
                         pending.len() == LIMIT || watches.len() >= 2 * LIMIT || pending.values().any(|active| active.id == *id))
                     {
                         let _ = reply.send(unavailable(id.as_ref().unwrap_or(&Value::Null)));
                         continue;
-                    }
-                    if one_shot && message["method"] == "tools/call" {
-                        authorize.take().ok_or_else(call_failed)?.await?;
                     }
                     let ack = if let Some(id) = id {
                         sequence += 1;
@@ -457,6 +509,11 @@ async fn run_stdio<P: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                     } else {
                         Some(reply)
                     };
+                    if one_shot && message["method"] == "tools/call" {
+                        line.push('\n');
+                        dispatch.take().ok_or_else(call_failed)?.send(pipe.get_mut(), line.as_bytes()).await?;
+                        continue;
+                    }
                     (line, ack)
                 }
             }

@@ -10926,18 +10926,20 @@ one active process binding, a verified ancestry chain, matching credentials
 and a `full_access` floor. A call needs a selected, ready stdio server.
 Fleet refuses HTTP. It resolves only that server's slots. It checks the caller
 and selection before spawning the child in the session directory and again
-after `notifications/initialized`, before writing `tools/call`. A change to
-the daemon's authority generation triggers a fresh check of this caller.
-The selection epoch stays fixed at admission. Fleet holds no selection lock
-during process I/O. Fleet admits one call per
-session and at most 16 per daemon. It rejects excess calls without a queue.
+after `notifications/initialized`. For both `tools/call` and the socket reply,
+Fleet checks each nonblocking write attempt until the first byte is accepted.
+It releases the guards before waiting. If the authority generation changed,
+Fleet can refresh this caller's authority up to three times per check. The
+selection epoch stays fixed at admission. Fleet admits one call per session
+and at most 16 per daemon. It rejects excess calls without a queue.
 
 Arguments default to `{}`. Use `-` to read one JSON object from stdin.
 The input and each complete stdio message must fit in 1 MiB each. Fleet
 offers MCP `2025-11-25` and also accepts `2025-06-18` and `2025-03-26`.
 It rejects other versions before `tools/call`. Each call starts a fresh
-server. After a valid result, Fleet closes stdin and waits up to one second
-for a natural exit. The deadline, cancellation or shutdown ends this wait.
+server. After a valid result, Fleet closes stdin and discards further stdout
+while it waits up to one second for exit. The deadline, cancellation or
+shutdown ends this wait.
 Fleet waits for child cleanup even after cancellation or shutdown.
 Cleanup can add about seven seconds to the deadline. The CLI waits up to
 75 seconds. The list and call retry a busy caller check for up to 50 ms

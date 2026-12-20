@@ -301,6 +301,10 @@ impl Reach {
         floor
     }
 
+    pub(crate) fn authority_settled(&self, epoch: u64) -> bool {
+        self.credentials.authority_settled(epoch)
+    }
+
     /// Runs `check` until no autonomy floor was lowered while it ran
     /// (`Credentials::settled_check`): the caller acts on an `Ok` with no
     /// await in between.

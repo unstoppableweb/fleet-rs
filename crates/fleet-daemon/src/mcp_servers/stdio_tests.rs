@@ -88,6 +88,11 @@ if case not in ('reap', 'ignore-eof'):
     assert sys.stdin.read() == ''
     if case == 'eof':
         time.sleep(0.05)
+        try:
+            print(json.dumps(dict(jsonrpc='2.0', method='notifications/final', params='x' * 262144)), flush=True)
+        except BrokenPipeError:
+            open('broken', 'w').close()
+            sys.exit()
         open('clean', 'w').close()
     sys.exit()
 time.sleep(30)
@@ -124,7 +129,7 @@ time.sleep(30)
             dir.path(),
             &excluded,
             call,
-            async { Ok(()) }
+            Dispatch::Fixture
         ));
         if let Some(stop) = stop {
             tokio::select! {
@@ -155,6 +160,7 @@ time.sleep(30)
         assert_eq!(supervisor.spawned_total(), 1, "{case}");
         assert_eq!(supervisor.live_count(), 0, "{case}");
         if case == "eof" {
+            assert!(!dir.path().join("broken").exists());
             assert!(!dir.path().join("term").exists());
             assert!(dir.path().join("clean").exists());
         } else if case == "ignore-eof" {

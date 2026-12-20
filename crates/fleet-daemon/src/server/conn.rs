@@ -1454,7 +1454,7 @@ mod run_mcp {
     struct LocalDriver(HarnessKind, FakeDriver);
 
     const CALL_SERVER: &str = r"
-import json, os, time
+import json, os, sys, time
 assert os.environ['FIXTURE_SLOT'] == 'configured'
 assert 'PATH' not in os.environ
 def reply(result):
@@ -1466,9 +1466,11 @@ request = json.loads(input())
 if os.path.exists('hold-init'): pause()
 reply(dict(protocolVersion='2025-11-25', capabilities={'tools':{}}, serverInfo=dict(name='docs', version='1')))
 assert json.loads(input())['method'] == 'notifications/initialized'
-request = json.loads(input())
-assert request['method'] == 'tools/call' and request['params']['name'] == 'search'
+first = sys.stdin.read(1)
+if not first: sys.exit()
 open('called', 'w').close()
+request = json.loads(first + input())
+assert request['method'] == 'tools/call' and request['params']['name'] == 'search'
 if request['params']['arguments']['wait']: pause()
 reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignored'))
 ";
@@ -1886,59 +1888,109 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
     #[tokio::test]
     async fn call_rechecks_after_initialize() {
         for change in ["selection", "caller", "other"] {
-            check_call_change(true, change).await;
+            check_call_change("initialize", change).await;
         }
     }
 
     #[tokio::test]
     async fn call_rechecks_before_delivery() {
         for change in ["caller", "other"] {
-            check_call_change(false, change).await;
+            check_call_change("call", change).await;
         }
     }
 
-    async fn check_call_change(initialize: bool, change: &str) {
+    #[tokio::test]
+    async fn call_pending_socket() {
+        for change in ["caller", "other"] {
+            check_call_change("socket", change).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn call_pending_stdin() {
+        use crate::mcp_servers::stdio::STDIN_POLL;
+        use tokio::sync::oneshot;
+
         let rig = Fixture::for_calls().await;
         let dir = rig.dir.path();
         std::os::unix::fs::symlink("/usr/bin/python3", dir.join("python3")).unwrap();
-        if initialize {
+        let (attempt, attempted) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        let probe = async move {
+            attempt.send(()).unwrap();
+            released.await.unwrap();
+        };
+        let request = rig.kernel.handle(&rig.ctx, call("docs", "search", false));
+        let mut held =
+            Box::pin(STDIN_POLL.scope(std::cell::RefCell::new(Box::pin(probe)), request));
+        tokio::select! {
+            ready = attempted => ready.unwrap(),
+            _ = &mut held => panic!("call ended before the first write poll"),
+        }
+        rig.select(&[]).await.unwrap();
+        release.send(()).unwrap();
+        let result = held.await;
+        assert_eq!(rig.kernel.deps.supervisor.live_count(), 0);
+        assert!(!dir.join("called").exists());
+        assert_eq!(result.unwrap_err().code, ErrorCode::Unauthorized);
+        rig.kernel.shutdown().await;
+    }
+
+    fn lower_other(kernel: &Kernel, pid: u32) {
+        let credentials = &kernel.deps.credentials;
+        let other = ProcessIdentity {
+            pid,
+            start_time: fleet_proc::process_start_time(pid).unwrap(),
+        };
+        let _binding =
+            credentials.register_process(other, SessionId::new(), PermissionMode::FullAccess);
+        let epoch = credentials.authority_generation();
+        credentials.lower_floor(other, PermissionMode::Ask);
+        assert!(!credentials.authority_settled(epoch));
+    }
+
+    async fn check_call_change(phase: &str, change: &str) {
+        let rig = Fixture::for_calls().await;
+        let dir = rig.dir.path();
+        std::os::unix::fs::symlink("/usr/bin/python3", dir.join("python3")).unwrap();
+        if phase == "initialize" {
             std::fs::write(dir.join("hold-init"), []).unwrap();
         }
         let kernel = &rig.kernel;
         let supervisor = &kernel.deps.supervisor;
         let credentials = &kernel.deps.credentials;
-        let reply = queued_reply(
-            Arc::clone(kernel),
-            rig.ctx.clone(),
-            call("docs", "search", !initialize),
-            false,
-            false,
-            None::<std::future::Ready<ServiceResult<()>>>,
-        );
-        let update = async {
-            while !dir.join("ready").exists() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+        let apply = || async {
             match change {
-                "selection" => rig.select(&[]).await.unwrap(),
+                "selection" => rig.select(&[]).await?,
                 "caller" => credentials.lower_floor(rig.root, PermissionMode::Ask),
                 "other" => {
-                    let pid = supervisor.children()[0].pid;
-                    let other = ProcessIdentity {
-                        pid,
-                        start_time: fleet_proc::process_start_time(pid).unwrap(),
-                    };
-                    let _binding = credentials.register_process(
-                        other,
-                        SessionId::new(),
-                        PermissionMode::FullAccess,
-                    );
-                    let epoch = credentials.authority_generation();
-                    credentials.lower_floor(other, PermissionMode::Ask);
-                    assert!(!credentials.authority_settled(epoch));
+                    let mut child = supervisor
+                        .spawn(fleet_proc::SpawnSpec::new("/bin/cat"))
+                        .unwrap();
+                    lower_other(kernel, child.pid());
+                    drop(child.take_stdin());
+                    child.wait().await.unwrap();
                 }
                 _ => unreachable!(),
             }
+            Ok(())
+        };
+        let reply = queued_reply(
+            Arc::clone(kernel),
+            rig.ctx.clone(),
+            call("docs", "search", phase == "call"),
+            false,
+            false,
+            (phase == "socket").then(apply),
+        );
+        let update = async {
+            if phase == "socket" {
+                return;
+            }
+            while !dir.join("ready").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            apply().await.unwrap();
             std::fs::write(dir.join("resume"), []).unwrap();
         };
         let (reply, ()) = tokio::time::timeout(
@@ -1951,7 +2003,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         assert_eq!(supervisor.live_count(), 0);
         assert_eq!(
             dir.join("called").exists(),
-            !initialize || change == "other"
+            phase != "initialize" || change == "other"
         );
         if change == "other" {
             assert!(matches!(result, Ok(ResponseBody::SessionMcpToolResult(_))));
