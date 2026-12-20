@@ -9,7 +9,7 @@ use super::{HeadlessApp, expect};
 use crate::model::{NodeKey, StateKind};
 use crate::state::OverlayRequest;
 use crate::theme::ThemeMode;
-use crate::ui::{ROW_HEIGHT, TAB_BAR_HEIGHT};
+use crate::ui::ROW_HEIGHT;
 use anyhow::{Result, anyhow};
 use fleet_core::SessionId;
 use fleet_core::model::SessionState;
@@ -58,7 +58,7 @@ impl HeadlessApp {
             clippy::cast_precision_loss,
             reason = "the demo fleet has far fewer rows than f32 cannot count"
         )]
-        let y = (ix as f32 + 0.5) * ROW_HEIGHT + TAB_BAR_HEIGHT;
+        let y = (ix as f32 + 0.5) * ROW_HEIGHT + crate::views::SIDEBAR_LIST_TOP;
         self.click_at(POINTER_X, y);
         Ok(())
     }

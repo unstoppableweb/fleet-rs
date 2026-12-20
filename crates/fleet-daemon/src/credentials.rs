@@ -24,8 +24,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Weak};
+use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use fleet_core::SessionId;
 use fleet_core::model::PermissionMode;
@@ -35,15 +38,64 @@ use fleet_core::session_credential::{
 use fleet_proc::{StartTime, process_start_time};
 use fleet_protocol::{Nonce, SessionProof};
 use parking_lot::Mutex;
+use tokio::time::{Instant, Sleep};
 
 use crate::ctx::{Caller, Evidence, ProcessIdentity, SessionCaller};
+use crate::error::{ServiceError, ServiceResult};
 
 /// The sessions one harness process serves: one for Claude, several for a
 /// Codex `app-server` or an ACP adapter process.
 pub type Served = Vec<SessionId>;
 
+/// A try-lock failed before the guarded callback ran. Drop all guards and re-probe.
+#[derive(Debug)]
 pub(crate) struct ToolBusy;
 
+/// Allow short lock handoffs without spending the whole request or write deadline.
+pub(crate) const TOOL_BUSY_BUDGET: Duration = Duration::from_millis(50);
+
+/// Give the lock owner time to run before repeating the process probe.
+const TOOL_BUSY_DELAY: Duration = Duration::from_millis(1);
+
+/// One authorization attempt, including its original binding ceiling across retries.
+/// Discard this state after `Err`; only a successful check can start another attempt.
+#[derive(Default)]
+pub(crate) struct ToolRetry {
+    latest_binding: Option<u64>,
+    wait: Option<(Instant, Pin<Box<Sleep>>)>,
+}
+
+impl ToolRetry {
+    pub(crate) fn poll<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        refused: fn() -> ServiceError,
+        check: impl FnOnce(&mut Self, &mut Context<'_>) -> Result<Option<T>, ToolBusy>,
+    ) -> Poll<ServiceResult<T>> {
+        if let Some((deadline, delay)) = &mut self.wait {
+            ready!(delay.as_mut().poll(cx));
+            if Instant::now() >= *deadline {
+                return Poll::Ready(Err(ServiceError::unavailable("tool caller check is busy")));
+            }
+        }
+        if let Ok(result) = check(self, cx) {
+            *self = Self::default();
+            return Poll::Ready(result.ok_or_else(refused));
+        }
+        let now = Instant::now();
+        let (deadline, delay) = self.wait.get_or_insert_with(|| {
+            let deadline = now + TOOL_BUSY_BUDGET;
+            (deadline, Box::pin(tokio::time::sleep_until(deadline)))
+        });
+        delay.as_mut().reset((*deadline).min(now + TOOL_BUSY_DELAY));
+        if delay.as_mut().poll(cx).is_ready() {
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
+    }
+}
+
+/// Unlocked liveness evidence. A later binding cannot replace the one we sampled.
 pub(crate) struct ProbedToolCaller<'a> {
     credentials: &'a Credentials,
     session: SessionId,
@@ -53,6 +105,7 @@ pub(crate) struct ProbedToolCaller<'a> {
 }
 
 impl ProbedToolCaller<'_> {
+    /// Recheck the credential and binding under the final lock, without waiting.
     pub(crate) fn try_with_authority<T>(
         &self,
         mcp_epoch: Option<u64>,
@@ -777,29 +830,47 @@ impl Credentials {
         })
     }
 
+    /// Sample the process without locks on each attempt. Busy is not a refusal.
     pub(crate) fn with_tool_probe<T>(
         &self,
+        retry: &mut ToolRetry,
         caller: &Caller,
         generation: u64,
-        mut check: impl FnMut(&ProbedToolCaller<'_>) -> Result<Option<T>, ToolBusy>,
-    ) -> Option<T> {
+        check: impl FnOnce(&ProbedToolCaller<'_>) -> Result<Option<T>, ToolBusy>,
+    ) -> Result<Option<T>, ToolBusy> {
         let Caller::Session(SessionCaller {
             session: Some(session),
             harness: Some(root),
             evidence: Evidence::Both,
         }) = caller
         else {
-            return None;
+            return Ok(None);
         };
         let latest_binding = {
-            let inner = self.inner.lock();
-            if inner.issued.get(session)?.generation != generation {
-                return None;
+            let inner = self.inner.try_lock().ok_or(ToolBusy)?;
+            if inner
+                .issued
+                .get(session)
+                .is_none_or(|entry| entry.generation != generation)
+            {
+                return Ok(None);
             }
-            let bound = inner.processes.get(root)?;
-            let (_, binding) = bound.iter().rfind(|(id, _)| id == session)?;
-            *binding
+            let Some(bound) = inner.processes.get(root) else {
+                return Ok(None);
+            };
+            let Some((_, binding)) = bound.iter().rfind(|(id, binding)| {
+                id == session
+                    && retry
+                        .latest_binding
+                        .is_none_or(|ceiling| *binding <= ceiling)
+            }) else {
+                return Ok(None);
+            };
+            *retry.latest_binding.get_or_insert(*binding)
         };
+        if (self.probe)(*root) != Liveness::Current {
+            return Ok(None);
+        }
         let probed = ProbedToolCaller {
             credentials: self,
             session: *session,
@@ -807,15 +878,7 @@ impl Credentials {
             generation,
             latest_binding,
         };
-        for _ in 0..=AUTHORITY_RECHECKS {
-            if (self.probe)(*root) != Liveness::Current {
-                return None;
-            }
-            if let Ok(result) = check(&probed) {
-                return result;
-            }
-        }
-        None
+        check(&probed)
     }
 
     fn revoke(&self, session: &SessionId, generation: u64) {
@@ -1526,7 +1589,7 @@ mod tests {
             let mut binding = Some(bind());
             let mut newer = matches!(change, DropOlder | DropNewer).then(bind);
             let mut called = false;
-            let result = registry.with_tool_probe(&caller, guard.generation, |probed| {
+            let check = |probed: &super::ProbedToolCaller<'_>| {
                 match change {
                     Keep => {}
                     Replace => {
@@ -1541,7 +1604,15 @@ mod tests {
                     called = true;
                     Some(())
                 })
-            });
+            };
+            let result = registry
+                .with_tool_probe(
+                    &mut super::ToolRetry::default(),
+                    &caller,
+                    guard.generation,
+                    check,
+                )
+                .unwrap();
             assert_eq!(called, result.is_some());
             result
         };

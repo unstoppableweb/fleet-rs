@@ -6,7 +6,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::future::poll_fn;
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use fleet_core::capabilities::SelectOptionInfo;
@@ -38,6 +40,7 @@ use crate::broker::Broker;
 use crate::bus::{BusConfig, EventBus};
 use crate::catalog_events::CatalogEvents;
 use crate::config::{DaemonConfig, Paths};
+use crate::credentials::{ToolBusy, ToolRetry};
 use crate::ctx::{Caller, RequestCtx};
 use crate::endpoints::{EndpointService, RoutingConfig};
 use crate::error::{ServiceError, ServiceResult};
@@ -556,35 +559,52 @@ impl McpListGuard {
         }
     }
 
+    fn poll_caller<T>(
+        &self,
+        cx: &mut Context<'_>,
+        retry: &mut ToolRetry,
+        check: impl FnOnce(&mut ToolRetry, &mut Context<'_>) -> Result<Option<T>, ToolBusy>,
+    ) -> Poll<ServiceResult<T>> {
+        self.check_time()?;
+        let result = ready!(retry.poll(cx, Self::refused, check));
+        if result.is_err() {
+            self.check_time()?;
+        }
+        Poll::Ready(result)
+    }
+
+    fn check_release(&self, peer_current: bool, selection_current: bool) -> ServiceResult<()> {
+        self.check_time()?;
+        if !peer_current || !selection_current {
+            return Err(Self::refused());
+        }
+        Ok(())
+    }
+
     pub(crate) fn release<T>(
         &self,
+        cx: &mut Context<'_>,
+        retry: &mut ToolRetry,
         sessions: &SessionManager,
         caller: &Caller,
         generation: Option<u64>,
-        write: impl FnOnce() -> T,
-    ) -> ServiceResult<T> {
+        write: impl FnOnce(&mut Context<'_>) -> T,
+    ) -> Poll<ServiceResult<T>> {
         self.check_time()?;
         let (authority, selection) = self.epochs.ok_or_else(Self::refused)?;
-        // Sample outside the locks. Only the bounded reverse check stays
-        // inside with_mcp_caller to guard the first byte.
-        #[cfg(unix)]
-        let recheck = self
-            .peer
-            .and_then(|peer| peer.sample(caller))
-            .ok_or_else(Self::refused)?;
-        sessions
-            .with_mcp_caller(caller, generation, authority, |current, _| {
-                #[cfg(unix)]
-                if !recheck() {
-                    return Err(Self::refused());
-                }
-                self.check_time()?;
-                if selection != current {
-                    return Err(Self::refused());
-                }
-                Ok(write())
+        self.poll_caller(cx, retry, |retry, cx| {
+            #[cfg(unix)]
+            let Some(recheck) = self.peer.and_then(|peer| peer.sample(caller)) else {
+                return Ok(None);
+            };
+            #[cfg(not(unix))]
+            let recheck = || true;
+            sessions.with_mcp_caller(retry, caller, generation, authority, |current, _| {
+                self.check_release(recheck(), selection == current)?;
+                Ok(write(cx))
             })
-            .ok_or_else(Self::refused)?
+        })
+        .map(Result::flatten)
     }
 }
 
@@ -631,23 +651,31 @@ impl Kernel {
                 })
                 .await?;
             let lock = self.deps.plugins.selection_lock();
+            let mut retry = ToolRetry::default();
             let (selection, opened) = loop {
-                guard.check_time()?;
-                #[cfg(unix)]
-                if !guard
-                    .peer
-                    .and_then(|peer| peer.sample(caller))
-                    .is_some_and(|recheck| recheck())
-                {
-                    return Err(McpListGuard::refused());
-                }
-                let snapshot = self
-                    .sessions
-                    .with_mcp_caller(caller, generation, epoch, |selection, opened| {
-                        let _held = lock.try_lock().ok()?;
-                        Some(guard.check_time().map(|()| (selection, opened.to_vec())))
+                let snapshot = poll_fn(|cx| {
+                    guard.poll_caller(cx, &mut retry, |retry, _| {
+                        #[cfg(unix)]
+                        if !guard
+                            .peer
+                            .and_then(|peer| peer.sample(caller))
+                            .is_some_and(|recheck| recheck())
+                        {
+                            return Ok(None);
+                        }
+                        self.sessions.with_mcp_caller(
+                            retry,
+                            caller,
+                            generation,
+                            epoch,
+                            |selection, opened| {
+                                let _held = lock.try_lock().ok()?;
+                                Some(guard.check_time().map(|()| (selection, opened.to_vec())))
+                            },
+                        )
                     })
-                    .ok_or_else(McpListGuard::refused)?;
+                })
+                .await?;
                 if let Some(result) = snapshot {
                     break result?;
                 }
@@ -667,9 +695,12 @@ impl Kernel {
             result = read => result?,
         };
         guard.epochs = Some((epoch, selection));
-        guard.release(&self.sessions, caller, generation, || {
-            ResponseBody::SessionMcpServers(fleet_protocol::SessionMcpServers { servers })
-        })
+        let mut retry = ToolRetry::default();
+        poll_fn(|cx| guard.release(cx, &mut retry, &self.sessions, caller, generation, |_| ()))
+            .await?;
+        Ok(ResponseBody::SessionMcpServers(
+            fleet_protocol::SessionMcpServers { servers },
+        ))
     }
 
     /// Origin-scoped Remote Control state for fleetd's host adapter.
@@ -1886,8 +1917,7 @@ impl Kernel {
                     .await
             }
             R::RunTool { name, args } => {
-                let result = self.broker.run_read_tool(ctx, &name, args).await;
-                let result = result.ok_or_else(ServiceError::run_tool_unauthorized)?;
+                let result = self.broker.run_read_tool(ctx, &name, args).await?;
                 Ok(S::ToolResult {
                     text: result.text,
                     is_error: result.is_error,
@@ -3144,7 +3174,8 @@ async fn mcp_list_guard_stop_order() {
         let current = guard.check_time().unwrap_err();
         let wake = stopped.next().await.unwrap();
         assert!(expired || tokio::time::Instant::now() < guard.deadline);
-        for error in [check.unwrap_err(), current, wake] {
+        let peer_refused = guard.check_release(false, true).unwrap_err();
+        for error in [check.unwrap_err(), current, wake, peer_refused] {
             assert_eq!((error.code, error.message.as_str()), expected);
         }
     }

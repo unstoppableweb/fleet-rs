@@ -74,19 +74,20 @@ pub(crate) fn spawn_spec(
     inherited: &InheritedEnv,
     env: &[(String, Option<String>)],
 ) -> SpawnSpec {
-    let mut spec = SpawnSpec::new(command)
-        .args(&agent.args)
-        .env(inherited.policy().with_harness_path())
-        .label(format!("acp:{}", agent.id));
+    let mut policy = inherited.policy();
     for (key, value) in &agent.env {
-        spec = spec.set_env(key, value);
+        policy = policy.set(key, value);
     }
     for (key, value) in env {
-        spec = match value {
-            Some(value) => spec.set_env(key, value),
-            None => spec.remove_env(key),
+        policy = match value {
+            Some(value) => policy.set(key, value),
+            None => policy.remove(key),
         };
     }
+    let mut spec = SpawnSpec::new(command)
+        .args(&agent.args)
+        .env(policy.with_harness_path())
+        .label(format!("acp:{}", agent.id));
     let edited_names = agent
         .env
         .iter()

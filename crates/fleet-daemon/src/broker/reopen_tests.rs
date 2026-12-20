@@ -59,7 +59,17 @@ async fn run_tool_refusal(case: &str) {
     use fleet_protocol::ErrorCode;
 
     let rig = Rig::new().await;
-    let session = rig.root().await;
+    let mcp = matches!(case, "mcp_contention" | "mcp_revoke_on_retry");
+    let session = if mcp {
+        rig.root_with_mode(
+            HarnessKind::Claude,
+            "fake:chunks=1",
+            Some(PermissionMode::FullAccess),
+        )
+        .await
+    } else {
+        rig.root().await
+    };
     let credentials = &rig.kernel.deps.credentials;
     let mut root = (case == "root_exit").then(|| {
         #[cfg(not(windows))]
@@ -83,7 +93,7 @@ async fn run_tool_refusal(case: &str) {
         .map_or_else(std::process::id, |child| child.id().unwrap());
     let start_time = fleet_proc::process_start_time(pid).unwrap();
     let identity = ProcessIdentity { pid, start_time };
-    let binding = credentials.bind_process(pid, start_time, session, Ask);
+    let binding = (!mcp).then(|| credentials.bind_process(pid, start_time, session, Ask));
     let generation = rig.kernel.sessions.run_tool_generation(session).unwrap();
     let ctx = |evidence, session| RequestCtx {
         tool_credential_generation: (evidence != Evidence::Tree).then_some(generation),
@@ -115,56 +125,139 @@ async fn run_tool_refusal(case: &str) {
         assert_eq!(error.code, ErrorCode::Unauthorized);
     };
     match case {
-        "exit_on_retry" => {
-            use crate::credentials::{DURING_LIVENESS, Liveness};
-            let sessions = &rig.kernel.sessions;
+        "contention"
+        | "mcp_contention"
+        | "exit_on_retry"
+        | "revoke_on_retry"
+        | "mcp_revoke_on_retry"
+        | "replace_on_retry" => {
+            use crate::credentials::{DURING_LIVENESS, Liveness, TOOL_BUSY_BUDGET, ToolRetry};
+            let sessions = Arc::clone(&rig.kernel.sessions);
             let (ready, held) = std::sync::mpsc::channel();
             let (release, wait) = std::sync::mpsc::channel();
+            let holder = std::thread::spawn(move || {
+                sessions.hold_tool_row_for_test(session, || {
+                    ready.send(()).unwrap();
+                    let _ = wait.recv_timeout(WAIT);
+                });
+            });
+            held.recv_timeout(WAIT).unwrap();
+            let entries = &rig.inner().gates.run_tool_entries;
+            let before = entries.load(Ordering::Relaxed);
+            let callbacks = AtomicUsize::new(0);
+            let list = async || {
+                let epoch = credentials.authority_generation();
+                let mut retry = ToolRetry::default();
+                std::future::poll_fn(|cx| {
+                    retry.poll(
+                        cx,
+                        crate::error::ServiceError::run_tool_unauthorized,
+                        |retry, _| {
+                            rig.kernel.sessions.with_mcp_caller(
+                                retry,
+                                &both.caller,
+                                Some(generation),
+                                epoch,
+                                |_, _| callbacks.fetch_add(1, Ordering::Relaxed),
+                            )
+                        },
+                    )
+                })
+                .await
+            };
+            tokio::time::pause();
+            let started = tokio::time::Instant::now();
             let probes = Arc::new(AtomicUsize::new(0));
             let calls = Arc::clone(&probes);
+            let exit = case == "exit_on_retry";
             let probe = move || {
-                if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                if calls.fetch_add(1, Ordering::Relaxed) == 0 || !exit {
                     Liveness::Current
                 } else {
                     Liveness::Gone
                 }
             };
-            std::thread::scope(|scope| {
-                scope.spawn(move || {
-                    sessions.hold_tool_row_for_test(session, || {
-                        ready.send(()).unwrap();
-                        let _ = wait.recv_timeout(WAIT);
-                    });
-                });
-                held.recv_timeout(WAIT).unwrap();
-                let reply = DURING_LIVENESS.sync_scope(Box::new(probe), || {
-                    sessions.with_tool_caller(&both.caller, Some(generation), |_| {
-                        panic!("a stale probe must not start the write")
-                    })
-                });
-                release.send(()).unwrap();
-                assert_eq!(reply, None::<()>);
+            let mut request = Box::pin(DURING_LIVENESS.scope(Box::new(probe), async {
+                if mcp {
+                    list().await.unwrap_err()
+                } else {
+                    call(&both, "fleet_sessions").await.unwrap_err()
+                }
+            }));
+            assert!(futures::poll!(&mut request).is_pending());
+            let revoke = matches!(case, "revoke_on_retry" | "mcp_revoke_on_retry");
+            let replace = case == "replace_on_retry";
+            if revoke {
+                credentials.try_revoke_for_test(session).unwrap();
+            }
+            let _replacement = if replace {
+                let newer = credentials.register_process(identity, session, Ask);
+                drop(binding);
+                Some(newer)
+            } else {
+                None
+            };
+            let error = request.await;
+            if revoke || replace {
+                assert_eq!(error.code, ErrorCode::Unauthorized);
+                assert_eq!(probes.load(Ordering::Relaxed), 1);
+                assert!(started.elapsed() < TOOL_BUSY_BUDGET);
+            } else if exit {
+                assert_eq!(error.code, ErrorCode::Unauthorized);
                 assert_eq!(probes.load(Ordering::Relaxed), 2);
-            });
+            } else {
+                assert_eq!(error.code, ErrorCode::Unavailable);
+                assert_eq!(error.message, "tool caller check is busy");
+                assert!(started.elapsed() >= TOOL_BUSY_BUDGET);
+                assert!(probes.load(Ordering::Relaxed) > 1);
+            }
+            assert!(started.elapsed() > Duration::ZERO);
+            assert_eq!(callbacks.load(Ordering::Relaxed), 0);
+            assert_eq!(entries.load(Ordering::Relaxed), before);
+            let unlock = || {
+                release.send(()).unwrap();
+                holder.join().unwrap();
+            };
+            if revoke || replace {
+                unlock();
+            } else if mcp {
+                let mut stale = std::pin::pin!(list());
+                assert!(futures::poll!(&mut stale).is_pending());
+                credentials.floor_lowered();
+                let mut recovery = std::pin::pin!(list());
+                assert!(futures::poll!(&mut recovery).is_pending());
+                unlock();
+                assert_eq!(stale.await.unwrap_err().code, ErrorCode::Unauthorized);
+                assert_eq!(recovery.await.unwrap(), 0);
+                assert_eq!(callbacks.load(Ordering::Relaxed), 1);
+            } else {
+                let mut recovery = std::pin::pin!(call(&both, "fleet_sessions"));
+                assert!(futures::poll!(&mut recovery).is_pending());
+                unlock();
+                assert_eq!(recovery.await.unwrap(), accepted);
+                assert_eq!(entries.load(Ordering::Relaxed), before + 1);
+            }
+            tokio::time::resume();
         }
         "revoke_during_probe" => {
             let sessions = Arc::clone(&rig.kernel.sessions);
             let registry = Arc::clone(credentials);
+            let revoked = std::sync::Once::new();
             let probe = move || {
-                registry
-                    .try_revoke_for_test(session)
-                    .expect("the liveness probe must not hold the credential lock");
-                sessions.check_tool_locks_free(session);
+                revoked.call_once(|| {
+                    registry
+                        .try_revoke_for_test(session)
+                        .expect("the liveness probe must not hold the credential lock");
+                    sessions.check_tool_locks_free(session);
+                });
                 crate::credentials::Liveness::Current
             };
-            let reply = crate::credentials::DURING_LIVENESS.sync_scope(Box::new(probe), || {
-                rig.kernel
-                    .sessions
-                    .with_tool_caller(&both.caller, Some(generation), |_| {
-                        panic!("a revoked caller must not start the write")
-                    })
-            });
-            assert_eq!(reply, None::<()>);
+            let entries = &rig.inner().gates.run_tool_entries;
+            let before = entries.load(Ordering::Relaxed);
+            crate::credentials::DURING_LIVENESS
+                .scope(Box::new(probe), refuse(&both))
+                .await;
+            assert_eq!(entries.load(Ordering::Relaxed), before);
             refuse(&both).await;
         }
         "cross" | "ambiguous" => {
@@ -308,6 +401,33 @@ async fn run_tool_refuses_exited_root_at_dispatch() {
 #[tokio::test]
 async fn run_tool_refuses_reopen_before_response() {
     run_tool_refusal("reopen_after_dispatch").await;
+}
+
+#[tokio::test]
+async fn run_tool_contention_exhausts_then_recovers() {
+    run_tool_refusal("contention").await;
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn mcp_caller_contention_exhausts_then_recovers() {
+    run_tool_refusal("mcp_contention").await;
+}
+
+#[tokio::test]
+async fn run_tool_contention_refuses_revocation() {
+    run_tool_refusal("revoke_on_retry").await;
+}
+
+#[tokio::test]
+async fn run_tool_contention_refuses_replacement_binding() {
+    run_tool_refusal("replace_on_retry").await;
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn mcp_caller_contention_refuses_revocation() {
+    run_tool_refusal("mcp_revoke_on_retry").await;
 }
 
 #[tokio::test]
@@ -3231,6 +3351,9 @@ impl HarnessDriver for ControlledKind {
         spec: SessionSpec,
         sink: EventSink,
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
+        if self.1 == HarnessKind::Claude {
+            spec.on_process.as_ref().unwrap()(std::process::id());
+        }
         self.0.open(spec, sink).await
     }
 }
@@ -3312,7 +3435,12 @@ async fn open_kernel_with_policy(
             HarnessKind::Acp,
         )))
     };
-    let drivers = drivers.with(probe);
+    let drivers = drivers
+        .with(Arc::new(ControlledKind(
+            Arc::clone(&probe),
+            HarnessKind::Claude,
+        )))
+        .with(probe);
     let paths = Paths::new(home);
     let supervisor = Supervisor::new();
     crate::kernel::LEGACY_BROKER_FIXTURE

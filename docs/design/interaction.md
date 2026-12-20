@@ -431,6 +431,59 @@ listed. Changing it re-lists the sidebar at once and touches no data.
 - An earlier on/off `group_side_worktrees` in `gui.json` reads as `flat` (on)
   or `off`, until a mode is chosen.
 
+## Sidebar search and filter
+
+While a query or a filter is on (see [search](search.md#sidebar-search)) the
+tree shows results:
+
+- **The tree's own state is kept.** A chevron, Left or Right opens and closes
+  a result for this result set only (it resets when the query or a filter
+  changes); the tree's expansion and group collapse in `gui.json` do not
+  change, so clearing the filter shows the tree as it was. A row chosen
+  elsewhere (a tab) opens nothing in the results or the tree: under a
+  closed result it stays selected with no row. Expand All, Collapse All and
+  the idle auto-collapse still act on the tree while filtering; the change
+  shows when the filter clears, and the `Idle Agents` row above a selected
+  delegate opens then, as in the tree.
+- **The selection never moves for a filter.** A selected row the filter
+  hides stays selected (its page stays) and is found again when the filter
+  clears. A row selected in the results that the restored tree hides (a
+  closed project, group or worktree above it) stays selected, with no row,
+  until it is gone or closed. A selected pinned copy stands for its node
+  while filtering, and a selected pinned `Other Sessions` row stays selected
+  with no row; both are selected again when the filter clears.
+- **No pinned section** while filtering: pinned rows are listed at their
+  place in the results.
+- A new query or filter scrolls the list to the top.
+- **Results stay current.** Any daemon event while filtering (a new
+  session, a state, a title, a pull request) rebuilds the results at the
+  next flush, once per batch. A relist (reconnect, event gap) keeps the
+  query, the filters and the closed results.
+- **Keys.** The tree's keys (`j`, `k`, `h`, `l`, `space`, arrows) belong to
+  the tree only, so the search field types them. In the field, `tab` moves
+  to the Filter button; there `enter`, `space` or `down` open the menu. In
+  the menu, `up` and `down` move over the filters, `enter` opens one and
+  moves into its values, where `up`, `down` and `enter` toggle them;
+  `escape` goes back to the filters, then closes the menu.
+
+## Sticky parent rows
+
+When the list scrolls, the ancestors of the row at the top stay pinned over
+it, outermost first: one per slot from the top, at most four
+(`STICKY_ROWS`), and always at least one row fewer than the list holds, so
+a short list keeps a row to move in.
+An ancestor pins once its own row has scrolled under its slot; the row after
+its subtree pushes it up, and it slides under the row above it. Pinned rows
+are the same `ListRow`s on an opaque `bg_primary`, with a hairline under the
+last; they take the pointer (a click selects the row and scrolls it to just
+below its own ancestors), and the rows under them do not. The wheel still
+scrolls the list over them, and a drag never drops on them (the rows they
+cover are not under the pointer). A row the keyboard
+selects under the pinned rows is scrolled out from under them the same way.
+It works the same with a filter on. Computed at paint from the scroll offset
+and a parent index per row (`model/nav_filter.rs`), so a still list draws
+nothing.
+
 ## Choosing a session
 
 Choosing a session by a plain click on its sidebar row or its tab, by the

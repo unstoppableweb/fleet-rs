@@ -3807,8 +3807,14 @@ that harness is gone or at its usage limit and costs no model call.
   lifecycle").
 - Process teardown model (`fleet-proc`; signals fleet sends to its children).
   - Both stop paths close spawn admission before taking the child snapshot.
-    Graceful stop waits for admitted launches and reaping. Emergency stop
-    waits up to 50 ms for launches. A late registration kills its own tree.
+    `kill_all_now` waits up to 50 ms for admitted launches. `shutdown_all`
+    waits up to the sum of the `ShutdownLadder` grace periods (50 ms minimum),
+    then runs the snapshot's ladders concurrently. A launch that finishes
+    registering while `closing` is set kills its own tree immediately with
+    `SIGKILL` and remains supervised for reaping; if it registered before the
+    snapshot, `shutdown_all` also waits for its reap.
+    If a launch stays wedged past the graceful budget and the daemon exits
+    before registration, neither the late kill nor orphan recording runs.
   - Invariants: no signal after the reap. A group signal goes only to the
     group of an owned, unreaped leader whose group id equals its pid, checked
     under the child's gate lock right before the signal. A single-pid signal
@@ -6041,7 +6047,7 @@ counts against its original placement key, not against other placement keys.
 After removing or changing every entry that names the variable, restart the
 daemon to restore normal inheritance.
 
-On Unix, if the inherited `PATH` is set and nonempty, Fleet appends `/opt/homebrew/bin` and `/usr/local/bin` to it for Claude, Codex and ACP harness launches. Fleet skips each directory that is already in `PATH`. Explicit launch overrides can still replace or remove `PATH`.
+On Unix, Fleet appends missing `/opt/homebrew/bin` and `/usr/local/bin` entries to the effective nonempty `PATH` for Claude and ACP launches. Codex app-server launches add them to the inherited `PATH` before explicit process edits, and to the shim-prefixed process `PATH` when Fleet supplies one. Explicit removals and empty values are preserved.
 
 | Daemon environment source or carrier | Does this source add a name to the bound set? | Explicit delivery: what is kept, where, and for whom | Default inheritance **before** removal (not explicit delivery) | Scope in PR 259 |
 |---|---|---|---|---|
@@ -6681,8 +6687,11 @@ shims, takes slots, or tracks slot usage. Use `ferric slots` to see usage.
   ferric did not provide them. The file uses POSIX shell syntax.
 - **Other shells.** Fleet sets the Codex shell environment for the thread and
   disables login-shell execution when the build guard is enabled. Codex's
-  shell policy can still set stale variables. Fleet does not replace the
-  owner's shell policy. ACP has no common shell policy. An ACP adapter's
+  shell policy can still set stale variables. Before setting a thread's inherited UTF-8 `PATH`,
+  Fleet reads the native policy with `config/read`. A native `set.PATH` keeps its order and gains
+  missing fallbacks. Fleet drops its inherited override when native policy supplies no `set.PATH`
+  (including `inherit = "none"` or an exclusion of `PATH`) or the read fails.
+  ACP has no common shell policy. An ACP adapter's
   login profile can replace its `PATH`.
 - **Refusal.** The daemon records the resolved path and file identity of
   both ferric and its cargo shim at startup. It checks these identities at

@@ -296,7 +296,7 @@ fn acl_command(program: &str) -> std::process::Command {
 /// Removes every ACL entry of `path`, inherited ones included (macOS
 /// `chmod -N`), so nothing fleet creates inherits a grant.
 #[cfg(target_os = "macos")]
-fn clear_acl(path: &Path) -> Result<(), String> {
+pub(crate) fn clear_acl(path: &Path) -> Result<(), String> {
     let status = acl_command("/bin/chmod")
         .arg("-N")
         .arg(path)
@@ -394,7 +394,7 @@ fn refuse_write_acl_tree(dir: &Path) -> Result<(), String> {
     clippy::unnecessary_wraps,
     reason = "same signature as the macOS version"
 )]
-fn clear_acl(_: &Path) -> Result<(), String> {
+pub(crate) fn clear_acl(_: &Path) -> Result<(), String> {
     Ok(())
 }
 
