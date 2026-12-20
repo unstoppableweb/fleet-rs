@@ -832,6 +832,9 @@ impl SessionHooks for Hooks {
             let mut st = inner.state.lock();
             st.senders.remove(&session);
             if parked {
+                if let Some(run) = st.runs.get_mut(&session) {
+                    run.report_park_pending = run.reservation.is_some();
+                }
                 st.park_mail(session);
                 return;
             }

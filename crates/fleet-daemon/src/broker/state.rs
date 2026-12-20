@@ -359,6 +359,7 @@ pub(crate) struct Run {
     /// This is in-memory broker state; the persisted `Delegation` stays unchanged.
     pub(crate) planned_mode: Option<PermissionMode>,
     pub(crate) reservation: Option<SlotReservation>,
+    pub(super) report_park_pending: bool,
     /// The run is being settled by the event consumer; other paths leave it.
     pub(crate) settling: bool,
     pub(crate) settlement_pending: bool,
@@ -487,6 +488,7 @@ impl Run {
             rec,
             planned_mode: None,
             reservation: None,
+            report_park_pending: false,
             settling: false,
             settlement_pending: false,
             pending_expiry: None,
@@ -681,6 +683,7 @@ impl Run {
                 .observed_turn()
                 .is_none_or(|current| current.turn != turn)
         {
+            self.report_park_pending = false;
             self.submitting = Some(self.stamp(turn));
         }
         true
@@ -690,6 +693,7 @@ impl Run {
         if self.settling || self.turn.is_some_and(|current| current.turn == turn) {
             return;
         }
+        self.report_park_pending = false;
         self.turn = Some(
             self.submitting
                 .take()
@@ -716,6 +720,7 @@ impl Run {
                 self.turn = Some(*stamp);
             }
         } else {
+            self.report_park_pending = false;
             self.wait_completion = None;
             self.owned_wait = None;
             self.retry_sender = None;

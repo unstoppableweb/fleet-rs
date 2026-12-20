@@ -9775,7 +9775,10 @@ impl Actor {
                 row.parent.is_some(),
                 row.endpoint,
                 row.native_sign_in,
-                resumable && row.harness.kind == HarnessKind::Codex,
+                resumable
+                    && row.harness.kind == HarnessKind::Codex
+                    && self.failed.is_none()
+                    && self.fault.is_none(),
             )
         };
         let pending = matches!(&self.pending_turn, Some((t, _)) if *t == turn);
@@ -11243,11 +11246,7 @@ impl Actor {
         // An archive failure with a retired process is a clean adapter exit:
         // keep the native id and park/stop resumably through the normal path.
         let codex = self.live.row.lock().harness.kind == HarnessKind::Codex;
-        if codex && self.failed.is_none() {
-            self.failed = self.fault.take();
-        }
         if (self.closing.is_some() || codex)
-            && (!codex || self.failed.is_none())
             && let Some(error) = &error
         {
             // A handoff park stores and publishes fixed words; the adapter's
@@ -11380,9 +11379,12 @@ impl Actor {
         let resumable = self.caps.resume && self.live.row.lock().native.id.is_some();
         let report_wait = self.closing_report_wait()
             || (!confirmed && open_turn.is_some() && open_turn == self.unresolved_report_turn);
-        let report_wait = report_wait
-            && (!codex
-                || self.failed.is_none() && (requested.is_none() || self.closing_report_wait()));
+        let report_wait =
+            report_wait && (!codex || requested.is_none() || self.closing_report_wait());
+        if codex && report_wait && self.failed.is_none() {
+            self.failed = self.fault.take();
+        }
+        let report_wait = report_wait && (!codex || self.failed.is_none() && error.is_none());
         let park = codex && report_wait && resumable;
         let terminal = match requested {
             _ if park => SessionState::Parked,
@@ -11506,6 +11508,11 @@ impl Actor {
         if park && let Some(hooks) = self.env.hooks().cloned() {
             let (session, parent) = (self.id, self.live.row.lock().parent);
             hooks.report_wait_exit(session, true);
+            if parent.is_some()
+                && let Some(turn) = released_uncharged
+            {
+                hooks.uncharged_turn_released(session, turn, true);
+            }
             let publish = move |end: OwnedEnd| {
                 hooks.turn_ended(TurnEnd {
                     session,

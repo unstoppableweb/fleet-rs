@@ -15329,7 +15329,68 @@ macro_rules! report_case { ($name:ident, $count:literal, $($cause:literal),+) =>
 report_case! { codex_report_close_parks_active_generation, 1, "close" }
 report_case! { codex_report_exit_waits_for_exact_proof, 1, "exit" }
 report_case! { codex_report_park_never_replays_unresolved_ids, 2, "close" }
-report_case! { codex_report_park_preserves_terminal_causes, 1, "no_id", "person", "parent", "fault" }
+report_case! { codex_report_park_preserves_terminal_causes, 1, "no_id", "person", "parent", "fault", "background_wait_timeout" }
+
+#[tokio::test]
+async fn codex_report_park_releases_uncharged_turn_and_launches_queued_wake() {
+    use super::state::{Job, Run};
+
+    let rig = Rig::new().await;
+    let root = rig
+        .root_with_harness(HarnessKind::Codex, "fake:chunks=1")
+        .await;
+    enable_cutover(&rig).await;
+    let parent = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+    rig.finish(root, parent).await;
+    let turn = rig.send_into_wait(parent, "!wait").await;
+    let inner = rig.inner();
+    let mut next = record(&rig, root, parent).await;
+    next.generation += 1;
+    next.status = DelegationStatus::Running;
+    next.phase = DelegationPhase::Idle;
+    {
+        let mut state = inner.state.lock();
+        assert_eq!(state.uncharged_turns.get(&parent), Some(&turn));
+        let mut run = Run::new(next);
+        run.wake_queued = true;
+        state.runs.insert(parent, run);
+        let batch = state.notices_of(parent, Instant::now());
+        assert!(!batch.redo);
+        batch.delivering = true;
+        state.push_job(root, Job::Wake { parent }, false);
+        assert_eq!(inner.pump(&mut state, root, 1).len(), 0);
+    }
+    let close = inner
+        .sessions
+        .end_report_wait(parent, turn, Arc::new(|| true));
+    close.await.unwrap();
+    drain_broker_events(inner).await;
+    assert_eq!(inner.state.lock().uncharged_turns.get(&parent), None);
+    assert!(!inner.state.lock().runs[&parent].wake_queued);
+    assert_eq!(rig.state(parent).await, SessionState::Parked);
+    wait_for("the queued wake to request another delivery", || async {
+        inner.state.lock().notices[&parent].redo.then_some(())
+    })
+    .await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn reserved_reopen_clears_the_previous_turn() {
+    let (rig, root, parent) = parked_wait().await;
+    let inner = rig.inner();
+    {
+        let mut state = inner.state.lock();
+        state.push_job(root, super::state::Job::Wake { parent }, false);
+        assert_eq!(inner.pump(&mut state, root, 1).len(), 1);
+        state.runs.get_mut(&parent).unwrap().pending_end = Some(uuid::Uuid::now_v7());
+    }
+    rig.resume(parent).await;
+    assert!(inner.state.lock().runs[&parent].pending_end.is_none());
+    assert!(inner.state.lock().runs[&parent].observed_turn().is_none());
+    rig.kernel.shutdown().await;
+}
+
 async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str) {
     use HarnessKind::{Codex, Fake};
     use fleet_store::broker_delivery::{
@@ -15418,14 +15479,15 @@ async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str)
                 let sibling = rig.delegate(parent, "fake:steer=1", "!wait").await;
                 let (reached, release) = rig.probe.close_without_exit.arm(parent);
                 let owner = retry_owner(&rig, parent).await;
-                let error = (cause == "fault").then(|| cause.into());
+                let error =
+                    matches!(cause, "fault" | "background_wait_timeout").then(|| cause.into());
                 let exit = HarnessEvent::UnconfirmedExit { error };
                 match cause {
                     "person" => inner.sessions.stop(parent).await.unwrap(),
                     "parent" => {
                         let args = json!({"delegate": parent});
-                        let _ = rig.tool(root, "fleet_delegate_stop", args).await;
-                        seed_stopped_wait(&rig, root, true).await;
+                        let result = rig.tool(root, "fleet_delegate_stop", args).await;
+                        assert_eq!(result["stopped"], true, "{result}");
                     }
                     "close" => advance_retry_time(Duration::from_secs(25)).await,
                     _ => rig.probe.sink(parent).send(exit).await.unwrap(),
@@ -15437,7 +15499,7 @@ async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str)
                 let failed = |reason| SessionState::Failed { reason };
                 match cause {
                     "person" | "parent" => assert_eq!(state, SessionState::Stopped),
-                    "fault" => assert_eq!(state, failed(cause.into())),
+                    "fault" | "background_wait_timeout" => assert_eq!(state, failed(cause.into())),
                     "no_id" => assert_eq!(state, failed("resume_failed".into())),
                     _ => assert_eq!(state, SessionState::Parked),
                 }

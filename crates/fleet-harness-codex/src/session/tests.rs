@@ -2612,6 +2612,24 @@ async fn close_running_turn(report: bool) {
 }
 
 #[tokio::test]
+async fn wait_history_process_exit_requires_a_successful_stop() {
+    let mut rig = rig(test_config());
+    let mut server = None;
+    let opened = rig.open(&mut server, spec(), "thread").await;
+    let handle = super::test_registry::handle_of(&opened.session);
+    let mut session = with_command_mailbox(&handle, handle.cmd_tx.clone());
+    let (sender, stop) = tokio::sync::watch::channel(Some(Ok(())));
+    session.process_floor.stop = stop;
+    assert!(session.wait_history_process_exit().await);
+    let failure = CodexError::Shutdown("stop failed".into());
+    sender.send(Some(Err(failure))).unwrap();
+    assert!(!session.wait_history_process_exit().await);
+    sender.send(None).unwrap();
+    drop(sender);
+    assert!(!session.wait_history_process_exit().await);
+}
+
+#[tokio::test]
 async fn archive_ack_releases_the_thread_without_confirming_process_exit() {
     let mut rig = rig(test_config());
     let mut server = None;
