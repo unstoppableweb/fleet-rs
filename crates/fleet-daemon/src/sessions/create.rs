@@ -1218,6 +1218,7 @@ impl Env {
                     preflight_input,
                     provenance,
                     guard,
+                    commit_check: None,
                     dispatch_fence: None,
                     launch_cancel: lineage.and_then(|lineage| lineage.launch_cancel.clone()),
                     choice_authority: None,

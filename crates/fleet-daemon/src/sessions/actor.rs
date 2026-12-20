@@ -258,6 +258,7 @@ pub(super) enum ClosePolicy {
     /// Only an idle, parkable, resumable session may be parked (eviction,
     /// idle parking, `park`).
     IdleOnly,
+    Unused,
     RequestPark(OpenOrigin),
     /// Idle timeout: the same validation, counted before Parked is announced.
     IdleTimeout,
@@ -304,6 +305,7 @@ pub(super) struct StartTurnCmd {
     /// Checked again here, right before the turn starts: a command can wait
     /// in the queue behind others, and its creator may be narrowed meanwhile.
     pub(super) guard: Option<crate::reach::SendGuard>,
+    pub(super) commit_check: Option<crate::reach::CommitCheck>,
     pub(super) dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
     pub(super) riders: Vec<super::TurnRider>,
     pub(super) delivery: Option<super::hooks::PendingTurnClaim>,
@@ -842,6 +844,7 @@ pub(super) struct FirstTurn {
     pub(super) provenance: Provenance,
     /// Re-evaluated before a cold-resume send starts its first turn.
     pub(super) guard: Option<crate::reach::SendGuard>,
+    pub(super) commit_check: Option<crate::reach::CommitCheck>,
     pub(super) dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
     pub(super) launch_cancel: Option<LaunchCancellation>,
     pub(super) choice_authority: Option<AuthorityEpoch>,
@@ -888,6 +891,7 @@ pub(super) fn initial_prompt_failed(error: &ServiceError) -> Notice {
 
 #[derive(Default)]
 struct TurnAdditions {
+    commit_check: Option<crate::reach::CommitCheck>,
     riders: Vec<super::TurnRider>,
     delivery: Option<super::hooks::PendingTurnClaim>,
     mail: Option<crate::broker::MailClaimHandle>,
@@ -907,7 +911,7 @@ pub(super) enum FirstTurnFailed {
     /// a setting it cannot take in place). Nothing was sent, and nothing was
     /// announced: the turn comes back, so that the opener parks the session
     /// and opens it again with this turn, once.
-    Reopen(FirstTurn),
+    Reopen(Box<FirstTurn>),
     /// Any other failure.
     Error(ServiceError),
 }
@@ -2251,7 +2255,7 @@ impl Actor {
                     });
                 }
                 if reopen {
-                    Err(FirstTurnFailed::Reopen(retry))
+                    Err(FirstTurnFailed::Reopen(Box::new(retry)))
                 } else {
                     result.map_err(FirstTurnFailed::Error)
                 }
@@ -2472,6 +2476,7 @@ impl Actor {
                     interactive_person,
                     handoff_deferred,
                     guard,
+                    commit_check,
                     dispatch_fence,
                     riders,
                     delivery,
@@ -2500,6 +2505,7 @@ impl Actor {
                         (
                             guard,
                             TurnAdditions {
+                                commit_check,
                                 riders,
                                 delivery,
                                 mail,
@@ -2687,6 +2693,18 @@ impl Actor {
                 tree_stop,
                 guard,
             } => {
+                if policy == ClosePolicy::Unused
+                    && (self.state != SessionState::Idle
+                        || !self.live.idle_without_input()
+                        || self.is_busy()
+                        || self.held_input.is_some()
+                        || self.held_start.is_some()
+                        || self.queued_compact.is_some()
+                        || self.live.row.lock().last_turn.is_some())
+                {
+                    let _ = reply.send(Ok(()));
+                    return;
+                }
                 let policy = if let ClosePolicy::RequestPark(origin) = policy {
                     if let Err(error) = self
                         .env
@@ -3829,6 +3847,7 @@ impl Actor {
             first.provenance,
             (None, guard),
             TurnAdditions {
+                commit_check: first.commit_check,
                 riders: first.riders,
                 delivery: first.delivery,
                 mail: first.mail,
@@ -4298,6 +4317,7 @@ impl Actor {
         provenance: Provenance,
         (restart, guard): (&mut RestartDispatch, Option<crate::reach::SendGuard>),
         TurnAdditions {
+            commit_check,
             riders,
             mut delivery,
             mail,
@@ -4424,7 +4444,7 @@ impl Actor {
         loop {
             let mut input = given.clone();
             let mut epoch = None;
-            if guard.is_some() || !riders.is_empty() {
+            if guard.is_some() || commit_check.is_some() || !riders.is_empty() {
                 let (own, verdicts) = loop {
                     let generation = self.env.deps.credentials.authority_generation();
                     let verdicts =
@@ -4454,7 +4474,11 @@ impl Actor {
                     self.env.verdicts_pause.pause(self.id).await;
                     if self.env.deps.credentials.authority_settled(generation) {
                         // The adapter checks it again where it commits the turn.
-                        epoch = Some(self.env.deps.credentials.authority_epoch(generation));
+                        let mut current = self.env.deps.credentials.authority_epoch(generation);
+                        if let Some(check) = &commit_check {
+                            current = current.with_check(check.clone());
+                        }
+                        epoch = Some(current);
                         break checked;
                     }
                     if rechecks == AUTHORITY_RECHECKS {
@@ -7144,6 +7168,7 @@ impl Actor {
             (None, false, false),
             None,
             TurnAdditions {
+                commit_check: None,
                 riders: prepared.riders,
                 mail: None,
                 delivery: prepared.claim.map(|claim| {

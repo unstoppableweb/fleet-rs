@@ -297,6 +297,8 @@ pub struct ReuseRequest {
     pub force: bool,
 }
 
+pub(crate) type CheckoutIdentity = (ProjectId, PathBuf, bool, PathBuf);
+
 /// Creates, removes and tracks worktrees.
 #[derive(Debug)]
 pub struct WorktreeService {
@@ -692,6 +694,80 @@ impl WorktreeService {
         project: Option<ProjectId>,
     ) -> ServiceResult<fleet_protocol::response::WorktreeHints> {
         self.inner.reuse_hints(project).await
+    }
+
+    pub(crate) fn with_verified_checkout(
+        &self,
+        id: WorktreeId,
+        expected: &CheckoutIdentity,
+        action: &mut dyn FnMut(),
+    ) -> bool {
+        let state = self.inner.state.read();
+        if self.checkout(&state, id).as_ref() != Some(expected) {
+            return false;
+        }
+        action();
+        true
+    }
+
+    fn checkout(&self, state: &Index, id: WorktreeId) -> Option<CheckoutIdentity> {
+        let entry = state.get(id)?;
+        check_leaseable(entry).ok()?;
+        let path = entry.row.path.clone();
+        let attached = entry.row.origin.is_attached();
+        let expected = if attached {
+            let link = entry.attachment.as_ref()?;
+            fleet_git::attach::admin_dir(&link.common, &link.admin)
+        } else {
+            let name = entry.admin.as_ref()?;
+            let mirror = self.inner.deps.paths.mirror(entry.row.project_id);
+            fleet_git::worktree::admin_dir(&mirror, name)
+        };
+        Some((entry.row.project_id, path, attached, expected))
+    }
+
+    pub(crate) async fn verify_checkout(&self, id: WorktreeId) -> Option<CheckoutIdentity> {
+        self.verify_with(id, || {}).await
+    }
+
+    async fn verify_with(
+        &self,
+        id: WorktreeId,
+        observe: impl FnOnce() + Send + 'static,
+    ) -> Option<CheckoutIdentity> {
+        use fleet_git::attach::{CheckoutLink, resolve_link};
+        let snapshot = self.checkout(&self.inner.state.read(), id)?;
+        let check = move || {
+            let (_, path, attached, expected) = &snapshot;
+            observe();
+            let CheckoutLink::GitDir(dir) = resolve_link(path) else {
+                return None;
+            };
+            let valid = *expected == dir
+                || (!attached && expected.canonicalize().is_ok_and(|real| real == dir));
+            valid.then_some(snapshot)
+        };
+        let result = tokio::task::spawn_blocking(check).await.ok().flatten();
+        result.filter(|item| self.checkout(&self.inner.state.read(), id).as_ref() == Some(item))
+    }
+
+    #[cfg(feature = "test-support")]
+    pub async fn observe_checkout(
+        &self,
+        id: WorktreeId,
+        observe: impl FnOnce() + Send + 'static,
+    ) -> bool {
+        self.verify_with(id, observe).await.is_some()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn change_admin(&self, id: WorktreeId, name: Option<&str>) {
+        self.inner.state.write().set_admin(id, name.map(Into::into));
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn index_held(&self) -> bool {
+        self.inner.state.try_write().is_none()
     }
 
     /// Leases a `Ready` worktree for use by a session. While any lease is

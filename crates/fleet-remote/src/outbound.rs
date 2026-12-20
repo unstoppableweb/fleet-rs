@@ -24,7 +24,10 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -179,7 +182,20 @@ struct State {
     last_push: Option<Instant>,
 }
 
+#[derive(Default)]
+pub(crate) struct HostInput {
+    pub(crate) closed: Mutex<bool>,
+    pub(crate) revoked: AtomicBool,
+}
+
+impl HostInput {
+    pub(crate) fn can_reply(&self) -> bool {
+        !self.revoked.load(Ordering::Acquire)
+    }
+}
+
 struct Session {
+    closing: Arc<HostInput>,
     transport: Arc<dyn Transport>,
     authorized: Box<dyn Fn() -> bool + Send + Sync>,
     // Whether a successful reply may still go out. Every successful reply
@@ -348,7 +364,7 @@ impl Outbound {
         transport: T,
         authorized: impl Fn() -> bool + Send + Sync + 'static,
     ) -> QueuedTransport {
-        self.session_with_replies(transport, authorized, || true)
+        self.session_with_replies(transport, authorized, || true, Arc::default())
     }
 
     /// A session whose successful replies (except the revoke reply) go out
@@ -358,10 +374,12 @@ impl Outbound {
         transport: T,
         authorized: impl Fn() -> bool + Send + Sync + 'static,
         replies: impl Fn() -> bool + Send + Sync + 'static,
+        closing: Arc<HostInput>,
     ) -> QueuedTransport {
         QueuedTransport {
             outbound: self.clone(),
             session: Arc::new(Session {
+                closing,
                 transport: Arc::new(transport),
                 authorized: Box::new(authorized),
                 replies: Box::new(replies),
@@ -546,6 +564,7 @@ impl Transport for QueuedTransport {
     }
 
     fn close(&self, reason: CloseReason) {
+        *lock(&self.session.closing.closed) = true;
         let mut state = lock(&self.session.state);
         if state.closing.is_none() {
             state.closing = Some(reason);
@@ -855,7 +874,6 @@ pub mod perf {
 mod tests {
     use super::*;
     use fleet_relay::rpc::{self, Handler, RemoteError, RequestTimeout, RpcOptions};
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn one_bucket_caps_both_rates_across_a_burst() {
@@ -1007,12 +1025,16 @@ mod tests {
         let (outbound, writer) = Outbound::start();
         let sent = Arc::new(Mutex::new(Vec::new()));
         let closed = Arc::new(AtomicBool::new(false));
-        let transport = outbound.session(
+        let closing = Arc::new(HostInput::default());
+        let access = closing.clone();
+        let transport = outbound.session_with_replies(
             Sink {
                 sent: Arc::clone(&sent),
                 closed: Arc::clone(&closed),
             },
             || true,
+            move || access.can_reply(),
+            Arc::clone(&closing),
         );
         let mut held = Vec::new();
         for _ in 0..ANSWERS {
@@ -1029,6 +1051,7 @@ mod tests {
             transport
                 .send(&Value::object([
                     ("kind", Value::from("response")),
+                    ("ok", Value::Bool(true)),
                     ("value", Value::Null),
                 ]))
                 .unwrap();
@@ -1039,10 +1062,14 @@ mod tests {
                 ("name", Value::from("session.ended")),
             ]))
             .unwrap();
-        transport.close(CloseReason::Revoked);
+        assert!(!*lock(&closing.closed));
+        transport.close(CloseReason::Closed);
+        assert!(*lock(&closing.closed), "Input after close");
+        assert!(!closed.load(Ordering::Acquire));
         transport.closed().await;
         assert!(closed.load(Ordering::Relaxed));
         assert_eq!(lock(&sent).len(), ANSWERS + 1);
+        assert!(is_success(&lock(&sent)[0]), "Queued reply");
         assert_eq!(
             lock(&sent)
                 .last()
@@ -1201,6 +1228,7 @@ mod tests {
             },
             || true,
             move || access.load(Ordering::Relaxed),
+            Arc::default(),
         );
         transport.answer().await.unwrap().ready();
         transport
@@ -1234,6 +1262,7 @@ mod tests {
             },
             || true,
             move || access.load(Ordering::Relaxed),
+            Arc::default(),
         );
         // Two answers are reserved in one order, and their replies leave in
         // the other order, as the RPC peer sends them in completion order.
