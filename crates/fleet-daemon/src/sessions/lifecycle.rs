@@ -160,6 +160,7 @@ impl Env {
         // Admission waiters give up: nothing more is granted.
         self.admission.live.close();
         self.admission.starting.close();
+        self.jobs.close();
         for driver in self.drivers.iter() {
             driver.begin_shutdown(cutoff);
         }
@@ -216,6 +217,12 @@ impl Env {
                 }
             });
         let timed_out = tokio::time::timeout_at(cutoff, close_all).await.is_err();
+        if tokio::time::timeout_at(cutoff, self.jobs.drain())
+            .await
+            .is_err()
+        {
+            tracing::warn!("background jobs did not drain before shutdown budget ended");
+        }
         let (parked, stopped, failed, ended_before_close) = tally.counts();
         tracing::info!(
             sessions = total,

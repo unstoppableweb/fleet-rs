@@ -11,7 +11,7 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
-        let home = crate::test_tempdir::tempdir().unwrap();
+        let home = crate::test_tempdir::tempdir_in("/tmp").unwrap();
         let orphans = OrphanRegistry::in_run_dir(home.path()).unwrap();
         let supervisor = Supervisor::with_config(SupervisorConfig {
             orphans: Some(orphans),
@@ -47,6 +47,11 @@ impl Rig {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].program, "/usr/bin/env");
         assert_eq!(records[0].label, "background job");
+        assert_eq!(
+            records[0].start_time,
+            fleet_proc::process_start_time(records[0].pid)
+        );
+        assert!(records[0].start_time.is_some());
         key
     }
 
@@ -277,6 +282,26 @@ async fn close_revoke_and_shutdown_cancel_live_work() {
         assert!(matches!(event(&mut jobs).await, Event::Closed));
         rig.drained();
     }
+}
+
+#[tokio::test]
+async fn queued_wake_rechecks_owner_epoch_and_revocation() {
+    let rig = Rig::new();
+    let (session, epoch) = rig.owner;
+    let (tx, _rx) = mpsc::channel(1);
+    let stop = rig.revoked.clone();
+    let seat = Seat { epoch, stop, tx };
+    rig.pool.owners.lock().insert(session, seat);
+    let guard = rig.pool.wake_guard(rig.owner);
+    guard().await.unwrap();
+    let foreign = rig.pool.wake_guard((SessionId::new(), epoch));
+    assert!(foreign().await.is_err());
+    rig.pool.owners.lock().get_mut(&session).unwrap().epoch += 1;
+    assert!(guard().await.is_err());
+    let current = rig.pool.wake_guard((session, epoch + 1));
+    current().await.unwrap();
+    rig.revoked.cancel();
+    assert!(current().await.is_err());
 }
 
 #[tokio::test]

@@ -2203,6 +2203,9 @@ impl Env {
         }
         // In progress until the write is done, as for any cold mode change.
         let lowering = self.cold_lowering(before, row.permission_mode)?;
+        if lowering.is_some() {
+            self.jobs.stop(id).await;
+        }
         self.store()
             .write(WriteCmd::UpsertSession(row.clone()))
             .await?;
@@ -2362,6 +2365,9 @@ impl Env {
         row.pending_plan = None;
         // In progress until the write is done, as for any cold mode change.
         let lowering = self.cold_lowering(before, row.permission_mode)?;
+        if lowering.is_some() {
+            self.jobs.stop(id).await;
+        }
         self.store()
             .write(WriteCmd::UpsertSession(row.clone()))
             .await?;

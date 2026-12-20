@@ -2116,6 +2116,11 @@ impl Kernel {
                     .await
                     .map(|()| S::Ok)
             }
+            R::BackgroundJob { session, action } => self
+                .sessions
+                .background_job(&self.reach, &ctx.caller, session, action)
+                .await
+                .map(S::BackgroundJob),
             R::ParkSession { id } => self
                 .sessions
                 .close_from_request(

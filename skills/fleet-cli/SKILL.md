@@ -77,7 +77,7 @@ project   a repository fleet knows (it keeps its own bare mirror)
 - **`idle+bg` and `running+bg`** mean Fleet tracks background work.
   `idle+bg` is not finished: the agent is between turns, and Claude Code
   starts a new turn when the background work ends.
-  Bare `idle` means no tracked work on this seat. Delegates can
+  Bare `idle` means no harness-reported work on this seat. Delegates can
   still be busy. `cmd &` and `nohup cmd &` alone do not prevent
   parking or wake you. A park does not prove exit. Check before
   restarting work. In Claude Code, use Bash with `run_in_background`
@@ -89,6 +89,17 @@ project   a repository fleet knows (it keeps its own bare mirror)
   work keeps a session from being parked; if the agent exits with tasks still listed
   the list is cleared and the transcript gets a `background_work_ended` notice. Only
   Claude Code reports background work today; Codex and ACP sessions never show `+bg`.
+- **Daemon jobs** (Linux and macOS) are separate from `+bg`. Use
+  `fleet bg <ses> -- <program> [args...]` in a live `full_access` session.
+  Only the local person or that session's verified full-access agent can do this.
+  No sandbox or implicit shell: session cwd, null stdin, only `PATH=/usr/bin:/bin`.
+  Keep the returned ID. Idle parking does not stop the job. `fleet watch`
+  reports completion and Fleet tries to wake the session with a system turn.
+  If busy, check `fleet bg <ses> --get <id>` (`--json` for status, stdout,
+  stderr and truncation flags). Exit 0 means the RPC succeeded, not the job.
+  Limits: four running per owner, 64 total, 30 minutes; last 16 results for
+  15 minutes, 4 KiB per stream. Stop, handoff, permission withdrawal and
+  daemon shutdown cancel jobs and discard results.
 - **A bare `idle` does not mean the last turn worked.** A turn that fails (a provider
   error such as a 401, a crash) or is interrupted ends the session `idle` all the same.
   `fleet session show <ses>` has a `last turn` row (`failed: <message> (5m ago)`,

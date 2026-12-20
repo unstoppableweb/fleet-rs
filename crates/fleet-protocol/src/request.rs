@@ -345,10 +345,23 @@ fn optional_valid_slug<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Slug>, 
     .transpose()
 }
 
+/// A daemon job belongs to one session, not its harness process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BackgroundAction {
+    Start { argv: Vec<String> },
+    Get { id: String },
+}
+
 /// Every method a client can call.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
 pub enum RequestBody {
+    /// Answered with `BackgroundJob`.
+    BackgroundJob {
+        session: SessionId,
+        action: BackgroundAction,
+    },
     // -- daemon ------------------------------------------------------------
     /// Liveness probe. Answered with `Pong`.
     Ping,
@@ -1942,6 +1955,7 @@ impl RequestBody {
         "list_session_mcp_servers",
         "get_remote_messaging",
         "set_remote_messaging",
+        "background_job",
     ];
 
     /// Whether `method` names a request this build knows.
@@ -2091,6 +2105,7 @@ impl RequestBody {
             Self::GetRemoteControl => "get_remote_control",
             Self::GetRemoteMessaging => "get_remote_messaging",
             Self::SetRemoteMessaging(_) => "set_remote_messaging",
+            Self::BackgroundJob { .. } => "background_job",
             Self::SetRemoteControl { .. } => "set_remote_control",
             Self::DecideRemotePairing { .. } => "decide_remote_pairing",
             Self::RemoveRemoteDevice { .. } => "remove_remote_device",

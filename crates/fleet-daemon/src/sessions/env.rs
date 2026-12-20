@@ -84,6 +84,7 @@ pub(super) struct Env {
     pub(super) attachments: crate::attachments::Attachments,
     pub(super) worktrees: Arc<WorktreeService>,
     pub(super) index: Index,
+    pub(super) jobs: super::jobs::Pool,
     pub(super) held_input_pool: Arc<std::sync::atomic::AtomicU64>,
     pub(super) admission: Admission,
     pub(super) counters: Counters,
@@ -509,8 +510,14 @@ impl Env {
     /// it, the authority generation moves. Called under the
     /// row lock, right after the change, so no reader sees the lower mode
     /// before the generation moved.
-    pub(super) fn mode_changed(&self, before: PermissionMode, after: PermissionMode) {
+    pub(super) fn mode_changed(
+        &self,
+        id: SessionId,
+        before: PermissionMode,
+        after: PermissionMode,
+    ) {
         if lowers(before, after) {
+            self.jobs.revoke(id);
             self.deps.credentials.floor_lowered();
         }
     }
@@ -602,6 +609,7 @@ impl Env {
             },
             attachments: crate::attachments::Attachments::new(&deps.paths),
             queued_opens: Mutex::new(HashMap::new()),
+            jobs: super::jobs::Pool::new(deps.supervisor.clone(), &deps.shutdown),
             deps,
             drivers,
             worktrees,

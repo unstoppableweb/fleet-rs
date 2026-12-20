@@ -206,6 +206,13 @@ impl Catalog {
               `expect`: the size gap crosses the lint's limit only in some feature sets"
 )]
 pub enum EventBody {
+    /// Output-free completion for an opted-in session subscriber.
+    BackgroundJobFinished {
+        session: SessionId,
+        project: Option<ProjectId>,
+        id: String,
+        status: crate::response::JobStatus,
+    },
     /// A session emitted a normalized event.
     Session {
         /// Project of the emitting session, when it has one. Carried so
@@ -323,6 +330,7 @@ impl EventBody {
         "scheduled_send_upserted",
         "worktree_group_upserted",
         "worktree_group_removed",
+        "background_job_finished",
     ];
 
     /// The wire `type` tag of this event (for logs and metrics).
@@ -344,6 +352,7 @@ impl EventBody {
             Self::ScheduledSendUpserted(_) => "scheduled_send_upserted",
             Self::WorktreeGroupUpserted(_) => "worktree_group_upserted",
             Self::WorktreeGroupRemoved { .. } => "worktree_group_removed",
+            Self::BackgroundJobFinished { .. } => "background_job_finished",
             Self::SnapshotRequired { .. } => "snapshot_required",
         }
     }
@@ -555,6 +564,9 @@ pub struct SubscriptionFilter {
     /// did before the field.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub include_catalogs: bool,
+    /// Opt in to daemon-owned job completions.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub include_jobs: bool,
     /// Entity families wanted.
     pub topics: Topics,
 }
@@ -567,6 +579,7 @@ impl Default for SubscriptionFilter {
             include_deltas: false,
             include_commands: false,
             include_catalogs: false,
+            include_jobs: false,
             topics: Topics::ALL,
         }
     }
@@ -608,6 +621,13 @@ impl SubscriptionFilter {
     #[must_use]
     pub fn matches(&self, body: &EventBody) -> bool {
         match body {
+            EventBody::BackgroundJobFinished {
+                session, project, ..
+            } => {
+                self.include_jobs
+                    && self.topics.sessions
+                    && self.session_in_scope(*session, *project)
+            }
             EventBody::Session { project, event } => {
                 self.topics.sessions
                     && (self.include_deltas || !event.kind.is_delta())

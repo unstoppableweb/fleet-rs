@@ -278,6 +278,7 @@ pub(super) struct Live {
     /// Live background tasks or a delegate awaiting their native follow-up:
     /// never evicted or idle-parked while set. The row keeps only actual tasks.
     pub(super) background: AtomicBool,
+    pub(super) jobs_revoked: AtomicBool,
     /// The last background report dropped tasks past the cap: a forced
     /// handoff is refused while set (it would stop work nobody was shown).
     /// Only the actor writes it.
@@ -528,6 +529,7 @@ impl Live {
             evicting: AtomicBool::new(false),
             mode_edits: Arc::default(),
             background: AtomicBool::new(false),
+            jobs_revoked: AtomicBool::new(false),
             background_truncated: AtomicBool::new(false),
             native_wait: AtomicBool::new(false),
             delegates: AtomicU32::new(delegates),

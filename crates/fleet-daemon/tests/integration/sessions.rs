@@ -257,6 +257,97 @@ fn label(body: &EventBody) -> String {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn daemon_job_survives_idle_park_but_not_stop_or_revocation() {
+    use PermissionMode::{Ask, FullAccess};
+    use fleet_proc::{OrphanRegistry, SupervisorConfig};
+    use fleet_protocol::request::BackgroundAction;
+    use fleet_protocol::response::JobStatus;
+    use std::io::Write as _;
+
+    let home = TempDir::new().unwrap();
+    let supervisor = Supervisor::with_config(SupervisorConfig {
+        orphans: Some(OrphanRegistry::in_run_dir(home.path()).unwrap()),
+        ..SupervisorConfig::default()
+    });
+    let kernel = fleet_daemon::test_support::open(
+        Paths::new(home.path()),
+        DaemonConfig::default(),
+        fake(FakeConfig::default()),
+        supervisor.clone(),
+    )
+    .await
+    .unwrap();
+    let cwd = TempDir::new().unwrap();
+    let path = cwd.path().join("gate");
+    let mut fifo = tokio::process::Command::new("/usr/bin/mkfifo");
+    assert!(fifo.arg(&path).status().await.unwrap().success());
+    let mut options = std::fs::File::options();
+    let mut gate = options.read(true).write(true).open(path).unwrap();
+    let ctx = RequestCtx::internal();
+    let sessions = &kernel.sessions;
+    for end in ["sandbox", "stop", "revoke", "finish"] {
+        let mut req = create_req(cwd.path(), None, None);
+        req.permission_mode = Some(if end == "sandbox" { Ask } else { FullAccess });
+        let session = sessions.create(&ctx, req).await.unwrap().id;
+        let call = |action| kernel.handle(&ctx, RequestBody::BackgroundJob { session, action });
+        let argv = ["head", "-n", "1", "gate"].map(String::from).into();
+        let start = BackgroundAction::Start { argv };
+        if end == "sandbox" {
+            assert_eq!(call(start).await.unwrap_err().code, ErrorCode::Unauthorized);
+            sessions.stop(session).await.unwrap();
+            continue;
+        }
+        let ResponseBody::BackgroundJob(job) = call(start).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(job.status, JobStatus::Running);
+        assert_eq!(sessions.run_idle_park().await, 1);
+        let state = sessions.get(session).await.unwrap().state;
+        assert_eq!(state, SessionState::Parked);
+        assert_eq!(supervisor.live_count(), 1);
+        let get = BackgroundAction::Get { id: job.id.clone() };
+        if end == "stop" {
+            sessions.stop(session).await.unwrap();
+        } else if end == "revoke" {
+            let mode = Some(Ask);
+            sessions
+                .update_settings(
+                    session,
+                    fleet_core::Change::Keep,
+                    fleet_core::Change::Keep,
+                    mode,
+                    None,
+                )
+                .await
+                .unwrap();
+        } else {
+            let filter = SubscriptionFilter {
+                sessions: vec![session],
+                include_jobs: true,
+                ..Default::default()
+            };
+            let mut sub = kernel.bus().subscribe(filter, None).unwrap();
+            writeln!(gate, "done").unwrap();
+            let events = collect_until(&mut sub, |label| label == "turn_started:System").await;
+            assert!(events.contains(&EventBody::BackgroundJobFinished {
+                session,
+                project: None,
+                id: job.id,
+                status: JobStatus::Exited(0),
+            }));
+            let ResponseBody::BackgroundJob(result) = call(get).await.unwrap() else {
+                panic!()
+            };
+            assert_eq!(result.stdout, "done\n");
+            break;
+        }
+        assert!(call(get).await.is_err());
+        assert_eq!(supervisor.live_count(), 0);
+    }
+}
+
 async fn next_body(sub: &mut Subscription) -> EventBody {
     let deadline = Instant::now() + WAIT;
     loop {
