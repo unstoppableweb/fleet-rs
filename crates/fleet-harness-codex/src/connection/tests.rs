@@ -28,6 +28,7 @@ pub(crate) struct Server {
     read: LineReader<ReadHalf<DuplexStream>>,
     write: WriteHalf<DuplexStream>,
     skills: SkillsScript,
+    auto_config: bool,
     /// The params of every `skills/list` seen, answered or not.
     pub(crate) skills_asked: Vec<Value>,
 }
@@ -41,6 +42,7 @@ impl Server {
             read,
             write,
             skills: SkillsScript::Auto(no_skills()),
+            auto_config: false,
             skills_asked: Vec::new(),
         }
     }
@@ -50,9 +52,18 @@ impl Server {
         self.skills = SkillsScript::Manual;
     }
 
-    /// Next client frame, asserting its method.
+    /// Answers routine config reads while session tests expect another RPC.
+    pub(crate) fn auto_config(&mut self) {
+        self.auto_config = true;
+    }
+
+    /// Next expected frame. Config reads are answered only with opt-in.
     pub(crate) async fn expect(&mut self, method: &str) -> Value {
-        let frame = self.recv().await;
+        let mut frame = self.recv().await;
+        while self.auto_config && method != "config/read" && frame["method"] == "config/read" {
+            self.reply(&frame, json!({"config": {}})).await;
+            frame = self.recv().await;
+        }
         assert_eq!(frame["method"], method, "unexpected frame: {frame}");
         frame
     }
@@ -68,8 +79,7 @@ impl Server {
         self.read.next().await
     }
 
-    /// Next client frame as JSON (`skills/list` requests excepted while they
-    /// are scripted with [`Server::auto_skills`], the default).
+    /// Next client frame as JSON after answering scripted skills requests.
     pub(crate) async fn recv(&mut self) -> Value {
         loop {
             let frame = self.recv_raw().await;
@@ -86,7 +96,11 @@ impl Server {
     }
 
     async fn recv_raw(&mut self) -> Value {
-        match self.read.next().await.unwrap() {
+        match tokio::time::timeout(Duration::from_secs(10), self.read.next())
+            .await
+            .expect("mock server timed out waiting for a client frame")
+            .unwrap()
+        {
             Next::Line(l) => serde_json::from_slice(l).unwrap(),
             other => panic!("unexpected framing event {other:?}"),
         }
@@ -127,8 +141,7 @@ impl Server {
 
     /// Answers a `thread/start` with `thread_id` and returns the params.
     pub(crate) async fn answer_thread_start(&mut self, thread_id: &str) -> Value {
-        let req = self.recv().await;
-        assert_eq!(req["method"], "thread/start");
+        let req = self.expect("thread/start").await;
         self.send(json!({"id": req["id"], "result": {"thread": {"id": thread_id}}}))
             .await;
         req["params"].clone()

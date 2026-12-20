@@ -195,9 +195,11 @@ async fn prepare_env(
     );
     let path = std::env::join_paths(
         std::iter::once(bin.clone()).chain(entries.into_iter().filter(|entry| entry != &bin)),
-    )?
-    .into_string()
-    .map_err(|_| anyhow::anyhow!("PATH is not UTF-8"))?;
+    )?;
+    let path = fleet_proc::harness_path(&path)
+        .unwrap_or(path)
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("PATH is not UTF-8"))?;
     let file = paths.home.join("claude-env.sh");
     write_claude_env(
         &paths.home,

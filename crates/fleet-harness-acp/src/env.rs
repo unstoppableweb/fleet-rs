@@ -209,6 +209,7 @@ mod tests {
         use fleet_harness::SessionSpec;
 
         const FIXTURE: &str = "FLEET_ACP_CLEAN_ENV_FIXTURE";
+        const PATH: &str = "/session/bin:/usr/local/bin";
         const FORBIDDEN: &[&str] = &[
             "SSH_AUTH_SOCK",
             "SSH_CONNECTION",
@@ -223,7 +224,15 @@ mod tests {
             "GEMINI_MODEL",
         ];
         if std::env::var_os(FIXTURE).is_some() {
-            assert!(std::env::var_os("PATH").is_some_and(|path| path == "session-path"));
+            let expected = if cfg!(unix) {
+                "/session/bin:/usr/local/bin:/opt/homebrew/bin"
+            } else {
+                PATH
+            };
+            assert!(
+                std::env::var_os("PATH").is_some_and(|path| path == expected),
+                "ACP session PATH must keep its prefix and append missing fallbacks"
+            );
             for name in FORBIDDEN {
                 assert!(std::env::var_os(name).is_none(), "unexpected {name}");
             }
@@ -237,9 +246,7 @@ mod tests {
             false,
         );
         let mut session = SessionSpec::new(SessionId::new(), HarnessKind::Acp, ".".into());
-        session
-            .env
-            .push(("PATH".into(), Some("session-path".into())));
+        session.env.push(("PATH".into(), Some(PATH.into())));
         let session_patterns = match &session.env_inherit {
             EnvInherit::Minimal => &[][..],
             EnvInherit::MinimalPlus(patterns) => patterns.as_slice(),

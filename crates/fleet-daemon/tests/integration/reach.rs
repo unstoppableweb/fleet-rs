@@ -2400,6 +2400,7 @@ while IFS= read -r line; do
       echo "$$ $method $tid" >> 'CALLS'
       case "$method" in
         initialize) printf '%s\n' "{\"id\":$id,\"result\":{\"userAgent\":\"fake/1\",\"codexHome\":\"/h\"}}" ;;
+        config/read) printf '%s\n' "{\"id\":$id,\"result\":{\"config\":{}}}" ;;
         turn/start)
           printf '%s\n' "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"turn-$id\",\"status\":\"inProgress\",\"items\":[]}}}"
           printf '%s\n' "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"$tid\",\"turn\":{\"id\":\"turn-$id\",\"items\":[],\"status\":\"completed\",\"error\":null}}}" ;;
@@ -2517,7 +2518,6 @@ done
             let codex = Arc::new(PausingCodex {
                 inner: CodexDriver::new(CodexConfig {
                     binary,
-                    // No `config/read` round trip: the fake answers threads only.
                     disable_ambient_mcp: false,
                     ..CodexConfig::default()
                 }),

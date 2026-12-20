@@ -24,6 +24,7 @@ fn spec() -> SessionSpec {
 mod patch_shim {
     use super::*;
     use pretty_assertions::assert_eq;
+    use std::os::unix::ffi::OsStringExt as _;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::{env, fs};
@@ -54,13 +55,13 @@ mod patch_shim {
     }
 
     #[test]
-    fn patch_shim_fallback_changes_only_process_path() {
+    fn patch_shim_keeps_fallbacks_in_ordinary_shells() {
         const FIXTURE: &str = "FLEET_CODEX_SHIM_PATH_FIXTURE";
         if env::var_os(FIXTURE).is_none() {
             let output = std::process::Command::new(env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "driver::tests::patch_shim::patch_shim_fallback_changes_only_process_path",
+                    "driver::tests::patch_shim::patch_shim_keeps_fallbacks_in_ordinary_shells",
                 ])
                 .env_clear()
                 .env(FIXTURE, "1")
@@ -84,7 +85,11 @@ mod patch_shim {
             ["/fixture/bin", "/opt/homebrew/bin", "/usr/local/bin"].map(Path::new),
             "inherited process PATH must keep the fixed fallback directories"
         );
-        assert!(!plan.config.0.contains_key(PATH_KEY));
+        let expected = env::join_paths(&paths).unwrap();
+        assert!(
+            plan.config.0.get(PATH_KEY).and_then(Value::as_str) == expected.to_str(),
+            "ordinary Codex shell PATH must include the shim and ordered fallbacks"
+        );
         for policy in [json!({"inherit": "none"}), json!({"exclude": ["PATH"]})] {
             let mut cfg = config(temp.path());
             cfg.extra_thread_config
@@ -98,7 +103,10 @@ mod patch_shim {
             assert!(!plan.config.0.contains_key("allow_login_shell"));
             let paths = process_path(&plan.profile);
             assert!(paths[0].starts_with(temp.path()) && paths[0].join("apply_patch").is_file());
-            assert_eq!(paths[1..], [Path::new("/fixture/bin")]);
+            assert_eq!(
+                paths[1..],
+                ["/fixture/bin", "/opt/homebrew/bin", "/usr/local/bin"].map(Path::new)
+            );
         }
         let mut session = spec();
         session.env.push(("PATH".into(), None));
@@ -110,6 +118,38 @@ mod patch_shim {
                 .any(|(name, value)| name == "PATH" && value.is_none())
         );
         assert!(!plan.config.0.contains_key(PATH_KEY));
+    }
+
+    #[test]
+    fn patch_shim_rejects_non_utf8_path() {
+        const FIXTURE: &str = "FLEET_CODEX_INVALID_PATH_FIXTURE";
+        if env::var_os(FIXTURE).is_none() {
+            let output = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "driver::tests::patch_shim::patch_shim_rejects_non_utf8_path",
+                ])
+                .env_clear()
+                .env(FIXTURE, "1")
+                .env(
+                    "PATH",
+                    std::ffi::OsString::from_vec(b"/fixture/\xff".to_vec()),
+                )
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        assert!(
+            matches!(plan_open(&config(temp.path()), &spec()),
+                     Err(HarnessError::Unavailable(message)) if message == "invalid Codex PATH"),
+            "patch shim must reject a non-UTF-8 PATH"
+        );
     }
 
     #[tokio::test]
@@ -417,9 +457,14 @@ fn guarded_threads_request_the_prepared_shell_path() {
     ];
     let plan = plan_open(&CodexConfig::default(), &spec).unwrap();
     assert_eq!(plan.config.0["allow_login_shell"], false);
-    assert_eq!(
-        plan.config.0["shell_environment_policy.set.PATH"],
+    let expected = if cfg!(unix) {
+        "/ferric/bin:/bin:/opt/homebrew/bin:/usr/local/bin"
+    } else {
         "/ferric/bin:/bin"
+    };
+    assert!(
+        plan.config.0["shell_environment_policy.set.PATH"] == expected,
+        "guarded Codex shell PATH must keep the Ferric prefix and append fallbacks"
     );
     assert_eq!(
         plan.config.0["shell_environment_policy.set.CARGO_BUILD_JOBS"],
@@ -433,8 +478,9 @@ fn ambient_mcp_stays_enabled_when_configured_off() {
         disable_ambient_mcp: false,
         ..CodexConfig::default()
     };
-    let plan = plan_open(&cfg, &spec()).unwrap();
-    assert!(plan.config.is_empty());
+    let mut session = spec();
+    session.env.push(("PATH".into(), None));
+    assert!(plan_open(&cfg, &session).unwrap().config.is_empty());
 }
 
 #[test]
@@ -1008,7 +1054,9 @@ fn an_operator_override_of_the_plugins_feature_wins() {
         disable_ambient_mcp: false,
         ..CodexConfig::default()
     };
-    assert!(plan_open(&cfg, &spec()).unwrap().config.is_empty());
+    let mut session = spec();
+    session.env.push(("PATH".into(), None));
+    assert!(plan_open(&cfg, &session).unwrap().config.is_empty());
     assert_eq!(
         plan_open(&cfg, &with_plugins(&["/r/aa"], "fp1"))
             .unwrap()
