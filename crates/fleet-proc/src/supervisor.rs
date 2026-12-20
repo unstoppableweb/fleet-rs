@@ -509,16 +509,10 @@ impl Supervisor {
         self.inner.children.lock().values().cloned().collect()
     }
 
-    /// Close admission and wait up to 50 ms for admitted launches.
-    /// New spawns fail at once with `ShuttingDown`.
-    /// Kill the process groups in the snapshot and return the number signalled.
-    /// A late registration kills its own tree.
-    /// Emergency stop: SIGKILL the process group of every live child, right
-    /// now, synchronously (no ladder, no awaiting, no allocation beyond a
-    /// small list). For a daemon that must exit immediately (second signal)
-    /// without leaving agents running. After this call the supervisor refuses
-    /// new spawns. Returns how many groups were signalled. A child reaped
-    /// meanwhile is skipped by its gate.
+    /// Emergency stop for daemon exit. Refuses new spawns, waits up to 50 ms
+    /// for admitted launches, then synchronously sends SIGKILL through the
+    /// gates of the snapshot's children. Returns the count of successful
+    /// kill requests, including no-ops for gates that already closed.
     pub fn kill_all_now(&self) -> usize {
         let victims = self.close_and_snapshot();
         let mut signalled = 0;
@@ -530,8 +524,6 @@ impl Supervisor {
                 }
             }
         }
-        #[cfg(unix)]
-        reaper::drain_deferred_unowned_reaps();
         signalled
     }
 
@@ -590,8 +582,6 @@ impl Supervisor {
         if let Some(orphans) = &self.inner.config.orphans {
             orphans.flush().await;
         }
-        #[cfg(unix)]
-        reaper::drain_deferred_unowned_reaps();
         report
     }
 }

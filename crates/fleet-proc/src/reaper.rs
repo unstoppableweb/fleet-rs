@@ -29,6 +29,13 @@
 use std::io;
 use std::process::ExitStatus;
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::{Weak, mpsc};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use parking_lot::Mutex;
 
 #[cfg(not(windows))]
 use tokio::process::Command;
@@ -160,8 +167,8 @@ impl PolledLeader {
 impl Drop for PolledLeader {
     /// The reaper task is gone (runtime teardown) before the leader was
     /// reaped: kill its group while it is unreaped, close the gate, then kill
-    /// the leader through its own handle and reap it, on a short-lived thread
-    /// or, when no thread can start, inline. Never drops it unreaped.
+    /// the leader through its own handle and reap it on the persistent reaper
+    /// thread. Only a confirmed owned child can be killed or waited on inline.
     fn drop(&mut self) {
         let Some(child) = self.child.take() else {
             return;
@@ -171,17 +178,27 @@ impl Drop for PolledLeader {
     }
 }
 
-/// Unowned children whose reaper thread could not be spawned; drained via
-/// nonblocking `try_wait` from a coalesced background sweeper thread and on
-/// supervisor shutdown / later reap paths so callers never block.
 #[cfg(unix)]
-static DEFERRED_UNOWNED_REAPS: parking_lot::Mutex<Vec<std::process::Child>> =
-    parking_lot::Mutex::new(Vec::new());
+struct ReapRequest {
+    child: RawChild,
+    owned: bool,
+}
 
-/// True while the coalesced deferred-reap sweeper thread is running.
 #[cfg(unix)]
-static DEFERRED_DRAIN_ACTIVE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+type ReapWorker = Box<dyn FnOnce() + Send>;
+
+#[cfg(unix)]
+#[derive(Default)]
+struct ReapState {
+    sender: Option<(mpsc::Sender<ReapRequest>, Weak<()>)>,
+    pending: Vec<RawChild>,
+}
+
+#[cfg(unix)]
+static REAP_STATE: Mutex<ReapState> = Mutex::new(ReapState {
+    sender: None,
+    pending: Vec::new(),
+});
 
 /// Returns whether a child must stay parked after `try_wait()`: reaped
 /// (`Ok(Some)`) and confirmed `ECHILD` drop the handle, while still-running
@@ -195,117 +212,108 @@ fn keep_after_try_wait(result: &io::Result<Option<ExitStatus>>) -> bool {
     }
 }
 
-/// Starts a single coalesced background sweeper when deferred unowned children
-/// are parked so exited children are reaped without waiting for another spawn.
 #[cfg(unix)]
-fn ensure_deferred_drain_started() {
-    use std::sync::atomic::Ordering;
+impl ReapState {
+    fn reap_sender(
+        &mut self,
+        start: impl FnOnce(ReapWorker) -> io::Result<()>,
+    ) -> Option<mpsc::Sender<ReapRequest>> {
+        if let Some((tx, alive)) = &self.sender
+            && alive.strong_count() != 0
+        {
+            return Some(tx.clone());
+        }
+        // Drop must hand off without waiting for capacity. Each queued request
+        // owns one child, and there is only one request per dropped leader.
+        let (tx, rx) = mpsc::channel();
+        let alive = Arc::new(());
+        let thread_lifetime = Arc::downgrade(&alive);
+        start(Box::new(move || {
+            // Live before startup and released on return or unwind.
+            reap_loop(&rx);
+            drop(alive);
+        }))
+        .inspect_err(|error| tracing::warn!(%error, "could not start dropped-child reaper"))
+        .ok()?;
+        self.sender = Some((tx.clone(), thread_lifetime));
+        Some(tx)
+    }
+}
 
-    struct ActiveGuard(bool);
-    impl Drop for ActiveGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                DEFERRED_DRAIN_ACTIVE.store(false, Ordering::Release);
-            }
+#[cfg(unix)]
+fn reap_loop(rx: &mpsc::Receiver<ReapRequest>) {
+    let mut deferred: Vec<RawChild> = Vec::new();
+    let mut next_poll = Instant::now();
+    loop {
+        if !deferred.is_empty() && Instant::now() >= next_poll {
+            deferred.retain_mut(|child| keep_after_try_wait(&child.try_wait()));
+            next_poll = Instant::now() + Duration::from_millis(25);
+        }
+        let request = if deferred.is_empty() {
+            rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            rx.recv_timeout(next_poll.saturating_duration_since(Instant::now()))
+        };
+        match request {
+            Ok(ReapRequest { child, owned: true }) => kill_and_reap(child),
+            Ok(ReapRequest {
+                child,
+                owned: false,
+            }) => deferred.push(child),
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
     }
-
-    if DEFERRED_UNOWNED_REAPS.lock().is_empty() {
-        return;
-    }
-    if DEFERRED_DRAIN_ACTIVE
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return;
-    }
-    let started = std::thread::Builder::new()
-        .name("fleet-proc-deferred-reap".into())
-        .spawn(|| {
-            let mut guard = ActiveGuard(true);
-            loop {
-                {
-                    let mut deferred = DEFERRED_UNOWNED_REAPS.lock();
-                    deferred.retain_mut(|child| keep_after_try_wait(&child.try_wait()));
-                    if deferred.is_empty() {
-                        // Clear while holding the lock and disarm the guard so
-                        // a fresh sweeper's flag cannot be clobbered on return.
-                        DEFERRED_DRAIN_ACTIVE.store(false, Ordering::Release);
-                        guard.0 = false;
-                        return;
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-        });
-    if started.is_err() {
-        DEFERRED_DRAIN_ACTIVE.store(false, Ordering::Release);
-    }
 }
 
-/// Reaps any already-exited deferred unowned children without blocking, and
-/// ensures the background sweeper is running if any remain live.
 #[cfg(unix)]
-pub(crate) fn drain_deferred_unowned_reaps() {
-    let remaining = {
-        let mut deferred = DEFERRED_UNOWNED_REAPS.lock();
-        deferred.retain_mut(|child| keep_after_try_wait(&child.try_wait()));
-        !deferred.is_empty()
-    };
-    if remaining {
-        ensure_deferred_drain_started();
-    }
-}
-
-/// Fallback when no reaper thread can be started. Reaps inline only when
-/// `owned` is true (so `SIGKILL` bounds the wait); otherwise parks a still-live
-/// unowned child in `DEFERRED_UNOWNED_REAPS` without blocking the caller.
-#[cfg(unix)]
-fn fallback_reap_dropped_child(
-    slot: &parking_lot::Mutex<Option<std::process::Child>>,
+fn reap_with(
+    state: &Mutex<ReapState>,
+    child: RawChild,
     owned: bool,
+    start: impl FnOnce(ReapWorker) -> io::Result<()>,
 ) {
-    if owned {
-        kill_and_reap(slot, true);
-    } else if let Some(mut child) = slot.lock().take()
-        && keep_after_try_wait(&child.try_wait())
-    {
-        DEFERRED_UNOWNED_REAPS.lock().push(child);
-        ensure_deferred_drain_started();
-    }
-}
-
-/// Hands an unreaped child to a short-lived reaper thread so it is never
-/// dropped without eventual reaping, falling back to inline reaping only when
-/// `owned` is true and no thread can be spawned. Sends `SIGKILL` only when
-/// `owned` is true.
-#[cfg(unix)]
-fn reap_dropped_child(child: std::process::Child, owned: bool) {
-    drain_deferred_unowned_reaps();
-    // `spawn` drops its closure when it fails: the handle stays here.
-    let slot = Arc::new(parking_lot::Mutex::new(Some(child)));
-    let for_thread = Arc::clone(&slot);
-    let started = std::thread::Builder::new()
-        .name("fleet-proc-reap".into())
-        .spawn(move || kill_and_reap(&for_thread, owned));
-    if let Err(error) = started {
-        tracing::warn!(%error, owned, "no thread to reap a dropped child; using fallback");
-        fallback_reap_dropped_child(&slot, owned);
-    }
-}
-
-/// Kills the child through its own handle (one pid, never its group: the
-/// gate is closed) only when the gate saw it still ours (`owned`), then reaps
-/// it. The kill bounds the wait; a child that is not ours (`ECHILD`) gets no
-/// signal and its wait returns at once.
-#[cfg(unix)]
-fn kill_and_reap(slot: &parking_lot::Mutex<Option<std::process::Child>>, owned: bool) {
-    if let Some(mut child) = slot.lock().take() {
-        if owned {
-            let _ = child.kill();
+    let mut request = ReapRequest { child, owned };
+    let mut state = state.lock();
+    if let Some(tx) = state.reap_sender(start) {
+        while let Some(child) = state.pending.pop() {
+            if let Err(error) = tx.send(ReapRequest {
+                child,
+                owned: false,
+            }) {
+                state.pending.push(error.0.child);
+                break;
+            }
         }
-        let _ = child.wait();
+        match tx.send(request) {
+            Ok(()) => return,
+            Err(error) => request = error.0,
+        }
     }
+    if owned {
+        drop(state);
+        kill_and_reap(request.child);
+    } else if keep_after_try_wait(&request.child.try_wait()) {
+        state.pending.push(request.child);
+    }
+}
+
+#[cfg(unix)]
+fn reap_dropped_child(child: RawChild, owned: bool) {
+    reap_with(&REAP_STATE, child, owned, |run| {
+        std::thread::Builder::new()
+            .name("fleet-proc-reap".into())
+            .spawn(run)
+            .map(drop)
+    });
+}
+
+/// Kills a confirmed owned child through its handle after the gate closed,
+/// then reaps it.
+#[cfg(unix)]
+fn kill_and_reap(mut child: RawChild) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// A leader on targets without the portable or Windows Job Object path.
@@ -550,9 +558,8 @@ type Pipes = (Option<ChildStdin>, Option<ChildStdout>, Option<ChildStderr>);
 #[cfg(unix)]
 fn cleanup_registration(mut child: RawChild, owned: bool) {
     if owned {
-        let _ = child.kill();
-        let _ = child.wait();
-    } else if !matches!(child.try_wait(), Ok(Some(_))) {
+        kill_and_reap(child);
+    } else if keep_after_try_wait(&child.try_wait()) {
         reap_dropped_child(child, false);
     }
 }
@@ -593,7 +600,7 @@ fn registration_cleanup_respects_ownership() {
             drop(stdin);
             let deadline = Instant::now() + Duration::from_secs(2);
             while child_state(pid) != ChildState::NotOurs && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::yield_now();
             }
             assert_eq!(
                 child_state(pid),
@@ -606,11 +613,10 @@ fn registration_cleanup_respects_ownership() {
 
 #[cfg(unix)]
 #[test]
-fn unowned_fallback_does_not_block_and_defers_reap() {
+fn isolated_reaper_recovers_from_start_failure_and_exit() {
     use crate::sys::{ChildState, child_state};
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
-    use std::time::{Duration, Instant};
 
     let mut child = Command::new("/bin/cat")
         .stdin(Stdio::piped())
@@ -619,9 +625,15 @@ fn unowned_fallback_does_not_block_and_defers_reap() {
     let pid = child.id();
     let stdin = child.stdin.take().expect("hold stdin open");
     let (done, finished) = mpsc::channel();
+    let state = Arc::new(Mutex::new(ReapState::default()));
+    let failed = Arc::clone(&state);
     let worker = std::thread::spawn(move || {
-        let slot = parking_lot::Mutex::new(Some(child));
-        fallback_reap_dropped_child(&slot, false);
+        let fail = |_: ReapWorker| Err(io::ErrorKind::Other.into());
+        let owned = Command::new("/usr/bin/true").spawn().unwrap();
+        let owned_pid = owned.id();
+        reap_with(&failed, owned, true, fail);
+        assert_eq!(child_state(owned_pid), ChildState::NotOurs);
+        reap_with(&failed, child, false, fail);
         let _ = done.send(child_state(pid));
     });
     let observed = finished.recv_timeout(Duration::from_secs(1));
@@ -635,16 +647,42 @@ fn unowned_fallback_does_not_block_and_defers_reap() {
         observed.expect("fallback thread exited before sending state"),
         ChildState::Running
     );
+    assert_eq!(state.lock().pending.len(), 1);
+    state
+        .lock()
+        .reap_sender(|run| {
+            std::thread::spawn(move || drop(run)).join().unwrap();
+            Ok(())
+        })
+        .expect("start a reaper that exits");
+    assert_eq!(state.lock().sender.as_ref().unwrap().1.strong_count(), 0);
+
+    let trigger = Command::new("/usr/bin/true").spawn().unwrap();
+    let trigger_pid = trigger.id();
+    let mut worker = None;
+    reap_with(&state, trigger, true, |run| {
+        worker = Some(std::thread::spawn(run));
+        Ok(())
+    });
+    assert!(state.lock().pending.is_empty());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while child_state(trigger_pid) != ChildState::NotOurs {
+        assert!(Instant::now() < deadline, "reaper blocked");
+        std::thread::yield_now();
+    }
+    assert_eq!(child_state(pid), ChildState::Running);
     drop(stdin);
     let deadline = Instant::now() + Duration::from_secs(2);
     while child_state(pid) != ChildState::NotOurs && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::yield_now();
     }
     assert_eq!(
         child_state(pid),
         ChildState::NotOurs,
         "deferred unowned child must be reaped automatically after exit"
     );
+    drop(state);
+    worker.unwrap().join().unwrap();
 }
 
 #[cfg(unix)]
@@ -664,7 +702,6 @@ fn non_echild_wait_error_retains_handle() {
 
 #[cfg(unix)]
 fn register_pipes(mut child: RawChild) -> io::Result<(RawChild, Pipes)> {
-    drain_deferred_unowned_reaps();
     // Wrapping the pipes registers them with the reactor and can fail; the
     // child must not be left running unwatched when it does.
     let pipes = (|| -> io::Result<Pipes> {
@@ -1512,7 +1549,7 @@ mod kqueue {
             assert!(!is_tracked(reaper, pid));
             assert!(!gate.is_open());
             let status = within("the status", waiter.wait()).await.expect("status");
-            assert!(status.success());
+            assert_eq!(status.code(), Some(0));
         }
 
         /// An entry whose id does not match stays in the table: a late event
