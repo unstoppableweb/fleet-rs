@@ -5460,10 +5460,13 @@ Implementation notes:
   explicit refresh of one of the repository's worktrees. The cost is about four
   `stat`s per covered worktree per minute while unproven. A mirror whose probe
   succeeded is proven from the start, and a proven stream costs one atomic read
-  per minute. Known cost: the sweep task is never retired (the roots needed
-  change as worktrees are attached and detached), and an idle user repository
-  on macOS whose stream never delivers is re-read about once a minute for as
-  long as it is attached.
+  per minute. If a mirror probe gives up, the first real event from each root
+  also queues `Overflow`. That rescan covers writes made before the stream
+  began delivering, even if the root becomes proven before the next scheduled
+  sweep. The sweep task remains active because the roots needed change as
+  worktrees are attached and detached. An idle user repository on macOS
+  whose stream never delivers is re-read about once a minute for as long
+  as it is attached.
 
   The control directory of a watcher is removed when its project is removed or
   its repository is detached, and at boot those of projects and repositories
