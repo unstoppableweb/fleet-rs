@@ -685,7 +685,7 @@ impl Env {
             mut endpoint,
             mut no_endpoint,
             title,
-            labels,
+            mut labels,
             initial_prompt,
             plugins,
             mcp_servers,
@@ -992,6 +992,7 @@ impl Env {
                 let source_id = current.id;
                 let recorded_point = current.last_turn;
                 source.native = current.native;
+                labels = current.labels;
                 if current.harness.kind == HarnessKind::Codex {
                     let native_outcome = self
                         .store()

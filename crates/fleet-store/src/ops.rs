@@ -429,9 +429,9 @@ pub enum WriteCmd {
     /// Copies ended turns through the specified boundary, their items and
     /// input records, and turnless items from `from` to `to`. A reserved
     /// fork's input records stay private until registration.
-    /// Copied positions follow any destination preamble. The source creation
-    /// entry (its session-derived item id) is not inherited. Existing ids in
-    /// the destination keep their rows.
+    /// Copied positions follow any destination preamble. The copy omits the
+    /// source creation entry and all label history. Existing ids in the
+    /// destination keep their rows.
     CopyTranscript {
         /// The session copied.
         from: SessionId,
@@ -1894,6 +1894,34 @@ impl ItemSeqs {
     }
 }
 
+fn label_item_positions(conn: &Connection, session: &IdBytes) -> Result<Vec<i64>> {
+    // Plain MessagePack includes the variant name. Compressed rows need
+    // decoding, as do plain matches where a message may contain the name.
+    let mut stmt = conn.prepare_cached(
+        "SELECT seq, data FROM items WHERE session_id = ?1 \
+         AND (substr(data, 1, 1) = ?2 OR instr(data, ?3) > 0)",
+    )?;
+    let mut rows = stmt.query(params![
+        session,
+        &[crate::codec::TAG_ZSTD][..],
+        &b"session_labels"[..]
+    ])?;
+    let mut positions = Vec::new();
+    while let Some(row) = rows.next()? {
+        let data = row
+            .get_ref(1)?
+            .as_blob()
+            .map_err(|error| StoreError::Corrupt(error.to_string()))?;
+        if matches!(
+            crate::codec::decode_item(data)?.body,
+            fleet_core::event::ItemBody::SessionLabels { .. }
+        ) {
+            positions.push(row.get(0)?);
+        }
+    }
+    Ok(positions)
+}
+
 pub(crate) fn delete_session_rows(
     conn: &Connection,
     seqs: &mut ItemSeqs,
@@ -2699,6 +2727,7 @@ impl Op {
                 } else {
                     None
                 };
+                let label_positions = serde_json::to_string(&label_item_positions(conn, from)?)?;
                 // The next new item of `to` numbers above the copied ones.
                 let offset = seqs.last(conn, to)?;
                 seqs.forget(to);
@@ -2713,13 +2742,14 @@ impl Op {
                     .prepare_cached(
                         "INSERT OR IGNORE INTO items (session_id, item_id, seq, turn_id, data, updated_at, blob, created_at) \
                          SELECT ?2, item_id, seq + ?3, turn_id, data, updated_at, blob, created_at FROM items \
-                         WHERE session_id = ?1 AND item_id != ?1 AND (turn_id IS NULL \
+                         WHERE session_id = ?1 AND item_id != ?1 \
+                         AND seq NOT IN (SELECT value FROM json_each(?5)) AND (turn_id IS NULL \
                          OR (?4 IS NULL AND turn_id NOT IN \
                              (SELECT turn_id FROM turns WHERE session_id = ?1 AND ended_at IS NULL)) \
                          OR (?4 IS NOT NULL AND turn_id IN \
                              (SELECT turn_id FROM turns WHERE session_id = ?1 AND ended_at IS NOT NULL AND transcript_seq <= ?4)))",
                     )?
-                    .execute(params![from, to, offset, boundary])?;
+                    .execute(params![from, to, offset, boundary, label_positions])?;
                 let reserved = conn.prepare_cached(
                     "SELECT EXISTS(SELECT 1 FROM session_forks WHERE child = ?1)",
                 )?.query_row(params![to], |row| row.get::<_, bool>(0))?;

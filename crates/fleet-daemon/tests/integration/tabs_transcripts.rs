@@ -1610,6 +1610,124 @@ impl Rig {
         self.wait_turn_done(session.id, turn).await;
         self.kernel.sessions.get(session.id).await.unwrap()
     }
+
+    async fn record_label_change(&self, id: SessionId, phase: &str) -> Item {
+        // Creation is the only label API. Seed the row and its history together
+        // while the session is parked so there is no live row to overwrite it.
+        self.kernel.sessions.park(id).await.unwrap();
+        let mut row = self.kernel.sessions.get(id).await.unwrap();
+        row.labels = serde_json::from_value(serde_json::json!({"phase": phase})).unwrap();
+        let item = Item {
+            id: ItemId::new(),
+            turn: None,
+            native_id: None,
+            body: ItemBody::SessionLabels {
+                at: fleet_core::Timestamp::now(),
+                labels: row.labels.clone(),
+            },
+            parent: None,
+            order: None,
+            created_at: None,
+            source: None,
+        };
+        self.kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::Batch(vec![
+                fleet_store::WriteCmd::UpsertSession(row),
+                fleet_store::WriteCmd::UpsertItem {
+                    session: id,
+                    item: item.clone(),
+                },
+            ]))
+            .await
+            .unwrap();
+        item
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_inherits_labels_without_their_transcript_items() {
+    let rig = rig().await;
+    let mut req = request("fake:chunks=2,interval_ms=0", Some(rig.worktree), None);
+    req.labels = serde_json::from_value(serde_json::json!({"phase": "plan"})).unwrap();
+    let source = rig
+        .kernel
+        .sessions
+        .create(&RequestCtx::internal(), req)
+        .await
+        .unwrap();
+    let mut sub = subscribe(&rig.kernel);
+    let turn = rig
+        .send(source.id, "remember session_labels")
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let Some(Delivery::Event(entry)) = sub.next().await else {
+                panic!("expected the committed idle row");
+            };
+            if matches!(entry.body.as_ref(), EventBody::SessionUpserted(row)
+                if row.id == source.id && row.state == SessionState::Idle
+                    && row.last_turn.as_ref().is_some_and(|last| last.turn == turn))
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let source_change = rig.record_label_change(source.id, "build").await;
+    let history = rig.transcript(source.id).await;
+    assert_eq!(
+        history
+            .iter()
+            .filter(|item| matches!(item.body, ItemBody::SessionLabels { .. }))
+            .count(),
+        2
+    );
+    assert!(history.iter().any(|item| item.id == source_change.id));
+
+    let fork = rig.fork(source.id).await.unwrap();
+    let fork_id = fork.id;
+    let fork_row = rig
+        .kernel
+        .deps
+        .store
+        .read(move |conn| fleet_store::sessions::get(conn, fork_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fork_row.labels.get("phase"), Some("build"));
+    assert_eq!(fork.labels, fork_row.labels);
+    assert_eq!(fork.last_turn.as_ref().map(|last| last.turn), Some(turn));
+    let messages = |items: &[Item]| {
+        items
+            .iter()
+            .filter(|item| matches!(item.body, ItemBody::Message { .. }))
+            .map(|item| (item.id, item.turn, item.body.clone()))
+            .collect::<Vec<_>>()
+    };
+    let inherited = rig.transcript(fork_id).await;
+    assert_ne!(messages(&history).len(), 0);
+    assert_eq!(messages(&inherited), messages(&history));
+    assert!(
+        inherited
+            .iter()
+            .all(|item| !matches!(item.body, ItemBody::SessionLabels { .. }))
+    );
+
+    let change = rig.record_label_change(fork_id, "review").await;
+    let fork_history = rig.transcript(fork_id).await;
+    let label_items: Vec<_> = fork_history
+        .iter()
+        .filter(|item| matches!(item.body, ItemBody::SessionLabels { .. }))
+        .map(|item| (item.id, &item.body))
+        .collect();
+    assert_eq!(label_items, [(change.id, &change.body)]);
+    let fork_row = rig.kernel.sessions.get(fork_id).await.unwrap();
+    assert_eq!(fork_row.labels.get("phase"), Some("review"));
+    assert_eq!(rig.transcript(source.id).await, history);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
