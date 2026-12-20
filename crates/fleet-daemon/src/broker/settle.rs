@@ -496,8 +496,12 @@ impl Inner {
                 if inner.state.lock().runs.get(&child).is_some_and(skip) {
                     return;
                 }
-                let release = sessions.expire_wait(child, None, Uuid::now_v7(), false, || {});
-                if let Err(error) = release.await {
+                let release = sessions.release_wait_install(child).await;
+                #[cfg(test)]
+                if release.is_ok() {
+                    inner.gates.install_released.signal(child);
+                }
+                if let Err(error) = release {
                     tracing::warn!(%child, %error, "could not release the background wait");
                 }
             }

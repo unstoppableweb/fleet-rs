@@ -1539,6 +1539,12 @@ impl SessionManager {
             .await
     }
 
+    pub(crate) async fn release_wait_install(&self, id: SessionId) -> ServiceResult<()> {
+        self.env
+            .live_command(id, "release wait", None, Command::ReleaseWaitInstall)
+            .await
+    }
+
     pub(crate) async fn expire_wait(
         &self,
         id: SessionId,

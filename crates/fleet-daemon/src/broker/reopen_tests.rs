@@ -20110,6 +20110,45 @@ async fn old_deadline_spares_work() {
 }
 
 #[tokio::test]
+async fn refused_wait_keeps_background_tasks_live() {
+    use fleet_store::broker_delivery::{EndDisposition, EndOwner, Write};
+
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let prompt = "!wait\n!background shell build";
+    let child = rig.delegate(root, "fake:chunks=1,steer=1", prompt).await;
+    let inner = rig.inner();
+    let sessions = &rig.kernel.sessions;
+    let (ended, proceed) = inner.gates.turn.arm(child);
+    let input = TurnInput::text("finish");
+    sessions.steer(child, input).await.unwrap();
+    tokio::time::timeout(WAIT, ended).await.unwrap().unwrap();
+    let pending = inner.state.lock().runs[&child].installing.unwrap();
+    let first = EndOwner {
+        operation: uuid::Uuid::now_v7(),
+        session: child,
+        owner: pending.key,
+        turn: pending.turn,
+        evidence: pending.evidence,
+        disposition: EndDisposition::Wait(uuid::Uuid::now_v7()),
+    };
+    let write = Write::EndOwner(Box::new(first));
+    let command = fleet_store::WriteCmd::BrokerDelivery(Box::new(write));
+    inner.deps.store.write(command).await.unwrap();
+    let (released, _) = inner.gates.install_released.arm(child);
+    proceed.send(()).unwrap();
+    tokio::time::timeout(WAIT, released).await.unwrap().unwrap();
+    assert_eq!(sessions.get(child).await.unwrap().background.len(), 1);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(301)).await;
+    tokio::time::resume();
+    sessions.open_snapshot(child, 1, false).await.unwrap();
+    assert!(sessions.idle_mail_actor(child, false).is_some());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn release_skips_later_wait() {
     let rig = Rig::new().await;
     enable_cutover(&rig).await;

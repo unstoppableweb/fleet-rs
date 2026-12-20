@@ -495,6 +495,7 @@ pub(super) enum Command {
         claim: Arc<dyn Fn() -> bool + Send + Sync>,
         reply: Reply<()>,
     },
+    ReleaseWaitInstall(Reply<()>),
     ExpireWait(Box<ExpireWait>),
     Interrupt {
         reply: Reply<()>,
@@ -2436,6 +2437,7 @@ impl Actor {
                     let _ = c.reply.send(Err(CallError::Gone));
                 }
                 Command::Interrupt { reply, .. }
+                | Command::ReleaseWaitInstall(reply)
                 | Command::Close { reply, .. }
                 | Command::EndReportWait { reply, .. } => {
                     let _ = reply.send(Err(CallError::Gone));
@@ -2709,6 +2711,16 @@ impl Actor {
                 if ancestor && !self.finished && self.closing.is_none() {
                     self.closing_ancestor = false;
                 }
+            }
+            Command::ReleaseWaitInstall(reply) => {
+                if self.turn.is_none()
+                    && std::mem::take(&mut self.background_followup)
+                    && self.background_grace.is_none()
+                {
+                    self.live.background.store(false, Ordering::Release);
+                    self.env.admission.maybe_victim();
+                }
+                let _ = reply.send(Ok(()));
             }
             Command::ExpireWait(command) => {
                 Box::pin(self.expire_wait(*command)).await;
