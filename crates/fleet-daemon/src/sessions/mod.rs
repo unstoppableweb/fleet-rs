@@ -114,6 +114,7 @@ use fleet_core::{
 use fleet_protocol::page::{Page, PageRequest};
 use fleet_protocol::request::{CreateSession, SessionFilter, StopScope};
 use fleet_store::Store;
+use fleet_store::broker_delivery::{WaitExpiryState, wait_expiry_state};
 
 use crate::credentials::{ToolBusy, ToolRetry};
 use crate::ctx::{Caller, OpenOrigin, RequestCtx};
@@ -149,7 +150,7 @@ pub(crate) static FAIL_WAIT_EXPIRY_READ: std::sync::LazyLock<crate::test_gate::F
     std::sync::LazyLock::new(crate::test_gate::FailOnce::default);
 
 pub(crate) async fn check_wait_expiry(store: &Store, id: SessionId) -> ServiceResult<()> {
-    let read = store.read(move |conn| fleet_store::broker_delivery::wait_expired(conn, id));
+    let read = store.read(move |conn| wait_expiry_state(conn, id));
     #[cfg(test)]
     let read = async {
         if FAIL_WAIT_EXPIRY_READ.take(id) {
@@ -158,8 +159,11 @@ pub(crate) async fn check_wait_expiry(store: &Store, id: SessionId) -> ServiceRe
         read.await
     };
     match tokio::time::timeout(std::time::Duration::from_secs(5), read).await {
-        Ok(Ok(false)) => Ok(()),
-        Ok(Ok(true)) => Err(ServiceError::conflict(EXPIRED_WAIT_REFUSAL)),
+        Ok(Ok(WaitExpiryState::Clear)) => Ok(()),
+        Ok(Ok(WaitExpiryState::Marked)) => Err(ServiceError::unavailable(
+            "Retry this delegate after settlement.",
+        )),
+        Ok(Ok(WaitExpiryState::Legacy)) => Err(ServiceError::conflict(EXPIRED_WAIT_REFUSAL)),
         _ => Err(ServiceError::unavailable(
             "could not check whether the wait expired. Retry the request.",
         )),
@@ -1538,17 +1542,23 @@ impl SessionManager {
             .await
     }
 
-    pub(crate) async fn close_expired_wait(
+    pub(crate) async fn release_wait_install(&self, id: SessionId) -> ServiceResult<()> {
+        self.env
+            .live_command(id, "release wait", None, Command::ReleaseWaitInstall)
+            .await
+    }
+
+    pub(crate) async fn expire_wait(
         &self,
         id: SessionId,
-        proof: OwnedEnd,
+        proof: Option<OwnedEnd>,
         operation: uuid::Uuid,
         confirming: bool,
         committed: impl FnOnce() + Send + 'static,
     ) -> ServiceResult<()> {
         self.env
             .live_command(id, "end expired background wait", None, |reply| {
-                Command::CloseExpiredWait(Box::new(actor::CloseExpiredWait {
+                Command::ExpireWait(Box::new(actor::ExpireWait {
                     proof,
                     operation,
                     confirming,

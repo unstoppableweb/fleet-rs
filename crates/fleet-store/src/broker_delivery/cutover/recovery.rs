@@ -13,9 +13,8 @@ use crate::broker_delivery::{
     Activation, DispatchAttempt, DispatchTransport, EndDisposition, EndEvidence, EndOwner,
     GenerationId, GenerationState, OwnerPhase, OwnerSnapshot, ProviderFence, ProviderFenceUpdate,
     ReopenOwner, ReopenUpdate, TransportProcess, Write, activation, active, generation,
-    owner_snapshot, ownership::dispatch::submission_transport,
-    ownership::end::wait_expiry_transport, ownership::reopen::provider_transport,
-    ownership::wake::reserved_wake, refused, steer,
+    owner_snapshot, ownership::dispatch::submission_transport, ownership::end::wait_expiry,
+    ownership::reopen::provider_transport, ownership::wake::reserved_wake, refused, steer,
 };
 use crate::{Result, Store};
 
@@ -251,16 +250,20 @@ async fn recover(
                         }
                         _ => None,
                     };
-                    interrupted.push((row.record, owner, cessation));
+                    let released = matches!(owner, Some(current)
+                        if current.phase == OwnerPhase::WaitExpiring
+                            && wait_expiry(conn, row.record.child, current)?
+                                .is_some_and(|expiry| expiry.released_only));
+                    interrupted.push((row.record, owner, cessation, released));
                 }
                 Ok((cursor, interrupted))
             })
             .await?;
             let Some(cursor) = cursor else { break };
             after = Some(cursor);
-            for (record, owner, cessation) in interrupted {
+            for (record, owner, cessation, released) in interrupted {
                 let id = GenerationId::from(&record);
-                if !interrupt(store, record, now, owner, cessation).await {
+                if !interrupt(store, record, now, owner, cessation, released).await {
                     failed.push(id);
                 }
             }
@@ -471,7 +474,10 @@ pub fn process_recovery_write(
         OwnerPhase::WaitExpiring | OwnerPhase::WaitClosed
     );
     let evidence = if expiry {
-        if !wait_expiry_transport(conn, session, owner)?.is_some_and(proved) {
+        if !wait_expiry(conn, session, owner)?
+            .and_then(|row| row.transport)
+            .is_some_and(proved)
+        {
             return Ok(None);
         }
         let Some(wait) = owner.wait else {
@@ -541,7 +547,8 @@ fn restart_evidence(
         return Ok(None);
     }
     if owner.phase == OwnerPhase::WaitExpiring {
-        let proved = wait_expiry_transport(conn, session, owner)?
+        let proved = wait_expiry(conn, session, owner)?
+            .and_then(|row| row.transport)
             .is_some_and(|transport| ceased(transport, gone));
         return Ok(owner.wait.filter(|_| proved).map(EndEvidence::Waiting));
     }
@@ -646,6 +653,7 @@ async fn interrupt(
     now: Timestamp,
     mut owner: Option<OwnerSnapshot>,
     mut cessation: Option<EndEvidence>,
+    released: bool,
 ) -> bool {
     if let Some(reserved) = owner.filter(|owner| {
         owner.phase == OwnerPhase::Reserved && owner.slot_held && owner.provider_fence.is_none()
@@ -691,7 +699,7 @@ async fn interrupt(
     }
     if let Some(current) = owner
         .as_mut()
-        .filter(|owner| owner.phase == OwnerPhase::WaitExpiring)
+        .filter(|owner| !released && owner.phase == OwnerPhase::WaitExpiring)
     {
         let (Some(EndEvidence::Waiting(wait)), Some(turn)) = (cessation.take(), current.turn)
         else {
@@ -720,6 +728,7 @@ async fn interrupt(
         owner.phase == OwnerPhase::RecoveryOnly
             || owner.provider_fence.is_some()
             || (owner.turn.is_some()
+                && !released
                 && !matches!(owner.phase, OwnerPhase::Waiting | OwnerPhase::WaitClosed)
                 && cessation.is_none())
     }) {
@@ -753,13 +762,13 @@ async fn interrupt(
         )
         .await;
     }
-    if let Some(owner) =
-        owner.filter(|owner| matches!(owner.phase, OwnerPhase::Waiting | OwnerPhase::WaitClosed))
+    if let Some(owner) = owner
+        .filter(|row| released || matches!(row.phase, OwnerPhase::Waiting | OwnerPhase::WaitClosed))
     {
         let (Some(turn), Some(wait)) = (owner.turn, owner.wait) else {
             return false;
         };
-        let expired = owner.phase == OwnerPhase::WaitClosed;
+        let expired = released || owner.phase == OwnerPhase::WaitClosed;
         // The broker reserves UUID version 8 for retry wait IDs.
         let retry_wait = wait.get_version() == Some(uuid::Version::Custom);
         if !expired && !retry_wait && unresolved.is_none() {

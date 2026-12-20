@@ -4076,6 +4076,51 @@ mod parked_timeout {
     }
 
     #[tokio::test]
+    async fn released_wait_timeout_keeps_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut live = ParkedWait::new(&directory.path().join("fleet.db")).await;
+        live.db
+            .execute(
+                "UPDATE sessions SET state = 'idle', data = json_set(data, '$.state.state', 'idle')
+             WHERE id = ?1",
+                [live.id.child.as_uuid()],
+            )
+            .unwrap();
+        live.end.evidence = EndEvidence::Waiting(live.wait);
+        let mut settle = live.end.clone();
+        live.end.operation = Uuid::now_v7();
+        live.end.disposition = EndDisposition::FailReleasedWait;
+        for (change, undo) in [
+            ("revision = revision + 1", "revision = revision - 1"),
+            ("slot_held = 1", "slot_held = 0"),
+            (
+                "provider_fence_id = randomblob(16)",
+                "provider_fence_id = NULL",
+            ),
+            ("reopening = 1", "reopening = 0"),
+        ] {
+            live.owner_sql(change);
+            assert!(live.refuse(change).await);
+            live.owner_sql(undo);
+        }
+        assert_eq!(live.submit(live.end.clone()).await.unwrap(), 1);
+        assert_eq!(live.submit(live.end.clone()).await.unwrap(), 0);
+        settle.owner.revision += 1;
+        assert_eq!(live.submit(settle.clone()).await.unwrap(), 1);
+        assert_eq!(live.submit(settle).await.unwrap(), 0);
+        let result = generation(&live.db, live.id).unwrap().unwrap().record;
+        assert_eq!(result.results.len(), 2);
+        assert_eq!(
+            result.latest_result().unwrap().reason.as_deref(),
+            Some(TIMEOUT)
+        );
+        assert_eq!(live.current().phase, OwnerPhase::Idle);
+        assert_eq!(live.row().0, "idle");
+        assert!(!wait_expired(&live.db, live.id.child).unwrap());
+        close(live.store).await;
+    }
+
+    #[tokio::test]
     async fn exact_wait_commits_once_and_replays_the_original_receipt() {
         let directory = tempfile::tempdir().unwrap();
         let parked = ParkedWait::new(&directory.path().join("fleet.db")).await;
