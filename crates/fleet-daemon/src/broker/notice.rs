@@ -299,6 +299,64 @@ impl Inner {
         });
     }
 
+    pub(super) async fn queue_reclaim(
+        self: &Arc<Self>,
+        child: SessionId,
+        parent: SessionId,
+        processes: crate::reach::HarnessProcesses,
+    ) {
+        if self.closing() || processes.unresolved || self.state.lock().runs.contains_key(&child) {
+            return;
+        }
+        let authority = self.reach.session_authority_from(child, &processes).await;
+        let Some(floor) = authority.floor else { return };
+        let Ok(sender) = self.sessions.get(child).await else {
+            return;
+        };
+        let Ok(Some(target)) = self.notice_receiver(parent).await else {
+            return;
+        };
+        let modes = self.sessions.autonomy(parent, target.permission_mode);
+        if sender.parent != Some(parent)
+            || sender.state != SessionState::Stopped
+            || sender.project_id.is_none()
+            || sender.project_id != target.project_id
+            || target.hidden
+            || !(target.state.is_busy()
+                || matches!(target.state, SessionState::Idle | SessionState::Parked))
+            || (!processes.identities.is_empty() && authority.process.is_none())
+            || !modes.ceiling.within(floor)
+        {
+            return;
+        }
+        let mail = Mail {
+            from: child,
+            text: format!(
+                "Fleet stopped delegate {child} because background tasks remained five minutes after wait expiry."
+            ),
+            authority: Some(crate::reach::QueuedAuthority {
+                floor,
+                processes,
+                senders: vec![child],
+                followups: Vec::new(),
+            }),
+        };
+        let mut st = self.state.lock();
+        let gone = st.away.get(&parent) == Some(&Away::Stopped) || st.ends.contains_key(&parent);
+        if self.closing() || gone || st.runs.contains_key(&child) {
+            return;
+        }
+        if let Err(error) = st.push_mail(parent, mail, super::state::Caps::of(&self.limits())) {
+            tracing::warn!(%child, %parent, reason = error.code, "reclaim mail refused");
+            return;
+        }
+        self.interest_changed(&st, parent);
+        drop(st);
+        if self.sessions.is_live(parent) {
+            self.after_idle(parent);
+        }
+    }
+
     /// Called when `session` just became idle: deliver what waits for it.
     pub(super) fn after_idle(self: &Arc<Self>, session: SessionId) {
         let (notices, mail) = {

@@ -103,6 +103,11 @@ pub(super) async fn consume(inner: Weak<Inner>, mut rx: mpsc::UnboundedReceiver<
             } => {
                 inner.on_uncharged_release(session, turn, wake);
             }
+            HookEvent::BackgroundReclaimed {
+                child,
+                parent,
+                processes,
+            } => inner.queue_reclaim(child, parent, processes).await,
             HookEvent::End {
                 event,
                 scope,

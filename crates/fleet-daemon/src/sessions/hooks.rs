@@ -431,6 +431,10 @@ pub trait SessionHooks: Send + Sync + 'static {
 
     fn session_hidden(&self, _session: SessionId) {}
 
+    fn background_reclaimed(&self, child: SessionId, parent: SessionId) {
+        let _ = (child, parent);
+    }
+
     /// A session ended.
     fn session_ended(&self, event: SessionEnd);
 

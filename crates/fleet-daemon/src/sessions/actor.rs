@@ -1277,6 +1277,7 @@ struct LimitHit {
 struct Closing {
     mode: CloseMode,
     policy: ClosePolicy,
+    reclaimed: bool,
     /// Set once `close` returned: when to stop waiting for `Exited`.
     deadline: Option<Instant>,
     _history: super::source_use::SourceHold,
@@ -7411,6 +7412,7 @@ impl Actor {
         self.closing = Some(Closing {
             mode,
             policy,
+            reclaimed: self.reclaiming,
             deadline: None,
             _history: history,
         });
@@ -11571,6 +11573,14 @@ impl Actor {
             } else {
                 None
             };
+            if self.closing.as_ref().is_some_and(|close| close.reclaimed)
+                && confirmed
+                && terminal_committed
+                && terminal == SessionState::Stopped
+                && let Some(parent) = parent
+            {
+                hooks.background_reclaimed(self.id, parent);
+            }
             hooks.session_ended(SessionEnd {
                 session: self.id,
                 parent,

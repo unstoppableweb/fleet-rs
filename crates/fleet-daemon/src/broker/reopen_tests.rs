@@ -20025,6 +20025,119 @@ async fn expired_tasks() -> (Rig, SessionId, SessionId) {
 }
 
 #[tokio::test]
+async fn reclaim_notifies_idle_busy_and_parked_parents() {
+    for case in ["idle", "busy", "parked"] {
+        Box::pin(check_reclaim(case)).await;
+    }
+}
+
+#[tokio::test]
+async fn reclaim_checks_stop_cause_authority_and_retries() {
+    for case in ["manual", "shutdown", "gone", "denied", "close", "conflict"] {
+        Box::pin(check_reclaim(case)).await;
+    }
+}
+
+async fn check_reclaim(case: &str) {
+    let (rig, root, mut attempts) = Box::pin(mail_timer_rig()).await;
+    let sessions = &rig.kernel.sessions;
+    let inner = rig.inner();
+    let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
+    let mode = (case == "denied").then_some("plan");
+    let args = json!({"agent":"fake:chunks=1,plan=1", "prompt":"!background shell build", "permission_mode":mode});
+    let out = rig.tool(root, "fleet_delegate", args).await;
+    let child = out["delegate"].as_str().unwrap().parse().unwrap();
+    background_idle(&rig, root, child).await;
+    let (committed, release) = sessions.background_expiry_commit_gate().arm(child);
+    expire_background(&rig, child);
+    mail_step("wait expiry", committed).await.unwrap();
+    release.send(()).unwrap();
+    check_timeout(&rig, root, child).await;
+    let accept = async |attempts: &mut _| {
+        let attempt = retry_dispatch(attempts).await;
+        assert_eq!(attempt.session, root);
+        attempt.reply.send(Ok(())).unwrap();
+        rig.turn_ended(root, attempt.turn).await;
+        rig.actor_idle(root).await;
+    };
+    tokio::join!(Box::pin(inner.deliver_now(root)), accept(&mut attempts));
+    drain_broker_events(inner).await;
+    let (taken, send) = inner.gates.mail_taken.arm(root);
+    let mut busy = None;
+    match case {
+        "busy" => busy = Some(native_start(&rig, root).await),
+        "parked" => sessions.park(root).await.unwrap(),
+        "gone" => sessions.stop(root).await.unwrap(),
+        _ => (),
+    }
+    advance_retry_time(Duration::from_secs(299)).await;
+    assert!(sessions.is_live(child));
+    assert_eq!(mail_queue(&rig, root).len(), 0);
+    if case == "shutdown" {
+        rig.kernel.shutdown().await;
+    } else if case == "manual" {
+        sessions.stop(child).await.unwrap();
+    } else {
+        if case == "close" {
+            *refusal.lock() = Some(child);
+            let (closing, resume) = rig.probe.close_without_exit.arm(child);
+            advance_retry_time(Duration::from_secs(1)).await;
+            mail_step("first close", closing).await.unwrap();
+            resume.send(()).unwrap();
+            rig.actor_idle(child).await;
+            drain_broker_events(inner).await;
+            assert_eq!(mail_queue(&rig, root).len(), 0);
+        }
+        let (ended, _) = inner.gates.ended.arm(child);
+        advance_retry_time(Duration::from_secs(1)).await;
+        mail_step("confirmed stop", ended).await.unwrap();
+        assert_eq!(rig.state(child).await, SessionState::Stopped);
+        check_timeout(&rig, root, child).await;
+    }
+    drain_broker_events(inner).await;
+    if matches!(case, "idle" | "busy" | "parked" | "close" | "conflict") {
+        let text = format!(
+            "Fleet stopped delegate {child} because background tasks remained five minutes after wait expiry."
+        );
+        assert_eq!(mail_queue(&rig, root), [text.as_str()], "{case}");
+        if case == "conflict" {
+            mail_step("mail claim", taken).await.unwrap();
+            let (exiting, finish) = inner.gates.mail_exiting.arm(root);
+            busy = Some(native_start(&rig, root).await);
+            send.send(()).unwrap();
+            let error = mail_step("busy refusal", exiting).await.unwrap();
+            assert_eq!(error, Some(fleet_protocol::ErrorCode::Conflict));
+            let (finished, _) = inner.gates.mail_finished.arm(root);
+            finish.send(()).unwrap();
+            mail_step("worker exit", finished).await.unwrap();
+            assert_eq!(mail_queue(&rig, root), [text.as_str()]);
+        } else {
+            drop(send);
+        }
+        if let Some(turn) = busy {
+            native_end(&rig, root, turn).await;
+        }
+        let carrier = async {
+            if case == "parked" {
+                assert_eq!(rig.state(root).await, SessionState::Parked);
+                rig.person_writes(root, "continue").await;
+            }
+        };
+        tokio::join!(Box::pin(carrier), accept(&mut attempts));
+        let expected = format!("[message from agent session {child}]\n{text}");
+        let inputs = rig.user_texts(root).await.concat();
+        assert_eq!(inputs.matches(&expected).count(), 1);
+        drain_broker_events(inner).await;
+    }
+    assert!(attempts.try_recv().is_err());
+    assert_eq!(mail_queue(&rig, root).len(), 0);
+    assert_eq!(inner.state.lock().queued_bytes, 0);
+    if case != "shutdown" {
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn native_turn_cancels_background_grace() {
     let (rig, _, child) = expired_tasks().await;
     native_end(&rig, child, native_start(&rig, child).await).await;
@@ -20033,6 +20146,7 @@ async fn native_turn_cancels_background_grace() {
     tokio::time::sleep(Duration::from_secs(301)).await;
     tokio::time::resume();
     assert!(rig.kernel.sessions.idle_mail_actor(child, false).is_some());
+    assert_eq!(rig.inner().state.lock().mail.len(), 0);
     rig.kernel.shutdown().await;
 }
 
@@ -20106,6 +20220,7 @@ async fn old_deadline_spares_work() {
     tokio::time::resume();
     check_timeout(&rig, root, child).await;
     rig.actor_idle(child).await;
+    assert_eq!(mail_queue(&rig, root).len(), 0);
     rig.kernel.shutdown().await;
 }
 

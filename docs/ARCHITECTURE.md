@@ -9491,8 +9491,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     marker from `FailReleasedWait` is present.
     If the same tasks stay listed for five minutes from expiry, the actor stops
     the session through normal close. The close frees the slot and ends the tasks.
-    The five-minute stop writes its notice only to the child session stream.
-    It sends no second notice to the parent after expiry.
+    The five-minute stop keeps the notice in the child session stream.
+    After Fleet confirms the stop, it queues one separate message for the direct parent.
+    It does not create a second delegation result.
     New work or a change to the task list cancels the stop.
     After the one-hour deadline, a confirmed timeout replaces an uncommitted
     saved success. It does not replace a committed result, an owned follow-up
