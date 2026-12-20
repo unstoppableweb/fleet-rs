@@ -348,6 +348,10 @@ impl SessionManager {
         self.env.worktrees.wait_ready().await
     }
 
+    pub(crate) fn worktree_available(&self, id: WorktreeId) -> bool {
+        self.env.worktrees.is_available(id)
+    }
+
     /// Lists sessions.
     pub async fn list(
         &self,

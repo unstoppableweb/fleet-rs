@@ -45,6 +45,8 @@ pub(super) struct Entry {
     pub(super) attachment: Option<Attachment>,
     /// Latest observed status.
     pub(super) status: Option<WorktreeStatus>,
+    #[cfg(feature = "test-support")]
+    pub(super) forced_missing: bool,
     /// Repository-wide comparison base for the next status refresh. The
     /// `ready` bit distinguishes a resolved absence of a base from one that
     /// has not yet been resolved for this repository.
@@ -610,6 +612,8 @@ impl Index {
                 admin,
                 attachment: None,
                 status: None,
+                #[cfg(feature = "test-support")]
+                forced_missing: false,
                 diff_base: None,
                 diff_base_ready: false,
                 diff_local_ref: None,

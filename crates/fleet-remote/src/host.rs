@@ -320,7 +320,7 @@ fn serve<E: HostEnv>(
         asked: AtomicBool::new(false),
         compatible: AtomicU8::new(0),
         revoked: AtomicBool::new(false),
-        closed: AtomicBool::new(false),
+        closed: Arc::new(AtomicBool::new(false)),
         revoking: AtomicBool::new(false),
         stopping: AtomicBool::new(false),
         eligibility_changes: watch::channel(()).0,
@@ -335,6 +335,7 @@ fn serve<E: HostEnv>(
         incoming.secure_session,
         move || access.push_eligible(),
         move || replies.purpose != Purpose::Control || replies.still_authorized(),
+        Arc::clone(&handler.closed),
     );
     let mut eligibility_changes = handler.eligibility_changes.subscribe();
     let mut changes = mirror.changes();
@@ -440,7 +441,7 @@ struct HostHandler<E> {
     asked: AtomicBool,
     compatible: AtomicU8,
     revoked: AtomicBool,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
     // A `pair.revoke` waits for the daemon: its reply must go out before a
     // refusal of another request can close the session.
     revoking: AtomicBool,

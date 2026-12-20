@@ -75,6 +75,8 @@ struct SlackState {
     threads: SlackThreads,
     recent: std::collections::VecDeque<(String, serde_json::Value)>,
     last: Option<std::time::Instant>,
+    #[cfg(feature = "test-support")]
+    clock: Option<std::time::Instant>,
     pending: Option<Arc<SlackPending>>,
 }
 
@@ -406,10 +408,21 @@ impl RemoteService {
     }
 
     #[cfg(feature = "test-support")]
-    pub async fn slack_slots_empty(&self) -> bool {
+    pub fn advance_slack_time(&self) {
+        let state = &mut self.inner.lock().slack;
+        let last = state.last.unwrap_or_else(std::time::Instant::now);
+        state.clock = Some(last + Duration::from_secs(2));
+    }
+
+    #[cfg(feature = "test-support")]
+    pub async fn slack_slots_match(&self, count: usize) -> bool {
         let key = format!("remote.slack/{}", self.origin.key());
-        matches!(load::<SlackThreads>(&self.store, key).await, Ok(Some(rows)) if rows.is_empty())
-            && self.inner.lock().slack.threads.is_empty()
+        let Ok(Some(rows)) = load::<SlackThreads>(&self.store, key).await else {
+            return false;
+        };
+        rows == self.inner.lock().slack.threads
+            && rows.values().all(|threads| !threads.is_empty())
+            && rows.values().map(HashMap::len).sum::<usize>() == count
     }
 
     pub fn check_slack_text(text: &str) -> Result<(), &'static str> {
@@ -455,9 +468,16 @@ impl RemoteService {
                 }
                 (current.result.clone(), true)
             } else {
-                if state.last.is_some_and(|last| last.elapsed().as_secs() < 2) {
+                let now = std::time::Instant::now();
+                #[cfg(feature = "test-support")]
+                let now = state.clock.unwrap_or(now);
+                if state
+                    .last
+                    .is_some_and(|last| now.duration_since(last).as_secs() < 2)
+                {
                     return Err(RATE);
                 }
+                state.last = Some(now);
                 let (done, result) = watch::channel(None);
                 let pending = Arc::new(SlackPending {
                     account,
@@ -485,7 +505,6 @@ impl RemoteService {
                         if !same_account {
                             return reply;
                         }
-                        state.last = Some(std::time::Instant::now());
                         let entry = (pending.account.clone(), reply.clone());
                         state.recent.push_front(entry);
                         state.recent.truncate(256);
@@ -530,7 +549,9 @@ impl RemoteService {
             .read(move |db| fleet_store::worktrees::get(db, worktree))
             .await
             .map_err(|_| MISSING)?;
-        if !target.is_some_and(|row| row.state == WorktreeState::Ready) {
+        if !target.is_some_and(|row| row.state == WorktreeState::Ready)
+            || !sessions.worktree_available(worktree)
+        {
             return Err(MISSING);
         }
         let mut ctx = RequestCtx::internal();
@@ -555,7 +576,19 @@ impl RemoteService {
             let keep = match sessions.get(id).await {
                 Ok(row) => {
                     worktrees.insert(id, row.worktree_id);
-                    !row.hidden && (row.state.is_live() || row.state == Parked)
+                    let parked = if !row.hidden
+                        && row.state == Parked
+                        && let Some(target) = row.worktree_id
+                    {
+                        self.store
+                            .read(move |db| fleet_store::worktrees::get(db, target))
+                            .await
+                            .map_err(|_| REFUSED)?
+                            .is_some_and(|tree| tree.state == WorktreeState::Ready)
+                    } else {
+                        false
+                    };
+                    !row.hidden && (row.state.is_live() || parked)
                 }
                 Err(error) if error.code == NotFound => false,
                 Err(_) => return Err(REFUSED),
@@ -568,7 +601,13 @@ impl RemoteService {
             threads.retain(|_, id| !dead.contains(id));
             !threads.is_empty()
         };
-        accounts.retain(prune);
+        if !dead.is_empty() {
+            let _commit = self.commit.lock().await;
+            accounts.clone_from(&self.inner.lock().slack.threads);
+            accounts.retain(prune);
+            self.save("slack", &accounts).await.map_err(|_| REFUSED)?;
+            self.inner.lock().slack.threads.clone_from(&accounts);
+        }
         let threads = accounts.get(&pending.account);
         let thread = format!("{worktree}:{thread}");
         let mut created = false;
@@ -614,7 +653,6 @@ impl RemoteService {
                 return Err(SLACK_OFF);
             }
             accounts.clone_from(&previous);
-            accounts.retain(prune);
             let chats = accounts.entry(pending.account.clone()).or_default();
             chats.insert(thread.clone(), id);
             if self.save("slack", &accounts).await.is_err() {
@@ -644,16 +682,20 @@ impl RemoteService {
             Box::pin(async move {
                 let row = manager.get(id).await?;
                 if !allowed()
+                    || !manager.worktree_available(worktree)
                     || row.hidden
                     || row.worktree_id != Some(worktree)
                     || manager.autonomy(id, row.permission_mode).ceiling != Ask
                 {
-                    return Err(ServiceError::unavailable(REFUSED));
+                    return Err(ServiceError::unavailable(REFUSED).not_sent());
                 }
                 Ok(())
             })
         });
-        let send = sessions.send_checked(&ctx, id, input, guard, allowed.clone());
+        let manager = Arc::clone(&sessions);
+        let check = allowed.clone();
+        let current = Arc::new(move || check() && manager.worktree_available(worktree));
+        let send = sessions.send_checked(&ctx, id, input, guard, current);
         if let Err(error) = send.await {
             if created && (error.not_sent || !allowed()) {
                 let commit = self.commit.lock().await;
@@ -671,7 +713,13 @@ impl RemoteService {
                 drop(commit);
                 let _ = sessions.stop(id).await;
             }
-            return Err(if allowed() { REFUSED } else { SLACK_OFF });
+            return Err(if !allowed() {
+                SLACK_OFF
+            } else if !sessions.worktree_available(worktree) {
+                MISSING
+            } else {
+                REFUSED
+            });
         }
         Ok(id)
     }

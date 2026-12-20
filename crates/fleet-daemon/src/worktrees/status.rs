@@ -1728,6 +1728,10 @@ impl Inner {
                 entry.base_ahead = None;
             }
             let persist_fp = std::mem::replace(&mut entry.fingerprint, fingerprint) != fingerprint;
+            #[cfg(feature = "test-support")]
+            if entry.forced_missing {
+                status.missing = true;
+            }
             let changed = store_status(&mut entry.status, status);
             let event = changed.then(|| EventBody::WorktreeStatus {
                 id,

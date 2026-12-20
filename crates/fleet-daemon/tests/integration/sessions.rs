@@ -14580,6 +14580,7 @@ mod leases {
         rig.remove(true).await.unwrap();
         let missing = Err("Slack target worktree is not available on this computer.");
         for target in [rig.worktree, WorktreeId::new()] {
+            remote.advance_slack_time();
             slack_settings(&rig.kernel, target, true, true).await;
             assert_eq!(send().await, missing, "Slack target");
         }
@@ -14633,13 +14634,29 @@ mod leases {
         rig.kernel.shutdown().await;
     }
 
+    async fn check_failed_attempt(rig: &WtRig, probe: &Probe) {
+        let remote = rig.kernel.remote_control();
+        remote.advance_slack_time();
+        let send = |id| remote.deliver_slack(id, "chat", "m", "hi", || true);
+        *probe.open_failure.lock().unwrap() = Some(HarnessError::Unavailable("offline".into()));
+        let refused = Err("Slack message could not be delivered.");
+        assert_eq!(send("one").await, refused);
+        let rate = Err("Slack message rate limit reached. Try again shortly.");
+        assert_eq!(send("two").await, rate, "Slack failed attempt");
+        let sessions = &rig.kernel.sessions;
+        let rows = sessions.list(SessionFilter::default(), PageRequest::default());
+        let items = rows.await.unwrap().items;
+        assert_eq!(items.len(), 1);
+        assert!(matches!(items[0].state, SessionState::Failed { .. }));
+    }
+
     #[tokio::test]
     async fn slack_checks_access_at_commit() {
-        for action in ["disable", "expire", "accept"] {
+        for action in ["open", "disable", "expire", "missing", "accept"] {
             let accepted = action == "accept";
             let probe = Arc::new(Probe {
                 codex: true,
-                pause_after_start: Some(accepted),
+                pause_after_start: (action != "open").then_some(accepted),
                 ..Probe::default()
             });
             let provider = Provider::new().await;
@@ -14649,6 +14666,11 @@ mod leases {
             let remote = kernel.remote_control();
             sign_in(&kernel.deps.canopy).await;
             slack_settings(kernel, rig.worktree, true, true).await;
+            if action == "open" {
+                check_failed_attempt(&rig, &probe).await;
+                kernel.shutdown().await;
+                continue;
+            }
             let clock = Arc::new(AtomicU64::new(0));
             let now = clock.clone();
             let send = remote.deliver_slack("one", "chat", "m", "hi", move || {
@@ -14659,6 +14681,8 @@ mod leases {
                 paused.await.unwrap();
                 if action == "expire" {
                     clock.store(1, Ordering::Release);
+                } else if action == "missing" {
+                    kernel.worktrees.set_missing_for_test(rig.worktree).await;
                 } else {
                     slack_settings(kernel, rig.worktree, false, true).await;
                 }
@@ -14667,8 +14691,12 @@ mod leases {
             let (reply, ()) = tokio::join!(send, change);
             let denied = probe.denied.load(Ordering::Acquire);
             assert_eq!(denied, !accepted, "Slack check {action}");
-            let off = Err("This computer isn't listening for Slack mentions yet.");
-            assert_eq!(reply, off);
+            let reason = if action == "missing" {
+                "Slack target worktree is not available on this computer."
+            } else {
+                "This computer isn't listening for Slack mentions yet."
+            };
+            assert_eq!(reply, Err(reason));
             let sessions = &kernel.sessions;
             let rows = sessions.list(SessionFilter::default(), PageRequest::default());
             let items = rows.await.unwrap().items;
@@ -14680,7 +14708,7 @@ mod leases {
                 assert_eq!(cached["outcome"], "already_applied", "Slack replay outcome");
                 assert_eq!(cached["entityId"], items[0].id.to_string());
             } else {
-                assert!(remote.slack_slots_empty().await, "Slack cleanup");
+                assert!(remote.slack_slots_match(0).await, "Slack cleanup");
                 assert_eq!(items[0].state, SessionState::Stopped);
             }
             assert_eq!(probe.starts.load(Ordering::Acquire), u64::from(accepted));
@@ -14698,21 +14726,41 @@ mod leases {
         let next = kernel.worktrees.create(&ctx, rig.project, None, None, None);
         let other = next.await.unwrap().worktree.id;
         let send = |id, chat| remote.deliver_slack(id, chat, "m", "hi", || true);
+        let mut previous = None;
         for (id, chat, target) in [
             ("1", "a", rig.worktree),
             ("2", "a", other),
             ("3", "b", other),
         ] {
             slack_settings(kernel, target, true, true).await;
+            remote.advance_slack_time();
             let reply = send(id, chat).await.unwrap();
             let session = reply["entityId"].as_str().unwrap().parse().unwrap();
             let row = kernel.sessions.get(session).await.unwrap();
             assert_eq!(row.worktree_id, Some(target));
             slack_idle(kernel, &reply).await;
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            if target == rig.worktree {
+                kernel.sessions.park(session).await.unwrap();
+                previous = Some(session);
+            }
         }
+        remote.advance_slack_time();
         let full = Err("Slack reached the limit of 3 sessions on this computer.");
         assert_eq!(send("four", "c").await, full, "Slack prior target");
+        rig.remove(true).await.unwrap();
+        let row = kernel.sessions.get(previous.unwrap()).await.unwrap();
+        assert_eq!(row.state, SessionState::Parked);
+        remote.advance_slack_time();
+        let reused = send("five", "b").await.unwrap();
+        assert!(remote.slack_slots_match(2).await, "Slack parked target");
+        slack_idle(kernel, &reused).await;
+        remote.advance_slack_time();
+        let fresh = send("six", "c").await.unwrap();
+        slack_idle(kernel, &fresh).await;
+        remote.advance_slack_time();
+        kernel.worktrees.set_missing_for_test(other).await;
+        let missing = Err("Slack target worktree is not available on this computer.");
+        assert_eq!(send("seven", "c").await, missing, "Slack live target");
         kernel.shutdown().await;
     }
 
@@ -14740,11 +14788,12 @@ mod leases {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].state, SessionState::Stopped);
         let calls = AtomicU64::new(0);
+        remote.advance_slack_time();
         let send = remote.deliver_slack("two", "chat", "msg", "hi", move || {
             calls.fetch_add(1, Ordering::Relaxed) < 2
         });
         assert_eq!(send.await, off);
-        assert!(remote.slack_slots_empty().await);
+        assert!(remote.slack_slots_match(0).await);
         let rows = sessions.list(SessionFilter::default(), PageRequest::default());
         let items = rows.await.unwrap().items;
         assert_eq!(items.len(), 2);
@@ -14782,6 +14831,7 @@ mod leases {
                 other => (second.unwrap(), other),
             }
         };
+        remote.advance_slack_time();
         let (reply, duplicate) = race(("one", &thread), ("one", &thread)).await;
         let id: SessionId = reply["entityId"].as_str().unwrap().parse().unwrap();
         assert_ne!(id, person.id, "Slack isolation");
@@ -14800,13 +14850,14 @@ mod leases {
         assert_eq!(sent.len(), 1);
         let source = sent[0].source.as_ref().unwrap().source;
         assert_eq!(source, MessageSource::Remote, "Slack source");
+        slack_idle(kernel, &reply).await;
         let same = thread.as_str();
         for (left, right) in [
             (("two", same), ("three", same)),
             (("four", "b"), ("five", "c")),
             (("six", "d"), ("seven", "e")),
         ] {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            remote.advance_slack_time();
             let (accepted, refused) = race(left, right).await;
             assert_eq!(accepted["delivery"], "accepted");
             if left.1 == right.1 {
@@ -14834,12 +14885,13 @@ mod leases {
         let more = restored.deliver_slack("more", "new", "m", "hi", || true);
         let full = Err("Slack reached the limit of 3 sessions on this computer.");
         assert_eq!(more.await, full, "Slack capacity");
+        restored.advance_slack_time();
         let again = restored.deliver_slack("again", &thread, "m", "hi", || true);
         let resumed = again.await.unwrap();
         boot.await.unwrap();
         assert_eq!(resumed["entityId"], reply["entityId"], "Slack restart");
         reopened.sessions.stop(id).await.unwrap();
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        restored.advance_slack_time();
         let fresh = restored.deliver_slack("fresh", &thread, "m", "hi", || true);
         assert_ne!(fresh.await.unwrap()["entityId"], reply["entityId"]);
         reopened.shutdown().await;

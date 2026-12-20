@@ -24,7 +24,10 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -180,6 +183,7 @@ struct State {
 }
 
 struct Session {
+    closing: Arc<AtomicBool>,
     transport: Arc<dyn Transport>,
     authorized: Box<dyn Fn() -> bool + Send + Sync>,
     // Whether a successful reply may still go out. Every successful reply
@@ -348,7 +352,7 @@ impl Outbound {
         transport: T,
         authorized: impl Fn() -> bool + Send + Sync + 'static,
     ) -> QueuedTransport {
-        self.session_with_replies(transport, authorized, || true)
+        self.session_with_replies(transport, authorized, || true, Arc::default())
     }
 
     /// A session whose successful replies (except the revoke reply) go out
@@ -358,10 +362,12 @@ impl Outbound {
         transport: T,
         authorized: impl Fn() -> bool + Send + Sync + 'static,
         replies: impl Fn() -> bool + Send + Sync + 'static,
+        closing: Arc<AtomicBool>,
     ) -> QueuedTransport {
         QueuedTransport {
             outbound: self.clone(),
             session: Arc::new(Session {
+                closing,
                 transport: Arc::new(transport),
                 authorized: Box::new(authorized),
                 replies: Box::new(replies),
@@ -546,6 +552,7 @@ impl Transport for QueuedTransport {
     }
 
     fn close(&self, reason: CloseReason) {
+        self.session.closing.store(true, Ordering::Release);
         let mut state = lock(&self.session.state);
         if state.closing.is_none() {
             state.closing = Some(reason);
@@ -855,7 +862,6 @@ pub mod perf {
 mod tests {
     use super::*;
     use fleet_relay::rpc::{self, Handler, RemoteError, RequestTimeout, RpcOptions};
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn one_bucket_caps_both_rates_across_a_burst() {
@@ -1007,12 +1013,15 @@ mod tests {
         let (outbound, writer) = Outbound::start();
         let sent = Arc::new(Mutex::new(Vec::new()));
         let closed = Arc::new(AtomicBool::new(false));
-        let transport = outbound.session(
+        let closing = Arc::new(AtomicBool::new(false));
+        let transport = outbound.session_with_replies(
             Sink {
                 sent: Arc::clone(&sent),
                 closed: Arc::clone(&closed),
             },
             || true,
+            || true,
+            Arc::clone(&closing),
         );
         let mut held = Vec::new();
         for _ in 0..ANSWERS {
@@ -1039,7 +1048,10 @@ mod tests {
                 ("name", Value::from("session.ended")),
             ]))
             .unwrap();
+        assert!(!closing.load(Ordering::Acquire));
         transport.close(CloseReason::Revoked);
+        assert!(closing.load(Ordering::Acquire), "Input after close");
+        assert!(!closed.load(Ordering::Acquire));
         transport.closed().await;
         assert!(closed.load(Ordering::Relaxed));
         assert_eq!(lock(&sent).len(), ANSWERS + 1);
@@ -1201,6 +1213,7 @@ mod tests {
             },
             || true,
             move || access.load(Ordering::Relaxed),
+            Arc::default(),
         );
         transport.answer().await.unwrap().ready();
         transport
@@ -1234,6 +1247,7 @@ mod tests {
             },
             || true,
             move || access.load(Ordering::Relaxed),
+            Arc::default(),
         );
         // Two answers are reserved in one order, and their replies leave in
         // the other order, as the RPC peer sends them in completion order.

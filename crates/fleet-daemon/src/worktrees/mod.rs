@@ -419,6 +419,15 @@ impl WorktreeService {
         self.inner.scheduler.wait_idle().await;
     }
 
+    #[cfg(feature = "test-support")]
+    pub async fn set_missing_for_test(&self, id: WorktreeId) {
+        self.wait_for_status_idle().await;
+        if let Some(entry) = self.inner.state.write().get_mut(id) {
+            entry.forced_missing = true;
+            entry.status.get_or_insert_default().missing = true;
+        }
+    }
+
     /// Lists worktrees (optionally of one project) with cached status.
     pub async fn list(
         &self,
@@ -692,6 +701,14 @@ impl WorktreeService {
         project: Option<ProjectId>,
     ) -> ServiceResult<fleet_protocol::response::WorktreeHints> {
         self.inner.reuse_hints(project).await
+    }
+
+    pub(crate) fn is_available(&self, id: WorktreeId) -> bool {
+        self.inner
+            .state
+            .read()
+            .get(id)
+            .is_some_and(|entry| check_leaseable(entry).is_ok())
     }
 
     /// Leases a `Ready` worktree for use by a session. While any lease is

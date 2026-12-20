@@ -11398,12 +11398,14 @@ Only signed Slack sessions can send text to `slack-conversations`. `fleetd` call
 directly, outside the remote method list. It checks the worktree in the store, starts Codex at
 `Ask` with the owner's model and checks live host authority and the `Ask` ceiling again at send.
 Text has remote source and system provenance. `remote.slack/<origin key>` maps each signed-in
-account's worktree and thread pairs to sessions across starts. Previous targets count toward the cap.
-The adapter checks host access at submission without changing local authority. Loss of access
+account's worktree and thread pairs to sessions across starts. Parked chats count toward the cap
+only while their worktree has a Ready row. The adapter checks host access and checkout availability
+at submission. Transport close ends access immediately without changing local authority. Loss of access
 discards new unsent chats. Accepted commands still count as sent if the reply is cancelled.
 Pairing and first-party calls take an answer slot only when the reply is ready.
 One lock protects the map, the last 256 successful command IDs for the current account and limits:
-three active sessions, 4,000 characters per message and one message per two seconds. Replies carry
+three active sessions, 4,000 characters per message and one attempt per two seconds, even if it fails.
+Retries of accepted commands do not consume another attempt. Replies carry
 `commandId` and `revision: 0`. `applied` adds `entityId`, `messageId`, `worktreeId` and `delivery: accepted`.
 `already_applied` omits delivery. `rejected` gives a reason instead of IDs.
 All other calls, including `pair.revoke`, and all calls from webhook-workflow,
