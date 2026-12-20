@@ -323,6 +323,9 @@ Create and change things:
   mark). Refused while sessions are live or changes are uncommitted, unless `force`, which stops
   the sessions. Recycling resets nothing. Requires the `worktree.reuse` daemon feature.
 - `fleet_session_create` - start a session (optionally with a first `prompt`).
+  Use `worktree` for project membership. A session started with `cwd` has no project
+  even inside a registered checkout. Its session tool `fleet_sessions` needs
+  `scope: "tree"` or `scope: "children"` instead of the default `project`.
   For `harness: "acp", agent: "antigravity"`, a standalone create accepts `effort`
   before Fleet learns the model levels. If Antigravity does not offer the level,
   the tool returns an error before any prompt.

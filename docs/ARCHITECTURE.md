@@ -259,8 +259,12 @@ daemon restart without a persisted counter or deleted-child records.
   `Project.reuse {warm_pool?, keep[]}`, also JSON only.
 - **Session** — one agent conversation bound to a harness and a cwd
   (usually a worktree). `{id, parent: Option<SessionId>, root, depth, harness:
-  HarnessRef, worktree_id?, cwd, checkout?, title, state, native: NativeRef, endpoint:
-  EndpointProfileId?, created_at, last_active_at}`. `checkout` is the
+  HarnessRef, project_id?, worktree_id?, cwd, checkout?, title, state, native: NativeRef, endpoint:
+  EndpointProfileId?, created_at, last_active_at}`. An explicit worktree supplies
+  both IDs. Without one, a delegate inherits its parent's project; a top-level
+  session started by directory has no project. The session tool `fleet_sessions`
+  checks the stored `project_id` for project scope, not the path or lease.
+  Reopening or handing off the session preserves that binding. `checkout` is the
   fleet-owned worktree a session started by directory (no `worktree_id`) was
   admitted under, recorded so a resume or fork can tell a checkout reused by
   a later task apart (section 6, "Worktree reuse").
