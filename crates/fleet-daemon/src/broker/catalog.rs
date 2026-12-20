@@ -293,7 +293,8 @@ project, or a recipient with more autonomy than you), `conflict` (recipient stop
 const SESSIONS_DESC: &str = "\
 Discover sessions in your project (id, title, agent family, state, parent, depth) so you can message \
 them with `fleet_send_message` or understand what else is running. `scope`: `project` (default), \
-`tree` (your own delegation tree) or `children` (your direct delegates). Set `interrupted: true` to \
+`tree` (your own delegation tree) or `children` (your direct delegates). A top-level session started \
+with `cwd` has no project, even inside a worktree; use `tree` or `children`. Set `interrupted: true` to \
 list only sessions a daemon shutdown, a crash or a usage limit interrupted, or `interrupted_cause` \
 (`shutdown`, `crash` or `usage_limit`) to list only one cause; those rows include `interrupted` with \
 `at`, `cause`, `mid_turn`, `resume_error` when a resume attempt failed, and for a usage limit \

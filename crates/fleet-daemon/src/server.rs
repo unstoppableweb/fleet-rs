@@ -291,6 +291,8 @@ pub(crate) struct Shared {
     pub(crate) opts: ServerOptions,
     /// HMAC key: the token text as raw bytes. Never logged.
     pub(crate) token: Box<[u8]>,
+    /// Per-instance identifier bound into `Challenge.server_proof`.
+    pub(crate) instance_id: fleet_protocol::Nonce,
     /// Cancelled to begin graceful shutdown.
     pub(crate) stop: CancellationToken,
     /// Connection and subscription-forwarder tasks.
@@ -319,6 +321,7 @@ pub fn held_input_test_socket(
         kernel,
         opts,
         token: proof_key.into(),
+        instance_id: fleet_protocol::Nonce([0; fleet_protocol::auth::AUTH_LEN]),
         stop: CancellationToken::new(),
         conns: TaskTracker::new(),
         requests: TaskTracker::new(),
@@ -1031,10 +1034,15 @@ impl Server {
             );
         }
         let compaction_observers = Arc::new(tokio::sync::Semaphore::new(opts.max_requests));
+        #[cfg(windows)]
+        let instance_id = fleet_protocol::Nonce::random();
+        #[cfg(not(windows))]
+        let instance_id = fleet_protocol::Nonce([0; fleet_protocol::auth::AUTH_LEN]);
         let shared = Arc::new(Shared {
             kernel,
             opts,
             token: token.into_bytes().into_boxed_slice(),
+            instance_id,
             stop: CancellationToken::new(),
             conns: TaskTracker::new(),
             requests: TaskTracker::new(),

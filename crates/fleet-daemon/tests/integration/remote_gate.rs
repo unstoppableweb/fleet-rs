@@ -76,6 +76,8 @@ impl Daemon {
                     version: "0".into(),
                 },
                 features: Vec::new(),
+                client_nonce: None,
+                session: None,
             }))
             .await
             .expect("hello");

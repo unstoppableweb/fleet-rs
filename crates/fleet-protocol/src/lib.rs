@@ -98,7 +98,11 @@ fn decode_mcp_payload<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'d
     T::deserialize(input).map_err(|_| serde::de::Error::custom("invalid managed MCP payload"))
 }
 
-pub use auth::{Nonce, Proof, auth_proof, verify_proof};
+pub use auth::{
+    Nonce, Proof, auth_proof, server_remote_proof, server_session_proof, server_token_proof,
+    verify_proof, verify_server_remote_proof, verify_server_session_proof,
+    verify_server_token_proof,
+};
 pub use codec::{
     ClientCodec, CodecError, DecodeFailure, MessageCodec, Salvage, ServerCodec, encode_message_into,
 };
