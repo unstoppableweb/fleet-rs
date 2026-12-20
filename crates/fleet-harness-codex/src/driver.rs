@@ -25,7 +25,7 @@ use fleet_core::capabilities::{ModelInfo, UsageReporting};
 use fleet_core::commands::CommandSyntax;
 use fleet_core::event::{EventKind, Notice, Severity};
 use fleet_core::model::{HarnessKind, PermissionMode};
-use fleet_core::session_credential::SESSION_CREDENTIAL_ENV;
+use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_ID_ENV};
 use fleet_harness::agent_build::OLD_SLOT_PREFIX;
 use fleet_harness::endpoint::{
     CODEX_KEY_ENV, CODEX_PROVIDER_ID, GatewayEnvNames, affinity_headers, codex_config,
@@ -195,6 +195,7 @@ impl CodexConfig {
         scope: EnvScope,
     ) -> SpawnProfile {
         clear_old_slots(&mut env, &self.extra_env);
+        env.push((SESSION_ID_ENV.into(), None));
         SpawnProfile::new(
             self.binary.as_os_str(),
             mode,
@@ -1302,6 +1303,10 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
     if !matches!(kind, OpenKind::Resume { .. }) {
         native_extra = transition::extra_with_dynamic_tools(native_extra, &declared);
     }
+    config.set(
+        format!("shell_environment_policy.set.{SESSION_ID_ENV}"),
+        spec.session.to_string(),
+    );
     if let Some(credential) = &spec.credential {
         config.set(
             format!("shell_environment_policy.set.{SESSION_CREDENTIAL_ENV}"),

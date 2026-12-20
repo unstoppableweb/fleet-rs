@@ -33,7 +33,7 @@ use agent_client_protocol::v1::schema::{
 };
 use agent_client_protocol::{Agent, Channel, Client};
 use fleet_core::model::PermissionMode;
-use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SessionCredential};
+use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_ID_ENV, SessionCredential};
 use fleet_harness::HarnessError;
 use fleet_harness::agent_build::OLD_SLOT_PREFIX;
 use fleet_harness::endpoint::{GatewayEnvBinding, Secret};
@@ -517,12 +517,12 @@ impl Connection {
             on_dead,
         } = params;
 
-        env.push(("FLEET_SESSION_ID".into(), None));
+        env.push((SESSION_ID_ENV.into(), None));
         env.push((SESSION_CREDENTIAL_ENV.into(), None));
         let secret = credential.map(|credential| {
             let value = credential.to_env_value();
             env.push((
-                "FLEET_SESSION_ID".into(),
+                SESSION_ID_ENV.into(),
                 Some(credential.session().to_string()),
             ));
             env.push((SESSION_CREDENTIAL_ENV.into(), Some(value.clone())));

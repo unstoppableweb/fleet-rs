@@ -11,6 +11,9 @@ use crate::SessionId;
 /// Environment variable fleetd sets on agent processes.
 pub const SESSION_CREDENTIAL_ENV: &str = "FLEET_SESSION_CREDENTIAL";
 
+/// Session ID hint for seat-bound tools.
+pub const SESSION_ID_ENV: &str = "FLEET_SESSION_ID";
+
 /// The data roots of the daemons above an agent process, as an OS path list:
 /// first the daemon that issued its session credential, then the daemons
 /// that daemon itself was started under (a test daemon an agent started).

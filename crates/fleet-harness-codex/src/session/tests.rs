@@ -70,6 +70,7 @@ enum HomeReply {
 struct ChannelConnector {
     servers: mpsc::UnboundedSender<Server>,
     connection: parking_lot::Mutex<Option<Connection>>,
+    spawn_profile: parking_lot::Mutex<Option<SpawnProfile>>,
     reap_gate: parking_lot::Mutex<Option<Arc<ReapGate>>>,
     observe_connection: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<Connection>>>,
     close_first_while_ferric_fails: parking_lot::Mutex<Option<Arc<AtomicBool>>>,
@@ -84,6 +85,7 @@ struct ChannelConnector {
 impl Connector for ChannelConnector {
     async fn connect(&self, profile: &SpawnProfile) -> Result<Process, CodexError> {
         self.connects.fetch_add(1, Ordering::SeqCst);
+        *self.spawn_profile.lock() = Some(profile.clone());
         let (client_io, server_io) = tokio::io::duplex(256 * 1024);
         let (cr, cw) = split(client_io);
         let (sr, sw) = split(server_io);
@@ -153,6 +155,7 @@ fn rig_with(cfg: CodexConfig, inbox_capacity: usize, writer_queue: usize) -> Rig
     let connector = Arc::new(ChannelConnector {
         servers: tx,
         connection: parking_lot::Mutex::new(None),
+        spawn_profile: parking_lot::Mutex::new(None),
         reap_gate: parking_lot::Mutex::new(None),
         observe_connection: parking_lot::Mutex::new(None),
         close_first_while_ferric_fails: parking_lot::Mutex::new(None),
@@ -436,6 +439,7 @@ fn cmd_item(status: &str) -> Value {
 async fn open_sends_thread_start_with_policy_instructions_and_config() {
     let mut rig = rig(test_config());
     let mut s = spec();
+    let session_id = s.session.to_string();
     let credential = SessionCredential::new(s.session, [0x5a; 32]);
     let credential_value = credential.to_env_value();
     s.credential = Some(credential);
@@ -462,6 +466,7 @@ async fn open_sends_thread_start_with_policy_instructions_and_config() {
             "developerInstructions": "Be terse.",
             "config": {
                 "shell_environment_policy.set.FLEET_SESSION_CREDENTIAL": credential_value,
+                "shell_environment_policy.set.FLEET_SESSION_ID": session_id,
             },
         })
     );
@@ -2767,6 +2772,70 @@ async fn dropping_the_handle_parks_the_thread() {
 }
 
 #[tokio::test]
+async fn codex_thread_shell_id_stays_out_of_spawn_profile() {
+    const KEY: &str = "FLEET_SESSION_ID";
+    const SHELL_KEY: &str = "shell_environment_policy.set.FLEET_SESSION_ID";
+    // Avoid unrelated native provider and shell PATH config reads.
+    let mut rig = rig(CodexConfig {
+        extra_thread_config: vec![("model_provider".into(), json!("openai"))],
+        extra_env: vec![("PATH".into(), None)],
+        ..test_config()
+    });
+    let mut server = None;
+    let mut opened = Vec::new();
+    let parent = SessionId::new();
+    for (method, source, thread) in [
+        ("thread/start", None, "started"),
+        ("thread/resume", Some("saved"), "saved"),
+        ("thread/fork", Some("fork-source"), "forked"),
+    ] {
+        let mut spec = spec();
+        spec.parent = Some(parent);
+        spec.env.push((KEY.into(), Some(parent.to_string())));
+        spec.resume = source.map(|id| NativeRef {
+            id: Some(id.into()),
+            extra: Value::Null,
+        });
+        if method == "thread/fork" {
+            spec.resume_mode = fleet_harness::ResumeMode::Fork { at: None };
+        }
+        let expected = spec.session.to_string();
+        let (sink, events) = channel(16);
+        let driver = rig.driver.clone();
+        let open = tokio::spawn(async move { driver.open(spec, sink).await });
+        if server.is_none() {
+            server = Some(rig.servers.recv().await.unwrap());
+        }
+        let server = server.as_mut().unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(5), server.expect(method))
+            .await
+            .expect("the open request reached the shared app-server");
+        server
+            .reply(&request, json!({"thread": {"id": thread}}))
+            .await;
+        opened.push((open.await.unwrap().unwrap(), events));
+        assert_eq!(request["params"]["config"][SHELL_KEY], expected, "{method}");
+    }
+    assert_eq!(rig.connector.connects.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.driver.pool().stats().leased, 3);
+    let profile = rig.connector.spawn_profile.lock();
+    let profile = profile.as_ref().unwrap();
+    assert!(
+        profile
+            .env()
+            .iter()
+            .any(|(name, value)| name == KEY && value.is_none()),
+        "the spawn profile must remove any inherited session ID"
+    );
+    assert!(
+        profile
+            .config_overrides()
+            .iter()
+            .all(|(key, _)| key != SHELL_KEY)
+    );
+}
+
+#[tokio::test]
 async fn resume_sends_thread_resume_and_unarchives_when_needed() {
     let mut rig = rig(test_config());
     let mut s = spec();
@@ -3530,6 +3599,7 @@ async fn ambient_mcp_servers_are_disabled_per_thread() {
     let driver = rig.driver.clone();
     let mut s = spec();
     s.env.push(("PATH".into(), Some("/fixture/bin".into())));
+    let session_id = s.session.to_string();
     let open = tokio::spawn(async move { driver.open(s, sink).await });
     let mut server = rig.servers.recv().await.unwrap();
     let read = server.expect("config/read").await;
@@ -3549,7 +3619,12 @@ async fn ambient_mcp_servers_are_disabled_per_thread() {
     open.await.unwrap().unwrap();
     assert_eq!(
         params["config"],
-        json!({"features.plugins": false, "features.apps": false, "mcp_servers.node_repl.enabled": false})
+        json!({
+            "features.plugins": false,
+            "features.apps": false,
+            "mcp_servers.node_repl.enabled": false,
+            "shell_environment_policy.set.FLEET_SESSION_ID": session_id,
+        })
     );
 }
 
@@ -3563,6 +3638,7 @@ async fn config_read_failure_does_not_fail_the_open() {
     let driver = rig.driver.clone();
     let mut s = spec();
     s.env.push(("PATH".into(), Some("/fixture/bin".into())));
+    let session_id = s.session.to_string();
     let open = tokio::spawn(async move { driver.open(s, sink).await });
     let mut server = rig.servers.recv().await.unwrap();
     let read = server.expect("config/read").await;
@@ -3573,7 +3649,11 @@ async fn config_read_failure_does_not_fail_the_open() {
     open.await.unwrap().unwrap();
     assert_eq!(
         params["config"],
-        json!({"features.plugins": false, "features.apps": false})
+        json!({
+            "features.plugins": false,
+            "features.apps": false,
+            "shell_environment_policy.set.FLEET_SESSION_ID": session_id,
+        })
     );
 }
 
@@ -4394,6 +4474,7 @@ async fn explicit_mcp_servers_survive_the_ambient_cleanup() {
             env: Vec::new(),
         },
     }];
+    let session_id = s.session.to_string();
     let open = tokio::spawn(async move { driver.open(s, sink).await });
     let mut server = rig.servers.recv().await.unwrap();
     let read = server.expect("config/read").await;
@@ -4415,6 +4496,7 @@ async fn explicit_mcp_servers_survive_the_ambient_cleanup() {
             "features.apps": false,
             "mcp_servers.node_repl": {"command": "node", "args": [], "enabled": true},
             "mcp_servers.other.enabled": false,
+            "shell_environment_policy.set.FLEET_SESSION_ID": session_id,
         })
     );
 }

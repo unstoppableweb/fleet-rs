@@ -5802,6 +5802,10 @@ pool per session:
 | Codex | the thread's `config` override `shell_environment_policy.set.FLEET_SESSION_CREDENTIAL` on `thread/start`, resume and fork (redacted in logs) | exact for shells, if Codex honours the override (the fake app-server proves only that it is sent); MCP servers run per pool process → agent, session unknown |
 | ACP | Dedicated adapter only | Exact for inheriting shells; otherwise agent, session unknown |
 
+Fleet sets `FLEET_SESSION_ID` for Claude and Codex tool shells as a hint for
+seat-bound tools. Authentication uses the session credential. ACP support is
+limited to dedicated adapters with a session credential.
+
 ACP has no per-session environment channel. Only when the effective
 session limit per process is one and the open has a credential does
 Fleet reserve a dedicated adapter. It sets `FLEET_SESSION_ID` and

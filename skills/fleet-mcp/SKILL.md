@@ -191,6 +191,10 @@ fleet: ask them, and do not start it yourself. The daemon knows which session
 a stdio server runs for from its process tree and the credential, whatever its
 `--home` or the token file say. The HTTP endpoint's callers are unverified.
 
+Claude and Codex tool shells get `FLEET_SESSION_ID` as a hint for seat-bound
+tools. Authentication uses the session credential. ACP provides the hint only
+in dedicated adapters with a session credential.
+
 HTTP (loopback only, bearer token). Either the daemon serves it permanently
 (`[daemon.mcp_http] enabled = true` in `$FLEET_HOME/config.toml`; URL in `fleet status`,
 token in `$FLEET_HOME/run/mcp.token`), or run `fleet serve mcp --http` (`--addr`, `--token-file`),
