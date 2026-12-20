@@ -463,10 +463,12 @@ fn source_policy(
         PathBuf::from("/Library/Keychains"),
         PathBuf::from("/System/Library/Keychains"),
     ]);
-    check_against(
+    check_against_inner(
         location.original,
         real,
         location.missing.as_ref().map(|(base, _)| base.as_path()),
+        #[cfg(windows)]
+        location.handle.as_ref(),
         roots,
     )
 }
@@ -833,10 +835,35 @@ fn distinct_case_sensitive_entries(cand_prefix: &Path, root_prefix: &Path) -> bo
     }
 }
 
+#[cfg(test)]
 fn check_against(
     path: &Path,
     real: &Path,
     existing: Option<&Path>,
+    roots: impl Iterator<Item = PathBuf>,
+) -> io::Result<()> {
+    check_against_inner(
+        path,
+        real,
+        existing,
+        #[cfg(windows)]
+        None,
+        roots,
+    )
+}
+
+#[cfg(windows)]
+enum CachedFileId {
+    Pending,
+    Known(crate::win_fs::StableFileId),
+    Unavailable,
+}
+
+fn check_against_inner(
+    path: &Path,
+    real: &Path,
+    existing: Option<&Path>,
+    #[cfg(windows)] candidate_handle: Option<&fs::File>,
     roots: impl Iterator<Item = PathBuf>,
 ) -> io::Result<()> {
     #[cfg(unix)]
@@ -845,6 +872,8 @@ fn check_against(
         .ancestors()
         .map(|ancestor| fs::metadata(ancestor).map(|meta| identity(&meta)))
         .collect::<io::Result<_>>()?;
+    #[cfg(windows)]
+    let mut candidate_id = CachedFileId::Pending;
     for root in roots {
         if !root.is_absolute() {
             return Err(io::Error::new(
@@ -877,7 +906,13 @@ fn check_against(
         let inside = inside || ancestors.contains(&identity(&fs::metadata(protected_root)?));
         #[cfg(windows)]
         let inside = inside
-            || (existing.is_none() && windows_matches_regular_file_root(real, &protected_root));
+            || (existing.is_none()
+                && windows_matches_regular_file_root(
+                    real,
+                    candidate_handle,
+                    &mut candidate_id,
+                    &protected_root,
+                ));
         if inside {
             return Err(protected());
         }
@@ -906,7 +941,12 @@ fn check_link_count_path(real: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn windows_matches_regular_file_root(real: &Path, protected_root: &Path) -> bool {
+fn windows_matches_regular_file_root(
+    real: &Path,
+    candidate_handle: Option<&fs::File>,
+    candidate_id: &mut CachedFileId,
+    protected_root: &Path,
+) -> bool {
     let Ok((_p, pf)) = crate::win_fs::open_entry_walk_pinned_no_follow(protected_root, false)
     else {
         return false;
@@ -920,12 +960,23 @@ fn windows_matches_regular_file_root(real: &Path, protected_root: &Path) -> bool
     let Ok(psid) = pid.stable_id() else {
         return false;
     };
-    let Ok((cf, _)) = open_source_no_follow(real) else {
-        return true;
-    };
-    crate::win_fs::file_identity(&cf)
-        .and_then(|cid| cid.stable_id())
-        .map_or(true, |csid| csid == psid)
+    if matches!(candidate_id, CachedFileId::Pending) {
+        let resolved = if let Some(handle) = candidate_handle {
+            crate::win_fs::file_identity(handle)
+                .and_then(|cid| cid.stable_id())
+                .ok()
+        } else {
+            open_source_no_follow(real)
+                .and_then(|(cf, _)| crate::win_fs::file_identity(&cf))
+                .and_then(|cid| cid.stable_id())
+                .ok()
+        };
+        *candidate_id = resolved.map_or(CachedFileId::Unavailable, CachedFileId::Known);
+    }
+    match *candidate_id {
+        CachedFileId::Known(id) => id == psid,
+        CachedFileId::Pending | CachedFileId::Unavailable => true,
+    }
 }
 
 #[cfg(windows)]
@@ -1356,17 +1407,42 @@ fn bind_parent_matches(path: &Path, expected: &Path) -> bool {
 
 #[cfg(windows)]
 fn map_copy_open_err(err: io::Error) -> io::Error {
-    if matches!(
-        err.kind(),
-        io::ErrorKind::PermissionDenied
-            | io::ErrorKind::InvalidInput
-            | io::ErrorKind::NotADirectory
-            | io::ErrorKind::IsADirectory
-    ) {
-        invalid_copy()
-    } else {
-        err
+    if err.raw_os_error().is_some() {
+        return err;
     }
+    match err.kind() {
+        io::ErrorKind::PermissionDenied if err.get_ref().is_some() => invalid_copy(),
+        io::ErrorKind::InvalidInput
+        | io::ErrorKind::NotADirectory
+        | io::ErrorKind::IsADirectory => invalid_copy(),
+        _ => err,
+    }
+}
+
+#[cfg(windows)]
+fn resolve_bind_home(home: &Path) -> io::Result<PathBuf> {
+    if home.as_os_str().is_empty() {
+        return Err(invalid_copy());
+    }
+    let raw = home.as_os_str().as_encoded_bytes();
+    let prefixed = raw.starts_with(br"\\")
+        || raw.starts_with(b"//")
+        || matches!(
+            home.components().next(),
+            Some(std::path::Component::Prefix(_))
+        );
+    let candidate = if !home.is_absolute() && !prefixed {
+        if home
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Err(invalid_copy());
+        }
+        std::path::absolute(home).map_err(map_copy_open_err)?
+    } else {
+        home.to_path_buf()
+    };
+    normalize_ordinary_curdir(&candidate).map_err(|_| invalid_copy())
 }
 
 #[cfg(windows)]
@@ -1375,7 +1451,7 @@ fn bind_expected_parent_id(
     session_name: &str,
     path: &Path,
 ) -> io::Result<(crate::win_fs::StableFileId, PathBuf)> {
-    let norm_home = normalize_ordinary_curdir(home).map_err(|_| invalid_copy())?;
+    let norm_home = resolve_bind_home(home)?;
     let pinned_home =
         crate::win_fs::open_dir_walk_pinned_no_follow(&norm_home).map_err(map_copy_open_err)?;
     let home_final = crate::win_fs::handle_final_path(pinned_home.dir())?;
@@ -2939,6 +3015,169 @@ mod tests {
             PreparedAttachment::bind(&home, sid, &stored, fs::File::open(&stored)?).unwrap_err();
         assert_eq!(bind_err.raw_os_error(), Some(32), "{bind_err:?}");
         assert_ne!(bind_err.kind(), io::ErrorKind::PermissionDenied);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_bind_accepts_ordinary_relative_home_and_refuses_traversal() -> io::Result<()> {
+        let dir = tempfile::tempdir_in(".")?;
+        let name = dir.path().file_name().expect("temp dir name");
+        let rel_home = PathBuf::from(name);
+        let dot_rel_home = Path::new(".").join(name);
+        let abs_home = dir.path().canonicalize()?;
+        let sid = crate::SessionId::new();
+        let sdir = abs_home.join("attachments").join(sid.to_string());
+        fs::create_dir_all(&sdir)?;
+        let stored = sdir.join("note.txt");
+        fs::write(&stored, b"hello")?;
+
+        let copy = PreparedAttachment::bind(&rel_home, sid, &stored, fs::File::open(&stored)?)?;
+        assert_eq!(copy.verified_size()?, 5);
+        drop(copy);
+
+        let dot_copy =
+            PreparedAttachment::bind(&dot_rel_home, sid, &stored, fs::File::open(&stored)?)?;
+        assert_eq!(dot_copy.verified_size()?, 5);
+        drop(dot_copy);
+
+        let trav_home = rel_home.join("..").join(name);
+        let trav_err = PreparedAttachment::bind(&trav_home, sid, &stored, fs::File::open(&stored)?)
+            .unwrap_err();
+        assert_eq!(trav_err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(trav_err.raw_os_error(), None);
+
+        let empty_err =
+            PreparedAttachment::bind(Path::new(""), sid, &stored, fs::File::open(&stored)?)
+                .unwrap_err();
+        assert_eq!(empty_err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(empty_err.raw_os_error(), None);
+
+        let target_dir = tempfile::tempdir()?;
+        let target_home = target_dir.path().canonicalize()?;
+        let target_sdir = target_home.join("attachments").join(sid.to_string());
+        fs::create_dir_all(&target_sdir)?;
+        let target_stored = target_sdir.join("note.txt");
+        fs::write(&target_stored, b"hello")?;
+        let junc = dir.path().join("junc");
+        crate::win_fs::tests::create_ntfs_junction(&junc, &target_home)?;
+        let junc_err = PreparedAttachment::bind(
+            &rel_home.join("junc"),
+            sid,
+            &target_stored,
+            fs::File::open(&target_stored)?,
+        )
+        .unwrap_err();
+        assert_eq!(junc_err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(junc_err.raw_os_error(), None);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_bind_and_verified_size_keep_native_access_denied() -> io::Result<()> {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        struct AclGuard(PathBuf);
+        impl Drop for AclGuard {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("icacls")
+                    .arg(&self.0)
+                    .args(["/remove:d", "*S-1-1-0"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+            }
+        }
+
+        let raw_denied = map_copy_open_err(io::Error::from_raw_os_error(5));
+        assert_eq!(raw_denied.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(raw_denied.raw_os_error(), Some(5), "{raw_denied:?}");
+
+        let (dir, link_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let (home, link_root) = (dir.path().canonicalize()?, link_dir.path().canonicalize()?);
+        let sid = crate::SessionId::new();
+        let sdir = home.join("attachments").join(sid.to_string());
+        fs::create_dir_all(&sdir)?;
+        let stored = sdir.join("locked.txt");
+        fs::write(&stored, b"hello")?;
+
+        let copy = PreparedAttachment::bind(&home, sid, &stored, fs::File::open(&stored)?)?;
+        let second = fs::File::open(&stored)?;
+
+        let acl_guard = AclGuard(stored.clone());
+        let status = std::process::Command::new("icacls")
+            .arg(&stored)
+            .args(["/deny", "*S-1-1-0:(R,RA)"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()?;
+        assert!(status.success(), "icacls deny failed: {status}");
+
+        let vs_err = copy.verified_size().unwrap_err();
+        assert_eq!(vs_err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(vs_err.get_ref().is_none(), "{vs_err:?}");
+
+        let bind_err = PreparedAttachment::bind(&home, sid, &stored, second).unwrap_err();
+        assert_eq!(bind_err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(bind_err.get_ref().is_none(), "{bind_err:?}");
+        drop(copy);
+        drop(acl_guard);
+
+        let junc_home = link_root.join("home_link");
+        crate::win_fs::tests::create_ntfs_junction(&junc_home, &home)?;
+        let fresh = sdir.join("fresh.txt");
+        fs::write(&fresh, b"hello")?;
+        let junc_err =
+            PreparedAttachment::bind(&junc_home, sid, &fresh, fs::File::open(&fresh)?).unwrap_err();
+        assert_eq!(junc_err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(junc_err.raw_os_error(), None);
+        assert_eq!(
+            junc_err.to_string(),
+            "attachment is not this session's stored copy"
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_source_policy_reuses_handle_for_regular_file_roots() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let prot1 = root.join("prot1.txt");
+        let prot2 = root.join("prot2.txt");
+        let cand = root.join("cand.txt");
+        fs::write(&prot1, b"one")?;
+        fs::write(&prot2, b"two")?;
+        fs::write(&cand, b"cand")?;
+
+        let loc = SourceLocation::resolve(&cand)?;
+        fs::remove_file(&cand)?;
+        check_against_inner(
+            loc.original,
+            &loc.real,
+            None,
+            loc.handle.as_ref(),
+            [prot1.clone(), prot2.clone()].into_iter(),
+        )?;
+
+        let alias = root.join("alias.txt");
+        fs::hard_link(&prot2, &alias)?;
+        let alias_loc = SourceLocation::resolve(&alias)?;
+        let err = check_against_inner(
+            alias_loc.original,
+            &alias_loc.real,
+            None,
+            alias_loc.handle.as_ref(),
+            [prot1, prot2].into_iter(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         Ok(())
     }
 }
