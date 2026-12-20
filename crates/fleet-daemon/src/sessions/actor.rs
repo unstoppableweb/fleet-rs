@@ -9767,13 +9767,15 @@ impl Actor {
                 tokens.effort.clone_from(&active.effort);
             }
         }
-        let (background, delegate, endpoint, native_sign_in) = {
+        let (background, delegate, endpoint, native_sign_in, can_park) = {
             let row = self.live.row.lock();
+            let resumable = self.caps.resume && row.native.id.is_some();
             (
                 !row.background.is_empty(),
                 row.parent.is_some(),
                 row.endpoint,
                 row.native_sign_in,
+                resumable && row.harness.kind == HarnessKind::Codex,
             )
         };
         let pending = matches!(&self.pending_turn, Some((t, _)) if *t == turn);
@@ -9810,7 +9812,7 @@ impl Actor {
         self.echoed.clear();
         let mut owned = self.take_charged_end(turn, source);
         let defer_owned_end =
-            owned.is_some() && self.closing.is_some() && !self.closing_report_wait();
+            owned.is_some() && self.closing.is_some() && (!self.closing_report_wait() || can_park);
         if defer_owned_end {
             self.closing_owned_end = owned.take().map(Box::new);
         }
@@ -11240,8 +11242,12 @@ impl Actor {
         // neither that nor a failed close is safe for a cold endpoint edit.
         // An archive failure with a retired process is a clean adapter exit:
         // keep the native id and park/stop resumably through the normal path.
-        if (self.closing.is_some()
-            || self.live.row.lock().harness.kind == fleet_core::model::HarnessKind::Codex)
+        let codex = self.live.row.lock().harness.kind == HarnessKind::Codex;
+        if codex && self.failed.is_none() {
+            self.failed = self.fault.take();
+        }
+        if (self.closing.is_some() || codex)
+            && (!codex || self.failed.is_none())
             && let Some(error) = &error
         {
             // A handoff park stores and publishes fixed words; the adapter's
@@ -11374,7 +11380,12 @@ impl Actor {
         let resumable = self.caps.resume && self.live.row.lock().native.id.is_some();
         let report_wait = self.closing_report_wait()
             || (!confirmed && open_turn.is_some() && open_turn == self.unresolved_report_turn);
+        let report_wait = report_wait
+            && (!codex
+                || self.failed.is_none() && (requested.is_none() || self.closing_report_wait()));
+        let park = codex && report_wait && resumable;
         let terminal = match requested {
+            _ if park => SessionState::Parked,
             _ if report_wait => SessionState::Failed {
                 reason: "resume_failed".into(),
             },
@@ -11492,13 +11503,46 @@ impl Actor {
         });
         let uncharged_delegate_fenced =
             self.owned_turn.is_some() && self.live.row.lock().parent.is_some();
-        if owned.is_none()
+        if park && let Some(hooks) = self.env.hooks().cloned() {
+            let (session, parent) = (self.id, self.live.row.lock().parent);
+            hooks.report_wait_exit(session, true);
+            let publish = move |end: OwnedEnd| {
+                hooks.turn_ended(TurnEnd {
+                    session,
+                    parent,
+                    endpoint: None,
+                    turn: end.turn.turn,
+                    outcome: TurnOutcome::Interrupted,
+                    retry: false,
+                    source: TurnEndSource::ReportPark,
+                    owned: Some(end),
+                    final_message: None,
+                    closing: true,
+                    report_wait_close: true,
+                    background: false,
+                });
+            };
+            if let Some(end) = owned {
+                publish(end);
+            } else if let Some(end) =
+                charged.and_then(|id| self.take_charged_end(id, TurnEndSource::Provider))
+            {
+                let handle = Arc::clone(&self.live.handle);
+                let shutdown = self.env.deps.shutdown.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        () = shutdown.cancelled() => {},
+                        gone = handle.wait_history_process_exit() => if gone { publish(end); },
+                    }
+                });
+            }
+        } else if owned.is_none()
             && (report_wait || charged.is_some() || uncharged_delegate_fenced)
             && !confirmed
         {
             tracing::error!(session = %self.id, "harness exited without release proof");
             if let Some(hooks) = self.env.hooks() {
-                hooks.report_wait_exit_unconfirmed(self.id);
+                hooks.report_wait_exit(self.id, false);
             }
         } else if let Some(hooks) = self.env.hooks() {
             let parent = self.live.row.lock().parent;

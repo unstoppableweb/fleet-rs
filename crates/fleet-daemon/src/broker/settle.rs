@@ -448,7 +448,7 @@ impl Inner {
             tracing::debug!(session = %child, turn = %ev.turn, "end_unconfirmed");
             return;
         }
-        let mut outcome = if ev.report_wait_close {
+        let mut outcome = if ev.report_wait_close && ev.source != TurnEndSource::ReportPark {
             Outcome::new(DelegationStatus::Failed, Some("resume_failed".into()))
         } else {
             outcome_of(&ev.outcome)
@@ -562,7 +562,7 @@ impl Inner {
                 || st.kids_of(child) > 0
                 || Self::report_work(&st, child)
                 || st.has_waiting_person_send(root, child));
-        if !waiting && !retry_turn {
+        if !waiting && !retry_turn && ev.source != TurnEndSource::ReportPark {
             if eligible && capacity.is_some() {
                 outcome.capacity_exhausted = true;
                 if let Some(reason) = &mut outcome.reason {
@@ -2600,7 +2600,9 @@ impl Inner {
             // Reopened (with its harness, or as a parked row by a tree
             // resume): an end recorded for it is over, and it takes messages
             // again.
-            if !(durable && reopen.was_stopped) {
+            let current = st.runs.get(&parent);
+            let reserved = current.is_some_and(|run| run.reservation.is_some());
+            if !(durable && (reopen.was_stopped || reserved)) {
                 st.ends.remove(&parent);
                 if let Some(run) = st.runs.get_mut(&parent) {
                     run.reset_turns(run.pending_end.is_none());

@@ -2549,18 +2549,40 @@ async fn eof_mid_turn_fails_the_turn_and_exits_every_session_on_the_process() {
 
 #[tokio::test]
 async fn close_park_unloads_the_thread_and_ends_a_running_turn() {
+    close_running_turn(false).await;
+}
+#[tokio::test]
+async fn report_steer_during_shell_call_waits_for_close() {
+    close_running_turn(true).await;
+}
+async fn close_running_turn(report: bool) {
     let mut rig = rig(test_config());
     let mut server = None;
     let mut o = rig.open(&mut server, spec(), "th-1").await;
     let server = server.as_mut().unwrap();
-    start_turn(&o, server, "work").await;
+    let (turn, _) = start_turn(&o, server, "work").await;
     server
         .send(turn_notice("turn/started", "th-1", "inProgress"))
         .await;
 
+    if report {
+        let item = json!({"item": cmd_item("inProgress"), "startedAtMs": 1});
+        let start = thread_notice("item/started", "th-1", item);
+        server.send(start).await;
+        wait_for_tool_item(&mut o.events).await;
+        let input = TurnInput::text("report");
+        let call = o.session.steer_report(turn, RequestId::new(), input);
+        let (result, ()) = tokio::join!(call, async {
+            let request = server.expect("turn/steer").await;
+            server.reply(&request, json!({"turnId": "turn-1"})).await;
+        });
+        result.unwrap();
+        assert!(futures::FutureExt::now_or_never(server.recv()).is_none());
+    }
     let session = Arc::clone(&o.session);
     let close = tokio::spawn(async move { session.close(CloseMode::Park).await });
     let interrupt = server.expect("turn/interrupt").await;
+    assert_eq!(interrupt["params"]["turnId"], "turn-1");
     server.reply(&interrupt, json!({})).await;
     let unsub = server.expect("thread/archive").await;
     assert_eq!(unsub["params"], json!({"threadId": "th-1"}));

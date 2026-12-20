@@ -2969,6 +2969,7 @@ type InterruptProbe = Arc<Mutex<Option<tokio::sync::oneshot::Sender<InterruptAtt
 /// background clears and follow-up turns independently of user messages.
 #[derive(Debug, Default)]
 struct ControlledFake {
+    no_native: Mutex<bool>,
     driver: FakeDriver,
     sinks: Mutex<HashMap<SessionId, EventSink>>,
     probe_env: Mutex<Vec<String>>,
@@ -3135,6 +3136,7 @@ impl HarnessDriver for ControlledFake {
             || open_model_report.is_some()
         {
             Ok(Arc::new(GatedHarness {
+                no_native: std::mem::take(&mut *self.no_native.lock()),
                 handle,
                 stage_timeout: Arc::clone(&self.stage_timeout),
                 dispatch,
@@ -3177,6 +3179,7 @@ struct ReportSteerAttempt {
 
 #[derive(Debug)]
 struct GatedHarness {
+    no_native: bool,
     handle: Arc<dyn HarnessSession>,
     stage_timeout: Arc<Mutex<Option<SessionId>>>,
     dispatch: Option<tokio::sync::mpsc::UnboundedSender<DispatchAttempt>>,
@@ -3196,7 +3199,14 @@ struct GatedHarness {
 #[async_trait]
 impl HarnessSession for GatedHarness {
     fn native_ref(&self) -> fleet_core::model::NativeRef {
+        if self.no_native {
+            return fleet_core::model::NativeRef::default();
+        }
         self.handle.native_ref()
+    }
+    async fn wait_history_process_exit(&self) -> bool {
+        self.close_pause.pause(self.session).await;
+        self.report_steer.is_some()
     }
 
     fn confirms_settings(&self) -> bool {
@@ -15311,6 +15321,17 @@ enum RecoveryProof {
 }
 
 async fn assert_hung_steer_wait_outcome(batches: usize, restart: Option<RecoveryProof>) {
+    steer_exit(batches, restart, "legacy").await;
+}
+macro_rules! report_case { ($name:ident, $count:literal, $($cause:literal),+) => {
+    #[tokio::test] async fn $name() { $(steer_exit($count, None, $cause).await;)+ }
+}; }
+report_case! { codex_report_close_parks_active_generation, 1, "close" }
+report_case! { codex_report_exit_waits_for_exact_proof, 1, "exit" }
+report_case! { codex_report_park_never_replays_unresolved_ids, 2, "close" }
+report_case! { codex_report_park_preserves_terminal_causes, 1, "no_id", "person", "parent", "fault" }
+async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str) {
+    use HarnessKind::{Codex, Fake};
     use fleet_store::broker_delivery::{
         DispatchAttempt, DispatchTransport, EndDisposition, EndEvidence, EndOwner, GenerationId,
         GenerationState, TransportProcess, generation, owner_snapshot, steer, unread,
@@ -15323,9 +15344,11 @@ async fn assert_hung_steer_wait_outcome(batches: usize, restart: Option<Recovery
         WAIT + echo_budget * u32::try_from(batches).unwrap() + WAIT,
         async {
             let rig = Rig::new().await;
-            let root = rig.root().await;
+            let kind = if cause == "legacy" { Fake } else { Codex };
+            let root = rig.root_with_harness(kind, "fake:chunks=1").await;
             enable_cutover(&rig).await;
             let mut attempts = rig.probe.gate_report_steers();
+            *rig.probe.no_native.lock() = cause == "no_id";
             let parent = rig
                 .delegate(root, "fake:chunks=1,steer=1,report_steer_gate=1", "!wait")
                 .await;
@@ -15390,6 +15413,77 @@ async fn assert_hung_steer_wait_outcome(batches: usize, restart: Option<Recovery
                     .unwrap()
             };
             assert_eq!(unresolved(store.clone()).await, expected);
+            if kind == Codex {
+                let native = inner.sessions.get(parent).await.unwrap().native.id;
+                let sibling = rig.delegate(parent, "fake:steer=1", "!wait").await;
+                let (reached, release) = rig.probe.close_without_exit.arm(parent);
+                let owner = retry_owner(&rig, parent).await;
+                let error = (cause == "fault").then(|| cause.into());
+                let exit = HarnessEvent::UnconfirmedExit { error };
+                match cause {
+                    "person" => inner.sessions.stop(parent).await.unwrap(),
+                    "parent" => {
+                        let args = json!({"delegate": parent});
+                        let _ = rig.tool(root, "fleet_delegate_stop", args).await;
+                        seed_stopped_wait(&rig, root, true).await;
+                    }
+                    "close" => advance_retry_time(Duration::from_secs(25)).await,
+                    _ => rig.probe.sink(parent).send(exit).await.unwrap(),
+                }
+                while inner.sessions.is_live(parent) {
+                    tokio::task::yield_now().await;
+                }
+                let state = rig.state(parent).await;
+                let failed = |reason| SessionState::Failed { reason };
+                match cause {
+                    "person" | "parent" => assert_eq!(state, SessionState::Stopped),
+                    "fault" => assert_eq!(state, failed(cause.into())),
+                    "no_id" => assert_eq!(state, failed("resume_failed".into())),
+                    _ => assert_eq!(state, SessionState::Parked),
+                }
+                if state != SessionState::Parked {
+                    return;
+                }
+                let submit = |turn| {
+                    let end = fleet_store::broker_delivery::Write::EndOwner(Box::new(EndOwner {
+                        operation: Uuid::now_v7(),
+                        session: parent,
+                        owner: owner.key,
+                        turn,
+                        evidence: EndEvidence::Confirmed(DispatchAttempt::First),
+                        disposition: EndDisposition::Wait(Uuid::now_v7()),
+                    }));
+                    store.write(WriteCmd::BrokerDelivery(Box::new(end)))
+                };
+                if cause == "exit" {
+                    reached.await.unwrap();
+                    let ctx = RequestCtx::internal();
+                    let resume = inner.sessions.resume(&ctx, parent, StopScope::Session);
+                    assert!(owner.slot_held && resume.await.is_err());
+                    let mut stale = owner.turn.unwrap();
+                    stale.turn = TurnId::new();
+                    assert!(submit(stale).await.is_err());
+                    assert_eq!(retry_owner(&rig, parent).await, owner);
+                    release.send(()).unwrap();
+                }
+                background_idle(&rig, root, parent).await;
+                let idle = retry_owner(&rig, parent).await;
+                assert!(idle.wait.is_some() && submit(owner.turn.unwrap()).await.is_err());
+                assert_eq!(retry_owner(&rig, parent).await, idle);
+                assert_eq!(rig.kernel.broker.tree_stats(root).running, 1);
+                assert!(retry_owner(&rig, sibling).await.slot_held);
+                rig.resume(parent).await;
+                assert_eq!(inner.sessions.get(parent).await.unwrap().native.id, native);
+                assert_eq!(retry_owner(&rig, parent).await.key.generation, Some(1));
+                rig.finish(parent, sibling).await;
+                assert_eq!(inner.deliver_now(parent).await, Some(Delivery::Delivered));
+                assert_eq!(unresolved(store.clone()).await, expected);
+                for report in expected {
+                    assert!(accepted_test_report(store, report).await.is_none());
+                }
+                assert!(attempts.try_recv().is_err());
+                return;
+            }
 
             let result = if let Some((proof, (_reached, release))) = recovery {
                 let crash = TempDir::new().unwrap();
