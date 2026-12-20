@@ -1657,17 +1657,7 @@ daemon restart without a persisted counter or deleted-child records.
     Fleet holds no more than 1 MiB of encoded input and 64 messages per daemon
     in a separate pool. After a matching normal turn end, Fleet checks the
     receiver and settings again before it sends the oldest held message.
-    For an Antigravity permission history rollover, the actor parks with the
-    completed FIFO intact. It replaces its own live slot with an opening claim
-    so no send can overtake the FIFO. Only the promoted actor takes the queue,
-    including the original turn IDs, options, settings snapshots and pool
-    charges. It runs the same checks before dispatch. If parking is blocked,
-    held messages can run on the old route with automatic approvals paused.
-    An explicit park joining the maintenance close wins over replacement.
-    After replacement is reserved, a park cannot claim the old close as its
-    own. If parking wins or the replacement fails to open, Fleet stores and
-    publishes a `held_turn_not_sent` item keyed to each original turn ID.
-    If pending delegate reports
+    If the send cannot start, Fleet posts a notice. If pending delegate reports
     prevent the send, Fleet refuses the message without changing when those
     reports can run.
     If Fleet refuses the oldest held message, it refuses all messages held behind it and posts one notice for each message.
@@ -7083,40 +7073,17 @@ Antigravity FullAccess works like Claude and Codex: it trusts the configured
 agent binary and its working directory. Fleet does not check the tool kind,
 title, command, MCP server, or arguments for automatic approval. Fleet selects
 `allow_once` only for the first permission request of a live, announced tool
-with unambiguous turn ownership. Missing `allow_once`, repeated requests and
-recurring tool IDs cancel with a notice, not a card. A later refusal cannot
-block an otherwise eligible first request. The 32-request turn limit does not apply to
-Antigravity. This policy also covers permission requests for `AskUserQuestion`
+with unambiguous turn ownership. It cancels other permission requests without
+a card, including when `allow_once` is missing or the tool ID recurs in a later
+turn. A later refusal cannot block an otherwise eligible first request.
+Fleet tracks up to 8,192 distinct tool IDs per route. It keeps the first
+owner of each ID and never evicts IDs. When the history is full, Fleet
+cancels requests for untracked IDs and reports `permission_history_full`
+as an error. Park the session when it is idle. Send a new message to retry.
+The 32-request turn limit does not apply to Antigravity.
+This policy also covers permission requests for `AskUserQuestion`
 and `ExitPlanMode`; actual question forms still require a person. The adapter's
 `permission_auto_approved` notice stays internal.
-
-The Antigravity router owns tool IDs for one route. The first observation
-binds the ID to a prompt generation; the first request consumes its chance
-even on refusal. Never evict an ID on that route: a replay could look new.
-Never treat lack of storage as a previous denial.
-
-| Route history | Action |
-| --- | --- |
-| Below 4,096 IDs | Check first request, live announcement and authority as usual. |
-| At or above 4,096 IDs | Finish the turn with room for up to 8,192 IDs total. Before releasing the turn, pause automatic approvals and set `route_rollover_pending`. The daemon parks and reopens before the next FullAccess turn when safe. Until then approvals go to the person. Only a fresh route starts with empty history. |
-| No room for a new ID during the turn | Never grant automatically. For a live announced tool offering `allow_once` that can be shown, show one blocking approval with the reason. Keep `AskUserQuestion` and `ExitPlanMode` permission requests on the cardless path. Tracked IDs keep their original checks. |
-
-Route maintenance is not `AutomaticWithdrawn`: it leaves the permission mode,
-daemon-owned jobs and retained job results intact. A real withdrawal during
-maintenance still revokes authority and jobs. If the send origin cannot launch
-a replacement, an otherwise eligible live route can still take the turn with
-manual approvals. This never bypasses a required restart.
-
-Remember up to 4,096 overflow tool IDs per turn, without eviction or
-automatic eligibility. The first request consumes its entry even if it cannot
-open a card. The usual open card and byte limits still apply.
-Cancel repeats (including after denial) and requests beyond this bound with
-`permission_request_cancelled`. For both overflow and rollover fallback cards,
-a terminal tool update or permission frame retires the card. At answer commit,
-the same tool item must still be live in the current turn. The router marks
-terminal status on matching queued or pending request watches before delivery,
-so even a deferred terminal refusal blocks an allow.
-
 A running delegate keeps its mode after its parent is downgraded.
 An oversized reject-only permission request can receive a JSON-RPC internal error instead of `cancelled`.
 A duplicate permission request is answered when the event sink takes its cancellation.

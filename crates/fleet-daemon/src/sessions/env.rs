@@ -813,25 +813,6 @@ impl Env {
             id,
             generation,
             armed: true,
-            rollover: None,
-        })
-    }
-
-    pub(super) fn claim_rollover(
-        self: &Arc<Self>,
-        live: &Arc<super::index::Live>,
-        rollover: super::actor::Rollover,
-    ) -> Option<Claim> {
-        let close = live.acp_close.lock();
-        if !close.as_ref()?.rollover || live.park_pending() {
-            return None;
-        }
-        Some(Claim {
-            env: Arc::clone(self),
-            id: live.id,
-            generation: self.index.claim_rollover(live)?,
-            armed: true,
-            rollover: Some(rollover),
         })
     }
 }
@@ -852,7 +833,6 @@ pub(super) struct Claim {
     id: SessionId,
     pub(super) generation: super::index::Generation,
     armed: bool,
-    pub(super) rollover: Option<super::actor::Rollover>,
 }
 
 impl Claim {

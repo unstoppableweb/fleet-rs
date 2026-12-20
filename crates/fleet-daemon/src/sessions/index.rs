@@ -261,7 +261,6 @@ pub(super) struct Live {
     pub(super) acp_close: Mutex<Option<AcpClose>>,
     mailbox_close: AtomicU8,
     pending_sends: Mutex<usize>,
-    pending_parks: Mutex<usize>,
     pub(super) compaction_markers: Mutex<Vec<CompactionMarker>>,
     /// Wall-clock millis of the last turn start/end or command.
     pub(super) last_active: AtomicI64,
@@ -338,7 +337,6 @@ pub(super) struct Live {
 
 pub(super) struct AcpClose {
     pub(super) mode: CloseMode,
-    pub(super) rollover: bool,
     pub(super) tree_stop_admitted: bool,
     pub(super) result: watch::Sender<Option<ServiceResult<()>>>,
 }
@@ -357,9 +355,9 @@ pub(super) struct ModeEditPending {
     pub(super) mode: fleet_core::model::PermissionMode,
 }
 
-pub(super) struct PendingCall<'a>(&'a Mutex<usize>);
+pub(super) struct PendingSend<'a>(&'a Mutex<usize>);
 
-impl Drop for PendingCall<'_> {
+impl Drop for PendingSend<'_> {
     fn drop(&mut self) {
         *self.0.lock() -= 1;
     }
@@ -375,18 +373,9 @@ impl Drop for ModeEditPending {
 }
 
 impl Live {
-    pub(super) fn pending_send(&self) -> PendingCall<'_> {
+    pub(super) fn pending_send(&self) -> PendingSend<'_> {
         *self.pending_sends.lock() += 1;
-        PendingCall(&self.pending_sends)
-    }
-
-    pub(super) fn pending_park(&self) -> PendingCall<'_> {
-        *self.pending_parks.lock() += 1;
-        PendingCall(&self.pending_parks)
-    }
-
-    pub(super) fn park_pending(&self) -> bool {
-        *self.pending_parks.lock() != 0
+        PendingSend(&self.pending_sends)
     }
 
     pub(super) fn idle_without_input(&self) -> bool {
@@ -534,7 +523,6 @@ impl Live {
             acp_close: Mutex::default(),
             mailbox_close: AtomicU8::new(MailboxClose::Other as u8),
             pending_sends: Mutex::new(0),
-            pending_parks: Mutex::new(0),
             compaction_markers: Mutex::new(Vec::new()),
             last_active: AtomicI64::new(session.last_active_at.as_millis()),
             opened: AtomicI64::new(0),
@@ -848,21 +836,6 @@ impl Index {
 
     pub(super) fn claims(&self, id: SessionId) -> Option<u64> {
         self.claims.lock().get(&id).map(|(count, _)| *count)
-    }
-
-    pub(super) fn claim_rollover(&self, live: &Arc<Live>) -> Option<Generation> {
-        let mut map = self.map.write();
-        let slot = map.get_mut(&live.id)?;
-        if !matches!(slot, Slot::Live(current) if Arc::ptr_eq(current, live)) {
-            return None;
-        }
-        let generation = Generation(Arc::new(Notify::new()));
-        *slot = Slot::Opening(generation.clone());
-        self.claims.lock().entry(live.id).or_default().0 += 1;
-        drop(map);
-        live.generation.0.notify_waiters();
-        self.slot_changed.notify_waiters();
-        Some(generation)
     }
 
     pub(super) fn was_last_live(&self, id: SessionId, generation: &Generation) -> bool {

@@ -1245,10 +1245,6 @@ pub trait HarnessSession: Send + Sync + std::fmt::Debug {
         None
     }
 
-    fn route_rollover_pending(&self) -> bool {
-        false
-    }
-
     /// The daemon no longer holds `edit`. An edit never sent is dropped; one
     /// sent stays registered until the harness applied its completion.
     fn end_mode_edit(&self, edit: ModeEditId) {

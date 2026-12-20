@@ -4051,7 +4051,6 @@ struct Probe {
     mode_edits: std::sync::atomic::AtomicUsize,
     /// What `automatic_withdrawal` answers (no event is sent for it).
     withdrawal: std::sync::Mutex<Option<bool>>,
-    rollover: std::sync::atomic::AtomicBool,
     /// The native id each `open` was asked to resume, in order.
     resumes: std::sync::Mutex<Vec<Option<String>>>,
     /// The permission mode each `open` was asked for, in order.
@@ -4422,7 +4421,6 @@ impl HarnessDriver for ProbeDriver {
         self.probe.sinks.lock().unwrap().insert(spec.session, sink);
         // A new connection: nothing withdrawn on it yet.
         *self.probe.withdrawal.lock().unwrap() = None;
-        self.probe.rollover.store(false, Ordering::Release);
         self.probe
             .resumes
             .lock()
@@ -4756,10 +4754,6 @@ impl HarnessSession for ProbeSession {
         *self.probe.withdrawal.lock().unwrap()
     }
 
-    fn route_rollover_pending(&self) -> bool {
-        self.probe.rollover.load(Ordering::Acquire)
-    }
-
     fn end_mode_edit(&self, _edit: fleet_harness::ModeEditId) {
         self.probe.mode_edits.fetch_sub(1, Ordering::SeqCst);
     }
@@ -5074,23 +5068,6 @@ async fn hold_rig_configured(
 }
 
 async fn hold_session(delegation: bool, probe: Probe) -> (Rig, Arc<Probe>, SessionId) {
-    configured_hold_session(
-        DaemonConfig {
-            limits: limits(8, 8).into(),
-            delegation,
-            ..DaemonConfig::default()
-        },
-        probe,
-        None,
-    )
-    .await
-}
-
-async fn configured_hold_session(
-    config: DaemonConfig,
-    probe: Probe,
-    mode: Option<PermissionMode>,
-) -> (Rig, Arc<Probe>, SessionId) {
     let probe = Arc::new(Probe {
         acp: true,
         antigravity_preset: true,
@@ -5099,6 +5076,11 @@ async fn configured_hold_session(
     let drivers = probe_registry(&probe, true).with(Arc::new(FakeDriver::default()));
     let home = TempDir::new().unwrap();
     let cwd = TempDir::new().unwrap();
+    let config = DaemonConfig {
+        limits: limits(8, 8).into(),
+        delegation,
+        ..DaemonConfig::default()
+    };
     let kernel = fleet_daemon::test_support::open(
         Paths::new(home.path()),
         config,
@@ -5108,14 +5090,10 @@ async fn configured_hold_session(
     .await
     .unwrap();
     let rig = Rig { kernel, home, cwd };
-    let mut create = hold_create(&rig, "antigravity");
-    if mode.is_some() {
-        create.permission_mode = mode;
-    }
     let session = rig
         .kernel
         .sessions
-        .create(&hold_person(), create)
+        .create(&hold_person(), hold_create(&rig, "antigravity"))
         .await
         .unwrap();
     (rig, probe, session.id)
@@ -5498,11 +5476,7 @@ async fn held_refusals(rig: &Rig, session: SessionId) -> Vec<TurnId> {
     page.items
         .into_iter()
         .filter_map(|item| match item.body {
-            ItemBody::Notice(notice) if notice.code == "held_turn_not_sent" => {
-                let turn = item.turn.unwrap();
-                assert_eq!(item.id, fleet_core::ItemId::from_uuid(turn.as_uuid()));
-                Some(turn)
-            }
+            ItemBody::Notice(notice) if notice.code == "held_turn_not_sent" => item.turn,
             _ => None,
         })
         .collect()
@@ -5894,270 +5868,6 @@ async fn unrelated_end_keeps_the_active_turn() {
             .await;
         }
     }
-}
-
-#[tokio::test]
-async fn acp_explicit_park_cancels_held_route_rollover() {
-    Box::pin(check_unsent_rollover(Some(Arc::new(Gate::new())))).await;
-}
-
-#[tokio::test]
-async fn acp_failed_route_rollover_persists_each_unsent_held_turn() {
-    Box::pin(check_unsent_rollover(None)).await;
-}
-
-async fn check_unsent_rollover(park: Option<Arc<Gate>>) {
-    let (rig, probe, session) = configured_hold_session(
-        DaemonConfig::default(),
-        Probe {
-            accepted_close_gate: park.clone(),
-            guarded_settings: true,
-            ..Probe::default()
-        },
-        Some(PermissionMode::FullAccess),
-    )
-    .await;
-    let mut events = rig.subscribe();
-    let active = rig
-        .kernel
-        .sessions
-        .send_turn(&hold_person(), session, TurnInput::text("active"))
-        .await
-        .unwrap();
-    hold_start_event(&probe, session, active).await;
-    collect_until(&mut events, |label| label == "turn_started:Human").await;
-    let first = hold_turn(&rig, session, TurnInput::text("first")).await;
-    let second = hold_turn(&rig, session, TurnInput::text("second")).await;
-    if park.is_none() {
-        *probe.open_failure.lock().unwrap() = Some(HarnessError::Timeout("open"));
-    }
-    probe.rollover.store(true, Ordering::Release);
-    hold_end(&probe, session, active, TurnOutcome::Completed).await;
-    if let Some(gate) = park {
-        gate.wait().await;
-        let explicit = rig.kernel.sessions.park(session);
-        tokio::pin!(explicit);
-        assert!(futures::poll!(&mut explicit).is_pending());
-        assert_eq!(rig.kernel.sessions.acp_close_waiters(session), Some(1));
-        gate.release.add_permits(1);
-        explicit.await.unwrap();
-        assert_eq!(rig.state(session).await, SessionState::Parked);
-    }
-    for turn in [first, second] {
-        let notice = hold_notice(&mut events, turn).await;
-        assert_eq!(notice.severity, fleet_core::event::Severity::Warning);
-    }
-    assert!(probe.open_failure.lock().unwrap().is_none());
-    assert_eq!(probe.resumes.lock().unwrap().len(), 1);
-    assert_eq!(probe.starts.load(Ordering::Relaxed), 1);
-    assert_eq!(held_refusals(&rig, session).await, [first, second]);
-    rig.kernel.shutdown().await;
-}
-
-#[tokio::test]
-async fn acp_scheduled_send_uses_live_route_when_maintenance_launch_is_blocked() {
-    let (rig, probe, session) = configured_hold_session(
-        DaemonConfig {
-            antigravity_delegates: false,
-            ..DaemonConfig::default()
-        },
-        Probe::default(),
-        Some(PermissionMode::FullAccess),
-    )
-    .await;
-    probe.rollover.store(true, Ordering::Release);
-    let turn = TurnId::new();
-    let sent = rig
-        .kernel
-        .sessions
-        .send_turn_scheduled(
-            &RequestCtx::internal(),
-            session,
-            TurnInput::text("scheduled"),
-            &SendOptions::default(),
-            Provenance::System,
-            turn,
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(sent, turn);
-    assert_eq!(*probe.last_start.lock().unwrap(), Some(turn));
-    assert_eq!(probe.starts.load(Ordering::Relaxed), 1);
-    assert_eq!(probe.closes.load(Ordering::Relaxed), 0);
-    assert!(probe.rollover.load(Ordering::Acquire));
-    let mut events = rig.subscribe();
-    hold_start_event(&probe, session, turn).await;
-    hold_end(&probe, session, turn, TurnOutcome::Completed).await;
-    collect_until(&mut events, |label| label == "turn_ended:completed").await;
-    rig.kernel.shutdown().await;
-}
-
-#[tokio::test]
-async fn acp_route_rollover_dispatches_held_fifo_on_fresh_route() {
-    let (observer, mut starts) = tokio::sync::mpsc::unbounded_channel();
-    let (rig, probe, session) = hold_session(
-        false,
-        Probe {
-            start_observer: Some(observer),
-            guarded_settings: true,
-            ..Probe::default()
-        },
-    )
-    .await;
-    rig.kernel
-        .sessions
-        .update_settings(
-            session,
-            fleet_core::Change::Keep,
-            fleet_core::Change::Keep,
-            Some(PermissionMode::FullAccess),
-            None,
-        )
-        .await
-        .unwrap();
-    let active = rig
-        .kernel
-        .sessions
-        .send_turn(&hold_person(), session, TurnInput::text("active"))
-        .await
-        .unwrap();
-    assert_eq!(starts.try_recv().unwrap().0, active);
-    let mut events = rig.subscribe();
-    hold_start_event(&probe, session, active).await;
-    collect_until(&mut events, |label| label == "turn_started:Human").await;
-    let opens = probe.resumes.lock().unwrap().len();
-    let first = hold_turn(&rig, session, TurnInput::text("first")).await;
-    let second = hold_turn(&rig, session, TurnInput::text("second")).await;
-    probe.rollover.store(true, Ordering::Release);
-    hold_end(&probe, session, active, TurnOutcome::Completed).await;
-    for (expected, text) in [(first, "first"), (second, "second")] {
-        let (turn, input) = tokio::time::timeout(WAIT, starts.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(turn, expected);
-        assert_eq!(input, TurnInput::text(text));
-        assert_eq!(probe.resumes.lock().unwrap().len(), opens + 1);
-        assert_eq!(
-            probe.resumes.lock().unwrap()[opens],
-            Some(format!("probe-{session}"))
-        );
-        assert!(starts.try_recv().is_err());
-        hold_start_event(&probe, session, turn).await;
-        assert!(matches!(
-            held_dispatch_event(&mut events, turn).await,
-            EventKind::TurnStarted { .. }
-        ));
-        hold_end(&probe, session, turn, TurnOutcome::Completed).await;
-    }
-    collect_until(&mut events, |label| label == "state:idle").await;
-    rig.kernel.shutdown().await;
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-#[tokio::test]
-async fn acp_route_rollover_preserves_running_jobs_and_retained_results() {
-    use fleet_proc::{OrphanRegistry, SupervisorConfig};
-    use fleet_protocol::request::BackgroundAction;
-    use fleet_protocol::response::JobStatus;
-
-    let (observer, mut starts) = tokio::sync::mpsc::unbounded_channel();
-    let probe = Arc::new(Probe {
-        acp: true,
-        antigravity_preset: true,
-        start_observer: Some(observer),
-        ..Probe::default()
-    });
-    let home = TempDir::new().unwrap();
-    let supervisor = Supervisor::with_config(SupervisorConfig {
-        orphans: Some(OrphanRegistry::in_run_dir(home.path()).unwrap()),
-        ..SupervisorConfig::default()
-    });
-    let kernel = fleet_daemon::test_support::open(
-        Paths::new(home.path()),
-        DaemonConfig::default(),
-        probe_registry(&probe, true),
-        supervisor.clone(),
-    )
-    .await
-    .unwrap();
-    let rig = Rig {
-        kernel,
-        home,
-        cwd: TempDir::new().unwrap(),
-    };
-    let mut create = hold_create(&rig, "antigravity");
-    create.permission_mode = Some(PermissionMode::FullAccess);
-    let ctx = hold_person();
-    let session = rig.kernel.sessions.create(&ctx, create).await.unwrap().id;
-    assert!(
-        tokio::process::Command::new("/usr/bin/mkfifo")
-            .arg(rig.cwd.path().join("gate"))
-            .status()
-            .await
-            .unwrap()
-            .success()
-    );
-    let call = |action| {
-        rig.kernel
-            .handle(&ctx, RequestBody::BackgroundJob { session, action })
-    };
-    let start = |argv| call(BackgroundAction::Start { argv });
-    let ResponseBody::BackgroundJob(running) =
-        start(vec!["cat".into(), "gate".into()]).await.unwrap()
-    else {
-        panic!()
-    };
-    let ResponseBody::BackgroundJob(done) =
-        start(vec!["echo".into(), "retained".into()]).await.unwrap()
-    else {
-        panic!()
-    };
-    let (wake, _) = tokio::time::timeout(WAIT, starts.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let mut events = rig.subscribe();
-    probe
-        .sink(session)
-        .emit(EventKind::TurnStarted {
-            turn: wake,
-            provenance: Provenance::System,
-        })
-        .await
-        .unwrap();
-    collect_until(&mut events, |label| label == "turn_started:System").await;
-    probe.rollover.store(true, Ordering::Release);
-    hold_end(&probe, session, wake, TurnOutcome::Completed).await;
-    collect_until(&mut events, |label| label == "state:idle").await;
-    let next = rig
-        .kernel
-        .sessions
-        .send_turn(&ctx, session, TurnInput::text("next"))
-        .await
-        .unwrap();
-    assert_eq!(probe.resumes.lock().unwrap().len(), 2);
-    assert_eq!(
-        probe.resumes.lock().unwrap()[1],
-        Some(format!("probe-{session}"))
-    );
-    assert_eq!(supervisor.live_count(), 1);
-    for (id, status, output) in [
-        (running.id, JobStatus::Running, ""),
-        (done.id, JobStatus::Exited(0), "retained\n"),
-    ] {
-        let ResponseBody::BackgroundJob(result) = call(BackgroundAction::Get { id }).await.unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(result.status, status);
-        assert_eq!(result.stdout, output);
-    }
-    hold_start_event(&probe, session, next).await;
-    hold_end(&probe, session, next, TurnOutcome::Completed).await;
-    collect_until(&mut events, |label| label == "turn_ended:completed").await;
-    rig.kernel.shutdown().await;
 }
 
 #[tokio::test]

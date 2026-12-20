@@ -115,7 +115,6 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 mod held_input;
-pub(super) use held_input::Rollover;
 mod owned_dispatch;
 use owned_dispatch::OwnedTurn;
 
@@ -267,7 +266,6 @@ pub(super) enum ClosePolicy {
     /// idle parking, `park`).
     IdleOnly,
     Unused,
-    Rollover,
     RequestPark(OpenOrigin),
     /// Idle timeout: the same validation, counted before Parked is announced.
     IdleTimeout,
@@ -389,7 +387,6 @@ struct QueuedCompact {
 enum Dispatch {
     /// A turn with the given input (`HarnessSession::start_turn`).
     Turn {
-        origin: OpenOrigin,
         interactive_person: bool,
         scheduled: bool,
         cancel: Option<LaunchCancellation>,
@@ -543,7 +540,6 @@ pub(super) enum Command {
     /// A health notice raised outside the harness, emitted in session order.
     Notice {
         notice: Box<Notice>,
-        turn: Option<TurnId>,
         /// Recovery waits for publication so a closing actor cannot lose it.
         reply: Option<Reply<()>>,
     },
@@ -743,19 +739,24 @@ impl Emitter {
         &mut self,
         store: &fleet_store::Store,
         notice: Notice,
-        turn: Option<TurnId>,
     ) -> ServiceResult<()> {
-        let mut item = held_input::notice_item(turn, notice.clone());
-        item.order = Some(self.seq + if turn.is_some() { 1 } else { 2 });
+        let item = Item {
+            id: ItemId::new(),
+            turn: None,
+            body: ItemBody::Notice(notice.clone()),
+            native_id: None,
+            parent: None,
+            order: Some(self.seq + 2),
+            created_at: None,
+            source: None,
+        };
         store
             .write(WriteCmd::UpsertItem {
                 session: self.session,
                 item: item.clone(),
             })
             .await?;
-        if turn.is_none() {
-            self.emit(EventKind::Notice { notice });
-        }
+        self.emit(EventKind::Notice { notice });
         self.emit(EventKind::ItemUpserted { item });
         Ok(())
     }
@@ -842,7 +843,6 @@ struct KeptError {
 /// between it becoming idle and its first turn starting).
 #[derive(Clone)]
 pub(super) struct FirstTurn {
-    pub(super) origin: OpenOrigin,
     pub(super) initial_copies: Option<Arc<crate::attachments::InitialCopies>>,
     pub(super) turn: TurnId,
     pub(super) input: TurnInput,
@@ -1863,7 +1863,6 @@ impl Actor {
     /// event path stays inline (no allocation per event).
     pub(super) async fn run(mut self: Box<Self>) {
         Box::pin(self.begin()).await;
-        let mut rollover = None;
         while !self.finished {
             // Questions are asked and settled on many paths; recount before
             // each message (so also after `begin`, a fault stop and a queued
@@ -1878,7 +1877,7 @@ impl Actor {
                 && let Some(completed) = self.held_input_end()
                 && (!completed || !self.env.is_closing() && !self.compact_due())
             {
-                rollover = Box::pin(self.start_held_input(completed)).await;
+                Box::pin(self.start_held_input(completed)).await;
                 continue;
             }
             if self.compact_due() {
@@ -1944,15 +1943,10 @@ impl Actor {
         self.rx.close();
         #[cfg(test)]
         self.env.after_actor_mailbox_close.pause(self.id).await;
-        if let Some(claim) = Box::pin(self.finish_teardown(rollover)).await {
-            let env = Arc::clone(&self.env);
-            let id = self.id;
-            drop(self);
-            env.reopen_held(id, claim).await;
-        }
+        Box::pin(self.finish_teardown()).await;
     }
 
-    async fn finish_teardown(&mut self, rollover: Option<Rollover>) -> Option<super::env::Claim> {
+    async fn finish_teardown(&mut self) {
         self.finish_acp_mail(true);
         Box::pin(self.finish_held_input(false, None)).await;
         // Dropping the receiver stops the naming task before its next write
@@ -1982,15 +1976,10 @@ impl Actor {
             None
         };
         let mut teardown = Some(self.env.source_uses.invalidate(self.id).await);
-        let claim = match rollover {
-            Some(queue) => Box::pin(self.reserve_rollover(queue, managed_reaped)).await,
-            None => None,
-        };
         self.end(&mut teardown, managed_reaped).await;
         if let Some((reply, result)) = endpoint_result {
             let _ = reply.send(result);
         }
-        claim
     }
 
     /// `Starting` → `Idle`, then the first turn if there is one.
@@ -2690,16 +2679,10 @@ impl Actor {
                 };
                 let _ = reply.send(stored);
             }
-            Command::Notice {
-                notice,
-                turn,
-                reply,
-            } => {
-                let result = if turn.is_some() || crate::scheduled::retain_retry_notice(&notice) {
+            Command::Notice { notice, reply } => {
+                let result = if crate::scheduled::retain_retry_notice(&notice) {
                     self.flush_items().await;
-                    self.emitter
-                        .retain_notice(self.env.store(), *notice, turn)
-                        .await
+                    self.emitter.retain_notice(self.env.store(), *notice).await
                 } else {
                     self.on_notice(*notice).await;
                     Ok(())
@@ -3553,7 +3536,7 @@ impl Actor {
                     turn,
                     prepared.input,
                     provenance.clone(),
-                    (restart_continuation, interactive_person, scheduled, origin),
+                    (restart_continuation, interactive_person, scheduled),
                     guard,
                     additions,
                 )
@@ -3907,7 +3890,6 @@ impl Actor {
                 dispatch_fence: first.dispatch_fence,
             },
             Dispatch::Turn {
-                origin: first.origin,
                 interactive_person: first.interactive_person,
                 scheduled: first.scheduled,
                 cancel: first.launch_cancel,
@@ -3921,12 +3903,7 @@ impl Actor {
         turn: TurnId,
         input: TurnInput,
         provenance: Provenance,
-        (restart_continuation, interactive_person, scheduled, origin): (
-            Option<Timestamp>,
-            bool,
-            bool,
-            OpenOrigin,
-        ),
+        (restart_continuation, interactive_person, scheduled): (Option<Timestamp>, bool, bool),
         guard: Option<crate::reach::SendGuard>,
         additions: TurnAdditions,
     ) -> Result<(), StartFailed> {
@@ -3937,7 +3914,6 @@ impl Actor {
             (restart_continuation, guard),
             additions,
             Dispatch::Turn {
-                origin,
                 interactive_person,
                 scheduled,
                 cancel: None,
@@ -4012,9 +3988,7 @@ impl Actor {
         // stays pending for the next real turn, and a change that
         // needs a restart (`CallError::Reopen`) cannot refuse it.
         let dispatch_hold = if let Dispatch::Turn {
-            interactive_person,
-            origin,
-            ..
+            interactive_person, ..
         } = dispatch
         {
             let hold = self.env.source_uses.dispatch(
@@ -4023,7 +3997,7 @@ impl Actor {
                 interactive_person,
             )?;
             self.settle_plugins().await?;
-            self.settle_settings(origin).await?;
+            self.settle_settings().await?;
             // After the reopen decisions: a reopen starts the current install.
             // A lookup that does not answer in time gives no warning on this send.
             let handle = Arc::clone(&self.live.handle);
@@ -4039,11 +4013,7 @@ impl Actor {
                     limit: None,
                     compaction: None,
                 };
-                match self
-                    .emitter
-                    .retain_notice(self.env.store(), notice, None)
-                    .await
-                {
+                match self.emitter.retain_notice(self.env.store(), notice).await {
                     Ok(()) => self.install_warned = true,
                     Err(error) => {
                         tracing::warn!(session = %self.id, %error, "install warning not kept");
@@ -5406,12 +5376,12 @@ impl Actor {
     /// the session; any other problem is reported as a notice and the turn
     /// goes ahead — except that a turn never runs with more autonomy than
     /// the row says.
-    async fn settle_settings(&mut self, origin: OpenOrigin) -> Result<(), CallError> {
+    async fn settle_settings(&mut self) -> Result<(), CallError> {
         use super::settings::{Applied, Plan, plan};
         let wanted = Applied::wanted(&self.live.row.lock());
         // The mode first, whatever the model and effort need: every path
         // below (a restart included) must pass its "never looser" check.
-        let mode_waits = self.settle_mode(&wanted, origin).await?;
+        let mode_waits = self.settle_mode(&wanted).await?;
         let applied = self.live.settings.lock().clone();
         if wanted.speed == fleet_core::SessionSpeed::Ultrafast {
             let row = self.live.row.lock().clone();
@@ -5533,11 +5503,7 @@ impl Actor {
     /// `Ok(true)` when a looser mode must wait for the next restart (the turn
     /// runs stricter than asked, which is safe); `Ok(false)` when the mode is
     /// applied.
-    async fn settle_mode(
-        &mut self,
-        wanted: &super::settings::Applied,
-        origin: OpenOrigin,
-    ) -> Result<bool, CallError> {
+    async fn settle_mode(&mut self, wanted: &super::settings::Applied) -> Result<bool, CallError> {
         // A process of this open is held below the session's floor: a pooled
         // neighbour was lowered on it, or, on a pooled
         // harness, this session was lowered and raised again (an agent that
@@ -5558,13 +5524,7 @@ impl Actor {
             self.on_automatic_withdrawn(at_open);
         }
         if wanted.mode == PermissionMode::FullAccess
-            && (self.full_access_restart
-                || self.held_start.is_none()
-                    && self.live.handle.route_rollover_pending()
-                    && self
-                        .env
-                        .check_harness_launch(&self.live.row.lock().harness, origin)
-                        .is_ok())
+            && self.full_access_restart
             && self.restart_blocker().is_none()
         {
             // Automatic authority comes back only from a restart or reopen.
@@ -7373,7 +7333,7 @@ impl Actor {
             turn,
             prepared.input,
             Provenance::Human,
-            (None, false, false, OpenOrigin::Person),
+            (None, false, false),
             None,
             TurnAdditions {
                 commit_check: None,
@@ -7406,12 +7366,6 @@ impl Actor {
         if acp && reply.is_closed() {
             return;
         }
-        let rollover = policy == ClosePolicy::Rollover;
-        let policy = if rollover {
-            ClosePolicy::IdleOnly
-        } else {
-            policy
-        };
         // The exit proof budget starts here; only a close that goes on keeps it.
         let started = Instant::now();
         let cutoff = if matches!(policy, ClosePolicy::Shutdown { .. }) {
@@ -7605,7 +7559,6 @@ impl Actor {
         if acp {
             *self.live.acp_close.lock() = Some(super::index::AcpClose {
                 mode,
-                rollover,
                 tree_stop_admitted: policy == ClosePolicy::Stop,
                 result: tokio::sync::watch::Sender::new(None),
             });

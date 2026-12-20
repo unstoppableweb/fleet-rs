@@ -1186,33 +1186,6 @@ impl Env {
         Ok(opened.live)
     }
 
-    pub(super) fn reopen_held(
-        self: &Arc<Self>,
-        id: SessionId,
-        claim: Claim,
-    ) -> futures::future::BoxFuture<'_, ()> {
-        Box::pin(async move {
-            let Some(rollover) = claim.rollover.clone() else {
-                return;
-            };
-            let result = async move {
-                self.check_open()?;
-                let session = self.load(id).await?;
-                if session.state != SessionState::Parked || session.hidden {
-                    return Err(ServiceError::conflict("the session is no longer parked"));
-                }
-                let wait = Wait::Until(Instant::now() + RESUME_TO_ANSWER);
-                let caller = CancellationToken::new();
-                let request = OpenRequest::new(&wait, &caller, OpenOrigin::Person);
-                self.open_cold(claim, session, None, request, None).await
-            }
-            .await;
-            if result.is_err() {
-                rollover.report_unsent(self, id).await;
-            }
-        })
-    }
-
     /// The open again of a session whose first turn needs a restart of the
     /// harness (`Opened::reopen`): nothing was sent, so the
     /// session is parked and opened again with the same turn, once.
@@ -1327,15 +1300,6 @@ impl Env {
         id: SessionId,
         notice: Notice,
     ) -> ServiceResult<()> {
-        self.post_session_notice(id, notice, None).await
-    }
-
-    pub(super) async fn post_session_notice(
-        self: &Arc<Self>,
-        id: SessionId,
-        notice: Notice,
-        turn: Option<TurnId>,
-    ) -> ServiceResult<()> {
         loop {
             let changed = self.index.slot_changed();
             tokio::pin!(changed);
@@ -1345,7 +1309,6 @@ impl Env {
                     match live
                         .call(|reply| Command::Notice {
                             notice: Box::new(notice.clone()),
-                            turn,
                             reply: Some(reply),
                         })
                         .await
@@ -1372,8 +1335,8 @@ impl Env {
                             floor,
                             Timestamp::now(),
                         );
-                        if turn.is_some() || crate::scheduled::retain_retry_notice(&notice) {
-                            return emitter.retain_notice(self.store(), notice, turn).await;
+                        if crate::scheduled::retain_retry_notice(&notice) {
+                            return emitter.retain_notice(self.store(), notice).await;
                         }
                         emitter.emit(EventKind::Notice { notice });
                         self.store()
@@ -1759,7 +1722,6 @@ impl Env {
             caps,
             notices: open_notices,
             first_turn: first.map(|f| FirstTurn {
-                origin,
                 initial_copies: f.initial_copies,
                 turn: f.turn,
                 input: f.input,

@@ -48,24 +48,9 @@ impl Env {
                         admitted = Some(live.generation.clone());
                     }
                     let acp = live.row.lock().harness.kind == HarnessKind::Acp;
-                    let explicit_park = acp
-                        && mode == CloseMode::Park
-                        && (policy == ClosePolicy::IdleOnly
-                            || matches!(policy, ClosePolicy::RequestPark(_)) && expected.is_none());
-                    let _park = explicit_park.then(|| live.pending_park());
                     let in_progress = || {
-                        let mut close = live.acp_close.lock();
-                        let close = close.as_mut()?;
-                        if explicit_park && close.rollover {
-                            if !self
-                                .index
-                                .live(id)
-                                .is_some_and(|current| Arc::ptr_eq(&current, &live))
-                            {
-                                return None;
-                            }
-                            close.rollover = false;
-                        }
+                        let close = live.acp_close.lock();
+                        let close = close.as_ref()?;
                         if close.mode == CloseMode::Stop
                             && close.tree_stop_admitted
                             && let Some(stopping) = &tree_stop

@@ -4,17 +4,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fleet_core::event::{Item, ItemBody, Notice, Provenance, Severity, TurnInput};
-use fleet_core::model::{PermissionMode, SessionState};
-use fleet_core::{ItemId, SessionId, TurnId};
-use fleet_harness::CloseMode;
+use fleet_core::{ItemId, TurnId};
 use fleet_protocol::request::SendOptions;
-use parking_lot::Mutex;
-use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use super::{Actor, ClosePolicy, TurnAdditions};
+use super::{Actor, TurnAdditions};
 use crate::ctx::OpenOrigin;
-use crate::sessions::env::{Claim, Env};
 use crate::sessions::settings::Applied;
 
 const BYTES: u64 = 1024 * 1024;
@@ -74,33 +69,6 @@ pub(super) struct Queue {
     entries: VecDeque<Entry>,
 }
 
-#[derive(Clone)]
-pub(in crate::sessions) struct Rollover(Arc<Mutex<Option<Box<Queue>>>>);
-
-impl std::fmt::Debug for Rollover {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("Rollover").finish_non_exhaustive()
-    }
-}
-
-impl Rollover {
-    pub(in crate::sessions) async fn report_unsent(&self, env: &Arc<Env>, id: SessionId) {
-        let Some(queue) = self.0.lock().take() else {
-            return;
-        };
-        for entry in &queue.entries {
-            let turn = entry.turn;
-            let notice = held_notice(
-                "held_turn_not_sent",
-                "Fleet could not reopen the agent. Fleet did not send the message.",
-            );
-            if let Err(error) = env.post_session_notice(id, notice, Some(turn)).await {
-                tracing::warn!(session = %id, %turn, %error, "could not record unsent held turn");
-            }
-        }
-    }
-}
-
 impl Queue {
     pub(super) fn waits_for(&self, turn: TurnId) -> bool {
         self.predecessor == turn && self.completed.is_none()
@@ -155,63 +123,17 @@ impl Actor {
         self.held_input.as_ref()?.completed
     }
 
-    pub(in crate::sessions) fn accept_rollover(&mut self, rollover: &Rollover) {
-        self.held_input = rollover.0.lock().take();
-    }
-
-    pub(super) async fn reserve_rollover(
-        &mut self,
-        rollover: Rollover,
-        managed_reaped: bool,
-    ) -> Option<Claim> {
-        if managed_reaped
-            && self.failed.is_none()
-            && !self.history_exit_proof_failed
-            && !self.env.is_closing()
-            && !self.harness_withdrawal_seen
-            && self.live.handle.automatic_withdrawal().is_none()
-            && !self.live.mode_edits_pending()
-            && !self.live.process_held_below_floor()
-            && self.state == SessionState::Parked
-            && let Some(claim) = self.env.claim_rollover(&self.live, rollover.clone())
-        {
-            return Some(claim);
-        }
-        self.accept_rollover(&rollover);
-        self.finish_held_input(false, None).await;
-        None
-    }
-
-    fn can_rollover_held(&self) -> bool {
-        if !self.live.handle.route_rollover_pending() || self.restart_blocker().is_some() {
-            return false;
-        }
-        let row = self.live.row.lock();
-        row.reopen_mode() == PermissionMode::FullAccess
-            && self
-                .env
-                .check_harness_launch(&row.harness, OpenOrigin::Person)
-                .is_ok()
-    }
-
-    pub(super) async fn start_held_input(&mut self, completed: bool) -> Option<Rollover> {
+    pub(super) async fn start_held_input(&mut self, completed: bool) {
         if !completed || self.is_busy() || !self.can_receive_held_input(false) {
             self.finish_held_input(false, None).await;
-            return None;
+            return;
         }
-        let mut queue = self.held_input.take()?;
-        if self.can_rollover_held() {
-            let (reply, _receiver) = oneshot::channel();
-            self.close(CloseMode::Park, ClosePolicy::Rollover, reply, None, None)
-                .await;
-            if self.close_reply.is_some() {
-                return Some(Rollover(Arc::new(Mutex::new(Some(queue)))));
-            }
-            self.held_input = Some(queue);
-            self.finish_held_input(false, None).await;
-            return None;
-        }
-        let entry = queue.entries.pop_front()?;
+        let Some(mut queue) = self.held_input.take() else {
+            return;
+        };
+        let Some(entry) = queue.entries.pop_front() else {
+            return;
+        };
         let turn = entry.turn;
         queue.predecessor = turn;
         queue.completed = None;
@@ -240,7 +162,6 @@ impl Actor {
         } else {
             self.finish_held_input(false, None).await;
         }
-        None
     }
 
     pub(super) async fn finish_held_input(&mut self, canceled: bool, first: Option<TurnId>) {
@@ -262,30 +183,22 @@ impl Actor {
     }
 
     pub(super) async fn held_input_notice(&mut self, turn: TurnId, code: &str, message: &str) {
-        self.on_item(notice_item(Some(turn), held_notice(code, message)))
-            .await;
-    }
-}
-
-fn held_notice(code: &str, message: &str) -> Notice {
-    Notice {
-        severity: Severity::Warning,
-        code: code.into(),
-        message: message.into(),
-        limit: None,
-        compaction: None,
-    }
-}
-
-pub(super) fn notice_item(turn: Option<TurnId>, notice: Notice) -> Item {
-    Item {
-        id: turn.map_or_else(ItemId::new, |turn| ItemId::from_uuid(turn.as_uuid())),
-        turn,
-        body: ItemBody::Notice(notice),
-        native_id: None,
-        parent: None,
-        order: None,
-        created_at: None,
-        source: None,
+        self.on_item(Item {
+            id: ItemId::from_uuid(turn.as_uuid()),
+            turn: Some(turn),
+            body: ItemBody::Notice(Notice {
+                severity: Severity::Warning,
+                code: code.into(),
+                message: message.into(),
+                limit: None,
+                compaction: None,
+            }),
+            native_id: None,
+            parent: None,
+            order: None,
+            created_at: None,
+            source: None,
+        })
+        .await;
     }
 }

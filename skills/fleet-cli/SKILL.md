@@ -1179,16 +1179,11 @@ fleet session approve <ses> <req> <option> --effect allow-once   # journal no lo
 - Antigravity `full-access` works like Claude and Codex: it trusts the configured agent
   binary and its working directory. Fleet does not check the tool kind, title, command,
   MCP server, or arguments for automatic approval. Fleet selects `allow_once` for the
-  first request of a live tool with unambiguous turn ownership. Fleet reopens the
-  agent between turns when its tool ID history needs renewal and it is safe to do so.
-  Renewal preserves daemon-owned jobs, their results and accepted follow-ups in order.
-  If an explicit park wins or the reopen fails, Fleet records `held_turn_not_sent`
-  for each unsent follow-up under its original turn ID.
-  If history fills mid-turn, new live commands offering `allow_once` need a person.
-  Fleet cancels repeat overflow requests even if the first could not open a card.
-  Overflow and pending-renewal approvals expire when the tool finishes.
-  Approvals also go to a person while a reopen is blocked. During automatic approval,
-  repeats for tracked IDs and missing `allow_once` cancel with a notice, not a card.
+  first request of a live tool with unambiguous turn ownership. It cancels other
+  permission requests without a card. This includes requests with no `allow_once` option.
+  Fleet tracks up to 8,192 distinct tool IDs per route. When the history is full,
+  Fleet cancels requests for untracked IDs with the error `permission_history_full`.
+  When the session is idle, run `fleet session park <ses>`. Send a new message to retry.
   Actual question forms still need the person. Other modes keep their approval behavior.
   A running delegate keeps its mode after its parent is downgraded.
 

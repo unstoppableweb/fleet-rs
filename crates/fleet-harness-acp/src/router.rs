@@ -63,8 +63,7 @@ pub(crate) const MAX_BOUND_ID_BYTES: usize = 1024 * 1024;
 /// Most options one permission request may offer; ACP agents offer two to
 /// four. More is refused as `cancelled`, so an approval always fits a frame.
 const MAX_PERMISSION_OPTIONS: usize = 16;
-const REOPEN_AFTER_PERMISSION_OWNERS: usize = 4096;
-const MAX_PERMISSION_OWNERS: usize = 2 * REOPEN_AFTER_PERMISSION_OWNERS;
+const MAX_PERMISSION_OWNERS: usize = 8192;
 const MAX_WAITING_REFUSAL_REPLIES: usize = 16;
 
 /// Runs when a route is dropped because its inbox stayed full past the stall
@@ -270,7 +269,6 @@ pub(crate) struct PermissionRefusal {
 pub(crate) struct RefusalWatch {
     tool: ToolCallId,
     refused: Mutex<bool>,
-    pub(crate) terminal: Mutex<bool>,
     owner: Arc<Refused>,
     fleet: bool,
 }
@@ -366,36 +364,6 @@ impl RefusalBatch {
 }
 
 impl Refused {
-    fn note_terminal(&self, call: &Value) {
-        if !self.track_permission_owners {
-            return;
-        }
-        let Some(tool) = call["toolCallId"].as_str() else {
-            return;
-        };
-        if !call
-            .get("status")
-            .and_then(|status| ToolCallStatus::deserialize(status).ok())
-            .is_some_and(|status| crate::translate::map_status(status).is_terminal())
-        {
-            return;
-        }
-        let state = self.state.lock();
-        for (generation, watch) in &state.watches {
-            if *generation == state.prompt_generation
-                && let Some(watch) = watch.upgrade()
-                && watch.tool.0.as_ref() == tool
-            {
-                *watch.terminal.lock() = true;
-            }
-        }
-    }
-
-    pub(crate) fn permission_history_needs_reopen(&self) -> bool {
-        self.track_permission_owners
-            && self.state.lock().permission_owners.len() >= REOPEN_AFTER_PERMISSION_OWNERS
-    }
-
     pub(crate) fn permission_history_overflowed_for(&self, tool: &str) -> bool {
         let state = self.state.lock();
         state.permission_owners.len() == MAX_PERMISSION_OWNERS
@@ -442,9 +410,7 @@ impl Refused {
                     for watch in state
                         .watches
                         .iter()
-                        .filter(|(generation, _)| {
-                            !self.track_permission_owners && *generation == state.prompt_generation
-                        })
+                        .filter(|(generation, _)| *generation == state.prompt_generation)
                         .filter_map(|(_, watch)| watch.upgrade())
                     {
                         if watch.tool != *tool {
@@ -576,15 +542,15 @@ impl Refused {
             }
             Inbound::Permission(request, responder, _) => {
                 let mut state = self.state.lock();
-                let generation = state.prompt_generation;
-                state.watches.retain(|(_, watch)| watch.strong_count() != 0);
-                state
-                    .watches
-                    .push((generation, Arc::downgrade(&request.watch)));
                 if self.track_permission_owners {
                     request.first_generation = state.note_tool(request.watch.tool.0.as_ref(), true);
                 } else {
+                    let generation = state.prompt_generation;
                     responder.bind(generation, &request.watch.tool);
+                    state.watches.retain(|(_, watch)| watch.strong_count() != 0);
+                    state
+                        .watches
+                        .push((generation, Arc::downgrade(&request.watch)));
                 }
                 Some(state)
             }
@@ -1891,12 +1857,6 @@ impl Router {
             drop(self.provisional.lock().await);
         };
         if let Some(route) = route {
-            if matches!(
-                update["sessionUpdate"].as_str(),
-                Some("tool_call" | "tool_call_update")
-            ) {
-                route.refused.note_terminal(&update);
-            }
             let _ = self.deliver(id, &route, Inbound::Update(update)).await;
         }
     }
@@ -1907,7 +1867,6 @@ impl Router {
             .and_then(|id| self.lookup(id))
             .filter(|route| route.token == token)
         {
-            route.refused.note_terminal(&raw["toolCall"]);
             let mut state = route.refused.state.lock();
             if route.refused.track_permission_owners
                 && let Some(tool) = raw["toolCall"]["toolCallId"].as_str()
@@ -1949,7 +1908,6 @@ impl Router {
             .send();
             return;
         }
-        route.refused.note_terminal(&raw["toolCall"]);
         let connection_over_budget = match &responder {
             PermissionResponder::Fleet(reply) => reply.over_budget,
             #[cfg(test)]
@@ -2006,7 +1964,6 @@ impl Router {
         let watch = Arc::new(RefusalWatch {
             tool: request.tool_call.tool_call_id.clone(),
             refused: Mutex::new(false),
-            terminal: Mutex::new(false),
             owner: Arc::clone(&route.refused),
             fleet: matches!(responder, PermissionResponder::Fleet(_)),
         });
