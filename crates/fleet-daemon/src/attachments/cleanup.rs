@@ -131,7 +131,7 @@ impl Folder {
             .claim_in(name.as_ref(), &expected, root.dir.clone(), |claim| {
                 let bound = || root.verify();
                 bound()?;
-                let claimed = claim.open_dir()?;
+                let claimed = open_claimed_dir(claim, &expected)?;
                 let inner = (|| -> io::Result<()> {
                     if let Some(staged_expected) = &staged_expected {
                         clear_staged_expected(&claimed, &root.dir, staged_expected, bound)
@@ -200,13 +200,27 @@ fn clear_staged_expected(
     }
     parent.claim_in(STAGED.as_ref(), expected, root_dir.clone(), |claim| {
         bound()?;
-        let claimed = claim.open_dir()?;
+        let claimed = open_claimed_dir(claim, expected)?;
         let inner = clean_files(&claimed, root_dir, |_| Ok(true), &bound);
         drop(claimed);
         inner?;
         bound()?;
         claim.dispose(expected)
     })
+}
+
+fn open_claimed_dir(
+    claim: &super::directory::Claim,
+    expected: &super::directory::EntryToken,
+) -> io::Result<Directory> {
+    let claimed = claim.open_dir()?;
+    if !expected.matches(&claimed.fd)? {
+        return Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "attachment directory changed",
+        ));
+    }
+    Ok(claimed)
 }
 
 fn clean_files(
@@ -229,7 +243,7 @@ fn clean_files(
         dir.claim_in(&name, &expected, root_dir.clone(), |claim| {
             bound()?;
             let opened = claim.open_file()?;
-            let ok = eligible(&opened)?;
+            let ok = expected.matches(&opened)? && eligible(&opened)?;
             drop(opened);
             if !ok {
                 return Err(io::Error::other("attachment changed"));
@@ -271,5 +285,31 @@ fn optional_directory(dir: &Directory, name: &str) -> io::Result<Option<Director
         Ok(child) => Ok(Some(child)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_claimed_dir_rejects_mismatched_token() {
+        let base = tempfile::tempdir().unwrap();
+        let root = Directory::prepare_root(base.path()).unwrap();
+        let sess_a = Directory::session(base.path(), SessionId::new()).unwrap();
+        let sess_b = Directory::session(base.path(), SessionId::new()).unwrap();
+        let dir_a = sess_a.child(STAGED).unwrap();
+        let dir_b = sess_b.child(STAGED).unwrap();
+        drop(dir_b.create("keep.txt").unwrap());
+        let tok_a = super::super::directory::EntryToken::from_file(&dir_a.fd).unwrap();
+        let tok_b = super::super::directory::EntryToken::from_file(&dir_b.fd).unwrap();
+        drop((dir_a, dir_b));
+        let err = sess_b
+            .claim_in(STAGED.as_ref(), &tok_b, root, |claim| {
+                open_claimed_dir(claim, &tok_a).map(|_| ())
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ResourceBusy);
+        assert!(sess_b.path.join(STAGED).join("keep.txt").exists());
     }
 }

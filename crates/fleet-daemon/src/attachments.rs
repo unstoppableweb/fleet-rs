@@ -536,13 +536,20 @@ impl Attachments {
                     staged.claim_hook = *self.claim_hook.read();
                     staged
                 };
+                #[cfg(unix)]
+                let (source, expected) = {
+                    let source = Arc::new(source);
+                    let expected = directory::EntryToken::from_arc(&source);
+                    (source, expected)
+                };
+                #[cfg(not(unix))]
                 let expected = directory::EntryToken::from_file(&source).map_err(read_failure)?;
                 #[cfg(windows)]
                 let expected_id = directory::file_ino(&source)
                     .ok_or_else(|| read_failure(io::Error::other("missing attachment file id")))?;
                 #[cfg(windows)]
                 drop(source);
-                #[cfg(not(windows))]
+                #[cfg(not(any(unix, windows)))]
                 let source = Arc::new(source);
                 let (to, ()) = staged
                     .with_claim(was, &expected, &dir, |entry| {
@@ -1535,5 +1542,58 @@ mod tests {
         let snap = store.sweep_snapshot().await;
         assert_eq!(store.sweep(snap, |_| false).await, 1);
         assert!(!store.session_dir(session).exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_batch_rollback_reverts_first_promotion_after_second_fails() {
+        let (base, session) = (tempfile::tempdir().unwrap(), SessionId::new());
+        let store = Attachments::new(&Paths::new(base.path()));
+        let first = store
+            .stage_local(session, "first.txt".into(), b"first".to_vec())
+            .await
+            .unwrap();
+        let second = store
+            .stage_local(session, "second.txt".into(), b"second".to_vec())
+            .await
+            .unwrap();
+        let dir = Directory::session(base.path(), session).unwrap();
+        let staged = dir.child(STAGED).unwrap();
+        let f1 = staged.entry("first.txt".as_ref()).unwrap();
+        let first_id = directory::file_ino(&f1).unwrap();
+        let first_tok = directory::EntryToken::from_file(&f1).unwrap();
+        drop(f1);
+        let (to, ()) = staged
+            .with_claim("first.txt".as_ref(), &first_tok, &dir, |e| {
+                with_free_name("first.txt", |n| e.move_to(&dir, n.as_ref()))
+            })
+            .unwrap();
+        let undo = Undo(vec![Step::Restore {
+            dir: dir.clone(),
+            now: to.clone(),
+            staged: staged.clone(),
+            was: "first.txt".into(),
+            expected: first_tok,
+        }]);
+        assert!(!first.path.exists());
+        assert_eq!(fs::read(dir.path.join(&to)).unwrap(), b"first");
+        let reader = staged.entry("second.txt".as_ref()).unwrap();
+        let second_tok = directory::EntryToken::from_file(&reader).unwrap();
+        assert!(
+            staged
+                .with_claim("second.txt".as_ref(), &second_tok, &dir, |e| {
+                    e.move_to(&dir, "second.txt".as_ref())
+                })
+                .is_err()
+        );
+        drop((reader, staged, dir));
+        store.undo(undo).await.unwrap();
+        assert!(!store.session_dir(session).join(&to).exists());
+        assert_eq!(fs::read(&first.path).unwrap(), b"first");
+        assert_eq!(
+            directory::file_ino(&File::open(&first.path).unwrap()),
+            Some(first_id)
+        );
+        assert_eq!(fs::read(&second.path).unwrap(), b"second");
     }
 }

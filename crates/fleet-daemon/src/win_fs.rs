@@ -2112,7 +2112,7 @@ pub fn unlink_child_verified(
     delete_handle(&h)
 }
 
-fn enumerate_dir_children_ids(dir: &File) -> io::Result<Vec<(OsString, u32, i64)>> {
+pub(crate) fn enumerate_dir_children_ids(dir: &File) -> io::Result<Vec<(OsString, u32, i64)>> {
     let scan = reopen_dir_handle_no_follow(
         dir,
         FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
@@ -2194,7 +2194,7 @@ pub(crate) fn enumerate_dir_children(dir: &File) -> io::Result<Vec<(OsString, u3
     Ok(entries.into_iter().map(|(n, a, _)| (n, a)).collect())
 }
 
-fn nt_file_index(file: &File) -> io::Result<i64> {
+pub(crate) fn nt_file_index(file: &File) -> io::Result<i64> {
     #[link(name = "ntdll")]
     unsafe extern "system" {
         fn NtQueryInformationFile(

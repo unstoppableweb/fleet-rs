@@ -407,6 +407,13 @@ impl Directory {
     }
 
     pub(super) fn entries(&self) -> io::Result<Vec<(OsString, EntryId)>> {
+        self.entries_with(|_| {})
+    }
+
+    fn entries_with(
+        &self,
+        mut after_enum: impl FnMut(&OsStr),
+    ) -> io::Result<Vec<(OsString, EntryId)>> {
         let acc = w::FILE_READ_ATTRIBUTES | w::SYNCHRONIZE;
         let spec = (
             acc,
@@ -415,13 +422,18 @@ impl Directory {
             w::ChildKind::Any,
         );
         let mut out = Vec::new();
-        for (name, _) in crate::win_fs::enumerate_dir_children(&self.fd)? {
+        for (name, _, enum_id) in crate::win_fs::enumerate_dir_children_ids(&self.fd)? {
             if name.eq_ignore_ascii_case(STAGED_LOCK) {
                 continue;
             }
+            after_enum(&name);
             // Skip children that vanished or entered STATUS_DELETE_PENDING (OS error 5).
             match w::open_child_no_follow_raw(&self.fd, &name, spec) {
-                Ok(file) => out.push((name, w::file_identity(&file)?.stable_id()?)),
+                Ok(file) => {
+                    if enum_id != 0 && crate::win_fs::nt_file_index(&file)? == enum_id {
+                        out.push((name, w::file_identity(&file)?.stable_id()?));
+                    }
+                }
                 Err(err)
                     if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(5) => {}
                 Err(err) => return Err(err),
@@ -1153,5 +1165,27 @@ mod win_tests {
             live_sess.entry("exposed.txt".as_ref()).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
+    }
+
+    #[test]
+    fn entries_skips_child_replaced_after_enumeration() {
+        let root = tempfile::tempdir().unwrap();
+        let sess = Directory::session(root.path(), fleet_core::SessionId::new()).unwrap();
+        drop(sess.create("keep.txt").unwrap());
+        drop(sess.create("swap.txt").unwrap());
+        drop(sess.child("swap_dir").unwrap());
+        let listed = sess
+            .entries_with(|name| {
+                if name == "swap.txt" {
+                    std::fs::remove_file(sess.path.join("swap.txt")).unwrap();
+                    drop(sess.create("swap.txt").unwrap());
+                } else if name == "swap_dir" {
+                    std::fs::remove_dir(sess.path.join("swap_dir")).unwrap();
+                    drop(sess.child("swap_dir").unwrap());
+                }
+            })
+            .unwrap();
+        let names: Vec<_> = listed.into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, vec![OsString::from("keep.txt")]);
     }
 }
