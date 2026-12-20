@@ -10639,6 +10639,10 @@ change. `GetSessionDetail.plugins` and `session_plugins` events carry it plus
 `pending` (a live harness still runs an older generation). Old-shape
 `SetSessionPlugins` and `SetProjectPlugins` writes leave managed MCP choices
 unchanged; an explicitly present `mcp_servers` list replaces them.
+A cwd-only session in a fleet-owned checkout uses the leased checkout project
+for plugin and disabled-skill defaults when it has no project of its own. This
+keeps skills consistent across entry points without granting project membership
+or inheriting managed MCP servers. Resume and handoff use the session snapshot.
 
 **Effective roots.** What a harness loads is derived per plugin, per selection
 (`fleet_plugins::build_effective`): read the stored root in the layout nearest
@@ -10675,6 +10679,8 @@ harness up to date (`sessions/plugins.rs`): `HarnessSession::apply_plugins`, or,
 when the harness answers `Unsupported`, park + resume with the new set in the
 `SessionSpec` (restart + resume). A session that is busy with background work
 or cannot resume keeps its old plugins and emits `plugins_deferred`. The
+lease keeps the old roots pinned until the harness accepts the switch. A
+failed or deferred switch restores the prior link targets before the turn. The
 managed MCP checks for Claude are described below.
 The one thing that does *not* wait for the boundary is the list of skills and
 commands the composer offers (§7): it follows the stored selection at once, so

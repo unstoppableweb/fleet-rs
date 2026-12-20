@@ -5087,7 +5087,7 @@ impl Actor {
         let prepared =
             super::plugins::prepare(&self.env, &self.live, &self.caps, self.admitted.as_ref())
                 .await;
-        let (generation, set, notices, route_guards, auth_changed) = match prepared {
+        let (generation, change, set, notices, route_guards, auth_changed) = match prepared {
             super::plugins::Prepared::Current { generation } => {
                 let fingerprint = self.live.plugins.fingerprint.lock().clone();
                 super::plugins::mark_applied(&self.live, generation, fingerprint);
@@ -5122,11 +5122,12 @@ impl Actor {
             }
             super::plugins::Prepared::Switch {
                 generation,
+                change,
                 set,
                 notices,
                 route_guards,
                 auth_changed,
-            } => (generation, set, notices, route_guards, auth_changed),
+            } => (generation, change, set, notices, route_guards, auth_changed),
         };
         for notice in notices {
             self.emitter.emit(EventKind::Notice { notice });
@@ -5145,6 +5146,15 @@ impl Actor {
             self.drive(async move { handle.apply_plugins(set).await }, CALL_TIMEOUT)
                 .await
         };
+        if let Some(change) = change {
+            let accepted = applied.is_ok();
+            let _ = tokio::task::spawn_blocking(move || {
+                if accepted {
+                    change.commit();
+                }
+            })
+            .await;
+        }
         match applied {
             Ok(()) => {
                 if let Some(admitted) = &mut self.admitted {

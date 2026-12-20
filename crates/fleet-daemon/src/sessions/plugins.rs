@@ -311,7 +311,8 @@ impl Env {
         let service = &self.deps.plugins;
         let claude = session.harness.kind == HarnessKind::Claude;
         let selection = service.session_selection(session.id).await;
-        let managed_env_names = (!claude || selection.is_ok()).then(Vec::new);
+        let loaded = selection.is_ok();
+        let managed_env_names = (!claude || loaded).then(Vec::new);
         let record = match selection {
             Ok(record) => record.unwrap_or_default(),
             Err(e) => {
@@ -321,6 +322,7 @@ impl Env {
         };
         let lease = PluginLease::new(service, session.id);
         let generation = record.generation;
+        let observed = if loaded { generation } else { NEVER };
         let mut out = OpenPlugins {
             roots: Vec::new(),
             mcp_servers: Vec::new(),
@@ -330,8 +332,8 @@ impl Env {
             fingerprint: None,
             state: PluginState {
                 desired: AtomicU64::new(generation),
-                applied: AtomicU64::new(generation),
-                evaluated: AtomicU64::new(generation),
+                applied: AtomicU64::new(observed),
+                evaluated: AtomicU64::new(observed),
                 managed_at_open: Vec::new(),
                 list_epoch: Mutex::new(0),
                 managed_pending: AtomicBool::new(false),
@@ -359,10 +361,12 @@ impl Env {
             let target = Target::for_harness(&session.harness);
             match service.materialize(&lease, target, &record.selection).await {
                 Ok(Materialized {
+                    change,
                     mut set,
                     warnings,
                     command_selection,
                 }) => {
+                    change.commit();
                     out.notices.extend(warning_notices(&warnings));
                     plugin_fingerprint = materialized_fingerprint(&mut set);
                     out.state.command_selection = command_selection;
@@ -602,6 +606,7 @@ pub(super) enum Prepared {
     /// Switch the harness to this set.
     Switch {
         generation: u64,
+        change: Option<crate::plugins::LeaseChange>,
         set: PluginSet,
         notices: Vec<Notice>,
         route_guards: Vec<crate::mcp_servers::McpSessionRoute>,
@@ -617,6 +622,12 @@ pub(super) enum Prepared {
         mark_applied: bool,
         notices: Vec<Notice>,
     },
+}
+
+async fn discard_change(change: Option<crate::plugins::LeaseChange>) {
+    if let Some(change) = change {
+        let _ = tokio::task::spawn_blocking(move || drop(change)).await;
+    }
 }
 
 /// Materializes the stored selection of the live session `session` for its
@@ -659,14 +670,19 @@ pub(super) async fn prepare(
     let mut mcp = Vec::new();
     let mut plugin_fingerprint = None;
     let mut plugin_failed = false;
+    let mut change = None;
     if caps.plugins {
         match service
             .materialize(&live.plugins.lease, target, &record.selection)
             .await
         {
             Ok(Materialized {
-                mut set, warnings, ..
+                change: staged,
+                mut set,
+                warnings,
+                ..
             }) => {
+                change = Some(staged);
                 notices.extend(warning_notices(&warnings));
                 plugin_fingerprint = materialized_fingerprint(&mut set);
                 roots = set.roots;
@@ -715,6 +731,7 @@ pub(super) async fn prepare(
                 "mcp_servers_failed",
                 format!("managed MCP servers could not be prepared: {}", e.message),
             ));
+            discard_change(change).await;
             return if harness == HarnessKind::Claude {
                 Prepared::ManagedRestart {
                     known: false,
@@ -735,6 +752,7 @@ pub(super) async fn prepare(
         .is_some_and(|stdio| stdio.cancel.is_cancelled());
     notices.extend(managed.notices);
     if harness == HarnessKind::Claude && managed_revoked {
+        discard_change(change).await;
         return Prepared::ManagedRestart {
             known: true,
             notices,
@@ -779,6 +797,7 @@ pub(super) async fn prepare(
         None => set.roots.is_empty() && set.mcp_servers.is_empty() && managed_names.is_empty(),
     };
     if same && !auth_changed {
+        discard_change(change).await;
         return if notices.is_empty() {
             Prepared::Current { generation }
         } else {
@@ -791,6 +810,7 @@ pub(super) async fn prepare(
     }
     Prepared::Switch {
         generation,
+        change,
         set,
         notices,
         route_guards: managed.route_guards,

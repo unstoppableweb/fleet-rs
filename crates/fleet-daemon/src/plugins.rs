@@ -1430,7 +1430,7 @@ impl PluginService {
 
     fn materialize_blocking(
         &self,
-        lease: &PluginLease,
+        lease: &Arc<PluginLease>,
         target: Target,
         selection: &PluginSelection,
         catalog: &HashMap<CompactString, PluginEntry>,
@@ -1485,12 +1485,17 @@ impl PluginService {
             built.push((name, effective, self.store.root_path(&source)));
         }
 
+        let mut change = LeaseChange {
+            lease: Arc::clone(lease),
+            pins: Vec::new(),
+            links: BTreeMap::new(),
+        };
         let mut state = lease.state.lock();
         // Stubs for links this lease handed out that are now switched off, so
         // a harness that already loaded the path sees an empty plugin.
         let mut stubs: Vec<(String, PluginRef)> = Vec::new();
         if target.links {
-            for linked in &state.linked {
+            for linked in state.linked.keys() {
                 if !built.iter().any(|(n, _, _)| n.as_str() == linked) {
                     let stub = stub_root(&self.store, target.layout, linked).map_err(|e| {
                         ServiceError::internal(format!("preparing a stub for `{linked}`: {e}"))
@@ -1504,17 +1509,12 @@ impl PluginService {
         pins.sort_by_key(PluginRef::id);
         pins.dedup_by_key(|p| p.id());
         // Pin the new roots before releasing the old ones.
-        for plugin in &pins {
+        for plugin in pins {
             self.store
-                .pin(plugin, &lease.owner)
+                .pin(&plugin, &lease.owner)
                 .map_err(|e| ServiceError::internal(format!("pinning a plugin root: {e}")))?;
+            change.pins.push(plugin);
         }
-        for old in std::mem::take(&mut state.pinned) {
-            if !pins.iter().any(|p| p.id() == old.id()) {
-                let _ = self.store.unpin(&old, &lease.owner);
-            }
-        }
-        state.pinned = pins;
 
         let mut roots = Vec::with_capacity(built.len());
         let mut mcp_servers = Vec::new();
@@ -1522,7 +1522,7 @@ impl PluginService {
             let direct = self.store.root_path(&effective.plugin);
             if target.links {
                 let link = point_link(&self.store, &mut state, lease, name, &direct)?;
-                state.linked.insert(name.to_string());
+                change.links.insert(name.to_string(), direct);
                 roots.push(link);
             } else {
                 roots.push(direct.clone());
@@ -1532,13 +1532,9 @@ impl PluginService {
             }
         }
         for (name, stub) in &stubs {
-            point_link(
-                &self.store,
-                &mut state,
-                lease,
-                name,
-                &self.store.root_path(stub),
-            )?;
+            let root = self.store.root_path(stub);
+            point_link(&self.store, &mut state, lease, name, &root)?;
+            change.links.insert(name.clone(), root);
         }
         drop(state);
 
@@ -1548,6 +1544,7 @@ impl PluginService {
             &mcp_servers,
         );
         Ok(Materialized {
+            change,
             set: PluginSet {
                 fingerprint,
                 roots,
@@ -1596,6 +1593,7 @@ impl PluginService {
 /// The result of [`PluginService::materialize`].
 #[derive(Debug)]
 pub(crate) struct Materialized {
+    pub(crate) change: LeaseChange,
     /// What to hand the harness.
     pub(crate) set: PluginSet,
     /// Problems worth showing to the user (never secrets).
@@ -1638,8 +1636,50 @@ pub(crate) struct PluginLease {
 struct LeaseState {
     pinned: Vec<PluginRef>,
     farm: Option<LinkFarm>,
-    /// Names of the plugins that have a link in the farm.
-    linked: BTreeSet<String>,
+    linked: BTreeMap<String, PathBuf>,
+}
+
+#[derive(Debug)]
+pub(crate) struct LeaseChange {
+    lease: Arc<PluginLease>,
+    pins: Vec<PluginRef>,
+    links: BTreeMap<String, PathBuf>,
+}
+
+impl LeaseChange {
+    pub(crate) fn commit(mut self) {
+        let mut state = self.lease.state.lock();
+        std::mem::swap(&mut state.pinned, &mut self.pins);
+        state.linked = std::mem::take(&mut self.links);
+    }
+}
+
+impl Drop for LeaseChange {
+    fn drop(&mut self) {
+        let state = self.lease.state.lock();
+        if let Some(farm) = &state.farm {
+            for (name, staged) in &self.links {
+                let Some(previous) = state.linked.get(name) else {
+                    if let Err(error) = std::fs::remove_file(farm.path_of(name))
+                        && error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        tracing::warn!(%error, "removing a staged plugin link failed");
+                    }
+                    continue;
+                };
+                if previous != staged
+                    && let Err(error) = farm.point(name, previous)
+                {
+                    tracing::warn!(%error, "restoring a plugin link failed");
+                }
+            }
+        }
+        for pin in &self.pins {
+            if !state.pinned.iter().any(|active| active.id() == pin.id()) {
+                let _ = self.lease.store.unpin(pin, &self.lease.owner);
+            }
+        }
+    }
 }
 
 impl PluginLease {

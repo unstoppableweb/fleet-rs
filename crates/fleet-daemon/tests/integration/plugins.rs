@@ -143,6 +143,7 @@ enum Switch {
     InPlace,
     /// `apply_plugins` is unsupported: the daemon must restart + resume.
     Restart,
+    Deferred,
 }
 
 struct RecDriver {
@@ -226,7 +227,7 @@ impl HarnessSession for RecSession {
     }
 
     async fn apply_plugins(&self, set: PluginSet) -> Result<(), HarnessError> {
-        if self.switch == Switch::Restart {
+        if self.switch != Switch::InPlace {
             return Err(HarnessError::Unsupported("apply_plugins"));
         }
         self.log
@@ -236,6 +237,10 @@ impl HarnessSession for RecSession {
             .push(ApplyRec { set: set.clone() });
         *self.roots.lock() = set.roots;
         Ok(())
+    }
+
+    fn parkable(&self) -> bool {
+        self.switch != Switch::Deferred
     }
 
     async fn close(&self, mode: CloseMode) -> Result<fleet_core::model::NativeRef, HarnessError> {
@@ -1472,6 +1477,21 @@ async fn sessions_start_from_the_project_default_unless_overridden() {
         sel(&[CODEWORD], &[])
     );
 
+    let nested = worktree.worktree.path.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let mut by_cwd = create(None, vec![]);
+    by_cwd.worktree = None;
+    by_cwd.cwd = Some(nested);
+    let sessions = &kernel.sessions;
+    let root = sessions.create(&ctx, by_cwd.clone()).await.unwrap();
+    let child = sessions.create_child(&ctx, root.id, by_cwd).await.unwrap();
+    for session in [root, child] {
+        assert!(session.project_id.is_none() && session.worktree_id.is_none());
+        assert_eq!(session.checkout, Some(worktree.worktree.id));
+        let info = sessions.plugins(session.id).await.unwrap();
+        assert_eq!(info.selection, record.selection);
+    }
+
     // Existing sessions are not touched by a later default change.
     kernel
         .deps
@@ -2065,6 +2085,35 @@ async fn default_gc_keeps_recent_and_pinned_roots() {
     assert!(store.contains(&recent), "the 2-hour-old root must stay");
     assert!(!store.contains(&expired), "GC must collect the old root");
     assert!(store.contains(&pinned), "the pinned root must stay");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deferred_switch_keeps_the_running_harness_links_and_pins() {
+    let rig = rig_with(Options {
+        switch: Switch::Deferred,
+        ..Options::default()
+    })
+    .await;
+    rig.add("claude").await;
+    let session = rig.create(Some(vec![CODEWORD]), &[]).await;
+    let opened = &rig.log.opens()[0];
+    let original = opened.roots[0].canonicalize().unwrap();
+    rig.patch(
+        session.id,
+        PluginPatch {
+            enable: vec!["fleet-tools".into()],
+            disable_skills: vec![SkillRef::new(CODEWORD, "codeword-beta")],
+            ..PluginPatch::default()
+        },
+    )
+    .await;
+    rig.turn(session.id).await;
+    assert!(rig.info(session.id).await.pending);
+    assert_eq!(rig.log.turns()[0].view, opened.view);
+    assert!(!opened.roots[0].with_file_name("fleet-tools").is_symlink());
+    let plugins = &rig.kernel.deps.plugins;
+    plugins.gc_older_than(Duration::ZERO).await.unwrap();
+    assert_eq!(opened.roots[0].canonicalize().unwrap(), original);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

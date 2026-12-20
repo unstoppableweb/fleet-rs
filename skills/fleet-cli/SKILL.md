@@ -1047,6 +1047,8 @@ fleet session new --harness claude --worktree app/fix-x \
   every event is a JSON line and the last line has `"type":"result"`.
 - Plugins: `--plugin a,b` (replaces the project default), `--no-plugins`,
   `--disable-skill PLUGIN:SKILL`. Routing: `--endpoint PROFILE`, `--no-endpoint`.
+  A projectless `--cwd` inside a fleet-owned checkout inherits its project plugin
+  and disabled-skill defaults, not project membership or managed MCP defaults.
 
 ### Turns, waiting and approvals
 
