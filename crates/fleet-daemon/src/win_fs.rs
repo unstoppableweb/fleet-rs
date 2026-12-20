@@ -15,7 +15,7 @@ use std::ptr::{self, null_mut};
 use fleet_core::win_fs::{
     ChainedError, ChildDisposition, ChildKind, DELETE, DIR_READ_ACCESS, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    FileIdentity, READ_CONTROL, SHARE_ALL, SHARE_NO_DELETE, SYNCHRONIZE, StableFileId,
+    FileIdentity, READ_CONTROL, SHARE_ALL, SHARE_NO_DELETE, SHARE_READ, SYNCHRONIZE, StableFileId,
     delete_handle, delete_handle_on_error, dir_is_empty, file_identity,
     open_child_metadata_allow_reparse, open_child_no_follow, open_child_no_follow_raw,
     open_child_no_follow_sd, open_child_no_follow_sd_async, open_dir_walk_pinned_no_follow,
@@ -2563,7 +2563,9 @@ pub(crate) fn entry_absent_in(
     leaf: &str,
     ok: impl Fn(&str) -> bool,
 ) -> io::Result<bool> {
-    if has_delete_marker_in(dir, pfx.1, leaf)?
+    if delete_marker_leaves_in(dir, pfx.1, &ok)?
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(leaf))
         || collect_move_asides_in(dir, pfx.0, &ok)?.contains_key(&leaf.to_ascii_lowercase())
     {
         return Ok(false);
@@ -2648,7 +2650,7 @@ pub(crate) fn reconcile_asides_before_put_in(
     };
     let r_acc = FILE_GENERIC_READ | READ_CONTROL;
     let (oe, cf) = (ChildDisposition::OpenExisting, ChildKind::File);
-    let live = match open_child_no_follow(dir, OsStr::new(leaf), r_acc, SHARE_ALL, oe, cf) {
+    let live = match open_child_no_follow(dir, OsStr::new(leaf), r_acc, SHARE_READ, oe, cf) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => {
             return Err(denied("unrecovered move-aside without live entry"));
@@ -2659,6 +2661,7 @@ pub(crate) fn reconcile_asides_before_put_in(
     for name in names {
         del_private_in(dir, &name)?;
     }
+    drop(live);
     Ok(())
 }
 
@@ -2707,6 +2710,32 @@ pub(crate) fn delete_marker_leaves_in(
     Ok(leaves)
 }
 
+/// Prevalidates and pins all delete markers inside `dir`, finishes every marked deletion, and
+/// returns the remaining move-aside groups.
+pub(crate) fn settle_delete_markers_in(
+    dir: &File,
+    pfx: (&str, &str),
+    ok: &impl Fn(&str) -> bool,
+) -> io::Result<AsideGroups> {
+    let acc = DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+    let (oe, cf) = (ChildDisposition::OpenExisting, ChildKind::File);
+    let mut asides = collect_move_asides_in(dir, pfx.0, ok)?;
+    let mut markers = Vec::new();
+    for (name, attrs) in enumerate_dir_children(dir)? {
+        let Some(key) = marker_leaf(&name, attrs, pfx.1, ok)? else {
+            continue;
+        };
+        let m = open_child_no_follow(dir, &name, acc, SHARE_NO_DELETE, oe, cf)?;
+        verify_delete_marker_handle(&m)?;
+        markers.push((key, m));
+    }
+    for (key, m) in markers {
+        let names = asides.remove(&key).map_or_else(Vec::new, |(_, n)| n);
+        finish_delete_with_asides_in(dir, &key, &m, &names)?;
+    }
+    Ok(asides)
+}
+
 /// Recovers `<prefix>[s-|j-|o-]<leaf>-<32-hex>` backups and finishes `<del_prefix><leaf>` deletes.
 pub(crate) fn recover_move_aside_in(
     dir: &File,
@@ -2718,22 +2747,9 @@ pub(crate) fn recover_move_aside_in(
     let m_acc = FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
     let r_acc = FILE_GENERIC_READ | READ_CONTROL;
     let (oe, cf) = (ChildDisposition::OpenExisting, ChildKind::File);
-    let mut asides = collect_move_asides_in(dir, prefix, &valid_leaf)?;
-    let mut markers = Vec::new();
-    for (name, attrs) in enumerate_dir_children(dir)? {
-        let Some(key) = marker_leaf(&name, attrs, del_prefix, &valid_leaf)? else {
-            continue;
-        };
-        let m = open_child_no_follow(dir, &name, DELETE | m_acc, SHARE_NO_DELETE, oe, cf)?;
-        verify_delete_marker_handle(&m)?;
-        markers.push((key, m));
-    }
-    for (key, m) in markers {
-        let names = asides.remove(&key).map_or_else(Vec::new, |(_, n)| n);
-        finish_delete_with_asides_in(dir, &key, &m, &names)?;
-    }
+    let asides = settle_delete_markers_in(dir, (prefix, del_prefix), &valid_leaf)?;
     for (leaf, (class, names)) in asides {
-        match open_child_no_follow(dir, OsStr::new(&leaf), r_acc, SHARE_ALL, oe, cf) {
+        match open_child_no_follow(dir, OsStr::new(&leaf), r_acc, SHARE_READ, oe, cf) {
             Ok(live) => {
                 valid_live(&leaf, class, &live)?;
                 for name in names {
@@ -2741,6 +2757,7 @@ pub(crate) fn recover_move_aside_in(
                         open_child_no_follow(dir, &name, DELETE | m_acc, SHARE_NO_DELETE, oe, cf)?;
                     verify_private_handle(&a, false, true).and_then(|()| delete_handle(&a))?;
                 }
+                drop(live);
                 continue;
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -2754,9 +2771,10 @@ pub(crate) fn recover_move_aside_in(
         match rename_handle_to(&aside, dir, OsStr::new(&leaf), false) {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                let live = open_child_no_follow(dir, OsStr::new(&leaf), r_acc, SHARE_ALL, oe, cf)?;
+                let live = open_child_no_follow(dir, OsStr::new(&leaf), r_acc, SHARE_READ, oe, cf)?;
                 valid_live(&leaf, class, &live)?;
                 delete_handle(&aside)?;
+                drop(live);
             }
             Err(e) => return Err(e),
         }
