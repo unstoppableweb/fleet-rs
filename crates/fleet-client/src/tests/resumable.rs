@@ -82,7 +82,6 @@ fn write_discovery_atomic(path: &std::path::Path, pid: u32, socket: std::path::P
 }
 
 struct FakeDaemon {
-    _dir: TempDir,
     #[cfg(unix)]
     listener: UnixListener,
     #[cfg(windows)]
@@ -92,6 +91,7 @@ struct FakeDaemon {
     #[cfg(windows)]
     lock: std::sync::Mutex<Option<std::fs::File>>,
     paths: Paths,
+    _dir: TempDir,
 }
 
 #[cfg(windows)]
@@ -1962,6 +1962,9 @@ async fn windows_startup_lock_waiting_unsupported_format_diagnostic_and_pipe_rot
     .expect("handoff after pipe rotation must connect on rotated pipe");
     drop(c2);
     let _ = srv2.await.unwrap();
+    let dm2_root = dm2.paths.home.clone();
+    drop(dm2);
+    assert!(!dm2_root.exists());
 
     // Case 3: Whole-file lock returns ServerIdentity with explicit recovery instructions.
     let is_unsup = |e: &ClientError| matches!(e, ClientError::ServerIdentity(m) if m.contains("unsupported lock format") && m.contains("stop"));

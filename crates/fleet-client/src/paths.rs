@@ -204,7 +204,15 @@ impl Paths {
     #[cfg(windows)]
     pub fn starting_pid(&self) -> Option<u32> {
         let pid = Self::read_starting_marker(&self.run_dir.join("starting.json"))?;
-        (crate::process::is_alive(pid) && self.daemon_is_locked().ok()?).then_some(pid)
+        if !crate::process::is_alive(pid) {
+            return None;
+        }
+        let lock = self.run_dir.join("fleetd.lock");
+        match read_live_lock_holder_checked(&lock, &|| true).ok()? {
+            LiveLockHolder::Bound(holder) => (holder.pid == pid).then_some(pid),
+            LiveLockHolder::Starting | LiveLockHolder::UnsupportedFormat => Some(pid),
+            LiveLockHolder::Unlocked | LiveLockHolder::Unbound => None,
+        }
     }
 
     #[cfg(windows)]

@@ -103,7 +103,7 @@ impl Ctx {
     }
 
     #[cfg(windows)]
-    async fn running_client_with(
+    pub(crate) async fn running_client_with(
         &self,
         options: &ConnectOptions,
         budget: std::time::Duration,

@@ -179,16 +179,36 @@ async fn stop(ctx: &Ctx, timeout: Duration) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+async fn status_connect(
+    ctx: &Ctx,
+    running: Result<Option<Client>>,
+) -> Result<(Option<Client>, Option<u32>)> {
+    match running {
+        Ok(Some(c)) => Ok((Some(c), None)),
+        Ok(None) => Ok((None, ctx.starting_pid_async().await)),
+        #[cfg(windows)]
+        Err(e)
+            if e.downcast_ref::<fleet_client::ClientError>()
+                .is_some_and(fleet_client::ClientError::is_outdated_discovery) =>
+        {
+            ctx.starting_pid_async()
+                .await
+                .map_or(Err(e), |pid| Ok((None, Some(pid))))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// `fleet status` starts the daemon if needed; `fleet daemon status` only
 /// reports.
 pub(crate) async fn status(ctx: &Ctx, spawn: bool) -> Result<ExitCode> {
-    let client = if spawn {
-        Some(ctx.client().await?)
+    let (client, starting) = if spawn {
+        (Some(ctx.client().await?), None)
     } else {
-        ctx.running_client().await?
+        status_connect(ctx, ctx.running_client().await).await?
     };
     let Some(client) = client else {
-        if let Some(pid) = ctx.starting_pid_async().await {
+        if let Some(pid) = starting {
             if ctx.json {
                 json(&serde_json::json!({ "running": false, "state": "starting", "pid": pid }))?;
             } else {
@@ -708,5 +728,49 @@ mod tests {
             ..ready
         };
         assert!(github_summary(&paused).ends_with(" · polling paused"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_status_reports_live_starting_pid_with_mismatched_discovery() {
+        use fleet_client::{ClientError, ConnectOptions, Paths, SpawnOptions};
+        use std::io::Write as _;
+        let home = fleet_test_tempdir::tempdir().unwrap();
+        let dp = fleet_daemon::config::Paths::new(home.path());
+        let lock = fleet_daemon::server::InstanceLock::acquire(&dp)
+            .await
+            .unwrap();
+        let ctx = Ctx {
+            paths: Paths::new(home.path()),
+            json: false,
+            spawn: SpawnOptions::default(),
+        };
+        let wr = |p: &std::path::Path, b: &[u8]| {
+            let _ = std::fs::remove_file(p);
+            let mut f = fleet_core::win_ipc_acl::create_private_file_new(p).unwrap();
+            f.write_all(b).unwrap();
+        };
+        let (cur, old) = (std::process::id(), u32::from(std::process::id() == 1) + 1);
+        let disc = serde_json::json!({"pid": old, "started_at": 0, "version": "0.1.0",
+            "protocol": fleet_protocol::ProtocolRange::CURRENT, "socket": r"\\.\pipe\fleetd-000000000000cafe"});
+        wr(&ctx.paths.discovery, disc.to_string().as_bytes());
+        let (opts, dt) = (ConnectOptions::default(), Duration::from_millis(30));
+        let e = ctx.running_client_with(&opts, dt).await.unwrap_err();
+        assert!(
+            e.downcast_ref::<ClientError>()
+                .unwrap()
+                .is_outdated_discovery()
+        );
+        let r = ctx.running_client_with(&opts, dt).await;
+        assert!(matches!(status_connect(&ctx, r).await.unwrap(), (None, Some(p)) if p == cur));
+        let m = ctx.paths.run_dir.join("starting.json");
+        let bad = format!(r#"{{"pid":{old},"state":"starting"}}"#);
+        wr(&m, bad.as_bytes());
+        let r = ctx.running_client_with(&opts, dt).await;
+        assert!(status_connect(&ctx, r).await.is_err());
+        std::fs::remove_file(&m).unwrap();
+        let r = ctx.running_client_with(&opts, dt).await;
+        assert!(status_connect(&ctx, r).await.is_err());
+        drop(lock);
     }
 }
