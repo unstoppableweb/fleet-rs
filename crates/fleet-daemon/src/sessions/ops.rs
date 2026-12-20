@@ -1181,6 +1181,44 @@ impl Env {
         Ok(opened.live)
     }
 
+    pub(super) fn reopen_held(
+        self: &Arc<Self>,
+        id: SessionId,
+        claim: Claim,
+    ) -> futures::future::BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let Some(rollover) = claim.rollover.clone() else {
+                return;
+            };
+            let result = async move {
+                self.check_open()?;
+                let session = self.load(id).await?;
+                if session.state != SessionState::Parked || session.hidden {
+                    return Err(ServiceError::conflict("the session is no longer parked"));
+                }
+                let wait = Wait::Until(Instant::now() + RESUME_TO_ANSWER);
+                let caller = CancellationToken::new();
+                let request = OpenRequest::new(&wait, &caller, OpenOrigin::Person);
+                self.open_cold(claim, session, None, request, None).await
+            }
+            .await;
+            if result.is_err() {
+                for turn in rollover.unsent() {
+                    let notice = Notice {
+                        severity: fleet_core::event::Severity::Warning,
+                        code: "held_turn_not_sent".into(),
+                        message: format!(
+                            "Fleet could not reopen the agent. Held turn {turn} was not sent."
+                        ),
+                        limit: None,
+                        compaction: None,
+                    };
+                    let _ = self.post_notice(id, notice).await;
+                }
+            }
+        })
+    }
+
     /// The open again of a session whose first turn needs a restart of the
     /// harness (`Opened::reopen`): nothing was sent, so the
     /// session is parked and opened again with the same turn, once.

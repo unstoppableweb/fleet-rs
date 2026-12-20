@@ -838,6 +838,21 @@ impl Index {
         self.claims.lock().get(&id).map(|(count, _)| *count)
     }
 
+    pub(super) fn claim_rollover(&self, live: &Arc<Live>) -> Option<Generation> {
+        let mut map = self.map.write();
+        let slot = map.get_mut(&live.id)?;
+        if !matches!(slot, Slot::Live(current) if Arc::ptr_eq(current, live)) {
+            return None;
+        }
+        let generation = Generation(Arc::new(Notify::new()));
+        *slot = Slot::Opening(generation.clone());
+        self.claims.lock().entry(live.id).or_default().0 += 1;
+        drop(map);
+        live.generation.0.notify_waiters();
+        self.slot_changed.notify_waiters();
+        Some(generation)
+    }
+
     pub(super) fn was_last_live(&self, id: SessionId, generation: &Generation) -> bool {
         let claims = self.claims.lock();
         matches!(claims.get(&id), Some((_, Some(live))) if live == generation)

@@ -137,6 +137,7 @@ const MAX_PERMISSION_REQUESTS_PER_TURN: usize = 32;
 /// their approval events together. A request over either is refused to the
 /// agent with an error; an open one is never dropped for it.
 const MAX_OPEN_PERMISSIONS: usize = 32;
+const MAX_OVERFLOW_TOOLS_PER_TURN: usize = 4096;
 const MAX_OPEN_PERMISSION_BYTES: usize = 1024 * 1024;
 const MAX_PROMPTS_PER_TURN: u64 = 8;
 
@@ -258,6 +259,7 @@ pub(crate) enum Setting {
 
 struct PendingApproval {
     responder: PermissionResponder,
+    overflow: bool,
     options: Vec<(CompactString, DecisionEffect)>,
     tool: ApprovalTool,
     prompt: Option<PromptKey>,
@@ -361,6 +363,33 @@ impl PendingApprovals {
         Some(approval)
     }
 
+    fn retire_tool(
+        &mut self,
+        key: &str,
+        overflow_only: bool,
+        norm: &mut Normalizer,
+        out: &mut Output,
+    ) {
+        let retired: Vec<_> = self
+            .requests
+            .iter()
+            .filter_map(|(request, approval)| {
+                (approval.tool.key == key && (!overflow_only || approval.overflow))
+                    .then_some(*request)
+            })
+            .collect();
+        for request in retired {
+            if let Some(approval) = self.remove(&request) {
+                cancel_permission(approval.responder);
+                out.push(EventKind::ApprovalResolved {
+                    request,
+                    decision: Decision::Cancelled,
+                });
+                norm.permission_cancelled(&approval.tool, out);
+            }
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.requests.is_empty() && self.forms.is_empty()
     }
@@ -381,6 +410,7 @@ pub(crate) fn store_permission_for_test(responder: PermissionResponder) -> impl 
         request,
         PendingApproval {
             responder,
+            overflow: false,
             options: Vec::new(),
             tool: tool.approval,
             prompt: None,
@@ -861,6 +891,7 @@ struct TurnState {
     /// the decision and the answer are one step under this lock. It only
     /// goes off (`withdraw`): a raise applies at the next restart or reopen.
     automatic: bool,
+    route_rollover: bool,
     agy_permissions: bool,
     /// Mode edits fleet registered (`begin_mode_edit`) and not settled, by
     /// id, with the generation each was sent at (`None`: not sent yet).
@@ -964,7 +995,7 @@ impl TurnState {
                 .is_some_and(|turn| turn.permission_requests >= MAX_PERMISSION_REQUESTS_PER_TURN)
         {
             Err("the tool permission limit for this turn was reached")
-        } else if !self.automatic {
+        } else if !self.automatic || self.route_rollover {
             Err("full access does not apply to this connection")
         } else if !self.mode_edits.is_empty() {
             Err("a permission mode change for this session is not applied yet")
@@ -976,7 +1007,7 @@ impl TurnState {
     }
 
     fn agy_full_access(&self) -> bool {
-        self.agy_permissions && self.automatic && self.mode_edits.is_empty()
+        self.agy_permissions && self.automatic && !self.route_rollover && self.mode_edits.is_empty()
     }
 
     fn busy(&self) -> bool {
@@ -1391,7 +1422,8 @@ impl Shared {
         mut decision: Decision,
         epoch: Option<&AuthorityEpoch>,
         watch: Option<&Arc<RefusalWatch>>,
-        resolved: impl FnOnce(ApprovalResolution),
+        norm: &Normalizer,
+        resolution: &mut Option<ApprovalResolution>,
     ) -> Result<Decision, HarnessError> {
         let turns = self.turns.lock();
         // A question form goes through this same point, and is never
@@ -1404,7 +1436,7 @@ impl Shared {
             }
             let (result, consumed) = self.answer_form_locked(&turns, request, decision);
             if consumed {
-                resolved(ApprovalResolution {
+                *resolution = Some(ApprovalResolution {
                     request,
                     decision: result.as_ref().cloned().unwrap_or(Decision::Cancelled),
                     tool: None,
@@ -1461,7 +1493,14 @@ impl Shared {
         #[cfg(test)]
         let mut replies = Vec::new();
         let commit = |eligible: bool| {
-            if !eligible || pending.responder.is_cancelled() {
+            if !eligible
+                || pending.responder.is_cancelled()
+                || pending.overflow
+                    && norm
+                        .turn()
+                        .and_then(|turn| norm.tool_item(&pending.tool.key, turn))
+                        != Some(pending.tool.item)
+            {
                 decision = Decision::Cancelled;
             }
             let (outcome, mut allowed) = match &mut decision {
@@ -1572,7 +1611,7 @@ impl Shared {
             if let Some(responder) = responder {
                 cancel_permission(responder);
             }
-            resolved(ApprovalResolution::permission(
+            *resolution = Some(ApprovalResolution::permission(
                 request,
                 decision.clone(),
                 pending.tool,
@@ -6279,6 +6318,11 @@ impl HarnessSession for AcpSession {
         self.shared.turns.lock().withdrawn_at_open
     }
 
+    fn route_rollover_pending(&self) -> bool {
+        let turns = self.shared.turns.lock();
+        turns.automatic && turns.route_rollover
+    }
+
     fn end_mode_edit(&self, edit: ModeEditId) {
         let mut turns = self.shared.turns.lock();
         if turns.mode_edits.get(&edit.0) == Some(&None) {
@@ -7234,7 +7278,33 @@ impl Actor {
                 }
                 _ => {}
             }
+            let terminal = match &update {
+                SessionUpdate::ToolCall(call)
+                    if crate::translate::map_status(call.status).is_terminal() =>
+                {
+                    Some(&call.tool_call_id)
+                }
+                SessionUpdate::ToolCallUpdate(call)
+                    if call.fields.status.is_some_and(|status| {
+                        crate::translate::map_status(status).is_terminal()
+                    }) =>
+                {
+                    Some(&call.tool_call_id)
+                }
+                _ => None,
+            };
+            let terminal = terminal
+                .filter(|_| self.shared.agent.id == ANTIGRAVITY_ID)
+                .cloned();
             self.norm.update(update, &mut self.out);
+            if let Some(tool) = terminal {
+                self.shared.pending.lock().retire_tool(
+                    tool.0.as_ref(),
+                    true,
+                    &mut self.norm,
+                    &mut self.out,
+                );
+            }
         } else {
             tracing::debug!("undecodable session update");
             unknown(&mut self.out, "undecodable session update");
@@ -7409,16 +7479,18 @@ impl Actor {
                 withdrawal,
             } => {
                 if let Some(reply) = answer.claim() {
-                    let shared = Arc::clone(&self.shared);
-                    let result = shared.answer_approval(
+                    let mut resolution = None;
+                    let result = self.shared.answer_approval(
                         request,
                         decision,
                         epoch.as_ref(),
                         None,
-                        |resolution| {
-                            self.record_resolution(resolution);
-                        },
+                        &self.norm,
+                        &mut resolution,
                     );
+                    if let Some(resolution) = resolution {
+                        self.record_resolution(resolution);
+                    }
                     let _ = reply.send(match result {
                         Err(HarnessError::UnknownRequest(_) | HarnessError::Closed)
                             if withdrawal.withdrawn() =>
@@ -7921,29 +7993,16 @@ impl Actor {
         } else {
             before_cap && turn.permission_tools.insert(CompactString::from(key))
         };
-        if (!agy_full_access || first)
-            && let Some(status) = status
-                .map(crate::translate::map_status)
-                .filter(|status| status.is_terminal())
+        if let Some(status) = status
+            .map(crate::translate::map_status)
+            .filter(|status| status.is_terminal())
+            && (!agy_full_access || first || self.refused.permission_history_overflowed_for(key))
         {
             self.norm.permission_terminal(key, status, &mut self.out);
-            let mut pending = self.shared.pending.lock();
-            let retired: Vec<_> = pending
-                .requests
-                .iter()
-                .filter_map(|(request, approval)| (approval.tool.key == key).then_some(*request))
-                .collect();
-            for request in retired {
-                if let Some(approval) = pending.remove(&request) {
-                    cancel_permission(approval.responder);
-                    self.out.push(EventKind::ApprovalResolved {
-                        request,
-                        decision: Decision::Cancelled,
-                    });
-                    self.norm
-                        .permission_cancelled(&approval.tool, &mut self.out);
-                }
-            }
+            self.shared
+                .pending
+                .lock()
+                .retire_tool(key, false, &mut self.norm, &mut self.out);
         }
         first
     }
@@ -8015,7 +8074,7 @@ impl Actor {
             })
             .collect();
         let prepared = 'prepare: {
-            let turns = self.shared.turns.lock();
+            let mut turns = self.shared.turns.lock();
             let active = turns.active.as_ref();
             let agy_full_access = turns.agy_full_access();
             if self.shared.conn.is_dead()
@@ -8081,11 +8140,12 @@ impl Actor {
                 None
             };
             let target = target.filter(|_| !routed);
-            let history_overflow = agy_full_access
+            let key = tool_call.tool_call_id.0.as_ref();
+            let history_overflow = antigravity
                 && !first
-                && self
-                    .refused
-                    .permission_history_overflowed_for(tool_call.tool_call_id.0.as_ref());
+                && (turns.automatic
+                    || active.is_some_and(|turn| turn.permission_tools.contains(key)))
+                && self.refused.permission_history_overflowed_for(key);
             let show_overflow = history_overflow
                 && announced
                 && once.is_some()
@@ -8108,7 +8168,8 @@ impl Actor {
             } else {
                 Ok(())
             };
-            let automatic = if (routed && !antigravity) || !turns.automatic {
+            let automatic = if (routed && !antigravity) || !turns.automatic || turns.route_rollover
+            {
                 None
             } else {
                 Some(
@@ -8117,10 +8178,26 @@ impl Actor {
                         .and_then(|()| once.ok_or("the agent did not offer a one-time allow")),
                 )
             };
-            if agy_full_access
-                && !show_overflow
-                && let Some(Err(why)) = automatic
-            {
+            let generation = self.shared.permission_prompt(prompt, active);
+            let cancel = match turns.active.as_mut() {
+                Some(turn) if history_overflow => {
+                    if turn.permission_tools.contains(key) {
+                        Some("this tool already requested permission in this turn")
+                    } else if !show_overflow {
+                        Some("the tool permission history is full and the request cannot be shown")
+                    } else if turn.permission_tools.len() >= MAX_OVERFLOW_TOOLS_PER_TURN {
+                        Some("the overflow approval limit for this turn was reached")
+                    } else {
+                        turn.permission_tools.insert(CompactString::from(key));
+                        None
+                    }
+                }
+                _ if agy_full_access => automatic
+                    .as_ref()
+                    .and_then(|result| result.as_ref().err().copied()),
+                _ => None,
+            };
+            if let Some(why) = cancel {
                 cancel_permission(responder);
                 self.out.push(notice_event(
                     Severity::Error,
@@ -8146,9 +8223,10 @@ impl Actor {
             };
             let approval = PendingApproval {
                 responder,
+                overflow: history_overflow,
                 options: option_effects,
                 tool: tool.approval,
-                prompt: self.shared.permission_prompt(prompt, active),
+                prompt: generation,
                 wire_bytes: serde_json::to_vec(&request).map_or(usize::MAX, |wire| wire.len()),
             };
             let mut pending = self.shared.pending.lock();
@@ -8172,11 +8250,7 @@ impl Actor {
                 break 'prepare None;
             }
             pending.insert(id, approval);
-            Some((
-                request,
-                automatic,
-                self.shared.permission_prompt(prompt, active),
-            ))
+            Some((request, automatic, generation))
         };
         drop(charge);
         if let Some((request, automatic, generation)) = prepared {
@@ -8199,17 +8273,21 @@ impl Actor {
                         effect: DecisionEffect::AllowOnce,
                         message: None,
                     };
-                    let shared = Arc::clone(&self.shared);
-                    let result =
-                        shared.answer_approval(id, decision, None, Some(&watch), |resolution| {
-                            if let Some(tool) = resolution.tool {
-                                self.norm.permission_resolved(
-                                    &tool,
-                                    resolution.allowed,
-                                    &mut self.out,
-                                );
-                            }
-                        });
+                    let mut resolution = None;
+                    let result = self.shared.answer_approval(
+                        id,
+                        decision,
+                        None,
+                        Some(&watch),
+                        &self.norm,
+                        &mut resolution,
+                    );
+                    if let Some(resolution) = resolution
+                        && let Some(tool) = resolution.tool
+                    {
+                        self.norm
+                            .permission_resolved(&tool, resolution.allowed, &mut self.out);
+                    }
                     drop(admission);
                     match result {
                         Err(HarnessError::NeedsPerson(why)) => Some(why),
@@ -8659,8 +8737,8 @@ impl Actor {
         self.cancel_pending_approvals();
         if self.refused.permission_history_needs_reopen() {
             let mut turns = self.shared.turns.lock();
-            if turns.automatic {
-                turns.withdraw();
+            if turns.automatic && !turns.route_rollover {
+                turns.route_rollover = true;
                 self.out.push(notice_event(
                     Severity::Info,
                     "permission_history_reopen",

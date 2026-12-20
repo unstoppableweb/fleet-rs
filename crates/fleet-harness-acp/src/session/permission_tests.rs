@@ -1875,16 +1875,16 @@ async fn agy_full_access_crosses_the_history_boundary_then_requests_reopen() {
         peer.reply_without_card(3, json!({"outcome":"cancelled"}))
             .await;
         assert_eq!(peer.session.automatic_withdrawal(), None);
+        assert!(!peer.session.route_rollover_pending());
         peer.finish().await;
-        assert_eq!(peer.session.automatic_withdrawal(), Some(false));
-        assert!(matches!(
-            peer.event().await,
-            HarnessEvent::AutomaticWithdrawn { at_open: false }
-        ));
+        assert!(peer.session.route_rollover_pending());
+        assert_eq!(peer.session.automatic_withdrawal(), None);
         peer.start().await;
         peer.announce("waiting-for-reopen", "run_command").await;
         peer.ask(4, "waiting-for-reopen", target(), false);
         peer.manual(4, None).await;
+        let _ = peer.session.begin_mode_edit(PermissionMode::Ask);
+        assert_eq!(peer.session.automatic_withdrawal(), Some(false));
     })
     .await;
 }
@@ -1905,7 +1905,95 @@ async fn agy_full_access_shows_untracked_live_requests_instead_of_denying_them()
         peer.manual(3, Some("history")).await;
         peer.announce("another", "run_command").await;
         peer.ask(4, "another", target(), false);
-        peer.manual(4, Some("history")).await;
+        let card = peer.card(Some("history")).await;
+        peer.select(4, &card, "allow", DecisionEffect::AllowOnce)
+            .await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn agy_overflow_denial_leaves_no_duplicate_card() {
+    run_agy_full_access(async |peer| {
+        peer.session.refused.seed_permission_history(8192);
+        peer.announce(TOOL, "run_command").await;
+        peer.ask(1, TOOL, target(), false);
+        let card = peer.card(Some("history")).await;
+        peer.ask(2, TOOL, target(), false);
+        assert_eq!(
+            peer.reply(2).await["result"]["outcome"]["outcome"],
+            "cancelled"
+        );
+        assert!(matches!(
+            peer.event().await,
+            HarnessEvent::Event(EventKind::Notice { notice })
+                if notice.code == "permission_request_cancelled"
+        ));
+        assert_eq!(peer.session.shared.pending.lock().requests.len(), 1);
+        peer.select(1, &card, "deny", DecisionEffect::DenyOnce)
+            .await;
+        assert!(peer.session.shared.pending.lock().is_empty());
+        peer.announce(TOOL, "run_command").await;
+        peer.ask(3, TOOL, target(), false);
+        peer.reply_without_card(3, json!({"outcome":"cancelled"}))
+            .await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn agy_overflow_terminal_tool_retires_card_and_rejects_late_allow() {
+    run_agy_full_access(async |peer| {
+        peer.session.refused.seed_permission_history(8192);
+        for (id, tool) in [(1, TOOL), (2, "failed-tool")] {
+            peer.announce(tool, "run_command").await;
+            peer.ask(id, tool, target(), false);
+            let card = peer.card(Some("history")).await;
+            if id == 1 {
+                peer.send(json!({"jsonrpc":"2.0", "method":"session/update", "params":{
+                    "sessionId":"synthetic-session", "update":{"sessionUpdate":"tool_call_update",
+                        "toolCallId":tool, "status":"completed"}
+                }}));
+            } else {
+                peer.ask(3, tool, json!({"status":"failed"}), false);
+            }
+            while !matches!(
+                peer.event().await,
+                HarnessEvent::Event(EventKind::ApprovalResolved { request, decision: Decision::Cancelled })
+                    if request == card.id
+            ) {}
+            assert_eq!(peer.reply(id).await["result"]["outcome"]["outcome"], "cancelled");
+            if id == 2 {
+                peer.reply_without_card(3, json!({"outcome":"cancelled"})).await;
+            }
+            let allow = Decision::Selected {
+                option: "allow".into(),
+                effect: DecisionEffect::AllowOnce,
+                message: None,
+            };
+            assert!(matches!(
+                peer.session.respond(card.id, allow).await,
+                Err(HarnessError::UnknownRequest(request)) if request == card.id
+            ));
+        }
+        peer.announce("stale", "run_command").await;
+        peer.ask(4, "stale", target(), false);
+        let card = peer.card(Some("history")).await;
+        let mut stale = Normalizer::default();
+        stale.begin_turn(card.turn, String::new());
+        let mut resolution = None;
+        let answer = peer.session.shared.answer_approval(
+            card.id,
+            Decision::Selected {
+                option: "allow".into(),
+                effect: DecisionEffect::AllowOnce,
+                message: None,
+            },
+            None, None, &stale, &mut resolution,
+        );
+        assert!(matches!(answer, Ok(Decision::Cancelled)));
+        assert!(!resolution.unwrap().allowed);
+        peer.reply_without_card(4, json!({"outcome":"cancelled"})).await;
     })
     .await;
 }

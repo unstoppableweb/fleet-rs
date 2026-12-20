@@ -4,12 +4,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fleet_core::event::{Item, ItemBody, Notice, Provenance, Severity, TurnInput};
+use fleet_core::model::{PermissionMode, SessionState};
 use fleet_core::{ItemId, TurnId};
+use fleet_harness::CloseMode;
 use fleet_protocol::request::SendOptions;
+use parking_lot::Mutex;
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use super::{Actor, TurnAdditions};
+use super::{Actor, ClosePolicy, TurnAdditions};
 use crate::ctx::OpenOrigin;
+use crate::sessions::env::Claim;
 use crate::sessions::settings::Applied;
 
 const BYTES: u64 = 1024 * 1024;
@@ -69,6 +74,27 @@ pub(super) struct Queue {
     entries: VecDeque<Entry>,
 }
 
+#[derive(Clone)]
+pub(in crate::sessions) struct Rollover(Arc<Mutex<Option<Box<Queue>>>>);
+
+impl std::fmt::Debug for Rollover {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Rollover").finish_non_exhaustive()
+    }
+}
+
+impl Rollover {
+    pub(in crate::sessions) fn unsent(&self) -> Vec<TurnId> {
+        self.0
+            .lock()
+            .take()
+            .into_iter()
+            .flat_map(|queue| queue.entries)
+            .map(|entry| entry.turn)
+            .collect()
+    }
+}
+
 impl Queue {
     pub(super) fn waits_for(&self, turn: TurnId) -> bool {
         self.predecessor == turn && self.completed.is_none()
@@ -123,17 +149,63 @@ impl Actor {
         self.held_input.as_ref()?.completed
     }
 
-    pub(super) async fn start_held_input(&mut self, completed: bool) {
+    pub(in crate::sessions) fn accept_rollover(&mut self, rollover: &Rollover) {
+        self.held_input = rollover.0.lock().take();
+    }
+
+    pub(super) async fn reserve_rollover(
+        &mut self,
+        rollover: Rollover,
+        managed_reaped: bool,
+    ) -> Option<Claim> {
+        if managed_reaped
+            && self.failed.is_none()
+            && !self.history_exit_proof_failed
+            && !self.env.is_closing()
+            && !self.harness_withdrawal_seen
+            && self.live.handle.automatic_withdrawal().is_none()
+            && !self.live.mode_edits_pending()
+            && !self.live.process_held_below_floor()
+            && self.state == SessionState::Parked
+            && let Some(claim) = self.env.claim_rollover(&self.live, rollover.clone())
+        {
+            return Some(claim);
+        }
+        self.accept_rollover(&rollover);
+        self.finish_held_input(false, None).await;
+        None
+    }
+
+    fn can_rollover_held(&self) -> bool {
+        if !self.live.handle.route_rollover_pending() || self.restart_blocker().is_some() {
+            return false;
+        }
+        let row = self.live.row.lock();
+        row.reopen_mode() == PermissionMode::FullAccess
+            && self
+                .env
+                .check_harness_launch(&row.harness, OpenOrigin::Person)
+                .is_ok()
+    }
+
+    pub(super) async fn start_held_input(&mut self, completed: bool) -> Option<Rollover> {
         if !completed || self.is_busy() || !self.can_receive_held_input(false) {
             self.finish_held_input(false, None).await;
-            return;
+            return None;
         }
-        let Some(mut queue) = self.held_input.take() else {
-            return;
-        };
-        let Some(entry) = queue.entries.pop_front() else {
-            return;
-        };
+        let mut queue = self.held_input.take()?;
+        if self.can_rollover_held() {
+            let (reply, _receiver) = oneshot::channel();
+            self.close(CloseMode::Park, ClosePolicy::IdleOnly, reply, None, None)
+                .await;
+            if self.close_reply.is_some() {
+                return Some(Rollover(Arc::new(Mutex::new(Some(queue)))));
+            }
+            self.held_input = Some(queue);
+            self.finish_held_input(false, None).await;
+            return None;
+        }
+        let entry = queue.entries.pop_front()?;
         let turn = entry.turn;
         queue.predecessor = turn;
         queue.completed = None;
@@ -162,6 +234,7 @@ impl Actor {
         } else {
             self.finish_held_input(false, None).await;
         }
+        None
     }
 
     pub(super) async fn finish_held_input(&mut self, canceled: bool, first: Option<TurnId>) {

@@ -633,7 +633,10 @@ binary and its working directory. Fleet does not check the tool kind, title, com
 MCP server, or arguments for automatic approval. Fleet selects `allow_once` for the
 first request of a live tool with unambiguous turn ownership. Fleet reopens the
 agent between turns when its tool ID history needs renewal and it is safe to do so.
+Renewal preserves daemon-owned jobs, their results and accepted follow-ups in order.
 If history fills mid-turn, new live commands offering `allow_once` need a person.
+Fleet cancels repeated requests for the same overflow tool and closes its approval
+when the tool finishes.
 Approvals also go to a person while a reopen is blocked. During automatic approval,
 repeats for tracked IDs and missing `allow_once` cancel with a notice, not a card.
 Actual question forms still need the person. A running delegate keeps its mode after

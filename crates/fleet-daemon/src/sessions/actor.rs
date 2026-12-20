@@ -115,6 +115,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 mod held_input;
+pub(super) use held_input::Rollover;
 mod owned_dispatch;
 use owned_dispatch::OwnedTurn;
 
@@ -1848,6 +1849,7 @@ impl Actor {
     /// event path stays inline (no allocation per event).
     pub(super) async fn run(mut self: Box<Self>) {
         Box::pin(self.begin()).await;
+        let mut rollover = None;
         while !self.finished {
             // Questions are asked and settled on many paths; recount before
             // each message (so also after `begin`, a fault stop and a queued
@@ -1862,7 +1864,7 @@ impl Actor {
                 && let Some(completed) = self.held_input_end()
                 && (!completed || !self.env.is_closing() && !self.compact_due())
             {
-                Box::pin(self.start_held_input(completed)).await;
+                rollover = Box::pin(self.start_held_input(completed)).await;
                 continue;
             }
             if self.compact_due() {
@@ -1928,10 +1930,15 @@ impl Actor {
         self.rx.close();
         #[cfg(test)]
         self.env.after_actor_mailbox_close.pause(self.id).await;
-        Box::pin(self.finish_teardown()).await;
+        if let Some(claim) = Box::pin(self.finish_teardown(rollover)).await {
+            let env = Arc::clone(&self.env);
+            let id = self.id;
+            drop(self);
+            env.reopen_held(id, claim).await;
+        }
     }
 
-    async fn finish_teardown(&mut self) {
+    async fn finish_teardown(&mut self, rollover: Option<Rollover>) -> Option<super::env::Claim> {
         Box::pin(self.finish_held_input(false, None)).await;
         // Dropping the receiver stops the naming task before its next write
         // (a write it already started may still commit).
@@ -1960,10 +1967,15 @@ impl Actor {
             None
         };
         let mut teardown = Some(self.env.source_uses.invalidate(self.id).await);
+        let claim = match rollover {
+            Some(queue) => Box::pin(self.reserve_rollover(queue, managed_reaped)).await,
+            None => None,
+        };
         self.end(&mut teardown, managed_reaped).await;
         if let Some((reply, result)) = endpoint_result {
             let _ = reply.send(result);
         }
+        claim
     }
 
     /// `Starting` → `Idle`, then the first turn if there is one.
@@ -5409,7 +5421,8 @@ impl Actor {
             self.on_automatic_withdrawn(at_open);
         }
         if wanted.mode == PermissionMode::FullAccess
-            && self.full_access_restart
+            && (self.full_access_restart
+                || self.held_start.is_none() && self.live.handle.route_rollover_pending())
             && self.restart_blocker().is_none()
         {
             // Automatic authority comes back only from a restart or reopen.

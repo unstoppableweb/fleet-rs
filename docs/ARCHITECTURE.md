@@ -1657,6 +1657,12 @@ daemon restart without a persisted counter or deleted-child records.
     Fleet holds no more than 1 MiB of encoded input and 64 messages per daemon
     in a separate pool. After a matching normal turn end, Fleet checks the
     receiver and settings again before it sends the oldest held message.
+    For an Antigravity permission history rollover, the actor parks with the
+    completed FIFO intact. It replaces its own live slot with an opening claim
+    so no send can overtake the FIFO. Only the promoted actor takes the queue,
+    including the original turn IDs, options, settings snapshots and pool
+    charges. It runs the same checks before dispatch. If parking is blocked,
+    held messages can run on the old route with automatic approvals paused.
     If the send cannot start, Fleet posts a notice. If pending delegate reports
     prevent the send, Fleet refuses the message without changing when those
     reports can run.
@@ -7081,8 +7087,19 @@ Never treat lack of storage as a previous denial.
 | Route history | Action |
 | --- | --- |
 | Below 4,096 IDs | Check first request, live announcement and authority as usual. |
-| At or above 4,096 IDs | Finish the turn with room for up to 8,192 IDs total. Before releasing the turn, the adapter withdraws automatic authority. The daemon reopens before the next FullAccess turn when safe. Until then approvals go to the person. Only a fresh route starts with empty history. |
-| No room for a new ID during the turn | Never grant automatically. For a live announced tool offering `allow_once` that can be shown, show a blocking approval with the reason. Keep `AskUserQuestion` and `ExitPlanMode` permission requests on the cardless path. Tracked IDs keep their original checks. |
+| At or above 4,096 IDs | Finish the turn with room for up to 8,192 IDs total. Before releasing the turn, pause automatic approvals and set `route_rollover_pending`. The daemon parks and reopens before the next FullAccess turn when safe. Until then approvals go to the person. Only a fresh route starts with empty history. |
+| No room for a new ID during the turn | Never grant automatically. For a live announced tool offering `allow_once` that can be shown, show one blocking approval with the reason. Keep `AskUserQuestion` and `ExitPlanMode` permission requests on the cardless path. Tracked IDs keep their original checks. |
+
+Route maintenance is not `AutomaticWithdrawn`: it leaves the permission mode,
+daemon-owned jobs and retained job results intact. A real withdrawal during
+maintenance still revokes authority and jobs.
+
+Remember up to 4,096 overflow tool IDs per turn, without eviction or
+automatic eligibility. The usual open card and byte limits still apply.
+Cancel repeats (including after denial) and requests beyond this bound with
+`permission_request_cancelled`. A terminal tool update or permission frame
+retires the card. At answer commit, the same tool item must still be live in
+the current turn.
 
 A running delegate keeps its mode after its parent is downgraded.
 An oversized reject-only permission request can receive a JSON-RPC internal error instead of `cancelled`.

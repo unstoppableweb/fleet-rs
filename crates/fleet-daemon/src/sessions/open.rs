@@ -1402,8 +1402,12 @@ async fn open_session_inner(
     if guarded_new && let (Some(owner), Some(hooks)) = (actor_owner, env.hooks()) {
         hooks.prepare_fresh_actor_scan(live.id, owner);
     }
+    let rollover = claim.rollover.clone();
     if !claim.promote(Arc::clone(&live)) {
         return Err(ServiceError::conflict("session opening changed"));
+    }
+    if let Some(rollover) = rollover {
+        actor.accept_rollover(&rollover);
     }
     let live_id = live.id;
     let actor_env = Arc::clone(&env);
