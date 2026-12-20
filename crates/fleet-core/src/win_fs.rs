@@ -2269,10 +2269,8 @@ pub(crate) mod tests {
         assert!(!existing.exists());
     }
 
-    #[test]
-    fn case_sensitive_sibling_containment_contract() {
-        let cs = tempfile::tempdir().unwrap();
-        let cs_w: Vec<u16> = cs.path().as_os_str().encode_wide().chain(Some(0)).collect();
+    pub(crate) fn enable_case_sensitive_dir(dir: &Path) -> io::Result<()> {
+        let cs_w: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
         let (cs_f, n0) = (1u32, null_mut());
         // SAFETY: `cs_w` is NUL-terminated; `FileCaseSensitiveInfo` (class 23) takes a `u32` flag.
         let (ok, err) = unsafe {
@@ -2285,21 +2283,24 @@ pub(crate) mod tests {
                 0x0200_0000,
                 n0,
             );
-            assert_ne!(
-                raw,
-                INVALID_H,
-                "open dir for FileCaseSensitiveInfo: {}",
-                io::Error::last_os_error()
-            );
+            if raw == INVALID_H {
+                return Err(io::Error::last_os_error());
+            }
             let dh = OwnedHandle::from_raw_handle(raw);
             let fp = ptr::from_ref(&cs_f).cast_mut().cast();
             let ok = SetFileInformationByHandle(dh.as_raw_handle(), 23, fp, 4);
             (ok, io::Error::last_os_error())
         };
-        assert_ne!(
-            ok, 0,
-            "SetFileInformationByHandle(FileCaseSensitiveInfo) failed: {err}"
-        );
+        if ok == 0 {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn case_sensitive_sibling_containment_contract() {
+        let cs = tempfile::tempdir().unwrap();
+        enable_case_sensitive_dir(cs.path()).unwrap();
         let (lo, hi) = (cs.path().join("dir"), cs.path().join("Dir"));
         std::fs::create_dir(&lo).unwrap();
         std::fs::create_dir(&hi).unwrap();

@@ -442,8 +442,23 @@ fn missing_location_non_windows(path: &Path, self_link: bool) -> io::Result<(Pat
 }
 
 #[cfg(windows)]
+fn normalize_ordinary_curdir(path: &Path) -> io::Result<PathBuf> {
+    if path.as_os_str().as_encoded_bytes().starts_with(br"\\?\") {
+        return Ok(path.to_path_buf());
+    }
+    if path
+        .components()
+        .any(|p| matches!(p, std::path::Component::ParentDir))
+    {
+        return Err(protected());
+    }
+    Ok(path.components().collect())
+}
+
+#[cfg(windows)]
 fn missing_location_windows(path: &Path) -> io::Result<(PathBuf, PathBuf)> {
-    match crate::win_fs::walk_existing_prefix_pinned_no_follow(path) {
+    let path = normalize_ordinary_curdir(path)?;
+    match crate::win_fs::walk_existing_prefix_pinned_no_follow(&path) {
         Ok((pinned, tail)) => {
             let parent = pinned.last().ok_or_else(protected)?;
             let first = tail.first().ok_or_else(protected)?;
@@ -499,11 +514,66 @@ fn missing_location_windows(path: &Path) -> io::Result<(PathBuf, PathBuf)> {
 fn path_within(path: &Path, root: &Path) -> bool {
     #[cfg(windows)]
     {
-        path.starts_with(root) || crate::win_fs::path_starts_with_ci(path, root)
+        path_within_windows(path, root)
     }
     #[cfg(not(windows))]
     {
         path.starts_with(root)
+    }
+}
+
+#[cfg(windows)]
+fn path_within_windows(path: &Path, root: &Path) -> bool {
+    use std::path::Component;
+    if path.starts_with(root) {
+        return true;
+    }
+    if !crate::win_fs::path_starts_with_ci(path, root) {
+        return false;
+    }
+    let root_parts: Vec<_> = root.components().collect();
+    let cand_parts: Vec<_> = path.components().take(root_parts.len()).collect();
+    for (idx, (c, r)) in cand_parts.iter().zip(&root_parts).enumerate() {
+        if matches!((c, r), (Component::Normal(a), Component::Normal(b)) if a != b) {
+            let cand_prefix: PathBuf = cand_parts[..=idx].iter().collect();
+            let root_prefix: PathBuf = root_parts[..=idx].iter().collect();
+            if distinct_case_sensitive_entries(&cand_prefix, &root_prefix) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(windows)]
+fn distinct_case_sensitive_entries(cand_prefix: &Path, root_prefix: &Path) -> bool {
+    let open_id = |p: &Path| -> io::Result<_> {
+        let (f, final_path) = open_source_no_follow(p)?;
+        let id = crate::win_fs::file_identity(&f)?;
+        Ok((f, final_path, id, id.stable_id()?))
+    };
+    let Ok((cf, cand_final, _, csid)) = open_id(cand_prefix) else {
+        return false;
+    };
+    match open_id(root_prefix) {
+        Ok((rf, _, rid, rsid)) => {
+            csid != rsid
+                && (!rid.is_dir()
+                    || matches!(crate::win_fs::is_within_dir_handle(&cf, &rf), Ok(false)))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if cand_final.file_name() != cand_prefix.file_name() {
+                return false;
+            }
+            let (Some(cp), Some(rp)) = (cand_prefix.parent(), root_prefix.parent()) else {
+                return false;
+            };
+            matches!(
+                (open_id(cp), open_id(rp)),
+                (Ok((_, _, ci, c_id)), Ok((_, _, ri, r_id))) if ci.is_dir() && ri.is_dir() && c_id == r_id
+            )
+        }
+        Err(_) => false,
     }
 }
 
@@ -1868,6 +1938,78 @@ mod tests {
         assert_eq!(parent_err.kind(), io::ErrorKind::PermissionDenied);
         let prefix_err = copy.prefix(4).unwrap_err();
         assert_eq!(prefix_err.kind(), io::ErrorKind::PermissionDenied);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_missing_location_normalizes_ordinary_curdir_only() -> io::Result<()> {
+        let (dir, home) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let (root, h) = (dir.path().canonicalize()?, home.path().canonicalize()?);
+        let sub = root.join("sub");
+        fs::create_dir(&sub)?;
+        let sv = crate::win_fs::strip_verbatim;
+        let cur = PathBuf::from(format!(r"{}\.\absent.txt", sv(&sub.to_string_lossy())));
+        assert_eq!(
+            missing_location(&cur, false)?,
+            (sub.clone(), sub.join("absent.txt"))
+        );
+        assert_eq!(
+            checked_reference(&cur, &h, None).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let prot = PathBuf::from(format!(r"{}\.ssh\.\id", sv(&root.to_string_lossy())));
+        let denied = io::ErrorKind::PermissionDenied;
+        assert_eq!(
+            check_in_home(&prot, &h, &root, None).unwrap_err().kind(),
+            denied
+        );
+        let verb = PathBuf::from(format!(r"{}\.\absent.txt", sub.display()));
+        assert_eq!(missing_location(&verb, false).unwrap_err().kind(), denied);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_protected_root_allows_distinct_case_sensitive_sibling() -> io::Result<()> {
+        let (dir, ci_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let home = dir.path().canonicalize()?;
+        crate::win_fs::tests::enable_case_sensitive_dir(&home)?;
+        let (fleet, lo, hi) = (home.join("fleet"), home.join(".ssh"), home.join(".SSH"));
+        for d in [&fleet, &lo, &hi] {
+            fs::create_dir(d)?;
+        }
+        let (secret, public) = (lo.join("id_ed25519"), hi.join("note.txt"));
+        fs::write(&secret, b"secret")?;
+        fs::write(&public, b"public")?;
+        let denied = io::ErrorKind::PermissionDenied;
+        let lower_home = PathBuf::from(
+            crate::win_fs::strip_verbatim(&home.to_string_lossy()).to_ascii_lowercase(),
+        );
+        for candidate_home in [&home, &lower_home] {
+            assert_eq!(
+                check_in_home(&secret, &fleet, candidate_home, None)
+                    .unwrap_err()
+                    .kind(),
+                denied
+            );
+            assert_eq!(
+                check_in_home(&public, &fleet, candidate_home, None)?,
+                public
+            );
+        }
+        let ci_home = ci_dir.path().canonicalize()?;
+        let ci_fleet = ci_home.join("fleet");
+        fs::create_dir(&ci_fleet)?;
+        fs::create_dir(ci_home.join(".ssh"))?;
+        fs::write(ci_home.join(".ssh").join("id"), b"secret")?;
+        let ci_cand = ci_home.join(".SSH").join("id");
+        assert_eq!(
+            check_in_home(&ci_cand, &ci_fleet, &ci_home, None)
+                .unwrap_err()
+                .kind(),
+            denied
+        );
         Ok(())
     }
 }
