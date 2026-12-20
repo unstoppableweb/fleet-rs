@@ -7,9 +7,9 @@ use std::sync::atomic::Ordering;
 use std::task::Poll;
 use std::time::Duration;
 
-use fleet_core::SessionId;
 use fleet_core::event::{Provenance, TurnInput};
 use fleet_core::model::PermissionMode;
+use fleet_core::{SessionId, WorktreeId};
 use fleet_proc::{Child, EnvPolicy, ExitKind, ShutdownLadder, SpawnSpec, StdioMode, Supervisor};
 use fleet_protocol::request::BackgroundAction;
 use fleet_protocol::response::{BackgroundJob, JobStatus};
@@ -132,6 +132,7 @@ enum Command {
 
 struct Seat {
     epoch: u64,
+    worktree: Option<WorktreeId>,
     stop: CancellationToken,
     tx: mpsc::Sender<Command>,
 }
@@ -149,6 +150,19 @@ impl Pool {
             seat.tx.clone()
         });
         if let Some(tx) = tx {
+            tx.closed().await;
+        }
+    }
+
+    pub(super) async fn stop_in_worktree(&self, worktree: WorktreeId) {
+        let mut senders = Vec::new();
+        for seat in self.owners.lock().values() {
+            if seat.worktree == Some(worktree) {
+                seat.stop.cancel();
+                senders.push(seat.tx.clone());
+            }
+        }
+        for tx in senders {
             tx.closed().await;
         }
     }
@@ -191,6 +205,10 @@ async fn authorize(reach: &Reach, caller: &Caller, session: SessionId) -> Servic
 }
 
 impl SessionManager {
+    pub(crate) async fn stop_worktree_jobs(&self, worktree: WorktreeId) {
+        self.env.jobs.stop_in_worktree(worktree).await;
+    }
+
     pub(crate) async fn background_job(
         self: &Arc<Self>,
         reach: &Arc<Reach>,
@@ -247,7 +265,7 @@ impl SessionManager {
             if !self.env.deps.credentials.authority_settled(seen) {
                 return Err(crate::credentials::authority_unsettled());
             }
-            let seat = if matches!(command, Command::Start(..)) {
+            let seat = if let Command::Start(_, _, lease, _) = &command {
                 let live = live.ok_or_else(stopped)?;
                 if !matches!(live.phase(), Phase::Idle | Phase::Busy)
                     || live.jobs_revoked.load(Ordering::Acquire)
@@ -261,7 +279,12 @@ impl SessionManager {
                     let stop = registry.stop.clone();
                     let (tx, rx) = mpsc::channel(OPEN_LIMIT);
                     tokio::spawn(registry.serve(Arc::clone(self), rx));
-                    Seat { epoch, stop, tx }
+                    Seat {
+                        epoch,
+                        worktree: lease.worktree_id(),
+                        stop,
+                        tx,
+                    }
                 })
             } else {
                 owners

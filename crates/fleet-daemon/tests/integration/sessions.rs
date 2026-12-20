@@ -299,6 +299,15 @@ async fn daemon_job_survives_idle_park_but_not_stop_or_revocation() {
             sessions.stop(session).await.unwrap();
             continue;
         }
+        if end == "stop" {
+            use fleet_core::Change::Keep;
+            for mode in [Ask, FullAccess] {
+                sessions
+                    .update_settings(session, Keep, Keep, Some(mode), None)
+                    .await
+                    .unwrap();
+            }
+        }
         let ResponseBody::BackgroundJob(job) = call(start).await.unwrap() else {
             panic!()
         };
@@ -14709,6 +14718,14 @@ mod leases {
     }
 
     async fn wt_rig(limits: Limits, drivers: DriverRegistry) -> WtRig {
+        wt_rig_with_supervisor(limits, drivers, Supervisor::new()).await
+    }
+
+    async fn wt_rig_with_supervisor(
+        limits: Limits,
+        drivers: DriverRegistry,
+        supervisor: Supervisor,
+    ) -> WtRig {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let source = root.join("src");
@@ -14727,7 +14744,7 @@ mod leases {
             Paths::new(root.join("fleet")),
             config,
             drivers,
-            Supervisor::new(),
+            supervisor,
         )
         .await
         .expect("kernel opens");
@@ -14789,6 +14806,47 @@ mod leases {
 
         fn worktree_exists(&self) -> bool {
             self.path.exists()
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn worktree_removal_discards_parked_job_output() {
+        use fleet_proc::{OrphanRegistry, SupervisorConfig};
+        use fleet_protocol::request::BackgroundAction::{Get, Start};
+
+        for force in [true, false] {
+            let home = TempDir::new().unwrap();
+            let supervisor = Supervisor::with_config(SupervisorConfig {
+                orphans: Some(OrphanRegistry::in_run_dir(home.path()).unwrap()),
+                ..SupervisorConfig::default()
+            });
+            let drivers = fake(FakeConfig::default());
+            let rig = wt_rig_with_supervisor(limits(8, 4), drivers, supervisor).await;
+            let ctx = RequestCtx::internal();
+            let kernel = &rig.kernel;
+            let sessions = &kernel.sessions;
+            let mut req = rig.create_in_worktree(None);
+            req.permission_mode = Some(PermissionMode::FullAccess);
+            let session = sessions.create(&ctx, req).await.unwrap().id;
+            let call = |action| kernel.handle(&ctx, RequestBody::BackgroundJob { session, action });
+            let filter = SubscriptionFilter::default();
+            let mut sub = kernel.bus().subscribe(filter, None).unwrap();
+            let argv = ["echo", "done"].map(String::from).into();
+            let ResponseBody::BackgroundJob(job) = call(Start { argv }).await.unwrap() else {
+                panic!()
+            };
+            collect_until(&mut sub, |label| label == "turn_started:System").await;
+            collect_until(&mut sub, |label| label == "state:idle").await;
+            sessions.park(session).await.unwrap();
+            assert_eq!(rig.leases(), 0);
+            let get = Get { id: job.id };
+            let ResponseBody::BackgroundJob(result) = call(get.clone()).await.unwrap() else {
+                panic!()
+            };
+            assert_eq!(result.stdout, "done\n");
+            rig.remove(force).await.unwrap();
+            assert_eq!(call(get).await.unwrap_err().code, ErrorCode::NotFound);
         }
     }
 

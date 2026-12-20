@@ -2974,6 +2974,9 @@ impl Kernel {
             return Err(error);
         }
         self.sessions.acp_binding_released();
+        if !force {
+            self.sessions.stop_worktree_jobs(id).await;
+        }
         if let Err(error) = self.sessions.clear_removed_worktree_usage(id).await {
             tracing::warn!(worktree = %id, %error, "could not clear usage limits after worktree removal");
         }

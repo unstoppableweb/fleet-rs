@@ -1471,6 +1471,7 @@ impl Env {
             let hold = self.source_uses.compact(id)?;
             match Box::pin(self.prepare_handoff(&session, &turn.input)).await {
                 Ok((target, mut open)) => {
+                    self.jobs.stop(id).await;
                     if let Some(notice) = self.handoff_transcript_notice(id).await {
                         open_notices.push(notice);
                     }

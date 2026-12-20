@@ -3089,8 +3089,7 @@ impl Actor {
             // once it is stored: a listing never shows a pin the store has
             // not kept, and a refused write leaves nothing to undo.
             guard.pinned = previous_pinned;
-            self.env
-                .mode_changed(self.id, before, guard.permission_mode);
+            self.env.mode_changed(&self.live, before, &guard);
             (snapshot, changes_model_settings, previous_handoff)
         };
         // This is the requested row mode, including a mode that only takes
@@ -6551,7 +6550,7 @@ impl Actor {
             if row.permission_mode != implement.target {
                 row.set_permission_mode(implement.target);
                 self.env
-                    .mode_changed(self.id, previous.permission_mode, implement.target);
+                    .mode_changed(&self.live, previous.permission_mode, &row);
             }
             row.pending_plan = Some(PendingPlan {
                 implementing: Some(PlanImplement {
@@ -6868,7 +6867,7 @@ impl Actor {
             let mut row = self.live.row.lock();
             let before = row.permission_mode;
             row.set_permission_mode(mode);
-            self.env.mode_changed(self.id, before, mode);
+            self.env.mode_changed(&self.live, before, &row);
             row.clone()
         };
         self.live.sync_process_floor();
@@ -10871,7 +10870,7 @@ impl Actor {
                     row.authorized_mode = Some(authorized);
                     raised_above = Some(authorized);
                 }
-                self.env.mode_changed(self.id, before, mode);
+                self.env.mode_changed(&self.live, before, &row);
                 Some(row.clone())
             }
         };

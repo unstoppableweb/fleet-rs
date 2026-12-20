@@ -98,6 +98,7 @@ impl Env {
             // open returns; live ones are closed now. Each pass catches the
             // sessions that became live since the last one.
             self.index.cancel_holds_in(worktree);
+            self.jobs.stop_in_worktree(worktree).await;
             let targets: Vec<_> = self
                 .index
                 .live_snapshot()

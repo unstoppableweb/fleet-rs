@@ -290,7 +290,12 @@ async fn queued_wake_rechecks_owner_epoch_and_revocation() {
     let (session, epoch) = rig.owner;
     let (tx, _rx) = mpsc::channel(1);
     let stop = rig.revoked.clone();
-    let seat = Seat { epoch, stop, tx };
+    let seat = Seat {
+        epoch,
+        worktree: None,
+        stop,
+        tx,
+    };
     rig.pool.owners.lock().insert(session, seat);
     let guard = rig.pool.wake_guard(rig.owner);
     guard().await.unwrap();

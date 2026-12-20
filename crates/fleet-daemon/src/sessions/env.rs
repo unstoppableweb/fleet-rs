@@ -512,13 +512,16 @@ impl Env {
     /// before the generation moved.
     pub(super) fn mode_changed(
         &self,
-        id: SessionId,
+        live: &super::index::Live,
         before: PermissionMode,
-        after: PermissionMode,
+        row: &fleet_core::model::Session,
     ) {
+        let after = row.permission_mode;
         if lowers(before, after) {
-            self.jobs.revoke(id);
+            self.jobs.revoke(live.id);
             self.deps.credentials.floor_lowered();
+        } else if before != after && row.reopen_mode() == PermissionMode::FullAccess {
+            live.jobs_revoked.store(false, Ordering::Release);
         }
     }
 
