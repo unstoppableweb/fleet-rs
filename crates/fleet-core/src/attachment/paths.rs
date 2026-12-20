@@ -672,12 +672,18 @@ pub struct PreparedAttachment {
     session: crate::SessionId,
     path: PathBuf,
     file: Arc<fs::File>,
+    #[cfg(windows)]
+    parent_id: crate::win_fs::StableFileId,
     #[cfg(feature = "test-support")]
     before_read: Option<fn(&Path) -> io::Result<()>>,
 }
 
 impl PartialEq for PreparedAttachment {
     fn eq(&self, other: &Self) -> bool {
+        #[cfg(windows)]
+        if self.parent_id != other.parent_id {
+            return false;
+        }
         self.session == other.session
             && self.path == other.path
             && Arc::ptr_eq(&self.file, &other.file)
@@ -697,13 +703,30 @@ impl PreparedAttachment {
         path: &Path,
         file: impl Into<Arc<fs::File>>,
     ) -> io::Result<Self> {
-        let expected = home
-            .canonicalize()?
-            .join("attachments")
-            .join(session.to_string());
-        if !path.is_absolute() || !bind_parent_matches(path, &expected) {
+        #[cfg(not(windows))]
+        if !path.is_absolute()
+            || path.parent()
+                != Some(
+                    home.canonicalize()?
+                        .join("attachments")
+                        .join(session.to_string())
+                        .as_path(),
+                )
+        {
             return Err(invalid_copy());
         }
+        #[cfg(windows)]
+        let parent_id = {
+            if !path.is_absolute() {
+                return Err(invalid_copy());
+            }
+            let session_name = session.to_string();
+            let expected = home.canonicalize()?.join("attachments").join(&session_name);
+            if !bind_parent_matches(path, &expected) {
+                return Err(invalid_copy());
+            }
+            bind_expected_parent_id(&expected, &session_name, path)?
+        };
         let file = file.into();
         #[cfg(target_os = "linux")]
         check_filesystem(&file)?;
@@ -711,6 +734,8 @@ impl PreparedAttachment {
             session,
             path: path.to_owned(),
             file,
+            #[cfg(windows)]
+            parent_id,
             #[cfg(feature = "test-support")]
             before_read: None,
         };
@@ -772,6 +797,12 @@ impl PreparedAttachment {
                     invalid_copy()
                 }
             })?;
+        let parent_id = crate::win_fs::file_identity(parent.dir())?
+            .stable_id()
+            .map_err(|_| invalid_copy())?;
+        if parent_id != self.parent_id {
+            return Err(invalid_copy());
+        }
         let entry_file = crate::win_fs::open_child_metadata_allow_reparse(parent.dir(), &leaf)?;
         let entry = crate::win_fs::file_identity(&entry_file)?;
         let pinned = crate::win_fs::file_identity(self.file.as_ref())?;
@@ -790,8 +821,15 @@ impl PreparedAttachment {
         {
             return Err(invalid_copy());
         }
-        let final_path = crate::win_fs::handle_final_path(&entry_file)?;
-        if !crate::win_fs::path_eq_ci(&final_path, &self.path) {
+        let parent_path = crate::win_fs::handle_final_path(parent.dir())?;
+        let entry_path = crate::win_fs::handle_final_path(&entry_file)?;
+        let pinned_path = crate::win_fs::handle_final_path(self.file.as_ref())?;
+        if !is_unnamed_data_stream(&entry_path)
+            || !is_unnamed_data_stream(&pinned_path)
+            || pinned_path != entry_path
+            || entry_path.parent() != Some(parent_path.as_path())
+            || !crate::win_fs::path_eq_ci(&entry_path, &self.path)
+        {
             return Err(invalid_copy());
         }
         Ok(pinned.size)
@@ -839,26 +877,63 @@ impl PreparedAttachment {
     }
 }
 
+#[cfg(windows)]
 fn bind_parent_matches(path: &Path, expected: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        if path.components().any(|part| {
-            matches!(
-                part,
-                std::path::Component::CurDir | std::path::Component::ParentDir
-            )
-        }) {
-            return false;
+    if path.components().any(|part| {
+        matches!(
+            part,
+            std::path::Component::CurDir | std::path::Component::ParentDir
+        )
+    }) {
+        return false;
+    }
+    path.file_name().is_some()
+        && path
+            .parent()
+            .is_some_and(|parent| crate::win_fs::path_eq_ci(parent, expected))
+}
+
+#[cfg(windows)]
+fn bind_expected_parent_id(
+    expected: &Path,
+    session_name: &str,
+    path: &Path,
+) -> io::Result<crate::win_fs::StableFileId> {
+    let map_parent_err = |err: io::Error| {
+        if err.kind() == io::ErrorKind::NotFound {
+            err
+        } else {
+            invalid_copy()
         }
-        path.file_name().is_some()
-            && path
-                .parent()
-                .is_some_and(|parent| crate::win_fs::path_eq_ci(parent, expected))
-    }
-    #[cfg(not(windows))]
+    };
+    let expected_dir = crate::win_fs::open_dir_walk_no_follow(expected).map_err(map_parent_err)?;
+    let expected_final = crate::win_fs::handle_final_path(&expected_dir)?;
+    if expected_final.file_name() != Some(std::ffi::OsStr::new(session_name))
+        || expected_final.parent().and_then(Path::file_name)
+            != Some(std::ffi::OsStr::new("attachments"))
     {
-        path.parent() == Some(expected)
+        return Err(invalid_copy());
     }
+    let expected_id = crate::win_fs::file_identity(&expected_dir)?
+        .stable_id()
+        .map_err(|_| invalid_copy())?;
+    let (pinned_parent, _leaf) =
+        crate::win_fs::open_parent_and_leaf_no_follow(path).map_err(map_parent_err)?;
+    let actual_id = crate::win_fs::file_identity(pinned_parent.dir())?
+        .stable_id()
+        .map_err(|_| invalid_copy())?;
+    if actual_id != expected_id {
+        return Err(invalid_copy());
+    }
+    Ok(expected_id)
+}
+
+#[cfg(windows)]
+fn is_unnamed_data_stream(final_path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt as _;
+    final_path
+        .file_name()
+        .is_some_and(|name| !name.encode_wide().any(|unit| unit == u16::from(b':')))
 }
 
 fn invalid_copy() -> io::Error {
@@ -927,6 +1002,9 @@ pub fn open_regular(path: &Path) -> io::Result<fs::File> {
             return Err(protected());
         }
         let final_path = crate::win_fs::handle_final_path(&file)?;
+        if !is_unnamed_data_stream(&final_path) {
+            return Err(protected());
+        }
         if !crate::win_fs::path_eq_ci(&final_path, path) {
             return Err(io::Error::other("attachment changed before it was opened"));
         }
@@ -1738,6 +1816,58 @@ mod tests {
             .kind(),
             io::ErrorKind::PermissionDenied
         );
+        Ok(())
+    }
+
+    #[test]
+    fn bind_refuses_relative_path_before_checking_missing_home() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("sample.txt");
+        fs::write(&file, b"x")?;
+        let missing_home = dir.path().join("absent-home");
+        let err = PreparedAttachment::bind(
+            &missing_home,
+            crate::SessionId::new(),
+            Path::new("relative.txt"),
+            fs::File::open(&file)?,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_prepared_attachment_refuses_swapped_parent_and_ads_stream() -> io::Result<()> {
+        let home_dir = tempfile::tempdir()?;
+        let home = home_dir.path().canonicalize()?;
+        let session = crate::SessionId::new();
+        let session_dir = home.join("attachments").join(session.to_string());
+        fs::create_dir_all(&session_dir)?;
+
+        let stored = session_dir.join("copy.txt");
+        fs::write(&stored, b"main")?;
+        let ads_path = PathBuf::from(format!("{}:extra", stored.display()));
+        fs::write(&ads_path, b"alternate")?;
+
+        let ads_err = PreparedAttachment::bind(&home, session, &stored, fs::File::open(&ads_path)?)
+            .unwrap_err();
+        assert_eq!(ads_err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(open_regular(&ads_path).is_err());
+
+        let copy = PreparedAttachment::bind(&home, session, &stored, fs::File::open(&stored)?)?;
+        assert_eq!(copy.prefix(16)?, (4, b"main".to_vec()));
+
+        let parked = home.join("attachments").join("parked-copy.txt");
+        let moved_dir = home.join("attachments").join(format!("{session}-old"));
+        fs::rename(&stored, &parked)?;
+        fs::rename(&session_dir, &moved_dir)?;
+        fs::create_dir(&session_dir)?;
+        fs::rename(&parked, &stored)?;
+        let parent_err = copy.verified_size().unwrap_err();
+        assert_eq!(parent_err.kind(), io::ErrorKind::PermissionDenied);
+        let prefix_err = copy.prefix(4).unwrap_err();
+        assert_eq!(prefix_err.kind(), io::ErrorKind::PermissionDenied);
         Ok(())
     }
 }
