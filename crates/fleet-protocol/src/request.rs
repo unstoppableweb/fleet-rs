@@ -70,6 +70,9 @@ pub struct RequestMeta {
     /// Use this key only on the delegate send path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delegate_fallback_key: Option<CompactString>,
+    /// Return a `SessionCreated` receipt from `create_session`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub include_initial_turn: bool,
 }
 
 impl RequestMeta {
@@ -81,6 +84,7 @@ impl RequestMeta {
             && self.trace_id.is_none()
             && !self.hold_if_busy
             && self.delegate_fallback_key.is_none()
+            && !self.include_initial_turn
     }
 
     /// Metadata carrying only an idempotency key.
@@ -151,6 +155,7 @@ impl Request {
                 trace_id: None,
                 hold_if_busy: false,
                 delegate_fallback_key: None,
+                include_initial_turn: false,
             },
         }
     }
@@ -646,7 +651,7 @@ pub enum RequestBody {
         /// Session to fetch.
         id: SessionId,
     },
-    /// Answered with `Session`.
+    /// Answered with `Session`, or `SessionCreated` with `meta.include_initial_turn`.
     CreateSession(CreateSession),
     /// Creates a session and returns the result of submitting its initial prompt.
     CreateSessionWithTurn(CreateSession),

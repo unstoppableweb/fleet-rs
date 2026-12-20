@@ -1982,7 +1982,7 @@ impl Kernel {
                     method,
                 ))
                 .await?;
-                Ok(if create_with_turn {
+                Ok(if create_with_turn || ctx.meta.include_initial_turn {
                     S::SessionCreated(receipt)
                 } else {
                     S::Session(receipt.session)
