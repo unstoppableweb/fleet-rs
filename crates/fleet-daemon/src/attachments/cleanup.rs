@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use fleet_core::SessionId;
+use fleet_core::file_lock::FileLock;
 
 use super::{STAGED, directory::Directory};
 
@@ -35,9 +36,12 @@ impl Root {
     fn pin_folder(self: &Arc<Self>, id: SessionId, for_discard: bool) -> io::Result<Folder> {
         let name = id.to_string();
         let dir = self.dir.existing(name.as_ref())?;
-        if for_discard {
+        let lock = if for_discard {
             dir.fd.try_lock()?;
-        }
+            Some(FileLock::adopt(Arc::clone(&dir.fd)))
+        } else {
+            None
+        };
         let staged = match optional_directory(&dir, STAGED) {
             Err(error)
                 if for_discard
@@ -53,6 +57,7 @@ impl Root {
             name,
             dir,
             staged,
+            _lock: lock,
         })
     }
 }
@@ -62,6 +67,7 @@ pub(crate) struct Folder {
     name: String,
     pub(super) dir: Directory,
     staged: Option<Directory>,
+    _lock: Option<FileLock<Arc<File>>>,
 }
 
 impl Folder {

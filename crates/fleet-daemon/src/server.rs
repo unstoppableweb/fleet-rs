@@ -83,6 +83,8 @@ use std::time::Duration;
 
 use compact_str::CompactString;
 use fleet_core::Timestamp;
+#[cfg(unix)]
+use fleet_core::file_lock::FileLock;
 use fleet_protocol::ProtocolRange;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -377,7 +379,7 @@ impl Drop for ConnGuard {
 #[derive(Debug)]
 pub struct InstanceLock {
     #[cfg(unix)]
-    _file: std::fs::File,
+    _file: FileLock,
     #[cfg(windows)]
     file: Arc<std::fs::File>,
     #[cfg(windows)]
@@ -649,7 +651,7 @@ impl InstanceLock {
         #[cfg(windows)]
         let file = files::acquire_lock(&run_dir_h, &paths.run_dir).await?;
         #[cfg(unix)]
-        let file = files::acquire_lock(&paths.run_dir, &paths.socket).await?;
+        let file = FileLock::adopt(files::acquire_lock(&paths.run_dir, &paths.socket).await?);
         #[cfg(unix)]
         {
             if paths.socket.exists() && files::socket_is_live(&paths.socket).await {
