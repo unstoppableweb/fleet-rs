@@ -1373,7 +1373,59 @@ fn publish_patch_shim(root: &std::path::Path, target: &str) -> Result<PathBuf, H
     use std::{fs, io::Write as _, os::unix::fs::PermissionsExt as _};
     use std::{fs::DirBuilder, os::unix::fs::DirBuilderExt as _};
     let quoted = target.replace('\'', "'\\''");
-    let script = format!("#!/bin/sh\nexec '{quoted}' --codex-run-as-apply-patch \"$@\"\n");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$#" -gt 1 ]; then
+    echo 'Error: apply_patch accepts exactly one argument.' >&2
+    exit 2
+fi
+if [ "$#" -eq 0 ]; then
+    if [ -t 0 ]; then
+        echo "Usage: apply_patch 'PATCH'
+       echo 'PATCH' | apply_patch" >&2
+        exit 2
+    fi
+    exec /bin/bash -p -c '
+unset TMOUT
+patch=
+if ! {{ exec 3<&0; }} 2>/dev/null; then
+    echo "Error: Failed to read PATCH from stdin." >&2
+    exit 1
+fi
+exec 3<&-
+if [ -d /dev/fd/0 ]; then
+    echo "Error: Failed to read PATCH from stdin." >&2
+    exit 1
+fi
+rc=0
+LC_ALL=C IFS= read -r -d "" -n 131072 patch || rc=$?
+if [ "$rc" -eq 0 ]; then
+    echo "Error: PATCH exceeds 131071 bytes or contains NUL." >&2
+    exit 1
+fi
+if [ "$rc" -ne 1 ]; then
+    echo "Error: Failed to read PATCH from stdin." >&2
+    exit 1
+fi
+if [ -z "$patch" ]; then
+    echo "Usage: apply_patch '\''PATCH'\''
+       echo '\''PATCH'\'' | apply_patch" >&2
+    exit 2
+fi
+if ! (LC_ALL=C; case "$patch" in *$'\''\xf4'\''[$'\''\x90'\''-$'\''\xbf'\'']* | *[$'\''\xf5'\''-$'\''\xff'\'']*) exit 1 ;; esac); then
+    echo "Error: Failed to read PATCH from stdin." >&2
+    exit 1
+fi
+if ! printf "%s" "$patch" | /usr/bin/iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1; then
+    echo "Error: Failed to read PATCH from stdin." >&2
+    exit 1
+fi
+exec "$1" --codex-run-as-apply-patch "$patch"
+' _ '{quoted}'
+fi
+exec '{quoted}' --codex-run-as-apply-patch "$1"
+"#
+    );
     let dir = root.join(data_encoding::HEXLOWER.encode(&Sha256::digest(script.as_bytes())));
     let destination = dir.join("apply_patch");
     for path in [root, &dir] {
