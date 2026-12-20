@@ -2,9 +2,9 @@
 //!
 //! Connections are keyed by everything that makes two sessions unable to
 //! share a process: agent id, version, command line, the permission mode the
-//! session opens in, and the *final* environment (inherited daemon variables,
+//! session opens in, and the shared launch environment (daemon env,
 //! static agent env, endpoint routing and per-session edits; hashed because it
-//! can hold credentials).
+//! can hold credentials). Dedicated slots never reuse a process.
 //!
 //! The mode is in the key because the daemon holds an agent process to the
 //! lowest autonomy of every session it has served (ARCHITECTURE section 4,
@@ -35,6 +35,7 @@ use std::time::Duration;
 use compact_str::CompactString;
 use fleet_core::SessionId;
 use fleet_core::model::PermissionMode;
+use fleet_core::session_credential::SessionCredential;
 use fleet_harness::endpoint::GatewayEnvBinding;
 use fleet_harness::spi::{OpenCheck, check_admission};
 use fleet_harness::{EventSink, HarnessError, ModelChoiceFence};
@@ -63,6 +64,7 @@ pub(crate) struct PoolKey {
     command: PathBuf,
     args: Vec<String>,
     env_sig: [u8; 32],
+    dedicated: bool,
     pub(crate) routed: bool,
     /// The plugin folder the sessions send, for an agent that reads plugins
     /// from a workspace folder (`agy`): its processes serve one folder only.
@@ -90,6 +92,9 @@ impl PoolKey {
         let mut hasher = Sha256::new();
         inherited.hash_into(&mut hasher);
         for (k, v) in merged {
+            if crate::env::session_identity(k.as_ref()) {
+                continue;
+            }
             hasher.update(k.as_bytes());
             hasher.update([0]);
             match v {
@@ -108,6 +113,7 @@ impl PoolKey {
             command: agent.command.clone(),
             args: agent.args.clone(),
             env_sig: hasher.finalize().into(),
+            dedicated: false,
             routed: false,
             plugins: None,
         }
@@ -490,9 +496,12 @@ impl Drop for Slot {
         let epoch = {
             let mut placements = pool.as_ref().map(|pool| pool.state.lock());
             drop(self.native.take());
-            let epoch = self.conn.release();
-            if epoch.is_some()
-                && let Some(state) = &mut placements
+            let Some(epoch) = self.conn.release() else {
+                return;
+            };
+            if self.conn.key.dedicated {
+                self.conn.retire();
+            } else if let Some(state) = &mut placements
                 && !self.conn.is_dead()
                 && !self.conn.is_draining()
                 && let Some(bucket) = state.bucket_mut(&self.conn.key)
@@ -505,8 +514,8 @@ impl Drop for Slot {
             }
             epoch
         };
-        if let (Some(pool), Some(epoch)) = (pool, epoch) {
-            pool.arm_idle_timer(Arc::clone(&self.conn), epoch);
+        if pool.is_some() || self.conn.key.dedicated {
+            PoolInner::arm_idle_timer(pool.as_ref(), Arc::clone(&self.conn), epoch);
         }
     }
 }
@@ -589,7 +598,7 @@ impl Pool {
         placement: Placement<'_>,
         build_check: Option<&OpenCheck>,
     ) -> Result<Slot, HarnessError> {
-        self.acquire_with_open_id(placement, build_check, None)
+        self.acquire_with_open_id(placement, build_check, None, None)
             .await
     }
 
@@ -598,6 +607,7 @@ impl Pool {
         placement: Placement<'_>,
         build_check: Option<&OpenCheck>,
         open_id: Option<SessionId>,
+        credential: Option<&SessionCredential>,
     ) -> Result<Slot, HarnessError> {
         let Placement {
             agent,
@@ -614,6 +624,8 @@ impl Pool {
         let mut key = PoolKey::new(agent, mode, &env, &inherited).with_plugins(plugins);
         key.routed = routed;
         let max = agent.effective_sessions_per_process();
+        let credential = credential.filter(|_| max == 1);
+        key.dedicated = credential.is_some();
         let deadline = deadline.min(Instant::now() + inner.config.stall_timeout);
         let settings_deadline = deadline.min(Instant::now() + CONFIRM_BUDGET);
         loop {
@@ -692,11 +704,13 @@ impl Pool {
                 } else {
                     let bucket = state.bucket_mut(&key);
                     let list = if let Some(bucket) = bucket {
-                        if let Some(conn) = bucket.conns.iter().find(|conn| {
-                            conn.removal_generation == removal_generation
-                                && conn.router.eligible(native.is_none())
-                                && conn.try_reserve(max, native)
-                        }) {
+                        if !key.dedicated
+                            && let Some(conn) = bucket.conns.iter().find(|conn| {
+                                conn.removal_generation == removal_generation
+                                    && conn.router.eligible(native.is_none())
+                                    && conn.try_reserve(max, native)
+                            })
+                        {
                             bucket.retained_idle.remove(&conn.id);
                             return Ok(Slot::placed(inner, Arc::clone(conn), native));
                         }
@@ -757,6 +771,7 @@ impl Pool {
                                 on_dead,
                             },
                             &inner.gateway_env,
+                            credential,
                         );
                         let slot = conn.map(|conn| {
                             conn.reserve_unchecked();
@@ -866,14 +881,24 @@ impl PoolInner {
         self.reaped.notify_waiters();
     }
 
-    fn arm_idle_timer(self: &Arc<Self>, conn: Arc<Connection>, epoch: u64) {
-        let deadline = Instant::now() + self.config.idle_ttl;
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+    fn arm_idle_timer(pool: Option<&Arc<Self>>, conn: Arc<Connection>, epoch: u64) {
+        let started = Instant::now();
+        let deadline = started + pool.map_or(CONFIRM_BUDGET, |pool| pool.config.idle_ttl);
+        let Some(runtime) = conn
+            .cleanup_runtime
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
             return;
         };
-        let weak = Arc::downgrade(self);
+        let weak = pool.map_or_else(Weak::new, Arc::downgrade);
         runtime.spawn(async move {
-            let _ = tokio::time::timeout_at(deadline, conn.wait_retiring()).await;
+            let deadline = if conn.key.dedicated {
+                conn.control_deadline(deadline.min(started + CONFIRM_BUDGET))
+            } else {
+                let _ = tokio::time::timeout_at(deadline, conn.wait_retiring()).await;
+                deadline
+            };
             if !conn.idle_since(epoch) || conn.is_dead() {
                 return;
             }
@@ -885,10 +910,11 @@ impl PoolInner {
                 );
             })
             .await;
-            let Some(pool) = weak.upgrade() else {
-                return;
-            };
-            pool.reap_if_idle(&conn, epoch).await;
+            if conn.key.dedicated {
+                conn.stop().await;
+            } else if let Some(pool) = weak.upgrade() {
+                pool.reap_if_idle(&conn, epoch).await;
+            }
         });
     }
 
@@ -1000,6 +1026,7 @@ mod tests {
                 test_placement(&agent, None),
                 None,
                 Some(SessionId::new()),
+                None,
             ))
             .await;
             assert_eq!(result.is_ok(), ok);
@@ -1608,6 +1635,24 @@ mod tests {
         assert!(
             matches!(existing_rx.recv().await, Some(crate::router::Inbound::Update(value)) if value["ok"] == true)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dedicated_drain_stops_at_four_seconds_without_losing_the_fence() {
+        let pool = test_pool(Supervisor::new());
+        let mut conn = Connection::in_memory(TEST_STALL);
+        Arc::get_mut(&mut conn).unwrap().key.dedicated = true;
+        conn.reserve_unchecked();
+        conn.settings_fence.enter("pending");
+        drop(Slot::placed(&pool.inner, Arc::clone(&conn), None));
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(3999)).await;
+        tokio::task::yield_now().await;
+        assert!(!conn.is_dead());
+        tokio::time::advance(Duration::from_millis(2)).await;
+        tokio::task::yield_now().await;
+        assert!(conn.is_dead(), "dedicated drain exceeded four seconds");
+        assert!(conn.settings_fence.unsettled("pending"));
     }
 
     #[tokio::test(start_paused = true)]

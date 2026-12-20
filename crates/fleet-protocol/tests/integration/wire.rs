@@ -43,6 +43,24 @@ fn json<T: Serialize>(value: &T) -> String {
 }
 
 #[test]
+fn background_job_result_round_trips_privately() {
+    round_trip(&RequestBody::BackgroundJob {
+        session: session_id(),
+        action: request::BackgroundAction::Get { id: "job".into() },
+    });
+    let result = ResponseBody::BackgroundJob(response::BackgroundJob {
+        id: "job".into(),
+        status: response::JobStatus::Exited(7),
+        stdout: "private-tail".into(),
+        stderr: String::new(),
+        stdout_cut: true,
+        stderr_cut: false,
+    });
+    round_trip(&result);
+    assert!(!format!("{result:?}").contains("private-tail"));
+}
+
+#[test]
 fn acp_select_present() {
     let raw = serde_json::json!({"harness":{"kind":"acp"},"select":{"id":"other","value":"tiny"}});
     let params: request::CreateSession = serde_json::from_value(raw.clone()).unwrap();
@@ -786,7 +804,9 @@ fn default_filter_matches_everything_but_deltas() {
         // and so are catalog changes (`catalog_changes_reach_only_subscriptions_that_ask`).
         let opt_in = matches!(
             &ev,
-            EventBody::SessionCommands(_) | EventBody::CatalogChanged(_)
+            EventBody::SessionCommands(_)
+                | EventBody::CatalogChanged(_)
+                | EventBody::BackgroundJobFinished { .. }
         );
         assert_eq!(f.matches(&ev), !is_delta && !opt_in, "{ev:?}");
     }
@@ -848,7 +868,9 @@ fn project_scope_applies_to_projects_worktrees_and_their_sessions() {
         let attributed = !matches!(&ev, EventBody::Session { project: None, .. })
             && !matches!(
                 &ev,
-                EventBody::SessionCommands(_) | EventBody::CatalogChanged(_)
+                EventBody::SessionCommands(_)
+                    | EventBody::CatalogChanged(_)
+                    | EventBody::BackgroundJobFinished { .. }
             );
         assert!(!theirs.matches(&ev), "{ev:?}");
         assert_eq!(mine.matches(&ev), attributed, "{ev:?}");
@@ -2081,7 +2103,7 @@ fn golden_json_requests() {
     // The Remote Control methods are appended at the end and also get fresh
     // ids so the earlier method ids stay stable.
     let mut canopy_id = u64::try_from(
-        reqs.len() - 12 - fresh_canopy_count - group_count - remote_count - repair_count,
+        reqs.len() - 13 - fresh_canopy_count - group_count - remote_count - repair_count,
     )
     .unwrap();
     let refresh_canopy_id = canopy_id + u64::try_from(existing_canopy_count).unwrap();
@@ -2105,6 +2127,8 @@ fn golden_json_requests() {
                 acp_binding_id + 7
             } else if matches!(&body, RequestBody::SetRemoteMessaging(_)) {
                 acp_binding_id + 8
+            } else if matches!(&body, RequestBody::BackgroundJob { .. }) {
+                acp_binding_id + 9
             } else if matches!(&body, RequestBody::GetSessionUsage { .. }) {
                 token_usage_id
             } else if matches!(&body, RequestBody::RefreshCanopyAccount) {
@@ -3004,7 +3028,14 @@ fn empty_meta_is_omitted_and_old_requests_still_parse() {
 
 #[test]
 fn meta_round_trips_and_validates() {
-    let req = Request::new(4, RequestBody::Ping).with_meta(RequestMeta::idempotent("abc"));
+    let mut req = Request::new(4, RequestBody::Ping).with_meta(RequestMeta::idempotent("abc"));
+    round_trip(&req);
+    assert_eq!(json(&req.meta), r#"{"idempotency_key":"abc"}"#);
+    req.meta.include_initial_turn = true;
+    assert_eq!(
+        json(&req.meta),
+        r#"{"idempotency_key":"abc","include_initial_turn":true}"#
+    );
     round_trip(&req);
     assert!(req.meta.validate().is_ok());
     assert!(RequestMeta::default().validate().is_ok());

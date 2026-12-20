@@ -121,10 +121,7 @@ fn check_in_home(
 ) -> io::Result<PathBuf> {
     let location = SourceLocation::resolve(path)?;
     source_policy(&location, fleet_home, home, checkout, None)?;
-    let real = location.existing()?;
-    #[cfg(unix)]
-    check_link_count(&fs::metadata(&real)?)?;
-    Ok(real)
+    location.verify_existing()
 }
 
 /// A candidate location for attachment source policy.
@@ -133,6 +130,8 @@ pub struct SourceLocation<'a> {
     original: &'a Path,
     real: PathBuf,
     missing: Option<(PathBuf, io::Error)>,
+    #[cfg(windows)]
+    handle: Option<fs::File>,
 }
 
 impl<'a> SourceLocation<'a> {
@@ -147,7 +146,16 @@ impl<'a> SourceLocation<'a> {
                 "the path must be absolute",
             ));
         }
-        let (real, missing) = match path.canonicalize() {
+        #[cfg(windows)]
+        let mut handle = None;
+        #[cfg(windows)]
+        let resolved = open_source_no_follow(path).map(|(file, real)| {
+            handle = Some(file);
+            real
+        });
+        #[cfg(not(windows))]
+        let resolved = path.canonicalize();
+        let (real, missing) = match resolved {
             Ok(real) => (real, None),
             Err(error) if unresolved(&error) => {
                 let (base, name) =
@@ -160,6 +168,8 @@ impl<'a> SourceLocation<'a> {
             original: path,
             real,
             missing,
+            #[cfg(windows)]
+            handle,
         })
     }
 
@@ -171,6 +181,22 @@ impl<'a> SourceLocation<'a> {
 
     fn existing(self) -> io::Result<PathBuf> {
         self.missing.map_or(Ok(self.real), |(_, error)| Err(error))
+    }
+
+    fn verify_existing(self) -> io::Result<PathBuf> {
+        if let Some((_, error)) = self.missing {
+            return Err(error);
+        }
+        #[cfg(not(windows))]
+        check_link_count_path(&self.real)?;
+        #[cfg(windows)]
+        {
+            let file = self.handle.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::PermissionDenied, "missing source handle")
+            })?;
+            check_handle_identity(&file, true)?;
+        }
+        Ok(self.real)
     }
 
     /// Applies source policy for an attachment request.
@@ -198,10 +224,9 @@ impl<'a> SourceLocation<'a> {
             reference_mount(base)?;
             return Ok(None);
         }
-        #[cfg(unix)]
-        check_link_count(&fs::metadata(&self.real)?)?;
-        reference_mount(&self.real)?;
-        Ok(Some(self.real))
+        let real = self.verify_existing()?;
+        reference_mount(&real)?;
+        Ok(Some(real))
     }
 }
 
@@ -257,6 +282,28 @@ fn source_policy(
             .filter(|path| !path.as_os_str().is_empty())
             .collect::<Vec<_>>()
     });
+    #[cfg(windows)]
+    let extra_roots: Vec<PathBuf> = configured("HOME")
+        .filter(|path| path.is_absolute() && !crate::session_credential::same_dir(path, home))
+        .into_iter()
+        .flat_map(|alt| {
+            let inside_alt = own
+                && alt
+                    .join(".fleet")
+                    .canonicalize()
+                    .is_ok_and(|default| fleet_home.starts_with(default));
+            let base = alt.clone();
+            let protected = PROTECTED_HOME_PATHS
+                .iter()
+                .copied()
+                .filter(move |name| !(inside_alt && *name == ".fleet"))
+                .map(move |name| base.join(name));
+            let cfg = CONFIG_STORES
+                .iter()
+                .map(move |name| alt.join(".config").join(name));
+            protected.chain(cfg)
+        })
+        .collect();
     let roots = (!own)
         .then_some(fleet_home)
         .into_iter()
@@ -273,6 +320,8 @@ fn source_policy(
         .chain(kube.into_iter().flatten())
         .chain(configured("DOCKER_CONFIG").map(|dir| dir.join("config.json")))
         .chain(configured("XDG_DATA_HOME").map(|dir| dir.join("keyrings")));
+    #[cfg(windows)]
+    let roots = roots.chain(extra_roots);
     #[cfg(target_os = "macos")]
     let roots = roots.chain([
         PathBuf::from("/Library/Keychains"),
@@ -414,6 +463,54 @@ fn check_against(
         if inside {
             return Err(protected());
         }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+#[cfg_attr(
+    not(any(unix, windows)),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "matches the Unix and Windows signature on other platforms"
+    )
+)]
+fn check_link_count_path(real: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        check_link_count(&fs::metadata(real)?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = real;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn open_source_no_follow(path: &Path) -> io::Result<(fs::File, PathBuf)> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let leaf: PathBuf = path.components().collect();
+    let file = fs::OpenOptions::new()
+        .access_mode(crate::win_fs::FILE_READ_ATTRIBUTES)
+        .share_mode(crate::win_fs::SHARE_ALL)
+        .custom_flags(0x0220_0000)
+        .open(&leaf)?;
+    check_handle_identity(&file, false)?;
+    let real = crate::win_fs::handle_final_path(&file)?;
+    Ok((file, real))
+}
+
+#[cfg(windows)]
+fn check_handle_identity(file: &fs::File, single_link: bool) -> io::Result<()> {
+    let denied = |msg| io::Error::new(io::ErrorKind::PermissionDenied, msg);
+    let id = crate::win_fs::file_identity(file)?;
+    if id.is_reparse_point() {
+        return Err(denied("reparse point"));
+    }
+    let _ = id.stable_id()?;
+    if single_link && !id.is_dir() && id.links != 1 {
+        return Err(denied("a file source must have one link"));
     }
     Ok(())
 }
@@ -1029,13 +1126,53 @@ mod tests {
     fn file_sources_require_a_single_link() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let home = tempfile::tempdir()?;
-        let file = dir.path().canonicalize()?.join("sample");
+        let root = dir.path().canonicalize()?;
+        let file = root.join("sample");
+        let sub = root.join("folder");
         fs::write(&file, b"sample")?;
-        open_attachment(&file, home.path())?;
+        fs::create_dir(&sub)?;
+        checked_path(&file, home.path())?;
         checked_reference(&file, home.path(), None)?;
-        fs::hard_link(&file, dir.path().join("second-name"))?;
+        checked_path(&sub, home.path())?;
+        checked_reference(&sub, home.path(), None)?;
+        #[cfg(unix)]
+        open_attachment(&file, home.path())?;
+        #[cfg(windows)]
+        {
+            assert!(
+                open_regular(&file).is_err_and(|error| error.kind() == io::ErrorKind::Unsupported)
+            );
+            let dir_loc = SourceLocation::resolve(&sub)?;
+            assert!(dir_loc.handle.is_some() && dir_loc.verify_existing()? == sub);
+            let junc = dir.path().join("junc");
+            crate::win_fs::tests::create_ntfs_junction(&junc, &sub)?;
+            let err = SourceLocation::resolve(&junc).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            for candidate in [junc.as_path(), junc.join("").as_path()] {
+                assert!(
+                    checked_path(candidate, home.path())
+                        .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+                );
+                assert!(
+                    checked_reference(candidate, home.path(), None)
+                        .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+                );
+            }
+            fs::remove_dir(&junc)?;
+            let pinned = SourceLocation::resolve(&file)?;
+            fs::hard_link(&file, root.join("second-name"))?;
+            let err = pinned.verify_existing().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+        #[cfg(not(windows))]
+        fs::hard_link(&file, root.join("second-name"))?;
+        #[cfg(unix)]
         assert!(
             open_regular(&file).is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+        );
+        assert!(
+            checked_path(&file, home.path())
+                .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
         );
         assert!(
             checked_reference(&file, home.path(), None)
@@ -1047,6 +1184,8 @@ mod tests {
     #[test]
     fn credential_stores_are_not_attachment_or_reference_sources() -> io::Result<()> {
         const CASE: &str = "FLEET_TEST_ATTACHMENT_STORE_LAYOUT";
+        #[cfg(windows)]
+        const ALT: &str = "FLEET_TEST_ATTACHMENT_ALT_HOME";
         let files = [
             ".gnupg/key",
             ".git-credentials",
@@ -1083,6 +1222,24 @@ mod tests {
                 );
             }
             checked_path(&root.join("xdg/ordinary"), &fleet)?;
+            #[cfg(windows)]
+            if let Some(alt) = std::env::var_os(ALT) {
+                let alt = PathBuf::from(alt);
+                for name in [".gnupg/key", ".config/git/credentials"] {
+                    let file = alt.join(name);
+                    assert!(
+                        checked_path(&file, &fleet)
+                            .is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied),
+                        "alt {name}"
+                    );
+                    assert!(
+                        checked_reference(&file, &fleet, None)
+                            .is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied),
+                        "alt {name}"
+                    );
+                }
+                checked_path(&alt.join("ordinary"), &fleet)?;
+            }
             return Ok(());
         }
         let dir = tempfile::tempdir()?;
@@ -1093,14 +1250,57 @@ mod tests {
             fs::create_dir_all(file.parent().unwrap())?;
             fs::write(file, b"fixture")?;
         }
-        let status = std::process::Command::new(std::env::current_exe()?)
-            .args(["--exact", "attachment::paths::tests::credential_stores_are_not_attachment_or_reference_sources"])
-            .env(CASE, &root).env("HOME", &root)
-            .env("XDG_CONFIG_HOME", root.join("xdg")).env("DOCKER_CONFIG", root.join("docker"))
-            .env("KUBECONFIG", std::env::join_paths([root.join("kube-one"),root.join("kube-two")]).unwrap())
-            .env("AWS_SHARED_CREDENTIALS_FILE", root.join("aws-credentials")).env("AWS_CONFIG_FILE", root.join("aws-config")).env("AWS_WEB_IDENTITY_TOKEN_FILE", root.join("web-token"))
-            .status()?;
-        assert!(status.success());
+        let run_child = |home_env: &Path,
+                         profile: &Path,
+                         alt_env: Option<&Path>|
+         -> io::Result<()> {
+            let mut cmd = std::process::Command::new(std::env::current_exe()?);
+            cmd.args([
+                "--exact",
+                "attachment::paths::tests::credential_stores_are_not_attachment_or_reference_sources",
+            ])
+            .env(CASE, &root)
+            .env("HOME", home_env)
+            .env("USERPROFILE", profile)
+            .env("XDG_CONFIG_HOME", root.join("xdg"))
+            .env("DOCKER_CONFIG", root.join("docker"))
+            .env(
+                "KUBECONFIG",
+                std::env::join_paths([root.join("kube-one"), root.join("kube-two")]).unwrap(),
+            )
+            .env("AWS_SHARED_CREDENTIALS_FILE", root.join("aws-credentials"))
+            .env("AWS_CONFIG_FILE", root.join("aws-config"))
+            .env("AWS_WEB_IDENTITY_TOKEN_FILE", root.join("web-token"));
+            #[cfg(windows)]
+            if let Some(alt) = alt_env {
+                cmd.env(ALT, alt);
+            } else {
+                cmd.env_remove(ALT);
+            }
+            #[cfg(not(windows))]
+            let _ = alt_env;
+            assert!(cmd.status()?.success());
+            Ok(())
+        };
+        run_child(&root, &root, None)?;
+        #[cfg(windows)]
+        {
+            let alt_dir = tempfile::tempdir()?;
+            let alt = alt_dir.path().canonicalize()?;
+            for name in [".gnupg/key", ".config/git/credentials", "ordinary"] {
+                let file = alt.join(name);
+                fs::create_dir_all(file.parent().unwrap())?;
+                fs::write(file, b"fixture")?;
+            }
+            let sv = crate::win_fs::strip_verbatim;
+            let plain_root = PathBuf::from(sv(&root.to_string_lossy()).to_ascii_uppercase());
+            let plain_alt = sv(&alt.to_string_lossy());
+            let mixed_alt = PathBuf::from(plain_alt.to_ascii_lowercase());
+            run_child(&alt, &root, Some(&alt))?;
+            run_child(&mixed_alt, &plain_root, Some(&alt))?;
+            run_child(&mixed_alt, &plain_root, Some(Path::new(&plain_alt)))?;
+            run_child(Path::new("relative-home"), &root, None)?;
+        }
         Ok(())
     }
 

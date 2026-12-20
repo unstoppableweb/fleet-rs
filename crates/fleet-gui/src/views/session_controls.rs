@@ -24,6 +24,7 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 
+use super::new_session::single_mode_acp;
 use crate::bridge::Action;
 use crate::model::{HarnessCatalog, HarnessEntry, SessionRow, family_label};
 use crate::state::AppState;
@@ -86,7 +87,7 @@ impl ControlsView {
         busy: Option<&'static str>,
     ) -> Self {
         let entry = catalog.entry_for_session(&session.harness, session.endpoint);
-        let fixed_mode = entry.is_some_and(super::new_session::ri_fixed_mode);
+        let fixed_mode = entry.is_some_and(single_mode_acp);
         let picker = super::new_session::PickerView::of(
             entry,
             catalog.is_loaded(),
@@ -244,11 +245,15 @@ fn mode_options(
     current: PermissionMode,
     fixed_mode: bool,
 ) -> Vec<DropdownOption> {
+    if fixed_mode {
+        return Vec::new();
+    }
     let offered = entry.map_or(&[][..], |e| e.caps.permission_modes.as_slice());
     super::new_session::PERMISSIONS
         .iter()
         .filter(|(mode, _)| {
-            offered.is_empty() || offered.contains(mode) || (!fixed_mode && *mode == current)
+            let listed = offered.is_empty() || offered.contains(mode);
+            listed || *mode == current
         })
         .map(|(mode, label)| {
             let option = DropdownOption::new(mode_value(*mode), *label);
@@ -472,7 +477,7 @@ pub struct SessionControls {
     model_menu: Entity<Dropdown>,
     effort_menu: Entity<Dropdown>,
     mode_menu: Entity<Dropdown>,
-    fixed_mode: Option<SharedString>,
+    fixed_mode: bool,
     speed_menu: Entity<Dropdown>,
     speed_visible: bool,
     synced: Option<SyncKey>,
@@ -553,7 +558,7 @@ impl SessionControls {
             model_menu,
             effort_menu,
             mode_menu,
-            fixed_mode: None,
+            fixed_mode: false,
             speed_menu,
             speed_visible: false,
             synced: None,
@@ -661,11 +666,12 @@ impl SessionControls {
             d.set_footer(Some(APPLIES.into()), cx);
             d.set_value(view.effort_value, cx);
         });
-        self.fixed_mode = match (view.fixed_mode, view.modes.as_slice()) {
-            (true, [mode]) => Some(mode.label.clone()),
-            _ => None,
-        };
+        self.fixed_mode = view.fixed_mode;
         self.mode_menu.update(cx, |d, cx| {
+            if self.fixed_mode {
+                d.close(cx);
+                return;
+            }
             d.set_options(view.modes, cx);
             d.set_disabled(view.mode_off, cx);
             d.set_footer(Some(MODE_APPLIES.into()), cx);
@@ -787,7 +793,7 @@ impl SessionControls {
     }
 
     fn change_mode(&mut self, picked: Option<&str>, cx: &mut Context<'_, Self>) {
-        if self.fixed_mode.is_some() {
+        if self.fixed_mode {
             return;
         }
         let Some(session) = self.session(cx) else {
@@ -817,6 +823,7 @@ impl SessionControls {
 impl Render for SessionControls {
     fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let ink = cx.global::<Theme>().fg_warning;
+        let mode = (!self.fixed_mode).then(|| self.mode_menu.clone());
         div()
             .min_w_0()
             .flex()
@@ -831,10 +838,7 @@ impl Render for SessionControls {
             .child(self.model_menu.clone())
             .child(self.effort_menu.clone())
             .when(self.speed_visible, |d| d.child(self.speed_menu.clone()))
-            .when(self.fixed_mode.is_none(), |d| {
-                d.child(self.mode_menu.clone())
-            })
-            .when_some(self.fixed_mode.clone(), gpui::ParentElement::child)
+            .children(mode)
     }
 }
 

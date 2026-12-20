@@ -876,6 +876,7 @@ impl Env {
         let mut plan = plan;
         let pending = session.handoff.as_ref().and_then(|h| h.pending.as_ref());
         plan.hand_off = pending.is_some()
+            && !matches!(&plan.dispatch_fence, Some(fence) if fence.capacity.is_some())
             && super::handoff::may_hand_off(
                 &provenance,
                 options.is_some_and(|o| o.if_state.is_some()),
@@ -1096,7 +1097,11 @@ impl Env {
             .live(id)
             .map_or(session.permission_mode, |live| live.autonomy().ceiling);
         let preflight_input = Box::new(input.clone());
-        let prepared = if plan.held_first() {
+        let capacity_retry =
+            matches!(&plan.dispatch_fence, Some(fence) if fence.capacity.is_some());
+        let prepared = if capacity_retry {
+            PreparedTurn::unchanged(input)
+        } else if plan.held_first() {
             self.prepare_restart_turn(id, input, ceiling)
         } else {
             let receiver = (session.parent.is_none(), false);
@@ -1330,7 +1335,7 @@ impl Env {
                             floor,
                             Timestamp::now(),
                         );
-                        if notice.code == crate::scheduled::RETRY_EXHAUSTED_CODE {
+                        if crate::scheduled::retain_retry_notice(&notice) {
                             return emitter.retain_notice(self.store(), notice).await;
                         }
                         emitter.emit(EventKind::Notice { notice });
@@ -1476,6 +1481,7 @@ impl Env {
             let hold = self.source_uses.compact(id)?;
             match Box::pin(self.prepare_handoff(&session, &turn.input)).await {
                 Ok((target, mut open)) => {
+                    self.jobs.stop(id).await;
                     if let Some(notice) = self.handoff_transcript_notice(id).await {
                         open_notices.push(notice);
                     }
@@ -2209,6 +2215,9 @@ impl Env {
         }
         // In progress until the write is done, as for any cold mode change.
         let lowering = self.cold_lowering(before, row.permission_mode)?;
+        if lowering.is_some() {
+            self.jobs.stop(id).await;
+        }
         self.store()
             .write(WriteCmd::UpsertSession(row.clone()))
             .await?;
@@ -2368,6 +2377,9 @@ impl Env {
         row.pending_plan = None;
         // In progress until the write is done, as for any cold mode change.
         let lowering = self.cold_lowering(before, row.permission_mode)?;
+        if lowering.is_some() {
+            self.jobs.stop(id).await;
+        }
         self.store()
             .write(WriteCmd::UpsertSession(row.clone()))
             .await?;

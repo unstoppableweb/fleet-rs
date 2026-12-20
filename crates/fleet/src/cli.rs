@@ -49,6 +49,15 @@ pub(crate) struct Cli {
 pub(crate) enum Command {
     /// Show daemon status (starts the daemon if needed).
     Status,
+    /// Run a daemon-owned command in a full-access session or read its result.
+    Bg {
+        session: String,
+        /// Read a job's status and output instead of starting a command.
+        #[arg(long, value_name = "ID", conflicts_with = "argv")]
+        get: Option<String>,
+        #[arg(last = true, required_unless_present = "get", num_args = 1..)]
+        argv: Vec<String>,
+    },
     /// Start, stop and inspect the daemon.
     Daemon {
         #[command(subcommand)]
@@ -2131,6 +2140,8 @@ pub(crate) enum SessionCommand {
         #[arg(long = "attach", value_name = "PATH")]
         attach: Vec<PathBuf>,
         /// Only send in these states, checked atomically by the daemon.
+        /// Exactly idle,parked permits holding until idle on a running
+        /// top-level Antigravity session. Use --if-busy reject to check now.
         /// Running and awaiting-approval require --steer.
         #[arg(long, value_enum, value_delimiter = ',', num_args = 1)]
         if_state: Option<Vec<StateArg>>,

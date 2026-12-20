@@ -33,9 +33,10 @@ use agent_client_protocol::v1::schema::{
 };
 use agent_client_protocol::{Agent, Channel, Client};
 use fleet_core::model::PermissionMode;
+use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_ID_ENV, SessionCredential};
 use fleet_harness::HarnessError;
 use fleet_harness::agent_build::OLD_SLOT_PREFIX;
-use fleet_harness::endpoint::GatewayEnvBinding;
+use fleet_harness::endpoint::{GatewayEnvBinding, Secret};
 use fleet_proc::{Child, ExitKind, ShutdownLadder, SpawnSpec, Supervisor};
 use futures::StreamExt as _;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -73,19 +74,20 @@ pub(crate) fn spawn_spec(
     inherited: &InheritedEnv,
     env: &[(String, Option<String>)],
 ) -> SpawnSpec {
-    let mut spec = SpawnSpec::new(command)
-        .args(&agent.args)
-        .env(inherited.policy().with_harness_path())
-        .label(format!("acp:{}", agent.id));
+    let mut policy = inherited.policy();
     for (key, value) in &agent.env {
-        spec = spec.set_env(key, value);
+        policy = policy.set(key, value);
     }
     for (key, value) in env {
-        spec = match value {
-            Some(value) => spec.set_env(key, value),
-            None => spec.remove_env(key),
+        policy = match value {
+            Some(value) => policy.set(key, value),
+            None => policy.remove(key),
         };
     }
+    let mut spec = SpawnSpec::new(command)
+        .args(&agent.args)
+        .env(policy.with_harness_path())
+        .label(format!("acp:{}", agent.id));
     let edited_names = agent
         .env
         .iter()
@@ -253,6 +255,7 @@ pub(crate) struct ConnParams {
 /// One agent process plus its client connection.
 pub(crate) struct Connection {
     pub(crate) id: u64,
+    pub(crate) cleanup_runtime: Option<tokio::runtime::Handle>,
     pub(crate) key: PoolKey,
     pub(crate) removal_generation: usize,
     pub(crate) agent: Arc<AcpAgentConfig>,
@@ -458,6 +461,7 @@ impl Connection {
         let permission_claims = Arc::new(WireClaims::for_slots(slots));
         Arc::new(Self {
             id: 0,
+            cleanup_runtime: None,
             key: PoolKey::new(&agent, mode, &[], &InheritedEnv::Vars(Vec::new())),
             removal_generation: 0,
             agent,
@@ -498,12 +502,13 @@ impl Connection {
     pub(crate) fn spawn(
         params: ConnParams,
         gateway_env: &GatewayEnvBinding,
+        credential: Option<&SessionCredential>,
     ) -> Result<Arc<Self>, HarnessError> {
         let ConnParams {
             id,
             key,
             agent,
-            env,
+            mut env,
             inherited,
             supervisor,
             ladder,
@@ -512,9 +517,22 @@ impl Connection {
             on_dead,
         } = params;
 
+        env.push((SESSION_ID_ENV.into(), None));
+        env.push((SESSION_CREDENTIAL_ENV.into(), None));
+        let secret = credential.map(|credential| {
+            let value = credential.to_env_value();
+            env.push((
+                SESSION_ID_ENV.into(),
+                Some(credential.session().to_string()),
+            ));
+            env.push((SESSION_CREDENTIAL_ENV.into(), Some(value.clone())));
+            Secret::new(value)
+        });
         let spec = spawn_spec(&agent, agent.launch_command()?, &inherited, &env);
         let spec = if key.routed {
             spec.stderr(fleet_proc::StdioMode::Null)
+        } else if secret.is_some() {
+            spec.capture_only_stderr()
         } else {
             spec
         };
@@ -540,13 +558,14 @@ impl Connection {
         let (done_tx, done_rx) = watch::channel(false);
         let conn = Arc::new(Self {
             id,
+            cleanup_runtime: credential.map(|_| tokio::runtime::Handle::current()),
             key: key.clone(),
             removal_generation: child.removal_generation(),
             agent: Arc::clone(&agent),
             pid,
             router: Arc::clone(&router),
             prompts: ProcessPrompts::new(agent.steer_by_prompt || agent.compact_by_command),
-            publications: Some(Arc::default()),
+            publications: Some(Arc::new(Publications::with_credential(secret))),
             permission_claims,
             state: state_rx,
             lost: lost_tx,
@@ -575,7 +594,11 @@ impl Connection {
             done: done_tx,
             ladder,
             init_timeout,
-            drain_timeout: stall_timeout,
+            drain_timeout: if credential.is_some() {
+                stall_timeout.min(EXIT_DRAIN)
+            } else {
+                stall_timeout
+            },
             on_dead,
         };
         tokio::spawn(task.run(child, stdin, stdout));
@@ -995,7 +1018,7 @@ impl Task {
                     }
                 };
                 let init = tokio::select! {
-                    init = initialize(&cx, init_timeout, elicitation_form, conn.key.routed) => init,
+                    init = initialize(&cx, init_timeout, elicitation_form, &conn) => init,
                     _ = stop_init.wait_for(|s| *s) => Err(ConnectError::Closed),
                     fatal = &mut form_work => {
                         reject_connection(fatal);
@@ -1170,7 +1193,11 @@ fn crash_message(
     if let Some(error) = error {
         let _ = write!(msg, "; transport error: {}", error.message);
     }
-    let tail = child.stderr_tail();
+    let mut tail = child.stderr_tail();
+    if let Some(publications) = &conn.publications {
+        publications.redact(&mut msg);
+        publications.redact(&mut tail);
+    }
     let tail = tail_of(tail.trim_end(), STDERR_IN_MESSAGE);
     if !tail.is_empty() {
         msg.push_str("; stderr: ");
@@ -1205,8 +1232,9 @@ async fn initialize(
     cx: &Cx,
     timeout: Duration,
     elicitation_form: bool,
-    routed: bool,
+    conn: &Connection,
 ) -> Result<AgentCaps, ConnectError> {
+    let routed = conn.key.routed;
     let mut capabilities = ClientCapabilities::default();
     if elicitation_form {
         capabilities = capabilities
@@ -1224,7 +1252,10 @@ async fn initialize(
                 error.code.into(),
             )));
         }
-        Ok(Err(error)) => {
+        Ok(Err(mut error)) => {
+            if let Some(publications) = &conn.publications {
+                publications.redact(&mut error.message);
+            }
             return Err(ConnectError::Protocol(format!(
                 "initialize failed: {}",
                 error.message
@@ -1239,7 +1270,7 @@ async fn initialize(
         )));
     }
     let caps = &response.agent_capabilities;
-    Ok(AgentCaps {
+    let mut advertised = AgentCaps {
         routed,
         load_session: caps.load_session,
         resume: caps.session_capabilities.resume.is_some(),
@@ -1267,7 +1298,22 @@ async fn initialize(
                 && value.pointer("/systemPrompt/append") == Some(&serde_json::Value::Bool(true)))
             .then(|| key.clone())
         }),
-    })
+    };
+    if let Some(publications) = &conn.publications {
+        for text in advertised
+            .agent_name
+            .iter_mut()
+            .chain(&mut advertised.agent_version)
+            .chain(&mut advertised.system_prompt_meta)
+        {
+            publications.redact(text);
+        }
+        for method in &mut advertised.auth_methods {
+            publications.redact(&mut method.id);
+            publications.redact(&mut method.name);
+        }
+    }
+    Ok(advertised)
 }
 
 /// Applies the agent config to what the agent advertised: the version gate,

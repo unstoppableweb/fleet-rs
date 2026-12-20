@@ -1250,6 +1250,37 @@ fn failed_completion_preserves_retryability_in_either_order() {
     }
 }
 
+#[tokio::test]
+async fn capacity_hint_precedes_failed_end_in_either_order() {
+    use crate::session::tests::replay_failure;
+    use fleet_harness::HarnessEvent::{CapacityHint, Event};
+
+    let capacity = "Selected model is at capacity. Please try a different model.";
+    let wrapped = format!("prefix: {capacity}");
+    for early in [false, true] {
+        for message in [capacity, wrapped.as_str()] {
+            let error = json!({"message": message, "additionalDetails": "provider detail"});
+            let (turn, events) = replay_failure(error, early).await;
+            let [
+                Event(EventKind::TurnStarted { .. }),
+                hints @ ..,
+                Event(EventKind::TurnEnded {
+                    turn: ended,
+                    outcome,
+                    ..
+                }),
+            ] = events.as_slice()
+            else {
+                panic!("expected a failed turn: {events:?}");
+            };
+            assert_eq!(*ended, turn);
+            assert!(matches!(outcome, TurnOutcome::Failed { .. }));
+            let expected = (message == capacity).then_some(CapacityHint { turn });
+            assert_eq!(hints, expected.as_slice(), "early={early}");
+        }
+    }
+}
+
 #[test]
 fn only_bound_usage_limit_completions_notify() {
     let completion = json!({"method": "turn/completed", "params": {"threadId": "th-1", "turn": {

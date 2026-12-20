@@ -29,6 +29,13 @@
 use std::io;
 use std::process::ExitStatus;
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::LazyLock;
+#[cfg(unix)]
+use std::time::Duration;
+
+#[cfg(unix)]
+use parking_lot::{Condvar, Mutex};
 
 #[cfg(not(windows))]
 use tokio::process::Command;
@@ -160,38 +167,144 @@ impl PolledLeader {
 impl Drop for PolledLeader {
     /// The reaper task is gone (runtime teardown) before the leader was
     /// reaped: kill its group while it is unreaped, close the gate, then kill
-    /// the leader through its own handle and reap it, on a short-lived thread
-    /// or, when no thread can start, inline. Never drops it unreaped.
+    /// the leader through its own handle if ownership is confirmed. The
+    /// persistent reaper polls until the child can be reaped.
     fn drop(&mut self) {
         let Some(child) = self.child.take() else {
             return;
         };
         let owned = self.gate.kill_and_close();
-        // `spawn` drops its closure when it fails: the handle stays here.
-        let slot = Arc::new(parking_lot::Mutex::new(Some(child)));
-        let for_thread = Arc::clone(&slot);
-        let started = std::thread::Builder::new()
-            .name("fleet-proc-reap".into())
-            .spawn(move || kill_and_reap(&for_thread, owned));
-        if let Err(error) = started {
-            tracing::warn!(%error, "no thread to reap a dropped child; reaping it inline");
-            kill_and_reap(&slot, owned);
+        reap_dropped_child(child, owned);
+    }
+}
+
+#[cfg(unix)]
+type ReapWorker = Box<dyn FnOnce() + Send>;
+
+#[cfg(unix)]
+#[derive(Default)]
+struct ReapQueue {
+    pending: Vec<RawChild>,
+    alive: bool,
+    closed: bool,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct ReapHub {
+    queue: Mutex<ReapQueue>,
+    wake: Condvar,
+    #[cfg(test)]
+    after_poll: Mutex<Option<ReapWorker>>,
+}
+
+#[cfg(unix)]
+static REAP_HUB: LazyLock<Arc<ReapHub>> = LazyLock::new(|| Arc::new(ReapHub::default()));
+
+/// Returns whether a child must stay parked after `try_wait()`: reaped
+/// (`Ok(Some)`) and confirmed `ECHILD` drop the handle, while still-running
+/// (`Ok(None)`) and inconclusive wait errors retain it for retry.
+#[cfg(unix)]
+fn keep_after_try_wait(result: &io::Result<Option<ExitStatus>>) -> bool {
+    match result {
+        Ok(Some(_)) => false,
+        Ok(None) => true,
+        Err(err) => err.raw_os_error() != Some(rustix::io::Errno::CHILD.raw_os_error()),
+    }
+}
+
+#[cfg(unix)]
+impl ReapHub {
+    fn enqueue(
+        self: &Arc<Self>,
+        child: RawChild,
+        owned: bool,
+        start: impl FnOnce(ReapWorker) -> io::Result<()>,
+    ) {
+        let mut queue = self.queue.lock();
+        queue.pending.push(child);
+        self.wake.notify_one();
+        if queue.alive {
+            return;
+        }
+
+        let hub = Arc::clone(self);
+        match start(Box::new(move || reap_loop(&hub))) {
+            Ok(()) => queue.alive = true,
+            Err(error) => {
+                let inline = if owned { queue.pending.pop() } else { None };
+                drop(queue);
+                tracing::warn!(%error, "could not start dropped-child reaper");
+                if let Some(mut child) = inline {
+                    let _ = child.wait();
+                }
+            }
         }
     }
 }
 
-/// Kills the child through its own handle (one pid, never its group: the
-/// gate is closed) only when the gate saw it still ours (`owned`), then reaps
-/// it. The kill bounds the wait; a child that is not ours (`ECHILD`) gets no
-/// signal and its wait returns at once.
 #[cfg(unix)]
-fn kill_and_reap(slot: &parking_lot::Mutex<Option<std::process::Child>>, owned: bool) {
-    if let Some(mut child) = slot.lock().take() {
-        if owned {
-            let _ = child.kill();
+fn reap_loop(hub: &ReapHub) {
+    struct AliveGuard<'a>(parking_lot::MutexGuard<'a, ReapQueue>);
+    impl Drop for AliveGuard<'_> {
+        fn drop(&mut self) {
+            // Clear liveness before unlocking, including on unwind.
+            self.0.alive = false;
         }
-        let _ = child.wait();
     }
+
+    let mut alive = AliveGuard(hub.queue.lock());
+    let queue = &mut alive.0;
+    loop {
+        queue
+            .pending
+            .retain_mut(|child| keep_after_try_wait(&child.try_wait()));
+        #[cfg(test)]
+        if let Some(after_poll) = hub.after_poll.lock().take() {
+            after_poll();
+        }
+        if queue.pending.is_empty() {
+            if queue.closed {
+                return;
+            }
+            hub.wake.wait(queue);
+        } else {
+            hub.wake.wait_for(queue, Duration::from_millis(25));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn reap_with(
+    hub: &Arc<ReapHub>,
+    mut child: RawChild,
+    owned: bool,
+    start: impl FnOnce(ReapWorker) -> io::Result<()>,
+) {
+    if owned {
+        let _ = child.kill();
+    }
+    if keep_after_try_wait(&child.try_wait()) {
+        hub.enqueue(child, owned, start);
+    }
+}
+
+#[cfg(unix)]
+fn reap_dropped_child(child: RawChild, owned: bool) {
+    reap_with(&REAP_HUB, child, owned, |run| {
+        std::thread::Builder::new()
+            .name("fleet-proc-reap".into())
+            .spawn(run)
+            .map(drop)
+    });
+}
+
+/// Kills a confirmed owned child through its handle after the gate closed,
+/// then reaps it.
+#[cfg(unix)]
+fn kill_and_reap(mut child: RawChild) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// A leader on targets without the portable or Windows Job Object path.
@@ -434,6 +547,193 @@ pub(crate) fn register(child: RawChild, kind: ReaperKind) -> io::Result<Spawned>
 type Pipes = (Option<ChildStdin>, Option<ChildStdout>, Option<ChildStderr>);
 
 #[cfg(unix)]
+fn cleanup_registration(mut child: RawChild, owned: bool) {
+    if owned {
+        kill_and_reap(child);
+    } else if keep_after_try_wait(&child.try_wait()) {
+        reap_dropped_child(child, false);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn registration_cleanup_respects_ownership() {
+    use crate::sys::{ChildState, child_state, owned_by_handle};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    for state in [ChildState::Running, ChildState::Unknown] {
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("start fixture");
+        let pid = child.id();
+        let stdin = child.stdin.take().expect("hold stdin open");
+        let (done, finished) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            cleanup_registration(child, owned_by_handle(state));
+            let _ = done.send(child_state(pid));
+        });
+        let observed = finished.recv_timeout(Duration::from_secs(1));
+        if observed.is_err() {
+            drop(stdin);
+            let _ = worker.join();
+            panic!("cleanup blocked on unknown ownership");
+        }
+        worker.join().expect("cleanup thread");
+        let observed = observed.expect("cleanup thread exited before sending state");
+        if state == ChildState::Running {
+            drop(stdin);
+            assert_eq!(observed, ChildState::NotOurs);
+        } else {
+            assert_eq!(observed, ChildState::Running);
+            drop(stdin);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while child_state(pid) != ChildState::NotOurs && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                child_state(pid),
+                ChildState::NotOurs,
+                "unknown-ownership child must be reaped without caller wait()"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+fn deferred_fixture() -> (RawChild, std::process::ChildStdin) {
+    let mut child = std::process::Command::new("/bin/cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("start fixture");
+    let stdin = child.stdin.take().expect("hold stdin open");
+    (child, stdin)
+}
+
+#[cfg(unix)]
+#[test]
+fn isolated_reaper_falls_back_when_worker_cannot_start() {
+    use crate::sys::{ChildState, child_state};
+    use std::sync::mpsc;
+
+    let (child, stdin) = deferred_fixture();
+    let pid = child.id();
+    let (done, finished) = mpsc::channel();
+    let hub = Arc::new(ReapHub::default());
+    let failed = Arc::clone(&hub);
+    let worker = std::thread::spawn(move || {
+        let fail = |_: ReapWorker| Err(io::ErrorKind::Other.into());
+        let (mut owned, _input) = deferred_fixture();
+        let owned_pid = owned.id();
+        owned.kill().unwrap();
+        // Exercise enqueue directly: the fast path might reap the killed child.
+        failed.enqueue(owned, true, fail);
+        assert_eq!(child_state(owned_pid), ChildState::NotOurs);
+        reap_with(&failed, child, false, fail);
+        let _ = done.send(child_state(pid));
+    });
+    let observed = finished.recv_timeout(Duration::from_secs(2));
+    if observed.is_err() {
+        drop(stdin);
+        let _ = worker.join();
+        panic!("unowned fallback blocked on live child");
+    }
+    worker.join().expect("fallback thread");
+    assert_eq!(observed.unwrap(), ChildState::Running);
+    let mut queue = hub.queue.lock();
+    assert!(!queue.alive);
+    assert_eq!(queue.pending.len(), 1);
+    let mut child = queue.pending.pop().unwrap();
+    drop(queue);
+    drop(stdin);
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+}
+
+#[cfg(unix)]
+#[test]
+fn isolated_reaper_recovers_from_active_worker_unwind() {
+    use crate::sys::{ChildState, child_state};
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    let hub = Arc::new(ReapHub::default());
+    let (polled, observed) = mpsc::channel();
+    *hub.after_poll.lock() = Some(Box::new(move || {
+        polled.send(()).unwrap();
+        panic!("injected reaper unwind after polling");
+    }));
+
+    let (child, stdin) = deferred_fixture();
+    let pid = child.id();
+    let mut worker = None;
+    reap_with(&hub, child, false, |run| {
+        worker = Some(std::thread::spawn(run));
+        Ok(())
+    });
+    observed
+        .recv_timeout(Duration::from_secs(2))
+        .expect("first worker polled the deferred child");
+    assert!(worker.take().unwrap().join().is_err());
+    {
+        let queue = hub.queue.lock();
+        assert!(!queue.alive);
+        assert_eq!(queue.pending.len(), 1);
+    }
+    assert_eq!(child_state(pid), ChildState::Running);
+
+    let (polled, observed) = mpsc::channel();
+    *hub.after_poll.lock() = Some(Box::new(move || polled.send(()).unwrap()));
+    let (trigger, trigger_input) = deferred_fixture();
+    let trigger_pid = trigger.id();
+    reap_with(&hub, trigger, false, |run| {
+        worker = Some(std::thread::spawn(run));
+        Ok(())
+    });
+    let worker = worker.expect("second worker started");
+    observed
+        .recv_timeout(Duration::from_secs(2))
+        .expect("replacement worker polled the deferred children");
+    drop(stdin);
+    drop(trigger_input);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while child_state(pid) != ChildState::NotOurs || child_state(trigger_pid) != ChildState::NotOurs
+    {
+        assert!(
+            Instant::now() < deadline,
+            "replacement reaper did not drain"
+        );
+        std::thread::yield_now();
+    }
+    hub.queue.lock().closed = true;
+    hub.wake.notify_one();
+    while !worker.is_finished() {
+        assert!(Instant::now() < deadline, "replacement reaper did not exit");
+        std::thread::yield_now();
+    }
+    worker.join().expect("replacement reaper");
+    assert!(!hub.queue.lock().alive);
+}
+
+#[cfg(unix)]
+#[test]
+fn non_echild_wait_error_retains_handle() {
+    let eintr = io::Error::from_raw_os_error(rustix::io::Errno::INTR.raw_os_error());
+    let echild = io::Error::from_raw_os_error(rustix::io::Errno::CHILD.raw_os_error());
+    assert!(
+        keep_after_try_wait(&Err(eintr)),
+        "non-ECHILD wait error must retain child handle"
+    );
+    assert!(
+        !keep_after_try_wait(&Err(echild)),
+        "confirmed ECHILD should drop child handle"
+    );
+}
+
+#[cfg(unix)]
 fn register_pipes(mut child: RawChild) -> io::Result<(RawChild, Pipes)> {
     // Wrapping the pipes registers them with the reactor and can fail; the
     // child must not be left running unwatched when it does.
@@ -447,9 +747,8 @@ fn register_pipes(mut child: RawChild) -> io::Result<(RawChild, Pipes)> {
     match pipes {
         Ok(pipes) => Ok((child, pipes)),
         Err(error) => {
-            // Our own unreaped child, through its own handle.
-            let _ = child.kill();
-            let _ = child.wait();
+            let owned = Gate::new(child.id()).kill_and_close();
+            cleanup_registration(child, owned);
             Err(error)
         }
     }
@@ -1283,7 +1582,7 @@ mod kqueue {
             assert!(!is_tracked(reaper, pid));
             assert!(!gate.is_open());
             let status = within("the status", waiter.wait()).await.expect("status");
-            assert!(status.success());
+            assert_eq!(status.code(), Some(0));
         }
 
         /// An entry whose id does not match stays in the table: a late event

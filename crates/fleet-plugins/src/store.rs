@@ -513,15 +513,26 @@ fn unique_suffix() -> String {
 // ── filesystem helpers ──
 
 fn write_tree(base: &Path, files: &FileMap) -> Result<(), StoreError> {
+    let mut created = std::collections::HashSet::new();
     let mut dirs = std::collections::BTreeSet::new();
     for (path, bytes) in files {
-        let dest = path.to_path(base);
-        if let Some(parent) = dest.parent()
-            && dirs.insert(parent.to_path_buf())
-        {
-            fs::create_dir_all(parent).map_err(io_err("create directory", parent))?;
+        let raw = path.as_str();
+        let mut dir_path = base.to_path_buf();
+        for (idx, _) in raw.match_indices('/') {
+            let prefix = &raw[..idx];
+            let seg = prefix.rsplit_once('/').map_or(prefix, |(_, s)| s);
+            dir_path.push(seg);
+            if created.insert(prefix) {
+                fs::create_dir(&dir_path).map_err(io_err("create directory", &dir_path))?;
+                dirs.insert(dir_path.clone());
+            }
         }
-        let mut file = File::create(&dest).map_err(io_err("create file", &dest))?;
+        let dest = path.to_path(base);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+            .map_err(io_err("create file", &dest))?;
         file.write_all(bytes).map_err(io_err("write file", &dest))?;
         file.sync_all().map_err(io_err("fsync file", &dest))?;
     }
@@ -684,5 +695,82 @@ mod tests {
 
         assert_eq!(mode(&root), 0o555);
         discard_tree(&root);
+    }
+}
+
+#[cfg(test)]
+mod staging_tests {
+    use fleet_test_tempdir as tempfile;
+
+    use super::*;
+    use crate::error::FileMapError;
+    use crate::filemap::FileMapExt;
+
+    #[test]
+    fn write_tree_creates_files_exclusively() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("README.md");
+        fs::write(&existing, "first").unwrap();
+        let mut files = FileMap::new();
+        let name = if cfg!(windows) {
+            "readme.md"
+        } else {
+            "README.md"
+        };
+        files.insert_text(name, "second").unwrap();
+        let err = write_tree(dir.path(), &files).unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::Io { op: "create file", ref source, .. }
+                if source.kind() == io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "first");
+    }
+
+    #[test]
+    fn write_tree_creates_directories_exclusively() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("Dir")).unwrap();
+        let mut files = FileMap::new();
+        let p = ["Dir/a.md", "dir/a.md"][usize::from(cfg!(windows))];
+        files.insert_text(p, "x").unwrap();
+        let err = write_tree(dir.path(), &files).unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::Io { op: "create directory", ref source, .. }
+                if source.kind() == io::ErrorKind::AlreadyExists
+        ));
+        assert!(!dir.path().join("Dir").join("a.md").exists());
+    }
+
+    #[test]
+    fn ingest_map_rejects_case_aliases_and_windows_depth_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PluginStore::open(dir.path().join("store")).unwrap();
+        let mut alias = FileMap::new();
+        alias
+            .insert_text(".claude-plugin/plugin.json", r#"{"name":"p"}"#)
+            .unwrap();
+        alias.insert_text("README.md", "a").unwrap();
+        alias.insert_text("readme.md", "b").unwrap();
+        assert!(matches!(
+            store.ingest_map(&alias),
+            Err(StoreError::FileMap(FileMapError::CaseCollision(..)))
+        ));
+        #[cfg(windows)]
+        {
+            let mut deep = FileMap::new();
+            deep.insert_text(".claude-plugin/plugin.json", r#"{"name":"p"}"#)
+                .unwrap();
+            deep.insert_text(&format!("{}f.md", "a/".repeat(65)), "x")
+                .unwrap();
+            assert!(matches!(
+                store.ingest_map(&deep),
+                Err(StoreError::FileMap(FileMapError::MaxDepthExceeded {
+                    depth: 65,
+                    limit: 64
+                }))
+            ));
+        }
     }
 }

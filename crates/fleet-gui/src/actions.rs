@@ -31,6 +31,8 @@ actions!(
         OpenSettings,
         NextSettingsSection,
         PrevSettingsSection,
+        FocusNavFilter,
+        OpenNavFilter,
     ]
 );
 
@@ -39,6 +41,12 @@ pub const OVERLAY_CONTEXT: &str = "Overlay";
 
 /// Key context of the sidebar list.
 pub const SIDEBAR_CONTEXT: &str = "Sidebar";
+
+/// Key context of the sidebar's search row (the field and its Filter button).
+pub const NAV_SEARCH_CONTEXT: &str = "NavSearch";
+
+/// Key context of the sidebar's Filter button while it has the keyboard.
+pub const NAV_FILTER_CONTEXT: &str = "NavFilter";
 
 /// Registers every key binding.
 pub fn bind_keys(cx: &mut App) {
@@ -87,5 +95,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("l", ExpandOrChild, Some(SIDEBAR_CONTEXT)),
         KeyBinding::new("enter", Activate, Some(SIDEBAR_CONTEXT)),
         KeyBinding::new("space", Activate, Some(SIDEBAR_CONTEXT)),
+        KeyBinding::new("tab", FocusNavFilter, Some(NAV_SEARCH_CONTEXT)),
+        KeyBinding::new("enter", OpenNavFilter, Some(NAV_FILTER_CONTEXT)),
+        KeyBinding::new("space", OpenNavFilter, Some(NAV_FILTER_CONTEXT)),
+        KeyBinding::new("down", OpenNavFilter, Some(NAV_FILTER_CONTEXT)),
     ]);
 }

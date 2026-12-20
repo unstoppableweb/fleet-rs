@@ -1232,6 +1232,7 @@ struct ActiveTurn {
     /// applies to a later turn).
     model: Option<CompactString>,
     effort: Option<CompactString>,
+    speed: fleet_core::SessionSpeed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1258,7 +1259,7 @@ impl ActiveTurn {
         Some(IngestCapture {
             started_at: self.started_at,
             delegations: self.delegations,
-            model: self.model.take(),
+            model: self.model.take().as_deref().map(clip_model),
         })
     }
 }
@@ -1584,6 +1585,7 @@ pub(super) struct Actor {
     /// notice): when it resets (Unix seconds), if the harness said.
     limit_hit: Option<LimitHit>,
     retry_hint: Option<u16>,
+    capacity_hint: Option<TurnId>,
     last_usage_stop_at: Option<Timestamp>,
     usage_turn_started: Option<(TurnId, std::time::Instant)>,
     /// `final_message` is a proposed plan: a later message does not replace
@@ -1791,6 +1793,7 @@ impl Actor {
             final_message: None,
             limit_hit: None,
             retry_hint: None,
+            capacity_hint: None,
             last_usage_stop_at,
             usage_turn_started: None,
             final_is_plan: false,
@@ -2639,7 +2642,7 @@ impl Actor {
                 let _ = reply.send(stored);
             }
             Command::Notice { notice, reply } => {
-                let result = if notice.code == crate::scheduled::RETRY_EXHAUSTED_CODE {
+                let result = if crate::scheduled::retain_retry_notice(&notice) {
                     self.flush_items().await;
                     self.emitter.retain_notice(self.env.store(), *notice).await
                 } else {
@@ -2975,10 +2978,10 @@ impl Actor {
         patch: &RowPatch,
         mode_edit: Option<super::index::ModeEditPending>,
     ) -> Result<Session, CallError> {
-        patch.check_settings(
-            &self.live.row.lock(),
-            self.live.background_truncated.load(Ordering::Acquire),
-        )?;
+        {
+            let row = self.live.row.lock();
+            patch.check_settings(&row, self.live.background_truncated.load(Ordering::Acquire))?;
+        }
         let model_edit = !(patch.model.is_keep() && patch.reasoning_effort.is_keep());
         let mut adjusted: Option<RowPatch> = None;
         // Daemon change for the model guard (PR #173): during a model fault,
@@ -3007,6 +3010,7 @@ impl Actor {
                 }
             }
         }
+        let unadjusted = adjusted.is_none();
         let patch = adjusted.as_ref().unwrap_or(patch);
         let recorded = recorded_attempt(&self.live.row.lock());
         self.approval_mode = patch.permission_mode;
@@ -3016,6 +3020,8 @@ impl Actor {
         {
             // A downgrade withdraws automatic authority before anything else.
             self.automatic_withdrawn = true;
+            self.live.jobs_revoked.store(true, Ordering::Release);
+            self.env.jobs.stop(self.id).await;
         }
         let deferred_mode = match patch.permission_mode {
             Some(mode) if mode != self.live.settings.lock().mode => {
@@ -3057,6 +3063,8 @@ impl Actor {
         }
         let (snapshot, changes_model_settings, previous_handoff) = {
             let mut guard = self.live.row.lock();
+            let truncated = self.live.background_truncated.load(Ordering::Acquire);
+            patch.check_settings(&guard, truncated)?;
             patch.check_live_focus(
                 &guard,
                 self.env.deps.config.delegation,
@@ -3065,7 +3073,7 @@ impl Actor {
             let before = guard.permission_mode;
             let previous_handoff = guard.handoff.clone();
             let previous_pinned = guard.pinned;
-            let changes_model_settings = adjusted.is_none()
+            let changes_model_settings = unadjusted
                 && ((!patch.model.is_keep() && patch.model.value() != guard.model.as_ref())
                     || (!patch.reasoning_effort.is_keep()
                         && patch.reasoning_effort.value() != guard.reasoning_effort.as_ref()));
@@ -3092,7 +3100,7 @@ impl Actor {
             // once it is stored: a listing never shows a pin the store has
             // not kept, and a refused write leaves nothing to undo.
             guard.pinned = previous_pinned;
-            self.env.mode_changed(before, guard.permission_mode);
+            self.env.mode_changed(&self.live, before, &guard);
             (snapshot, changes_model_settings, previous_handoff)
         };
         // This is the requested row mode, including a mode that only takes
@@ -3264,6 +3272,20 @@ impl Actor {
         if scheduled && self.is_busy() && !options.is_some_and(|o| o.steer) {
             return Err(CallError::Busy(self.busy_send()));
         }
+        if hold_if_busy
+            && let Some(options) = options
+            && (options.if_state.is_none() || actual == fleet_protocol::SessionStateKind::Running)
+            && !hidden
+            && !self.charged_input_unknown()
+            && !cancel.is_cancelled()
+        {
+            if self.hold_input(turn, input, options) {
+                return Ok(StartTurnOutcome::Held(turn));
+            }
+            super::ops::check_state(self.id, actual, Some(options))
+                .map_err(ServiceError::not_sent)?;
+            return Err(CallError::Busy(self.busy_send()));
+        }
         super::ops::check_state(self.id, actual, options).map_err(ServiceError::not_sent)?;
         if hidden {
             return Err(super::tabs::hidden_conflict(self.id).not_sent().into());
@@ -3274,9 +3296,6 @@ impl Actor {
         let continuation = options.is_some() && additions.dispatch_fence.is_some();
         let steering = !continuation && self.is_busy() && options.is_some_and(|o| o.steer);
         if self.is_busy() && !steering {
-            if hold_if_busy && !cancel.is_cancelled() && self.hold_input(turn, input) {
-                return Ok(StartTurnOutcome::Held(turn));
-            }
             return Err(CallError::Busy(self.busy_send()));
         }
         // Only the raw compact-command refusal precedes steering capability.
@@ -3300,7 +3319,10 @@ impl Actor {
         }
         // A pending harness handoff: the caller parks this harness and the
         // open that follows applies it (nothing is sent here).
+        let capacity_retry =
+            matches!(&additions.dispatch_fence, Some(fence) if fence.capacity.is_some());
         let handoff_pending = hands_off
+            && !capacity_retry
             && !steering
             && self
                 .live
@@ -3400,7 +3422,9 @@ impl Actor {
         } else {
             // Check the resolved caller input before broker notices and mail
             // can obscure a local refusal or cause a deferred restart.
-            let prepared = if held_first {
+            let prepared = if capacity_retry {
+                super::PreparedTurn::unchanged(input)
+            } else if held_first {
                 self.env
                     .prepare_restart_turn(self.id, input, self.live.autonomy().ceiling)
             } else {
@@ -4362,10 +4386,26 @@ impl Actor {
                     let generation = self.env.deps.credentials.authority_generation();
                     let verdicts =
                         futures::future::join_all(riders.iter().map(|rider| (rider.guard)())).await;
-                    let own = match &guard {
+                    let mut own = match &guard {
                         Some(guard) => guard().await,
                         None => Ok(()),
                     };
+                    if own.is_ok()
+                        && let Some(expected) = dispatch_fence
+                            .as_ref()
+                            .and_then(|fence| fence.capacity.as_ref())
+                    {
+                        let requested = self.live.row.lock().permission_mode;
+                        let applied = self.live.settings.lock();
+                        if !expected.matches_mode(requested, applied.mode)
+                            || applied.model != expected.model
+                            || self.live.route_digest != expected.route_digest
+                            || applied.model.as_ref().map(|name| self.model_sent(name))
+                                != expected.resolved
+                        {
+                            own = Err(ServiceError::conflict("capacity retry settings changed"));
+                        }
+                    }
                     let checked = (own, verdicts);
                     #[cfg(feature = "test-support")]
                     self.env.verdicts_pause.pause(self.id).await;
@@ -6548,7 +6588,7 @@ impl Actor {
             if row.permission_mode != implement.target {
                 row.set_permission_mode(implement.target);
                 self.env
-                    .mode_changed(previous.permission_mode, implement.target);
+                    .mode_changed(&self.live, previous.permission_mode, &row);
             }
             row.pending_plan = Some(PendingPlan {
                 implementing: Some(PlanImplement {
@@ -6865,7 +6905,7 @@ impl Actor {
             let mut row = self.live.row.lock();
             let before = row.permission_mode;
             row.set_permission_mode(mode);
-            self.env.mode_changed(before, mode);
+            self.env.mode_changed(&self.live, before, &row);
             row.clone()
         };
         self.live.sync_process_floor();
@@ -7268,6 +7308,9 @@ impl Actor {
             });
         }
         self.live.set_phase(Phase::Closing);
+        if mode == CloseMode::Stop || policy == ClosePolicy::Handoff {
+            self.env.jobs.stop(self.id).await;
+        }
         if let ClosePolicy::Shutdown { mid_turn } = policy {
             self.refresh_shutdown_interruption(mode, mid_turn);
             Box::pin(self.prepare_shutdown(mode, cutoff)).await;
@@ -7771,6 +7814,7 @@ impl Actor {
                 self.on_background(tasks, truncated);
             }
             HarnessEvent::RetryHint { status } => self.retry_hint = Some(status),
+            HarnessEvent::CapacityHint { turn } => self.capacity_hint = Some(turn),
             HarnessEvent::AutomaticWithdrawn { at_open } => self.on_automatic_withdrawn(at_open),
             HarnessEvent::ModelFault {
                 origin,
@@ -7848,6 +7892,8 @@ impl Actor {
         if std::mem::replace(&mut self.harness_withdrawal_seen, true) {
             return;
         }
+        self.live.jobs_revoked.store(true, Ordering::Release);
+        self.env.jobs.revoke(self.id);
         self.automatic_withdrawn = true;
         if self.live.row.lock().permission_mode != PermissionMode::FullAccess {
             return;
@@ -7891,6 +7937,7 @@ impl Actor {
         self.usage_turn_started = Some((turn, started_at));
         self.limit_hit = None;
         self.retry_hint = None;
+        self.capacity_hint = None;
     }
 
     /// The session's harness for its quota: a session that named no agent
@@ -8113,12 +8160,9 @@ impl Actor {
             self.mark_usage_turn_started(turn);
         }
         self.last_error = None;
-        let (model, effort) = {
+        let (model, effort, speed) = {
             let applied = self.live.settings.lock();
-            (
-                applied.model.as_deref().map(clip_model),
-                applied.effort.clone(),
-            )
+            (applied.model.clone(), applied.effort.clone(), applied.speed)
         };
         self.turn = Some(ActiveTurn {
             id: turn,
@@ -8130,6 +8174,7 @@ impl Actor {
             // restart is in the row but not applied yet.
             model,
             effort,
+            speed,
         });
         if accepted {
             self.accept_turn(turn, continuation);
@@ -9656,12 +9701,13 @@ impl Actor {
                 tokens.effort.clone_from(&active.effort);
             }
         }
-        let (background, delegate, endpoint) = {
+        let (background, delegate, endpoint, native_sign_in) = {
             let row = self.live.row.lock();
             (
                 !row.background.is_empty(),
                 row.parent.is_some(),
                 row.endpoint,
+                row.native_sign_in,
             )
         };
         let pending = matches!(&self.pending_turn, Some((t, _)) if *t == turn);
@@ -9855,6 +9901,30 @@ impl Actor {
             None
         };
         let interrupted = known && self.accepted_interrupt.take() == Some(turn);
+        let capacity_hint = self.capacity_hint.take() == Some(turn);
+        let capacity = self
+            .turn
+            .as_ref()
+            .filter(|active| {
+                capacity_hint
+                    && active.id == turn
+                    && delegate
+                    && !interrupted
+                    && source == TurnEndSource::Provider
+                    && matches!(outcome, TurnOutcome::Failed { .. })
+                    && self.live.row.lock().harness.kind == HarnessKind::Codex
+            })
+            .and_then(|active| {
+                let mode = (*self.live.turn_mode.lock())?;
+                let model = &active.model;
+                let resolved = model.as_ref().map(|name| self.model_sent(name));
+                let mut names = model.iter().chain(&resolved);
+                if names.any(|name| name.trim().is_empty()) {
+                    return None;
+                }
+                let models = (model.clone(), resolved);
+                Some((models, active.effort.clone(), (mode, active.speed)))
+            });
         let (shutting_down, hit) = if let Some((resets_at, limit_kind, short_retry_after)) =
             stop_evidence.filter(|(reset, _, short)| !(interrupted && reset.is_none() && *short))
         {
@@ -10003,20 +10073,27 @@ impl Actor {
             let parent = self.live.row.lock().parent;
             let closing = self.closing.is_some();
             self.cut_turn |= closing;
-            hooks.turn_ended(TurnEnd {
+            let event = TurnEnd {
                 session: self.id,
                 endpoint,
                 parent,
                 turn,
                 outcome,
-                retry: retry_hinted && !interrupted,
+                retry: (capacity.is_some() || retry_hinted && !capacity_hint) && !interrupted,
                 source,
                 owned,
                 final_message,
                 closing,
                 report_wait_close: self.closing_report_wait(),
                 background,
-            });
+            };
+            if let Some((models, effort, settings)) = capacity {
+                let harness = self.live.row.lock().harness.clone();
+                let route = (native_sign_in, self.live.route_digest);
+                hooks.capacity_turn_ended(event, harness, models, effort, settings, route);
+            } else {
+                hooks.turn_ended(event);
+            }
             if uncharged_released {
                 hooks.uncharged_turn_released(self.id, turn, true);
             }
@@ -10770,6 +10847,9 @@ impl Actor {
             at_open: false,
         })
         .await?;
+        // `save_choice_update` saved the confirmed model and effort to the live row.
+        // `edit` uses `check_settings` for the handoff edit.
+        shown.validated_settings = None;
         Ok(shown)
     }
 
@@ -10864,7 +10944,7 @@ impl Actor {
                     row.authorized_mode = Some(authorized);
                     raised_above = Some(authorized);
                 }
-                self.env.mode_changed(before, mode);
+                self.env.mode_changed(&self.live, before, &row);
                 Some(row.clone())
             }
         };
@@ -11233,6 +11313,10 @@ impl Actor {
             },
         };
         self.drop_background();
+        if terminal != SessionState::Parked || requested.is_none() {
+            self.live.jobs_revoked.store(true, Ordering::Release);
+            self.env.jobs.stop(self.id).await;
+        }
         if terminal == SessionState::Parked
             && self
                 .closing
@@ -12460,6 +12544,7 @@ mod tests {
             ingest_captured: false,
             model: Some(CompactString::from("model-at-start")),
             effort: None,
+            speed: fleet_core::SessionSpeed::Normal,
         }
     }
 

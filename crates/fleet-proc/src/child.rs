@@ -304,8 +304,8 @@ impl Child {
         self.shared.shutdown(ladder).await
     }
 
-    /// The most recent stderr output (bounded; starts on a line boundary
-    /// once old output has been discarded).
+    /// Bounded stderr text. After overflow, trim the first partial
+    /// line when possible, except for private capture.
     #[must_use]
     pub fn stderr_tail(&self) -> String {
         self.shared.stderr.tail()
@@ -315,6 +315,12 @@ impl Child {
     #[must_use]
     pub fn stderr_dropped_bytes(&self) -> u64 {
         self.shared.stderr.dropped()
+    }
+
+    /// Capture overflowed, failed, or timed out before EOF.
+    #[must_use]
+    pub fn stderr_truncated(&self) -> bool {
+        self.shared.stderr.truncated()
     }
 }
 

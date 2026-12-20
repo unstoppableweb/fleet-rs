@@ -790,10 +790,11 @@ impl Env {
             let endpoint_id = endpoint.as_ref().map(crate::endpoints::Prepared::id);
             if let Some(choice) = &select
                 && (harness.kind != HarnessKind::Acp
-                    || driver.confirms_settings(harness.agent.as_deref())
-                    || !choice.offered_by(
-                        &driver.select_options_for_route(harness.agent.as_deref(), endpoint_id),
-                    ))
+                    || !choice.offered_by(&self.deps.endpoints.select_options(
+                        driver,
+                        harness.agent.as_deref(),
+                        endpoint_id,
+                    )))
             {
                 return Err(ServiceError::invalid(endpoint::NO_SELECT).not_sent());
             }

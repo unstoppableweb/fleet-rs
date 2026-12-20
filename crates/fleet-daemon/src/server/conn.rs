@@ -68,11 +68,12 @@ pub(super) fn serve(
     stream: Stream,
     id: u64,
     guard: ConnGuard,
+    #[cfg(windows)] accepted_at: u64,
 ) -> impl std::future::Future<Output = ()> + Send {
     #[cfg(windows)]
     let handshake_deadline = Instant::now() + shared.opts.handshake_timeout;
     #[cfg(windows)]
-    let captured = super::win_pipe::capture_peer_process(&stream);
+    let captured = super::win_pipe::capture_peer_process(&stream, accepted_at);
     let span = tracing::info_span!(
         "conn",
         id,
@@ -150,6 +151,18 @@ async fn win_verify<T: Send + 'static>(
     let _ = stream.disconnect();
     tracing::info!("handshake timed out or verification failed");
     None
+}
+
+#[cfg(windows)]
+fn lifecycle_caller_for_accept_skew(c: crate::ctx::Caller, skew: bool) -> crate::ctx::Caller {
+    let u = crate::ctx::Caller::Unverified {
+        conflicting_session_evidence: true,
+    };
+    if skew && matches!(c, crate::ctx::Caller::Unverified { .. }) {
+        u
+    } else {
+        c
+    }
 }
 
 #[cfg(windows)]
@@ -231,7 +244,7 @@ async fn serve_inner(
         )
     };
     #[cfg(windows)]
-    let (mut reader, mut write_half, peer, uid, _guard) = {
+    let (mut reader, mut write_half, (peer, skew), uid, _guard) = {
         let captured = match captured {
             Ok(captured) => captured,
             Err(reject) => {
@@ -239,7 +252,7 @@ async fn serve_inner(
                 return;
             }
         };
-        let peer_pid = captured.pid;
+        let (peer_pid, skew) = (captured.pid, captured.created_after_accept);
         let dup_pipe = match super::win_pipe::duplicate_pipe_handle(&stream) {
             Ok(dup) => dup,
             Err(error) => {
@@ -257,24 +270,8 @@ async fn serve_inner(
         let sess = shared.sessions.clone();
         let run_verify = move |cancel: Arc<std::sync::atomic::AtomicBool>| {
             use std::os::windows::io::AsHandle as _;
-            super::win_pipe::verify_captured_peer_binding(
-                dup_pipe.as_handle(),
-                &captured,
-                job.as_deref(),
-            )
-            .and_then(|in_job| {
-                if cancel.load(Ordering::Acquire) {
-                    return Err(super::win_pipe::PeerReject::NotAlive);
-                }
-                Ok(super::peer::classify_windows_blocking(
-                    Some(captured.pid),
-                    Some(captured.handle.as_handle()),
-                    me,
-                    in_job,
-                    &sess,
-                    &cancel,
-                ))
-            })
+            let (p, j) = (dup_pipe.as_handle(), job.as_deref());
+            super::win_pipe::verify_and_classify_peer(p, &captured, me, j, &sess, &cancel)
         };
         let dl = handshake_deadline;
         let (class, guard) = match win_verify(&stream, guard, dl, true, run_verify).await {
@@ -288,7 +285,8 @@ async fn serve_inner(
         let (rh, wh) = tokio::io::split(stream);
         let (dl, c) = (Some(handshake_deadline), fleet_protocol::Codec::MessagePack);
         let rd = FramedRead::new(handshake::DeadlineIo(rh, dl), ServerCodec::pre_auth(c));
-        (rd, handshake::DeadlineIo(wh, dl), class, 0u32, guard)
+        let wh = handshake::DeadlineIo(wh, dl);
+        (rd, wh, (class, skew), 0u32, guard)
     };
     // While processes of an earlier fleetd run may be alive, no caller
     // outside this daemon's own tree and session is the person.
@@ -395,6 +393,10 @@ async fn serve_inner(
             .then(|| Arc::new(crate::ctx::LocalRepair::new(uid))),
         earlier_run_hint,
     };
+    #[cfg(windows)]
+    {
+        conn.lifecycle_caller = lifecycle_caller_for_accept_skew(conn.lifecycle_caller, skew);
+    }
 
     let idle = tokio::time::sleep(opts.idle_timeout);
     tokio::pin!(idle);
@@ -455,16 +457,9 @@ async fn serve_inner(
         }
     };
 
-    // Stop forwarders first so nothing new queues behind the Goodbye.
-    if let Some(local) = &conn.local_repair {
-        local.disconnect(&conn.cancel);
-    } else {
-        conn.cancel.cancel();
-    }
     let requests = conn.requests;
     let subs = conn.subs.len();
-    drop(conn);
-    let _ = close_tx.send(Some(mode));
+    conn.close(mode, &close_tx);
     if !writer_done
         && tokio::time::timeout(opts.write_timeout + Duration::from_secs(1), &mut writer)
             .await
@@ -505,6 +500,16 @@ struct Conn {
 }
 
 impl Conn {
+    fn close(self, mode: CloseMode, close: &watch::Sender<Option<CloseMode>>) {
+        if let Some(local) = &self.local_repair {
+            local.disconnect(&self.cancel);
+        } else {
+            self.cancel.cancel();
+        }
+        drop(self);
+        let _ = close.send(Some(mode));
+    }
+
     /// Live subscriptions this connection may hold: MCP bridges multiplex
     /// many agents' waiting tools over one connection and get a higher cap.
     fn subscription_cap(&self) -> usize {
@@ -688,7 +693,9 @@ impl Conn {
         };
         let task = run_request(
             Arc::clone(&self.shared.kernel),
-            self.shared.kernel.mcp_list_guard(&ctx, &body),
+            self.shared
+                .kernel
+                .mcp_list_guard(&ctx, &body, &self.shared.stop),
             ctx,
             self.lifecycle_caller.clone(),
             id,
@@ -902,6 +909,7 @@ impl Conn {
             include_commands,
             // A session view needs no catalog changes.
             include_catalogs: false,
+            include_jobs: false,
             topics: Topics {
                 sessions: true,
                 projects: false,
@@ -1250,40 +1258,82 @@ async fn queued_reply(
     const WAIT: Duration = Duration::from_secs(30);
     let caller = ctx.caller.clone();
     let (out, pending) = mpsc::channel(1);
-    let permits = || Arc::new(Semaphore::new(1)).try_acquire_owned();
-    Box::pin(tokio::time::timeout(
-        WAIT,
-        run_request(
-            Arc::clone(&kernel),
-            kernel.mcp_list_guard(&ctx, &body),
-            ctx,
-            caller.clone(),
-            42,
-            body,
+    let (close, mode) = watch::channel(None);
+    let shutdown = CloseMode::Goodbye(GoodbyeReason::Shutdown);
+    let understands = Understands {
+        shapes: ApprovalShapes::default(),
+        queued_turn_replies: false,
+        held_turn_replies: false,
+        compact_thread_reply: false,
+        turn_outcomes: false,
+        lifecycle: false,
+        pull_requests: false,
+        scheduled_sends: false,
+        worktree_groups: false,
+        endpoint_api_extensions: true,
+    };
+    let mut draining;
+    if scripted && goodbye && change.is_none() {
+        let opts = super::ServerOptions::default();
+        let server = super::Server::bind(Arc::clone(&kernel), opts).await?;
+        let mut conn = Conn {
+            shared: Arc::clone(&server.inner.shared),
+            id: ctx.conn,
+            client: ctx.client,
+            understands,
             out,
-            (permits()?, permits()?),
-            Understands {
-                shapes: ApprovalShapes::default(),
-                queued_turn_replies: false,
-                held_turn_replies: false,
-                compact_thread_reply: false,
-                turn_outcomes: false,
-                lifecycle: false,
-                pull_requests: false,
-                scheduled_sends: false,
-                worktree_groups: false,
-                endpoint_api_extensions: true,
-            },
-            Some(Arc::from(earlier_run_limit_hint(4321, "fixture-home"))),
-            None,
-        ),
-    ))
-    .await?;
-    assert_eq!(pending.len(), 1);
-    if scripted && change.is_none() {
+            subs: Arc::new(SubTable::default()),
+            cancel: ctx.cancel,
+            permits: Arc::new(Semaphore::new(1)),
+            compaction_observer: Arc::new(Semaphore::new(1)),
+            next_sub: 1,
+            requests: 0,
+            caller: ctx.caller,
+            list_peer: ctx.list_peer,
+            lifecycle_caller: caller.clone(),
+            tool_credential_generation: ctx.tool_credential_generation,
+            local_repair: None,
+            earlier_run_hint: None,
+        };
+        let flow = Box::pin(conn.dispatch(42, body, ctx.meta)).await;
+        assert!(matches!(flow, Flow::Continue));
+        conn.shared.requests.close();
+        tokio::time::timeout(WAIT, conn.shared.requests.wait()).await?;
+        assert_eq!(pending.len(), 1);
+        server.stop_token().cancel();
+        let (entered, mut hook) = oneshot::channel();
+        draining = Box::pin(server.run_with_pre_shutdown(async move {
+            let _ = entered.send(());
+            std::future::pending::<()>().await;
+        }));
+        assert!(futures::poll!(&mut draining).is_pending());
+        hook.try_recv()?;
+        assert!(!kernel.is_shutting_down());
+        conn.close(shutdown, &close);
+    } else {
+        let permits = || Arc::new(Semaphore::new(1)).try_acquire_owned();
+        Box::pin(tokio::time::timeout(
+            WAIT,
+            run_request(
+                Arc::clone(&kernel),
+                kernel.mcp_list_guard(&ctx, &body, &kernel.deps.shutdown),
+                ctx,
+                caller.clone(),
+                42,
+                body,
+                out,
+                (permits()?, permits()?),
+                understands,
+                Some(Arc::from(earlier_run_limit_hint(4321, "fixture-home"))),
+                None,
+            ),
+        ))
+        .await?;
+        assert_eq!(pending.len(), 1);
         if goodbye {
-            kernel.deps.shutdown.cancel();
-        } else {
+            close.send(Some(shutdown))?;
+        }
+        if scripted && change.is_none() {
             tokio::time::pause();
             tokio::time::advance(Duration::from_secs(5)).await;
             tokio::time::resume();
@@ -1325,10 +1375,6 @@ async fn queued_reply(
         tokio::time::timeout(WAIT, sender.writable()).await??;
     }
     let (_, write_half) = sender.into_split();
-    let (close, mode) = watch::channel(None);
-    if goodbye {
-        close.send(Some(CloseMode::Goodbye(GoodbyeReason::Shutdown)))?;
-    }
     let codec = fleet_protocol::Codec::MessagePack;
     let writer = RUN_TOOL_POLL.scope(
         std::cell::RefCell::new(Box::new(poll)),
@@ -1434,6 +1480,7 @@ mod run_mcp {
         async fn open(kind: HarnessKind, mode: PermissionMode, grant: bool) -> Self {
             let dir = crate::test_tempdir::tempdir().unwrap();
             let mut config = DaemonConfig::default();
+            config.agent_grants.mcp_sign_in = true;
             let names = [
                 "unset", "docs", "hidden", "relative", "import", "http", "old", "other",
             ];
@@ -1560,6 +1607,13 @@ mod run_mcp {
             }
         }
 
+        async fn sign_in(&self, ctx: &RequestCtx) -> ErrorCode {
+            let body = RequestBody::StartMcpSignIn {
+                name: "absent".parse().unwrap(),
+            };
+            self.kernel.handle(ctx, body).await.unwrap_err().code
+        }
+
         async fn list(&self, ctx: &RequestCtx) -> ServiceResult<serde_json::Value> {
             let ResponseBody::SessionMcpServers(list) = self
                 .kernel
@@ -1586,27 +1640,51 @@ mod run_mcp {
 
     #[tokio::test]
     async fn list_peer_observation() {
-        use crate::credentials::ProofCheck;
-        use crate::server::peer::{OBSERVED, PeerClass, Sessions, classify_with_peer};
+        use crate::server::peer::{Change, OBSERVED, Observation};
 
         let mut rig = Fixture::open(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
-        let sessions = Sessions {
+        for fault in [
+            Change::PeerGone,
+            Change::Reparented,
+            Change::Reused,
+            Change::Unreadable,
+        ] {
+            OBSERVED
+                .scope(Observation::default(), check_observation(&mut rig, fault))
+                .await;
+        }
+        rig.kernel.shutdown().await;
+    }
+
+    async fn check_observation(rig: &mut Fixture, fault: crate::server::peer::Change) {
+        use crate::credentials::ProofCheck;
+        use crate::server::peer::{Change, OBSERVED, PeerClass, Sessions, classify_with_peer};
+
+        let mut sessions = Sessions {
             daemon: DaemonSession::Unknown,
             shared_before: vec![],
             shared_unknown: false,
         };
         let observe =
             |peer: &mut _| classify_with_peer(Some(u32::MAX), u32::MAX - 1, &sessions, peer);
-        let observed = (rig.root, std::cell::Cell::new(Some(1)));
-        let check = async {
-            let proof = ProofCheck::Valid(rig.id, rig.ctx.tool_credential_generation.unwrap());
-            let authority = |root| rig.kernel.deps.credentials.process_authority(root);
+        let proof = ProofCheck::Valid(rig.id, rig.ctx.tool_credential_generation.unwrap());
+        let authority = |root| rig.kernel.deps.credentials.process_authority(root);
+        let mut reads = None;
+        let result = {
             let class = observe(&mut rig.ctx.list_peer);
             rig.ctx.caller = handshake::caller_of(class, Some(proof), authority);
-            assert!(rig.list(&rig.ctx).await.is_ok());
+            assert_eq!(rig.sign_in(&rig.ctx).await, ErrorCode::NotFound);
+            let lock = rig.kernel.deps.plugins.selection_lock();
+            let held = lock.lock().await;
+            let list = || rig.list(&rig.ctx);
+            let mut lists = Box::pin(futures::future::join(list(), list()));
+            assert!(futures::poll!(&mut lists).is_pending());
+            drop(held);
+            let (first, second) = lists.await;
+            assert!(first.is_ok() && second.is_ok());
             let change = async {
-                OBSERVED.with(|(_, start)| start.set(None));
-                assert_eq!(observe(&mut None), PeerClass::Uncertain);
+                reads = Some(rig.kernel.deps.mcp_servers.read_counts());
+                OBSERVED.with(|seen| seen.change.set(Some(fault)));
                 Ok(())
             };
             let reply = Box::pin(queued_reply(
@@ -1619,16 +1697,59 @@ mod run_mcp {
             ))
             .await
             .unwrap();
-            let reads = rig.kernel.deps.mcp_servers.read_counts();
+            let _held = lock.lock().await;
             let admission = rig.list(&rig.ctx).await.err().map(|error| error.code);
             let delivery = reply.result.err().map(|error| error.code);
-            let no_read = rig.kernel.deps.mcp_servers.read_counts() == reads;
+            let no_read = Some(rig.kernel.deps.mcp_servers.read_counts()) == reads;
             (admission, delivery, no_read)
         };
-        let result = OBSERVED.scope(observed, check).await;
-        rig.kernel.shutdown().await;
         let denied = Some(ErrorCode::Unauthorized);
-        assert_eq!(result, (denied, denied, true), "peer observation");
+        assert_eq!(result, (denied, denied, true), "{fault:?}");
+        if fault == Change::PeerGone {
+            assert_eq!(observe(&mut None), PeerClass::Uncertain);
+            return;
+        }
+        let me = u32::MAX - 1;
+        for daemon in [DaemonSession::Shares(42), DaemonSession::Leads(me)] {
+            sessions.daemon = daemon;
+            let class = classify_with_peer(Some(u32::MAX), me, &sessions, &mut rig.ctx.list_peer);
+            for presented in [None, Some(proof)] {
+                rig.ctx.caller = handshake::caller_of(class, presented, authority);
+                let ctx = &rig.ctx;
+                assert_eq!(rig.sign_in(ctx).await, ErrorCode::Unauthorized);
+                assert!(matches!(ctx.caller, Caller::Unverified { .. }));
+                assert!(ctx.list_peer.is_none());
+                assert_eq!(rig.list(ctx).await.err().map(|error| error.code), denied);
+                assert_eq!(Some(rig.kernel.deps.mcp_servers.read_counts()), reads);
+                let kernel = &rig.kernel;
+                let body = RequestBody::ParkSession { id: rig.id };
+                let park = kernel.handle_with_create_id(ctx, body, None, Some(&ctx.caller), None);
+                let error = Box::pin(park).await.unwrap_err();
+                assert!(error.message.contains("caller floor plan"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn active_duplicate_binding() {
+        let rig = Fixture::open(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
+        let credentials = &rig.kernel.deps.credentials;
+        assert!(rig.list(&rig.ctx).await.is_ok());
+        let duplicate = credentials.bind_process(
+            rig.root.pid,
+            rig.root.start_time,
+            rig.id,
+            PermissionMode::FullAccess,
+        );
+        assert_eq!(credentials.served_ever(rig.root), [rig.id]);
+        let reads = rig.kernel.deps.mcp_servers.read_counts();
+        let refusal = rig.list(&rig.ctx).await;
+        assert_eq!(refusal.unwrap_err().code, ErrorCode::Unauthorized);
+        assert_eq!(rig.kernel.deps.mcp_servers.read_counts(), reads);
+        drop(duplicate);
+        assert!(rig.list(&rig.ctx).await.is_ok());
+        assert!(rig.kernel.deps.mcp_servers.read_counts().0 > reads.0);
+        rig.kernel.shutdown().await;
     }
 
     async fn pending_list(trigger: &str, expected: ErrorCode, pending: bool) {
@@ -1639,20 +1760,22 @@ mod run_mcp {
         let credentials = &rig.kernel.deps.credentials;
         let mut replacement = None;
         let change = async {
-            match trigger {
-                "kind" => rig.kernel.sessions.change_list_kind(rig.id),
-                "floor" => credentials.lower_floor(rig.root, PermissionMode::Ask),
-                "generation" => replacement = Some(credentials.issue(rig.id).1),
-                "root" => drop(credentials.bind_process(
-                    rig.root.pid,
-                    rig.root.start_time,
-                    SessionId::new(),
-                    PermissionMode::FullAccess,
-                )),
-                "deadline" => tokio::time::advance(Duration::from_secs(5)).await,
-                "shutdown" => rig.kernel.deps.shutdown.cancel(),
-                "cancel" => rig.ctx.cancel.cancel(),
-                _ => unreachable!(),
+            for event in trigger.split('+') {
+                match event {
+                    "kind" => rig.kernel.sessions.change_list_kind(rig.id),
+                    "floor" => credentials.lower_floor(rig.root, PermissionMode::Ask),
+                    "generation" => replacement = Some(credentials.issue(rig.id).1),
+                    "root" => drop(credentials.bind_process(
+                        rig.root.pid,
+                        rig.root.start_time,
+                        SessionId::new(),
+                        PermissionMode::FullAccess,
+                    )),
+                    "deadline" => tokio::time::advance(Duration::from_secs(5)).await,
+                    "shutdown" => rig.kernel.deps.shutdown.cancel(),
+                    "cancel" => rig.ctx.cancel.cancel(),
+                    _ => unreachable!(),
+                }
             }
             Ok(())
         };
@@ -1660,12 +1783,21 @@ mod run_mcp {
             Arc::clone(&rig.kernel),
             rig.ctx.clone(),
             RequestBody::ListSessionMcpServers,
-            trigger == "shutdown",
+            trigger.contains("shutdown"),
             expected != ErrorCode::Unauthorized,
             pending.then_some(change),
         ))
         .await;
         drop(replacement);
+        if pending && expected != ErrorCode::Unauthorized {
+            if trigger.contains("deadline") {
+                rig.ctx.meta.deadline_ms = Some(0);
+            }
+            let admission = rig.list(&rig.ctx).await.unwrap_err();
+            assert_eq!(admission.code, expected, "{trigger}");
+            let delivery = reply.as_ref().unwrap().result.as_ref().unwrap_err();
+            assert_eq!(delivery.message, admission.message, "{trigger}");
+        }
         rig.kernel.shutdown().await;
         let reply = reply.unwrap_or_else(|error| panic!("{trigger}: {error}"));
         let error = reply.result.unwrap_err();
@@ -1673,6 +1805,8 @@ mod run_mcp {
         if expected == ErrorCode::Unauthorized {
             let refusal = "this session cannot list managed MCP servers";
             assert_eq!(error.message, refusal, "{trigger}");
+        } else if trigger.contains("shutdown") {
+            assert_eq!(error.message, "daemon is shutting down");
         }
     }
 
@@ -1696,6 +1830,18 @@ mod run_mcp {
     #[tokio::test]
     async fn pending_cancel() {
         pending_list("cancel", ErrorCode::Unavailable, true).await;
+    }
+
+    #[tokio::test]
+    async fn pending_stop_precedence() {
+        for trigger in [
+            "cancel+deadline",
+            "shutdown+deadline",
+            "shutdown+cancel",
+            "shutdown+cancel+deadline",
+        ] {
+            pending_list(trigger, ErrorCode::Unavailable, true).await;
+        }
     }
 
     #[tokio::test]
@@ -1792,6 +1938,17 @@ mod run_mcp {
                 ErrorCode::Unauthorized
             );
         }
+        let mut ctx = rig.ctx.clone();
+        ctx.caller = session(Evidence::Tree, Some(rig.id));
+        assert_eq!(rig.sign_in(&ctx).await, ErrorCode::NotFound);
+        ctx.caller = session(Evidence::Tree, None);
+        assert_eq!(rig.sign_in(&ctx).await, ErrorCode::Unauthorized);
+        ctx.caller = Caller::Session(SessionCaller {
+            session: Some(rig.id),
+            harness: None,
+            evidence: Evidence::Credential,
+        });
+        assert_eq!(rig.sign_in(&ctx).await, ErrorCode::Unauthorized);
         let mut ctx = rig.ctx.clone();
         ctx.tool_credential_generation = None;
         assert_eq!(
@@ -1994,7 +2151,7 @@ mod windows_conn_tests {
     use super::handshake::DeadlineIo;
     use super::{HandshakeError, win_verify, windows_peer_reject_message};
     use crate::server::win_pipe::{
-        PeerReject, WinPipeListener, capture_peer_process, duplicate_pipe_handle,
+        PIPE_IN_BUF_SIZE, PeerReject, WinPipeListener, capture_peer_process, duplicate_pipe_handle,
         generate_pipe_path, verify_captured_peer_binding,
     };
     use crate::server::writer::write_message;
@@ -2021,11 +2178,13 @@ mod windows_conn_tests {
             },
             features: vec![],
         };
+        // Fill the server input buffer so the first write reaches the kernel before the second write.
+        let target = PIPE_IN_BUF_SIZE as usize;
         enc(&mut frame, cod, &ClientMessage::Hello(h.clone()), 8192).unwrap();
-        h.client.name.push_str(&"a".repeat(4096 - frame.len()));
+        h.client.name.push_str(&"a".repeat(target - frame.len()));
         frame.clear();
         enc(&mut frame, cod, &ClientMessage::Hello(h), 8192).unwrap();
-        assert_eq!(frame.len(), 4096);
+        assert_eq!(frame.len(), target);
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true).write(true).security_qos_flags(0x0015_0000);
         let pipe = generate_pipe_path();
@@ -2041,8 +2200,9 @@ mod windows_conn_tests {
             let _ = (w1.unwrap(), cli.write_all(b"2").unwrap(), tx.send(()));
             cli.read(&mut [0u8; 1])
         });
-        let stream = lis.accept().await.unwrap();
-        let cap = capture_peer_process(&stream).unwrap();
+        let (stream, accepted_at) = lis.accept().await.unwrap();
+        assert_eq!(stream.info().unwrap().in_buffer_size, PIPE_IN_BUF_SIZE);
+        let cap = capture_peer_process(&stream, accepted_at).unwrap();
         let dup = duplicate_pipe_handle(&stream).unwrap();
         rx.recv().unwrap();
         let dl = super::Instant::now() + Duration::from_secs(5);
@@ -2088,11 +2248,23 @@ mod windows_conn_tests {
                 Poll::Ready(Ok(()))
             }
         }
+        struct PendingWriter;
+        impl tokio::io::AsyncWrite for PendingWriter {
+            fn poll_write(self: Pin<&mut Self>, _: &mut Ctx<'_>, _: &[u8]) -> IoP<usize> {
+                Poll::Pending
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Ctx<'_>) -> IoP<()> {
+                Poll::Pending
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Ctx<'_>) -> IoP<()> {
+                Poll::Pending
+            }
+        }
         let pipe = generate_pipe_path();
         let mut lis = WinPipeListener::bind(pipe.clone()).unwrap();
         let mut cli = ClientOptions::new().open(&pipe).unwrap();
         cli.write_all(&[0, 0, 0, 2, b'{', b'}']).await.unwrap();
-        let (rh, wh) = tokio::io::split(lis.accept().await.unwrap());
+        let (rh, wh) = tokio::io::split(lis.accept().await.unwrap().0);
         let (cod, exp) = (Codec::MessagePack, super::Instant::now());
         let mut rd = FramedRead::new(DeadlineIo(rh, Some(exp)), ServerCodec::pre_auth(cod));
         let res = super::handshake::next_message(&mut rd, cod, exp).await;
@@ -2133,6 +2305,17 @@ mod windows_conn_tests {
         let d2 = super::Instant::now() + Duration::from_millis(10);
         let mut aw = DeadlineIo(Adv(Duration::from_millis(20)), Some(d2));
         assert!(aw.say_goodbye_until(cod, why, d2).await);
+        let t0 = super::Instant::now();
+        let d5 = t0 + Duration::from_secs(5);
+        assert!(
+            !DeadlineIo(PendingWriter, Some(d5))
+                .say_goodbye_until(cod, why, d5)
+                .await
+        );
+        assert_eq!(
+            super::Instant::now().duration_since(t0),
+            Duration::from_secs(1)
+        );
     }
 
     #[tokio::test]
@@ -2153,7 +2336,7 @@ mod windows_conn_tests {
             features: Vec::new(),
         };
         cli.send(ClientMessage::Hello(hello)).await.unwrap();
-        let st = lis.accept().await.unwrap();
+        let (st, _) = lis.accept().await.unwrap();
         st.readable().await.unwrap();
         let (rh, wh) = tokio::io::split(st);
         let dl = super::Instant::now() + Duration::from_secs(5);
@@ -2175,10 +2358,10 @@ mod windows_conn_tests {
         let mut lis = WinPipeListener::bind(pipe.clone()).unwrap();
         let mut cli = ClientOptions::new().open(&pipe).unwrap();
         cli.write_all(b"x").await.unwrap();
-        let mut srv = lis.accept().await.unwrap();
+        let (mut srv, accepted_at) = lis.accept().await.unwrap();
         srv.read_exact(&mut [0u8; 1]).await.unwrap();
         let dup = duplicate_pipe_handle(&srv).unwrap();
-        let cap = capture_peer_process(&srv).unwrap();
+        let cap = capture_peer_process(&srv, accepted_at).unwrap();
         let dl = super::Instant::now() + Duration::from_secs(1);
         let m = super::Arc::new(crate::server::Metrics::default());
         let ((stx, srx), (rtx, rrx), (dtx, drx)) = (channel(), channel::<()>(), channel());
@@ -2207,8 +2390,8 @@ mod windows_conn_tests {
         let mut listener = WinPipeListener::bind(pipe.clone()).unwrap();
 
         let srv = tokio::spawn(async move {
-            let stream = listener.accept().await.unwrap();
-            let captured = capture_peer_process(&stream).unwrap();
+            let (stream, accepted_at) = listener.accept().await.unwrap();
+            let captured = capture_peer_process(&stream, accepted_at).unwrap();
             let dup_pipe = duplicate_pipe_handle(&stream).unwrap();
             stream.readable().await.unwrap();
 
@@ -2217,7 +2400,7 @@ mod windows_conn_tests {
             })
             .await
             .unwrap();
-            assert!(!in_job.unwrap());
+            assert_eq!(in_job.unwrap(), None);
             let (read_half, mut write_half) = tokio::io::split(stream);
             let mut reader = FramedRead::new(read_half, ServerCodec::pre_auth(Codec::MessagePack));
 
@@ -2275,5 +2458,44 @@ mod windows_conn_tests {
             .await
             .unwrap();
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn accept_skew_downgrade_retains_lifecycle_admission() {
+        use crate::ctx::{Caller, RemoteCaller};
+        use crate::policy::{self, AgentGrants};
+        use crate::reach::{CallerAuthority, OwnSessions, Reach};
+        use fleet_core::model::PermissionMode as M;
+        use fleet_protocol::{ErrorCode, RequestBody as R, StopScope};
+        let map = super::lifecycle_caller_for_accept_skew;
+        let cls = crate::server::peer::PeerClass::Uncertain;
+        let unv = super::handshake::caller_of(cls, None, |_| None);
+        let rem = Caller::Remote(RemoteCaller { controller: None });
+        assert!(map(unv.clone(), false) == unv && map(Caller::Person, true) == Caller::Person);
+        assert_eq!(map(rem.clone(), true), rem);
+        let lc = map(unv.clone(), true);
+        assert_eq!(
+            lc,
+            Caller::Unverified {
+                conflicting_session_evidence: true
+            }
+        );
+        let (grants, ses) = (AgentGrants::default(), fleet_core::SessionId::new());
+        let cli = serde_json::from_str(r#"{"kind":"cli","name":"t","version":""}"#).unwrap();
+        let stop = R::Interrupt {
+            session: ses,
+            scope: StopScope::Session,
+        };
+        let allow = |m, b| policy::enforce(&unv, 1, &cli, m, policy::authority(b), &grants).is_ok();
+        assert!(allow("ping", &R::Ping) && allow("interrupt", &stop));
+        let own = OwnSessions::default();
+        let auth = CallerAuthority {
+            floor: Some(M::Plan),
+            tree: vec![],
+            process: None,
+            own,
+        };
+        let err = Reach::check_target_mode(&auth, ses, M::FullAccess).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unauthorized);
     }
 }

@@ -20,17 +20,23 @@ use tokio::net::windows::named_pipe::ClientOptions;
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::Foundation::{
     DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER,
-    FILETIME, GetLastError, INVALID_HANDLE_VALUE, SetLastError, WAIT_TIMEOUT,
+    ERROR_PIPE_BUSY, FILETIME, GENERIC_READ, GENERIC_WRITE, GetLastError, INVALID_HANDLE_VALUE,
+    SetLastError, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
     GetLengthSid, GetTokenInformation, IsValidSid, RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_QUERY,
     TOKEN_STATISTICS, TOKEN_USER, TokenStatistics, TokenUser,
 };
-use windows_sys::Win32::Storage::FileSystem::{CreateFileW, SYNCHRONIZE};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, SYNCHRONIZE,
+};
 use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
 use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 use windows_sys::Win32::System::Pipes::{
-    GetNamedPipeClientProcessId, ImpersonateNamedPipeClient, WaitNamedPipeW,
+    CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, ImpersonateNamedPipeClient,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+    PIPE_WAIT, WaitNamedPipeW,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, GetProcessTimes, OpenProcess, OpenProcessToken,
@@ -39,7 +45,22 @@ use windows_sys::Win32::System::Threading::{
 
 /// File inside `run/` persisting the home's random 128-bit Windows named-pipe path.
 pub(crate) const PIPE_NAME_FILE: &str = "pipe-name";
+pub(super) const PIPE_IN_BUF_SIZE: u32 = 4096;
 const PIPE_PREFIX: &[u8] = br"\\.\pipe\fleetd-";
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetSystemTimePreciseAsFileTime(ft: *mut FILETIME);
+}
+
+pub(super) fn system_time_precise_filetime() -> u64 {
+    let mut ft = MaybeUninit::<FILETIME>::zeroed();
+    // SAFETY: `ft` is a valid writable `FILETIME`.
+    unsafe { GetSystemTimePreciseAsFileTime(ft.as_mut_ptr()) };
+    // SAFETY: `GetSystemTimePreciseAsFileTime` initialized `ft`.
+    let ft = unsafe { ft.assume_init() };
+    (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
+}
 const PIPE_HEX_LEN: usize = 32;
 const PIPE_PATH_LEN: usize = PIPE_PREFIX.len() + PIPE_HEX_LEN;
 
@@ -108,39 +129,156 @@ pub(crate) fn read_pipe_name_in_dir(dir: &std::fs::File) -> io::Result<Option<Pa
         .read_to_end(&mut buf)?;
     validate_pipe_path(&buf).map(Some)
 }
-/// Listens on a local Windows named pipe for the current user account.
+fn is_access_denied(err: &io::Error) -> bool {
+    err.raw_os_error() == i32::try_from(ERROR_ACCESS_DENIED).ok()
+}
+
+/// Initialization step where [`WinPipeListener::bind`] failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BindStage {
+    Descriptor,
+    AnchorCreate,
+    AnchorSelfConnect,
+    AnchorDisconnect,
+    StandbyCreate,
+}
+/// Error returned by [`WinPipeListener::bind`], retaining the failing stage.
 #[derive(Debug)]
-pub(super) struct WinPipeListener(PathBuf, OwnerOnlySd, Option<NamedPipeServer>);
-impl WinPipeListener {
-    pub(super) fn bind(pipe: PathBuf) -> io::Result<Self> {
-        let sd = OwnerOnlySd::for_user_ace("A;;GA")?;
-        let next = Some(mk_pipe(&pipe, &sd, true)?);
-        Ok(Self(pipe, sd, next))
+pub(super) struct BindError(pub(super) BindStage, pub(super) io::Error);
+impl BindError {
+    pub(super) fn is_first_instance_denied(&self) -> bool {
+        self.0 == BindStage::AnchorCreate && is_access_denied(&self.1)
     }
-    pub(super) async fn accept(&mut self) -> io::Result<NamedPipeServer> {
-        let srv = match &mut self.2 {
-            Some(s) => s,
-            None => self.2.insert(mk_pipe(&self.0, &self.1, false)?),
-        };
-        if let Err(err) = srv.connect().await {
-            self.2 = mk_pipe(&self.0, &self.1, false).ok();
-            return Err(err);
-        }
-        let conn = self.2.take().ok_or_else(|| io::Error::other("no pipe"))?;
-        if let Err(error) = mk_pipe(&self.0, &self.1, false).map(|r| self.2 = Some(r)) {
-            tracing::debug!(%error, "deferred next named-pipe instance");
-        }
-        Ok(conn)
+    #[cfg(test)]
+    pub(super) fn kind(&self) -> io::ErrorKind {
+        self.1.kind()
     }
 }
-fn mk_pipe(pipe: &Path, sd: &OwnerOnlySd, first: bool) -> io::Result<NamedPipeServer> {
+
+/// Listens on a local Windows named pipe for the current user account.
+///
+/// `_anchor` stays open in the disconnected state for the listener's lifetime,
+/// keeping the pipe name and owner-only DACL pinned while standby instances
+/// rotate or retry. Field order drops `standby` before `_anchor`.
+#[derive(Debug)]
+pub(super) struct WinPipeListener {
+    pipe: PathBuf,
+    sd: OwnerOnlySd,
+    standby: Option<NamedPipeServer>,
+    _anchor: OwnedHandle,
+}
+
+pub(super) type BindResult = Result<WinPipeListener, BindError>;
+
+impl WinPipeListener {
+    pub(super) fn bind(pipe: PathBuf) -> BindResult {
+        use BindStage as S;
+        let sd = OwnerOnlySd::for_user_ace("A;;GA").map_err(|e| BindError(S::Descriptor, e))?;
+        let anchor = bind_anchor(&pipe, &sd)?;
+        let standby = Some(mk_pipe(&pipe, &sd).map_err(|e| BindError(S::StandbyCreate, e))?);
+        Ok(Self {
+            pipe,
+            sd,
+            standby,
+            _anchor: anchor,
+        })
+    }
+
+    fn ensure_standby(&mut self) -> io::Result<&mut NamedPipeServer> {
+        if self.standby.is_none() {
+            self.standby = Some(mk_pipe(&self.pipe, &self.sd)?);
+        }
+        self.standby
+            .as_mut()
+            .ok_or_else(|| io::Error::other("no pipe"))
+    }
+    pub(super) async fn accept(&mut self) -> io::Result<(NamedPipeServer, u64)> {
+        let srv = self.ensure_standby()?;
+        if let Err(err) = srv.connect().await {
+            self.standby = mk_pipe(&self.pipe, &self.sd).ok();
+            return Err(err);
+        }
+        let accepted_at = system_time_precise_filetime();
+        let conn = self
+            .standby
+            .take()
+            .ok_or_else(|| io::Error::other("no pipe"))?;
+        match mk_pipe(&self.pipe, &self.sd) {
+            Ok(next) => self.standby = Some(next),
+            Err(error) => tracing::debug!(%error, "deferred next named-pipe instance"),
+        }
+        Ok((conn, accepted_at))
+    }
+}
+
+fn bind_anchor(pipe: &Path, sd: &OwnerOnlySd) -> Result<OwnedHandle, BindError> {
+    use BindStage as S;
+    let wide = encode_wide_nul(pipe.as_os_str()).map_err(|e| BindError(S::AnchorCreate, e))?;
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
+        lpSecurityDescriptor: sd.raw_descriptor(),
+        bInheritHandle: 0,
+    };
+    let open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE;
+    let pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `sa` points to a valid
+    // `SECURITY_ATTRIBUTES` for the synchronous `CreateNamedPipeW` call.
+    let raw = unsafe {
+        CreateNamedPipeW(
+            wide.as_ptr(),
+            open_mode,
+            pipe_mode,
+            PIPE_UNLIMITED_INSTANCES,
+            4096,
+            PIPE_IN_BUF_SIZE,
+            0,
+            (&raw mut sa).cast(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(BindError(S::AnchorCreate, io::Error::last_os_error()));
+    }
+    // SAFETY: `CreateNamedPipeW` returned a fresh valid handle.
+    let anchor = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
+    let sqos = SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+    // SAFETY: `wide` is NUL-terminated UTF-16; null attribute and template pointers are valid.
+    let cli_raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            ptr::null(),
+            OPEN_EXISTING,
+            sqos,
+            ptr::null_mut(),
+        )
+    };
+    if cli_raw == INVALID_HANDLE_VALUE {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != i32::try_from(ERROR_PIPE_BUSY).ok() {
+            return Err(BindError(S::AnchorSelfConnect, err));
+        }
+    } else {
+        // SAFETY: `CreateFileW` returned a fresh valid client handle; drop closes it.
+        drop(unsafe { OwnedHandle::from_raw_handle(cli_raw.cast()) });
+    }
+    // SAFETY: `anchor` is a valid named-pipe server handle owned by this frame.
+    if unsafe { DisconnectNamedPipe(anchor.as_raw_handle().cast()) } == 0 {
+        return Err(BindError(S::AnchorDisconnect, io::Error::last_os_error()));
+    }
+    Ok(anchor)
+}
+
+fn mk_pipe(pipe: &Path, sd: &OwnerOnlySd) -> io::Result<NamedPipeServer> {
     let mut sa = SECURITY_ATTRIBUTES {
         nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
         lpSecurityDescriptor: sd.raw_descriptor(),
         bInheritHandle: 0,
     };
     let mut opts = ServerOptions::new();
-    opts.first_pipe_instance(first).reject_remote_clients(true);
+    opts.first_pipe_instance(false)
+        .reject_remote_clients(true)
+        .in_buffer_size(PIPE_IN_BUF_SIZE);
     // SAFETY: `sa` points to a valid `SECURITY_ATTRIBUTES` for the synchronous `CreateNamedPipeW` call.
     unsafe { opts.create_with_security_attributes_raw(pipe, (&raw mut sa).cast()) }
 }
@@ -161,6 +299,7 @@ pub(super) struct CapturedPeer {
     pub(super) pid: u32,
     pub(super) handle: OwnedHandle,
     pub(super) created: u64,
+    pub(super) created_after_accept: bool,
 }
 
 /// Reason a Windows named-pipe peer failed identity verification.
@@ -212,9 +351,23 @@ pub(super) fn handle_is_alive(handle: BorrowedHandle<'_>) -> bool {
     unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) == WAIT_TIMEOUT }
 }
 
+pub(super) const fn peer_created_after_accept(created: u64, accepted_at: u64) -> bool {
+    created > accepted_at
+}
+
+pub(super) fn effective_job_for_peer(
+    in_job: Option<bool>,
+    created_after_accept: bool,
+) -> Option<bool> {
+    (!created_after_accept).then_some(in_job).flatten()
+}
+
 // Peer liveness and identity use the pinned kernel handle and token state.
 /// Synchronously captures the peer PID and process handle at accept time.
-pub(super) fn capture_peer_process(pipe: &NamedPipeServer) -> Result<CapturedPeer, PeerReject> {
+pub(super) fn capture_peer_process(
+    pipe: &NamedPipeServer,
+    accepted_at: u64,
+) -> Result<CapturedPeer, PeerReject> {
     let pid = pipe_client_pid(pipe).map_err(PeerReject::PidUnavailable)?;
     if pid == 0 {
         return Err(PeerReject::InvalidPid);
@@ -249,10 +402,12 @@ pub(super) fn capture_peer_process(pipe: &NamedPipeServer) -> Result<CapturedPee
             error: io::Error::other("zero process creation time"),
         });
     }
+    let created_after_accept = peer_created_after_accept(created, accepted_at);
     Ok(CapturedPeer {
         pid,
         handle,
         created,
+        created_after_accept,
     })
 }
 
@@ -445,7 +600,7 @@ pub(super) fn verify_captured_peer_binding(
     pipe: BorrowedHandle<'_>,
     captured: &CapturedPeer,
     job: Option<&OwnedHandle>,
-) -> Result<bool, PeerReject> {
+) -> Result<Option<bool>, PeerReject> {
     if !handle_is_alive(captured.handle.as_handle()) {
         return Err(PeerReject::NotAlive);
     }
@@ -467,15 +622,37 @@ pub(super) fn verify_captured_peer_binding(
     Ok(in_job)
 }
 
+pub(super) fn verify_and_classify_peer(
+    pipe: BorrowedHandle<'_>,
+    cap: &CapturedPeer,
+    me: u32,
+    job: Option<&OwnedHandle>,
+    sess: &super::peer::Sessions,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<super::peer::PeerClass, PeerReject> {
+    let in_job = verify_captured_peer_binding(pipe, cap, job)?;
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(PeerReject::NotAlive);
+    }
+    let (pid, h) = (Some(cap.pid), Some(cap.handle.as_handle()));
+    let j = effective_job_for_peer(in_job, cap.created_after_accept);
+    Ok(super::peer::classify_windows_blocking(
+        pid, h, me, j, sess, cancel,
+    ))
+}
+
 /// Checks whether process `h` belongs to `job`.
-pub(super) fn process_in_job(h: BorrowedHandle<'_>, job: Option<&OwnedHandle>) -> io::Result<bool> {
+pub(super) fn process_in_job(
+    h: BorrowedHandle<'_>,
+    job: Option<&OwnedHandle>,
+) -> io::Result<Option<bool>> {
     let Some(job) = job else {
-        return Ok(false);
+        return Ok(None);
     };
     let (mut in_job, p, j) = (0i32, h.as_raw_handle().cast(), job.as_raw_handle().cast());
     // SAFETY: Both handles are valid kernel handles and `in_job` is writable.
     let ok = unsafe { IsProcessInJob(p, j, &raw mut in_job) } != 0;
-    ok.then_some(in_job != 0)
+    ok.then_some(Some(in_job != 0))
         .ok_or_else(io::Error::last_os_error)
 }
 /// Returns PIDs attached to the current console (`Some(vec![])` only when verified headless).
@@ -688,15 +865,26 @@ mod tests {
             .unwrap();
         // SAFETY: Valid overlapped handle used solely to trigger a deterministic connect error.
         let brk = unsafe { NamedPipeServer::from_raw_handle(dummy.into_raw_handle()) }.unwrap();
-        let keep = listener.2.replace(brk);
+        let keep = listener.standby.replace(brk);
         let err = listener.accept().await.unwrap_err();
         assert!(err.raw_os_error().is_some());
         drop(keep);
         let srv = tokio::spawn(async move {
-            let (mut s, mut buf) = (listener.accept().await.unwrap(), [0u8; 4]);
+            let ((mut s, _), mut buf) = (listener.accept().await.unwrap(), [0u8; 4]);
             s.read_exact(&mut buf).await.unwrap();
+            let skew = capture_peer_process(&s, 1).unwrap();
+            assert!(skew.created_after_accept);
+            assert_eq!(
+                verify_captured_peer_binding(s.as_handle(), &skew, None).unwrap(),
+                None
+            );
+            assert!(
+                !capture_peer_process(&s, u64::MAX)
+                    .unwrap()
+                    .created_after_accept
+            );
             s.write_all(b"pong").await.unwrap();
-            (pipe_client_pid(&s).unwrap(), buf)
+            (pipe_client_pid(&s).unwrap(), buf, skew)
         });
         let mut cli = ClientOptions::new().open(&pipe).unwrap();
         let z_err = verify_pipe_server_same_user(cli.as_handle(), Some(0)).unwrap_err();
@@ -704,11 +892,38 @@ mod tests {
         cli.write_all(b"ping").await.unwrap();
         let mut resp = [0u8; 4];
         cli.read_exact(&mut resp).await.unwrap();
-        let (pid, got) = srv.await.unwrap();
+        let (pid, got, skew) = srv.await.unwrap();
         assert_eq!((pid, &got, &resp), (std::process::id(), b"ping", b"pong"));
         let ph =
             fleet_core::win_ipc_acl::verify_process_same_user_access(pid, 0x0010_1000).unwrap();
-        assert!(!process_in_job(ph.as_handle(), None).unwrap());
+        assert_eq!(process_in_job(ph.as_handle(), None).unwrap(), None);
+        assert_eq!(
+            (
+                effective_job_for_peer(Some(false), skew.created_after_accept),
+                effective_job_for_peer(Some(true), true),
+                effective_job_for_peer(Some(false), false),
+            ),
+            (None, None, Some(false))
+        );
+        let other = pid.wrapping_add(4);
+        let sessions = super::super::peer::Sessions {
+            daemon: super::super::peer::DaemonSession::Leads(other),
+            shared_before: Vec::new(),
+            shared_unknown: false,
+            me_start: 1,
+            shared_console_members: Vec::new(),
+            shared_console_unknown: false,
+            shared_before_started: Vec::new(),
+        };
+        let cls = super::super::peer::classify_windows_blocking(
+            Some(skew.pid),
+            Some(skew.handle.as_handle()),
+            other,
+            effective_job_for_peer(Some(false), skew.created_after_accept),
+            &sessions,
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        assert_eq!(cls, super::super::peer::PeerClass::Uncertain);
     }
 
     const HELPER_ENV: &str = "FLEET_WIN_PIPE_TEST_HELPER";
@@ -854,10 +1069,10 @@ mod tests {
         let j_srv = std::sync::Arc::clone(&job);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let srv = tokio::spawn(async move {
-            let mut s = listener.accept().await.unwrap();
-            assert!(listener.2.is_some());
+            let (mut s, t1) = listener.accept().await.unwrap();
+            assert!(listener.standby.is_some());
             let _ = ready_tx.send(());
-            let mut captured = capture_peer_process(&s).unwrap();
+            let mut captured = capture_peer_process(&s, t1).unwrap();
             let mut buf = [0u8; 4];
             s.read_exact(&mut buf).await.unwrap();
             let j1 = std::sync::Arc::clone(&j_srv);
@@ -871,11 +1086,27 @@ mod tests {
             .unwrap()
             .unwrap();
             let s2 = tokio::time::timeout(Duration::from_secs(10), listener.accept());
-            let mut s2 = s2.await.unwrap().unwrap();
-            let c2 = capture_peer_process(&s2).unwrap();
+            let (mut s2, t2) = s2.await.unwrap().unwrap();
+            let c2 = capture_peer_process(&s2, t2).unwrap();
+            let c2_skew = capture_peer_process(&s2, 1).unwrap();
+            assert!(!c2.created_after_accept && c2_skew.created_after_accept);
             let mut b2 = [0u8; 4];
             s2.read_exact(&mut b2).await.unwrap();
             let pos = tokio::task::spawn_blocking(move || {
+                use super::super::peer::{DaemonSession, PeerClass as P, Sessions};
+                let me = std::process::id();
+                let z = std::sync::atomic::AtomicBool::new(false);
+                let s = Sessions {
+                    daemon: DaemonSession::Leads(me),
+                    me_start: fleet_proc::process_start_time(me).unwrap(),
+                    shared_before: vec![],
+                    shared_unknown: false,
+                    shared_console_members: vec![],
+                    shared_console_unknown: false,
+                    shared_before_started: vec![],
+                };
+                let run = |c| verify_and_classify_peer(s2.as_handle(), c, me, Some(&j_srv), &s, &z);
+                assert!(matches!(run(&c2)?, P::Agent { .. }) && run(&c2_skew)? == P::Uncertain);
                 verify_captured_peer_binding(s2.as_handle(), &c2, Some(&j_srv))
             })
             .await
@@ -900,7 +1131,10 @@ mod tests {
             )
             .unwrap();
         let (buf, in_job, b2, pos) = srv.await.unwrap();
-        assert_eq!((&buf, in_job, &b2, pos), (b"ping", false, b"ping", true));
+        assert_eq!(
+            (&buf, in_job, &b2, pos),
+            (b"ping", Some(false), b"ping", Some(true))
+        );
         drop(cli);
         child.kill_tree().unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
@@ -946,8 +1180,8 @@ mod tests {
         let lim = Duration::from_secs(10);
         let mut cg = ChildGuard(child.stdin.take(), Some(child));
 
-        let mut server = timeout(lim, listener.accept()).await.unwrap().unwrap();
-        let captured = capture_peer_process(&server).expect("capture connecting peer");
+        let (mut server, accepted_at) = timeout(lim, listener.accept()).await.unwrap().unwrap();
+        let captured = capture_peer_process(&server, accepted_at).expect("capture connecting peer");
         assert_eq!(captured.pid, cg.1.as_ref().unwrap().id());
 
         let mut buf = [0u8; 4];
@@ -988,7 +1222,7 @@ mod tests {
                 Some(captured.pid),
                 Some(captured.handle.as_handle()),
                 me,
-                false,
+                Some(false),
                 &sessions,
                 &std::sync::atomic::AtomicBool::new(false),
             );
@@ -1139,5 +1373,95 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    async fn assert_round_trip(listener: &mut WinPipeListener, pipe: &Path) {
+        let mut client = ClientOptions::new().open(pipe).unwrap();
+        let (mut srv, _) = listener.accept().await.unwrap();
+        client.write_all(b"ok").await.unwrap();
+        let mut buf = [0u8; 2];
+        srv.read_exact(&mut buf).await.unwrap();
+        assert_eq!(buf, *b"ok");
+    }
+
+    #[tokio::test]
+    async fn listener_anchor_blocks_rival_and_does_not_listen() {
+        let pipe = generate_pipe_path();
+        let mut l1 = WinPipeListener::bind(pipe.clone()).unwrap();
+        assert_eq!(
+            WinPipeListener::bind(pipe.clone()).unwrap_err().kind(),
+            K::PermissionDenied
+        );
+        l1.standby = None;
+        assert_eq!(
+            WinPipeListener::bind(pipe.clone()).unwrap_err().kind(),
+            K::PermissionDenied
+        );
+        assert_eq!(
+            ClientOptions::new().open(&pipe).unwrap_err().raw_os_error(),
+            Some(231)
+        );
+        l1.ensure_standby().unwrap();
+        assert_round_trip(&mut l1, &pipe).await;
+    }
+
+    #[tokio::test]
+    async fn listener_replenishes_standby_while_duplicated_handle_is_open() {
+        let pipe = generate_pipe_path();
+        let mut l1 = WinPipeListener::bind(pipe.clone()).unwrap();
+        let c1 = ClientOptions::new().open(&pipe).unwrap();
+        let (s1, _) = l1.accept().await.unwrap();
+        let dup = duplicate_pipe_handle(&s1).unwrap();
+        l1.standby = None;
+        drop((s1, c1));
+        l1.ensure_standby().unwrap();
+        assert_round_trip(&mut l1, &pipe).await;
+        drop(dup);
+    }
+
+    #[tokio::test]
+    async fn listener_replenishes_standby_after_cancelled_overlapped_read() {
+        use std::future::Future as _;
+        use std::task::{Context, Poll, Waker};
+
+        let pipe = generate_pipe_path();
+        let mut l1 = WinPipeListener::bind(pipe.clone()).unwrap();
+        let c1 = ClientOptions::new().open(&pipe).unwrap();
+        let (mut s1, _) = l1.accept().await.unwrap();
+        let mut buf = [0u8; 8];
+        {
+            let mut cx = Context::from_waker(Waker::noop());
+            let poll = std::pin::pin!(s1.read(&mut buf)).poll(&mut cx);
+            assert!(matches!(poll, Poll::Pending));
+        }
+        drop(s1);
+        l1.standby = None;
+        l1.ensure_standby().unwrap();
+        assert_round_trip(&mut l1, &pipe).await;
+        drop(c1);
+    }
+
+    #[test]
+    fn listener_drop_releases_pipe_name() {
+        let pipe = generate_pipe_path();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let l0 = WinPipeListener::bind(pipe.clone()).unwrap();
+            drop(l0);
+            let mut l1 = WinPipeListener::bind(pipe.clone()).unwrap();
+            let c1 = ClientOptions::new().open(&pipe).unwrap();
+            let (s1, _) = l1.accept().await.unwrap();
+            drop((s1, c1, l1));
+        });
+        drop(rt);
+        let rt2 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _enter = rt2.enter();
+        let _rebound = WinPipeListener::bind(pipe).unwrap();
     }
 }

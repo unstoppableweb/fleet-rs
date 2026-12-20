@@ -31,7 +31,7 @@ circle-help circle-pause circle-stop circle-x folder info loader-circle moon net
 panel-left pause play plus refresh-cw search settings square sun terminal
 triangle-alert x
 brain file-text file-pen globe wrench list-checks trash-2 pencil ellipsis chevron-left rotate-ccw puzzle clock
-paperclip image focus square-kanban pin pin-off""".split()
+paperclip image focus square-kanban pin pin-off list-filter""".split()
 
 # name -> inset on the 24 grid
 OCTICONS = {

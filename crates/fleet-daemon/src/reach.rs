@@ -327,7 +327,7 @@ impl Reach {
         Self::check_target_mode(auth, target, ceiling)
     }
 
-    pub(super) fn check_target_mode(
+    pub(crate) fn check_target_mode(
         auth: &CallerAuthority,
         target: SessionId,
         ceiling: PermissionMode,

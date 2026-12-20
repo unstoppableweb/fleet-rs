@@ -9,6 +9,7 @@
 
 use std::ffi::{OsStr, OsString};
 
+use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_ID_ENV};
 use fleet_harness::EnvInherit;
 use fleet_proc::{EnvPolicy, SAFE_ENV_ALLOWLIST};
 use sha2::{Digest as _, Sha256};
@@ -111,8 +112,27 @@ impl InheritedEnv {
     }
 }
 
+pub(crate) fn session_identity(name: &OsStr) -> bool {
+    session_identity_for(name, cfg!(windows))
+}
+
+fn session_identity_for(name: &OsStr, windows: bool) -> bool {
+    [SESSION_ID_ENV, SESSION_CREDENTIAL_ENV]
+        .into_iter()
+        .any(|key| {
+            if windows {
+                name.as_encoded_bytes().eq_ignore_ascii_case(key.as_bytes())
+            } else {
+                name == key
+            }
+        })
+}
+
 fn update(hasher: &mut Sha256, vars: &[(OsString, OsString)]) {
     for (k, v) in vars {
+        if session_identity(k) {
+            continue;
+        }
         hasher.update(k.as_encoded_bytes());
         hasher.update([0]);
         hasher.update(v.as_encoded_bytes());
@@ -141,6 +161,17 @@ pub fn spawn_env_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_identity_matches_platform_case_rules() {
+        for key in ["Fleet_Session_Id", "fleet_session_credential"] {
+            let name = OsStr::new(key);
+            assert!(session_identity_for(name, true), "wrong identity casing");
+            assert!(!session_identity_for(name, false));
+            assert_eq!(session_identity(name), cfg!(windows));
+        }
+        assert!(!session_identity(OsStr::new("FLEET_SESSION_HOME")));
+    }
 
     fn env() -> Vec<(OsString, OsString)> {
         [
@@ -178,6 +209,7 @@ mod tests {
         use fleet_harness::SessionSpec;
 
         const FIXTURE: &str = "FLEET_ACP_CLEAN_ENV_FIXTURE";
+        const PATH: &str = "/session/bin:/usr/local/bin";
         const FORBIDDEN: &[&str] = &[
             "SSH_AUTH_SOCK",
             "SSH_CONNECTION",
@@ -192,7 +224,15 @@ mod tests {
             "GEMINI_MODEL",
         ];
         if std::env::var_os(FIXTURE).is_some() {
-            assert!(std::env::var_os("PATH").is_some_and(|path| path == "session-path"));
+            let expected = if cfg!(unix) {
+                "/session/bin:/usr/local/bin:/opt/homebrew/bin"
+            } else {
+                PATH
+            };
+            assert!(
+                std::env::var_os("PATH").is_some_and(|path| path == expected),
+                "ACP session PATH must keep its prefix and append missing fallbacks"
+            );
             for name in FORBIDDEN {
                 assert!(std::env::var_os(name).is_none(), "unexpected {name}");
             }
@@ -206,9 +246,7 @@ mod tests {
             false,
         );
         let mut session = SessionSpec::new(SessionId::new(), HarnessKind::Acp, ".".into());
-        session
-            .env
-            .push(("PATH".into(), Some("session-path".into())));
+        session.env.push(("PATH".into(), Some(PATH.into())));
         let session_patterns = match &session.env_inherit {
             EnvInherit::Minimal => &[][..],
             EnvInherit::MinimalPlus(patterns) => patterns.as_slice(),

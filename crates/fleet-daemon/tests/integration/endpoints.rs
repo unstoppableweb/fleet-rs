@@ -33,7 +33,7 @@ use fleet_core::model::{
     Session, SessionState, UsageLimitKind,
 };
 use fleet_core::scheduled::{ScheduledBy, ScheduledSend, ScheduledState};
-use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_HOME_ENV};
+use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_HOME_ENV, SESSION_ID_ENV};
 use fleet_core::{EndpointId, SessionId, TurnId};
 use fleet_daemon::bus::{Delivery, Subscription};
 use fleet_daemon::config::Limits;
@@ -101,6 +101,7 @@ struct Recorder {
     applied_model: Option<&'static str>,
     default_antigravity: Arc<AtomicBool>,
     register_antigravity: bool,
+    select_agents: bool,
     antigravity_preset: Option<Box<AcpAgentConfig>>,
     lineage_open_gate: Option<Arc<OpenGate>>,
     lineage_model_gate: Option<Arc<OpenGate>>,
@@ -283,6 +284,17 @@ impl HarnessDriver for Recorder {
     }
 
     fn agents(&self) -> Vec<AgentInfo> {
+        if self.select_agents {
+            return ["required-default", "guarded"]
+                .into_iter()
+                .map(|id| AgentInfo {
+                    id: id.into(),
+                    display_name: id.into(),
+                    unavailable_reason: None,
+                    antigravity_preset: None,
+                })
+                .collect();
+        }
         if !self.register_antigravity {
             return Vec::new();
         }
@@ -292,6 +304,28 @@ impl HarnessDriver for Recorder {
             unavailable_reason: None,
             antigravity_preset: Some(AntigravityPreset::Explicit),
         }]
+    }
+
+    fn confirms_settings(&self, agent: Option<&str>) -> bool {
+        agent == Some("guarded")
+    }
+
+    fn catalog_routes(&self, agent: &str) -> Option<Vec<EndpointId>> {
+        (agent == "guarded").then(|| vec![profile_id("cpa-claude")])
+    }
+
+    fn select_options_for_route(
+        &self,
+        agent: Option<&str>,
+        endpoint: Option<EndpointId>,
+    ) -> Vec<fleet_core::capabilities::SelectOptionInfo> {
+        if !self.select_agents || (endpoint.is_some() && agent != Some("guarded")) {
+            return Vec::new();
+        }
+        serde_json::from_value(serde_json::json!([{
+            "id": "review", "name": "Review", "values": [{"id": "quick", "name": "Swift"}]
+        }]))
+        .unwrap()
     }
 
     fn default_agent(&self) -> Option<String> {
@@ -1409,6 +1443,30 @@ async fn rig_for(routing: RoutingConfig, kind: HarnessKind) -> Rig {
     rig_with_recorder(routing, recorder).await
 }
 
+#[tokio::test]
+async fn cold_proxy_catalog_names_the_endpoint_used_by_create() {
+    let rig = required_proxy_rig().await;
+    let list = rig.kernel.harnesses().await;
+    let agent = &list[0].agents[0];
+    assert_eq!(agent.select_options.len(), 1);
+    let row = create_routed(&rig, "required-default", "").await.unwrap();
+    rig.kernel.shutdown().await;
+    let catalog = agent.routed_catalogs.as_ref().expect("cold proxy default");
+    assert_eq!(catalog.default_endpoint, row.endpoint);
+    assert_eq!(catalog.routes.len(), 0);
+}
+
+#[tokio::test]
+async fn guarded_agent_lists_native_and_routed_select_choices() {
+    let rig = required_proxy_rig().await;
+    let list = rig.kernel.harnesses().await;
+    rig.kernel.shutdown().await;
+    let agent = &list[0].agents[1];
+    let routes = &agent.routed_catalogs.as_ref().unwrap().routes;
+    assert_eq!(agent.select_options[0].id, "review");
+    assert_eq!(routes[0].select_options, agent.select_options);
+}
+
 async fn required_proxy_rig() -> Rig {
     let url = "http://127.0.0.1:1";
     let direct = config_profile("direct", url, EndpointAuth::None, EndpointVia::Direct);
@@ -1421,7 +1479,12 @@ async fn required_proxy_rig() -> Rig {
         ],
         ..RoutingConfig::default()
     };
-    rig_for(routing, HarnessKind::Acp).await
+    let recorder = Recorder {
+        kind: Some(HarnessKind::Acp),
+        select_agents: true,
+        ..Recorder::default()
+    };
+    rig_with_recorder(routing, recorder).await
 }
 async fn create_routed(rig: &Rig, agent: &str, profile: &str) -> Result<Session, ServiceError> {
     rig.create(|req| {
@@ -1570,8 +1633,13 @@ async fn required_proxy_activation_during_health_probe() {
             result = &mut probe => panic!("probe finished during activation: {result:?}"),
             result = create => result,
         };
+        stub.reply_body(200, r#"{"data":[{"id":"newer"}]}"#, false);
+        let newer = tokio::time::timeout(Duration::from_secs(5), endpoints.test_account_proxy());
+        assert!(newer.await.unwrap().unwrap().check.ok);
         release.notify_one();
-        assert!(probe.await.unwrap().check.ok);
+        assert_eq!(probe.await.unwrap_err().code, ErrorCode::Conflict);
+        let check = endpoints.account_proxy().unwrap().check.unwrap();
+        assert_eq!(check.models[0].id, "newer");
         result
             .expect("activation waited for the health probe")
             .unwrap();
@@ -1860,6 +1928,222 @@ fn profile(name: &str, base_url: &str, via: EndpointVia) -> EndpointProfile {
         compat: EndpointCompat::default(),
         via,
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cold_catalog_before_first_acp_session() {
+    check_cold_catalog(Some("cpa-claude")).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cold_catalog_for_explicit_proxy_without_default() {
+    check_cold_catalog(None).await;
+}
+
+#[cfg(unix)]
+async fn check_cold_catalog(default: Option<&str>) {
+    use fleet_core::capabilities::SelectChoice;
+    use fleet_harness_acp::{AcpDriver, AcpDriverConfig, EndpointEnvMapping};
+    use rustix::fs::{Mode, OFlags, open};
+
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let directory = cwd.path().to_str().unwrap();
+    let probe = r#"
+        echo probe >> "$1/probes"
+        read -r release < "$1/release"
+        printf '%s\n' '{"version":1,"configOptions":[
+          {"id":"review","name":"Review model","category":"model","type":"select","optionsSource":"route_models","currentValue":"quick"},
+          {"id":"backup","name":"Backup","category":"model","type":"select","options":[{"value":"safe","name":"Safe"}]}]}'
+    "#;
+    let script = r#"
+        : > "$1/opened"
+        primary='{"id":"model","name":"Model","category":"model","type":"select","currentValue":"main","options":[{"value":"main","name":"Main"}]}'
+        review() { printf '{"id":"review","name":"Review model","category":"model","type":"select","currentValue":"%s","options":[{"value":"deep","name":"Thorough"},{"value":"live","name":"Live"}]}' "$1"; }
+        respond() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
+        while IFS= read -r line; do
+            id=$(printf '%s\n' "$line" | /usr/bin/sed -En 's/.*"id":[ ]*([0-9]+|"[^"]+").*/\1/p')
+            case "$line" in
+                *'"initialize"'*) respond "$id" '{"protocolVersion":1}' ;;
+                *'"session/new"'*)
+                    if [ -f "$1/selected" ]; then
+                        respond "$id" '{"sessionId":"second","configOptions":[]}'
+                    else
+                        respond "$id" '{"sessionId":"first","configOptions":['"$(review live),$primary"']}'
+                    fi ;;
+                *'"session/set_config_option"'*)
+                    printf '%s\n' "$line" > "$1/selected"
+                    respond "$id" '{"configOptions":['"$(review deep),$primary"']}' ;;
+            esac
+        done
+    "#;
+    let release = cwd.path().join("release");
+    let status = std::process::Command::new("mkfifo").arg(&release).status();
+    assert!(status.unwrap().success());
+    let gate = open(&release, OFlags::RDWR | OFlags::NONBLOCK, Mode::empty()).unwrap();
+    let mut agent = AcpAgentConfig::new("custom", "/bin/sh")
+        .args(["-c", script, "fixture", directory])
+        .endpoint_mapping(EndpointEnvMapping::Claude);
+    agent.required_account_proxy = Some((EndpointApi::Anthropic, default.map(Into::into)));
+    agent.require_model = default.is_some();
+    agent.catalog_command = Some("/bin/sh".into());
+    agent.catalog_args = ["-c", probe, "fixture", directory].map(String::from).into();
+    agent.catalog_home = Some(home.path().into());
+    let stub = Stub::start().await;
+    let other = Stub::start().await;
+    let mut summary = proxy(&other, false);
+    summary.name = "summary".into();
+    summary.claude = false;
+    let proxies = vec![summary, proxy(&stub, false)];
+    let supervisor = Supervisor::new();
+    let config = AcpDriverConfig::new()
+        .agent(agent)
+        .supervisor(supervisor.clone());
+    let kernel = Box::pin(Kernel::open_with(
+        Paths::new(home.path()),
+        DaemonConfig::default(),
+        DriverRegistry::new().with(Arc::new(AcpDriver::new(config))),
+        supervisor,
+        RoutingConfig {
+            account_proxies: proxies,
+            ..RoutingConfig::default()
+        },
+    ))
+    .await
+    .unwrap();
+    let mut events = kernel
+        .bus()
+        .subscribe(
+            SubscriptionFilter {
+                include_catalogs: true,
+                ..SubscriptionFilter::default()
+            },
+            None,
+        )
+        .unwrap();
+    let ctx = RequestCtx::internal();
+    let endpoint = profile_id("cpa-claude");
+    let list = async || {
+        let ResponseBody::Harnesses(mut list) = kernel
+            .handle(&ctx, RequestBody::ListHarnesses)
+            .await
+            .unwrap()
+        else {
+            panic!("wrong list response");
+        };
+        let agent = list.remove(0).agents.remove(0);
+        assert_eq!(
+            agent.select_options,
+            [],
+            "proxy-only agent offered native choices"
+        );
+        let Some(catalog) = agent.routed_catalogs else {
+            assert!(default.is_none());
+            return Vec::new();
+        };
+        assert_eq!(catalog.default_endpoint, default.map(profile_id));
+        let mut routes = catalog.routes.into_iter();
+        let Some(route) = routes.next() else {
+            return Vec::new();
+        };
+        assert_eq!(route.endpoint, endpoint);
+        assert!(routes.next().is_none(), "unexpected or duplicate route");
+        route.select_options
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), list())
+                .await
+                .expect("list blocked on probe"),
+            []
+        );
+    }
+    assert_eq!(rustix::io::write(&gate, b"go\n").unwrap(), 3);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Delivery::Event(entry)) = events.next().await {
+            if matches!(*entry.body, EventBody::CatalogChanged(Catalog::Harnesses)) {
+                return;
+            }
+        }
+        panic!("subscription closed");
+    })
+    .await
+    .expect("missing cold catalog invalidation");
+    let options = list().await;
+    assert_eq!(options.len(), 1, "missing cold static offer");
+    assert_eq!(options[0].values[0].id, "safe");
+    assert_eq!(stub.seen().len(), 0, "discovery contacted the proxy");
+    other.reply_body(200, r#"{"data":[{"id":"unrelated"}]}"#, false);
+    stub.reply_body(200, r#"{"data":[{"id":"quick"},{"id":"deep"}]}"#, false);
+    assert_eq!(
+        kernel
+            .deps
+            .endpoints
+            .test_account_proxy()
+            .await
+            .unwrap()
+            .check
+            .models[0]
+            .id,
+        "unrelated"
+    );
+    let options = list().await;
+    assert_eq!(other.seen().len(), 1);
+    assert_eq!(stub.seen().len(), 1);
+    assert_eq!(options.len(), 2, "missing cold route models");
+    assert_eq!(options[0].default_value.as_deref(), Some("quick"));
+    assert_eq!(options[0].values[1].id, "deep");
+    assert_eq!(
+        std::fs::read_to_string(cwd.path().join("probes")).unwrap(),
+        "probe\n"
+    );
+    assert!(!cwd.path().join("opened").exists());
+    let explicit = default.is_none().then_some(endpoint);
+    let create = async |value: &str| {
+        let mut request = create_req(cwd.path());
+        request.harness = proxy_test_agent("custom");
+        request.endpoint = explicit;
+        request.select = Some(Box::new(SelectChoice {
+            id: "review".into(),
+            value: value.into(),
+        }));
+        kernel
+            .handle(&ctx, RequestBody::CreateSession(request))
+            .await
+    };
+    let ResponseBody::Session(row) = create("deep").await.expect("cold choice rejected") else {
+        panic!("wrong create response");
+    };
+    assert_eq!(row.endpoint, Some(endpoint));
+    eventually("live ACP offers", async || {
+        list()
+            .await
+            .iter()
+            .any(|option| option.values.iter().any(|value| value.id == "live"))
+    })
+    .await;
+    let sent: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(cwd.path().join("selected")).unwrap()).unwrap();
+    assert_eq!(sent["params"]["configId"], "review");
+    assert_eq!(sent["params"]["value"], "deep");
+    assert_eq!(
+        list().await.len(),
+        1,
+        "live offers did not replace templates"
+    );
+    assert!(create("quick").await.is_err(), "accepted stale cold choice");
+    let mut request = create_req(cwd.path());
+    request.harness = proxy_test_agent("custom");
+    request.endpoint = explicit;
+    kernel.sessions.create(&ctx, request).await.unwrap();
+    eventually("empty observation suppresses templates", async || {
+        list().await.is_empty()
+    })
+    .await;
+    assert!(create("deep").await.is_err(), "accepted a withdrawn choice");
+    kernel.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -5711,6 +5995,7 @@ async fn gemini_and_native_antigravity_cannot_switch_auth_homes() {
     let expected_env = [
         ("CARGO_BUILD_JOBS".into(), Some("8".into())),
         (SESSION_CREDENTIAL_ENV.into(), None),
+        (SESSION_ID_ENV.into(), None),
         (
             SESSION_HOME_ENV.into(),
             Some(home_chain.into_string().unwrap()),

@@ -334,7 +334,17 @@ pub(super) async fn drive(
                         None => break false,
                     },
                 };
-                if let TransportFrame::Single(RawJsonRpcMessage::Response(response)) = &frame {
+                if let TransportFrame::Single(RawJsonRpcMessage::Response(response)) = &mut frame {
+                    if let agent_client_protocol::RawJsonRpcResponse::Error { error, .. } = response
+                        && let Some(publications) = publications
+                    {
+                        publications.redact(&mut error.message);
+                        if let agent_client_protocol::schema::MaybeUndefined::Value(data) =
+                            &mut error.data
+                        {
+                            publications.redact_data(data);
+                        }
+                    }
                     if let Some(matched) = ingress_claims.claim_response(response.id()) {
                         let id = response.id().clone();
                         if let Some(publications) = publications {
@@ -728,6 +738,121 @@ mod tests {
     use tokio_util::codec::{FramedWrite, LinesCodec};
 
     const ADMISSION_BUDGET: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn credential_echoes_preserve_unrelated_text() {
+        use data_encoding::{BASE64, BASE64URL_NOPAD};
+        use fleet_harness::endpoint::Secret;
+
+        let bare = "0123456789abcdefcafebabe99887766ffeeddcc00112233445566778899aabb";
+        let full = format!("session.{bare}");
+        let bridge = Publications::with_credential(Some(Secret::new(&full)));
+        let wrapped = format!("{}\r\n {}\t{}", &bare[..9], &bare[9..23], &bare[23..]);
+        let percent = |text: &str| {
+            use std::fmt::Write as _;
+            let mut output = String::new();
+            for byte in text.bytes() {
+                write!(output, "%{byte:02x}").unwrap();
+            }
+            output
+        };
+        for echo in [
+            full.to_ascii_uppercase(),
+            bare.to_owned(),
+            bare[..16].to_owned(),
+            bare[7..30].to_ascii_uppercase(),
+            bare[48..].to_owned(),
+            wrapped,
+            percent(&full),
+            percent(bare),
+            full.replace('.', "%2E"),
+            BASE64.encode(full.as_bytes()),
+            BASE64URL_NOPAD.encode(bare.as_bytes()),
+        ] {
+            let mut text = format!("before: {echo} / after");
+            bridge.redact(&mut text);
+            assert_eq!(text, "before: [redacted] / after", "unsafe credential echo");
+        }
+        let safe = "0123456789abcde!0123456789abcde0 11111111111111111111";
+        let mut text = safe.to_owned();
+        bridge.redact(&mut text);
+        assert_eq!(text, safe);
+        let token = "???>>>token";
+        let bridge = Publications::with_credential(Some(Secret::new(token)));
+        for encoding in [BASE64, BASE64URL_NOPAD] {
+            let mut text = encoding.encode(token.as_bytes());
+            bridge.redact(&mut text);
+            assert_eq!(text, "[redacted]", "unsafe encoded token");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rpc_error_data_is_scrubbed_before_sdk_dispatch() {
+        let token = "session.0123456789abcdefcafebabe99887766";
+        let fragment = "89ABCDEFCAFEBABE";
+        let bridge =
+            Publications::with_credential(Some(fleet_harness::endpoint::Secret::new(token)));
+        let (mut sdk, peer) = Channel::duplex();
+        let (wire, agent) = tokio::io::duplex(1024);
+        let input = futures::stream::once(async move {
+            assert!(
+                BufReader::new(agent)
+                    .lines()
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            let data = json!({
+                (token):fragment,
+                "details":[429,{(fragment):token}],
+                "retry":true
+            });
+            Ok(json!({"jsonrpc":"2.0","id":1,"error":{
+                "code":-32000,"message":token,"data":data
+            }})
+            .to_string())
+        })
+        .chain(futures::stream::pending());
+        let consume = async move {
+            sdk.tx
+                .unbounded_send(TransportFrame::parse_json(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+                ))
+                .unwrap();
+            let Some(TransportFrame::Single(RawJsonRpcMessage::Response(
+                agent_client_protocol::RawJsonRpcResponse::Error { error, .. },
+            ))) = sdk.rx.next().await
+            else {
+                panic!("missing error response")
+            };
+            assert_eq!(error.message, "[redacted]");
+            assert_eq!(
+                error.data.value(),
+                Some(&json!({
+                    "[redacted]":"[redacted]",
+                    "details":[429,{"[redacted]":"[redacted]"}],
+                    "retry":true
+                })),
+                "unsafe error data keys or values"
+            );
+            Ok(())
+        };
+        tokio::time::timeout(
+            ADMISSION_BUDGET,
+            drive(
+                peer,
+                Arc::new(Claims::new()),
+                Some(&bridge),
+                input,
+                lines(wire),
+                consume,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
 
     fn dispatch_marker(frame: TransportFrame) -> PermissionDispatch {
         let TransportFrame::Single(RawJsonRpcMessage::Notification(marker)) = frame else {

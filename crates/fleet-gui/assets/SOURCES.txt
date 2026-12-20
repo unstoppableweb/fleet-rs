@@ -19,6 +19,7 @@ icons/
              https://registry.npmjs.org/lucide-static/-/lucide-static-1.59.0.tgz
              pin.svg and pin-off.svg (the pinned section) were added from the
              same tarball (npm integrity matches) with vendor.py's rules.
+             list-filter.svg (the sidebar filter) was added the same way.
   octicons/  Primer Octicons, @primer/octicons 19.40.0 (MIT, LICENSE-octicons.txt)
              https://registry.npmjs.org/@primer/octicons/-/octicons-19.40.0.tgz
              Additional PR-state glyphs (vendor.py selected-icon mode):

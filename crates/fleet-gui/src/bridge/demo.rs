@@ -1307,8 +1307,8 @@ pub(super) async fn run(
                 Some(Command::LoadScheduled) => {
                     mailbox.push(Update::ScheduledSends(Ok(Some(Vec::new()))));
                 }
-                Some(Command::ListHarnesses) => {
-                    mailbox.push(Update::Harnesses(Box::new(demo_catalog::demo_harnesses())));
+                Some(Command::ListHarnesses(seq)) => {
+                    mailbox.push(Update::Harnesses(seq, Box::new(demo_catalog::demo_harnesses())));
                 }
                 Some(Command::LoadSettingSources) => mailbox.push(Update::SettingSources(Ok(Some(
                     demo_catalog::demo_setting_sources(setting_sources),

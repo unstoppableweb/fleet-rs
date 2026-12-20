@@ -67,7 +67,7 @@ pub(crate) struct PersonSend {
     pub(super) generation: GenerationId,
     pub(super) bytes: usize,
     input: TurnInput,
-    _uploads: Option<Arc<std::fs::File>>,
+    _uploads: Option<fleet_core::file_lock::FileLock<Arc<std::fs::File>>>,
     options: SendOptions,
     origin: OpenOrigin,
     receipt: Arc<PersonSendReceipt>,
@@ -392,7 +392,8 @@ impl Inner {
         options: &SendOptions,
     ) -> ServiceResult<TurnId> {
         let child = attempt.key.child;
-        let (claim, sent) = match self.claim_continuation(attempt, None).await {
+        let source = Some(super::state::Continuation::Person);
+        let (claim, sent) = match self.claim_continuation(attempt, source).await {
             Ok(claim) => {
                 #[cfg(test)]
                 self.gates.person_wake_claimed.pause(child).await;
@@ -405,6 +406,7 @@ impl Inner {
                         input,
                         options,
                         Arc::new(FollowupDispatch {
+                            capacity: None,
                             retry_cancel: None,
                             owner: Arc::downgrade(&self),
                             attempt,
