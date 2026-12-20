@@ -1960,6 +1960,31 @@ async fn windows_startup_lock_waiting_unsupported_format_diagnostic_and_pipe_rot
         assert!(lock_r(f, MO, ML, true).unwrap());
         unlock_r(f, HO, HL).unwrap();
     }
+    // Same-PID discovery with old pipe is retryable while verified starting.json is present,
+    // and becomes fatal ServerIdentity once startup completes without updating discovery.
+    write_discovery_atomic(&dm2.paths.discovery, pid, dm2.pipe.0.clone());
+    let start_marker = dm2.paths.run_dir.join("starting.json");
+    write_test_file(
+        &start_marker,
+        format!(r#"{{"pid":{pid},"state":"starting"}}"#).as_bytes(),
+    );
+    let rot_fresh = dm2.connector().connect().await.unwrap_err();
+    assert!(rot_fresh.is_outdated_discovery() && rot_fresh.is_retryable_connect());
+    assert!(matches!(
+        dm2.paths
+            .starting_marker_matches_holder_until(&new_holder, tokio::time::Instant::now())
+            .await,
+        Err(ClientError::Timeout {
+            method: "connect",
+            ..
+        })
+    ));
+    std::fs::remove_file(&start_marker).unwrap();
+    assert!(matches!(
+        dm2.connector().connect().await.unwrap_err(),
+        ClientError::ServerIdentity(_)
+    ));
+    write_discovery_atomic(&dm2.paths.discovery, pid, rotated_pipe.clone());
     let rot_err = dial_old(&cn2, &old_holder, t3).await;
     assert!(rot_err.is_outdated_discovery() && rot_err.is_retryable_connect());
 
@@ -2009,6 +2034,10 @@ async fn windows_startup_lock_waiting_unsupported_format_diagnostic_and_pipe_rot
     dm3.drop_lock();
     let whole = open_private_file(&dm3.paths.run_dir.join("fleetd.lock"), true).unwrap();
     whole.try_lock().unwrap();
+    assert!(is_unsup(&dm3.connector().connect().await.unwrap_err()));
+    std::fs::remove_file(&dm3.paths.discovery).unwrap();
+    assert!(is_unsup(&dm3.connector().connect().await.unwrap_err()));
+    write_test_file(&dm3.paths.discovery, b"{bad");
     assert!(is_unsup(&dm3.connector().connect().await.unwrap_err()));
     std::fs::remove_file(&dm3.paths.discovery).unwrap();
     let (cn3, sp3, mut ch3, mut bd3) = (
