@@ -19013,9 +19013,17 @@ async fn expired_tasks_free_permit() {
 
 #[tokio::test]
 async fn reordered_tasks_keep_deadline() {
+    refresh_tasks("!background shell A\n!background shell B", true).await;
+}
+
+#[tokio::test]
+async fn refreshed_unkeyed_task_cancels_deadline() {
+    refresh_tasks("!background-norun shell A\n!background shell B", false).await;
+}
+
+async fn refresh_tasks(prompt: &str, keyed: bool) {
     let (rig, root) = delegate_open_fixture(None).await;
     enable_cutover(&rig).await;
-    let prompt = "!background-norun shell A\n!background shell B";
     let args = json!({"agent": "fake:chunks=1", "prompt": prompt});
     let out = rig.tool(root, "fleet_delegate", args).await;
     let child = out["delegate"].as_str().unwrap().parse().unwrap();
@@ -19023,7 +19031,7 @@ async fn reordered_tasks_keep_deadline() {
     expire_background(&rig, child);
     check_timeout(&rig, root, child).await;
     let mut tasks = rig.kernel.sessions.get(child).await.unwrap().background;
-    assert!(tasks[0].run.is_none());
+    assert_eq!(tasks[0].run.is_some(), keyed);
     tasks[0].token = None;
     tasks.swap(0, 1);
     tokio::time::pause();
@@ -19038,9 +19046,13 @@ async fn reordered_tasks_keep_deadline() {
         (row.background[0].description == "B").then_some(())
     })
     .await;
-    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
     tokio::time::resume();
-    rig.wait_state(child, &SessionState::Stopped).await;
+    if keyed {
+        rig.wait_state(child, &SessionState::Stopped).await;
+    } else {
+        assert!(rig.kernel.sessions.idle_mail_actor(child, false).is_some());
+    }
     rig.kernel.shutdown().await;
 }
 
@@ -19111,6 +19123,16 @@ async fn parked_stop_beats_expiry() {
 
 #[tokio::test]
 async fn parked_expiry_before_stop() {
+    stop_during_expiry(false, false).await;
+    stop_during_expiry(false, true).await;
+}
+
+#[tokio::test]
+async fn person_stop_before_expiry_projection() {
+    stop_during_expiry(true, false).await;
+}
+
+async fn stop_during_expiry(person: bool, late: bool) {
     let (rig, root, child) = parked_wait().await;
     let inner = rig.inner();
     let (ready, write) = inner.gates.background_expiring.arm(child);
@@ -19120,11 +19142,75 @@ async fn parked_expiry_before_stop() {
     let (written, project) = inner.gates.background_expiring.arm(child);
     write.send(()).unwrap();
     tokio::time::timeout(WAIT, written).await.unwrap().unwrap();
+    let (sender, verdict) = tokio::sync::oneshot::channel();
+    {
+        let mut state = inner.state.lock();
+        let run = state.runs.get_mut(&child).unwrap();
+        run.settlement_waiters.push(sender);
+    }
+    if person {
+        let mut ctx = RequestCtx::internal();
+        ctx.caller = crate::ctx::Caller::Person;
+        let stop = RequestBody::StopSession {
+            id: child,
+            scope: StopScope::Session,
+        };
+        rig.kernel.handle(&ctx, stop).await.unwrap();
+        assert!(tokio::time::timeout(WAIT, verdict).await.unwrap().unwrap());
+        project.send(()).unwrap();
+        drop(settle);
+        assert!(!inner.state.lock().runs.contains_key(&child));
+        let result = record(&rig, root, child).await;
+        assert_eq!(result.status, DelegationStatus::Stopped);
+        assert_eq!(result.reason.as_deref(), Some("stale_owner_released"));
+        rig.kernel.shutdown().await;
+        return;
+    }
     rig.kernel.sessions.stop(child).await.unwrap();
     tokio::time::timeout(WAIT, pending).await.unwrap().unwrap();
     project.send(()).unwrap();
+    if late {
+        wait_for("pending expiry", || async {
+            inner.state.lock().runs[&child].pending_expiry
+        })
+        .await;
+        tokio::time::pause();
+        let budget = super::persist::SETTLEMENT_ACK_BUDGET + WAIT;
+        let confirmed = tokio::time::timeout(budget, verdict).await.unwrap();
+        assert!(!confirmed.unwrap());
+        tokio::time::resume();
+    }
     settle.send(()).unwrap();
     check_timeout(&rig, root, child).await;
+    let result = record(&rig, root, child).await;
+    assert_eq!(result.status, DelegationStatus::Failed);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn reopened_parent_reads_wait_release() {
+    let (rig, root, child) = parked_wait().await;
+    let inner = rig.inner();
+    let (ready, apply) = inner.gates.settlement_receipt_ready.arm(child);
+    expire_background(&rig, child);
+    tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+    rig.kernel.sessions.stop(root).await.unwrap();
+    rig.resume(root).await;
+    wait_for("queued timeout", || async {
+        let mut state = inner.state.lock();
+        let batch = state.notices.get_mut(&root)?;
+        let mut entries = batch.take();
+        let (_, released) = entries.first_mut()?.reason.as_mut().unwrap();
+        assert!(std::mem::take(released));
+        batch.restore(entries);
+        Some(())
+    })
+    .await;
+    apply.send(()).unwrap();
+    check_timeout(&rig, root, child).await;
+    rig.person_writes(root, "what happened?").await;
+    let notice = rig.user_texts(root).await.concat();
+    assert_eq!(notice.matches("the session continues").count(), 1);
     rig.kernel.shutdown().await;
 }
 

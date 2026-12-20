@@ -986,6 +986,11 @@ impl Notices {
                 .is_none_or(|seen| !seen.contains(&key))
         {
             self.add_unique(entry, now);
+        } else if matches!(entry.reason, Some((_, true)))
+            && let Some(queued) = self.entries.iter_mut().find(|item| item.key() == key)
+            && let Some((_, released)) = &mut queued.reason
+        {
+            *released = true;
         }
     }
 
