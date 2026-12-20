@@ -139,22 +139,24 @@ pub fn same_dir_checked_with(
     a: &std::path::Path,
     b: &std::path::Path,
     stop: &dyn Fn() -> bool,
-    meta: SameDirStep<'_, std::io::Result<()>>,
+    meta: Option<SameDirStep<'_, std::io::Result<()>>>,
     id_fn: Option<SameDirStep<'_, Option<Option<crate::win_fs::StableFileId>>>>,
     canon: Option<SameDirStep<'_, std::io::Result<std::path::PathBuf>>>,
 ) -> Option<bool> {
     use crate::win_fs::{
-        file_identity_checked as fi, open_dir_walk_no_follow_checked as od, path_eq_ci,
+        canonicalize_checked as cc, file_identity_checked as fi,
+        open_dir_walk_no_follow_checked as od, open_existing_follow_checked as oe, path_eq_ci,
     };
     use std::io::ErrorKind::{Interrupted as Int, NotFound as NF};
     let chk = || if stop() { Err(Int.into()) } else { Ok(()) };
-    let cn = |p: &std::path::Path| canon.map_or_else(|| std::fs::canonicalize(p), |f| f(p));
+    let mt = |p: &std::path::Path| meta.map_or_else(|| oe(p, &chk).map(|_| ()), |f| f(p));
+    let cn = |p: &std::path::Path| canon.map_or_else(|| cc(p, &chk), |f| f(p));
     let id = |p: &std::path::Path| {
         if let Some(f) = id_fn {
             return f(p);
         }
-        let c = (!stop()).then(|| std::fs::canonicalize(p).ok())?;
-        let out = c
+        let out = cc(p, &chk)
+            .ok()
             .and_then(|c| od(&c, &chk).ok())
             .and_then(|f| fi(&f, &chk).and_then(|i| i.stable_id()).ok());
         (!stop()).then_some(out)
@@ -168,7 +170,7 @@ pub fn same_dir_checked_with(
         (Ok(x), Ok(y)) => Some(x == y),
         _ => abs(),
     };
-    match ((!stop()).then(|| meta(a))?, (!stop()).then(|| meta(b))?) {
+    match ((!stop()).then(|| mt(a))?, (!stop()).then(|| mt(b))?) {
         (Ok(()), Ok(())) => match ((!stop()).then(|| id(a))??, (!stop()).then(|| id(b))??) {
             (Some(x), Some(y)) => Some(x == y),
             _ => fb(),
@@ -466,12 +468,17 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let p = root.path().join("a").join("b");
         std::fs::create_dir_all(&p).unwrap();
+        let (cn, ek) = (AtomicUsize::new(0), std::io::ErrorKind::Interrupted);
+        let ok = || cn.fetch_add(1, Relaxed) == 0;
+        let ck = || ok().then_some(()).ok_or_else(|| ek.into());
+        let cerr = crate::win_fs::canonicalize_checked(&p, &ck).unwrap_err();
+        assert!(cerr.kind() == ek && cn.load(Relaxed) == 2);
         let run = |lim| {
             let (n, f) = (AtomicUsize::new(0), same_dir_checked_with);
             let s = || n.fetch_add(1, Relaxed) >= lim;
-            (f(&p, &p, &s, &|_| Ok(()), None, None), n.load(Relaxed))
+            (f(&p, &p, &s, None, None, None), n.load(Relaxed))
         };
         let ((ok, total), (mid, used)) = (run(usize::MAX), run(5));
-        assert!(ok == Some(true) && total >= 30 && mid.is_none() && used <= 7);
+        assert!(ok == Some(true) && total >= 34 && mid.is_none() && used <= 7);
     }
 }

@@ -1319,6 +1319,7 @@ async fn connect_reconnects_once_on_confirmed_token_rotation() {
 #[tokio::test]
 async fn connect_inputs_recheck_deadline_before_and_between_reads() {
     use crate::client::read_connect_inputs_until as read_in;
+    use crate::client::{run_handshake_blocking as run_blk, run_if_unexpired};
     use std::sync::{atomic::AtomicBool, mpsc};
     struct W(AtomicBool);
     impl std::task::Wake for W {
@@ -1327,27 +1328,30 @@ async fn connect_inputs_recheck_deadline_before_and_between_reads() {
         }
     }
     tokio::time::pause();
+    let want = Duration::from_millis(75);
+    let is_want = |r: &ClientError| matches!(r, ClientError::Timeout { method: "handshake", after } if *after == want);
     let ran = Arc::new(AtomicBool::new(false));
     let wk = Arc::new(W(AtomicBool::new(false)));
     let waker = std::task::Waker::from(Arc::clone(&wk));
     let mut cx = std::task::Context::from_waker(&waker);
-    for mode in [0_u8, 1, 2] {
+    for mode in [0_u8, 1, 2, 3] {
         let ((tx, rx), (gx, gr)) = (mpsc::channel(), mpsc::channel::<()>());
         let (dg, tg) = match mode {
-            1 => (Some((tx, gr)), None),
+            1 | 3 => (Some((tx, gr)), None),
             2 => (None, Some((tx, gr))),
             _ => (None, None),
         };
-        let mk = |g: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>, mark: bool| {
+        let mk = |g: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>, mark: bool, miss: bool| {
             let r = Arc::clone(&ran);
             move || {
                 g.map(|(a, b)| (a.send(()), b.recv()));
                 mark.then(|| r.store(true, Ordering::Release));
-                Ok(Some(vec![]))
+                Ok((!miss).then(Vec::new))
             }
         };
         let dl = tokio::time::Instant::now() + Duration::from_secs(u64::from(mode != 0));
-        let mut fut = Box::pin(read_in(dl, "".into(), mk(dg, mode == 0), mk(tg, mode != 2)));
+        let (rd, rt) = (mk(dg, mode == 0, mode == 3), mk(tg, mode != 2, false));
+        let mut fut = Box::pin(read_in((dl, want), None, "".into(), rd, rt));
         if mode != 0 {
             while rx.try_recv().is_err() {
                 assert!(fut.as_mut().poll(&mut cx).is_pending());
@@ -1360,7 +1364,50 @@ async fn connect_inputs_recheck_deadline_before_and_between_reads() {
             }
             tokio::time::advance(Duration::from_secs(2)).await;
         }
-        let timed_out = matches!(fut.await, Err(ClientError::Timeout { .. }));
-        assert!(timed_out && !ran.load(Ordering::Acquire));
+        assert!(is_want(&fut.await.unwrap_err()) && !ran.load(Ordering::Acquire));
     }
+    let rt = tokio::runtime::Handle::current();
+    let now = tokio::time::Instant::now();
+    let (rw, cr, fl) = (Arc::clone(&ran), Arc::clone(&ran), AtomicBool::new(false));
+    let th = std::thread::spawn(move || {
+        run_if_unexpired((&rt, now), &fl, || rw.store(true, Ordering::Release))
+    });
+    assert!(th.join().unwrap().is_none() && !ran.load(Ordering::Acquire));
+    let sem = Arc::new(tokio::sync::Semaphore::new(1));
+    let (dl, sp) = ((now + Duration::from_secs(1), want), Some(&sem));
+    let ((tx, rx), (gx, gr)) = (mpsc::channel(), mpsc::channel::<()>());
+    let mut rfut = Box::pin(run_blk("t", dl, sp, move |_| (tx.send(()), gr.recv())));
+    assert!(rfut.as_mut().poll(&mut cx).is_pending() && rx.recv_timeout(want * 20).is_ok());
+    let mut cap = Box::pin(run_blk("t", dl, sp, move |_| {
+        cr.swap(true, Ordering::Release)
+    }));
+    assert!(cap.as_mut().poll(&mut cx).is_pending() && !ran.load(Ordering::Acquire));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(is_want(&cap.await.unwrap_err()) && !ran.load(Ordering::Acquire));
+    assert!(is_want(&rfut.await.unwrap_err()));
+    let _ = gx.send(());
+    tokio::time::resume();
+    let d2 = (tokio::time::Instant::now() + Duration::from_secs(5), want);
+    let ok = read_in(d2, sp, "".into(), || Ok(Some(())), || Ok(None)).await;
+    let pm = Arc::clone(&sem).try_acquire_owned().unwrap();
+    let mut qf = Box::pin(run_blk("t", d2, sp, |_| ()));
+    wk.0.store(false, Ordering::Release);
+    assert!(ok.is_ok() && qf.as_mut().poll(&mut cx).is_pending());
+    drop(pm);
+    assert!(wk.0.load(Ordering::Acquire));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_connect_retains_nonzero_handshake_timeout_on_silent_peer() {
+    let (d, want) = (FakeDaemon::start(), Duration::from_millis(40));
+    let opts = ConnectOptions::default().handshake_timeout(want);
+    let cn = Connector::new(d.paths.clone(), opts);
+    let acc = tokio::spawn(async move {
+        let _s = d.accept_stream().await;
+        futures::future::pending::<()>().await;
+    });
+    let err = cn.connect().await.unwrap_err();
+    acc.abort();
+    assert!(matches!(err, ClientError::Timeout { method: "handshake", after } if after == want));
 }

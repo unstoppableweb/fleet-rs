@@ -961,6 +961,18 @@ pub fn handle_final_path(file: &File) -> io::Result<PathBuf> {
 pub(crate) fn handle_final_path_checked(file: &File, chk: Step<'_>) -> io::Result<PathBuf> {
     handle_final_path_cap(file, 260, chk)
 }
+pub(crate) fn open_existing_follow_checked(path: &Path, chk: Step<'_>) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    chk()?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(SHARE_ALL)
+        .custom_flags(0x0200_0000);
+    opts.open(path)
+}
+pub(crate) fn canonicalize_checked(path: &Path, chk: Step<'_>) -> io::Result<PathBuf> {
+    handle_final_path_checked(&open_existing_follow_checked(path, chk)?, chk)
+}
 fn handle_final_path_cap(file: &File, mut cap: usize, chk: Step<'_>) -> io::Result<PathBuf> {
     let h = file.as_raw_handle();
     for _ in 0..4 {

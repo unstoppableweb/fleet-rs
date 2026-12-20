@@ -52,6 +52,7 @@ pub struct Connector {
 struct ConnectorInner {
     paths: Paths,
     options: ConnectOptions,
+    blocking_reads: Arc<tokio::sync::Semaphore>,
 }
 
 impl Connector {
@@ -59,7 +60,11 @@ impl Connector {
     #[must_use]
     pub fn new(paths: Paths, options: ConnectOptions) -> Self {
         Self {
-            inner: Arc::new(ConnectorInner { paths, options }),
+            inner: Arc::new(ConnectorInner {
+                paths,
+                options,
+                blocking_reads: Arc::new(tokio::sync::Semaphore::new(1)),
+            }),
         }
     }
 
@@ -130,10 +135,13 @@ impl Connector {
         #[cfg(not(windows))]
         {
             #[cfg(unix)]
+            let after = self.inner.options.handshake_timeout;
+            #[cfg(unix)]
             let (discovery, token) = {
                 let (tok_p, disc_p) = (self.inner.paths.clone(), self.inner.paths.clone());
                 let (disc, tok) = read_connect_inputs_until(
-                    deadline,
+                    (deadline, after),
+                    Some(&self.inner.blocking_reads),
                     tok_p.socket.clone(),
                     move || disc_p.read_discovery(),
                     move || tok_p.read_token(),
@@ -153,7 +161,7 @@ impl Connector {
             {
                 let conn =
                     tokio::time::timeout_at(deadline, UnixStream::connect(&discovery.socket)).await;
-                let stream = match conn.map_err(|_| handshake_timeout(Duration::ZERO))? {
+                let stream = match conn.map_err(|_| handshake_timeout(after))? {
                     Ok(stream) => stream,
                     Err(e) if is_absent(&e) => {
                         return Err(ClientError::NotRunning(discovery.socket));
@@ -552,6 +560,7 @@ impl Client {
         let expected_pid = None;
         let io = DeadlineIo(io, deadline, None);
         let run = handshake(io, token, options, connector.as_ref(), expected_pid, budget);
+        let limit = options.handshake_timeout;
         let (framed, welcome) = if let Some(dl) = deadline {
             match tokio::time::timeout_at(dl, run).await {
                 Ok(Ok(out)) if tokio::time::Instant::now() < dl => out,
@@ -559,10 +568,9 @@ impl Client {
                 {
                     return Err(e);
                 }
-                _ => return Err(handshake_timeout(Duration::ZERO)),
+                _ => return Err(handshake_timeout(limit)),
             }
         } else {
-            let limit = options.handshake_timeout;
             tokio::time::timeout(limit, run)
                 .await
                 .map_err(|_| handshake_timeout(limit))??
@@ -1483,10 +1491,11 @@ where
     let uses_token = token.is_some()
         && options.remote.is_none()
         && options.client.kind != fleet_protocol::ClientKind::Remote;
+    let after = options.handshake_timeout;
     let hs_dl = framed
         .get_ref()
         .1
-        .unwrap_or_else(|| tokio::time::Instant::now() + options.handshake_timeout);
+        .unwrap_or_else(|| tokio::time::Instant::now() + after);
     #[cfg(windows)]
     let is_session_home = if options.session_credential.is_some()
         && token.is_some()
@@ -1494,11 +1503,15 @@ where
         && let (Some(issuer), Some(conn)) = (options.session_homes.first(), connector)
     {
         let (issuer, home) = (issuer.clone(), conn.paths().home.clone());
-        run_handshake_blocking("fleet-hs-issuer", hs_dl, move |c| {
-            check_same_dir_cancellable(&issuer, &home, &c, |p| std::fs::metadata(p).map(|_| ()))
+        let sem = Some(&conn.inner.blocking_reads);
+        run_handshake_blocking("fleet-hs-issuer", (hs_dl, after), sem, move |c| {
+            let stop = || c.load(Ordering::Acquire);
+            fleet_core::session_credential::same_dir_checked_with(
+                &issuer, &home, &stop, None, None, None,
+            )
         })
         .await?
-        .ok_or_else(|| handshake_timeout(Duration::ZERO))?
+        .ok_or_else(|| handshake_timeout(after))?
     } else {
         false
     };
@@ -1525,18 +1538,19 @@ where
                 let reread = conn.paths().read_token_until(hs_dl).await;
                 #[cfg(not(windows))]
                 let reread = {
-                    let p = conn.paths().clone();
-                    run_handshake_blocking("fleet-hs-token", hs_dl, move |c| {
-                        if c.load(Ordering::Acquire) {
-                            Err(handshake_timeout(Duration::ZERO))
-                        } else {
-                            p.read_token()
-                        }
+                    let (p, sem) = (conn.paths().clone(), Some(&conn.inner.blocking_reads));
+                    run_handshake_blocking("fleet-hs-token", (hs_dl, after), sem, move |_| {
+                        p.read_token()
                     })
                     .await
                     .and_then(std::convert::identity)
                 };
-                return Err(classify_token_reread(old_token, uses_token, budget, reread));
+                if reread.is_ok() && tokio::time::Instant::now() >= hs_dl {
+                    return Err(handshake_timeout(after));
+                }
+                return Err(classify_token_reread(
+                    old_token, uses_token, after, budget, reread,
+                ));
             }
             return Err(ClientError::ServerIdentity(
                 "invalid challenge server proof".into(),
@@ -1664,26 +1678,45 @@ impl Drop for CancelOnDrop {
     }
 }
 
+pub(crate) fn run_if_unexpired<T>(
+    (h, dl): (&tokio::runtime::Handle, tokio::time::Instant),
+    flag: &AtomicBool,
+    work: impl FnOnce() -> T,
+) -> Option<T> {
+    (!flag.load(Ordering::Acquire)).then(|| {
+        let _e = h.enter();
+        (tokio::time::Instant::now() < dl).then(work)
+    })?
+}
+
 /// Runs blocking handshake work on a detached OS thread bounded by `deadline`.
 pub(crate) async fn run_handshake_blocking<T: Send + 'static>(
     name: &'static str,
-    deadline: tokio::time::Instant,
+    (deadline, after): (tokio::time::Instant, Duration),
+    permits: Option<&Arc<tokio::sync::Semaphore>>,
     work: impl FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
 ) -> Result<T> {
+    let to = || handshake_timeout(after);
     if tokio::time::Instant::now() >= deadline {
-        return Err(handshake_timeout(Duration::ZERO));
+        return Err(to());
     }
+    let permit = if let Some(s) = permits {
+        let acq = tokio::time::timeout_at(deadline, Arc::clone(s).acquire_owned()).await;
+        Some(acq.map_err(|_| to())?.map_err(|_| to())?)
+    } else {
+        None
+    };
     let (cancel, (tx, rx)) = (
         Arc::new(AtomicBool::new(false)),
         tokio::sync::oneshot::channel(),
     );
-    let flag = Arc::clone(&cancel);
+    let (flag, handle) = (Arc::clone(&cancel), tokio::runtime::Handle::current());
     let h = std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
-            if !flag.load(Ordering::Acquire) {
-                let _ = tx.send(work(flag));
-            }
+            let out = run_if_unexpired((&handle, deadline), &flag, || work(Arc::clone(&flag)));
+            drop(permit);
+            let _ = out.map(|v| tx.send(v));
         })
         .map_err(|e| ClientError::io(name, e))?;
     #[cfg(windows)]
@@ -1692,30 +1725,31 @@ pub(crate) async fn run_handshake_blocking<T: Send + 'static>(
     let (_guard, _) = (CancelOnDrop(cancel), h);
     let res = tokio::time::timeout_at(deadline, rx)
         .await
-        .map_err(|_| handshake_timeout(Duration::ZERO))?;
+        .map_err(|_| handshake_timeout(after))?;
     #[cfg(windows)]
     {
         guard.1 = None;
     }
+    (tokio::time::Instant::now() < deadline)
+        .then_some(())
+        .ok_or_else(to)?;
     res.map_err(|_| ClientError::io(name, io::Error::other("handshake worker exited")))
 }
 
 /// Reads discovery and token inputs on detached blocking threads bounded by `dl`.
 #[cfg(any(unix, test))]
 pub(crate) async fn read_connect_inputs_until<D: Send + 'static>(
-    dl: tokio::time::Instant,
+    dl: (tokio::time::Instant, Duration),
+    permits: Option<&Arc<tokio::sync::Semaphore>>,
     sock: std::path::PathBuf,
     rd: impl FnOnce() -> Result<Option<D>> + Send + 'static,
     rt: impl FnOnce() -> Result<Option<Vec<u8>>> + Send + 'static,
 ) -> Result<(D, Result<Option<Vec<u8>>>)> {
-    let to = || handshake_timeout(Duration::ZERO);
-    let now = tokio::time::Instant::now;
-    let Some(d) = run_handshake_blocking("fleet-hs-disc", dl, move |_| rd()).await?? else {
+    let Some(d) = run_handshake_blocking("fleet-hs-disc", dl, permits, move |_| rd()).await??
+    else {
         return Err(ClientError::NotRunning(sock));
     };
-    (now() < dl).then_some(()).ok_or_else(to)?;
-    let t = run_handshake_blocking("fleet-hs-token", dl, move |_| rt()).await?;
-    (now() < dl).then_some(()).ok_or_else(to)?;
+    let t = run_handshake_blocking("fleet-hs-token", dl, permits, move |_| rt()).await?;
     Ok((d, t))
 }
 
@@ -1723,6 +1757,7 @@ pub(crate) async fn read_connect_inputs_until<D: Send + 'static>(
 pub(crate) fn classify_token_reread(
     old: &[u8],
     uses_token: bool,
+    after: Duration,
     budget: &mut AuthBudget,
     reread: Result<Option<Vec<u8>>>,
 ) -> ClientError {
@@ -1735,22 +1770,23 @@ pub(crate) fn classify_token_reread(
         }
         Ok(_) => ClientError::ServerIdentity("invalid challenge server proof".into()),
         Err(ClientError::Io { ref source, .. }) if source.kind() == io::ErrorKind::TimedOut => {
-            handshake_timeout(Duration::ZERO)
+            handshake_timeout(after)
         }
         Err(err) => err,
     }
 }
 
 /// Cancellable directory-identity check for Windows issuer verification.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub(crate) fn check_same_dir_cancellable(
     issuer: &std::path::Path,
     home: &std::path::Path,
     cancel: &AtomicBool,
     meta: impl Fn(&std::path::Path) -> io::Result<()>,
 ) -> Option<bool> {
+    use fleet_core::session_credential::same_dir_checked_with as same;
     let stop = || cancel.load(Ordering::Acquire);
-    fleet_core::session_credential::same_dir_checked_with(issuer, home, &stop, &meta, None, None)
+    same(issuer, home, &stop, Some(&meta), None, None)
 }
 
 /// Whether `home` is the data root of a daemon above this process (any home

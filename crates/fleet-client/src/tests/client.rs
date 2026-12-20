@@ -3172,10 +3172,11 @@ fn token_reread_classification_keeps_retryable_errors_and_marks_unchanged_identi
     use crate::spawn::AuthBudget;
     use std::io::{Error, ErrorKind};
 
-    let mut bd = AuthBudget::new(1);
+    let (mut bd, want) = (AuthBudget::new(1), Duration::from_secs(7));
     let to = classify_token_reread(
         TOKEN,
         true,
+        want,
         &mut bd,
         Err(ClientError::Timeout {
             method: "connect",
@@ -3187,17 +3188,19 @@ fn token_reread_classification_keeps_retryable_errors_and_marks_unchanged_identi
     let io_to = classify_token_reread(
         TOKEN,
         true,
+        want,
         &mut bd,
         Err(ClientError::io("reread", Error::from(ErrorKind::TimedOut))),
     );
-    assert!(matches!(io_to, ClientError::Timeout { .. }) && io_to.is_retryable_connect());
-    assert!(!crate::resumable::is_fatal(&io_to));
+    assert!(matches!(io_to, ClientError::Timeout { method: "handshake", after } if after == want));
+    assert!(io_to.is_retryable_connect() && !crate::resumable::is_fatal(&io_to));
 
     #[cfg(windows)]
     {
         let sharing = classify_token_reread(
             TOKEN,
             true,
+            want,
             &mut bd,
             Err(ClientError::io("reread", Error::from_raw_os_error(32))),
         );
@@ -3208,12 +3211,12 @@ fn token_reread_classification_keeps_retryable_errors_and_marks_unchanged_identi
     }
 
     for confirmed in [Ok(Some(TOKEN.to_vec())), Ok(None)] {
-        let id = classify_token_reread(TOKEN, true, &mut bd, confirmed);
+        let id = classify_token_reread(TOKEN, true, want, &mut bd, confirmed);
         assert!(matches!(id, ClientError::ServerIdentity(_)));
         assert!(!id.is_retryable_connect() && crate::resumable::is_fatal(&id));
     }
 
-    let rotated = classify_token_reread(TOKEN, true, &mut bd, Ok(Some(b"rotated".to_vec())));
+    let rotated = classify_token_reread(TOKEN, true, want, &mut bd, Ok(Some(b"rotated".to_vec())));
     assert!(matches!(
         rotated,
         ClientError::Rejected(GoodbyeReason::Unauthorized)
@@ -3247,7 +3250,8 @@ fn windows_issuer_lookup_timeout_does_not_stall_runtime_drop_and_stops_on_cancel
         let dl = tokio::time::Instant::now() + Duration::from_secs(5);
         let mut fut = Box::pin(run_handshake_blocking(
             "fleet-hs-issuer",
-            dl,
+            (dl, Duration::from_secs(5)),
+            None,
             move |cancel| {
                 let out = check_same_dir_cancellable(
                     std::path::Path::new(r"C:\issuer"),
@@ -3309,7 +3313,8 @@ fn windows_issuer_lookup_timeout_does_not_stall_runtime_drop_and_stops_on_cancel
     };
     let (p, stop) = (std::path::Path::new, || flag.load(Ordering::Acquire));
     let f = fleet_core::session_credential::same_dir_checked_with;
-    let out = f(p("a"), p("b"), &stop, &|_| Ok(()), Some(&id), Some(&ca));
+    let ok = |_: &std::path::Path| Ok(());
+    let out = f(p("a"), p("b"), &stop, Some(&ok), Some(&id), Some(&ca));
     assert!(out.is_none() && ids.load(Ordering::Acquire) == 1);
     assert!(!step2_called.load(Ordering::Acquire));
 }
