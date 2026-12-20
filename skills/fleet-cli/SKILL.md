@@ -730,10 +730,11 @@ List and show report the interval, next due time, and latest outcome. The receip
 limit described above applies only to one-shot sends. Fleet does not replay an accepted
 or uncertain occurrence. Cancel while the send is pending to stop future occurrences.
 
-An agent can update only the sends it scheduled itself (from the same agent process), and
-cancel those its session tree scheduled; the person can change any. A send
-an agent scheduled is checked again when it is delivered, against the agent's autonomy then:
-if that has dropped, the send fails instead of being delivered.
+An agent can update its own pending sends from the original process or, once that
+process stops serving it, from the same session after resume. The target must still
+be within reach. An agent can cancel sends its session tree scheduled; the person
+can change any. Fleet checks the agent's autonomy again at delivery. If the target
+is then out of reach, the send fails.
 
 - `fleet scheduled list [--session S] [--all] [--json]` shows pending and sending ones,
   soonest first. `--all` adds sent, failed, outcome-unknown and cancelled ones.

@@ -3419,10 +3419,14 @@ that harness is gone or at its usage limit and costs no model call.
     caller's own tree: an agent never answers its own session's approvals,
     whatever a credential names. A scheduled send records its creator
     (`ScheduledSend.creator`: the person, or the session caller's tree, floor
-    and harness process). A non-person caller may change a send (its text or
-    due time, delivered under the creator's authority) only from the
-    creator's own harness process, and cancel one its tree created; delivery
-    re-checks reach against the creator's floor then
+    and harness process). An agent may cancel a send its tree created. It may
+    edit the text or due time from the creator's harness process. Once that
+    process no longer serves the creating session, a replacement may edit
+    after resume: the same attributed session (`notify`) must be in both the
+    recorded and current process trees. Neither a credential alone nor a
+    shared tree suffices. The edit retains the original tree and any lower
+    sticky floor of the old process, and records the replacement process so
+    later permission drops still apply. Delivery re-checks the creator's floor
     (the lowest of the recorded floor, the tree's current floors and the
     process's sticky floor). The check runs before every attempt while the
     send waits on a busy target, before a parked target's harness is opened

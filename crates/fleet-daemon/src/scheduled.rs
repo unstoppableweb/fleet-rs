@@ -46,7 +46,7 @@ use tokio::sync::{Mutex, Notify, Semaphore};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::bus::EventBus;
-use crate::ctx::{ProcessIdentity, RequestCtx};
+use crate::ctx::{Caller, ProcessIdentity, RequestCtx};
 use crate::error::{ServiceError, ServiceResult};
 use crate::sessions::{Activity, SessionManager, UsageLimitHit};
 use crate::worktrees::WorktreeService;
@@ -491,7 +491,7 @@ fn person_of(ctx: &RequestCtx) -> (bool, Option<ScheduledClient>) {
 }
 
 /// The creator a request's caller gets (the same as `schedule_send` builds
-/// today). `notify` is the caller's attributed session, for notices only.
+/// today). `notify` is the caller's attributed session.
 pub(crate) fn creator_for(
     authority: &crate::reach::CallerAuthority,
     notify: Option<SessionId>,
@@ -501,10 +501,7 @@ pub(crate) fn creator_for(
         Some(floor) => ScheduledCreator::Session {
             tree: authority.tree.clone(),
             floor,
-            process: authority.process.map(|identity| CreatorProcess {
-                pid: identity.pid,
-                start_time: identity.start_time,
-            }),
+            process: authority.process.map(creator_process),
             notify,
         },
     }
@@ -3301,15 +3298,16 @@ impl ScheduledSendService {
         id: ScheduledSendId,
         change: ScheduledUpdate,
     ) -> ServiceResult<ScheduledSend> {
-        self.update_inner(id, change, None).await
+        self.update_inner(id, change, &Caller::Internal).await
     }
 
     async fn update_inner(
         &self,
         id: ScheduledSendId,
         change: ScheduledUpdate,
-        authority: Option<crate::reach::CallerAuthority>,
+        caller: &Caller,
     ) -> ServiceResult<ScheduledSend> {
+        let authority = self.reach.authority(caller).await;
         let now = self.clock.now();
         if change.due_at.is_none() && change.text.is_none() {
             return Err(ServiceError::invalid("give a new due time or text"));
@@ -3319,14 +3317,11 @@ impl ScheduledSendService {
         }
         let mut open = self.open.lock().await;
         let mut send = self.pending(&open, id).await?;
-        if let Some(authority) = &authority {
-            authorize_creator(authority, &send, "change")?;
-            // The new text is delivered with the creator's authority, so an
-            // editor that shares the creator's tree must still reach the
-            // target itself: a narrowed process cannot rewrite what a wider
-            // one will send.
-            self.reach.check_reach(authority, send.session).await?;
+        if let Some(session) = caller.session() {
+            self.rebind_resumed_creator(&mut send, *session, &authority);
         }
+        authorize_creator(&authority, &send, "change")?;
+        self.reach.check_reach(&authority, send.session).await?;
         if let Some(expected) = change.expected_revision
             && expected != send.revision
         {
@@ -3344,10 +3339,9 @@ impl ScheduledSendService {
             check_input(&send.input)?;
             open.room_for(send.session, false, weight(&send).saturating_sub(before))?;
         }
-        if let (Some(editor_floor), Some(ScheduledCreator::Session { floor, .. })) = (
-            authority.as_ref().and_then(|authority| authority.floor),
-            send.creator.as_mut(),
-        ) && editor_floor.within(*floor)
+        if let (Some(editor_floor), Some(ScheduledCreator::Session { floor, .. })) =
+            (authority.floor, send.creator.as_mut())
+            && editor_floor.within(*floor)
         {
             *floor = editor_floor;
         }
@@ -3368,6 +3362,34 @@ impl ScheduledSendService {
         Ok(send)
     }
 
+    fn rebind_resumed_creator(
+        &self,
+        send: &mut ScheduledSend,
+        session: SessionId,
+        authority: &crate::reach::CallerAuthority,
+    ) {
+        let Some(ScheduledCreator::Session {
+            tree,
+            floor,
+            process: Some(process),
+            notify: Some(creator),
+        }) = &mut send.creator
+        else {
+            return;
+        };
+        let previous = process_identity(*process);
+        if let Some(current) = authority.process
+            && current != previous
+            && *creator == session
+            && tree.contains(&session)
+            && authority.tree.contains(&session)
+            && let Some(retained) = self.reach.replacement_floor(session, previous, *floor)
+        {
+            *floor = retained;
+            *process = creator_process(current);
+        }
+    }
+
     /// [`Self::update`] for a client request: a non-person caller may change
     /// only a send it created (session-credentials phase 04).
     pub async fn update_by(
@@ -3376,8 +3398,7 @@ impl ScheduledSendService {
         id: ScheduledSendId,
         change: ScheduledUpdate,
     ) -> ServiceResult<ScheduledSend> {
-        let authority = self.reach.authority(&ctx.caller).await;
-        self.update_inner(id, change, Some(authority)).await
+        self.update_inner(id, change, &ctx.caller).await
     }
 
     /// [`Self::cancel`] for a client request: a non-person caller may cancel
@@ -3772,6 +3793,13 @@ fn not_pending(id: ScheduledSendId, state: ScheduledState) -> ServiceError {
     ))
 }
 
+fn creator_process(identity: ProcessIdentity) -> CreatorProcess {
+    CreatorProcess {
+        pid: identity.pid,
+        start_time: identity.start_time,
+    }
+}
+
 fn process_identity(process: CreatorProcess) -> ProcessIdentity {
     ProcessIdentity {
         pid: process.pid,
@@ -3794,9 +3822,6 @@ fn authorize_creator(
                 (Some(caller), Some(creator)) => caller == process_identity(creator),
                 _ => false,
             };
-            // A change (new text or due time) is delivered under the
-            // creator's authority, so only the creator's own harness process
-            // may make it. Cancelling grants nothing: the creator's tree may.
             if action == "cancel" {
                 shares_process || tree.iter().any(|session| authority.tree.contains(session))
             } else {
@@ -3817,7 +3842,7 @@ fn authorize_creator(
                 if action == "cancel" {
                     "the agent process or session tree that created it"
                 } else {
-                    "the agent process that created it"
+                    "the creator's harness process or its resumed session"
                 }
             ),
         ))
