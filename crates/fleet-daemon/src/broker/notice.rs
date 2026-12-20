@@ -1839,6 +1839,7 @@ impl TurnClaim for MailWorker {
             let mut state = self.inner.state.lock();
             if state.finish_mail(self.session, token, true).is_some() {
                 state.mail_refused.insert(self.session);
+                self.inner.interest_changed(&state, self.session);
             }
         }
     }

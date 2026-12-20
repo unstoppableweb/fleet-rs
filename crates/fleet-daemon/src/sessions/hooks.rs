@@ -110,8 +110,6 @@ pub struct SessionEnd {
     pub ancestor: bool,
     /// A turn was cut short by the end (it never reported `turn_ended`).
     pub turn_cut: bool,
-    /// Queued mail remains eligible because the uncertain prefix was retired separately.
-    pub(crate) preserve_mail: bool,
     pub(crate) owned: Option<OwnedEnd>,
     pub(crate) unused: Option<Box<fleet_store::broker_delivery::InputOwner>>,
     pub(crate) writer_life: Option<(i64, i64)>,

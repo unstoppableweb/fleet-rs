@@ -1448,7 +1448,6 @@ pub(super) struct Actor {
     report_steer: Option<Box<PendingReportSteer>>,
     unresolved_report_turn: Option<TurnId>,
     acp_mail_receipt: Option<Box<AcpMailReceipt>>,
-    acp_mail_retired: bool,
     /// Fleet's records of inputs sent and not yet proven taken (tentative),
     /// with when each was sent and the event seq then: one is stored when
     /// the harness proves it took the input (naming its user item for it),
@@ -1726,7 +1725,6 @@ impl Actor {
             report_steer: None,
             unresolved_report_turn: None,
             acp_mail_receipt: None,
-            acp_mail_retired: false,
             echoes_owed: Vec::new(),
             recent_sources: std::collections::VecDeque::new(),
             unsourced: std::collections::VecDeque::new(),
@@ -5707,7 +5705,6 @@ impl Actor {
             return false;
         };
         let verdict = receipt.verdict.unwrap_or(MailVerdict::Unknown);
-        self.acp_mail_retired = verdict == MailVerdict::Unknown;
         match verdict {
             MailVerdict::Sent => claim.commit(),
             MailVerdict::Refused => claim.provider_refused(),
@@ -11220,7 +11217,6 @@ impl Actor {
             return;
         }
         self.finish_acp_mail(true);
-        let preserve_mail = self.acp_mail_receipt.is_some() || self.acp_mail_retired;
         if confirmed && let Some(turn) = self.provider_turn {
             Box::pin(self.write_provider_fence(turn, true)).await;
         }
@@ -11536,7 +11532,6 @@ impl Actor {
                 state: terminal.clone(),
                 ancestor: self.closing_ancestor,
                 turn_cut: open_turn.is_some() || self.cut_turn || owned.is_some(),
-                preserve_mail,
                 owned,
                 unused,
                 writer_life: self.live.writer_life,

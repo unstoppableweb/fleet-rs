@@ -9580,9 +9580,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     The matching provider receipt consumes the prefix on acceptance or releases
     it in queue order on refusal. A refusal holds the queue through automatic
     idle wakes until new mail arrives or a person starts a turn. Transport loss,
-    exit without a receipt, and a cancelled prompt retire the uncertain prefix
-    and preserve any unsent tail. A live `delivery_unknown` warning is emitted
-    once when the actor settles that prefix, which cannot replay on reopen.
+    exit without a receipt, and a cancelled prompt (including an error in
+    reply to cancellation) retire the uncertain prefix. Unsent tail mail stays
+    queued when the session is parked, including after a reopenable unexpected
+    exit. A stop or failure clears queued mail and invalidates its claims.
+    The actor emits one live `delivery_unknown` warning when it retires the
+    uncertain prefix.
     Durable delivery notices are tracked separately.
     When the durable write that accepts a report-carrying carrier or worker
     returns `Unresolved`, no `delivery_unknown` notice is sent for its mail.

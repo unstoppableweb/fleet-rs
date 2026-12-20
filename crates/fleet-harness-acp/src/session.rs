@@ -1022,6 +1022,13 @@ struct ActiveTurn {
     permission_tools: HashSet<CompactString>,
 }
 
+struct AwaitingPrompt {
+    first_sequence: u64,
+    sequence: u64,
+    echo: ItemId,
+    cancelled: bool,
+}
+
 pub(crate) type PromptResult = Result<acp::PromptResponse, agent_client_protocol::Error>;
 
 #[derive(Clone)]
@@ -5694,11 +5701,18 @@ impl AcpSession {
             .conn
             .router
             .work_until(Instant::now() + ENQUEUE_BUDGET)
-            .await?;
+            .await
+            .map_err(HarnessError::not_dispatched)?;
         if !compacting {
             self.preflight_turn(&input)?;
         }
-        let (prompt, echo) = self.prepare_prompt(&input).await?;
+        let (prompt, echo) = self
+            .prepare_prompt(&input)
+            .await
+            .map_err(|error| match error {
+                HarnessError::Unsupported(_) | HarnessError::NotDispatched(_) => error,
+                _ => error.not_dispatched(),
+            })?;
         let (compact_deadline, compact) = if compacting {
             let permit = reserve_dispatch(&self.tx).await?;
             let (deadline, accepted) = oneshot::channel();
@@ -5724,7 +5738,7 @@ impl AcpSession {
         let verdict = PromptVerdict::default();
         let check = {
             let mut turns = shared.turns.lock();
-            shared.check_open()?;
+            shared.check_open().map_err(HarnessError::not_dispatched)?;
             AuthorityEpoch::check(epoch.as_ref())?;
             if turns.busy() {
                 return Err(HarnessError::Busy);
@@ -5962,7 +5976,9 @@ impl HarnessSession for AcpSession {
     }
 
     fn preflight_turn(&self, input: &TurnInput) -> Result<(), HarnessError> {
-        self.shared.check_open()?;
+        self.shared
+            .check_open()
+            .map_err(HarnessError::not_dispatched)?;
         validate_prompt(input, self.shared.guard.is_some())
     }
 
@@ -6127,7 +6143,9 @@ impl HarnessSession for AcpSession {
         {
             return Err(HarnessError::Unsupported("compact instructions"));
         }
-        self.shared.check_open()?;
+        self.shared
+            .check_open()
+            .map_err(HarnessError::not_dispatched)?;
         self.dispatch_prompt(turn, TurnInput::text("/compact"), epoch, None, None, true)
             .await
     }
@@ -6556,7 +6574,7 @@ struct Actor {
     out: Output,
     /// Prompts sent for inputs the daemon gave an echo id, by sequence,
     /// until the agent's response to each (see `await_response`).
-    awaiting_response: Vec<(u64, ItemId)>,
+    awaiting_response: Vec<AwaitingPrompt>,
     local_ends: HashSet<TurnId>,
     tuning: Tuning,
     cancel_deadline: Option<Instant>,
@@ -7613,8 +7631,8 @@ impl Actor {
         else {
             return;
         };
-        let accepted = shared.check_open().and_then(|()| {
-            check_admission(shared.build_check.as_ref())?;
+        let accepted = shared.check_open().map_err(HarnessError::not_dispatched).and_then(|()| {
+            check_admission(shared.build_check.as_ref()).map_err(HarnessError::not_dispatched)?;
             if !self.compact_available {
                 Err(HarnessError::Unsupported("compact"))
             } else if shared.guard.as_ref().is_some_and(|guard| guard.pending(&shared.acp_id.0)) {
@@ -7666,7 +7684,7 @@ impl Actor {
             .as_ref()
             .map(|active| active.first_sequence);
         if let Some(first) = first {
-            self.await_response(first, content.0);
+            self.await_response(first, first, content.0);
         }
         self.record_prompt(turn, content);
         if let Some(notice) = model_notice {
@@ -7728,21 +7746,26 @@ impl Actor {
         };
         let (turn, sequence) = turn;
         self.norm.expect_echo(echo);
-        self.await_response(sequence, content.0);
+        self.await_response(first_sequence, sequence, content.0);
         self.record_prompt(turn, content);
     }
 
     /// Waits for the agent's response to the prompt sent as `sequence`,
     /// for an input the daemon gave an echo id: only that response proves
     /// the agent took it (the prompt being queued or published does not).
-    fn await_response(&mut self, sequence: u64, echo: Option<ItemId>) {
+    fn await_response(&mut self, first_sequence: u64, sequence: u64, echo: Option<ItemId>) {
         let Some(echo) = echo else {
             return;
         };
         if self.awaiting_response.len() == MAX_AWAITING_RESPONSE {
             self.awaiting_response.remove(0);
         }
-        self.awaiting_response.push((sequence, echo));
+        self.awaiting_response.push(AwaitingPrompt {
+            first_sequence,
+            sequence,
+            echo,
+            cancelled: false,
+        });
     }
 
     fn record_interrupt(&mut self, first_sequence: u64) -> bool {
@@ -8389,14 +8412,27 @@ impl Actor {
     ) -> Flow {
         // Only the response to this sequence can settle this input.
         let lost = prompt_transport_lost(&result);
-        if let Some(at) = self
-            .awaiting_response
-            .iter()
-            .position(|(waiting, _)| *waiting == sequence)
-        {
-            let (_, echo) = self.awaiting_response.remove(at);
-            let cancelled =
-                matches!(&result, Ok(reply) if reply.stop_reason == acp::StopReason::Cancelled);
+        if let Some(at) = self.awaiting_response.iter().position(|waiting| {
+            waiting.first_sequence == first_sequence && waiting.sequence == sequence
+        }) {
+            let waiting = self.awaiting_response.remove(at);
+            let echo = waiting.echo;
+            let cancelled = match &result {
+                Ok(reply) => reply.stop_reason == acp::StopReason::Cancelled,
+                Err(_) if !lost => {
+                    waiting.cancelled
+                        || self
+                            .shared
+                            .turns
+                            .lock()
+                            .active
+                            .as_ref()
+                            .is_some_and(|active| {
+                                active.first_sequence == first_sequence && active.cancelled
+                            })
+                }
+                Err(_) => false,
+            };
             let receipt = if lost || cancelled {
                 HarnessEvent::InputDeliveryUnknown { echo, cancelled }
             } else {
@@ -8621,6 +8657,14 @@ impl Actor {
         self.cancel_pending_approvals();
         let mut active = self.shared.take_turn();
         if let Some(active) = active.as_mut() {
+            if active.cancelled {
+                // A local end can precede the cancellation reply or even the next turn.
+                for waiting in &mut self.awaiting_response {
+                    if waiting.first_sequence == active.first_sequence {
+                        waiting.cancelled = true;
+                    }
+                }
+            }
             self.record_cancelled_approvals(std::mem::take(&mut active.cancelled_approvals));
         }
         active

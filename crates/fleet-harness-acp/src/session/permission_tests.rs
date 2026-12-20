@@ -511,7 +511,7 @@ async fn only_the_agents_response_to_its_prompt_settles_an_input() {
                     "synthetic-session",
                     Inbound::PromptDone {
                         origin_route: peer.session.shared.route_token.load(Ordering::Acquire),
-                        first_sequence: *sequence,
+                        first_sequence: peer.sequence,
                         sequence: *sequence,
                         result,
                         settlement: None,
