@@ -762,6 +762,8 @@ impl Inner {
                         e.message
                     ))
                 })?;
+            #[cfg(test)]
+            self.gates.retune_checked.pause(row.id).await;
         }
         // A delegating agent never changes a delegate's autonomy.
         let model = model.map_or(Change::Keep, Change::Set);

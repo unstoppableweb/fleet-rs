@@ -128,11 +128,12 @@ impl ValidatedSettings {
         let restore = self.restore.is_some();
         let uses_model = patch.model.is_keep()
             && (patch.reasoning_effort.value().is_some() || patch.speed.is_some());
+        let uses_effort = patch.expected_pair.is_some() && patch.reasoning_effort.is_keep();
         self.harness != row.harness
             || self.endpoint != row.endpoint
             || (restore || uses_model) && self.model != row.model
             || (restore || !patch.model.is_keep()) && self.speed != row.speed
-            || restore && self.reasoning_effort != row.reasoning_effort
+            || (restore || uses_effort) && self.reasoning_effort != row.reasoning_effort
     }
 }
 

@@ -790,8 +790,10 @@ still controls confirmation before each prompt.
 `fleet_session_create` takes `model` and `effort` too. The delegation tools take them as
 well: `fleet_delegate {model?, reasoning_effort?}` (alias `effort`) and
 `fleet_delegate_message {model?, reasoning_effort?}` to change a delegate for its next run
-(see [references/delegation.md](references/delegation.md)). A level the agent or model
-refuses is rejected up front with the accepted ones named.
+(see [references/delegation.md](references/delegation.md)). If you specify an unsupported
+effort, Fleet rejects it and lists the accepted levels. A model-only `fleet_session_set`
+keeps the current effort without a new check. A delegate retune or restore that changes
+the model checks the retained effort against that model.
 
 For `fleet_delegate`, supply exactly one of `prompt` or `prompt_file`.
 Use an absolute file path in your checkout or the system temp folder. Without a

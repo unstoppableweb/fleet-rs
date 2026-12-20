@@ -5645,13 +5645,16 @@ when it is a version label ("Opus 5.5"), else the version in
 `resolvedModel` (`claude-<family>-<major>[-<minor>][-<date>]`), else the name
 as given. No version is invented for an alias only the help named. Effort
 levels come from the answer per model; endpoint `model_map` acts on the id
-at launch and is untouched. The list is advisory: any id may still be typed. A **reasoning
-effort** is not advisory: `create_session` and `update_session_settings` refuse
+at launch and is untouched. The list is advisory: any id may still be typed.
+For an explicit **reasoning effort**, `create_session` and `update_session_settings` refuse
 (`InvalidRequest`, naming the accepted levels) a level outside the harness's
 fixed list (`HarnessDriver::effort_levels`, Claude's `--effort` set) or outside
 the `efforts` of a model the catalog lists with levels (the new model, else the
 row's, else the default one); an unlisted model or a listed one without levels
-gets no verdict.
+gets no verdict. An ordinary model-only session edit keeps the current effort
+without a new check. A delegate retune or restore that changes the model checks
+the retained effort against that model. If the effort changes after validation,
+the serialized write returns `Conflict` instead of storing an unchecked pair.
 
 `update_session_settings{id, model?, reasoning_effort?}` (null resets one)
 writes the row at once, through the same actor edit as a rename, and answers

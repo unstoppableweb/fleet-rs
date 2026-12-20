@@ -18068,6 +18068,43 @@ async fn capacity_retry_keeps_settings_after_refusal() {
 }
 
 #[tokio::test]
+async fn delegate_model_change_refuses_a_concurrent_incompatible_effort() {
+    use fleet_core::Change::{Keep, Set};
+
+    let rig = Rig::new().await;
+    *rig.probe.advertise_speed.lock() = true;
+    let parent = rig.root().await;
+    let child = rig.delegate(parent, "fake:chunks=1,steer=1", "!wait").await;
+    let host = rig.kernel.broker.tool_host(parent);
+    let sessions = &rig.kernel.sessions;
+    let set = |effort| sessions.update_settings(child, Keep, Set(effort), None, None);
+    for (gate, code) in [
+        (&rig.inner().gates.retune_checked, "invalid_request"),
+        (sessions.before_settings_edit(), "conflict"),
+    ] {
+        let before = set("low".into()).await.unwrap();
+        let (ready, resume) = gate.arm(child);
+        let args = json!({"delegate": child, "message": "continue", "model": "fake-deep"});
+        let followup = host.call(ToolCallCtx::default(), "fleet_delegate_message", args);
+        tokio::pin!(followup);
+        tokio::select! {
+            result = tokio::time::timeout(WAIT, ready) => result.unwrap().unwrap(),
+            _ = &mut followup => panic!("follow-up missed the gate for {code}"),
+        }
+        set("max".into()).await.unwrap();
+        resume.send(()).unwrap();
+        let reply = followup.await;
+        assert!(reply.is_error);
+        let out: Value = serde_json::from_str(&reply.text).unwrap();
+        assert_eq!(out["error"]["code"], code);
+        let row = stored_session(&rig, child).await;
+        assert_eq!(row.model, before.model);
+        assert_eq!(row.reasoning_effort.as_deref(), Some("max"));
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn only_restore_checks_retained_effort() {
     use fleet_core::Change::{Keep, Set};
     let (rig, id) = steer_rig().await;

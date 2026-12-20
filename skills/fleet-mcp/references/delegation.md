@@ -211,9 +211,12 @@ have no live-task set, so their turn-end settlement stays unchanged.
 (`follow_up` default, or `steer` to inject into the run in progress where the agent supports
 it, otherwise queued like a follow-up), `if_busy`, `model` and `reasoning_effort` (aliases
 `effort`, `thinking_effort`): switch the delegate's model and/or thinking effort from its
-next run on, checked like `fleet_delegate`'s (a bad level is `invalid_request` and nothing
-is sent or changed). Omitted means unchanged; the delegate keeps the new values for later
-runs. The result echoes the effective `model` / `reasoning_effort` when you passed either.
+next run on. A model-only `fleet_session_set` keeps the current effort without a new check.
+When a delegate retune or restore changes the model, Fleet checks the retained effort
+against that model. If the agent or model rejects the effort, `fleet_delegate_message`
+returns `invalid_request` and sends or changes nothing. The delegate keeps values you
+omit and uses the new settings for later runs. The result echoes the effective `model`
+and `reasoning_effort` when you pass either.
 
 By default, Fleet retries a failed Codex delegate turn if the provider message is exactly:
 `Selected model is at capacity. Please try a different model.` This does not apply to Claude or ACP.

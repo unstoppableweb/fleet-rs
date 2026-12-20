@@ -124,9 +124,10 @@ The receipt gives `prompt_sha256` and `prompt_bytes`.
 ### Session tools: model and effort arguments
 
 The delegation tools are injected into sessions, not served by `fleet serve mcp`; their full
-arguments are in [delegation.md](delegation.md). The ones that choose a model or thinking
-effort (checked like `fleet_session_create` and `fleet_session_set`: a level the agent or
-model refuses is `invalid_request`, naming the accepted levels):
+arguments are in [delegation.md](delegation.md). If you specify an unsupported effort,
+Fleet returns `invalid_request` and lists the accepted levels. A model-only `fleet_session_set`
+keeps the current effort without a new check. A delegate retune or restore that changes
+the model checks the retained effort against that model.
 
 | Session tool | Model and effort arguments | Notes |
 |---|---|---|

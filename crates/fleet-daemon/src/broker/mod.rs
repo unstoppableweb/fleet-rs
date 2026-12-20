@@ -331,6 +331,7 @@ pub(crate) struct Gates {
     /// A `fleet_delegate_message` to this delegate, right after it read the
     /// delegate's session row.
     pub(crate) message: crate::test_gate::Gate,
+    pub(crate) retune_checked: crate::test_gate::Gate,
     pub(crate) peer_sending: crate::test_gate::Gate,
     pub(crate) person_wake_claimed: crate::test_gate::Gate,
     pub(crate) peer_conflict_read: crate::test_gate::Gate,

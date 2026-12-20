@@ -1509,10 +1509,12 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
 - `fleet session set <ses> --model M --effort E` (at least one; `default` resets). It
   applies **before the next turn**; a running turn is never touched. Some harnesses
   restart the agent process to switch, and the session stays resumable. Check valid
-  values with `fleet harnesses`. An effort the harness or the model does not list is
-  refused at once, naming the accepted levels. Model ids are advisory: a model the
-  catalog does not list is accepted and passed through (behind an endpoint, through its
-  model map).
+  values with `fleet harnesses`. If you specify an unsupported effort, Fleet
+  rejects it and lists the accepted levels. A model-only session edit keeps the
+  current effort without a new check. A delegate retune or restore that changes
+  the model checks the retained effort against that model.
+  Model ids are advisory. Fleet accepts unlisted models and passes them through
+  the endpoint's model map when applicable.
   For a custom ACP agent, an update that names a model requires `model_select = true`
   in its `[[acp.custom]]` entry. The setting defaults to false. `require_model`
   still controls confirmation before each prompt.

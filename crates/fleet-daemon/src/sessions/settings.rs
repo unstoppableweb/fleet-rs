@@ -555,9 +555,7 @@ impl Env {
             check_setting("reasoning effort", e)?;
         }
         let row = check_by(deadline, self.get_session(id)).await??;
-        let restoring = expected_pair
-            .as_ref()
-            .is_some_and(|pair| pair.get().is_some());
+        let followup = expected_pair.is_some();
         let mut patch = RowPatch {
             model,
             reasoning_effort,
@@ -598,7 +596,7 @@ impl Env {
         let edits_model_or_reasoning_effort = !model.is_keep() || !reasoning_effort.is_keep();
         let mut effort_after = row.reasoning_effort.clone();
         reasoning_effort.apply_to(&mut effort_after);
-        let check_level = !reasoning_effort.is_keep() || restoring && !model.is_keep();
+        let check_level = !reasoning_effort.is_keep() || followup && !model.is_keep();
         if check_level && let Some(effort) = effort_after.as_deref() {
             // Against the model the session will run: the new one, else the
             // one it has; none = the harness default.
