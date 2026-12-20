@@ -3281,6 +3281,12 @@ impl Actor {
                 .map_err(ServiceError::not_sent)?;
             return Err(CallError::Busy(self.busy_send()));
         }
+        let continuation = options.is_some() && additions.dispatch_fence.is_some();
+        let steering = !continuation && self.is_busy() && options.is_some_and(|o| o.steer);
+        // A scheduled steer that cannot run waits before checking its predicate.
+        if scheduled && steering && !self.caps.steer_mid_turn {
+            return Err(self.busy_send().unsent(UnsentCause::Busy).into());
+        }
         super::ops::check_state(self.id, actual, options).map_err(ServiceError::not_sent)?;
         if hidden {
             return Err(super::tabs::hidden_conflict(self.id).not_sent().into());
@@ -3288,8 +3294,6 @@ impl Actor {
         if self.charged_input_unknown() {
             return Err(CallError::Busy(self.busy_send()));
         }
-        let continuation = options.is_some() && additions.dispatch_fence.is_some();
-        let steering = !continuation && self.is_busy() && options.is_some_and(|o| o.steer);
         if self.is_busy() && !steering {
             return Err(CallError::Busy(self.busy_send()));
         }
@@ -3490,6 +3494,14 @@ impl Actor {
             self.sync_pending_plan().await;
         }
         match result {
+            Err(CallError::Rejected(error))
+                if scheduled
+                    && steering
+                    && error.not_sent
+                    && error.code == fleet_protocol::ErrorCode::Unsupported =>
+            {
+                Err(error.unsent(UnsentCause::Busy).into())
+            }
             Err(CallError::Busy(error)) if ended_unsent => {
                 Ok(StartTurnOutcome::RetryAfterUnsentEnd(error))
             }

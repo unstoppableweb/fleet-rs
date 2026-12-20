@@ -216,6 +216,8 @@ struct Open {
     /// their `due_at`, and when their wait started (a running turn starts it
     /// again at each look). In memory only.
     deferred: HashMap<ScheduledSendId, (Timestamp, Timestamp)>,
+    /// Occurrences waiting for idle after steering was refused.
+    wait_for_idle: HashSet<ScheduledSendId>,
     /// Sessions a send is being delivered to: at most one at a time each, so
     /// two sends due together go one after the other.
     sending: std::collections::HashSet<SessionId>,
@@ -304,6 +306,7 @@ impl Open {
 
     fn remove(&mut self, id: ScheduledSendId) -> Option<ScheduledSend> {
         let send = self.by_id.remove(&id)?;
+        self.wait_for_idle.remove(&id);
         let key = self.deferred.remove(&id).map_or(send.due_at, |(at, _)| at);
         self.due.remove(&(key, id));
         if send.state == ScheduledState::Sending {
@@ -2139,6 +2142,7 @@ impl ScheduledSendService {
             return Ok(());
         };
         let (steer, session) = (current.options.steer, current.session);
+        let wait_for_idle = open.wait_for_idle.contains(&id);
         // Its session is getting another send, resuming, or (unless this
         // steers) running a turn: wait here, in line, without a slot.
         let wait = if open.sending.contains(&session) {
@@ -2146,7 +2150,7 @@ impl ScheduledSendService {
         } else {
             match self.sessions.activity(session) {
                 Activity::Settling => Some(false),
-                Activity::Busy => (!steer).then_some(true),
+                Activity::Busy => (!steer || wait_for_idle).then_some(true),
                 Activity::Free => None,
             }
         };
@@ -2304,14 +2308,14 @@ impl ScheduledSendService {
         self.deliveries.spawn(async move {
             #[cfg(feature = "test-support")]
             this.delivery_gate.pause().await;
-            let outcome = this.deliver(&send).await;
+            let outcome = this.deliver(&send, wait_for_idle).await;
             drop(permit);
             this.finish(send, outcome).await;
         });
         Ok(())
     }
 
-    async fn deliver(self: &Arc<Self>, send: &ScheduledSend) -> ServiceResult<TurnId> {
+    async fn deliver(self: &Arc<Self>, send: &ScheduledSend, idle: bool) -> ServiceResult<TurnId> {
         let turn = send
             .turn
             .ok_or_else(|| ServiceError::internal("a sending record has no turn").not_sent())?;
@@ -2456,6 +2460,7 @@ impl ScheduledSendService {
                 provenance,
                 turn,
                 (guard, usage_stop),
+                idle,
             )
             .await
     }
@@ -2591,6 +2596,9 @@ impl ScheduledSendService {
                         open.insert(send.clone());
                         if row == DeliveryOutcome::Busy {
                             open.defer(send.due_at, send.id, now, true);
+                            if send.options.steer {
+                                open.wait_for_idle.insert(send.id);
+                            }
                         }
                     } else {
                         open.pending_usage_counts.remove(&send.id);
@@ -2618,7 +2626,12 @@ impl ScheduledSendService {
                     self.announce(next.as_ref().unwrap_or(&send));
                     drop(open);
                     self.wake.notify_one();
-                    if send.state == ScheduledState::Failed {
+                    if send.state == ScheduledState::Failed
+                        && send
+                            .last_occurrence
+                            .as_ref()
+                            .is_none_or(|last| last.state != ScheduledState::Failed)
+                    {
                         self.notify_creator(&send);
                     }
                     return;
@@ -3339,8 +3352,12 @@ impl ScheduledSendService {
             *floor = editor_floor;
         }
         self.persist(&mut send, now).await?;
+        let wait_for_idle = open.wait_for_idle.contains(&id);
         open.remove(id);
         open.insert(send.clone());
+        if wait_for_idle {
+            open.wait_for_idle.insert(id);
+        }
         self.announce(&send);
         if let Err(error) = self.rebalance_usage_retry(&mut open, id, now).await {
             tracing::warn!(%error, %id, "could not rebalance the usage probe after update");
@@ -3640,11 +3657,14 @@ impl ScheduledSendService {
         else {
             return;
         };
-        let code = send.error.as_ref().map_or("unknown", |e| e.code.as_str());
+        let reason = send
+            .error
+            .as_ref()
+            .map_or("the cause is unknown", |e| e.message.as_str());
         let notice = fleet_core::event::Notice {
             severity: fleet_core::event::Severity::Warning,
             code: "scheduled_send_failed".into(),
-            message: format!("scheduled send {} failed: {code}", send.id),
+            message: format!("scheduled send {} failed: {reason}", send.id),
             limit: None,
             compaction: None,
         };

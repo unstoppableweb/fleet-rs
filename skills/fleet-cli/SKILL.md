@@ -704,12 +704,15 @@ now), then `sent` (with its `turn`), `failed` (with `error.code`, for example
 while fleetd was down is sent once, when it starts. Fleet waits for the session to start,
 resume, or complete another scheduled send, up to the settling deadline. Without `--steer`,
 Fleet waits until the running turn ends, with no limit. Fleet retries a send without
-`--steer` if the harness refuses it as busy. With `--steer`, the send joins the running turn. Fleet checks
-`--if-state` at delivery. The send fails `conflict` if the session is still starting.
+`--steer` if the harness refuses it as busy. With `--steer`, the send joins the running
+turn if the harness supports it, or waits to start a new turn. Fleet checks `--if-state`
+at delivery. The send fails `conflict` if the session is still starting.
 A send whose session is deleted fails `not_found`, unless its outcome is already known.
 Deletion removes the stored record but does not change a `sent` or `outcome_unknown` outcome.
-When a send that an agent made ends `failed`, fleet posts one `scheduled_send_failed` notice with the send id and
-the error code to the session that made it, if fleet knows that session. A send that fleetd's shutdown cut off before anything reached the session goes back to
+When a send that an agent made ends `failed`, Fleet posts one `scheduled_send_failed` notice with the send ID and
+the reason to the session that made it, if known. Consecutive recurring failures post one notice.
+Deleting the target ends the series and reports the terminal failure separately.
+A send that fleetd's shutdown cut off before anything reached the session goes back to
 `pending` and is sent once at the next start. One that was being sent when fleetd stopped
 (it may have reached the session) is marked `outcome_unknown` rather than sent twice.
 If an idle park or harness handoff closes the actor before dispatch, Fleet resolves the
