@@ -3122,12 +3122,14 @@ that harness is gone or at its usage limit and costs no model call.
     prevent the `Outside` fallback and leave `Uncertain`; clients send a random `Hello.client_nonce` and
     verify the daemon's domain-separated `Challenge` server proofs
     (`server_proof`, `session_server_proof`, `remote_server_proof`) before
-    sending `Auth`. On Windows, `Challenge` proofs are required from initial
+    sending `Auth`. On Windows, `Challenge` proofs and the 3-range
+    `run/fleetd.lock` holder format (`[0, 4096)` payload, byte `4096` holder
+    readiness, byte `4097` instance ownership) are required from initial
     Windows `fleetd` enablement alongside server `TokenUser` SID, discovery
     PID, `Challenge.daemon_pid`, and `Welcome.daemon.pid` (stop any earlier
-    pre-proof Windows build with its matching client before starting a new
-    binary). On Unix, proofs are verified whenever present while pre-upgrade
-    daemons omit the new fields),
+    Windows build with its matching client before starting a new binary). On
+    Unix, proofs are verified whenever present while pre-upgrade daemons omit
+    the new fields),
     `server::peer::classify_with_peer` (Unix) and
     `server::peer::classify_windows_blocking` (Windows) decide:
     - **InProcess:** the daemon itself. Tests are the person; the external

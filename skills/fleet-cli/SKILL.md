@@ -516,7 +516,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 | Goal | Command |
 |---|---|
 | Is the daemon up? | `fleet daemon status` (exit 3 when down), `fleet status` |
-| Daemon is an old build | `fleet status` warns on stderr; `fleet daemon restart` |
+| Daemon is an old build | `fleet status` warns on stderr; `fleet daemon restart` (on Windows with an unsupported lock format, stop it with its matching `fleet` binary or end the `fleetd` process before starting the new version) |
 | GitHub PR polling status | `fleet status` (daemon-wide auth, tracked branches and quota; without a token, run `gh auth login`) |
 | Agent limits (depth, concurrency, ...) | `fleet daemon limits`; `fleet daemon limits set --max-tree-concurrency 32` |
 | Interrupted-session policy | `fleet daemon settings`; `fleet daemon settings set --on-restart manual` |
