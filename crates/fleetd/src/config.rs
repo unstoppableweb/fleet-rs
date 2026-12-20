@@ -412,6 +412,9 @@ impl Default for AntigravitySection {
 pub(crate) struct CustomAgent {
     pub(crate) id: String,
     pub(crate) command: PathBuf,
+    catalog_command: Option<PathBuf>,
+    #[serde(default)]
+    catalog_args: Vec<String>,
     #[serde(default)]
     pub(crate) args: Vec<String>,
     #[serde(default)]
@@ -445,6 +448,20 @@ impl RequiredAccountProxy {
 
 impl CustomAgent {
     fn validate(&self) -> anyhow::Result<()> {
+        #[cfg(not(unix))]
+        if self.catalog_command.is_some() {
+            bail!("[[acp.custom]] catalog_command requires Unix");
+        }
+        if self
+            .catalog_command
+            .as_deref()
+            .is_some_and(Path::is_relative)
+        {
+            bail!("[[acp.custom]] catalog_command must be an absolute path");
+        }
+        if self.catalog_command.is_none() && !self.catalog_args.is_empty() {
+            bail!("[[acp.custom]] catalog_args requires catalog_command");
+        }
         if let Some(modes) = &self.permission_modes
             && modes.as_slice() != [PermissionMode::FullAccess]
         {
@@ -837,6 +854,11 @@ fn build_acp(
     for custom in &section.custom {
         let mut agent = AcpAgentConfig::new(custom.id.as_str(), &custom.command)
             .args(custom.args.iter().map(String::as_str));
+        if let Some(command) = &custom.catalog_command {
+            agent.catalog_command = Some(command.clone());
+            agent.catalog_args.clone_from(&custom.catalog_args);
+            agent.catalog_home = Some(home.to_owned());
+        }
         if let Some(name) = &custom.display_name {
             agent = agent.display_name(name);
         }
@@ -1134,6 +1156,11 @@ mod tests {
     #[test]
     fn custom_agent_rejects_invalid_launch_settings() {
         assert!(parse(CUSTOM).is_ok(), "valid launch settings parse");
+        #[cfg(not(unix))]
+        assert!(
+            parse(&format!(r"{CUSTOM}catalog_command='C:\probe.exe'"))
+                .is_err_and(|err| err.to_string().contains("catalog_command requires Unix"))
+        );
         let path = parse(&format!("{CUSTOM}env={{PATH='sample'}}"));
         let keeps_path = path.is_ok_and(|cfg| cfg.acp.custom[0].env["PATH"] == "sample");
         assert!(keeps_path, "literal PATH");
