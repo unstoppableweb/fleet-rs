@@ -2509,4 +2509,255 @@ mod windows_conn_tests {
         let err = Reach::check_target_mode(&auth, ses, M::FullAccess).unwrap_err();
         assert_eq!(err.code, ErrorCode::Unauthorized);
     }
+
+    const CONN_HELPER_ENV: &str = "FLEET_WIN_CONN_SPEC";
+    const CONN_HELPER_TEST: &str = "server::conn::windows_conn_tests::win_conn_child_helper";
+
+    struct ChildGuard(Option<std::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = (c.kill(), c.wait());
+            }
+        }
+    }
+
+    #[test]
+    fn win_conn_child_helper() {
+        use fleet_protocol::{
+            CallerKind, ErrorCode, Request, RequestBody as R, RequestMeta, ResponseBody as S,
+            StopScope,
+        };
+        use std::io::{BufRead as _, Write as _};
+
+        let Ok(spec) = std::env::var(CONN_HELPER_ENV) else {
+            return;
+        };
+        let mut go = String::new();
+        std::io::stdin().lock().read_line(&mut go).unwrap();
+        assert_eq!(go.trim(), "go");
+
+        let parts: Vec<&str> = spec.split('|').collect();
+        let [pipe, tok, want_caller, sid_s, want_int] = parts[..] else {
+            panic!("bad spec");
+        };
+        let sid: fleet_core::SessionId = sid_s.parse().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let cli = ClientOptions::new()
+                .security_qos_flags(0x0011_0000)
+                .open(pipe)
+                .unwrap();
+            let mut io = Framed::new(cli, ClientCodec::new(Codec::MessagePack));
+            let cn = Nonce::random();
+            let client = ClientInfo {
+                kind: ClientKind::Cli,
+                name: "win-conn-child".into(),
+                version: "0.0.0".into(),
+            };
+            let hello = Hello {
+                protocol: ProtocolRange::CURRENT,
+                codec: Codec::MessagePack,
+                client,
+                features: Vec::new(),
+                client_nonce: Some(cn),
+                session: None,
+            };
+            io.send(ClientMessage::Hello(hello)).await.unwrap();
+            let ServerMessage::Challenge(ch) = io.next().await.unwrap().unwrap().unwrap() else {
+                panic!("challenge");
+            };
+            let (pid, inst) = (ch.daemon_pid.unwrap(), ch.instance_id.unwrap());
+            let sp = fleet_protocol::server_token_proof(tok.as_bytes(), &cn, &ch.nonce, pid, &inst);
+            assert_eq!(ch.server_proof, Some(sp));
+            let auth = Auth {
+                proof: Proof::compute(tok.as_bytes(), &ch.nonce),
+                session: None,
+                remote: None,
+            };
+            io.send(ClientMessage::Auth(auth)).await.unwrap();
+            assert!(matches!(
+                io.next().await.unwrap().unwrap().unwrap(),
+                ServerMessage::Welcome(_)
+            ));
+
+            let req = |id, body| {
+                ClientMessage::Request(Request {
+                    id,
+                    meta: RequestMeta::default(),
+                    body,
+                })
+            };
+            io.send(req(1, R::Ping)).await.unwrap();
+            let ServerMessage::Response(r1) = io.next().await.unwrap().unwrap().unwrap() else {
+                panic!("ping");
+            };
+            assert!(r1.id == 1 && matches!(r1.result, Ok(S::Pong)));
+
+            io.send(req(2, R::DaemonStatus)).await.unwrap();
+            let ServerMessage::Response(r2) = io.next().await.unwrap().unwrap().unwrap() else {
+                panic!("status");
+            };
+            let Ok(S::DaemonStatus(st)) = r2.result else {
+                panic!("status ok");
+            };
+            let caller = st.caller.expect("caller");
+            if let Some(ws) = want_caller.strip_prefix("session:") {
+                let want = (2, CallerKind::Session, Some(ws.parse().unwrap()));
+                assert_eq!((r2.id, caller.kind, caller.session), want);
+            } else {
+                assert_eq!((r2.id, caller.kind), (2, CallerKind::Unverified));
+            }
+
+            let ib = R::Interrupt {
+                session: sid,
+                scope: StopScope::Session,
+            };
+            io.send(req(3, ib)).await.unwrap();
+            let ServerMessage::Response(r3) = io.next().await.unwrap().unwrap().unwrap() else {
+                panic!("interrupt");
+            };
+            let code = if want_int == "conflict" {
+                ErrorCode::Conflict
+            } else {
+                ErrorCode::Unauthorized
+            };
+            assert!(r3.id == 3 && matches!(r3.result, Err(ref e) if e.code == code));
+        });
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "HELPER_OK=1").unwrap();
+        out.flush().unwrap();
+    }
+
+    #[tokio::test]
+    async fn windows_server_bind_and_accept_skew_real_child_lifecycle_dispatch() {
+        use crate::config::{DaemonConfig, Paths};
+        use crate::ctx::RequestCtx;
+        use crate::kernel::{DriverRegistry, Kernel};
+        use crate::secrets::sealed::VaultKeys;
+        use crate::server::{Server, ServerOptions};
+        use fleet_core::model::PermissionMode;
+        use fleet_harness::fake::{FakeConfig, FakeDriver};
+        use fleet_proc::{EnvPolicy, SpawnSpec, StdioMode, Supervisor, SupervisorConfig};
+        use fleet_protocol::request::CreateSession;
+        use std::io::{Read as _, Write as _};
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        let (home, t10) = (
+            crate::test_tempdir::tempdir().unwrap(),
+            Duration::from_secs(10),
+        );
+        let cfg = DaemonConfig {
+            vault_keys: VaultKeys::Ephemeral,
+            ..DaemonConfig::default()
+        };
+        let fake = super::Arc::new(FakeDriver::new(FakeConfig::default()));
+        let sup = Supervisor::with_outer_job(
+            SupervisorConfig::default(),
+            fleet_proc::create_agents_job().unwrap(),
+        );
+        let drv = DriverRegistry::new().with(fake);
+        let kernel = Kernel::open(Paths::new(home.path()), cfg, drv, sup)
+            .await
+            .unwrap();
+        let req: CreateSession = serde_json::from_value(serde_json::json!({
+            "harness": { "kind": "fake" }, "cwd": home.path(), "permission_mode": "full_access",
+        }))
+        .unwrap();
+        let sid = kernel
+            .sessions
+            .create(&RequestCtx::internal(), req)
+            .await
+            .unwrap()
+            .id;
+        let server = Server::bind(super::Arc::clone(&kernel), ServerOptions::default())
+            .await
+            .unwrap();
+        let shared = super::Arc::clone(&server.inner.shared);
+        let pipe = server.socket_path().to_path_buf();
+        let tok = String::from_utf8(shared.token.to_vec()).unwrap();
+        let (stop, srv) = (server.stop_token(), tokio::spawn(server.run()));
+
+        // Phase 1: Normal accept through Server::bind for a child inside agents_job.
+        let s1 = format!("{}|{tok}|session:{sid}|{sid}|conflict", pipe.display());
+        let spec = SpawnSpec::new(std::env::current_exe().unwrap())
+            .args(["--exact", CONN_HELPER_TEST, "--nocapture"])
+            .env(EnvPolicy::inherit().set(CONN_HELPER_ENV, s1))
+            .stdin(StdioMode::Piped)
+            .stdout(StdioMode::Piped)
+            .stderr(StdioMode::Null);
+        let mut child = kernel.deps.supervisor.spawn(spec).unwrap();
+        let pid = child.pid();
+        let st = fleet_proc::live_process_start_time(pid).unwrap();
+        let _bind = kernel
+            .deps
+            .credentials
+            .bind_process(pid, st, sid, PermissionMode::FullAccess);
+        let (mut c_in, mut c_out, mut buf) = (
+            child.take_stdin().unwrap(),
+            child.take_stdout().unwrap(),
+            Vec::new(),
+        );
+        c_in.write_all(b"go\n").await.unwrap();
+        c_in.flush().await.unwrap();
+        tokio::time::timeout(t10, c_out.read_to_end(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        drop(c_in);
+        let exit = tokio::time::timeout(t10, child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(exit.success() && String::from_utf8_lossy(&buf).contains("HELPER_OK=1"));
+
+        // Phase 2: Accept-skew downgrade (accepted_at = 0) through real serve_inner.
+        let skew_pipe = generate_pipe_path();
+        let mut lis = WinPipeListener::bind(skew_pipe.clone()).unwrap();
+        let s2 = super::Arc::clone(&shared);
+        let skew_srv = tokio::spawn(async move {
+            let (stream, _) = lis.accept().await.unwrap();
+            let cap = capture_peer_process(&stream, 0);
+            assert!(cap.as_ref().unwrap().created_after_accept);
+            let grd = super::ConnGuard::new(&s2.metrics);
+            super::serve_inner(s2, stream, 99, grd, cap, super::Instant::now() + t10).await;
+        });
+        let s2_env = format!("{}|{tok}|unverified|{sid}|unauth", skew_pipe.display());
+        let mut raw = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CONN_HELPER_TEST, "--nocapture"])
+            .env(CONN_HELPER_ENV, s2_env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .unwrap();
+        let (mut r_in, mut r_out) = (raw.stdin.take().unwrap(), raw.stdout.take().unwrap());
+        let mut guard = ChildGuard(Some(raw));
+        r_in.write_all(b"go\n").unwrap();
+        r_in.flush().unwrap();
+        let out2 = tokio::task::spawn_blocking(move || {
+            let mut b = Vec::new();
+            r_out.read_to_end(&mut b).unwrap();
+            b
+        })
+        .await
+        .unwrap();
+        drop(r_in);
+        let st2 = guard.0.take().unwrap().wait().unwrap();
+        assert!(st2.success() && String::from_utf8_lossy(&out2).contains("HELPER_OK=1"));
+
+        tokio::time::timeout(t10, skew_srv).await.unwrap().unwrap();
+        stop.cancel();
+        tokio::time::timeout(t10, srv)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(home);
+    }
 }
