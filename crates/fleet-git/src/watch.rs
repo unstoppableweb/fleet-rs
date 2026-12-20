@@ -222,18 +222,32 @@ pub enum WatchEvent {
 
 /// What a path under the mirror means.
 #[derive(Debug, PartialEq, Eq)]
-enum Hit<'a> {
-    Worktree(&'a str),
+enum Hit {
+    Worktree(CompactString),
     WorktreesRoot,
     Refs,
-    LocalRef(&'a str),
+    LocalRef(CompactString),
 }
 
 /// Files inside an admin dir whose change marks the worktree dirty.
 const WATCHED_ADMIN_FILES: &[&str] = &["HEAD", "index", "ORIG_HEAD", "MERGE_HEAD"];
 
-fn classify<'a>(mirror: &Path, path: &'a Path, layout: Layout) -> Option<Hit<'a>> {
-    let rel = path.strip_prefix(mirror).ok()?;
+fn strip_mirror_prefix(mirror: &Path, path: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = path.strip_prefix(mirror) {
+        return Some(rel.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        fleet_core::win_fs::strip_prefix_ci(path, mirror)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+fn classify(mirror: &Path, path: &Path, layout: Layout) -> Option<Hit> {
+    let rel = strip_mirror_prefix(mirror, path)?;
     let mut comps = rel.components().map(|c| c.as_os_str().to_str());
     match comps.next()?? {
         // The main checkout's git state lives in the common directory itself.
@@ -241,11 +255,11 @@ fn classify<'a>(mirror: &Path, path: &'a Path, layout: Layout) -> Option<Hit<'a>
             && comps.clone().next().is_none()
             && WATCHED_ADMIN_FILES.contains(&f) =>
         {
-            Some(Hit::Worktree(MAIN_CHECKOUT))
+            Some(Hit::Worktree(CompactString::from(MAIN_CHECKOUT)))
         }
         "logs" if layout == Layout::UserRepo => (comps.next() == Some(Some("HEAD"))
             && comps.next().is_none())
-        .then_some(Hit::Worktree(MAIN_CHECKOUT)),
+        .then_some(Hit::Worktree(CompactString::from(MAIN_CHECKOUT))),
         "worktrees" => {
             let Some(name) = comps.next() else {
                 return Some(Hit::WorktreesRoot);
@@ -253,10 +267,10 @@ fn classify<'a>(mirror: &Path, path: &'a Path, layout: Layout) -> Option<Hit<'a>
             let name = name?;
             match (comps.next(), comps.next(), comps.next()) {
                 (None, ..) | (Some(Some("logs")), Some(Some("HEAD")), None) => {
-                    Some(Hit::Worktree(name))
+                    Some(Hit::Worktree(CompactString::from(name)))
                 }
                 (Some(Some(f)), None, _) if WATCHED_ADMIN_FILES.contains(&f) => {
-                    Some(Hit::Worktree(name))
+                    Some(Hit::Worktree(CompactString::from(name)))
                 }
                 _ => None,
             }
@@ -265,8 +279,12 @@ fn classify<'a>(mirror: &Path, path: &'a Path, layout: Layout) -> Option<Hit<'a>
         "refs" if path.extension().is_some_and(|e| e == "lock") => None,
         "refs" if matches!(comps.next(), Some(Some("remotes"))) => Some(Hit::Refs),
         "refs" => {
-            let reference = rel.to_str()?;
-            (reference.len() > "refs/".len()).then_some(Hit::LocalRef(reference))
+            let raw = rel.to_str()?;
+            #[cfg(windows)]
+            let reference = raw.replace('\\', "/");
+            #[cfg(not(windows))]
+            let reference = raw;
+            (reference.len() > "refs/".len()).then(|| Hit::LocalRef(CompactString::from(reference)))
         }
         "packed-refs" => comps.next().is_none().then_some(Hit::Refs),
         _ => None,
@@ -394,7 +412,16 @@ impl Probe {
         }
         Some(
             self.dirs()
-                .position(|d| d == parent)
+                .position(|d| {
+                    #[cfg(windows)]
+                    {
+                        fleet_core::win_fs::path_eq_ci(d, parent)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        d == parent
+                    }
+                })
                 .map_or(0, |i| 1_u32 << i),
         )
     }
@@ -500,16 +527,26 @@ struct Shared {
 
 /// A directory's identity: it is a different directory if it was deleted and
 /// made again, even at the same path.
-type DirId = Option<(u64, u64, Option<SystemTime>)>;
+type DirId = Option<(u64, u128, Option<SystemTime>)>;
 
 #[cfg(unix)]
 fn dir_id(path: &Path) -> DirId {
     use std::os::unix::fs::MetadataExt as _;
     let m = std::fs::metadata(path).ok()?;
-    Some((m.dev(), m.ino(), m.created().ok()))
+    Some((m.dev(), u128::from(m.ino()), m.created().ok()))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn dir_id(path: &Path) -> DirId {
+    let abs = std::path::absolute(path).ok()?;
+    let file = fleet_core::win_fs::open_dir_walk_no_follow(&abs).ok()?;
+    let id = fleet_core::win_fs::file_identity(&file).ok()?;
+    let (vol, fid) = id.stable_id().ok()?;
+    let created = file.metadata().ok().and_then(|m| m.created().ok());
+    Some((vol, fid, created))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn dir_id(path: &Path) -> DirId {
     let m = std::fs::metadata(path).ok()?;
     Some((0, 0, m.created().ok()))
@@ -565,8 +602,8 @@ impl Shared {
                             }
                             continue;
                         }
-                        if let Ok(rel) = path.strip_prefix(&self.mirror) {
-                            let root = Roots::of(rel).0;
+                        if let Some(rel) = strip_mirror_prefix(&self.mirror, path) {
+                            let root = Roots::of(&rel).0;
                             let previous = self.delivered.fetch_or(root, Ordering::Release);
                             let first_delivery = previous & root == 0;
                             if first_delivery && previous & RESCAN_ON_FIRST_DELIVERY != 0 {
@@ -576,11 +613,11 @@ impl Shared {
                         }
                         match classify(&self.mirror, path, self.layout) {
                             Some(Hit::Worktree(name)) => {
-                                p.dirty.insert(CompactString::from(name));
+                                p.dirty.insert(name);
                                 touched = true;
                             }
                             Some(Hit::LocalRef(reference)) => {
-                                p.local_refs.insert(CompactString::from(reference));
+                                p.local_refs.insert(reference);
                                 touched = true;
                             }
                             Some(Hit::Refs) => {
@@ -828,7 +865,7 @@ impl MirrorWatcher {
     ) -> Result<(Self, mpsc::Receiver<WatchEvent>), GitError> {
         let handle = tokio::runtime::Handle::try_current()
             .map_err(|e| GitError::Watch(format!("no tokio runtime: {e}")))?;
-        let mirror = std::fs::canonicalize(mirror)
+        let mirror = crate::canonicalize(mirror)
             .map_err(|e| GitError::io(format!("canonicalize {}", mirror.display()), e))?;
         let worktrees = mirror.join("worktrees");
         if layout == Layout::Mirror {
@@ -842,7 +879,7 @@ impl MirrorWatcher {
         let probe = if cfg!(target_os = "macos") && !cfg.probe_wait.is_zero() {
             std::fs::create_dir_all(control_dir)
                 .map_err(|e| GitError::io(format!("create {}", control_dir.display()), e))?;
-            let control = std::fs::canonicalize(control_dir)
+            let control = crate::canonicalize(control_dir)
                 .map_err(|e| GitError::io(format!("canonicalize {}", control_dir.display()), e))?;
             let roots = match layout {
                 Layout::Mirror => vec![worktrees.clone(), mirror.join("refs"), mirror.clone()],
@@ -970,30 +1007,17 @@ mod tests {
 
     #[test]
     fn classifies_interesting_paths_only() {
-        fn c(p: &str) -> Option<Hit<'_>> {
+        fn c(p: &str) -> Option<Hit> {
             classify(Path::new("/m/p.git"), Path::new(p), Layout::Mirror)
         }
-        assert_eq!(
-            c("/m/p.git/worktrees/otter/HEAD"),
-            Some(Hit::Worktree("otter"))
-        );
-        assert_eq!(
-            c("/m/p.git/worktrees/otter/index"),
-            Some(Hit::Worktree("otter"))
-        );
-        assert_eq!(
-            c("/m/p.git/worktrees/otter/ORIG_HEAD"),
-            Some(Hit::Worktree("otter"))
-        );
-        assert_eq!(
-            c("/m/p.git/worktrees/otter/MERGE_HEAD"),
-            Some(Hit::Worktree("otter"))
-        );
-        assert_eq!(
-            c("/m/p.git/worktrees/otter/logs/HEAD"),
-            Some(Hit::Worktree("otter"))
-        );
-        assert_eq!(c("/m/p.git/worktrees/otter"), Some(Hit::Worktree("otter")));
+        let wt = |s: &str| Some(Hit::Worktree(CompactString::from(s)));
+        let lref = |s: &str| Some(Hit::LocalRef(CompactString::from(s)));
+        assert_eq!(c("/m/p.git/worktrees/otter/HEAD"), wt("otter"));
+        assert_eq!(c("/m/p.git/worktrees/otter/index"), wt("otter"));
+        assert_eq!(c("/m/p.git/worktrees/otter/ORIG_HEAD"), wt("otter"));
+        assert_eq!(c("/m/p.git/worktrees/otter/MERGE_HEAD"), wt("otter"));
+        assert_eq!(c("/m/p.git/worktrees/otter/logs/HEAD"), wt("otter"));
+        assert_eq!(c("/m/p.git/worktrees/otter"), wt("otter"));
         assert_eq!(c("/m/p.git/worktrees"), Some(Hit::WorktreesRoot));
         assert_eq!(c("/m/p.git/worktrees/otter/index.lock"), None);
         assert_eq!(c("/m/p.git/worktrees/otter/gitdir"), None);
@@ -1001,13 +1025,10 @@ mod tests {
         assert_eq!(c("/m/p.git/worktrees/otter/refs/bisect"), None);
         assert_eq!(
             c("/m/p.git/refs/heads/fleet/x"),
-            Some(Hit::LocalRef("refs/heads/fleet/x")),
+            lref("refs/heads/fleet/x"),
             "local branches"
         );
-        assert_eq!(
-            c("/m/p.git/refs/tags/v1"),
-            Some(Hit::LocalRef("refs/tags/v1"))
-        );
+        assert_eq!(c("/m/p.git/refs/tags/v1"), lref("refs/tags/v1"));
         assert_eq!(c("/m/p.git/refs/remotes/origin/main"), Some(Hit::Refs));
         assert_eq!(c("/m/p.git/refs/remotes/origin/main.lock"), None);
         assert_eq!(c("/m/p.git/refs/remotes"), Some(Hit::Refs));
@@ -1016,14 +1037,41 @@ mod tests {
         assert_eq!(c("/m/p.git/objects/ab/cdef"), None);
         assert_eq!(c("/m/p.git/HEAD"), None);
         assert_eq!(c("/elsewhere/worktrees/x/HEAD"), None);
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                classify(
+                    Path::new(r"C:\m\p.git"),
+                    Path::new(r"c:\m\p.git\worktrees\Otter\HEAD"),
+                    Layout::Mirror,
+                ),
+                wt("Otter")
+            );
+            assert_eq!(
+                classify(
+                    Path::new(r"C:\m\p.git"),
+                    Path::new(r"c:\m\p.git\worktrees\Otter\logs\HEAD"),
+                    Layout::Mirror,
+                ),
+                wt("Otter")
+            );
+            assert_eq!(
+                classify(
+                    Path::new(r"C:\m\p.git"),
+                    Path::new(r"c:\m\p.git\refs\heads\Feature\MyBranch"),
+                    Layout::Mirror,
+                ),
+                lref("refs/heads/Feature/MyBranch")
+            );
+        }
     }
 
     #[test]
     fn user_repo_layout_reports_the_main_checkout() {
-        fn c(p: &str) -> Option<Hit<'_>> {
+        fn c(p: &str) -> Option<Hit> {
             classify(Path::new("/r/.git"), Path::new(p), Layout::UserRepo)
         }
-        let main = Some(Hit::Worktree(MAIN_CHECKOUT));
+        let main = Some(Hit::Worktree(CompactString::from(MAIN_CHECKOUT)));
         assert_eq!(c("/r/.git/HEAD"), main);
         assert_eq!(c("/r/.git/index"), main);
         assert_eq!(c("/r/.git/MERGE_HEAD"), main);
@@ -1033,11 +1081,14 @@ mod tests {
         assert_eq!(c("/r/.git/logs/refs/heads/main"), None);
         assert_eq!(
             c("/r/.git/refs/heads/main"),
-            Some(Hit::LocalRef("refs/heads/main"))
+            Some(Hit::LocalRef(CompactString::from("refs/heads/main")))
         );
         assert_eq!(c("/r/.git/refs/remotes/origin/main"), Some(Hit::Refs));
         assert_eq!(c("/r/.git/packed-refs"), Some(Hit::Refs));
-        assert_eq!(c("/r/.git/worktrees/w/index"), Some(Hit::Worktree("w")));
+        assert_eq!(
+            c("/r/.git/worktrees/w/index"),
+            Some(Hit::Worktree(CompactString::from("w")))
+        );
         assert_eq!(c("/r/.git/worktrees"), Some(Hit::WorktreesRoot));
     }
 

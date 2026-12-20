@@ -82,13 +82,14 @@ impl Reaper {
         static REGISTRY: LazyLock<Mutex<HashMap<PathBuf, Weak<Inner>>>> =
             LazyLock::new(|| Mutex::new(HashMap::new()));
         let trash_dir = trash_dir.into();
+        let key = crate::path_key(&trash_dir);
         let mut registry = REGISTRY.lock();
         registry.retain(|_, weak| weak.strong_count() > 0);
-        if let Some(inner) = registry.get(&trash_dir).and_then(Weak::upgrade) {
+        if let Some(inner) = registry.get(&key).and_then(Weak::upgrade) {
             return Self { inner };
         }
-        let reaper = Self::new(trash_dir.clone(), concurrency);
-        registry.insert(trash_dir, Arc::downgrade(&reaper.inner));
+        let reaper = Self::new(trash_dir, concurrency);
+        registry.insert(key, Arc::downgrade(&reaper.inner));
         reaper
     }
 
@@ -102,13 +103,21 @@ impl Reaper {
     /// Anything else is refused: the reaper only ever deletes inside its own
     /// trash. Returns whether the entry was newly queued.
     pub fn enqueue(&self, entry: PathBuf) -> bool {
-        if entry.parent() != Some(self.inner.trash_dir.as_path()) {
+        #[cfg(windows)]
+        let inside_trash = entry.file_name().is_some()
+            && entry
+                .parent()
+                .is_some_and(|p| fleet_core::win_fs::path_eq_ci(p, self.inner.trash_dir.as_path()));
+        #[cfg(not(windows))]
+        let inside_trash =
+            entry.file_name().is_some() && entry.parent() == Some(self.inner.trash_dir.as_path());
+        if !inside_trash {
             tracing::warn!(entry = %entry.display(), "refusing to reap a path outside the trash directory");
             return false;
         }
         let spawn_worker = {
             let mut st = self.inner.state.lock();
-            if !st.known.insert(entry.clone()) {
+            if !st.known.insert(crate::path_key(&entry)) {
                 return false;
             }
             st.queue.push_back(entry);
@@ -199,7 +208,7 @@ async fn worker(inner: Arc<Inner>) {
         }
         let idle = {
             let mut st = inner.state.lock();
-            st.known.remove(&path);
+            st.known.remove(&crate::path_key(&path));
             st.active -= 1;
             st.queue.is_empty() && st.active == 0
         };
@@ -209,16 +218,51 @@ async fn worker(inner: Arc<Inner>) {
     }
 }
 
-/// `remove_dir_all` that, on `EACCES`, restores owner rwx on every directory
-/// in the tree and retries once. A missing path counts as success.
+/// `remove_dir_all` that, on `PermissionDenied`, updates owner permissions on
+/// the tree and retries (plus bounded Windows sharing-violation retries). A
+/// missing path counts as success.
 pub(crate) fn remove_dir_all_repairing(path: &Path) -> io::Result<()> {
-    match std::fs::remove_dir_all(path) {
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            make_tree_writable(path);
-            std::fs::remove_dir_all(path)
+    #[cfg(not(windows))]
+    {
+        match std::fs::remove_dir_all(path) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                make_tree_writable(path);
+                std::fs::remove_dir_all(path)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        other => other,
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        let mut repaired = false;
+        for attempt in 0..10 {
+            match std::fs::remove_dir_all(path) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied && !repaired => {
+                    repaired = true;
+                    make_tree_writable(path);
+                }
+                Err(e)
+                    if attempt < 9
+                        && matches!(
+                            e.raw_os_error(),
+                            Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)
+                        ) =>
+                {
+                    if !repaired {
+                        repaired = true;
+                        make_tree_writable(path);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::other("remove_dir_all retries exhausted"))
     }
 }
 
@@ -246,11 +290,21 @@ fn make_tree_writable(root: &Path) {
 
 #[cfg(not(unix))]
 fn make_tree_writable(root: &Path) {
+    #[cfg(windows)]
+    use std::os::windows::fs::MetadataExt as _;
+
     let mut stack = vec![root.to_owned()];
     while let Some(p) = stack.pop() {
         let Ok(meta) = std::fs::symlink_metadata(&p) else {
             continue;
         };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        #[cfg(windows)]
+        if (meta.file_attributes() & fleet_core::win_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            continue;
+        }
         let mut perm = meta.permissions();
         if perm.readonly() {
             #[expect(
@@ -269,9 +323,8 @@ fn make_tree_writable(root: &Path) {
 }
 
 #[cfg(test)]
-#[cfg(unix)]
 mod tests {
-
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
@@ -300,6 +353,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn repairs_unwritable_directories() {
         let tmp = tempfile::tempdir().unwrap();
@@ -314,6 +368,76 @@ mod tests {
         reaper.wait_idle().await;
         assert!(!entry.exists());
         assert_eq!(reaper.stats().failed_total, 0);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn repairs_readonly_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let trash = tmp.path().join("trash");
+        let entry = trash.join("sealed");
+        build_tree(&entry);
+        let file = entry.join("a/b/f");
+        let mut perm = std::fs::metadata(&file).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&file, perm).unwrap();
+        let reaper = Reaper::new(&trash, 2);
+        assert!(reaper.enqueue(entry.clone()));
+        reaper.wait_idle().await;
+        assert!(!entry.exists());
+        assert_eq!(reaper.stats().failed_total, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn repairing_never_traverses_ntfs_directory_junctions() {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let external = tmp.path().join("external");
+        std::fs::create_dir_all(&external).unwrap();
+        let external_file = external.join("protected.txt");
+        std::fs::write(&external_file, b"keep").unwrap();
+        let mut ext_perm = std::fs::metadata(&external_file).unwrap().permissions();
+        ext_perm.set_readonly(true);
+        std::fs::set_permissions(&external_file, ext_perm).unwrap();
+
+        let entry = tmp.path().join("trash").join("entry");
+        build_tree(&entry);
+        // Make one real file read-only so `remove_dir_all_repairing` enters `make_tree_writable`.
+        let ro = entry.join("a/b/f");
+        let mut perm = std::fs::metadata(&ro).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&ro, perm).unwrap();
+
+        let junction = entry.join("link-out");
+        let status = std::process::Command::new("cmd.exe")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                junction.to_str().unwrap(),
+                external.to_str().unwrap(),
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+
+        remove_dir_all_repairing(&entry).unwrap();
+        assert!(!entry.exists());
+        assert!(external_file.exists());
+        assert!(
+            std::fs::metadata(&external_file)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "external read-only file must remain untouched"
+        );
     }
 
     #[tokio::test]

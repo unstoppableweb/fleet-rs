@@ -13,7 +13,7 @@ const P: Priority = Priority::Interactive;
 #[tokio::test]
 async fn clone_mirror_sets_up_a_fleet_owned_ref_namespace() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let root = tmp.path().canonicalize()?;
+    let root = common::canon(tmp.path())?;
     let source = root.join("src");
     make_source(&source, "trunk", 2)?;
     git(&source, &["branch", "feature/x"])?;
@@ -76,7 +76,7 @@ async fn clone_mirror_sets_up_a_fleet_owned_ref_namespace() -> Result<()> {
 #[tokio::test]
 async fn clone_mirror_spends_three_git_spawns() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let root = tmp.path().canonicalize()?;
+    let root = common::canon(tmp.path())?;
     let source = root.join("src");
     make_source(&source, "trunk", 2)?;
     let runner = test_runner();
@@ -94,7 +94,7 @@ async fn clone_mirror_spends_three_git_spawns() -> Result<()> {
 #[tokio::test]
 async fn clone_mirror_accepts_an_empty_source() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let root = tmp.path().canonicalize()?;
+    let root = common::canon(tmp.path())?;
     let source = root.join("empty");
     std::fs::create_dir_all(&source)?;
     git(&source, &["init", "-q", "-b", "trunk"])?;
@@ -568,5 +568,38 @@ async fn parallel_adds_serialise_through_the_repo_lock() -> Result<()> {
     }
     assert_eq!(worktree::list(&fx.runner, &fx.mirror, P).await?.len(), 13);
     tokio::time::sleep(Duration::from_millis(1)).await;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_long_paths_over_260_chars_succeed_through_git_runner() -> Result<()> {
+    let fx = fixture().await?;
+    let wt = add_wt(&fx, "longpaths").await?;
+    let mut deep = wt.clone();
+    for segment in 0..8 {
+        deep.push(format!(
+            "long_directory_segment_name_{segment:02}_0123456789"
+        ));
+    }
+    let file = deep.join("deep_file.txt");
+    assert!(
+        file.as_os_str().len() > 260,
+        "test path must exceed 260 chars: {}",
+        file.as_os_str().len()
+    );
+    // Use verbatim prefix for Rust std::fs creation in case OS LongPathsEnabled is off,
+    // then verify `GitRunner` (`-c core.longpaths=true`) inspects and stages it via normal cwd.
+    let verbatim_deep = std::path::PathBuf::from(format!(r"\\?\{}", deep.display()));
+    std::fs::create_dir_all(&verbatim_deep)?;
+    std::fs::write(verbatim_deep.join("deep_file.txt"), "hello long path\n")?;
+    let st = status(&fx.runner, &wt, P).await?;
+    assert_eq!(st.untracked, 1);
+    fx.runner
+        .run(fleet_git::GitCall::new(["add", "."]).cwd(&wt).priority(P))
+        .await?;
+    let st = status(&fx.runner, &wt, P).await?;
+    assert_eq!(st.staged, 1);
+    assert_eq!(st.untracked, 0);
     Ok(())
 }
