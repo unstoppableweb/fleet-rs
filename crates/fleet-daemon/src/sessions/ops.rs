@@ -65,6 +65,7 @@ pub(super) struct FirstTurnSpec {
     pub(super) provenance: Provenance,
     /// Re-evaluated immediately before the first turn of a cold resume.
     pub(super) guard: Option<SendGuard>,
+    pub(super) commit_check: Option<crate::reach::CommitCheck>,
     pub(super) dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
     pub(super) launch_cancel: Option<fleet_harness::LaunchCancellation>,
     pub(super) choice_authority: Option<fleet_harness::AuthorityEpoch>,
@@ -98,6 +99,7 @@ impl From<FirstTurn> for FirstTurnSpec {
             preflight_input: turn.preflight_input,
             provenance: turn.provenance,
             guard: turn.guard,
+            commit_check: turn.commit_check,
             dispatch_fence: turn.dispatch_fence,
             launch_cancel: turn.launch_cancel,
             choice_authority: turn.choice_authority,
@@ -357,6 +359,7 @@ pub(super) struct TurnPlan {
     pub(super) interactive_person: bool,
     /// Re-evaluated before every attempt, including a cold resume's first turn.
     pub(super) guard: Option<SendGuard>,
+    pub(super) commit_check: Option<crate::reach::CommitCheck>,
     pub(super) dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
     pub(super) usage_stop: Option<UsageStopGuard>,
     /// Independently guarded blocks already merged into the input.
@@ -488,6 +491,7 @@ impl Env {
                                         interactive_person: plan.interactive_person,
                                         handoff_deferred: plan.handoff_deferred,
                                         guard: plan.guard.clone(),
+                                        commit_check: plan.commit_check.clone(),
                                         dispatch_fence: plan.dispatch_fence.clone(),
                                         riders: plan.riders.clone(),
                                         delivery: plan.delivery.clone(),
@@ -1117,6 +1121,7 @@ impl Env {
             preflight_input,
             provenance,
             guard: plan.guard,
+            commit_check: plan.commit_check,
             dispatch_fence: plan.dispatch_fence,
             launch_cancel: None,
             choice_authority: None,
@@ -1723,6 +1728,7 @@ impl Env {
                 preflight_input: f.preflight_input,
                 provenance: f.provenance,
                 guard: f.guard,
+                commit_check: f.commit_check,
                 dispatch_fence: f.dispatch_fence,
                 launch_cancel: f.launch_cancel,
                 choice_authority: f.choice_authority,

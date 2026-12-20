@@ -258,6 +258,7 @@ pub(super) enum ClosePolicy {
     /// Only an idle, parkable, resumable session may be parked (eviction,
     /// idle parking, `park`).
     IdleOnly,
+    Unused,
     RequestPark(OpenOrigin),
     /// Idle timeout: the same validation, counted before Parked is announced.
     IdleTimeout,
@@ -272,7 +273,6 @@ pub(super) enum ClosePolicy {
     /// `Interrupted`.
     Force,
     ReportDelivery,
-    BackgroundWait,
     /// Daemon shutdown. Carries whether the actor was busy when shutdown
     /// began, before lifecycle commands could reach it. Like `Force`, a
     /// running turn is interrupted first (bounded by
@@ -305,6 +305,7 @@ pub(super) struct StartTurnCmd {
     /// Checked again here, right before the turn starts: a command can wait
     /// in the queue behind others, and its creator may be narrowed meanwhile.
     pub(super) guard: Option<crate::reach::SendGuard>,
+    pub(super) commit_check: Option<crate::reach::CommitCheck>,
     pub(super) dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
     pub(super) riders: Vec<super::TurnRider>,
     pub(super) delivery: Option<super::hooks::PendingTurnClaim>,
@@ -473,8 +474,8 @@ pub(super) enum FlushScope {
     Accounts,
 }
 
-pub(super) struct CloseExpiredWait {
-    pub(super) proof: OwnedEnd,
+pub(super) struct ExpireWait {
+    pub(super) proof: Option<OwnedEnd>,
     pub(super) operation: uuid::Uuid,
     pub(super) confirming: bool,
     pub(super) committed: Box<dyn FnOnce() + Send>,
@@ -496,7 +497,8 @@ pub(super) enum Command {
         claim: Arc<dyn Fn() -> bool + Send + Sync>,
         reply: Reply<()>,
     },
-    CloseExpiredWait(Box<CloseExpiredWait>),
+    ReleaseWaitInstall(Reply<()>),
+    ExpireWait(Box<ExpireWait>),
     Interrupt {
         reply: Reply<()>,
         /// Interrupted because an ancestor was (a tree interrupt): say so.
@@ -842,6 +844,7 @@ pub(super) struct FirstTurn {
     pub(super) provenance: Provenance,
     /// Re-evaluated before a cold-resume send starts its first turn.
     pub(super) guard: Option<crate::reach::SendGuard>,
+    pub(super) commit_check: Option<crate::reach::CommitCheck>,
     pub(super) dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
     pub(super) launch_cancel: Option<LaunchCancellation>,
     pub(super) choice_authority: Option<AuthorityEpoch>,
@@ -888,6 +891,7 @@ pub(super) fn initial_prompt_failed(error: &ServiceError) -> Notice {
 
 #[derive(Default)]
 struct TurnAdditions {
+    commit_check: Option<crate::reach::CommitCheck>,
     riders: Vec<super::TurnRider>,
     delivery: Option<super::hooks::PendingTurnClaim>,
     mail: Option<crate::broker::MailClaimHandle>,
@@ -907,7 +911,7 @@ pub(super) enum FirstTurnFailed {
     /// a setting it cannot take in place). Nothing was sent, and nothing was
     /// announced: the turn comes back, so that the opener parks the session
     /// and opens it again with this turn, once.
-    Reopen(FirstTurn),
+    Reopen(Box<FirstTurn>),
     /// Any other failure.
     Error(ServiceError),
 }
@@ -1441,9 +1445,9 @@ pub(super) struct Actor {
     installed_reservation: Option<Box<broker_delivery::InputOwner>>,
     owned_turn: Option<Box<OwnedTurn>>,
     provider_turn: Option<TurnId>,
+    provider_unfenced: bool,
     closed_uncharged: Option<TurnId>,
     closing_owned_end: Option<Box<OwnedEnd>>,
-    expired_wait: Option<Box<OwnedEnd>>,
     report_steer: Option<Box<PendingReportSteer>>,
     unresolved_report_turn: Option<TurnId>,
     /// Fleet's records of inputs sent and not yet proven taken (tentative),
@@ -1483,6 +1487,8 @@ pub(super) struct Actor {
     handoff_run: Option<Box<HandoffRun>>,
     /// Keep the delegate live across task clear, before its native follow-up starts.
     background_followup: bool,
+    background_grace: Option<Box<BackgroundGrace>>,
+    reclaiming: bool,
     /// Restart timestamp carried by a start that has not announced its turn.
     pending_restart_continuation: Option<(TurnId, Timestamp)>,
     /// Accepted restart continuation still in flight, used by shutdown capture.
@@ -1558,6 +1564,7 @@ pub(super) struct Actor {
     /// (fleet set it again, or the harness withdrew it mid-connection): the
     /// agent is restarted before its next turn when nothing blocks that.
     full_access_restart: bool,
+    plugins_indeterminate: bool,
     /// The harness install changed under this process; said once.
     install_warned: bool,
     /// The turn being started is a person's plain send: check the install.
@@ -1632,6 +1639,23 @@ pub(super) struct Actor {
     persisted_seq: u64,
     /// How long a pending item may wait (zero = write through).
     flush_interval: Duration,
+}
+
+struct BackgroundGrace {
+    at: Instant,
+    tokens: Vec<Option<ItemId>>,
+    notified: bool,
+}
+
+impl BackgroundGrace {
+    fn matches(&self, tasks: &[BackgroundTask]) -> bool {
+        let tasks: Vec<_> = tasks.iter().map(|task| task.token).collect();
+        tasks.len() == self.tokens.len()
+            && self.tokens.iter().all(|token| {
+                self.tokens.iter().filter(|other| *other == token).count()
+                    == tasks.iter().filter(|other| *other == token).count()
+            })
+    }
 }
 
 struct ModelChoiceRetry {
@@ -1717,9 +1741,9 @@ impl Actor {
                 .map(Box::new),
             owned_turn: None,
             provider_turn: None,
+            provider_unfenced: false,
             closed_uncharged: None,
             closing_owned_end: None,
-            expired_wait: None,
             report_steer: None,
             unresolved_report_turn: None,
             echoes_owed: Vec::new(),
@@ -1749,6 +1773,8 @@ impl Actor {
             buffered_history_checkpoint: false,
             handoff_run: None,
             background_followup: false,
+            background_grace: None,
+            reclaiming: false,
             pending_restart_continuation: None,
             restart_turn: None,
             restart_marker: Change::Keep,
@@ -1774,6 +1800,7 @@ impl Actor {
             // Granted only to a session opened in full access.
             automatic_withdrawn: !full_access_allowed,
             full_access_restart: false,
+            plugins_indeterminate: false,
             install_warned: false,
             install_check: false,
             harness_withdrawal_seen: false,
@@ -1851,8 +1878,19 @@ impl Actor {
             let exit_deadline = self.closing.as_ref().and_then(|c| c.deadline);
             let flush_deadline = self.pending.deadline();
             let name_retry = self.name_retry.map(|(at, _)| at);
+            let grace_at = self.background_grace.as_ref().map(|grace| grace.at);
             tokio::select! {
                 biased;
+                () = sleep_until_opt(grace_at), if self.live.phase() == Phase::Idle => {
+                    self.reclaiming = true;
+                    let (reply, _unused) = oneshot::channel();
+                    let stop = self.close(CloseMode::Stop, ClosePolicy::Force, reply, None, None);
+                    Box::pin(stop).await;
+                    self.reclaiming = false;
+                    if let Some(grace) = &mut self.background_grace {
+                        grace.at = Instant::now() + Duration::from_secs(1);
+                    }
+                }
                 () = sleep_until_opt(self.report_steer.as_ref().map(|steer| steer.deadline)) => {
                     Box::pin(self.finish_report_steer(steer::Verdict::Unresolved)).await;
                 }
@@ -2219,7 +2257,7 @@ impl Actor {
                     });
                 }
                 if reopen {
-                    Err(FirstTurnFailed::Reopen(retry))
+                    Err(FirstTurnFailed::Reopen(Box::new(retry)))
                 } else {
                     result.map_err(FirstTurnFailed::Error)
                 }
@@ -2243,16 +2281,8 @@ impl Actor {
                 .closing
                 .as_ref()
                 .is_some_and(|c| c.policy == ClosePolicy::Handoff);
-            let expiring_wait = self
-                .closing
-                .as_ref()
-                .is_some_and(|closing| closing.policy == ClosePolicy::BackgroundWait);
             let result = if !managed_reaped {
                 Err(managed_stdio_exit_error())
-            } else if expiring_wait && self.expired_wait.is_some() {
-                Err(ServiceError::unavailable(
-                    "background_wait_close_unconfirmed",
-                ))
             } else if self.failed.is_some() && handoff_park {
                 // Fixed words for a handoff park; the reason goes to the log.
                 Err(ServiceError::unavailable(
@@ -2413,11 +2443,12 @@ impl Actor {
                     let _ = c.reply.send(Err(CallError::Gone));
                 }
                 Command::Interrupt { reply, .. }
+                | Command::ReleaseWaitInstall(reply)
                 | Command::Close { reply, .. }
                 | Command::EndReportWait { reply, .. } => {
                     let _ = reply.send(Err(CallError::Gone));
                 }
-                Command::CloseExpiredWait(command) => {
+                Command::ExpireWait(command) => {
                     let _ = command.reply.send(Err(CallError::Gone));
                 }
                 Command::HandoffPark(c) => {
@@ -2447,6 +2478,7 @@ impl Actor {
                     interactive_person,
                     handoff_deferred,
                     guard,
+                    commit_check,
                     dispatch_fence,
                     riders,
                     delivery,
@@ -2475,6 +2507,7 @@ impl Actor {
                         (
                             guard,
                             TurnAdditions {
+                                commit_check,
                                 riders,
                                 delivery,
                                 mail,
@@ -2662,6 +2695,18 @@ impl Actor {
                 tree_stop,
                 guard,
             } => {
+                if policy == ClosePolicy::Unused
+                    && (self.state != SessionState::Idle
+                        || !self.live.idle_without_input()
+                        || self.is_busy()
+                        || self.held_input.is_some()
+                        || self.held_start.is_some()
+                        || self.queued_compact.is_some()
+                        || self.live.row.lock().last_turn.is_some())
+                {
+                    let _ = reply.send(Ok(()));
+                    return;
+                }
                 let policy = if let ClosePolicy::RequestPark(origin) = policy {
                     if let Err(error) = self
                         .env
@@ -2687,8 +2732,21 @@ impl Actor {
                     self.closing_ancestor = false;
                 }
             }
-            Command::CloseExpiredWait(command) => {
-                Box::pin(self.close_expired_wait(*command)).await;
+            Command::ReleaseWaitInstall(reply) => {
+                if self.turn.is_none()
+                    && std::mem::take(&mut self.background_followup)
+                    && self.background_grace.is_none()
+                {
+                    let has_tasks = !self.live.row.lock().background.is_empty();
+                    self.live.background.store(has_tasks, Ordering::Release);
+                    if !has_tasks {
+                        self.env.admission.maybe_victim();
+                    }
+                }
+                let _ = reply.send(Ok(()));
+            }
+            Command::ExpireWait(command) => {
+                Box::pin(self.expire_wait(*command)).await;
             }
             Command::HandoffPark(c) => {
                 let HandoffParkCmd {
@@ -3281,6 +3339,12 @@ impl Actor {
                 .map_err(ServiceError::not_sent)?;
             return Err(CallError::Busy(self.busy_send()));
         }
+        let continuation = options.is_some() && additions.dispatch_fence.is_some();
+        let steering = !continuation && self.is_busy() && options.is_some_and(|o| o.steer);
+        // A scheduled steer that cannot run waits before checking its predicate.
+        if scheduled && steering && !self.caps.steer_mid_turn {
+            return Err(self.busy_send().unsent(UnsentCause::Busy).into());
+        }
         super::ops::check_state(self.id, actual, options).map_err(ServiceError::not_sent)?;
         if hidden {
             return Err(super::tabs::hidden_conflict(self.id).not_sent().into());
@@ -3288,8 +3352,6 @@ impl Actor {
         if self.charged_input_unknown() {
             return Err(CallError::Busy(self.busy_send()));
         }
-        let continuation = options.is_some() && additions.dispatch_fence.is_some();
-        let steering = !continuation && self.is_busy() && options.is_some_and(|o| o.steer);
         if self.is_busy() && !steering {
             return Err(CallError::Busy(self.busy_send()));
         }
@@ -3490,6 +3552,14 @@ impl Actor {
             self.sync_pending_plan().await;
         }
         match result {
+            Err(CallError::Rejected(error))
+                if scheduled
+                    && steering
+                    && error.not_sent
+                    && error.code == fleet_protocol::ErrorCode::Unsupported =>
+            {
+                Err(error.unsent(UnsentCause::Busy).into())
+            }
             Err(CallError::Busy(error)) if ended_unsent => {
                 Ok(StartTurnOutcome::RetryAfterUnsentEnd(error))
             }
@@ -3779,6 +3849,7 @@ impl Actor {
             first.provenance,
             (None, guard),
             TurnAdditions {
+                commit_check: first.commit_check,
                 riders: first.riders,
                 delivery: first.delivery,
                 mail: first.mail,
@@ -4248,6 +4319,7 @@ impl Actor {
         provenance: Provenance,
         (restart, guard): (&mut RestartDispatch, Option<crate::reach::SendGuard>),
         TurnAdditions {
+            commit_check,
             riders,
             mut delivery,
             mail,
@@ -4374,7 +4446,7 @@ impl Actor {
         loop {
             let mut input = given.clone();
             let mut epoch = None;
-            if guard.is_some() || !riders.is_empty() {
+            if guard.is_some() || commit_check.is_some() || !riders.is_empty() {
                 let (own, verdicts) = loop {
                     let generation = self.env.deps.credentials.authority_generation();
                     let verdicts =
@@ -4404,7 +4476,11 @@ impl Actor {
                     self.env.verdicts_pause.pause(self.id).await;
                     if self.env.deps.credentials.authority_settled(generation) {
                         // The adapter checks it again where it commits the turn.
-                        epoch = Some(self.env.deps.credentials.authority_epoch(generation));
+                        let mut current = self.env.deps.credentials.authority_epoch(generation);
+                        if let Some(check) = &commit_check {
+                            current = current.with_check(check.clone());
+                        }
+                        epoch = Some(current);
                         break checked;
                     }
                     if rechecks == AUTHORITY_RECHECKS {
@@ -4626,6 +4702,7 @@ impl Actor {
                     committed_input = Some(input.clone());
                 }
                 self.owned_turn = Some(Box::new(owner));
+                self.background_grace = None;
                 if delegated
                     && owner.key.reservation.is_none()
                     && let Some(hooks) = self.env.hooks()
@@ -5077,11 +5154,13 @@ impl Actor {
 
     /// Brings the harness up to date with the stored plugin selection, right
     /// before a turn starts (see `sessions::plugins`). `Err(Reopen)` asks the
-    /// caller to park and resume the session; every other problem is reported
-    /// as a notice and the turn goes ahead with what the harness has.
+    /// caller to park and resume the session before dispatch.
     async fn settle_plugins(&mut self) -> Result<(), CallError> {
         const MANAGED_RESTART: &str =
             "Restart the Claude session to apply this managed MCP selection.";
+        if self.plugins_indeterminate {
+            return Err(self.plugin_restart_required());
+        }
         let desired = self.live.plugins.desired.load(Ordering::Acquire);
         if desired == self.live.plugins.evaluated.load(Ordering::Acquire) {
             return Ok(());
@@ -5089,7 +5168,7 @@ impl Actor {
         let prepared =
             super::plugins::prepare(&self.env, &self.live, &self.caps, self.admitted.as_ref())
                 .await;
-        let (generation, set, notices, route_guards, auth_changed) = match prepared {
+        let (generation, change, set, notices, route_guards, restart) = match prepared {
             super::plugins::Prepared::Current { generation } => {
                 let fingerprint = self.live.plugins.fingerprint.lock().clone();
                 super::plugins::mark_applied(&self.live, generation, fingerprint);
@@ -5124,11 +5203,12 @@ impl Actor {
             }
             super::plugins::Prepared::Switch {
                 generation,
+                change,
                 set,
                 notices,
                 route_guards,
-                auth_changed,
-            } => (generation, set, notices, route_guards, auth_changed),
+                restart,
+            } => (generation, change, set, notices, route_guards, restart),
         };
         for notice in notices {
             self.emitter.emit(EventKind::Notice { notice });
@@ -5136,17 +5216,26 @@ impl Actor {
         let fingerprint = set.fingerprint.clone();
         let roots = set.roots.len();
         let handle = Arc::clone(&self.live.handle);
-        let applied = if auth_changed {
-            // A new OAuth sign-in can represent a different account and may
-            // invalidate the upstream MCP session-id. Rebuild the harness
-            // process even when it supports live plugin changes.
-            Err(HarnessError::Unsupported(
-                "MCP OAuth sign-in identity changed",
-            ))
+        let applied = if let Some(reason) = restart {
+            Err(HarnessError::Unsupported(reason))
         } else {
             self.drive(async move { handle.apply_plugins(set).await }, CALL_TIMEOUT)
                 .await
         };
+        match (&applied, change) {
+            (Ok(()), Some(change)) => {
+                if let Err(error) = change.commit().await {
+                    return Err(self.indeterminate_plugins(&error.message));
+                }
+            }
+            (Err(error @ HarnessError::Timeout(_)), change) => {
+                if let Some(change) = change {
+                    change.retain_both_pins();
+                }
+                return Err(self.indeterminate_plugins(&error.to_string()));
+            }
+            (_, change) => super::plugins::discard_change(change).await,
+        }
         match applied {
             Ok(()) => {
                 if let Some(admitted) = &mut self.admitted {
@@ -5181,20 +5270,40 @@ impl Actor {
                     Ok(())
                 }
             }
-            Err(e) => {
-                tracing::warn!(session = %self.id, error = %e, "switching plugins failed");
-                self.emitter.emit(EventKind::Notice {
-                    notice: Notice {
-                        severity: Severity::Warning,
-                        code: "plugins_failed".into(),
-                        message: format!("the plugin selection could not be applied: {e}"),
-                        limit: None,
-                        compaction: None,
-                    },
-                });
+            Err(error) => {
+                self.plugin_failure_notice(&error.to_string());
                 Ok(())
             }
         }
+    }
+
+    fn plugin_failure_notice(&mut self, reason: &str) {
+        tracing::warn!(session = %self.id, error = %reason, "switching plugins failed");
+        self.emitter.emit(EventKind::Notice {
+            notice: super::plugins::notice(
+                Severity::Warning,
+                "plugins_failed",
+                format!("the plugin selection could not be applied: {reason}"),
+            ),
+        });
+    }
+
+    fn indeterminate_plugins(&mut self, reason: &str) -> CallError {
+        self.plugins_indeterminate = true;
+        self.plugin_failure_notice(reason);
+        self.plugin_restart_required()
+    }
+
+    fn plugin_restart_required(&self) -> CallError {
+        if self.can_restart_for_plugins() {
+            return CallError::Reopen;
+        }
+        let action = if self.live.resumable.load(Ordering::Relaxed) {
+            "Wait for background work and delegates to finish and retry, or stop and resume the session."
+        } else {
+            "This session cannot resume. Stop it and start a new session."
+        };
+        ServiceError::conflict(format!("The loaded plugin set is unknown. {action}")).into()
     }
 
     fn can_restart_for_plugins(&self) -> bool {
@@ -7093,6 +7202,7 @@ impl Actor {
             (None, false, false),
             None,
             TurnAdditions {
+                commit_check: None,
                 riders: prepared.riders,
                 mail: None,
                 delivery: prepared.claim.map(|claim| {
@@ -7269,6 +7379,30 @@ impl Actor {
             None
         };
         let history = self.env.source_uses.invalidate(self.id).await;
+        if self.reclaiming {
+            if self.apply_queued_events().await.is_err()
+                || !self.live.idle_without_input()
+                || self.provider_turn.is_some()
+            {
+                return;
+            }
+            let Some(grace) = &mut self.background_grace else {
+                return;
+            };
+            let live = self.env.index.live(self.id);
+            if live.is_none_or(|live| !Arc::ptr_eq(&live, &self.live))
+                || !grace.matches(&self.live.row.lock().background)
+            {
+                self.background_grace = None;
+                return;
+            }
+            if !std::mem::replace(&mut grace.notified, true) {
+                self.emit_ancestor_notice(
+                    "background_wait_timeout",
+                    "Background tasks remained five minutes after wait expiry.",
+                );
+            }
+        }
         if reach.is_some_and(|at| !self.env.deps.credentials.authority_settled(at)) {
             let _ = reply.send(Err(crate::credentials::authority_unsettled().into()));
             return;
@@ -8105,6 +8239,7 @@ impl Actor {
                 return;
             }
             self.provider_turn = Some(turn);
+            self.background_grace = None;
             Box::pin(self.write_provider_fence(turn, false)).await;
             if self.turn.is_some() || self.pending_turn.is_some() || self.owned_turn.is_some() {
                 self.emitter.emit(EventKind::TurnStarted {
@@ -8114,6 +8249,7 @@ impl Actor {
                 return;
             }
         } else {
+            self.background_grace = None;
             self.stream.resolve_observed_start(turn);
         }
         let delegated = self.live.row.lock().parent.is_some();
@@ -9625,6 +9761,7 @@ impl Actor {
                 return;
             }
             self.provider_turn = None;
+            self.provider_unfenced = false;
             self.stream.resolve_observed_start(turn);
             if !self.has_turn(turn) {
                 self.emitter.emit(EventKind::TurnEnded {
@@ -9815,8 +9952,12 @@ impl Actor {
         }
         // Set before publishing Idle or awaiting anything: the task set may
         // clear before the broker consumes this turn's completion hook.
-        self.background_followup =
-            delegate && background && matches!(outcome, TurnOutcome::Completed);
+        let hooks = self.env.hooks();
+        self.background_followup = delegate
+            && background
+            && matches!(outcome, TurnOutcome::Completed)
+            && (owned.is_some() && source == TurnEndSource::Provider
+                || hooks.is_some_and(|hook| hook.holds_followup(self.id, self.live.writer_life)));
         self.live
             .background
             .store(background || self.background_followup, Ordering::Release);
@@ -10972,6 +11113,17 @@ impl Actor {
         }
     }
 
+    fn arm_background_grace(&mut self) {
+        let row = self.live.row.lock();
+        self.background_grace = (!row.background.is_empty()).then(|| {
+            Box::new(BackgroundGrace {
+                at: Instant::now() + Duration::from_mins(5),
+                tokens: row.background.iter().map(|task| task.token).collect(),
+                notified: false,
+            })
+        });
+    }
+
     /// The harness replaced its set of background tasks: keep it on the row
     /// and tell clients, unless it did not change. The set is the live
     /// agent's and is not persisted (the store strips it). Parking is blocked
@@ -11004,6 +11156,11 @@ impl Actor {
             row.clone()
         };
         let held = !snapshot.background.is_empty() || self.background_followup;
+        if let Some(grace) = &self.background_grace
+            && !grace.matches(&snapshot.background)
+        {
+            self.background_grace = None;
+        }
         let was = self.live.background.swap(held, Ordering::AcqRel);
         if was && !held {
             // Possibly an eviction victim again.
@@ -11114,12 +11271,6 @@ impl Actor {
         }
         if confirmed && let Some(turn) = self.provider_turn {
             Box::pin(self.write_provider_fence(turn, true)).await;
-        }
-        if confirmed && let Some(proof) = self.expired_wait.as_deref().copied() {
-            let expiry = Box::pin(self.confirm_expired_wait_close(proof)).await;
-            if expiry {
-                self.expired_wait = None;
-            }
         }
         if self.report_steer.is_some() {
             Box::pin(self.finish_report_steer(steer::Verdict::Unresolved)).await;
@@ -11283,9 +11434,6 @@ impl Actor {
         let report_wait = self.closing_report_wait()
             || (!confirmed && open_turn.is_some() && open_turn == self.unresolved_report_turn);
         let terminal = match requested {
-            _ if self.expired_wait.is_some() => SessionState::Failed {
-                reason: "background_wait_timeout".into(),
-            },
             _ if report_wait => SessionState::Failed {
                 reason: "resume_failed".into(),
             },
@@ -11322,12 +11470,10 @@ impl Actor {
             }
         })
         .await;
-        let failure_turn = (teardown_only
-            && self.expired_wait.is_none()
-            && !report_wait
-            && matches!(terminal, SessionState::Failed { .. }))
-        .then_some(self.history_checkpoint)
-        .flatten();
+        let failure_turn =
+            (teardown_only && !report_wait && matches!(terminal, SessionState::Failed { .. }))
+                .then_some(self.history_checkpoint)
+                .flatten();
         let terminal_committed = self
             .transition_acknowledged(terminal.clone(), None, true, failure_turn)
             .await;

@@ -46,7 +46,7 @@ use tokio::sync::{Mutex, Notify, Semaphore};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::bus::EventBus;
-use crate::ctx::{ProcessIdentity, RequestCtx};
+use crate::ctx::{Caller, ProcessIdentity, RequestCtx};
 use crate::error::{ServiceError, ServiceResult};
 use crate::sessions::{Activity, SessionManager, UsageLimitHit};
 use crate::worktrees::WorktreeService;
@@ -216,6 +216,8 @@ struct Open {
     /// their `due_at`, and when their wait started (a running turn starts it
     /// again at each look). In memory only.
     deferred: HashMap<ScheduledSendId, (Timestamp, Timestamp)>,
+    /// Occurrences waiting for idle after steering was refused.
+    wait_for_idle: HashSet<ScheduledSendId>,
     /// Sessions a send is being delivered to: at most one at a time each, so
     /// two sends due together go one after the other.
     sending: std::collections::HashSet<SessionId>,
@@ -304,6 +306,7 @@ impl Open {
 
     fn remove(&mut self, id: ScheduledSendId) -> Option<ScheduledSend> {
         let send = self.by_id.remove(&id)?;
+        self.wait_for_idle.remove(&id);
         let key = self.deferred.remove(&id).map_or(send.due_at, |(at, _)| at);
         self.due.remove(&(key, id));
         if send.state == ScheduledState::Sending {
@@ -488,7 +491,7 @@ fn person_of(ctx: &RequestCtx) -> (bool, Option<ScheduledClient>) {
 }
 
 /// The creator a request's caller gets (the same as `schedule_send` builds
-/// today). `notify` is the caller's attributed session, for notices only.
+/// today). `notify` is the caller's attributed session.
 pub(crate) fn creator_for(
     authority: &crate::reach::CallerAuthority,
     notify: Option<SessionId>,
@@ -498,10 +501,7 @@ pub(crate) fn creator_for(
         Some(floor) => ScheduledCreator::Session {
             tree: authority.tree.clone(),
             floor,
-            process: authority.process.map(|identity| CreatorProcess {
-                pid: identity.pid,
-                start_time: identity.start_time,
-            }),
+            process: authority.process.map(creator_process),
             notify,
         },
     }
@@ -2139,6 +2139,7 @@ impl ScheduledSendService {
             return Ok(());
         };
         let (steer, session) = (current.options.steer, current.session);
+        let wait_for_idle = open.wait_for_idle.contains(&id);
         // Its session is getting another send, resuming, or (unless this
         // steers) running a turn: wait here, in line, without a slot.
         let wait = if open.sending.contains(&session) {
@@ -2146,7 +2147,7 @@ impl ScheduledSendService {
         } else {
             match self.sessions.activity(session) {
                 Activity::Settling => Some(false),
-                Activity::Busy => (!steer).then_some(true),
+                Activity::Busy => (!steer || wait_for_idle).then_some(true),
                 Activity::Free => None,
             }
         };
@@ -2304,14 +2305,14 @@ impl ScheduledSendService {
         self.deliveries.spawn(async move {
             #[cfg(feature = "test-support")]
             this.delivery_gate.pause().await;
-            let outcome = this.deliver(&send).await;
+            let outcome = this.deliver(&send, wait_for_idle).await;
             drop(permit);
             this.finish(send, outcome).await;
         });
         Ok(())
     }
 
-    async fn deliver(self: &Arc<Self>, send: &ScheduledSend) -> ServiceResult<TurnId> {
+    async fn deliver(self: &Arc<Self>, send: &ScheduledSend, idle: bool) -> ServiceResult<TurnId> {
         let turn = send
             .turn
             .ok_or_else(|| ServiceError::internal("a sending record has no turn").not_sent())?;
@@ -2456,6 +2457,7 @@ impl ScheduledSendService {
                 provenance,
                 turn,
                 (guard, usage_stop),
+                idle,
             )
             .await
     }
@@ -2591,6 +2593,9 @@ impl ScheduledSendService {
                         open.insert(send.clone());
                         if row == DeliveryOutcome::Busy {
                             open.defer(send.due_at, send.id, now, true);
+                            if send.options.steer {
+                                open.wait_for_idle.insert(send.id);
+                            }
                         }
                     } else {
                         open.pending_usage_counts.remove(&send.id);
@@ -2618,7 +2623,12 @@ impl ScheduledSendService {
                     self.announce(next.as_ref().unwrap_or(&send));
                     drop(open);
                     self.wake.notify_one();
-                    if send.state == ScheduledState::Failed {
+                    if send.state == ScheduledState::Failed
+                        && send
+                            .last_occurrence
+                            .as_ref()
+                            .is_none_or(|last| last.state != ScheduledState::Failed)
+                    {
                         self.notify_creator(&send);
                     }
                     return;
@@ -3288,15 +3298,16 @@ impl ScheduledSendService {
         id: ScheduledSendId,
         change: ScheduledUpdate,
     ) -> ServiceResult<ScheduledSend> {
-        self.update_inner(id, change, None).await
+        self.update_inner(id, change, &Caller::Internal).await
     }
 
     async fn update_inner(
         &self,
         id: ScheduledSendId,
         change: ScheduledUpdate,
-        authority: Option<crate::reach::CallerAuthority>,
+        caller: &Caller,
     ) -> ServiceResult<ScheduledSend> {
+        let authority = self.reach.authority(caller).await;
         let now = self.clock.now();
         if change.due_at.is_none() && change.text.is_none() {
             return Err(ServiceError::invalid("give a new due time or text"));
@@ -3306,14 +3317,11 @@ impl ScheduledSendService {
         }
         let mut open = self.open.lock().await;
         let mut send = self.pending(&open, id).await?;
-        if let Some(authority) = &authority {
-            authorize_creator(authority, &send, "change")?;
-            // The new text is delivered with the creator's authority, so an
-            // editor that shares the creator's tree must still reach the
-            // target itself: a narrowed process cannot rewrite what a wider
-            // one will send.
-            self.reach.check_reach(authority, send.session).await?;
+        if let Some(session) = caller.session() {
+            self.rebind_resumed_creator(&mut send, *session, &authority);
         }
+        authorize_creator(&authority, &send, "change")?;
+        self.reach.check_reach(&authority, send.session).await?;
         if let Some(expected) = change.expected_revision
             && expected != send.revision
         {
@@ -3331,16 +3339,19 @@ impl ScheduledSendService {
             check_input(&send.input)?;
             open.room_for(send.session, false, weight(&send).saturating_sub(before))?;
         }
-        if let (Some(editor_floor), Some(ScheduledCreator::Session { floor, .. })) = (
-            authority.as_ref().and_then(|authority| authority.floor),
-            send.creator.as_mut(),
-        ) && editor_floor.within(*floor)
+        if let (Some(editor_floor), Some(ScheduledCreator::Session { floor, .. })) =
+            (authority.floor, send.creator.as_mut())
+            && editor_floor.within(*floor)
         {
             *floor = editor_floor;
         }
         self.persist(&mut send, now).await?;
+        let wait_for_idle = open.wait_for_idle.contains(&id);
         open.remove(id);
         open.insert(send.clone());
+        if wait_for_idle {
+            open.wait_for_idle.insert(id);
+        }
         self.announce(&send);
         if let Err(error) = self.rebalance_usage_retry(&mut open, id, now).await {
             tracing::warn!(%error, %id, "could not rebalance the usage probe after update");
@@ -3351,6 +3362,34 @@ impl ScheduledSendService {
         Ok(send)
     }
 
+    fn rebind_resumed_creator(
+        &self,
+        send: &mut ScheduledSend,
+        session: SessionId,
+        authority: &crate::reach::CallerAuthority,
+    ) {
+        let Some(ScheduledCreator::Session {
+            tree,
+            floor,
+            process: Some(process),
+            notify: Some(creator),
+        }) = &mut send.creator
+        else {
+            return;
+        };
+        let previous = process_identity(*process);
+        if let Some(current) = authority.process
+            && current != previous
+            && *creator == session
+            && tree.contains(&session)
+            && authority.tree.contains(&session)
+            && let Some(retained) = self.reach.replacement_floor(session, previous, *floor)
+        {
+            *floor = retained;
+            *process = creator_process(current);
+        }
+    }
+
     /// [`Self::update`] for a client request: a non-person caller may change
     /// only a send it created (session-credentials phase 04).
     pub async fn update_by(
@@ -3359,8 +3398,7 @@ impl ScheduledSendService {
         id: ScheduledSendId,
         change: ScheduledUpdate,
     ) -> ServiceResult<ScheduledSend> {
-        let authority = self.reach.authority(&ctx.caller).await;
-        self.update_inner(id, change, Some(authority)).await
+        self.update_inner(id, change, &ctx.caller).await
     }
 
     /// [`Self::cancel`] for a client request: a non-person caller may cancel
@@ -3640,11 +3678,14 @@ impl ScheduledSendService {
         else {
             return;
         };
-        let code = send.error.as_ref().map_or("unknown", |e| e.code.as_str());
+        let reason = send
+            .error
+            .as_ref()
+            .map_or("the cause is unknown", |e| e.message.as_str());
         let notice = fleet_core::event::Notice {
             severity: fleet_core::event::Severity::Warning,
             code: "scheduled_send_failed".into(),
-            message: format!("scheduled send {} failed: {code}", send.id),
+            message: format!("scheduled send {} failed: {reason}", send.id),
             limit: None,
             compaction: None,
         };
@@ -3752,6 +3793,13 @@ fn not_pending(id: ScheduledSendId, state: ScheduledState) -> ServiceError {
     ))
 }
 
+fn creator_process(identity: ProcessIdentity) -> CreatorProcess {
+    CreatorProcess {
+        pid: identity.pid,
+        start_time: identity.start_time,
+    }
+}
+
 fn process_identity(process: CreatorProcess) -> ProcessIdentity {
     ProcessIdentity {
         pid: process.pid,
@@ -3774,9 +3822,6 @@ fn authorize_creator(
                 (Some(caller), Some(creator)) => caller == process_identity(creator),
                 _ => false,
             };
-            // A change (new text or due time) is delivered under the
-            // creator's authority, so only the creator's own harness process
-            // may make it. Cancelling grants nothing: the creator's tree may.
             if action == "cancel" {
                 shares_process || tree.iter().any(|session| authority.tree.contains(session))
             } else {
@@ -3797,7 +3842,7 @@ fn authorize_creator(
                 if action == "cancel" {
                     "the agent process or session tree that created it"
                 } else {
-                    "the agent process that created it"
+                    "the creator's harness process or its resumed session"
                 }
             ),
         ))

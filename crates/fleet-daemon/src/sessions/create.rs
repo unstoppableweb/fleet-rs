@@ -738,14 +738,14 @@ impl Env {
             } else {
                 None
             };
-            let held_project = match hold.worktree_id() {
-                Some(id) => Some(self.worktrees.get(id).await?.project_id),
-                None => None,
+            let defaults_id = match (project_id, checkout) {
+                (None, Some(id)) => Some(self.worktrees.get(id).await?.project_id),
+                _ => project_id,
             };
-            hold.set_project(project_id.or(held_project));
-            Ok::<_, ServiceError>((hold, cwd, project_id, worktree_id, checkout))
+            hold.set_project(defaults_id);
+            Ok::<_, ServiceError>((hold, cwd, project_id, worktree_id, checkout, defaults_id))
         };
-        let (hold, cwd, project_id, worktree_id, checkout) = if let Some(request) = &fork_request {
+        let context = if let Some(request) = &fork_request {
             tokio::time::timeout_at(request.admission_deadline, checkout_context)
                 .await
                 .map_err(|_| {
@@ -754,6 +754,7 @@ impl Env {
         } else {
             checkout_context.await?
         };
+        let (hold, cwd, project_id, worktree_id, checkout, defaults_id) = context;
         if let Some(lineage) = lineage
             && !no_endpoint
             && crate::endpoints::is_antigravity(&harness)
@@ -845,8 +846,9 @@ impl Env {
         };
         // The plugin and managed-MCP choices are decided independently and
         // validated before any resource is taken.
+        let mcp_servers = mcp_servers.or_else(|| project_id.is_none().then(Vec::new));
         let selection =
-            self.initial_plugin_selection(project_id, plugins, mcp_servers, disabled_skills);
+            self.initial_plugin_selection(defaults_id, plugins, mcp_servers, disabled_skills);
         let selection = if let Some(request) = &fork_request {
             tokio::time::timeout_at(request.admission_deadline, selection)
                 .await
@@ -1218,6 +1220,7 @@ impl Env {
                     preflight_input,
                     provenance,
                     guard,
+                    commit_check: None,
                     dispatch_fence: None,
                     launch_cancel: lineage.and_then(|lineage| lineage.launch_cancel.clone()),
                     choice_authority: None,

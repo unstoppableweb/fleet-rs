@@ -1779,7 +1779,7 @@ pub(crate) struct ScheduleArgs {
     /// awaiting-approval require --steer.
     #[arg(long, value_enum, value_delimiter = ',', num_args = 1)]
     pub(crate) if_state: Option<Vec<StateArg>>,
-    /// Steer an active turn when it is sent; otherwise start a turn.
+    /// Steer an active turn when supported, or wait to start a new turn.
     #[arg(long)]
     pub(crate) steer: bool,
 }

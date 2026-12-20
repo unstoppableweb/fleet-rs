@@ -24,7 +24,8 @@
 //! A [`PluginLease`] ties the result to the harness's lifetime: it pins the
 //! roots in use (unpinned when the selection changes or the harness is gone)
 //! and, for harnesses that re-read plugin directories while they run, owns the
-//! session's [`LinkFarm`] of stable paths that are re-pointed on a change.
+//! session's [`LinkFarm`]. Links are published only at open or after the
+//! harness accepts a change. Claude restarts to replace a loaded directory.
 
 mod builtin;
 
@@ -79,9 +80,9 @@ const MAX_MCP_KEY: usize = 48;
 pub(crate) struct Target {
     /// The layout its roots must be in (`Agy` also accepts Claude roots).
     pub(crate) layout: Layout,
-    /// Whether it is launched with stable link paths that are re-pointed on a
-    /// change (it can re-read plugin directories while it runs) instead of
-    /// the content-addressed root paths themselves.
+    /// Whether the harness launches with stable links instead of immutable
+    /// root paths. Claude uses immutable paths for live additions and must
+    /// restart to replace or remove a loaded directory.
     pub(crate) links: bool,
 }
 
@@ -1404,8 +1405,7 @@ impl PluginService {
 
     // ---- materialization ---------------------------------------------------
 
-    /// Builds the [`PluginSet`] for `selection` as `target` reads it, pinning
-    /// its roots (and re-pointing the lease's links) on the way.
+    /// Builds the [`PluginSet`] and pins its roots without publishing links.
     pub(crate) async fn materialize(
         self: &Arc<Self>,
         lease: &Arc<PluginLease>,
@@ -1430,7 +1430,7 @@ impl PluginService {
 
     fn materialize_blocking(
         &self,
-        lease: &PluginLease,
+        lease: &Arc<PluginLease>,
         target: Target,
         selection: &PluginSelection,
         catalog: &HashMap<CompactString, PluginEntry>,
@@ -1485,12 +1485,17 @@ impl PluginService {
             built.push((name, effective, self.store.root_path(&source)));
         }
 
+        let mut change = LeaseChange {
+            lease: Arc::clone(lease),
+            pins: Vec::new(),
+            links: BTreeMap::new(),
+        };
         let mut state = lease.state.lock();
         // Stubs for links this lease handed out that are now switched off, so
         // a harness that already loaded the path sees an empty plugin.
         let mut stubs: Vec<(String, PluginRef)> = Vec::new();
         if target.links {
-            for linked in &state.linked {
+            for linked in state.linked.keys() {
                 if !built.iter().any(|(n, _, _)| n.as_str() == linked) {
                     let stub = stub_root(&self.store, target.layout, linked).map_err(|e| {
                         ServiceError::internal(format!("preparing a stub for `{linked}`: {e}"))
@@ -1504,25 +1509,20 @@ impl PluginService {
         pins.sort_by_key(PluginRef::id);
         pins.dedup_by_key(|p| p.id());
         // Pin the new roots before releasing the old ones.
-        for plugin in &pins {
+        for plugin in pins {
             self.store
-                .pin(plugin, &lease.owner)
+                .pin(&plugin, &lease.owner)
                 .map_err(|e| ServiceError::internal(format!("pinning a plugin root: {e}")))?;
+            change.pins.push(plugin);
         }
-        for old in std::mem::take(&mut state.pinned) {
-            if !pins.iter().any(|p| p.id() == old.id()) {
-                let _ = self.store.unpin(&old, &lease.owner);
-            }
-        }
-        state.pinned = pins;
 
         let mut roots = Vec::with_capacity(built.len());
         let mut mcp_servers = Vec::new();
         for (name, effective, authored) in &built {
             let direct = self.store.root_path(&effective.plugin);
             if target.links {
-                let link = point_link(&self.store, &mut state, lease, name, &direct)?;
-                state.linked.insert(name.to_string());
+                let link = link_path(&self.store, &mut state, lease, name)?;
+                change.links.insert(name.to_string(), direct);
                 roots.push(link);
             } else {
                 roots.push(direct.clone());
@@ -1532,13 +1532,8 @@ impl PluginService {
             }
         }
         for (name, stub) in &stubs {
-            point_link(
-                &self.store,
-                &mut state,
-                lease,
-                name,
-                &self.store.root_path(stub),
-            )?;
+            let root = self.store.root_path(stub);
+            change.links.insert(name.clone(), root);
         }
         drop(state);
 
@@ -1548,6 +1543,7 @@ impl PluginService {
             &mcp_servers,
         );
         Ok(Materialized {
+            change,
             set: PluginSet {
                 fingerprint,
                 roots,
@@ -1596,6 +1592,7 @@ impl PluginService {
 /// The result of [`PluginService::materialize`].
 #[derive(Debug)]
 pub(crate) struct Materialized {
+    pub(crate) change: LeaseChange,
     /// What to hand the harness.
     pub(crate) set: PluginSet,
     /// Problems worth showing to the user (never secrets).
@@ -1604,14 +1601,11 @@ pub(crate) struct Materialized {
     pub(crate) command_selection: Option<[u8; 32]>,
 }
 
-/// Points `name`'s link in the lease's farm at `root` (creating the farm
-/// first), returning the link path.
-fn point_link(
+fn link_path(
     store: &PluginStore,
     state: &mut LeaseState,
     lease: &PluginLease,
     name: &str,
-    root: &Path,
 ) -> ServiceResult<PathBuf> {
     if state.farm.is_none() {
         state.farm = Some(LinkFarm::create(store.base(), &lease.owner).map_err(|e| {
@@ -1621,8 +1615,7 @@ fn point_link(
     let Some(farm) = &state.farm else {
         return Err(ServiceError::internal("plugin link directory vanished"));
     };
-    farm.point(name, root)
-        .map_err(|e| ServiceError::internal(format!("linking plugin `{name}`: {e}")))
+    Ok(farm.path_of(name))
 }
 
 /// One harness's claim on plugin roots: the roots it pins and, for harnesses
@@ -1638,8 +1631,94 @@ pub(crate) struct PluginLease {
 struct LeaseState {
     pinned: Vec<PluginRef>,
     farm: Option<LinkFarm>,
-    /// Names of the plugins that have a link in the farm.
-    linked: BTreeSet<String>,
+    linked: BTreeMap<String, PathBuf>,
+}
+
+impl LeaseState {
+    fn publish_links(&self, links: &BTreeMap<String, PathBuf>) -> ServiceResult<()> {
+        for (name, target) in links {
+            if self.linked.get(name) == Some(target) {
+                continue;
+            }
+            let Some(farm) = &self.farm else {
+                return Err(ServiceError::internal("plugin link directory vanished"));
+            };
+            farm.point(name, target).map_err(|error| {
+                ServiceError::internal(format!("linking plugin `{name}`: {error}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn retain_both_pins(&mut self, staged: &mut Vec<PluginRef>) {
+        self.pinned.append(staged);
+        self.pinned.sort_by_key(PluginRef::id);
+        self.pinned.dedup_by_key(|pin| pin.id());
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct LeaseChange {
+    lease: Arc<PluginLease>,
+    pins: Vec<PluginRef>,
+    links: BTreeMap<String, PathBuf>,
+}
+
+impl LeaseChange {
+    pub(crate) fn claude_roots(&self, launch_links: &[PathBuf]) -> Option<Vec<PathBuf>> {
+        let state = self.lease.state.lock();
+        if state
+            .linked
+            .iter()
+            .any(|(name, root)| self.links.get(name) != Some(root))
+        {
+            return None;
+        }
+        let mut roots = Vec::with_capacity(self.links.len());
+        for (name, target) in &self.links {
+            let link = state.farm.as_ref()?.path_of(name);
+            roots.push(if launch_links.contains(&link) {
+                link
+            } else {
+                target.clone()
+            });
+        }
+        Some(roots)
+    }
+
+    pub(crate) fn retain_both_pins(mut self) {
+        self.lease.state.lock().retain_both_pins(&mut self.pins);
+    }
+
+    pub(crate) async fn commit(self) -> ServiceResult<()> {
+        tokio::task::spawn_blocking(move || self.publish())
+            .await
+            .map_err(|error| {
+                ServiceError::internal(format!("plugin publish task failed: {error}"))
+            })?
+    }
+
+    fn publish(mut self) -> ServiceResult<()> {
+        let mut state = self.lease.state.lock();
+        if let Err(error) = state.publish_links(&self.links) {
+            state.retain_both_pins(&mut self.pins);
+            return Err(error);
+        }
+        std::mem::swap(&mut state.pinned, &mut self.pins);
+        state.linked = std::mem::take(&mut self.links);
+        Ok(())
+    }
+}
+
+impl Drop for LeaseChange {
+    fn drop(&mut self) {
+        let state = self.lease.state.lock();
+        for pin in &self.pins {
+            if !state.pinned.iter().any(|active| active.id() == pin.id()) {
+                let _ = self.lease.store.unpin(pin, &self.lease.owner);
+            }
+        }
+    }
 }
 
 impl PluginLease {

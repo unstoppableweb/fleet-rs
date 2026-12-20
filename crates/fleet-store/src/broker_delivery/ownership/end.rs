@@ -43,6 +43,8 @@ pub enum EndDisposition {
     Idle,
     Wait(Uuid),
     ExpireWait(Option<DispatchTransport>),
+    FailReleasedWait,
+    FailParkedWait,
     ConfirmExpiredWaitClose,
     Settle {
         record: Box<Delegation>,
@@ -181,7 +183,10 @@ pub(in crate::broker_delivery) fn apply(
     let fingerprint = super::fingerprint(end)?;
     if matches!(
         end.disposition,
-        EndDisposition::ExpireWait(_) | EndDisposition::ConfirmExpiredWaitClose
+        EndDisposition::ExpireWait(_)
+            | EndDisposition::FailReleasedWait
+            | EndDisposition::FailParkedWait
+            | EndDisposition::ConfirmExpiredWaitClose
     ) {
         return transition_expired_wait(conn, end, &fingerprint);
     }
@@ -265,6 +270,10 @@ pub(in crate::broker_delivery) fn apply(
     };
     let timeout = matches!(&end.disposition, EndDisposition::Settle { record, .. }
         if record.reason.as_deref() == Some(BACKGROUND_WAIT_TIMEOUT));
+    let released = timeout
+        && matches!(end.evidence, EndEvidence::Waiting(_))
+        && current.phase == OwnerPhase::WaitExpiring
+        && wait_expiry(conn, end.session, current)?.is_some_and(|expiry| expiry.released_only);
     let revision = owner
         .revision
         .checked_add(1)
@@ -303,7 +312,7 @@ pub(in crate::broker_delivery) fn apply(
                 OR (:previous_wait IS NOT NULL AND provider_fence_id IS NULL
                     AND (phase = CASE WHEN :timeout = 1 AND :cold = 0
                                       THEN 'wait_closed' ELSE 'waiting' END
-                         OR (:restarting = 1 AND phase = 'wait_expiring'))))
+                         OR ((:restarting = 1 OR :released) AND phase = 'wait_expiring'))))
            AND (:next_wait IS NULL OR EXISTS (
                 SELECT 1 FROM broker_delivery_generations AS delivery
                 WHERE delivery.parent_id = owning.parent_id AND delivery.child_id = owning.session_id
@@ -327,6 +336,7 @@ pub(in crate::broker_delivery) fn apply(
             ":confirmed": is_confirmed,
             ":previous_wait": previous_wait,
             ":timeout": timeout,
+            ":released": released,
             ":cold": cold,
             ":next_wait": next_wait,
             ":restarting": restarting,
@@ -501,12 +511,14 @@ fn check_parked_timeout(
 }
 
 #[derive(Serialize, Deserialize)]
-struct WaitExpiry {
+pub(in crate::broker_delivery) struct WaitExpiry {
+    #[serde(default)]
+    pub released_only: bool,
     reason: String,
     owner: InputOwner,
     turn: TurnStamp,
     wait: Uuid,
-    transport: Option<DispatchTransport>,
+    pub transport: Option<DispatchTransport>,
 }
 
 fn transition_expired_wait(
@@ -520,17 +532,23 @@ fn transition_expired_wait(
     let owner = end.owner;
     let expiry;
     let (kind, outcome, before, after, revision) = match end.disposition {
-        EndDisposition::ExpireWait(transport) => {
+        EndDisposition::ExpireWait(_)
+        | EndDisposition::FailReleasedWait
+        | EndDisposition::FailParkedWait => {
             let revision = owner
                 .revision
                 .checked_add(1)
                 .ok_or_else(|| refused("owner_epoch_exhausted"))?;
             expiry = serde_json::to_string(&WaitExpiry {
+                released_only: !matches!(end.disposition, EndDisposition::ExpireWait(_)),
                 reason: "background_wait_timeout".into(),
                 owner: InputOwner { revision, ..owner },
                 turn: end.turn,
                 wait,
-                transport,
+                transport: match end.disposition {
+                    EndDisposition::ExpireWait(transport) => transport,
+                    _ => None,
+                },
             })?;
             (
                 "expire_wait",
@@ -566,6 +584,8 @@ fn transition_expired_wait(
            AND turn_id = :turn AND turn_life_id = :turn_life AND turn_revision = :turn_revision
            AND wait_id = :wait AND phase = :before AND reopening = 0
            AND provider_fence_id IS NULL AND dispatch_attempt IS NULL AND slot_held = 0
+           AND (NOT :parked OR EXISTS (SELECT 1 FROM sessions
+                                       WHERE id = owning.session_id AND state = 'parked'))
            AND EXISTS (SELECT 1 FROM broker_delivery_generations AS delivery
                        WHERE delivery.child_id = owning.session_id AND delivery.parent_id = :parent
                          AND delivery.generation = :generation AND delivery.state = 'active')",
@@ -584,6 +604,7 @@ fn transition_expired_wait(
         ":turn_revision": end.turn.revision,
         ":wait": wait,
         ":before": before,
+        ":parked": matches!(end.disposition, EndDisposition::FailParkedWait),
         ":after": after,
     })?;
     if changed != 1 {
@@ -598,11 +619,11 @@ fn transition_expired_wait(
     Ok(1)
 }
 
-pub(in crate::broker_delivery) fn wait_expiry_transport(
+pub(in crate::broker_delivery) fn wait_expiry(
     conn: &Connection,
     session: SessionId,
     owner: OwnerSnapshot,
-) -> Result<Option<DispatchTransport>> {
+) -> Result<Option<WaitExpiry>> {
     let receipt = conn
         .prepare_cached(
             "SELECT outcome FROM broker_delivery_owner_operations
@@ -625,7 +646,7 @@ pub(in crate::broker_delivery) fn wait_expiry_transport(
         return Ok(None);
     };
     let receipt: WaitExpiry = serde_json::from_str(&receipt)?;
-    Ok(receipt.transport.filter(|_| {
+    Ok(Some(receipt).filter(|receipt| {
         receipt.owner == owner.key
             && Some(receipt.turn) == owner.turn
             && Some(receipt.wait) == owner.wait

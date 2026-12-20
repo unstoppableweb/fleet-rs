@@ -69,6 +69,10 @@ in that build. Existing selections are preserved and resumed sessions receive
 the new roots through the normal plugin transition. Update fleetd to update the
 built-in; it cannot be removed or replaced by a folder or marketplace plugin.
 
+In a Codex worker brief, invoke an enabled plugin command as a skill, for
+example `$ud-git:open-pr`. No plugin file path is needed. If a skill already
+has that name, use the command's suffixed name from `fleet session commands <ses>`.
+
 ## Mental model
 
 `project` (a repository) → `worktree` (a checkout, isolated branch) → `session` (one
@@ -180,9 +184,10 @@ or change the settings or endpoint of another session (`fleet_session_send`,
 only if that session runs with no more autonomy than the agent: modes rank `plan` < `ask` <
 `accept_edits` < `full_access`. It cannot create, resume or fork a session into a mode above
 its own floor (`fleet_session_create`, `fleet_session_resume`, `fleet_session_fork`).
-Otherwise fleetd refuses with `Unauthorized`: ask the person. An agent can update
-(`fleet_scheduled_update`) only the sends it scheduled itself, from the same agent process,
-and cancel (`fleet_scheduled_cancel`) those its session tree scheduled.
+Otherwise fleetd refuses with `Unauthorized`: ask the person. An agent can update its
+own pending sends (`fleet_scheduled_update`) from the original process or, once that
+process stops serving it, from the same session after resume. The target must still
+be within reach. It can cancel (`fleet_scheduled_cancel`) sends its session tree scheduled.
 
 Inside a fleet agent session (`FLEET_SESSION_CREDENTIAL` is set), `fleet serve mcp`
 never starts the daemon of the data root that session came from. If that
@@ -304,7 +309,9 @@ Create and change things:
   registration, and only a newly created, unchanged, unused branch. Retrying a
   missing path or its existing `branch` recovers initialization debris; omit
   `base_ref` when reattaching a retained branch. Existing paths and deliberate
-  locks are refused; cleanup failures are reported.
+  locks are refused; cleanup failures are reported. If a failed worktree reserves
+  the requested `slug`, retry with another slug or use `fleet_worktree_remove`
+  with the ID from the conflict to remove the failed worktree first.
 - `fleet_worktree_attach` - track existing worktrees of the user's repository (`paths` and/or `all`).
 - `fleet_worktree_label` - set a worktree's `label` (a name for people, shown instead of its
   branch) or `clear` it. Fleet metadata only: the branch and the checkout are never touched.
@@ -326,6 +333,8 @@ Create and change things:
   Use `worktree` for project membership. A session started with `cwd` has no project
   even inside a registered checkout. Its session tool `fleet_sessions` needs
   `scope: "tree"` or `scope: "children"` instead of the default `project`.
+  A projectless `cwd` inside a fleet-owned checkout inherits its project plugin
+  and disabled-skill defaults, not project membership or managed MCP defaults.
   Omit `plugins` to inherit the project's plugins and disabled skills. Set it
   only when the user, task or brief requests a per-session override. Use only
   names already installed in the catalog, never paths or URLs. This tool does
@@ -580,10 +589,15 @@ running and delays the finished notice until a follow-up turn ends with no work 
 The deadline for the wait is one hour. Stop can end the wait sooner. An owned follow-up
 cancels the timer. A native turn can delay expiry. The periodic idle scan protects up to
 eight timed waits across the daemon.
-Capacity eviction and explicit Park can still close the session. A confirmed timeout
-fails the run with `background_wait_timeout`. After the one-hour deadline, a confirmed
+Capacity eviction and explicit Park can still close the session. Only the wait fails with `background_wait_timeout`.
+If the same tasks stay listed for five minutes from expiry, Fleet stops the session
+and its tasks. New work or a change to the task list cancels the stop.
+After settlement the live session accepts input and follow-ups. After the one-hour deadline, a confirmed
 timeout replaces an uncommitted saved success. It does not replace a committed result,
 an owned follow-up that won, or a Stop that won. If a request says
+`Retry this delegate after settlement.` or `Retry this delegate later.`, retry
+the same delegate when the wait settles.
+If a legacy close returns
 `the wait expired; start a new delegate`, do not resume or send to that delegate.
 If the expiry check is unavailable, retry the request.
 Codex and ACP keep their existing turn-end settlement behavior.
@@ -720,10 +734,11 @@ session and settles the plan as kept planning (`wait` then follows that turn; wi
 message there is no turn, and `wait` returns the session's state at once). Closing
 the session's tab withdraws it. A delegate in plan mode is not asked: its plan is its
 result.
-Implementing is the user's call: relay the plan unless you were told to decide. Claude's
-plan mode is Claude's own (`ExitPlanMode` is an ordinary `kind: tool` approval). In a
-delegate fleet denies `ExitPlanMode` itself (notice `plan_exit_denied`) and tells it to end
-its turn with its answer, so a plan-mode delegate never waits on an approval nobody sees.
+Implementing is the user's call: relay the plan unless you were told to decide. In a
+top-level Claude session, `ExitPlanMode` is an ordinary `kind: tool` approval. A Claude
+delegate in plan mode returns `input.plan` through `fleet_delegate_output` (`plan_reported`)
+without leaving plan mode or waiting for approval. If the plan is missing or blank,
+fleet denies the exit and asks for a final answer instead (`plan_exit_denied`).
 
 ### Harness handoff
 
@@ -961,6 +976,9 @@ If it already has a blocking approval, `wait` returns `awaiting_approval`
 with the existing requests promptly; steering does not grant them.
 An older daemon refuses either new option with `Unsupported`; restart fleetd.
 When a pending plugin, model, or effort change requires a restart, Fleet parks and resumes the idle session before sending. A send that matched `idle` keeps that match across the park it starts.
+If a plugin reload times out or publishes only some links, Fleet refuses the send
+unless it can restart first. Retry after background work and delegates finish, or
+stop and resume the session. If it cannot resume, stop it and start a new session.
 
 ## Scheduled sends
 
@@ -983,11 +1001,13 @@ for example `state_mismatch`), `outcome_unknown` or `cancelled`. A send that cam
 sent once at start. Fleet waits for the session to start, resume, or complete another
 scheduled send, up to the settling deadline. Without `steer`, Fleet waits until the running
 turn ends, with no limit. Fleet retries a send without `steer` if the harness refuses it as busy.
-With `steer`, the send joins the running turn. Fleet checks `if_state` at delivery.
+With `steer`, the send joins the running turn if the harness supports it, or waits
+to start a new turn. Fleet checks `if_state` at delivery.
 A send whose session is deleted fails `not_found`, unless its outcome is already known.
 Deletion removes the stored record but does not change a `sent` or `outcome_unknown` outcome.
-When a send that an agent made ends `failed`, the session that made it gets one `scheduled_send_failed` notice, if
-fleet knows that session. A send that
+Deleting the target ends the series and reports the terminal failure separately.
+When a send that an agent made ends `failed`, the session that made it gets one `scheduled_send_failed` notice
+with the reason, if Fleet knows that session. Consecutive recurring failures post one notice. A send that
 shutdown cut off before anything reached the session goes back to `pending`; one cut off
 mid-send without a known outcome is `outcome_unknown`, never sent twice. If an idle park
 or harness handoff closes the actor before dispatch, Fleet resolves the session again and

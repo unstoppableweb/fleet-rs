@@ -114,6 +114,7 @@ use fleet_core::{
 use fleet_protocol::page::{Page, PageRequest};
 use fleet_protocol::request::{CreateSession, SessionFilter, StopScope};
 use fleet_store::Store;
+use fleet_store::broker_delivery::{WaitExpiryState, wait_expiry_state};
 
 use crate::credentials::{ToolBusy, ToolRetry};
 use crate::ctx::{Caller, OpenOrigin, RequestCtx};
@@ -149,7 +150,7 @@ pub(crate) static FAIL_WAIT_EXPIRY_READ: std::sync::LazyLock<crate::test_gate::F
     std::sync::LazyLock::new(crate::test_gate::FailOnce::default);
 
 pub(crate) async fn check_wait_expiry(store: &Store, id: SessionId) -> ServiceResult<()> {
-    let read = store.read(move |conn| fleet_store::broker_delivery::wait_expired(conn, id));
+    let read = store.read(move |conn| wait_expiry_state(conn, id));
     #[cfg(test)]
     let read = async {
         if FAIL_WAIT_EXPIRY_READ.take(id) {
@@ -158,8 +159,11 @@ pub(crate) async fn check_wait_expiry(store: &Store, id: SessionId) -> ServiceRe
         read.await
     };
     match tokio::time::timeout(std::time::Duration::from_secs(5), read).await {
-        Ok(Ok(false)) => Ok(()),
-        Ok(Ok(true)) => Err(ServiceError::conflict(EXPIRED_WAIT_REFUSAL)),
+        Ok(Ok(WaitExpiryState::Clear)) => Ok(()),
+        Ok(Ok(WaitExpiryState::Marked)) => Err(ServiceError::unavailable(
+            "Retry this delegate after settlement.",
+        )),
+        Ok(Ok(WaitExpiryState::Legacy)) => Err(ServiceError::conflict(EXPIRED_WAIT_REFUSAL)),
         _ => Err(ServiceError::unavailable(
             "could not check whether the wait expired. Retry the request.",
         )),
@@ -348,6 +352,14 @@ impl SessionManager {
     pub(crate) fn start_idle_parker(&self) {
         lifecycle::spawn_idle_parker(&self.env);
         self.env.start_acp_recovery();
+    }
+
+    pub(crate) async fn wait_for_worktrees(&self) -> ServiceResult<()> {
+        self.env.worktrees.wait_ready().await
+    }
+
+    pub(crate) fn worktrees(&self) -> &Arc<WorktreeService> {
+        &self.env.worktrees
     }
 
     /// Lists sessions.
@@ -971,6 +983,29 @@ impl SessionManager {
             .map(|(turn, _, life)| (turn, life))
     }
 
+    pub(crate) async fn send_checked(
+        &self,
+        ctx: &RequestCtx,
+        id: SessionId,
+        input: TurnInput,
+        guard: crate::reach::SendGuard,
+        check: crate::reach::CommitCheck,
+    ) -> ServiceResult<()> {
+        let provenance = ctx.caller.provenance();
+        let origin = OpenOrigin::from_turn(&ctx.caller, &provenance);
+        let plan = ops::TurnPlan {
+            guard: Some(guard),
+            commit_check: Some(check),
+            ..ops::TurnPlan::default()
+        };
+        let wait = create::wait_of(ctx);
+        let request = OpenRequest::new(&wait, &ctx.cancel, origin);
+        self.env
+            .send_turn_inner(id, input, provenance, request, None, plan)
+            .await?;
+        Ok(())
+    }
+
     pub(crate) async fn send_queued_mail(
         &self,
         ctx: &RequestCtx,
@@ -1097,7 +1132,8 @@ impl SessionManager {
         turn: TurnId,
         guard: Option<crate::reach::SendGuard>,
     ) -> ServiceResult<TurnId> {
-        self.send_turn_scheduled_guarded(ctx, id, input, options, provenance, turn, (guard, None))
+        let guards = (guard, None);
+        self.send_turn_scheduled_guarded(ctx, id, input, options, provenance, turn, guards, false)
             .await
     }
 
@@ -1114,10 +1150,17 @@ impl SessionManager {
         provenance: Provenance,
         turn: TurnId,
         (guard, usage_stop): (Option<crate::reach::SendGuard>, Option<UsageStopGuard>),
+        wait_for_idle: bool,
     ) -> ServiceResult<TurnId> {
         options
             .validate()
             .map_err(|error| crate::error::ServiceError::invalid(error).not_sent())?;
+        // Validate the requested predicate before turning off steering for this attempt.
+        let idle_options = wait_for_idle.then(|| fleet_protocol::request::SendOptions {
+            steer: false,
+            ..options.clone()
+        });
+        let options = idle_options.as_ref().unwrap_or(options);
         let held_first = matches!(provenance, Provenance::System);
         self.env
             .send_turn_inner(
@@ -1128,6 +1171,7 @@ impl SessionManager {
                 Some(options),
                 ops::TurnPlan {
                     guard,
+                    commit_check: None,
                     dispatch_fence: None,
                     usage_stop,
                     riders: Vec::new(),
@@ -1530,17 +1574,23 @@ impl SessionManager {
             .await
     }
 
-    pub(crate) async fn close_expired_wait(
+    pub(crate) async fn release_wait_install(&self, id: SessionId) -> ServiceResult<()> {
+        self.env
+            .live_command(id, "release wait", None, Command::ReleaseWaitInstall)
+            .await
+    }
+
+    pub(crate) async fn expire_wait(
         &self,
         id: SessionId,
-        proof: OwnedEnd,
+        proof: Option<OwnedEnd>,
         operation: uuid::Uuid,
         confirming: bool,
         committed: impl FnOnce() + Send + 'static,
     ) -> ServiceResult<()> {
         self.env
             .live_command(id, "end expired background wait", None, |reply| {
-                Command::CloseExpiredWait(Box::new(actor::CloseExpiredWait {
+                Command::ExpireWait(Box::new(actor::ExpireWait {
                     proof,
                     operation,
                     confirming,
@@ -1660,6 +1710,20 @@ impl SessionManager {
     /// parkable session can be parked; parking a parked session is a no-op.
     pub async fn park(&self, id: SessionId) -> ServiceResult<()> {
         self.env.park(id, None).await
+    }
+
+    pub(crate) async fn stop_if_unused(&self, id: SessionId) {
+        if let Some(live) = self.env.index.live(id) {
+            let stop = live.call(|reply| Command::Close {
+                mode: fleet_harness::CloseMode::Stop,
+                policy: actor::ClosePolicy::Unused,
+                reply,
+                ancestor: false,
+                tree_stop: None,
+                guard: None,
+            });
+            let _ = stop.await;
+        }
     }
 
     /// Stops a session. Its children (if any) keep running.

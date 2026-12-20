@@ -1142,7 +1142,7 @@ impl FleetMcp {
             If HH:MM already passed today, Fleet uses tomorrow. Use `in_s` for seconds from now. The limit is 366 days. \
             Fleet uses the fleet_session_send path at delivery. Fleet resumes a parked session, checks `if_state` and `steer`, and reads attachments. \
             Fleet waits for the session to start, resume, or complete another scheduled send, up to the settling deadline. \
-            Without `steer`, Fleet waits until the running turn ends, with no limit. With `steer`, the send joins the running turn. \
+            Fleet waits for the running turn to end unless `steer` is enabled and the harness can steer it. \
             A send whose session is deleted fails `not_found`, unless its outcome is already known. \
             Deletion removes the stored record but does not change a `sent` or `outcome_unknown` outcome. \
             A scheduled message does not answer open questions or plans. Use only text and files on disk. Fleet refuses pasted uploads. \

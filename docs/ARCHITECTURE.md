@@ -1447,15 +1447,19 @@ daemon restart without a persisted counter or deleted-child records.
     until the settling deadline. Fleet then attempts delivery. A session that is
     still settling can refuse the send with `conflict`. For a send that does not
     steer, Fleet checks a running turn every 5 s with no limit. Fleet sends when
-    the turn ends. A failed send an agent made posts one `scheduled_send_failed`
-    notice to the session that made it
+    the turn ends. Unsupported steers wait in the same queue and check `if_state`
+    at delivery. Editing a pending occurrence preserves its wait for idle.
+    A failed send an agent made posts one `scheduled_send_failed` notice with the
+    reason to the session that made it
     (`ScheduledCreator::Session.notify`, the caller's attributed session,
     never an authority; none when fleet does not know it; best effort, so a
-    stop right after the failure can lose it). A record whose session row
+    stop right after the failure can lose it). Consecutive recurring failures share
+    one notice. A record whose session row
     is deleted (the delete cascades to the stored record) ends in memory
     when a due-time, reservation or outcome write for it fails
     (`end_gone`): it leaves the line, its usage group moves on, the end is
-    announced, and a record without an outcome fails `not_found`. So an overdue send that races restart recovery's resume of
+    announced, and a record without an outcome fails `not_found` with its own
+    creator notice. So an overdue send that races restart recovery's resume of
     its session is still sent, and busy targets never hold the slots of
     sends that can go. A session that turns busy or
     starts resuming between that look and delivery is waited for by the send
@@ -2520,15 +2524,18 @@ approval.
   `plan_reported` notice instead of a request nobody would answer. The parent
   decides what follows (delegate the implementation, or message the
   delegate).
-- **Claude** keeps its own flow: `ExitPlanMode` is a blocking tool permission
-  (`ApprovalSubject::Tool`) that Claude answers by switching modes itself.
-  Only the GUI shows it on the plan card.
-  In a **delegate** (a session with a parent) nobody would answer it, so the
-  daemon denies it at once (`auto_respond`, notice `plan_exit_denied`) with a
-  message telling the agent it is a delegate in plan mode and to end its turn
-  with its final answer (the plan included); the session stays in plan mode
-  and the answer reaches the parent as the delegation's report. A top-level
-  session's person still gets the plan card.
+- **Claude** keeps `ExitPlanMode` as a blocking tool permission
+  (`ApprovalSubject::Tool`) in a top-level session. The person decides on
+  the plan card and Claude switches modes itself if approved.
+  In a **delegate** (`SessionSpec.parent` is set) running in plan mode, the
+  Claude engine takes a nonblank `input.plan` from the delegate's own
+  `ExitPlanMode`. It denies the mode change with `interrupt: true` instead
+  of opening an approval or asking the model to repeat the plan. The engine
+  owns that intentional abort until the CLI's `result` or `idle`: it emits
+  the Markdown plan item and `plan_reported` before the completed turn end.
+  An external interrupt, close or failure does not become a successful plan.
+  Without a usable plan the daemon still denies the delegate's request
+  (`auto_respond`, notice `plan_exit_denied`) and asks for a final answer.
 - A session is `AwaitingApproval` only while its pending list holds the
   blocking request it waits on (asserted at the one transition into it).
 
@@ -3415,10 +3422,14 @@ that harness is gone or at its usage limit and costs no model call.
     caller's own tree: an agent never answers its own session's approvals,
     whatever a credential names. A scheduled send records its creator
     (`ScheduledSend.creator`: the person, or the session caller's tree, floor
-    and harness process). A non-person caller may change a send (its text or
-    due time, delivered under the creator's authority) only from the
-    creator's own harness process, and cancel one its tree created; delivery
-    re-checks reach against the creator's floor then
+    and harness process). An agent may cancel a send its tree created. It may
+    edit the text or due time from the creator's harness process. Once that
+    process no longer serves the creating session, a replacement may edit
+    after resume: the same attributed session (`notify`) must be in both the
+    recorded and current process trees. Neither a credential alone nor a
+    shared tree suffices. The edit retains the original tree and any lower
+    sticky floor of the old process, and records the replacement process so
+    later permission drops still apply. Delivery re-checks the creator's floor
     (the lowest of the recorded floor, the tree's current floors and the
     process's sticky floor). The check runs before every attempt while the
     send waits on a busy target, before a parked target's harness is opened
@@ -5882,9 +5893,8 @@ settings writes). A structured `permission_auto_approved` info log identifies th
 session, CLI request and tool. The adapter's success notice stays internal and
 does not enter the session event journal. Questions, including an unparseable
 `AskUserQuestion` input, still go to the person. `Ask`, `AcceptEdits` and `Plan`
-retain their approval flow, including plan-mode writes and `ExitPlanMode`
-(which a delegate's daemon denies, see
-"Plan mode"). A requested tightening disables auto-approval
+retain their approval flow, including plan-mode writes and top-level
+`ExitPlanMode` (for delegates see "Plan mode"). A requested tightening disables auto-approval
 as soon as the engine receives the mode command, before its acknowledgement.
 Cancellation takes precedence: the Claude handle marks interruption before
 queuing it, the engine denies late/stale permissions without creating a new
@@ -5927,7 +5937,8 @@ and full access set during a connection grants automatic allows only after the
 restart before the next turn (`permission_mode_deferred`). Tools the daemon
 routes by its own policy (`fleet_harness::DAEMON_ROUTED_TOOLS`: `AskUserQuestion`,
 a delegate's `ExitPlanMode`) reach the daemon, except for Antigravity FullAccess
-permission requests. Actual question forms still require a person.
+permission requests and a Claude delegate returning its plan as described in
+"Plan mode". Actual question forms still require a person.
 A successful auto-approval publishes neither an `AwaitingApproval` state
 transition nor a `permission_auto_approved` notice. The daemon logs its
 automatic decisions. Logs omit tool input, prompts, paths and permission
@@ -9472,16 +9483,23 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     An owned follow-up cancels the timer. A native turn can delay expiry.
     The session actor keeps a delegate awaiting this follow-up non-parkable
     even after its live task set clears, so eviction cannot lose the wake-up.
-    This guard is set at turn end before broker processing and released by
-    the next turn start or session close; the row still reports only live tasks.
-    Expiry stops the session and fails the generation with
-    `background_wait_timeout`, through the same exactly-once settlement path.
+    Set the guard at turn end before broker processing. Release it at turn start,
+    wait expiry or session close. Show only live tasks.
+    Expiry fails the wait once with `background_wait_timeout`. The session continues.
+    A parked session stays parked. Resume adds no second result.
+    The actor accepts and settles a native turn that starts while the release-only
+    marker from `FailReleasedWait` is present.
+    If the same tasks stay listed for five minutes from expiry, the actor stops
+    the session through normal close. The close frees the slot and ends the tasks.
+    The five-minute stop writes its notice only to the child session stream.
+    It sends no second notice to the parent after expiry.
+    New work or a change to the task list cancels the stop.
     After the one-hour deadline, a confirmed timeout replaces an uncommitted
     saved success. It does not replace a committed result, an owned follow-up
     that won, or a Stop that won.
-    A committed live expiry or a settled timeout with a matching close receipt
-    prevents resume, send, and parent follow-up. The request tells the caller to
-    start a new delegate. If the check fails, the request tells the caller to retry.
+    The broker refuses follow-ups during expiry. The parent retries at settlement.
+    Only a matching legacy close receipt requires a new delegate.
+    If the expiry check fails, retry the request.
     A proof refusal does not change the interruption record. If the proof check
     refuses a person send, the send does not wait for wake restoration.
     Timers are cancelled on settlement and reject stale generation/wait epochs.
@@ -9506,7 +9524,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     lets a deep or wide tree run in a small `max_live_sessions`: a tree pins its
     root and the (at most `max_tree_concurrency`) turns it is running, not one
     session per waiting parent. A delegate holding its own background tasks
-    still cannot be parked or evicted (§7); the background timeout bounds that hold.
+    still cannot be parked or evicted (see section 7). The timeout limits only
+    the delegation wait.
   - *Retry wait.* The daemon can retry a failed delegate turn with an HTTP
     retry hint or a Codex capacity hint. It allows up to five
     retries. A new turn from the person in the delegate session ends the wait.
@@ -10148,7 +10167,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     | Steer echo, refusal or expiry | Echo checks the exact steer fence and its retained `K` and `T`, then marks its exact reports accepted in the same write. The first echo refuses `turn_owner_mismatch` if the local owner moved. Exact committed echo replay needs no current owner. Non-submission proof or an unresolved verdict addresses the retained fence, not a successor. | A wrong or missing echo does not accept. The native-wait witness tests a present echo with the wrong identity, not just a missing echo. Proven non-submission permits one eligible wake. Otherwise show the exact IDs as unresolved; end the wait within its budget with `resume_failed`, without acknowledging those IDs. |
     | Confirmed turn end, proved-unsent end, or parent-wait reconciliation (i21) | Check `K`, retained `T`, the dispatch attempt when applicable and exact outcome evidence. Commit the confirmed durable End, cessation or non-submission proof with the resulting transition, or refer to its prior committed receipt. A matching confirmed End remains eligible after actor cleanup. For a failed End-to-wait write, retain the exact End operation and proof for retry; if the verdict is unknown, reconcile it before any new transition. Resolve only the matching settling latch on a definitive outcome, without blocking the retained retry after rollback. | Commit end and release only the exact charge. Do not publish the wait or return the charge before the matching commit. If the parent is waiting for reports, retain its settlement stamp until wait reconciliation can settle it; publish only from its committed settlement receipt. An unreserved end wakes admission without settling a delegation. |
     | `RunEnded`, session End, or stopped-row conflict result (i21) | Read the session row, `K`, actor life and `reopening` in one SQLite snapshot. Bind the hint to that snapshot. The decision and writer must match it, and the writer must also check exact durable proof independently of the row. Retry a changed revision only for the same reservation and generation. | A stopped or failed row can find proof, never substitute for it. Keep the charge while proof is absent. Ignore stale events once; no old hint or adapter-local end settles or releases the replacement. |
-    | Background-wait expiry or wake-resume exhaustion (i22) | CAS the exact `wait_id`, `K` and retained `T`; bind any wake to that wait and batch life. The actor requests the expiry decision in order with input, provider events and Stop; a broker timer probe does not reserve settlement. An expiry only wins against a waiting owner with no provider fence or reopen. The writer advances `K` and journals `background_wait_timeout` and the exact actor's transport before requesting close. `wait_expiring` blocks new input, wake, reopen and provider claims. A confirmed close commits `wait_closed` for that exact owner. On restart, only the instance fence for its recorded in-process actor or its own proven-gone process identity can substitute for the close. On resume exhaustion, hold the same unread batch while the writer checks the retained, ended wait. | After exact proof, settle as `background_wait_timeout` or `resume_failed` and wake the parent once. A stale expiry does not close the current actor or suppress a continuation's End. A timeout, failed stop, unconfirmed exit, missing transport identity or exhausted resume budget is not cessation proof. Keep any charge, the named failure and exact unresolved or unread IDs before proof. A failed resume does not accept or drop its unread reports. |
+    | Background-wait expiry or wake-resume exhaustion (i22) | CAS the exact `wait_id`, `K` and retained `T`; bind any wake to that wait and batch life. The actor requests the expiry decision in order with input, provider events and Stop; a broker timer probe does not reserve settlement. An expiry only wins against a waiting owner with no provider fence or reopen. The writer advances `K` and records the released wait. Recovery uses this receipt without a close. Only old close requests require exit proof. `wait_expiring` blocks new input, wake, reopen and provider claims. For old requests, a confirmed close commits `wait_closed` for that exact owner. On restart, only the instance fence for its recorded in-process actor or its own proven-gone process identity can substitute for the close. On resume exhaustion, hold the same unread batch while the writer checks the retained, ended wait. | After exact proof, settle as `background_wait_timeout` or `resume_failed` and wake the parent once. A stale expiry does not close the current actor or suppress a continuation's End. A timeout, failed stop, unconfirmed exit, missing transport identity or exhausted resume budget is not cessation proof. Keep any charge, the named failure and exact unresolved or unread IDs before proof. A failed resume does not accept or drop its unread reports. |
     | Begin, complete, or fail live or row-only reopen | For both live and row-only reopen, `Begin` checks `K`, advances `revision` and sets `reopening` in a standalone transaction before the asynchronous row read, life install or publication. A committed input still awaiting dispatch or an ambiguous send refuses begin as `receiver_busy` until resolved. Finish checks the exact post-Begin owner; `Abort` checks only the marker identity below. A failed install or publication cannot undo Begin. The broker mirrors only the committed revision. Preserve the old turn and its direct proof; finish takes a stopped run's exact settlement before publishing Parked or the new life. | A busy request has not begun a reopen and cannot invalidate a committed send. On failed reopen, clear only the matching marker, keep the revision and let the old matching End settle. Reopen without a first turn still settles the stopped run. |
     | Release, replace, settle, or quarantine (i21) | CAS `K` and phase; replacement requires a proved unused claim or resolved turn. Cancel an unused reservation only with a matching reserved owner and no turn, wait or submission attempt. A held provider fence is not affected by this cancellation. Settlement or quarantine checks exact ownership and proof. Recording `storage_error` alone is not an end or release. | Free capacity only after the matching commit. Keep one terminal generation receipt. A late receipt reconciles the exact unread report, not the successor's settlement. |
     | Receiver lookup, wake scan, or persister reconciliation fails (i21) | A read error or timeout never proves absence, stopped state, an empty page or non-commit. Retry receiver lookup and scans with the same life, batch and last applied cursor, or re-read for the successor without dropping durable IDs. If an activation read prevents submission, retain the exact command and retry submission with bounded backoff, even after repeated read errors; do not poll for a receipt for a command that was never submitted. For a submitted write with unknown verdict, reconcile the exact operation and receipt; a missing receipt cannot decide an in-flight write. Keep the verdict unknown, without finalizing settlement or releasing the slot. | Keep the batch, scan, report debt and exact owner or charge. On budget exhaustion expose `storage_error` and reconcile the affected wait; retry until the exact outcome is known or ownership ends with proof. A definitive refusal stays definitive on read failure. Only a successful, matching terminal verdict permits effects. |
@@ -10678,6 +10697,10 @@ change. `GetSessionDetail.plugins` and `session_plugins` events carry it plus
 `pending` (a live harness still runs an older generation). Old-shape
 `SetSessionPlugins` and `SetProjectPlugins` writes leave managed MCP choices
 unchanged; an explicitly present `mcp_servers` list replaces them.
+A cwd-only session in a fleet-owned checkout uses the leased checkout project
+for plugin and disabled-skill defaults when it has no project of its own. This
+keeps skills consistent across entry points without granting project membership
+or inheriting managed MCP servers. Resume and handoff use the session snapshot.
 Management MCP's `fleet_session_create.plugins` matches `fleet session new
 --plugin` (exact list) and `--no-plugins` (`[]`) for one session. Omission
 inherits project plugins and disabled skills. Either override clears inherited
@@ -10709,6 +10732,18 @@ server). The stored (catalog) root includes MCP files and omits rejected
 extension files. It lives in the 0700 data root. Harnesses load
 effective roots.
 
+**Codex command skills.** The reference Claude and Source exporters make
+commands explicit-only, which keeps them out of a worker's skill discovery.
+Effective Codex roots instead publish each enabled command as a discoverable
+`SKILL.md`, including `commands/*.md` in a native Codex layout. An authored
+`disable-model-invocation: true` still requires explicit invocation. Authored
+skills and generated agent policies do not change. The dollar menu uses the
+same names and reports these commands as skills: `$plugin:member`. Authored
+skill names win; commands in catalog name order get lowercase kebab names
+with `-2`, `-3`, etc. on collision. Selection uses the original catalog name
+before projection, so disabling a name shared by a skill and command removes
+both. Claude and ACP continue to receive their original layouts.
+
 Codex's `features.plugins` follows the effective plugin roots, not the applied
 fingerprint. An MCP-only selection therefore does not load the person's own
 Codex plugins. A plugin selection that materializes no roots or plugin MCP
@@ -10719,9 +10754,22 @@ generation immediately; a running turn is never touched. Right before the next
 turn starts, the session actor materializes the stored selection and brings the
 harness up to date (`sessions/plugins.rs`): `HarnessSession::apply_plugins`, or,
 when the harness answers `Unsupported`, park + resume with the new set in the
-`SessionSpec` (restart + resume). A session that is busy with background work
-or cannot resume keeps its old plugins and emits `plugins_deferred`. The
-managed MCP checks for Claude are described below.
+`SessionSpec` (restart + resume). If the harness declines the switch and cannot
+restart safely, it keeps its known old plugins and emits `plugins_deferred`.
+The lease stages pins without changing live links and publishes the links only
+on open or after acceptance. On open or resume, no harness has seen the new
+links yet. If publication fails, Fleet discards the entire new lease, emits
+`plugins_failed` and starts without plugins, with the selection still pending.
+
+A live reload timeout or partial link publication leaves the loaded set
+unknown. Fleet keeps both sets pinned until the harness closes and never sends
+the current or a later turn to that process. It parks and resumes before
+dispatch if the session is idle, resumable and parkable, with no background
+work or live delegates. Otherwise it refuses the send. Retry after the work
+and delegates finish, or stop and resume the session to get a fresh process.
+If the session cannot resume, stop it and start a new session. The managed MCP
+checks for Claude are described below.
+
 The one thing that does *not* wait for the boundary is the list of skills and
 commands the composer offers (§7): it follows the stored selection at once, so
 a skill switched off disappears from the `/` menu when it is clicked, not when
@@ -10732,7 +10780,7 @@ compatible selection, not just whether it selected any plugin.
 
 | Harness | Mechanism | Verified |
 |---|---|---|
-| Claude Code | Launched with `--plugin-dir <link>` per enabled plugin, where each link is a symlink in the session's **link farm** (`plugins/live/<digest>/<plugin>` → content-addressed root). A change re-points links (atomic rename; a switched-off plugin points at an empty stub root) and sends the control request `reload_plugins` (`add_plugins` for links the process has not seen). A changed plugin-MCP set needs a restart + `--resume`. | Live against 2.1.316: `reload_plugins` re-reads `--plugin-dir`s (skill removed, link re-pointed, link removed, link re-added), `add_plugins` loads a new directory; end to end in `tests/live_plugins.rs` |
+| Claude Code | Launched with `--plugin-dir <link>` per enabled plugin in `plugins/live/<digest>/`. `reload_plugins` reads directories before acknowledging and cannot forget old paths. Fleet passes immutable roots for additions (`add_plugins`) and uses restart + `--resume` for replacements, removals and plugin MCP changes. A background reader never sees a proposed replacement through a launch link. | `crates/fleet-daemon/tests/integration/plugins.rs` and `crates/fleet-daemon/tests/live_plugins.rs` |
 | Codex | `selectedCapabilityRoots` + `features.plugins=true` on `thread/start` (roots are Codex-layout, MCP stripped; the user's own `~/.codex` plugins also load for these threads). `thread/resume` cannot change capabilities, so a changed selection is Canopy's **capability transition** at open: `thread/start` with the new roots, the old thread's model-visible history replayed with `thread/inject_items`, the new thread id becomes the session's native ref. The applied fingerprint lives in `NativeRef.extra`. | `crates/fleet-harness-codex/tests/live.rs` (roots + transition), `crates/fleet-daemon/tests/live_plugins.rs` |
 | ACP | `_meta.claudeCode.options.plugins` on `session/new`/`session/load` for `claude-agent-acp` (`AcpAgentConfig::claude_code_plugins`); for `agy` (`AcpAgentConfig::agents_dir_plugins`) a read-only per-selection copy in `.agents/` passed as `additionalDirectories` on `session/new`/`load`/`resume` (§7, Antigravity preset). A change is a new `session/load` or `session/resume`. Other agents: `plugins_unsupported` warning. | mock agent; `agy` 1.5.13 lists the copied skills at `session/new` (live, phase 09) |
 
@@ -11579,8 +11627,23 @@ Expiry closes the session. Removal closes every session attributed to the root.
 Desktop and mobile controllers are refused.
 
 The signed v2 delegation binds `firstPartyClient` to the session. After hello,
-Slack, Telegram, Discord and webhook receive a `rejected` reply to `chat:command`
-with the command ID, revision zero and the client's fixed unavailable reason.
+Telegram, Discord, webhook and disabled Slack reject `chat:command` with a constant reason.
+Only signed Slack sessions can send text to `slack-conversations`. `fleetd` calls the daemon
+directly, outside the remote method list. It checks the worktree in the store, starts Codex at
+`Ask` with the owner's model and checks live host authority and the `Ask` ceiling again at send.
+Text has remote source and system provenance. `remote.slack/<origin key>` maps each signed-in
+account's worktree and thread pairs to sessions across starts. Parked chats count toward the cap
+only while their worktree has a Ready row. Admission and the send check verify the checkout on a
+worker. Both require a registered Git admin directory. Enqueue holds the matching checkout index,
+daemon authority and both input locks through the queue write. A later external move is visible only after
+an index update. Plan and Ask permit messages. Higher modes do not. A refusal stops a new chat
+only if it is still unused. Accepted commands still count as sent if the reply is cancelled.
+Pairing and first-party calls take an answer slot only when the reply is ready.
+One lock protects the map, the last 256 successful account and command pairs across sign-ins and limits:
+three active sessions, 4,000 characters per message and one attempt per two seconds, even if it fails.
+Retries of accepted commands do not consume another attempt. Replies carry
+`commandId` and `revision: 0`. `applied` adds `entityId`, `messageId`, `worktreeId` and `delivery: accepted`.
+`already_applied` omits delivery. `rejected` gives a reason instead of IDs.
 All other calls, including `pair.revoke`, and all calls from webhook-workflow,
 linear and bot-triggers get `remote_channel_unavailable`. First-party sessions
 cannot read hosted data, activate the mirror or receive stale pushes.
