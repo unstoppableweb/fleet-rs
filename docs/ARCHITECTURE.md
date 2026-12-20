@@ -259,8 +259,12 @@ daemon restart without a persisted counter or deleted-child records.
   `Project.reuse {warm_pool?, keep[]}`, also JSON only.
 - **Session** — one agent conversation bound to a harness and a cwd
   (usually a worktree). `{id, parent: Option<SessionId>, root, depth, harness:
-  HarnessRef, worktree_id?, cwd, checkout?, title, state, native: NativeRef, endpoint:
-  EndpointProfileId?, created_at, last_active_at}`. `checkout` is the
+  HarnessRef, project_id?, worktree_id?, cwd, checkout?, title, state, native: NativeRef, endpoint:
+  EndpointProfileId?, created_at, last_active_at}`. An explicit worktree supplies
+  both IDs. Without one, a delegate inherits its parent's project; a top-level
+  session started by directory has no project. The session tool `fleet_sessions`
+  checks the stored `project_id` for project scope, not the path or lease.
+  Reopening or handing off the session preserves that binding. `checkout` is the
   fleet-owned worktree a session started by directory (no `worktree_id`) was
   admitted under, recorded so a resume or fork can tell a checkout reused by
   a later task apart (section 6, "Worktree reuse").
@@ -1443,15 +1447,19 @@ daemon restart without a persisted counter or deleted-child records.
     until the settling deadline. Fleet then attempts delivery. A session that is
     still settling can refuse the send with `conflict`. For a send that does not
     steer, Fleet checks a running turn every 5 s with no limit. Fleet sends when
-    the turn ends. A failed send an agent made posts one `scheduled_send_failed`
-    notice to the session that made it
+    the turn ends. Unsupported steers wait in the same queue and check `if_state`
+    at delivery. Editing a pending occurrence preserves its wait for idle.
+    A failed send an agent made posts one `scheduled_send_failed` notice with the
+    reason to the session that made it
     (`ScheduledCreator::Session.notify`, the caller's attributed session,
     never an authority; none when fleet does not know it; best effort, so a
-    stop right after the failure can lose it). A record whose session row
+    stop right after the failure can lose it). Consecutive recurring failures share
+    one notice. A record whose session row
     is deleted (the delete cascades to the stored record) ends in memory
     when a due-time, reservation or outcome write for it fails
     (`end_gone`): it leaves the line, its usage group moves on, the end is
-    announced, and a record without an outcome fails `not_found`. So an overdue send that races restart recovery's resume of
+    announced, and a record without an outcome fails `not_found` with its own
+    creator notice. So an overdue send that races restart recovery's resume of
     its session is still sent, and busy targets never hold the slots of
     sends that can go. A session that turns busy or
     starts resuming between that look and delivery is waited for by the send
@@ -3087,22 +3095,38 @@ that harness is gone or at its usage limit and costs no model call.
     with its device and kind.
   - *Process tree (authority).* From the peer pid (`LOCAL_PEERPID` /
     `SO_PEERCRED` on Unix; on Windows, `GetNamedPipeClientProcessId` with a
-    pinned peer handle captured at accept and verified alive after the first
-    client read via `ImpersonateNamedPipeClient` `TokenUser` SID and
-    `TokenStatistics` `AuthenticationId`, where `agents_job` Job Object
-    membership is required for `Agent` and a handle-pinned
-    `NtQueryInformationProcess` ancestry walk to a
-    kernel root, or `ParentGone` from an absent or exited parent only when the
-    daemon is detached (`Leads`) with no current or prior shared console
+    pinned peer handle captured at accept, compared with
+    `GetSystemTimePreciseAsFileTime` (`created > accepted_at` leaves
+    non-daemon classification `Uncertain` while retaining lifecycle
+    target-autonomy admission without rejecting live clients),
+    and verified alive after `stream.readable()` observes readability once
+    Mio has submitted the initial kernel overlapped read and before Fleet
+    consumes the buffered bytes (`ImpersonateNamedPipeClient` checks
+    `TokenUser` SID and `TokenStatistics` `AuthenticationId`; tests cover a
+    full `PIPE_IN_BUF_SIZE` first write under dynamic SQOS before a second
+    write). `agents_job` Job Object membership establishes
+    `Agent`, and a missing `agents_job` fails non-daemon callers closed to
+    `Uncertain`. Only the peer handle is pinned while each parent is queried
+    via a temporary handle (`GetProcessTimes` for creation time,
+    `NtQueryInformationProcess` for PIDs); if `Agent` and `SharedSession` do
+    not match first, a walk to a kernel
+    root, or `ParentGone` from an absent or exited parent only when
+    the daemon is detached (`Leads`) with no current or prior shared console
     (`shared-session` empty), establishes `Outside`, while `ParentGone` under
     a shared console, `ERROR_ACCESS_DENIED` ancestors (no snapshot fallback),
-    reversed-clock or cyclic walks (`Incomplete`), non-job processes claiming
-    the daemon as parent, and indeterminate or agent-started daemon sessions
-    fail closed to `Uncertain`; Windows clients verify the server's
-    `TokenUser` SID, discovery PID, and `Welcome.daemon.pid`, matching Unix
-    same-UID parity while wire-protocol mutual proof in `Welcome` remains a
-    tracked follow-up),
-    `server::peer::classify` decides:
+    zero-time, reversed-time, or cyclic walks (`Incomplete`), non-job processes claiming the
+    daemon as parent, and indeterminate or agent-started daemon sessions
+    prevent the `Outside` fallback and leave `Uncertain`; clients send a random `Hello.client_nonce` and
+    verify the daemon's domain-separated `Challenge` server proofs
+    (`server_proof`, `session_server_proof`, `remote_server_proof`) before
+    sending `Auth`. On Windows, `Challenge` proofs are required from initial
+    Windows `fleetd` enablement alongside server `TokenUser` SID, discovery
+    PID, `Challenge.daemon_pid`, and `Welcome.daemon.pid` (stop any earlier
+    pre-proof Windows build with its matching client before starting a new
+    binary). On Unix, proofs are verified whenever present while pre-upgrade
+    daemons omit the new fields),
+    `server::peer::classify_with_peer` (Unix) and
+    `server::peer::classify_windows_blocking` (Windows) decide:
     - **InProcess:** the daemon itself. Tests are the person; the external
       HTTP MCP bridge is `Unverified`.
 
@@ -3255,7 +3279,10 @@ that harness is gone or at its usage limit and costs no model call.
     - **Process-tree escape.** An agent that scrubs its environment, leaves
       both fleetd's tree and its Unix session (`setsid()` plus a double fork,
       `launchctl`, `open -a Terminal`), and reads `run/token` can still act as
-      the person. So can one that kills fleetd and starts its own.
+      the person. On Windows, an unsandboxed same-account process that spawns
+      outside `agents_job` (via Task Scheduler, WMI, COM, or the shell) and
+      reads `run/token`, or relies on pre-accept PID reuse, has the same
+      reach. So can one that kills fleetd and starts its own.
     - **File and configuration edits.** An agent never needs the socket to
       change what the person-only methods guard: it can edit
       `$FLEET_HOME/config.toml` (harness binaries and arguments, setting
@@ -3653,7 +3680,10 @@ that harness is gone or at its usage limit and costs no model call.
   none at all (a daemon from before the field), means the daemon is not the
   build the client shipped with. The CLI prints a one-line warning on stderr
   from `fleet status` / `fleet daemon status` and offers `fleet daemon restart`;
-  the GUI shows a persistent notice with **Restart daemon**. A restart is the
+  the GUI shows a persistent notice with **Restart daemon** (on Unix this
+  supports pre-proof upgrades; on Windows it applies from initial proof-enabled
+  `fleetd` builds onward, while any earlier pre-proof build is stopped with its
+  matching client before replacement). A restart is the
   graceful shutdown: every session that can resume is parked (it resumes on
   its next message; a turn in flight is interrupted first and noted), the
   rest are stopped with a reason (`SessionService::shutdown_all`, §3 "Session
@@ -5997,9 +6027,22 @@ Shell syntax alone does not register work. Neither `cmd &` nor
 `nohup cmd &` by itself blocks idle parking or wakes the seat.
 A park does not prove exit. Check before restarting the command.
 
-**Internal job runner (not connected to sessions).** No client can
-start a job through this runner. It does not change park or wake
-behavior. A pool admits 64 jobs, at most four per open. Authorization
+**Daemon jobs (Linux and macOS).** `fleet bg <session> -- <argv...>` and
+`fleet bg <session> --get <id>` use `background_job` (`start` / `get`).
+Only a local person or the verified owning agent at full access can use it.
+Starts require a live full-access session: this is not a sandbox. The child
+gets the session cwd, null stdin and only `PATH=/usr/bin:/bin`.
+
+The session manager owns one pool. A bounded mailbox routes requests to
+one registry per logical owner (session ID, random epoch), allocated on
+demand and retired when empty. The registry holds the checkout while work
+runs, not a harness permit: idle parking and eviction release the harness
+without revoking jobs. Stop (including cold stop), handoff, permission
+withdrawal, forced checkout removal and shutdown cancel work. Completion
+publishes `background_job_finished` to `include_jobs` subscribers and tries
+a guarded `System` turn, rechecking the owner epoch at launch and dispatch.
+A busy or unavailable seat may miss the turn; use `--get` for the result.
+Neither notification contains output. The pool admits 64 jobs, four per owner. Authorization
 must honor cancellation. After five seconds the worker reports an
 authorization timeout; on close it stops without reporting a result.
 In either case a detached waiter holds both the pool and open slots
@@ -6013,7 +6056,7 @@ or the initial child wait errors, the worker reports `ReapUnconfirmed`
 Confirmed reap releases both slots. If the detached wait itself errors,
 both slots are permanently forfeited because the child may still live.
 Close does not join either detached waiter.
-Each open retains up to 16 results for 15 minutes, with up to 4 KiB
+Each owner retains up to 16 results for 15 minutes, with up to 4 KiB
 per output stream. Results do not survive restart. The supervisor
 records the group in the orphan registry. After a crash, the sweep
 reports survivors but does not stop them. A descendant that leaves

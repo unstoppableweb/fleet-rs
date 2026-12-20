@@ -586,6 +586,7 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
                 // Off, so the `requests` snapshot keeps the bytes it had before
                 // the field; `subscribe_catalogs` has the one that asks.
                 include_catalogs: false,
+                include_jobs: false,
                 topics: Topics {
                     sessions: true,
                     projects: false,
@@ -1130,6 +1131,12 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
             worktree: fleet_core::Change::Set(worktree_id()),
             model: fleet_core::Change::Reset,
         }),
+        RequestBody::BackgroundJob {
+            session: session_id(),
+            action: fleet_protocol::request::BackgroundAction::Start {
+                argv: vec!["true".into()],
+            },
+        },
     ]
 }
 
@@ -1999,6 +2006,12 @@ pub(crate) fn all_events() -> Vec<EventBody> {
             id: group_id(),
             project: project_id(),
         },
+        EventBody::BackgroundJobFinished {
+            session: session_id(),
+            project: Some(project_id()),
+            id: "job".into(),
+            status: fleet_protocol::response::JobStatus::Exited(7),
+        },
     ]
 }
 
@@ -2014,6 +2027,8 @@ pub(crate) fn all_client_messages() -> Vec<ClientMessage> {
                 version: "0.1.0".into(),
             },
             features: Vec::new(),
+            client_nonce: None,
+            session: None,
         }),
         ClientMessage::Auth(Auth {
             proof: Proof(auth_proof(b"token", fixed_nonce().as_bytes())),
@@ -2062,6 +2077,11 @@ pub(crate) fn all_server_messages() -> Vec<ServerMessage> {
         ServerMessage::Challenge(Challenge {
             nonce: fixed_nonce(),
             server_protocol: ProtocolRange::CURRENT,
+            daemon_pid: None,
+            instance_id: None,
+            server_proof: None,
+            session_server_proof: None,
+            remote_server_proof: None,
         }),
         ServerMessage::Welcome(Welcome {
             protocol: PROTOCOL_VERSION,

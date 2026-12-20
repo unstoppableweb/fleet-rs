@@ -3662,6 +3662,11 @@ async fn run_with_scripted_daemon<T>(
         peer.send(ServerMessage::Challenge(Challenge {
             nonce,
             server_protocol: ProtocolRange::CURRENT,
+            daemon_pid: None,
+            instance_id: None,
+            server_proof: None,
+            session_server_proof: None,
+            remote_server_proof: None,
         }))
         .await
         .unwrap();

@@ -865,8 +865,8 @@ mod imp {
     ) -> super::StepResult {
         use super::StepResult::{Gone, Incomplete, Live};
         match info {
-            None => Incomplete,
-            Some((start, _, _)) if start == 0 || start > cur_start => Incomplete,
+            None | Some((0, _, _)) => Incomplete,
+            Some((start, _, _)) if start > cur_start => Incomplete,
             Some((_, _, false)) => Gone,
             Some((start, parent, true)) => Live(start, parent),
         }
@@ -1352,13 +1352,18 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn exited_parent_reversed_creation_time_is_incomplete() {
+    fn reversed_parent_creation_time_is_incomplete() {
+        use ParentChainStop as S;
         use StepResult::{Gone as G, Incomplete as I, Live as L};
         let cls = |info| imp::classify_parent_info(info, 500);
         assert!(matches!((cls(None), cls(Some((0, 4, false)))), (I, I)));
         let (r1, r2) = (cls(Some((600, 4, false))), cls(Some((600, 4, true))));
         let (r3, r4) = (cls(Some((400, 4, false))), cls(Some((400, 4, true))));
         assert!(matches!((r1, r2, r3, r4), (I, I, G, L(400, 4))));
+        let walked = walk_with_stepper(10, 500, 20, 4, None, |_, cs| {
+            imp::classify_parent_info(Some((600, 4, true)), cs)
+        });
+        assert_eq!(walked.stop, S::Incomplete);
     }
 
     #[cfg(windows)]

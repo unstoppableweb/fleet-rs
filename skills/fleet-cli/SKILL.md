@@ -77,7 +77,7 @@ project   a repository fleet knows (it keeps its own bare mirror)
 - **`idle+bg` and `running+bg`** mean Fleet tracks background work.
   `idle+bg` is not finished: the agent is between turns, and Claude Code
   starts a new turn when the background work ends.
-  Bare `idle` means no tracked work on this seat. Delegates can
+  Bare `idle` means no harness-reported work on this seat. Delegates can
   still be busy. `cmd &` and `nohup cmd &` alone do not prevent
   parking or wake you. A park does not prove exit. Check before
   restarting work. In Claude Code, use Bash with `run_in_background`
@@ -89,6 +89,17 @@ project   a repository fleet knows (it keeps its own bare mirror)
   work keeps a session from being parked; if the agent exits with tasks still listed
   the list is cleared and the transcript gets a `background_work_ended` notice. Only
   Claude Code reports background work today; Codex and ACP sessions never show `+bg`.
+- **Daemon jobs** (Linux and macOS) are separate from `+bg`. Use
+  `fleet bg <ses> -- <program> [args...]` in a live `full_access` session.
+  Only the local person or that session's verified full-access agent can do this.
+  No sandbox or implicit shell: session cwd, null stdin, only `PATH=/usr/bin:/bin`.
+  Keep the returned ID. Idle parking does not stop the job. `fleet watch`
+  reports completion and Fleet tries to wake the session with a system turn.
+  If busy, check `fleet bg <ses> --get <id>` (`--json` for status, stdout,
+  stderr and truncation flags). Exit 0 means the RPC succeeded, not the job.
+  Limits: four running per owner, 64 total, 30 minutes; last 16 results for
+  15 minutes, 4 KiB per stream. Stop, handoff, permission withdrawal and
+  daemon shutdown cancel jobs and discard results.
 - **A bare `idle` does not mean the last turn worked.** A turn that fails (a provider
   error such as a 401, a crash) or is interrupted ends the session `idle` all the same.
   `fleet session show <ses>` has a `last turn` row (`failed: <message> (5m ago)`,
@@ -693,12 +704,15 @@ now), then `sent` (with its `turn`), `failed` (with `error.code`, for example
 while fleetd was down is sent once, when it starts. Fleet waits for the session to start,
 resume, or complete another scheduled send, up to the settling deadline. Without `--steer`,
 Fleet waits until the running turn ends, with no limit. Fleet retries a send without
-`--steer` if the harness refuses it as busy. With `--steer`, the send joins the running turn. Fleet checks
-`--if-state` at delivery. The send fails `conflict` if the session is still starting.
+`--steer` if the harness refuses it as busy. With `--steer`, the send joins the running
+turn if the harness supports it, or waits to start a new turn. Fleet checks `--if-state`
+at delivery. The send fails `conflict` if the session is still starting.
 A send whose session is deleted fails `not_found`, unless its outcome is already known.
 Deletion removes the stored record but does not change a `sent` or `outcome_unknown` outcome.
-When a send that an agent made ends `failed`, fleet posts one `scheduled_send_failed` notice with the send id and
-the error code to the session that made it, if fleet knows that session. A send that fleetd's shutdown cut off before anything reached the session goes back to
+When a send that an agent made ends `failed`, Fleet posts one `scheduled_send_failed` notice with the send ID and
+the reason to the session that made it, if known. Consecutive recurring failures post one notice.
+Deleting the target ends the series and reports the terminal failure separately.
+A send that fleetd's shutdown cut off before anything reached the session goes back to
 `pending` and is sent once at the next start. One that was being sent when fleetd stopped
 (it may have reached the session) is marked `outcome_unknown` rather than sent twice.
 If an idle park or harness handoff closes the actor before dispatch, Fleet resolves the
@@ -1018,6 +1032,9 @@ fleet session new --harness claude --worktree app/fix-x \
 ```
 
 - Target is `--worktree W` or `--cwd DIR` (exactly one). `--agent ID` picks an ACP agent.
+  Use `--worktree` to join the project. `--cwd` does not grant project scope, even at
+  the checkout root. Use the session tool `fleet_sessions` with `scope: "tree"` to list
+  your delegation tree without a project.
   A `--cwd` inside a fleet-owned checkout holds that checkout like `--worktree` does, so it
   is refused (`conflict`) while that worktree is recycled, being reused or removed, or not
   ready. A parked session started by `--cwd` refuses to resume once a later task reused or

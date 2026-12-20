@@ -626,6 +626,7 @@ fn approx_bytes(body: &EventBody) -> usize {
                 _ => 0,
             },
             EventBody::ScheduledSendUpserted(send) => scheduled_bytes(send),
+            EventBody::BackgroundJobFinished { id, .. } => 64 + id.len(),
             EventBody::WorktreeGroupUpserted(group) => 128 + group.label.as_str().len(),
             EventBody::WorktreeGroupRemoved { .. } => 32,
             EventBody::SessionUpserted(row) => 512 + row.labels.value_bytes(),
@@ -1021,6 +1022,7 @@ mod tests {
             include_deltas: true,
             include_commands: false,
             include_catalogs: false,
+            include_jobs: false,
             topics: Topics::ALL,
         }
     }

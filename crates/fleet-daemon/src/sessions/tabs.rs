@@ -613,10 +613,17 @@ impl Env {
             // A cold row's lower mode is seen once it is stored: in
             // progress until the write is done.
             let lowering = self.cold_lowering(before, row.permission_mode)?;
+            let revoke = lowering.is_some() || row.hidden;
+            if revoke {
+                self.jobs.revoke(id);
+            }
             self.store()
                 .write(WriteCmd::UpsertSession(row.clone()))
                 .await?;
             drop(lowering);
+            if revoke {
+                self.jobs.stop(id).await;
+            }
             if patch.hidden == Some(true)
                 && let Some(hooks) = self.hooks()
             {

@@ -16,6 +16,10 @@ use sha2::Sha256;
 /// Length of nonces and proofs in bytes.
 pub const AUTH_LEN: usize = 32;
 
+const SERVER_TOKEN_DOMAIN: &[u8] = b"fleet-server-token-v1\0";
+const SERVER_SESSION_DOMAIN: &[u8] = b"fleet-server-session-v1\0";
+const SERVER_REMOTE_DOMAIN: &[u8] = b"fleet-server-remote-v1\0";
+
 type HmacSha256 = Hmac<Sha256>;
 
 fn mac(token: &[u8], nonce: &[u8]) -> HmacSha256 {
@@ -24,6 +28,26 @@ fn mac(token: &[u8], nonce: &[u8]) -> HmacSha256 {
         .unwrap_or_else(|_| unreachable!("HMAC accepts any key length"));
     mac.update(nonce);
     mac
+}
+
+fn server_mac(
+    key: &[u8],
+    domain: &[u8],
+    cn: &Nonce,
+    sn: &Nonce,
+    pid: u32,
+    inst: Option<&Nonce>,
+) -> HmacSha256 {
+    let mut m = <HmacSha256 as hmac::KeyInit>::new_from_slice(key)
+        .unwrap_or_else(|_| unreachable!("HMAC accepts any key length"));
+    m.update(domain);
+    m.update(cn.as_bytes());
+    m.update(sn.as_bytes());
+    m.update(&pid.to_le_bytes());
+    if let Some(id) = inst {
+        m.update(id.as_bytes());
+    }
+    m
 }
 
 /// Computes `HMAC-SHA256(token, nonce)`.
@@ -36,6 +60,82 @@ pub fn auth_proof(token: &[u8], nonce: &[u8]) -> [u8; AUTH_LEN] {
 #[must_use]
 pub fn verify_proof(token: &[u8], nonce: &[u8], proof: &[u8]) -> bool {
     mac(token, nonce).verify_slice(proof).is_ok()
+}
+
+/// Computes the server-side token proof bound to both nonces, `pid`, and `instance_id`.
+#[must_use]
+pub fn server_token_proof(token: &[u8], cn: &Nonce, sn: &Nonce, pid: u32, inst: &Nonce) -> Proof {
+    Proof(
+        server_mac(token, SERVER_TOKEN_DOMAIN, cn, sn, pid, Some(inst))
+            .finalize()
+            .into_bytes()
+            .into(),
+    )
+}
+
+/// Checks a server-side token proof in constant time.
+#[must_use]
+pub fn verify_server_token_proof(
+    token: &[u8],
+    cn: &Nonce,
+    sn: &Nonce,
+    pid: u32,
+    inst: &Nonce,
+    proof: &Proof,
+) -> bool {
+    server_mac(token, SERVER_TOKEN_DOMAIN, cn, sn, pid, Some(inst))
+        .verify_slice(&proof.0)
+        .is_ok()
+}
+
+/// Computes the server-side session proof bound to both nonces and `pid`.
+#[must_use]
+pub fn server_session_proof(secret: &[u8], cn: &Nonce, sn: &Nonce, pid: u32) -> Proof {
+    Proof(
+        server_mac(secret, SERVER_SESSION_DOMAIN, cn, sn, pid, None)
+            .finalize()
+            .into_bytes()
+            .into(),
+    )
+}
+
+/// Checks a server-side session proof in constant time.
+#[must_use]
+pub fn verify_server_session_proof(
+    secret: &[u8],
+    cn: &Nonce,
+    sn: &Nonce,
+    pid: u32,
+    proof: &Proof,
+) -> bool {
+    server_mac(secret, SERVER_SESSION_DOMAIN, cn, sn, pid, None)
+        .verify_slice(&proof.0)
+        .is_ok()
+}
+
+/// Computes the server-side remote proof bound to both nonces and `pid`.
+#[must_use]
+pub fn server_remote_proof(secret: &[u8], cn: &Nonce, sn: &Nonce, pid: u32) -> Proof {
+    Proof(
+        server_mac(secret, SERVER_REMOTE_DOMAIN, cn, sn, pid, None)
+            .finalize()
+            .into_bytes()
+            .into(),
+    )
+}
+
+/// Checks a server-side remote proof in constant time.
+#[must_use]
+pub fn verify_server_remote_proof(
+    secret: &[u8],
+    cn: &Nonce,
+    sn: &Nonce,
+    pid: u32,
+    proof: &Proof,
+) -> bool {
+    server_mac(secret, SERVER_REMOTE_DOMAIN, cn, sn, pid, None)
+        .verify_slice(&proof.0)
+        .is_ok()
 }
 
 /// Serializes 32 bytes as 64 lowercase hex characters.

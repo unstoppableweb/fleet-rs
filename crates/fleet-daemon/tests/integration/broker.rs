@@ -7486,17 +7486,56 @@ async fn delegates_and_sessions_listings_are_scoped_and_paged() {
     }
     assert_eq!(seen, ["job 0", "job 1", "job 2", "job 3", "job 4"]);
 
-    // Sessions: the project sees everyone; the tree only itself and its delegates.
-    let (all, _) = rig
+    let lead = rig
+        .kernel
+        .sessions
+        .create(
+            &RequestCtx::internal(),
+            CreateSession {
+                worktree: None,
+                cwd: Some(peer.cwd),
+                ..create(FAST, rig.worktree)
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(lead.checkout, Some(rig.worktree));
+    let (spawn, failed) = rig
+        .host_call(lead.id, "fleet_delegate", json!({"prompt": "hello"}))
+        .await;
+    assert!(!failed, "{spawn}");
+    let child = id_of(&spawn, "delegate");
+    rig.reported(lead.id, child).await;
+    for args in [json!({}), json!({"scope": "project"})] {
+        let (out, failed) = rig.host_call(lead.id, "fleet_sessions", args).await;
+        assert!(failed, "{out}");
+        assert_eq!(out["error"]["code"], "invalid_request");
+        let message = out["error"]["message"].as_str().unwrap();
+        for hint in ["cwd", "worktree", "`tree`", "children", "fleet_delegates"] {
+            assert!(message.contains(hint), "{message}");
+        }
+    }
+    for (scope, count) in [("tree", 2), ("children", 1)] {
+        let (out, failed) = rig
+            .host_call(lead.id, "fleet_sessions", json!({"scope": scope}))
+            .await;
+        assert!(!failed, "{out}");
+        let rows = out["sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), count);
+        assert!(rows.iter().any(|row| row["session"] == json!(child)));
+    }
+
+    let (all, failed) = rig
         .host_call(root.id, "fleet_sessions", json!({"limit": 50}))
         .await;
-    assert_eq!(all["sessions"].as_array().unwrap().len(), 7);
-    let me: Vec<&Value> = all["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|s| s["you"] == true)
-        .collect();
+    assert!(!failed, "{all}");
+    let rows = all["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 7);
+    let listed = |id| rows.iter().any(|row| row["session"] == json!(id));
+    assert!(listed(peer.id));
+    assert!(!listed(lead.id));
+    assert!(!listed(child));
+    let me: Vec<&Value> = rows.iter().filter(|row| row["you"] == true).collect();
     assert_eq!(me.len(), 1);
     assert_eq!(me[0]["session"], json!(root.id));
     let (tree, _) = rig
@@ -7524,7 +7563,6 @@ async fn delegates_and_sessions_listings_are_scoped_and_paged() {
         )
         .await;
     assert_eq!(found["sessions"].as_array().unwrap().len(), 1);
-    let _ = peer;
 }
 
 // ---- fleet_send_message ------------------------------------------------------------
@@ -9284,9 +9322,12 @@ async fn a_tab_its_person_just_reopened_is_not_the_last_resort() {
         ..limits()
     })
     .await;
+    let events = Events::start(&rig.kernel);
     let (tab_a, second, tab_b) =
         two_tabs_hold_every_session(&rig, "fake:chunks=10,interval_ms=100", "hello").await;
     let (_, other) = delegate(&rig, tab_b.id, "y", FAST).await;
+    events.wait_notices(tab_a.id, 1).await;
+    rig.wait_idle(tab_a.id).await;
     // A is parked (its queued delegate takes the room), then its person
     // writes to it: the message reopens it, and it delegates again.
     rig.kernel.sessions.park(tab_a.id).await.unwrap();

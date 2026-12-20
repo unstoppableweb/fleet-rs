@@ -77,11 +77,6 @@ mod implement_restart_tests;
 mod index;
 pub(crate) use index::Generation as ActorLife;
 mod interrupted;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "actor admission is not wired yet")
-)]
 mod jobs;
 mod lifecycle;
 mod open;
@@ -1102,7 +1097,8 @@ impl SessionManager {
         turn: TurnId,
         guard: Option<crate::reach::SendGuard>,
     ) -> ServiceResult<TurnId> {
-        self.send_turn_scheduled_guarded(ctx, id, input, options, provenance, turn, (guard, None))
+        let guards = (guard, None);
+        self.send_turn_scheduled_guarded(ctx, id, input, options, provenance, turn, guards, false)
             .await
     }
 
@@ -1119,10 +1115,17 @@ impl SessionManager {
         provenance: Provenance,
         turn: TurnId,
         (guard, usage_stop): (Option<crate::reach::SendGuard>, Option<UsageStopGuard>),
+        wait_for_idle: bool,
     ) -> ServiceResult<TurnId> {
         options
             .validate()
             .map_err(|error| crate::error::ServiceError::invalid(error).not_sent())?;
+        // Validate the requested predicate before turning off steering for this attempt.
+        let idle_options = wait_for_idle.then(|| fleet_protocol::request::SendOptions {
+            steer: false,
+            ..options.clone()
+        });
+        let options = idle_options.as_ref().unwrap_or(options);
         let held_first = matches!(provenance, Provenance::System);
         self.env
             .send_turn_inner(

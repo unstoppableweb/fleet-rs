@@ -291,6 +291,8 @@ pub(crate) struct Shared {
     pub(crate) opts: ServerOptions,
     /// HMAC key: the token text as raw bytes. Never logged.
     pub(crate) token: Box<[u8]>,
+    /// Per-instance identifier bound into `Challenge.server_proof`.
+    pub(crate) instance_id: fleet_protocol::Nonce,
     /// Cancelled to begin graceful shutdown.
     pub(crate) stop: CancellationToken,
     /// Connection and subscription-forwarder tasks.
@@ -319,6 +321,7 @@ pub fn held_input_test_socket(
         kernel,
         opts,
         token: proof_key.into(),
+        instance_id: fleet_protocol::Nonce([0; fleet_protocol::auth::AUTH_LEN]),
         stop: CancellationToken::new(),
         conns: TaskTracker::new(),
         requests: TaskTracker::new(),
@@ -1031,10 +1034,15 @@ impl Server {
             );
         }
         let compaction_observers = Arc::new(tokio::sync::Semaphore::new(opts.max_requests));
+        #[cfg(windows)]
+        let instance_id = fleet_protocol::Nonce::random();
+        #[cfg(not(windows))]
+        let instance_id = fleet_protocol::Nonce([0; fleet_protocol::auth::AUTH_LEN]);
         let shared = Arc::new(Shared {
             kernel,
             opts,
             token: token.into_bytes().into_boxed_slice(),
+            instance_id,
             stop: CancellationToken::new(),
             conns: TaskTracker::new(),
             requests: TaskTracker::new(),
@@ -1183,17 +1191,22 @@ impl Server {
 }
 
 #[cfg(unix)]
-async fn accept_next(listener: &mut Listener) -> std::io::Result<Stream> {
+type AcceptedStream = Stream;
+#[cfg(windows)]
+type AcceptedStream = (Stream, u64);
+
+#[cfg(unix)]
+async fn accept_next(listener: &mut Listener) -> std::io::Result<AcceptedStream> {
     listener.accept().await.map(|(stream, _addr)| stream)
 }
 
 #[cfg(windows)]
-async fn accept_next(listener: &mut Listener) -> std::io::Result<Stream> {
+async fn accept_next(listener: &mut Listener) -> std::io::Result<AcceptedStream> {
     listener.accept().await
 }
 
 #[cfg(any(unix, windows))]
-fn accept(shared: &Arc<Shared>, stream: Stream) {
+fn accept(shared: &Arc<Shared>, accepted: AcceptedStream) {
     if shared.metrics.connections.load(Ordering::Relaxed)
         >= u64::try_from(shared.opts.max_connections).unwrap_or(u64::MAX)
     {
@@ -1205,9 +1218,11 @@ fn accept(shared: &Arc<Shared>, stream: Stream) {
     }
     let id = shared.next_conn.fetch_add(1, Ordering::Relaxed);
     let guard = ConnGuard::new(&shared.metrics);
-    shared
-        .conns
-        .spawn(conn::serve(Arc::clone(shared), stream, id, guard));
+    #[cfg(unix)]
+    let fut = conn::serve(Arc::clone(shared), accepted, id, guard);
+    #[cfg(windows)]
+    let fut = conn::serve(Arc::clone(shared), accepted.0, id, guard, accepted.1);
+    shared.conns.spawn(fut);
 }
 
 #[cfg(all(test, windows))]
@@ -1280,7 +1295,7 @@ mod win_tests {
                 Some(me),
                 Some(h.as_handle()),
                 other,
-                false,
+                Some(false),
                 &s,
                 &no,
             );

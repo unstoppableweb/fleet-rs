@@ -18,6 +18,7 @@ pub(crate) async fn run(ctx: &Ctx, args: WatchArgs) -> Result<ExitCode> {
     let client = ctx.client().await?;
     let mut filter = SubscriptionFilter {
         include_deltas: args.deltas,
+        include_jobs: true,
         // Catalog changes (plugins, endpoints, a project's defaults...) are
         // part of what the daemon says, except to a watch of one session;
         // `--project` narrows the per-project ones like its other events.

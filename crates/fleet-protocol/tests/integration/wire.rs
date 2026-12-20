@@ -43,6 +43,24 @@ fn json<T: Serialize>(value: &T) -> String {
 }
 
 #[test]
+fn background_job_result_round_trips_privately() {
+    round_trip(&RequestBody::BackgroundJob {
+        session: session_id(),
+        action: request::BackgroundAction::Get { id: "job".into() },
+    });
+    let result = ResponseBody::BackgroundJob(response::BackgroundJob {
+        id: "job".into(),
+        status: response::JobStatus::Exited(7),
+        stdout: "private-tail".into(),
+        stderr: String::new(),
+        stdout_cut: true,
+        stderr_cut: false,
+    });
+    round_trip(&result);
+    assert!(!format!("{result:?}").contains("private-tail"));
+}
+
+#[test]
 fn acp_select_present() {
     let raw = serde_json::json!({"harness":{"kind":"acp"},"select":{"id":"other","value":"tiny"}});
     let params: request::CreateSession = serde_json::from_value(raw.clone()).unwrap();
@@ -786,7 +804,9 @@ fn default_filter_matches_everything_but_deltas() {
         // and so are catalog changes (`catalog_changes_reach_only_subscriptions_that_ask`).
         let opt_in = matches!(
             &ev,
-            EventBody::SessionCommands(_) | EventBody::CatalogChanged(_)
+            EventBody::SessionCommands(_)
+                | EventBody::CatalogChanged(_)
+                | EventBody::BackgroundJobFinished { .. }
         );
         assert_eq!(f.matches(&ev), !is_delta && !opt_in, "{ev:?}");
     }
@@ -848,7 +868,9 @@ fn project_scope_applies_to_projects_worktrees_and_their_sessions() {
         let attributed = !matches!(&ev, EventBody::Session { project: None, .. })
             && !matches!(
                 &ev,
-                EventBody::SessionCommands(_) | EventBody::CatalogChanged(_)
+                EventBody::SessionCommands(_)
+                    | EventBody::CatalogChanged(_)
+                    | EventBody::BackgroundJobFinished { .. }
             );
         assert!(!theirs.matches(&ev), "{ev:?}");
         assert_eq!(mine.matches(&ev), attributed, "{ev:?}");
@@ -1978,13 +2000,20 @@ fn golden_json_handshake() {
             version: "0.1.0".into(),
         },
         features: Vec::new(),
+        client_nonce: None,
+        session: None,
     });
     insta::assert_snapshot!("hello", json(&hello));
     insta::assert_snapshot!(
         "challenge",
         json(&ServerMessage::Challenge(Challenge {
             nonce: fixed_nonce(),
-            server_protocol: ProtocolRange::CURRENT
+            server_protocol: ProtocolRange::CURRENT,
+            daemon_pid: None,
+            instance_id: None,
+            server_proof: None,
+            session_server_proof: None,
+            remote_server_proof: None,
         }))
     );
     insta::assert_snapshot!(
@@ -2081,7 +2110,7 @@ fn golden_json_requests() {
     // The Remote Control methods are appended at the end and also get fresh
     // ids so the earlier method ids stay stable.
     let mut canopy_id = u64::try_from(
-        reqs.len() - 12 - fresh_canopy_count - group_count - remote_count - repair_count,
+        reqs.len() - 13 - fresh_canopy_count - group_count - remote_count - repair_count,
     )
     .unwrap();
     let refresh_canopy_id = canopy_id + u64::try_from(existing_canopy_count).unwrap();
@@ -2105,6 +2134,8 @@ fn golden_json_requests() {
                 acp_binding_id + 7
             } else if matches!(&body, RequestBody::SetRemoteMessaging(_)) {
                 acp_binding_id + 8
+            } else if matches!(&body, RequestBody::BackgroundJob { .. }) {
+                acp_binding_id + 9
             } else if matches!(&body, RequestBody::GetSessionUsage { .. }) {
                 token_usage_id
             } else if matches!(&body, RequestBody::RefreshCanopyAccount) {
@@ -3618,6 +3649,8 @@ fn structured_questions_are_new_shapes_with_a_downgrade_for_older_clients() {
             version: "0.1.0".into(),
         },
         features: vec![handshake::feature::APPROVAL_QUESTIONS.into()],
+        client_nonce: None,
+        session: None,
     });
     round_trip(&hello);
     let ClientMessage::Hello(h) = &hello else {
@@ -3776,6 +3809,8 @@ fn proposed_plans_are_a_new_shape_with_a_downgrade_for_older_clients() {
             handshake::feature::APPROVAL_QUESTIONS.into(),
             handshake::feature::APPROVAL_PLAN.into(),
         ],
+        client_nonce: None,
+        session: None,
     });
     round_trip(&hello);
     let ClientMessage::Hello(h) = &hello else {
@@ -5120,4 +5155,125 @@ fn remote_question_counts_and_item_times_are_additive() {
     };
     assert_eq!(serde_json::to_value(&timed).unwrap()["created_at"], T0.0);
     round_trip(&timed);
+}
+
+#[test]
+fn challenge_server_proofs_are_additive_and_domain_separated() {
+    let (cn, sn, inst, pid) = (
+        Nonce([0x11; 32]),
+        Nonce([0x22; 32]),
+        Nonce([0x33; 32]),
+        4242,
+    );
+    let key = b"shared-key-for-domain-separation-test";
+
+    // Older Hello and Challenge payloads without the new fields decode as None.
+    let h_json = serde_json::json!({
+        "type": "hello",
+        "data": {
+            "protocol": { "min": 1, "max": 1 },
+            "codec": "msgpack",
+            "client": { "kind": "cli", "name": "fleet", "version": "0.1.0" }
+        }
+    });
+    let ClientMessage::Hello(h) = serde_json::from_value(h_json).unwrap() else {
+        panic!("expected Hello");
+    };
+    assert_eq!((h.client_nonce, h.session), (None, None));
+    let h_mp = rmp_serde::to_vec_named(&ClientMessage::Hello(h.clone())).unwrap();
+    assert_eq!(
+        rmp_serde::from_slice::<ClientMessage>(&h_mp).unwrap(),
+        ClientMessage::Hello(h)
+    );
+
+    let c_json = serde_json::json!({
+        "type": "challenge",
+        "data": { "nonce": sn, "server_protocol": { "min": 1, "max": 1 } }
+    });
+    let ServerMessage::Challenge(c) = serde_json::from_value(c_json).unwrap() else {
+        panic!("expected Challenge");
+    };
+    assert_eq!(
+        (
+            c.daemon_pid,
+            c.instance_id,
+            c.server_proof,
+            c.session_server_proof,
+            c.remote_server_proof
+        ),
+        (None, None, None, None, None)
+    );
+    let c_mp = rmp_serde::to_vec_named(&ServerMessage::Challenge(c.clone())).unwrap();
+    assert_eq!(
+        rmp_serde::from_slice::<ServerMessage>(&c_mp).unwrap(),
+        ServerMessage::Challenge(c)
+    );
+
+    // Populated fields round-trip in JSON and MessagePack.
+    let tp = server_token_proof(key, &cn, &sn, pid, &inst);
+    let sp = server_session_proof(key, &cn, &sn, pid);
+    let rp = server_remote_proof(key, &cn, &sn, pid);
+    round_trip(&ClientMessage::Hello(Hello {
+        protocol: ProtocolRange::CURRENT,
+        codec: Codec::MessagePack,
+        client: ClientInfo {
+            kind: ClientKind::Cli,
+            name: "fleet".into(),
+            version: "0.1.0".into(),
+        },
+        features: Vec::new(),
+        client_nonce: Some(cn),
+        session: Some(session_id()),
+    }));
+    round_trip(&ServerMessage::Challenge(Challenge {
+        nonce: sn,
+        server_protocol: ProtocolRange::CURRENT,
+        daemon_pid: Some(pid),
+        instance_id: Some(inst),
+        server_proof: Some(tp),
+        session_server_proof: Some(sp),
+        remote_server_proof: Some(rp),
+    }));
+
+    // Proofs verify only in their own domain and with exact inputs.
+    let (cn2, sn2) = (Nonce([0x55; 32]), Nonce([0x66; 32]));
+    assert!(verify_server_token_proof(key, &cn, &sn, pid, &inst, &tp));
+    assert!(verify_server_session_proof(key, &cn, &sn, pid, &sp));
+    assert!(verify_server_remote_proof(key, &cn, &sn, pid, &rp));
+    assert!(!verify_server_token_proof(key, &cn2, &sn, pid, &inst, &tp));
+    assert!(!verify_server_token_proof(key, &cn, &sn2, pid, &inst, &tp));
+    assert!(!verify_server_session_proof(key, &cn2, &sn, pid, &sp));
+    assert!(!verify_server_session_proof(key, &cn, &sn2, pid, &sp));
+    assert!(!verify_server_remote_proof(key, &cn2, &sn, pid, &rp));
+    assert!(!verify_server_remote_proof(key, &cn, &sn2, pid, &rp));
+    let cp = Proof::compute(key, &sn);
+    assert!(!tp.verify(key, &sn) && !sp.verify(key, &sn) && !rp.verify(key, &sn));
+    assert!(!verify_server_token_proof(key, &cn, &sn, pid, &inst, &cp));
+    assert!(!verify_server_session_proof(key, &cn, &sn, pid, &tp));
+    assert!(!verify_server_remote_proof(key, &cn, &sn, pid, &tp));
+    assert!(!verify_server_remote_proof(key, &cn, &sn, pid, &sp));
+    assert!(!verify_server_token_proof(
+        key,
+        &cn,
+        &sn,
+        pid + 1,
+        &inst,
+        &tp
+    ));
+    assert!(!verify_server_token_proof(
+        key,
+        &cn,
+        &sn,
+        pid,
+        &Nonce([0x44; 32]),
+        &tp
+    ));
+
+    let rs = RemoteSecret::generate();
+    let rsp = rs.server_proof(&cn, &sn, pid);
+    assert!(rs.verify_server_proof(&cn, &sn, pid, &rsp));
+    assert!(!rs.verify_server_proof(&cn2, &sn, pid, &rsp));
+    assert!(!rs.verify_server_proof(&cn, &sn2, pid, &rsp));
+    assert!(!rs.verify(&sn, &rsp));
+    assert!(!rs.verify_server_proof(&cn, &sn, pid, &rs.proof(&sn)));
 }

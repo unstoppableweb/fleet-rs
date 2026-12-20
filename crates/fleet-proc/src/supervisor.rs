@@ -489,7 +489,7 @@ impl Supervisor {
                 orphans.record_tracked(record)
             })
         });
-        let lines = (spec.log_stderr && !spec.private_stderr).then(|| LineLogger::new(label));
+        let lines = spec.log_stderr.then(|| LineLogger::new(label));
         runtime.spawn(run_child(leader, stderr, buf, tx, deregister, lines));
         tracing::debug!(label = %shared.label, pid, "spawned child");
         Ok(Child {
