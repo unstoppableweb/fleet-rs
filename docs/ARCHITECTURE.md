@@ -9646,10 +9646,20 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     `max_tree_queue` stay refusal points on purpose: they bound the memory a
     flood of accepted work can hold, which waiting longer cannot.
 
-    After a send of queued mail succeeds, a waiting message arms one timer for
-    that actor life. An active timer takes priority over idle wakes. The timer
-    checks a store snapshot before it claims the next head. The timer treats a
-    success result from the session API as the signal to claim the next head.
+    A successful queued mail send arms one timer for the next waiting message
+    on that actor life. An active timer takes priority over idle wakes, and
+    checks a store snapshot before claiming the next head. ACP keeps the mail
+    prefix claimed after local enqueue, including mail riding another turn.
+    The matching provider receipt consumes the prefix on acceptance or releases
+    it in queue order on refusal. A refusal holds the queue through automatic
+    idle wakes until new mail arrives or a person starts a turn. Transport loss,
+    exit without a receipt, and a cancelled prompt (including an error in
+    reply to cancellation) retire the uncertain prefix. Unsent tail mail stays
+    queued when the session is parked, including after a reopenable unexpected
+    exit. A stop or failure clears queued mail and invalidates its claims.
+    The actor emits one live `delivery_unknown` warning when it retires the
+    uncertain prefix.
+    Durable delivery notices are tracked separately.
     When the durable write that accepts a report-carrying carrier or worker
     returns `Unresolved`, no `delivery_unknown` notice is sent for its mail.
   - *Notices* are batched `Limits.notice_quiet` (750 ms) after the latest,

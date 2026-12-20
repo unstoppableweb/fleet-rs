@@ -942,6 +942,792 @@ async fn accept_mail_input(rig: &Rig, root: SessionId, echo: fleet_core::ItemId)
 }
 
 #[tokio::test]
+async fn acp_queued_mail_is_consumed_on_provider_acceptance() {
+    Box::pin(acp_queued_mail_receipt(true)).await;
+}
+
+#[tokio::test]
+async fn acp_queued_mail_returns_in_order_on_provider_refusal() {
+    Box::pin(acp_queued_mail_receipt(false)).await;
+}
+
+async fn acp_queued_mail_receipt(accepted: bool) {
+    let (rig, root, mut attempts) = Box::pin(acp_mail_fixture(false)).await;
+    let inner = rig.inner();
+    let (finished, _signal) = inner.gates.mail_finished.arm(root);
+    queue_peer_mail(&rig, root, "head");
+    inner.spawn_mail(root, false);
+    let attempt = retry_dispatch(&mut attempts).await;
+    queue_peer_mail(&rig, root, "tail");
+    queue_peer_mail(&rig, root, "middle");
+    let echo = attempt.input.echo_id();
+    attempt.reply.send(Ok(())).unwrap();
+    mail_step("the local enqueue call returns", finished)
+        .await
+        .unwrap();
+    assert_eq!(mail_queue(&rig, root), ["head", "middle", "tail"]);
+    assert_eq!(inner.state.lock().mail_submission(root).unwrap().2, None);
+
+    acp_mail_event(&rig, root, mail_receipt(echo, accepted)).await;
+    assert!(inner.state.lock().mail_submission(root).is_none());
+    assert_eq!(
+        mail_queue(&rig, root),
+        &["head", "middle", "tail"][usize::from(accepted)..]
+    );
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+async fn acp_mail_fixture(
+    cutover: bool,
+) -> (
+    Rig,
+    SessionId,
+    tokio::sync::mpsc::UnboundedReceiver<DispatchAttempt>,
+) {
+    Box::pin(acp_mail_fixture_with_agent(
+        cutover,
+        "fake:dispatch_gate=1,local_ack=1",
+    ))
+    .await
+}
+
+async fn acp_mail_fixture_with_agent(
+    cutover: bool,
+    agent: &str,
+) -> (
+    Rig,
+    SessionId,
+    tokio::sync::mpsc::UnboundedReceiver<DispatchAttempt>,
+) {
+    let rig = Box::pin(Rig::with_policy(
+        Limits {
+            idle_park_after: Duration::from_hours(1),
+            ..quiet()
+        },
+        None,
+        false,
+    ))
+    .await;
+    if cutover {
+        Box::pin(enable_cutover(&rig)).await;
+    }
+    let (dispatch, attempts) = tokio::sync::mpsc::unbounded_channel();
+    *rig.probe.dispatch.lock() = Some(dispatch);
+    let root = Box::pin(rig.root_with_harness(HarnessKind::Acp, agent)).await;
+    (rig, root, attempts)
+}
+
+fn mail_receipt(echo: fleet_core::ItemId, accepted: bool) -> HarnessEvent {
+    HarnessEvent::InputSettled {
+        echo,
+        item: accepted.then_some(echo),
+    }
+}
+
+async fn acp_mail_event(rig: &Rig, root: SessionId, event: HarnessEvent) -> usize {
+    use fleet_protocol::event::SubscriptionFilter;
+
+    let events = rig
+        .kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .unwrap();
+    rig.probe.sink(root).send(event).await.unwrap();
+    acp_mail_warnings(rig, root, events).await
+}
+
+async fn acp_mail_warnings(
+    rig: &Rig,
+    root: SessionId,
+    mut events: crate::bus::Subscription,
+) -> usize {
+    use fleet_core::event::{EventKind, Notice, Severity};
+    use fleet_protocol::event::EventBody;
+
+    rig.probe
+        .sink(root)
+        .emit(EventKind::Notice {
+            notice: Notice {
+                severity: Severity::Info,
+                code: "after_mail_receipt".into(),
+                message: "mail receipt processed".into(),
+                limit: None,
+                compaction: None,
+            },
+        })
+        .await
+        .unwrap();
+    let warnings = std::cell::Cell::new(0);
+    restart_event(&mut events, |body| {
+        if let EventBody::Session { event, .. } = body
+            && event.session == root
+            && let EventKind::Notice { notice } = &event.kind
+        {
+            if notice.code == "delivery_unknown" {
+                warnings.set(warnings.get() + 1);
+            }
+            return notice.code == "after_mail_receipt";
+        }
+        false
+    })
+    .await;
+    warnings.get()
+}
+
+async fn enqueue_acp_worker(rig: &Rig, root: SessionId, attempt: DispatchAttempt) -> TurnId {
+    let (finished, _signal) = rig.inner().gates.mail_finished.arm(root);
+    attempt.reply.send(Ok(())).unwrap();
+    mail_step("the mail worker returns", finished)
+        .await
+        .unwrap();
+    acp_mail_event(
+        rig,
+        root,
+        HarnessEvent::Event(fleet_core::EventKind::TurnStarted {
+            turn: attempt.turn,
+            provenance: fleet_core::event::Provenance::System,
+        }),
+    )
+    .await;
+    attempt.turn
+}
+
+async fn end_acp_mail_turn(
+    rig: &Rig,
+    root: SessionId,
+    turn: TurnId,
+    outcome: fleet_core::event::TurnOutcome,
+) {
+    acp_mail_event(
+        rig,
+        root,
+        HarnessEvent::Event(fleet_core::EventKind::TurnEnded {
+            turn,
+            outcome,
+            usage: None,
+        }),
+    )
+    .await;
+    mail_step(
+        "the broker handles the idle wake",
+        drain_broker_events(rig.inner()),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn acp_refused_mail_waits_through_its_own_turn_end() {
+    use super::state::{Caps, Mail};
+    use fleet_core::event::TurnOutcome;
+
+    let (rig, root, mut attempts) = Box::pin(acp_mail_fixture(true)).await;
+    let inner = rig.inner();
+    queue_peer_mail(&rig, root, "head");
+    inner.after_idle(root);
+    for retry in [false, true] {
+        let attempt = retry_dispatch(&mut attempts).await;
+        assert_acp_mail(&attempt, "head");
+        let echo = attempt.input.echo_id();
+        let turn = enqueue_acp_worker(&rig, root, attempt).await;
+        let (mut spawned, _release) = inner.gates.mail_spawned.arm(root);
+        assert_eq!(
+            acp_mail_event(&rig, root, mail_receipt(echo, false)).await,
+            0
+        );
+        end_acp_mail_turn(
+            &rig,
+            root,
+            turn,
+            TurnOutcome::Failed {
+                message: "provider refused".into(),
+                retryable: false,
+            },
+        )
+        .await;
+        assert!(spawned.try_recv().is_err());
+        assert!(attempts.try_recv().is_err());
+        assert!(inner.state.lock().mail_submission(root).is_none());
+        if !retry {
+            inner
+                .state
+                .lock()
+                .push_mail(
+                    root,
+                    Mail {
+                        from: SessionId::new(),
+                        text: "tail".into(),
+                        authority: None,
+                    },
+                    Caps::UNBOUNDED,
+                )
+                .unwrap();
+            inner.after_idle(root);
+        }
+    }
+    assert_eq!(mail_queue(&rig, root), ["head", "tail"]);
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
+async fn acp_cancelled_mail_retires_once_and_leaves_the_tail() {
+    let (rig, root, mut attempts) = Box::pin(acp_mail_fixture(false)).await;
+    queue_peer_mail(&rig, root, "head");
+    rig.inner().after_idle(root);
+    let first = retry_dispatch(&mut attempts).await;
+    let echo = first.input.echo_id();
+    queue_peer_mail(&rig, root, "tail");
+    let turn = enqueue_acp_worker(&rig, root, first).await;
+    Box::pin(rig.kernel.sessions.interrupt(root)).await.unwrap();
+    assert_eq!(
+        acp_mail_event(
+            &rig,
+            root,
+            HarnessEvent::InputDeliveryUnknown {
+                echo,
+                cancelled: true
+            }
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        acp_mail_event(
+            &rig,
+            root,
+            HarnessEvent::InputDeliveryUnknown {
+                echo,
+                cancelled: true
+            }
+        )
+        .await,
+        0
+    );
+    assert_eq!(mail_queue(&rig, root), ["tail"]);
+    end_acp_mail_turn(
+        &rig,
+        root,
+        turn,
+        fleet_core::event::TurnOutcome::Interrupted,
+    )
+    .await;
+    let attempt = retry_dispatch(&mut attempts).await;
+    assert_acp_mail(&attempt, "tail");
+    let tail_echo = attempt.input.echo_id();
+    enqueue_acp_worker(&rig, root, attempt).await;
+    acp_mail_event(&rig, root, mail_receipt(echo, false)).await;
+    assert_eq!(
+        rig.inner().state.lock().mail_submission(root).unwrap().2,
+        None
+    );
+    acp_mail_event(&rig, root, mail_receipt(tail_echo, true)).await;
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
+async fn acp_late_worker_cancellation_wakes_the_unsent_tail() {
+    Box::pin(acp_late_mail_cancellation(false)).await;
+}
+
+#[tokio::test]
+async fn acp_late_report_carrier_cancellation_wakes_the_unsent_tail() {
+    Box::pin(acp_late_mail_cancellation(true)).await;
+}
+
+async fn acp_late_mail_cancellation(carrier: bool) {
+    use fleet_core::event::{EventKind, Provenance, TurnOutcome};
+
+    let (rig, root, mut attempts) = Box::pin(acp_mail_fixture(false)).await;
+    queue_peer_mail(&rig, root, "head");
+    let (turn, echo) = if carrier {
+        rig.report(root, SessionId::new());
+        let (turn, echo) = tokio::join!(Box::pin(rig.send(root, "read the report")), async {
+            let attempt = retry_dispatch(&mut attempts).await;
+            assert_eq!(attempt.input.content.len(), 3);
+            assert!(
+                matches!(&attempt.input.content[1], ContentBlock::Text { text } if text.contains("head"))
+            );
+            queue_peer_mail(&rig, root, "tail");
+            attempt.reply.send(Ok(())).unwrap();
+            attempt.input.echo_id()
+        });
+        acp_mail_event(
+            &rig,
+            root,
+            HarnessEvent::Event(EventKind::TurnStarted {
+                turn,
+                provenance: Provenance::Human,
+            }),
+        )
+        .await;
+        (turn, echo)
+    } else {
+        rig.inner().after_idle(root);
+        let attempt = retry_dispatch(&mut attempts).await;
+        assert_acp_mail(&attempt, "head");
+        let echo = attempt.input.echo_id();
+        queue_peer_mail(&rig, root, "tail");
+        (enqueue_acp_worker(&rig, root, attempt).await, echo)
+    };
+    Box::pin(rig.kernel.sessions.interrupt(root)).await.unwrap();
+    assert_eq!(
+        acp_mail_event(
+            &rig,
+            root,
+            HarnessEvent::LocalTurnEnd {
+                turn,
+                outcome: TurnOutcome::Interrupted,
+                usage: None,
+            },
+        )
+        .await,
+        0
+    );
+    mail_step(
+        "the idle wake reaches the claim",
+        drain_broker_events(rig.inner()),
+    )
+    .await;
+    assert!(rig.inner().state.lock().mail_idle_pending(root));
+    assert_eq!(mail_queue(&rig, root), ["head", "tail"]);
+    assert!(attempts.try_recv().is_err());
+    let cancelled = || HarnessEvent::InputDeliveryUnknown {
+        echo,
+        cancelled: true,
+    };
+    assert_eq!(acp_mail_event(&rig, root, cancelled()).await, 1);
+    assert_eq!(acp_mail_event(&rig, root, cancelled()).await, 0);
+    let tail = retry_dispatch(&mut attempts).await;
+    assert_acp_mail(&tail, "tail");
+    let tail_echo = tail.input.echo_id();
+    enqueue_acp_worker(&rig, root, tail).await;
+    assert_eq!(
+        acp_mail_event(&rig, root, mail_receipt(tail_echo, true)).await,
+        0
+    );
+    assert_eq!(mail_queue(&rig, root), Vec::<String>::new());
+    assert!(attempts.try_recv().is_err());
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
+async fn acp_stop_after_cancelled_mail_invalidates_the_next_worker() {
+    for scope in [StopScope::Session, StopScope::Tree] {
+        Box::pin(acp_end_after_mail_cancellation(Some(scope))).await;
+    }
+}
+
+#[tokio::test]
+async fn acp_failure_after_cancelled_mail_clears_unrelated_mail() {
+    Box::pin(acp_end_after_mail_cancellation(None)).await;
+}
+
+async fn acp_end_after_mail_cancellation(stop: Option<StopScope>) {
+    use fleet_core::event::TurnOutcome;
+
+    let agent = if stop.is_some() {
+        "fake:dispatch_gate=1,local_ack=1"
+    } else {
+        "fake:dispatch_gate=1,local_ack=1,resume=0"
+    };
+    let (rig, root, mut attempts) = Box::pin(acp_mail_fixture_with_agent(false, agent)).await;
+    let inner = rig.inner();
+    let sessions = &rig.kernel.sessions;
+    queue_peer_mail(&rig, root, "cancelled head");
+    inner.after_idle(root);
+    let attempt = retry_dispatch(&mut attempts).await;
+    let echo = attempt.input.echo_id();
+    let turn = enqueue_acp_worker(&rig, root, attempt).await;
+    assert_eq!(
+        acp_mail_event(
+            &rig,
+            root,
+            HarnessEvent::InputDeliveryUnknown {
+                echo,
+                cancelled: true
+            }
+        )
+        .await,
+        1
+    );
+    end_acp_mail_turn(&rig, root, turn, TurnOutcome::Interrupted).await;
+
+    queue_peer_mail(&rig, root, "unrelated mail");
+    let (taken, release) = inner.gates.mail_taken.arm(root);
+    let (token, worker) = inner.claim_mail_worker(root);
+    let mut worker = Box::pin(worker);
+    assert!(futures::poll!(worker.as_mut()).is_pending());
+    taken.await.unwrap();
+
+    let life = sessions.mail_actor(root).unwrap();
+    if let Some(scope) = stop {
+        Box::pin(sessions.stop_scoped(root, scope)).await.unwrap();
+        assert_eq!(rig.state(root).await, SessionState::Stopped);
+    } else {
+        rig.probe
+            .sink(root)
+            .send(HarnessEvent::Exited {
+                error: Some("provider failed".into()),
+            })
+            .await
+            .unwrap();
+        mail_step(
+            "the failed actor exits",
+            sessions.mail_actor_ended(root, &life),
+        )
+        .await;
+        assert!(matches!(rig.state(root).await, SessionState::Failed { .. }));
+    }
+    assert_eq!(mail_queue(&rig, root), Vec::<String>::new());
+    assert!(!inner.state.lock().mail_claim_is_current(root, token));
+    assert!(!inner.state.lock().mail_waits.contains_key(&root));
+    if stop.is_some() {
+        Box::pin(rig.resume(root)).await;
+    }
+    release.send(()).unwrap();
+    mail_step("the old worker returns", worker).await;
+    assert!(attempts.try_recv().is_err());
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
+async fn acp_actor_drop_retires_pending_mail_and_preserves_the_tail() {
+    use fleet_core::event::TurnOutcome;
+    use fleet_protocol::event::{EventBody, SubscriptionFilter};
+
+    let (rig, root, mut attempts) = Box::pin(acp_mail_fixture_with_agent(
+        false,
+        "fake:dispatch_gate=1,local_ack=1,panic_on_park=1",
+    ))
+    .await;
+    let sessions = &rig.kernel.sessions;
+    queue_peer_mail(&rig, root, "head");
+    rig.inner().after_idle(root);
+    let attempt = retry_dispatch(&mut attempts).await;
+    queue_peer_mail(&rig, root, "tail");
+    let turn = enqueue_acp_worker(&rig, root, attempt).await;
+    acp_mail_event(
+        &rig,
+        root,
+        HarnessEvent::LocalTurnEnd {
+            turn,
+            outcome: TurnOutcome::Interrupted,
+            usage: None,
+        },
+    )
+    .await;
+    assert!(rig.inner().state.lock().mail_submission(root).is_some());
+    let life = sessions.mail_actor(root).unwrap();
+    let mut events = rig
+        .kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .unwrap();
+    mail_step("the actor exits during park", async {
+        tokio::select! {
+            () = sessions.mail_actor_ended(root, &life) => {},
+            result = Box::pin(sessions.park(root)) => assert!(result.is_err()),
+        }
+    })
+    .await;
+    restart_event(&mut events, |body| {
+        matches!(body, EventBody::Session { event, .. } if event.session == root
+            && matches!(&event.kind, fleet_core::EventKind::Notice { notice } if notice.code == "delivery_unknown"))
+    }).await;
+    mail_step("the actor drops", sessions.mail_actor_ended(root, &life)).await;
+    assert!(rig.inner().state.lock().mail_submission(root).is_none());
+    assert_eq!(mail_queue(&rig, root), ["tail"]);
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
+async fn acp_person_send_reopens_after_preflight_or_dispatch_close() {
+    Box::pin(acp_send_across_close(false)).await;
+}
+
+#[tokio::test]
+async fn acp_scheduled_send_reopens_after_preflight_or_dispatch_close() {
+    Box::pin(acp_send_across_close(true)).await;
+}
+
+async fn acp_send_across_close(scheduled: bool) {
+    for preflight in [true, false] {
+        let agent = if preflight {
+            "fake:dispatch_gate=1,close_at_preflight=1"
+        } else {
+            "fake:dispatch_gate=1"
+        };
+        let (rig, root, mut attempts) = Box::pin(acp_mail_fixture_with_agent(false, agent)).await;
+        let sessions = &rig.kernel.sessions;
+        let previous = sessions.mail_actor(root).unwrap();
+        let send = async {
+            if !scheduled {
+                return Box::pin(rig.send(root, "person input")).await;
+            }
+            let reserved = TurnId::new();
+            let sent = Box::pin(sessions.send_turn_scheduled(
+                &RequestCtx::internal(),
+                root,
+                TurnInput::text("person input"),
+                &fleet_protocol::request::SendOptions::default(),
+                fleet_core::event::Provenance::Human,
+                reserved,
+                None,
+            ))
+            .await
+            .unwrap();
+            assert_eq!(sent, reserved);
+            sent
+        };
+        let (turn, reopened) = tokio::join!(send, async {
+            if !preflight {
+                let first = retry_dispatch(&mut attempts).await;
+                first
+                    .reply
+                    .send(Err(HarnessError::Closed.not_dispatched()))
+                    .unwrap();
+                let sink = rig.probe.sink(root);
+                assert!(sink.try_send(HarnessEvent::Exited { error: None }));
+            }
+            let retry = retry_dispatch(&mut attempts).await;
+            assert_ne!(sessions.mail_actor(root).unwrap(), previous);
+            assert_acp_mail(&retry, "person input");
+            retry.reply.send(Ok(())).unwrap();
+            retry.turn
+        });
+        assert_eq!(turn, reopened);
+        rig.turn_ended(root, turn).await;
+        assert!(attempts.try_recv().is_err());
+        Box::pin(rig.kernel.shutdown()).await;
+    }
+}
+
+#[tokio::test]
+async fn acp_pre_enqueue_close_keeps_unsent_mail_without_a_warning() {
+    use fleet_protocol::event::SubscriptionFilter;
+
+    let (rig, root, mut attempts) = Box::pin(acp_mail_fixture(false)).await;
+    queue_peer_mail(&rig, root, "head");
+    rig.inner().after_idle(root);
+    let attempt = retry_dispatch(&mut attempts).await;
+    let (exiting, release) = rig.inner().gates.mail_exiting.arm(root);
+    let (finished, _signal) = rig.inner().gates.mail_finished.arm(root);
+    let events = rig
+        .kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .unwrap();
+    attempt
+        .reply
+        .send(Err(HarnessError::Closed.not_dispatched()))
+        .unwrap();
+    assert_eq!(
+        mail_step("the adapter refuses before enqueue", exiting)
+            .await
+            .unwrap(),
+        Some(fleet_protocol::ErrorCode::Unavailable)
+    );
+    release.send(()).unwrap();
+    mail_step("the mail worker returns", finished)
+        .await
+        .unwrap();
+    assert_eq!(acp_mail_warnings(&rig, root, events).await, 0);
+    assert_eq!(mail_queue(&rig, root), ["head"]);
+    assert!(rig.inner().state.lock().mail_submission(root).is_none());
+
+    rig.inner().after_idle(root);
+    let attempt = retry_dispatch(&mut attempts).await;
+    assert_acp_mail(&attempt, "head");
+    let echo = attempt.input.echo_id();
+    enqueue_acp_worker(&rig, root, attempt).await;
+    acp_mail_event(&rig, root, mail_receipt(echo, true)).await;
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
+async fn acp_mail_receipt_before_enqueue_return_is_latched_once() {
+    let (rig, root, mut attempts) = Box::pin(acp_mail_fixture(false)).await;
+    queue_peer_mail(&rig, root, "head");
+    rig.inner().after_idle(root);
+    let attempt = retry_dispatch(&mut attempts).await;
+    let echo = attempt.input.echo_id();
+    acp_mail_event(&rig, root, mail_receipt(fleet_core::ItemId::new(), false)).await;
+    assert_eq!(
+        rig.inner().state.lock().mail_submission(root).unwrap().2,
+        None
+    );
+    acp_mail_event(&rig, root, mail_receipt(echo, true)).await;
+    acp_mail_event(&rig, root, mail_receipt(echo, false)).await;
+    assert_eq!(mail_queue(&rig, root), ["head"]);
+    enqueue_acp_worker(&rig, root, attempt).await;
+    acp_mail_event(&rig, root, mail_receipt(echo, false)).await;
+    assert_eq!(mail_queue(&rig, root), Vec::<String>::new());
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+fn assert_acp_mail(attempt: &DispatchAttempt, expected: &str) {
+    assert!(
+        matches!(attempt.input.content.as_slice(), [ContentBlock::Text { text }] if text.ends_with(expected))
+    );
+}
+
+#[tokio::test]
+async fn acp_mail_exit_reopens_with_only_the_unsent_tail() {
+    for transport_loss in [false, true] {
+        Box::pin(acp_mail_worker_exit(transport_loss)).await;
+    }
+}
+
+async fn acp_mail_worker_exit(transport_loss: bool) {
+    let (rig, root, mut attempts) = Box::pin(acp_mail_fixture(false)).await;
+    queue_peer_mail(&rig, root, "head");
+    rig.inner().after_idle(root);
+    let attempt = retry_dispatch(&mut attempts).await;
+    let echo = attempt.input.echo_id();
+    queue_peer_mail(&rig, root, "tail");
+    enqueue_acp_worker(&rig, root, attempt).await;
+    Box::pin(reopen_after_acp_mail_exit(
+        &rig,
+        root,
+        &mut attempts,
+        transport_loss.then_some(echo),
+    ))
+    .await;
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+async fn reopen_after_acp_mail_exit(
+    rig: &Rig,
+    root: SessionId,
+    attempts: &mut tokio::sync::mpsc::UnboundedReceiver<DispatchAttempt>,
+    transport_loss: Option<fleet_core::ItemId>,
+) {
+    use fleet_core::EventKind;
+    use fleet_protocol::event::{EventBody, SubscriptionFilter};
+
+    let sessions = &rig.kernel.sessions;
+    let life = sessions.mail_actor(root).unwrap();
+    let mut events = rig
+        .kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .unwrap();
+    let sink = rig.probe.sink(root);
+    if let Some(echo) = transport_loss {
+        sink.send(HarnessEvent::InputDeliveryUnknown {
+            echo,
+            cancelled: false,
+        })
+        .await
+        .unwrap();
+    }
+    sink.send(HarnessEvent::Exited {
+        error: Some("transport lost".into()),
+    })
+    .await
+    .unwrap();
+    let warnings = std::cell::Cell::new(0);
+    restart_event(&mut events, |body| {
+        if let EventBody::Session { event, .. } = body && event.session == root {
+            if matches!(&event.kind, EventKind::Notice { notice } if notice.code == "delivery_unknown") {
+                warnings.set(warnings.get() + 1);
+            }
+            return matches!(event.kind, EventKind::State { state: SessionState::Parked });
+        }
+        false
+    }).await;
+    assert_eq!(warnings.get(), 1);
+    mail_step(
+        "the old actor exits",
+        sessions.mail_actor_ended(root, &life),
+    )
+    .await;
+    assert_eq!(rig.state(root).await, SessionState::Parked);
+    assert_eq!(mail_queue(rig, root), ["tail"]);
+    assert!(rig.inner().state.lock().mail_submission(root).is_none());
+
+    Box::pin(rig.resume(root)).await;
+    rig.inner().after_idle(root);
+    let attempt = retry_dispatch(attempts).await;
+    assert_acp_mail(&attempt, "tail");
+    let echo = attempt.input.echo_id();
+    enqueue_acp_worker(rig, root, attempt).await;
+    acp_mail_event(rig, root, mail_receipt(echo, true)).await;
+    assert_eq!(mail_queue(rig, root), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn acp_report_carrier_settles_mail_independently_of_the_report() {
+    for receipt in [Some(true), Some(false), None] {
+        Box::pin(acp_report_carrier_receipt(receipt)).await;
+    }
+}
+
+async fn acp_report_carrier_receipt(receipt: Option<bool>) {
+    use fleet_core::event::{EventKind, Provenance};
+    use fleet_store::broker_delivery::generation;
+
+    let (rig, parent, mut attempts) = Box::pin(acp_mail_fixture(true)).await;
+    let child = rig.root().await;
+    let report = commit_test_report(rig.inner(), parent, child).await;
+    rig.report(parent, child);
+    queue_peer_mail(&rig, parent, "rider");
+    let (turn, echo) = tokio::join!(Box::pin(rig.send(parent, "read the report")), async {
+        let attempt = retry_dispatch(&mut attempts).await;
+        assert!(attempt.input.content.iter().any(|block| {
+            matches!(block, ContentBlock::Text { text } if text.contains("rider"))
+        }));
+        queue_peer_mail(&rig, parent, "tail");
+        attempt.reply.send(Ok(())).unwrap();
+        attempt.input.echo_id()
+    });
+
+    let store = &rig.kernel.deps.store;
+    let accepted_by =
+        move |conn: &rusqlite::Connection| Ok(generation(conn, report)?.unwrap().accepted_by);
+    let operation = store.read(accepted_by).await.unwrap().unwrap();
+    let accepted = accepted_test_report(store, report).await.unwrap();
+    assert_eq!(accepted.reports, [report]);
+    assert_eq!(accepted.target.turn, turn);
+    assert_eq!(mail_queue(&rig, parent), ["rider", "tail"]);
+    assert_eq!(
+        rig.inner().state.lock().mail_submission(parent).unwrap().2,
+        None
+    );
+    acp_mail_event(
+        &rig,
+        parent,
+        HarnessEvent::Event(EventKind::TurnStarted {
+            turn,
+            provenance: Provenance::Human,
+        }),
+    )
+    .await;
+
+    if let Some(accepted) = receipt {
+        assert_eq!(
+            acp_mail_event(&rig, parent, mail_receipt(echo, accepted)).await,
+            0
+        );
+        assert_eq!(
+            mail_queue(&rig, parent),
+            &["rider", "tail"][usize::from(accepted)..]
+        );
+        assert!(rig.inner().state.lock().mail_submission(parent).is_none());
+    } else {
+        Box::pin(reopen_after_acp_mail_exit(
+            &rig,
+            parent,
+            &mut attempts,
+            None,
+        ))
+        .await;
+    }
+    assert_eq!(store.read(accepted_by).await.unwrap(), Some(operation));
+    assert!(!rig.queued(parent).contains(&child));
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
 async fn a_carrier_with_an_ambiguous_dispatch_keeps_the_head_unsent_wake() {
     let (rig, root, mut attempts) = gated_mail_rig().await;
     let inner = rig.inner();
@@ -3084,6 +3870,17 @@ impl HarnessDriver for ControlledFake {
             .and_then(|agent| agent.strip_prefix("fake:"))
             .filter(|options| options.split(',').any(|option| option == "dispatch_gate=1"))
             .and_then(|_| self.dispatch.lock().clone());
+        let local_ack = spec
+            .harness
+            .agent
+            .as_deref()
+            .is_some_and(|agent| agent.contains("local_ack=1"));
+        let preflight_exit = spec
+            .harness
+            .agent
+            .as_deref()
+            .filter(|agent| spec.resume.is_none() && agent.contains("close_at_preflight=1"))
+            .map(|_| sink.clone());
         let report_steer = spec
             .harness
             .agent
@@ -3138,6 +3935,8 @@ impl HarnessDriver for ControlledFake {
                 handle,
                 stage_timeout: Arc::clone(&self.stage_timeout),
                 dispatch,
+                local_ack,
+                preflight_exit,
                 report_steer,
                 interrupt: Arc::clone(&self.interrupt),
                 retry_failures: AtomicUsize::new(retry_failures),
@@ -3180,6 +3979,8 @@ struct GatedHarness {
     handle: Arc<dyn HarnessSession>,
     stage_timeout: Arc<Mutex<Option<SessionId>>>,
     dispatch: Option<tokio::sync::mpsc::UnboundedSender<DispatchAttempt>>,
+    local_ack: bool,
+    preflight_exit: Option<EventSink>,
     report_steer: Option<tokio::sync::mpsc::UnboundedSender<ReportSteerAttempt>>,
     interrupt: InterruptProbe,
     retry_failures: AtomicUsize,
@@ -3220,6 +4021,10 @@ impl HarnessSession for GatedHarness {
     }
 
     fn preflight_turn(&self, input: &TurnInput) -> Result<(), HarnessError> {
+        if let Some(sink) = &self.preflight_exit {
+            assert!(sink.try_send(HarnessEvent::Exited { error: None }));
+            return Err(HarnessError::Closed.not_dispatched());
+        }
         self.handle.preflight_turn(input)
     }
 
@@ -3239,6 +4044,9 @@ impl HarnessSession for GatedHarness {
                 })
                 .map_err(|_| HarnessError::Closed)?;
             verdict.await.map_err(|_| HarnessError::Closed)??;
+            if self.local_ack {
+                return Ok(());
+            }
         }
         if self.capacity {
             input.content = TurnInput::text(format!("!wait\n!fail-retry {CAPACITY}")).content;

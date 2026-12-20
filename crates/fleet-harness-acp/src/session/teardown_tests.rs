@@ -647,6 +647,117 @@ async fn prompt_fixture() -> (Arc<AcpSession>, EventStream, PromptPeer) {
     (session, events, peer)
 }
 
+#[tokio::test(start_paused = true)]
+async fn close_after_prompt_permit_before_registration_is_not_dispatched() {
+    let (conn, _peer) = connect_prompt_peer(Connection::in_memory(STALL)).await;
+    let up = conn.wait_ready().await.unwrap();
+    let (mut launch, _events) = launch_in_mode(up.cx.clone(), conn, false, PermissionMode::Ask);
+    let handle = Arc::new(Mutex::new(std::sync::Weak::<AcpSession>::new()));
+    launch.build_check = Some(Arc::new({
+        let handle = Arc::clone(&handle);
+        move || {
+            let session = handle.lock().upgrade().unwrap();
+            assert_eq!(session.tx.capacity(), SESSION_INBOX - 1);
+            session.shared.accept_close(CloseMode::Park, &session.tx);
+            Ok(())
+        }
+    }));
+    let session = try_attach(&launch).unwrap();
+    session.shared.ready.store(true, Ordering::Release);
+    *handle.lock() = Arc::downgrade(&session);
+    let sequence = session.shared.turns.lock().next_sequence;
+    let input = TurnInput::text("mail");
+    let closed_unsent = |result: Result<(), HarnessError>| {
+        assert!(
+            matches!(result, Err(HarnessError::NotDispatched(cause)) if matches!(*cause, HarnessError::Closed))
+        );
+    };
+    closed_unsent(session.start_turn(TurnId::new(), input.clone()).await);
+    closed_unsent(session.preflight_turn(&input));
+    assert_eq!(session.shared.turns.lock().next_sequence, sequence);
+    assert!(
+        !session
+            .shared
+            .conn
+            .prompts
+            .pending(&session.shared.acp_id.0)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_prompt_error_is_uncertain_before_and_after_the_local_end() {
+    for late in [false, true] {
+        let (session, mut events, mut peer) = prompt_fixture().await;
+        let echo = ItemId::new();
+        let mut input = TurnInput::text("mail");
+        input.meta.set_echo(echo);
+        let turn = TurnId::new();
+        session.start_turn(turn, input).await.unwrap();
+        let prompt = peer.recv().await;
+        assert_eq!(prompt["method"], "session/prompt");
+        session.interrupt().await.unwrap();
+        assert_eq!(peer.recv().await["method"], "session/cancel");
+        let next = if late {
+            loop {
+                let event = tokio::time::timeout(STALL * 2, events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if matches!(event, HarnessEvent::LocalTurnEnd { turn: ended, outcome: TurnOutcome::Interrupted, .. } if ended == turn)
+                {
+                    break;
+                }
+            }
+            let next_echo = ItemId::new();
+            let mut next = TurnInput::text("next prompt");
+            next.meta.set_echo(next_echo);
+            session.start_turn(TurnId::new(), next).await.unwrap();
+            Some((peer.recv().await, next_echo))
+        } else {
+            None
+        };
+        peer.send(json!({"jsonrpc":"2.0","id":prompt["id"],"error":{"code":-32603,"message":"cancelled"}})).await;
+        loop {
+            let event = tokio::time::timeout(STALL, events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match event {
+                HarnessEvent::InputDeliveryUnknown {
+                    echo: settled,
+                    cancelled: true,
+                } => {
+                    assert_eq!(settled, echo);
+                    break;
+                }
+                HarnessEvent::InputSettled { .. } => panic!("cancellation does not prove refusal"),
+                _ => {}
+            }
+        }
+        if let Some((next, next_echo)) = next {
+            peer.send(json!({"jsonrpc":"2.0","id":next["id"],"error":{"code":-32603,"message":"refused"}})).await;
+            loop {
+                let event = tokio::time::timeout(STALL, events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                match event {
+                    HarnessEvent::InputSettled { echo, item: None } if echo == next_echo => break,
+                    HarnessEvent::InputDeliveryUnknown { .. } => {
+                        panic!("the next prompt was not cancelled")
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            assert!(matches!(
+                tokio::time::timeout(STALL, events.recv()).await.unwrap(),
+                Some(HarnessEvent::Event(EventKind::TurnEnded { turn: ended, outcome: TurnOutcome::Interrupted, .. })) if ended == turn
+            ));
+        }
+    }
+}
+
 fn hold_prompt(
     session: &AcpSession,
     admission: bool,
