@@ -1417,9 +1417,7 @@ impl Kernel {
                             .await
                             .ok()
                             .flatten();
-                        if !driver.confirms_settings(Some(&agent.id)) {
-                            driver.warm_select_catalog(&agent.id);
-                        }
+                        driver.warm_select_catalog(&agent.id);
                         let selects = |endpoint| {
                             self.deps.endpoints.select_options(
                                 driver.as_ref(),

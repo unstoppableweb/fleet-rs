@@ -1457,13 +1457,14 @@ async fn cold_proxy_catalog_names_the_endpoint_used_by_create() {
 }
 
 #[tokio::test]
-async fn guarded_agent_omits_native_and_routed_select_choices() {
+async fn guarded_agent_lists_native_and_routed_select_choices() {
     let rig = required_proxy_rig().await;
     let list = rig.kernel.harnesses().await;
     rig.kernel.shutdown().await;
     let agent = &list[0].agents[1];
     let routes = &agent.routed_catalogs.as_ref().unwrap().routes;
-    assert!(agent.select_options.is_empty() && routes[0].select_options.is_empty());
+    assert_eq!(agent.select_options[0].id, "review");
+    assert_eq!(routes[0].select_options, agent.select_options);
 }
 
 async fn required_proxy_rig() -> Rig {
@@ -1632,8 +1633,13 @@ async fn required_proxy_activation_during_health_probe() {
             result = &mut probe => panic!("probe finished during activation: {result:?}"),
             result = create => result,
         };
+        stub.reply_body(200, r#"{"data":[{"id":"newer"}]}"#, false);
+        let newer = tokio::time::timeout(Duration::from_secs(5), endpoints.test_account_proxy());
+        assert!(newer.await.unwrap().unwrap().check.ok);
         release.notify_one();
-        assert!(probe.await.unwrap().check.ok);
+        assert_eq!(probe.await.unwrap_err().code, ErrorCode::Conflict);
+        let check = endpoints.account_proxy().unwrap().check.unwrap();
+        assert_eq!(check.models[0].id, "newer");
         result
             .expect("activation waited for the health probe")
             .unwrap();
@@ -1940,19 +1946,21 @@ async fn cold_catalog_for_explicit_proxy_without_default() {
 async fn check_cold_catalog(default: Option<&str>) {
     use fleet_core::capabilities::SelectChoice;
     use fleet_harness_acp::{AcpDriver, AcpDriverConfig, EndpointEnvMapping};
+    use rustix::fs::{Mode, OFlags, open};
 
     let home = TempDir::new().unwrap();
     let cwd = TempDir::new().unwrap();
     let directory = cwd.path().to_str().unwrap();
     let probe = r#"
         echo probe >> "$1/probes"
-        while [ ! -f "$1/release" ]; do /bin/sleep 0.02; done
+        read -r release < "$1/release"
         printf '%s\n' '{"version":1,"configOptions":[
           {"id":"review","name":"Review model","category":"model","type":"select","optionsSource":"route_models","currentValue":"quick"},
           {"id":"backup","name":"Backup","category":"model","type":"select","options":[{"value":"safe","name":"Safe"}]}]}'
     "#;
     let script = r#"
         : > "$1/opened"
+        primary='{"id":"model","name":"Model","category":"model","type":"select","currentValue":"main","options":[{"value":"main","name":"Main"}]}'
         review() { printf '{"id":"review","name":"Review model","category":"model","type":"select","currentValue":"%s","options":[{"value":"deep","name":"Thorough"},{"value":"live","name":"Live"}]}' "$1"; }
         respond() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
         while IFS= read -r line; do
@@ -1963,29 +1971,32 @@ async fn check_cold_catalog(default: Option<&str>) {
                     if [ -f "$1/selected" ]; then
                         respond "$id" '{"sessionId":"second","configOptions":[]}'
                     else
-                        respond "$id" '{"sessionId":"first","configOptions":['"$(review live)"']}'
+                        respond "$id" '{"sessionId":"first","configOptions":['"$(review live),$primary"']}'
                     fi ;;
                 *'"session/set_config_option"'*)
                     printf '%s\n' "$line" > "$1/selected"
-                    respond "$id" '{"configOptions":['"$(review deep)"']}' ;;
+                    respond "$id" '{"configOptions":['"$(review deep),$primary"']}' ;;
             esac
         done
     "#;
+    let release = cwd.path().join("release");
+    let status = std::process::Command::new("mkfifo").arg(&release).status();
+    assert!(status.unwrap().success());
+    let gate = open(&release, OFlags::RDWR | OFlags::NONBLOCK, Mode::empty()).unwrap();
     let mut agent = AcpAgentConfig::new("custom", "/bin/sh")
         .args(["-c", script, "fixture", directory])
         .endpoint_mapping(EndpointEnvMapping::Claude);
     agent.required_account_proxy = Some((EndpointApi::Anthropic, default.map(Into::into)));
+    agent.require_model = default.is_some();
     agent.catalog_command = Some("/bin/sh".into());
     agent.catalog_args = ["-c", probe, "fixture", directory].map(String::from).into();
     agent.catalog_home = Some(home.path().into());
     let stub = Stub::start().await;
     let other = Stub::start().await;
-    let mut proxies = vec![proxy(&stub, false)];
-    if default.is_some() {
-        let mut summary = proxy(&other, false);
-        summary.name = "summary".into();
-        proxies.insert(0, summary);
-    }
+    let mut summary = proxy(&other, false);
+    summary.name = "summary".into();
+    summary.claude = false;
+    let proxies = vec![summary, proxy(&stub, false)];
     let supervisor = Supervisor::new();
     let config = AcpDriverConfig::new()
         .agent(agent)
@@ -2049,7 +2060,7 @@ async fn check_cold_catalog(default: Option<&str>) {
             []
         );
     }
-    std::fs::write(cwd.path().join("release"), "").unwrap();
+    assert_eq!(rustix::io::write(&gate, b"go\n").unwrap(), 3);
     tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(Delivery::Event(entry)) = events.next().await {
             if matches!(*entry.body, EventBody::CatalogChanged(Catalog::Harnesses)) {
@@ -2066,7 +2077,7 @@ async fn check_cold_catalog(default: Option<&str>) {
     assert_eq!(stub.seen().len(), 0, "discovery contacted the proxy");
     other.reply_body(200, r#"{"data":[{"id":"unrelated"}]}"#, false);
     stub.reply_body(200, r#"{"data":[{"id":"quick"},{"id":"deep"}]}"#, false);
-    assert!(
+    assert_eq!(
         kernel
             .deps
             .endpoints
@@ -2074,10 +2085,13 @@ async fn check_cold_catalog(default: Option<&str>) {
             .await
             .unwrap()
             .check
-            .ok
+            .models[0]
+            .id,
+        "unrelated"
     );
     let options = list().await;
-    assert_eq!(other.seen().len(), usize::from(default.is_some()));
+    assert_eq!(other.seen().len(), 1);
+    assert_eq!(stub.seen().len(), 1);
     assert_eq!(options.len(), 2, "missing cold route models");
     assert_eq!(options[0].default_value.as_deref(), Some("quick"));
     assert_eq!(options[0].values[1].id, "deep");
@@ -2086,13 +2100,11 @@ async fn check_cold_catalog(default: Option<&str>) {
         "probe\n"
     );
     assert!(!cwd.path().join("opened").exists());
-    if default.is_none() {
-        kernel.shutdown().await;
-        return;
-    }
+    let explicit = default.is_none().then_some(endpoint);
     let create = async |value: &str| {
         let mut request = create_req(cwd.path());
         request.harness = proxy_test_agent("custom");
+        request.endpoint = explicit;
         request.select = Some(Box::new(SelectChoice {
             id: "review".into(),
             value: value.into(),
@@ -2124,6 +2136,7 @@ async fn check_cold_catalog(default: Option<&str>) {
     assert!(create("quick").await.is_err(), "accepted stale cold choice");
     let mut request = create_req(cwd.path());
     request.harness = proxy_test_agent("custom");
+    request.endpoint = explicit;
     kernel.sessions.create(&ctx, request).await.unwrap();
     eventually("empty observation suppresses templates", async || {
         list().await.is_empty()
