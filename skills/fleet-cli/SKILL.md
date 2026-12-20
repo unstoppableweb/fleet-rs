@@ -1181,6 +1181,12 @@ fleet session approve <ses> <req> <option> --effect allow-once   # journal no lo
   MCP server, or arguments for automatic approval. Fleet selects `allow_once` for the
   first request of a live tool with unambiguous turn ownership. It cancels other
   permission requests without a card. This includes requests with no `allow_once` option.
+  Fleet tracks up to 8,192 distinct tool IDs per open session. Fleet counts every
+  tool call the agent starts, even if the agent never asks for permission. The count
+  resets when you park and reopen the session. When the history is full, Fleet
+  cancels permission requests for untracked IDs. Fleet reports the error
+  `permission_history_full` only if such a request reaches the automatic approval check.
+  When the session is idle, run `fleet session park <ses>`. Send a new message to retry.
   Actual question forms still need the person. Other modes keep their approval behavior.
   A running delegate keeps its mode after its parent is downgraded.
 

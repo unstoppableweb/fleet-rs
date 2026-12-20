@@ -1867,6 +1867,76 @@ async fn agy_full_access_does_not_ask_at_the_turn_permission_cap() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn agy_full_access_crosses_the_old_history_limit() {
+    run_agy_full_access(async |peer| {
+        let allow = || json!({"outcome":"selected","optionId":"allow"});
+        peer.announce("earlier", "run_command").await;
+        peer.finish().await;
+        peer.start().await;
+        peer.announce(TOOL, "run_command").await;
+        peer.ask(1, TOOL, target(), false);
+        peer.reply_without_card(1, allow()).await;
+        peer.session.refused.seed_permission_history(4094);
+        peer.announce("fresh", "run_command").await;
+        peer.ask(2, "fresh", target(), false);
+        peer.reply_without_card(2, allow()).await;
+        peer.ask(3, TOOL, target(), false);
+        peer.reply_without_card(3, json!({"outcome":"cancelled"}))
+            .await;
+        peer.finish().await;
+        peer.start().await;
+        peer.announce("next", "run_command").await;
+        peer.ask(4, "next", target(), false);
+        peer.reply_without_card(4, allow()).await;
+        assert_eq!(peer.session.automatic_withdrawal(), None);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn agy_full_access_reports_full_history_only_for_untracked_ids() {
+    run_agy_full_access(async |peer| {
+        peer.announce("tracked", "write_file").await;
+        peer.session.refused.seed_permission_history(8190);
+        peer.announce("last-slot", "write_file").await;
+        peer.ask(1, "last-slot", target(), false);
+        peer.approved(1).await;
+        peer.ask(2, "tracked", target(), false);
+        peer.approved(2).await;
+        for (id, tool) in [(3, "tracked"), (4, TOOL), (5, "another")] {
+            if tool != "tracked" {
+                peer.start().await;
+                peer.announce(tool, "run_command").await;
+            }
+            peer.ask(id, tool, target(), false);
+            let reply = peer.reply(id).await;
+            assert_eq!(reply["result"]["outcome"], json!({"outcome":"cancelled"}));
+            assert!(peer.session.shared.pending.lock().requests.is_empty());
+            if tool != "tracked" {
+                let HarnessEvent::Event(EventKind::Notice { notice }) = peer.event().await else {
+                    panic!("expected a history error");
+                };
+                assert_eq!(notice.code, "permission_history_full");
+                assert_eq!(notice.severity, Severity::Error);
+                assert_eq!(notice.message, "The Antigravity tool ID history is full. When the session is idle, park it. Send a new message to retry.");
+            }
+            peer.queue_finish().await;
+            loop {
+                match peer.event().await {
+                    HarnessEvent::Event(EventKind::TurnEnded { .. }) => break,
+                    HarnessEvent::Event(EventKind::ApprovalRequested { .. }) => panic!("unexpected card"),
+                    HarnessEvent::Event(EventKind::Notice { notice }) => {
+                        assert_ne!(notice.code, "permission_history_full");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn agy_full_access_cancels_a_late_request_for_a_recurring_tool_id() {
     run_agy_full_access(async |peer| {
         peer.announce(TOOL, "write_file").await;

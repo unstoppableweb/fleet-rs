@@ -7077,10 +7077,17 @@ title, command, MCP server, or arguments for automatic approval. Fleet selects
 `allow_once` only for the first permission request of a live, announced tool
 with unambiguous turn ownership. It cancels other permission requests without
 a card, including when `allow_once` is missing or the tool ID recurs in a later
-turn. A later refusal cannot block an otherwise eligible first request. Fleet
-keeps a bounded history of tool IDs for the session. If it cannot track a new
-ID, it cancels the request. The 32-request turn limit does not apply to
-Antigravity. This policy also covers permission requests for `AskUserQuestion`
+turn. A later refusal cannot block an otherwise eligible first request.
+Fleet tracks up to 8,192 distinct tool IDs per open session. It keeps the
+first owner of each ID and never evicts IDs. Fleet counts every tool call
+the agent starts, even if the agent never asks for permission. The count
+resets when you park and reopen the session. When the history is full,
+Fleet cancels permission requests for untracked IDs. Fleet reports the
+error `permission_history_full` only if such a request reaches the
+automatic approval check. Park the session when it is idle. Send a new
+message to retry.
+The 32-request turn limit does not apply to Antigravity.
+This policy also covers permission requests for `AskUserQuestion`
 and `ExitPlanMode`; actual question forms still require a person. The adapter's
 `permission_auto_approved` notice stays internal.
 A running delegate keeps its mode after its parent is downgraded.

@@ -48,7 +48,7 @@ use crate::guard::PromptSettlement;
 use crate::pool::NativeClaim;
 use crate::question_form::{FormError, incoming_validator_bytes};
 use crate::session::{Cmd, MAX_OPEN_FORMS, PromptResult};
-use crate::translate::{MAX_LABEL_BYTES, MAX_TOOLS};
+use crate::translate::MAX_LABEL_BYTES;
 
 /// Most staged updates across the connection.
 pub(crate) const STAGE_MAX_UPDATES: usize = 1024;
@@ -63,6 +63,7 @@ pub(crate) const MAX_BOUND_ID_BYTES: usize = 1024 * 1024;
 /// Most options one permission request may offer; ACP agents offer two to
 /// four. More is refused as `cancelled`, so an approval always fits a frame.
 const MAX_PERMISSION_OPTIONS: usize = 16;
+const MAX_PERMISSION_OWNERS: usize = 8192;
 const MAX_WAITING_REFUSAL_REPLIES: usize = 16;
 
 /// Runs when a route is dropped because its inbox stayed full past the stall
@@ -204,7 +205,7 @@ impl Refusals {
             {
                 return generation;
             }
-        } else if self.permission_owners.len() < MAX_TOOLS {
+        } else if self.permission_owners.len() < MAX_PERMISSION_OWNERS {
             self.permission_owners.insert(
                 CompactString::from(tool),
                 PermissionOwner {
@@ -363,6 +364,20 @@ impl RefusalBatch {
 }
 
 impl Refused {
+    pub(crate) fn permission_history_overflowed_for(&self, tool: &str) -> bool {
+        let state = self.state.lock();
+        state.permission_owners.len() == MAX_PERMISSION_OWNERS
+            && !state.permission_owners.contains_key(tool)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_permission_history(&self, count: usize) {
+        let mut state = self.state.lock();
+        for index in 0..count {
+            state.note_tool(&format!("prior-{index}"), false);
+        }
+    }
+
     pub(crate) fn with_generation<T>(&self, run: impl FnOnce(&mut Option<u64>) -> T) -> T {
         run(&mut self.state.lock().prompt_generation)
     }

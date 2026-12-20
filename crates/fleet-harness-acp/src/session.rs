@@ -8126,6 +8126,17 @@ impl Actor {
             };
             if agy_full_access && automatic.as_ref().is_some_and(Result::is_err) {
                 cancel_permission(responder);
+                if !first
+                    && self
+                        .refused
+                        .permission_history_overflowed_for(tool_call.tool_call_id.0.as_ref())
+                {
+                    self.out.push(notice_event(
+                        Severity::Error,
+                        "permission_history_full",
+                        "The Antigravity tool ID history is full. When the session is idle, park it. Send a new message to retry.",
+                    ));
+                }
                 break 'prepare None;
             }
             let tool = self
