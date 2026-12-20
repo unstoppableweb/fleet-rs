@@ -305,9 +305,13 @@ impl Connector {
             ));
         }
         let Some(pipe_name) = paths.read_pipe_name_until(deadline).await? else {
-            return Err(ClientError::ServerIdentity(
-                "missing persisted named pipe path in run/pipe-name".into(),
-            ));
+            return Err(pipe_mismatch_error(
+                paths,
+                deadline,
+                &holder,
+                "missing persisted named pipe path in run/pipe-name",
+            )
+            .await);
         };
         if pipe_name != std::path::Path::new(&holder.pipe) {
             return Err(pipe_mismatch_error(

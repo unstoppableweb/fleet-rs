@@ -1007,6 +1007,10 @@ pub(crate) async fn wait_for_daemon(
                     *child = Some(launch(&bin, connector.paths(), &spawn.args, detach)?);
                 }
             }
+            #[cfg(all(test, windows))]
+            if locked {
+                let _ = WAIT_HOOK.try_with(|h| h.n[2].notify_one());
+            }
         }
         if let Some(spawned) = child.as_mut() {
             #[cfg(windows)]

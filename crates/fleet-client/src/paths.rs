@@ -120,7 +120,8 @@ impl Paths {
     pub(crate) fn daemon_is_locked_until(&self, deadline: std::time::Instant) -> Result<bool> {
         use fleet_core::win_ipc_acl::{
             INSTANCE_MARKER_LEN, INSTANCE_MARKER_OFFSET, LOCK_HOLDER_OFFSET, LOCK_MARKER_LEN,
-            LOCK_MARKER_OFFSET, open_private_read_until, try_lock_range, unlock_range,
+            LOCK_MARKER_OFFSET, is_private_file_write_exclusive_checked, open_private_read_until,
+            try_lock_range, unlock_range,
         };
         let path = self.run_dir.join("fleetd.lock");
         let file = match open_private_read_until(&path, deadline) {
@@ -141,7 +142,9 @@ impl Paths {
                 Err(error) => return Err(ClientError::io("probe daemon lock", error)),
             }
         }
-        Ok(false)
+        drop(file);
+        is_private_file_write_exclusive_checked(&path, None)
+            .map_err(|error| ClientError::io("probe daemon lock", error))
     }
 
     /// Best-effort PID of a daemon in startup, including backup/migration.
@@ -403,8 +406,8 @@ pub(crate) fn read_live_lock_holder_with_hook(
     use fleet_core::win_ipc_acl::{
         FULL_LOCK_PROBE_LEN, FULL_LOCK_PROBE_OFFSET, INSTANCE_MARKER_LEN, INSTANCE_MARKER_OFFSET,
         LOCK_HOLDER_LEN, LOCK_HOLDER_OFFSET, LOCK_MARKER_LEN, LOCK_MARKER_OFFSET, LockHolder,
-        open_private_read_no_retry_checked, read_lock_holder_bytes_checked, try_lock_range,
-        unlock_range,
+        is_private_file_write_exclusive_checked, open_private_read_no_retry_checked,
+        read_lock_holder_bytes_checked, try_lock_range, unlock_range,
     };
     struct SharedLockGuard<'a>(&'a std::fs::File, u64, u64);
     impl Drop for SharedLockGuard<'_> {
@@ -412,6 +415,15 @@ pub(crate) fn read_live_lock_holder_with_hook(
             let _ = unlock_range(self.0, self.1, self.2);
         }
     }
+    let unready_state = |file: &std::fs::File| -> io::Result<LiveLockHolder> {
+        if probe_range_locked(file, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, active)?
+            || is_private_file_write_exclusive_checked(p, Some(active))?
+        {
+            Ok(LiveLockHolder::Starting)
+        } else {
+            Ok(LiveLockHolder::Unlocked)
+        }
+    };
 
     let file = match open_private_read_no_retry_checked(p, active) {
         Ok(f) => f,
@@ -438,13 +450,7 @@ pub(crate) fn read_live_lock_holder_with_hook(
         }
     };
     if !probe_range_locked(&file, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, active)? {
-        return Ok(
-            if probe_range_locked(&file, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, active)? {
-                LiveLockHolder::Starting
-            } else {
-                LiveLockHolder::Unlocked
-            },
-        );
+        return unready_state(&file);
     }
     let parsed = match read_lock_holder_bytes_checked(&file, active) {
         Ok(bytes) => bytes.as_deref().and_then(LockHolder::parse),
@@ -453,13 +459,7 @@ pub(crate) fn read_live_lock_holder_with_hook(
     };
     after_read();
     if !probe_range_locked(&file, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, active)? {
-        return Ok(
-            if probe_range_locked(&file, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, active)? {
-                LiveLockHolder::Starting
-            } else {
-                LiveLockHolder::Unlocked
-            },
-        );
+        return unready_state(&file);
     }
     Ok(parsed.map_or(LiveLockHolder::Unbound, LiveLockHolder::Bound))
 }

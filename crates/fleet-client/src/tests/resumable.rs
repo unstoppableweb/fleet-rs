@@ -1743,6 +1743,12 @@ fn windows_lock_holder_read_protocol_rejects_cross_owner_pairing_and_classifies_
     let (holder_a, holder_b) = (mk('a'), mk('b'));
     let state = || read_h(&lp, &|| true, || {}).unwrap();
 
+    // Holding write-exclusive fleetd.lock before byte 4097 is locked reports locked/Starting.
+    let pre_marker = open_excl();
+    assert!(paths.daemon_is_locked().unwrap() && state() == H::Starting);
+    drop(pre_marker);
+    assert!(!paths.daemon_is_locked().unwrap() && state() == H::Unlocked);
+
     // Owner A drops mid-read while shared [0, 4096) is held; successor B takes 4097
     // but cannot lock [0, 4096) or publish 4096 until the reader releases [0, 4096).
     let mut owner_a = Some(open_excl());
@@ -1830,7 +1836,8 @@ async fn windows_startup_lock_waiting_unsupported_format_diagnostic_and_pipe_rot
     let hk = Arc::new(crate::spawn::WaitHook::default());
     let (hk_srv, sd1) = (Arc::clone(&hk), Arc::clone(&dm1));
     let srv1 = tokio::spawn(async move {
-        hk_srv.n[1].notified().await;
+        // Wait until the no-child branch observes Starting and skips launch before publishing.
+        hk_srv.n[2].notified().await;
         assert!(hk_srv.outdated_seen.load(Ordering::Acquire) >= 1);
         assert_eq!(
             hk_srv.budget_retries_after_outdated.load(Ordering::Acquire),
@@ -1884,6 +1891,13 @@ async fn windows_startup_lock_waiting_unsupported_format_diagnostic_and_pipe_rot
         ClientError::ServerIdentity(_)
     ));
 
+    // Missing run/pipe-name with unchanged holder returns ServerIdentity; while rotating it retries.
+    let pipe_name_path = dm2.paths.run_dir.join("pipe-name");
+    std::fs::remove_file(&pipe_name_path).unwrap();
+    let is_id = |e: ClientError| matches!(e, ClientError::ServerIdentity(_));
+    let is_rot = |e: ClientError| e.is_outdated_discovery() && e.is_retryable_connect();
+    assert!(is_id(dial_old(&cn2, &old_holder, t3).await));
+
     // Mid-rotation (4097 + [0, 4096) held, 4096 unlocked) returns retryable outdated error.
     {
         let g = dm2.lock.lock().unwrap();
@@ -1891,12 +1905,9 @@ async fn windows_startup_lock_waiting_unsupported_format_diagnostic_and_pipe_rot
         assert!(lock_r(f, HO, HL, true).unwrap());
         unlock_r(f, MO, ML).unwrap();
     }
-    write_test_file(
-        &dm2.paths.run_dir.join("pipe-name"),
-        rotated_pipe.to_string_lossy().as_bytes(),
-    );
-    let mid_err = dial_old(&cn2, &old_holder, t3).await;
-    assert!(mid_err.is_outdated_discovery() && mid_err.is_retryable_connect());
+    assert!(is_rot(dial_old(&cn2, &old_holder, t3).await));
+    write_test_file(&pipe_name_path, rotated_pipe.to_string_lossy().as_bytes());
+    assert!(is_rot(dial_old(&cn2, &old_holder, t3).await));
 
     // Complete rotation: same pid/creation_time/instance_id with new pipe path.
     let new_holder = LockHolder::new(

@@ -1241,6 +1241,26 @@ pub fn open_private_read_no_retry_checked(
     open_private_existing_checked(path, acc, win_fs::SHARE_ALL, Instant::now(), Some(active))
 }
 
+/// Reports whether `path` is currently held by a writer that denies `FILE_SHARE_WRITE`.
+/// Uses a non-truncating existing-file write-access probe with zero sharing retries.
+pub fn is_private_file_write_exclusive_checked(
+    path: &Path,
+    active: Option<&dyn Fn() -> bool>,
+) -> io::Result<bool> {
+    match open_private_existing_checked(
+        path,
+        PRIVATE_RW_ACCESS,
+        win_fs::SHARE_ALL,
+        Instant::now(),
+        active,
+    ) {
+        Ok(_file) => Ok(false),
+        Err(e) if e.raw_os_error() == Some(32) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Opens an existing non-reparse owner-only file for append-only writes without following
 /// ancestor reparse points or allowing delete sharing.
 pub fn open_private_append(path: &Path) -> io::Result<File> {
