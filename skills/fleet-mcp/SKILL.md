@@ -757,6 +757,9 @@ after upgrading"), since an older daemon could stop work nobody was shown.
 stored at once and takes effect **before the next turn**; a running turn is never touched.
 A harness that cannot switch in place restarts its agent process (still resumable). Pick
 values from `fleet_harnesses`: an unknown value may be accepted now and only fail later.
+For a custom ACP agent, an update that names a model requires `model_select = true`
+in its `[[acp.custom]]` entry. The setting defaults to false. `require_model`
+still controls confirmation before each prompt.
 `fleet_session_create` takes `model` and `effort` too. The delegation tools take them as
 well: `fleet_delegate {model?, reasoning_effort?}` (alias `effort`) and
 `fleet_delegate_message {model?, reasoning_effort?}` to change a delegate for its next run

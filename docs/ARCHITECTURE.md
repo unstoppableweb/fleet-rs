@@ -7682,6 +7682,13 @@ If an ACP agent lists exactly one mode, create refuses an explicit request for a
 Set `require_model = true` in `[[acp.custom]]` to check the model for each
 prompt. The key defaults to false. Fleet refuses the prompt if the setter
 fails or the agent reports a different model.
+Set `model_select = true` in the same entry if the agent supports changing
+its model after creation. Fleet advertises model selection for the agent
+and accepts explicit model changes through `update_session_settings`,
+including `fleet session set --model` and `fleet_session_set`. The key
+defaults to false. Fleet refuses a settings update that names a model
+when the entry omits the key or sets it to false. `require_model` still
+controls confirmation before each prompt.
 
 **ri preset (`ri`).** Setting `[ri].binary` registers the built-in ri
 preset unless a custom agent already uses the `ri` ID. When an ACP request

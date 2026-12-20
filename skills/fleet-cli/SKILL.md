@@ -1491,6 +1491,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   refused at once, naming the accepted levels. Model ids are advisory: a model the
   catalog does not list is accepted and passed through (behind an endpoint, through its
   model map).
+  For a custom ACP agent, an update that names a model requires `model_select = true`
+  in its `[[acp.custom]]` entry. The setting defaults to false. `require_model`
+  still controls confirmation before each prompt.
 - `fleet session set <ses> --speed normal|fast|ultrafast` changes Codex inference
   speed independently of reasoning effort. It is stored with the session and applies
   **before the next turn**, including after park/resume; it never changes a running
