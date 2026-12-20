@@ -205,21 +205,18 @@ impl PendingTurnClaim {
             fleet_store::broker_delivery::InputOwner,
             fleet_store::broker_delivery::InputConditions,
         )>,
-    ) -> crate::error::ServiceResult<Option<Box<dyn TurnClaim>>> {
+    ) -> crate::error::ServiceResult<(Option<Box<dyn TurnClaim>>, bool)> {
         let claim = self.state.claim.lock().take();
         let Some(mut claim) = claim else {
             return Err(crate::error::ServiceError::conflict(
                 "turn input no longer belongs to this attempt",
             ));
         };
-        if claim
+        let committed = claim
             .accept_before_dispatch(turn, input, &self.cancel, attempt, deadline, owner)
-            .await?
-        {
-            Ok(None)
-        } else {
-            Ok(Some(claim))
-        }
+            .await?;
+        let pending = !committed || claim.mail_claim().is_some();
+        Ok((pending.then_some(claim), committed))
     }
 
     pub(super) fn reservation(&self) -> Option<crate::broker::ResumeAttempt> {

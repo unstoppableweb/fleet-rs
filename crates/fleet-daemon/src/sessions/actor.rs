@@ -1446,6 +1446,7 @@ pub(super) struct Actor {
     expired_wait: Option<Box<OwnedEnd>>,
     report_steer: Option<Box<PendingReportSteer>>,
     unresolved_report_turn: Option<TurnId>,
+    acp_mail_receipt: Option<Box<AcpMailReceipt>>,
     /// Fleet's records of inputs sent and not yet proven taken (tentative),
     /// with when each was sent and the event seq then: one is stored when
     /// the harness proves it took the input (naming its user item for it),
@@ -1722,6 +1723,7 @@ impl Actor {
             expired_wait: None,
             report_steer: None,
             unresolved_report_turn: None,
+            acp_mail_receipt: None,
             echoes_owed: Vec::new(),
             recent_sources: std::collections::VecDeque::new(),
             unsourced: std::collections::VecDeque::new(),
@@ -1900,6 +1902,7 @@ impl Actor {
     }
 
     async fn finish_teardown(&mut self) {
+        self.acp_mail_receipt.take();
         Box::pin(self.finish_held_input(false, None)).await;
         // Dropping the receiver stops the naming task before its next write
         // (a write it already started may still commit).
@@ -4350,13 +4353,15 @@ impl Actor {
         // The input as it was before any refused rider was taken out: each
         // pass below starts from it.
         let given = input;
+        let acp = self.live.row.lock().harness.kind == HarnessKind::Acp;
+        let worker_mail = mail.is_some();
         let mail = mail
             .or_else(|| {
                 delivery
                     .as_ref()
                     .and_then(super::hooks::PendingTurnClaim::mail_claim)
             })
-            .map(|claim| claim.bind(self.live.generation.clone()));
+            .map(|claim| claim.bind(self.live.generation.clone(), acp));
         if let (Some(claim), Some(mail)) = (&delivery, &mail) {
             claim.set_mail_attempt(mail.clone());
         }
@@ -4570,11 +4575,13 @@ impl Actor {
                     Err(error) => Err(error.not_sent()),
                 };
                 match accepted {
-                    Ok(Some(claim)) => legacy_claim = Some(claim),
-                    Ok(None) => {
-                        committed_input = Some(input.clone());
-                        reports_committed = true;
-                        claim.set_may_run(true);
+                    Ok((pending, committed)) => {
+                        legacy_claim = pending;
+                        if committed {
+                            committed_input = Some(input.clone());
+                            reports_committed = true;
+                            claim.set_may_run(true);
+                        }
                     }
                     Err(error) => {
                         if error.not_sent && handoff.is_some() {
@@ -4741,7 +4748,16 @@ impl Actor {
                     {
                         let submission = uuid::Uuid::now_v7();
                         mail.observe(crate::broker::MailEvidence::Submit(submission));
-                        if let Some(owed) = self.echoes_owed.last_mut()
+                        if acp {
+                            self.acp_mail_receipt = Some(Box::new(AcpMailReceipt {
+                                session: self.id,
+                                echo,
+                                mail: mail.clone(),
+                                submission,
+                                accepted: None,
+                                claim: parking_lot::Mutex::new(None),
+                            }));
+                        } else if let Some(owed) = self.echoes_owed.last_mut()
                             && owed.record.echo == echo
                         {
                             owed.mail = Some((mail.clone(), submission));
@@ -4804,7 +4820,19 @@ impl Actor {
             };
             let error = match result {
                 Ok(()) => {
-                    if let Some((mail, submission)) = mail_submission {
+                    if let Some(mut receipt) =
+                        self.acp_mail_receipt.take_if(|r| Some(r.echo) == echo)
+                    {
+                        *receipt.claim.get_mut() = if worker_mail {
+                            receipt.mail.transfer_worker()
+                        } else {
+                            legacy_claim.take()
+                        };
+                        receipt.settle();
+                        if receipt.claim.get_mut().is_some() && !self.finished {
+                            self.acp_mail_receipt = Some(receipt);
+                        }
+                    } else if !acp && let Some((mail, submission)) = mail_submission {
                         mail.observe(crate::broker::MailEvidence::Adapter(
                             submission,
                             crate::broker::MailVerdict::Sent,
@@ -4836,6 +4864,7 @@ impl Actor {
                     return Ok(());
                 }
                 Err(error) => {
+                    self.acp_mail_receipt.take_if(|r| Some(r.echo) == echo);
                     if let Some(echo) = echo {
                         self.forget_echo(echo);
                     }
@@ -7823,6 +7852,18 @@ impl Actor {
                 }
             }
             HarnessEvent::InputSettled { echo, item } => {
+                if let Some(receipt) = self.acp_mail_receipt.as_mut().filter(|r| r.echo == echo) {
+                    receipt.mail.observe(crate::broker::MailEvidence::Receipt(
+                        receipt.submission,
+                        item,
+                    ));
+                    receipt.accepted = Some(item.is_some());
+                    let enqueued = receipt.claim.get_mut().is_some();
+                    receipt.settle();
+                    if enqueued {
+                        self.acp_mail_receipt.take();
+                    }
+                }
                 let late_echo = Box::pin(self.on_input_settled(echo, item)).await;
                 if let Some(id) = item {
                     let unsourced = self.unsourced.iter().position(|i| *i == id);
@@ -11105,6 +11146,8 @@ impl Actor {
         if self.finished {
             return;
         }
+        self.acp_mail_receipt
+            .take_if(|receipt| receipt.claim.get_mut().is_some());
         if confirmed && let Some(turn) = self.provider_turn {
             Box::pin(self.write_provider_fence(turn, true)).await;
         }
@@ -12334,6 +12377,39 @@ enum EchoKind {
     Start,
     Steer,
     JoinedReport,
+}
+
+/// An exact ACP prompt receipt, tracked independently of transcript echo expiry.
+struct AcpMailReceipt {
+    session: SessionId,
+    echo: ItemId,
+    mail: crate::broker::MailAttempt,
+    submission: uuid::Uuid,
+    accepted: Option<bool>,
+    claim: parking_lot::Mutex<Option<Box<dyn super::hooks::TurnClaim>>>,
+}
+
+impl AcpMailReceipt {
+    fn settle(&mut self) {
+        if let Some(accepted) = self.accepted
+            && let Some(claim) = self.claim.get_mut().take()
+        {
+            if accepted {
+                claim.commit();
+            } else {
+                claim.undo();
+            }
+        }
+    }
+}
+
+impl Drop for AcpMailReceipt {
+    fn drop(&mut self) {
+        if let Some(claim) = self.claim.get_mut().take() {
+            tracing::warn!(session = %self.session, code = "delivery_unknown", "queued mail delivery is unknown");
+            claim.restore_after_unknown_dispatch();
+        }
+    }
 }
 
 /// A tentative send record (see [`Actor::echoes_owed`]).

@@ -8389,7 +8389,8 @@ impl Actor {
     ) -> Flow {
         // The agent's response to that very prompt: it consumed the input
         // sent as `sequence`. An error, or a response that says the prompt
-        // was cancelled, is not consumption.
+        // was cancelled, is not consumption. Transport loss has no receipt.
+        let lost = prompt_transport_lost(&result);
         if let Some(at) = self
             .awaiting_response
             .iter()
@@ -8404,7 +8405,7 @@ impl Actor {
                 echo,
                 item: consumed.then_some(echo),
             };
-            if self.sink.send(settled).await.is_err() {
+            if !lost && self.sink.send(settled).await.is_err() {
                 return Flow::SinkGone;
             }
         }
@@ -8437,7 +8438,7 @@ impl Actor {
         };
         // Let the loss notification report the exit status, stderr tail or
         // clean shutdown instead of replacing it with a prompt error.
-        if prompt_transport_lost(&result) {
+        if lost {
             return Flow::Continue;
         }
         // The agent answered: it has the session now, so a restore checks

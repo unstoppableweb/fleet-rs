@@ -2218,6 +2218,16 @@ impl State {
             .is_some_and(|claim| claim.token == token)
     }
 
+    /// Transfers the prefix to the receipt owner and fences the old worker.
+    pub(super) fn transfer_mail(&mut self, to: SessionId, token: Life) -> Option<Life> {
+        if !self.mail_claim_is_current(to, token) {
+            return None;
+        }
+        let next = self.new_life();
+        self.mail_claims.get_mut(&to)?.token = next;
+        Some(next)
+    }
+
     /// Returns the pending idle notice for the claim that settled.
     pub(super) fn finish_mail(&mut self, to: SessionId, token: Life, keep: bool) -> Option<bool> {
         if !self.mail_claim_is_current(to, token) {

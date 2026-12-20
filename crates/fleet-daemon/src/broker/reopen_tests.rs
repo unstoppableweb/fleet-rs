@@ -942,6 +942,84 @@ async fn accept_mail_input(rig: &Rig, root: SessionId, echo: fleet_core::ItemId)
 }
 
 #[tokio::test]
+async fn acp_queued_mail_is_consumed_on_provider_acceptance() {
+    Box::pin(acp_queued_mail_receipt(true)).await;
+}
+
+#[tokio::test]
+async fn acp_queued_mail_returns_in_order_on_provider_refusal() {
+    Box::pin(acp_queued_mail_receipt(false)).await;
+}
+
+async fn acp_queued_mail_receipt(accepted: bool) {
+    use fleet_core::event::{EventKind, Notice, Severity};
+    use fleet_protocol::event::{EventBody, SubscriptionFilter};
+
+    let rig = Box::pin(Rig::with_policy(
+        Limits {
+            idle_park_after: Duration::from_hours(1),
+            ..quiet()
+        },
+        None,
+        false,
+    ))
+    .await;
+    let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    *rig.probe.dispatch.lock() = Some(dispatch);
+    let root =
+        Box::pin(rig.root_with_harness(HarnessKind::Acp, "fake:dispatch_gate=1,local_ack=1")).await;
+    let inner = rig.inner();
+    let (finished, _signal) = inner.gates.mail_finished.arm(root);
+    queue_peer_mail(&rig, root, "head");
+    inner.spawn_mail(root, false);
+    let attempt = retry_dispatch(&mut attempts).await;
+    queue_peer_mail(&rig, root, "tail");
+    queue_peer_mail(&rig, root, "middle");
+    let echo = attempt.input.echo_id();
+    attempt.reply.send(Ok(())).unwrap();
+    mail_step("the local enqueue call returns", finished)
+        .await
+        .unwrap();
+    assert_eq!(mail_queue(&rig, root), ["head", "middle", "tail"]);
+    assert_eq!(inner.state.lock().mail_submission(root).unwrap().2, None);
+
+    let mut events = rig
+        .kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .unwrap();
+    let sink = rig.probe.sink(root);
+    sink.send(HarnessEvent::InputSettled {
+        echo,
+        item: accepted.then_some(echo),
+    })
+    .await
+    .unwrap();
+    sink.emit(EventKind::Notice {
+        notice: Notice {
+            severity: Severity::Info,
+            code: "after_mail_receipt".into(),
+            message: "mail receipt processed".into(),
+            limit: None,
+            compaction: None,
+        },
+    })
+    .await
+    .unwrap();
+    restart_event(&mut events, |body| {
+        matches!(body, EventBody::Session { event, .. } if event.session == root
+            && matches!(&event.kind, EventKind::Notice { notice } if notice.code == "after_mail_receipt"))
+    })
+    .await;
+    assert!(inner.state.lock().mail_submission(root).is_none());
+    assert_eq!(
+        mail_queue(&rig, root),
+        &["head", "middle", "tail"][usize::from(accepted)..]
+    );
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
 async fn a_carrier_with_an_ambiguous_dispatch_keeps_the_head_unsent_wake() {
     let (rig, root, mut attempts) = gated_mail_rig().await;
     let inner = rig.inner();
@@ -3084,6 +3162,11 @@ impl HarnessDriver for ControlledFake {
             .and_then(|agent| agent.strip_prefix("fake:"))
             .filter(|options| options.split(',').any(|option| option == "dispatch_gate=1"))
             .and_then(|_| self.dispatch.lock().clone());
+        let local_ack = spec
+            .harness
+            .agent
+            .as_deref()
+            .is_some_and(|agent| agent.contains("local_ack=1"));
         let report_steer = spec
             .harness
             .agent
@@ -3138,6 +3221,7 @@ impl HarnessDriver for ControlledFake {
                 handle,
                 stage_timeout: Arc::clone(&self.stage_timeout),
                 dispatch,
+                local_ack,
                 report_steer,
                 interrupt: Arc::clone(&self.interrupt),
                 retry_failures: AtomicUsize::new(retry_failures),
@@ -3180,6 +3264,7 @@ struct GatedHarness {
     handle: Arc<dyn HarnessSession>,
     stage_timeout: Arc<Mutex<Option<SessionId>>>,
     dispatch: Option<tokio::sync::mpsc::UnboundedSender<DispatchAttempt>>,
+    local_ack: bool,
     report_steer: Option<tokio::sync::mpsc::UnboundedSender<ReportSteerAttempt>>,
     interrupt: InterruptProbe,
     retry_failures: AtomicUsize,
@@ -3239,6 +3324,9 @@ impl HarnessSession for GatedHarness {
                 })
                 .map_err(|_| HarnessError::Closed)?;
             verdict.await.map_err(|_| HarnessError::Closed)??;
+            if self.local_ack {
+                return Ok(());
+            }
         }
         if self.capacity {
             input.content = TurnInput::text(format!("!wait\n!fail-retry {CAPACITY}")).content;

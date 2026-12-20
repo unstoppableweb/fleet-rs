@@ -326,6 +326,7 @@ impl Inner {
             session,
             token: Some(token),
             may_send: false,
+            receipt_actor: None,
         };
         let inner = Arc::clone(self);
         tokio::spawn(async move {
@@ -1548,6 +1549,7 @@ impl Inner {
             session,
             token: Some(token),
             may_send: false,
+            receipt_actor: None,
         };
         let inner = Arc::clone(self);
         (
@@ -1729,15 +1731,21 @@ pub struct MailAttempt {
     actor: crate::sessions::MailActor,
     id: uuid::Uuid,
     writer: Arc<OnceLock<uuid::Uuid>>,
+    provider_receipt: bool,
 }
 
 impl MailClaimHandle {
-    pub(crate) fn bind(self, actor: crate::sessions::MailActor) -> MailAttempt {
+    pub(crate) fn bind(
+        self,
+        actor: crate::sessions::MailActor,
+        provider_receipt: bool,
+    ) -> MailAttempt {
         let attempt = MailAttempt {
             claim: self,
             actor,
             id: uuid::Uuid::now_v7(),
             writer: Arc::new(OnceLock::new()),
+            provider_receipt,
         };
         attempt.observe(super::MailEvidence::Bind);
         attempt
@@ -1745,6 +1753,23 @@ impl MailClaimHandle {
 }
 
 impl MailAttempt {
+    pub(crate) fn transfer_worker(&mut self) -> Option<Box<dyn TurnClaim>> {
+        let claim = &mut self.claim;
+        let token = claim
+            .inner
+            .state
+            .lock()
+            .transfer_mail(claim.session, claim.token)?;
+        claim.token = token;
+        Some(Box::new(MailWorker {
+            inner: Arc::clone(&claim.inner),
+            session: claim.session,
+            token: Some(token),
+            may_send: false,
+            receipt_actor: Some(self.actor.clone()),
+        }))
+    }
+
     pub(crate) fn observe(&self, evidence: super::MailEvidence) {
         let claim = &self.claim;
         let mut state = claim.inner.state.lock();
@@ -1775,6 +1800,7 @@ struct MailWorker {
     session: SessionId,
     token: Option<Life>,
     may_send: bool,
+    receipt_actor: Option<ActorLife>,
 }
 
 impl MailWorker {
@@ -1790,6 +1816,25 @@ impl MailWorker {
         }
         self.inner.interest_changed(&st, self.session);
         Some(idle)
+    }
+}
+
+impl TurnClaim for MailWorker {
+    fn commit(mut self: Box<Self>) {
+        let actor = self.receipt_actor.take();
+        if let Some(idle) = self.finish(false, actor) {
+            self.inner.spawn_mail(self.session, idle);
+        }
+    }
+
+    fn undo(mut self: Box<Self>) {
+        if self.finish(true, None) == Some(true) {
+            self.inner.spawn_mail(self.session, true);
+        }
+    }
+
+    fn restore_after_unknown_dispatch(mut self: Box<Self>) {
+        let _ = self.finish(true, None);
     }
 }
 
@@ -1884,12 +1929,22 @@ impl Claim {
             ClaimDisposition::Consumed | ClaimDisposition::Committed
         );
         let entries = std::mem::take(&mut self.entries);
+        let preserve_mail = matches!(disposition, ClaimDisposition::Committed)
+            && self
+                .mail_attempt
+                .as_ref()
+                .is_some_and(|mail| mail.provider_receipt);
+        let (mail_life, riders) = if preserve_mail {
+            (None, Vec::new())
+        } else {
+            (self.mail_life.take(), std::mem::take(&mut self.mail))
+        };
         // A refused rider is consumed even if the surrounding turn fails.
-        let mail: Vec<Mail> = std::mem::take(&mut self.mail)
+        let mail: Vec<Mail> = riders
             .into_iter()
             .filter_map(|(mail, refused)| (!refused.load(Ordering::Relaxed)).then_some(mail))
             .collect();
-        if entries.is_empty() && self.mail_life.is_none() {
+        if entries.is_empty() && mail_life.is_none() {
             return;
         }
         let inner = &self.inner;
@@ -1947,10 +2002,7 @@ impl Claim {
                     inner.arm_notice_locked(&mut st, self.session);
                 }
             }
-            let mail_idle = self
-                .mail_life
-                .take()
-                .and_then(|token| st.finish_mail(self.session, token, false));
+            let mail_idle = mail_life.and_then(|token| st.finish_mail(self.session, token, false));
             if !delivered && mail_idle.is_some() {
                 st.restore_mail(self.session, mail);
             }
@@ -2065,6 +2117,7 @@ impl TurnClaim for Claim {
                         .pause(parent)
                         .await;
                     self.release(ClaimDisposition::Committed);
+                    self.accepting = false;
                     Ok(true)
                 }
                 cutover::InputCommit::Rejected => {
