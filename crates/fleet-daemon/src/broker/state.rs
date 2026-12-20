@@ -501,6 +501,10 @@ impl Run {
             && self.observed_turn() == Some(self.stamp(end.turn.turn))
     }
 
+    pub(super) fn expiry_active(&self) -> bool {
+        self.pending_expiry.is_some() || matches!(self.timed_wait(), Some(WaitView::Applying))
+    }
+
     pub(super) fn timed_wait(&self) -> Option<WaitView> {
         if let Some(end) = self.installing
             && self.matches_install(end)
@@ -1275,6 +1279,7 @@ pub(crate) struct State {
     pub(super) person_receipts:
         HashMap<(SessionId, CompactString), std::sync::Arc<super::person_send::PersonSendReceipt>>,
     pub(super) settlement_epoch: u64,
+    pub(super) released_waits: VecDeque<(SessionId, SessionId, u32)>,
     pub(crate) kids: HashMap<SessionId, u32>,
     pub(crate) notices: HashMap<SessionId, Notices>,
     pub(super) startup_wakes: Option<HashSet<SessionId>>,

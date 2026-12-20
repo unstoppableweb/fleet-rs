@@ -18861,6 +18861,28 @@ async fn background_timeout_allows_fresh_input_and_followup() {
 }
 
 #[tokio::test]
+async fn park_during_expiry_blocks_followup() {
+    let (rig, root) = delegate_open_fixture(None).await;
+    enable_cutover(&rig).await;
+    let child = idle_after_native_background_turn(&rig, root).await;
+    let gates = &rig.inner().gates;
+    let (live, probe) = gates.background_expiring.arm(child);
+    let (ready, apply) = gates.settlement_receipt_ready.arm(child);
+    expire_background(&rig, child);
+    tokio::time::timeout(WAIT, live).await.unwrap().unwrap();
+    rig.kernel.sessions.park(child).await.unwrap();
+    let parked = || async { (!rig.kernel.sessions.is_live(child)).then_some(()) };
+    wait_for("park", parked).await;
+    probe.send(()).unwrap();
+    tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+    let reply = expiry_follow_up(&rig, root, child).await;
+    assert!(matches!(reply, Err(error) if error.code == "conflict" && error.retryable));
+    apply.send(()).unwrap();
+    check_timeout(&rig, root, child).await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn expiry_followup_before_apply() {
     let rig = Rig::new().await;
     enable_cutover(&rig).await;
@@ -18995,6 +19017,18 @@ async fn expired_tasks() -> (Rig, SessionId, SessionId) {
     expire_background(&rig, child);
     check_timeout(&rig, root, child).await;
     (rig, root, child)
+}
+
+#[tokio::test]
+async fn native_turn_cancels_background_grace() {
+    let (rig, _, child) = expired_tasks().await;
+    native_end(&rig, child, native_start(&rig, child).await).await;
+    rig.actor_idle(child).await;
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(301)).await;
+    tokio::time::resume();
+    assert!(rig.kernel.sessions.idle_mail_actor(child, false).is_some());
+    rig.kernel.shutdown().await;
 }
 
 #[tokio::test]
@@ -19184,6 +19218,24 @@ async fn stop_during_expiry(person: bool, late: bool) {
     check_timeout(&rig, root, child).await;
     let result = record(&rig, root, child).await;
     assert_eq!(result.status, DelegationStatus::Failed);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn parent_reads_wait_release_after_settlement() {
+    let (rig, root, child) = parked_wait().await;
+    rig.kernel.sessions.stop(root).await.unwrap();
+    drain_broker_events(rig.inner()).await;
+    expire_background(&rig, child);
+    check_timeout(&rig, root, child).await;
+    rig.resume(root).await;
+    wait_for("timeout notice", || async {
+        (!rig.inner().state.lock().notices.get(&root)?.is_empty()).then_some(())
+    })
+    .await;
+    rig.person_writes(root, "Show the session status.").await;
+    let notice = rig.user_texts(root).await.concat();
+    assert_eq!(notice.matches("the session continues").count(), 1);
     rig.kernel.shutdown().await;
 }
 

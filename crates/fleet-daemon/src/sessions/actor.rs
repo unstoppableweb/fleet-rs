@@ -8106,6 +8106,7 @@ impl Actor {
                 return;
             }
             self.provider_turn = Some(turn);
+            self.background_grace = None;
             Box::pin(self.write_provider_fence(turn, false)).await;
             if self.turn.is_some() || self.pending_turn.is_some() || self.owned_turn.is_some() {
                 self.emitter.emit(EventKind::TurnStarted {
@@ -8115,6 +8116,7 @@ impl Actor {
                 return;
             }
         } else {
+            self.background_grace = None;
             self.stream.resolve_observed_start(turn);
         }
         let delegated = self.live.row.lock().parent.is_some();

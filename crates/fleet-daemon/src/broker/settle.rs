@@ -995,12 +995,15 @@ impl Inner {
                                 if let Some(run) = state.runs.get_mut(&child)
                                     && run.owned_wait == Some(proof)
                                     && run.background_epoch == epoch
-                                    && let Some(wait) = &mut run.background_wait
-                                    && wait.epoch == epoch
-                                    && wait.proof == Some(proof)
                                 {
                                     run.settling = true;
-                                    wait.phase = ExpiryPhase::Applying;
+                                    run.pending_expiry = Some(expired);
+                                    if let Some(wait) = &mut run.background_wait
+                                        && wait.epoch == epoch
+                                        && wait.proof == Some(proof)
+                                    {
+                                        wait.phase = ExpiryPhase::Applying;
+                                    }
                                 }
                             }
                         };
@@ -1669,13 +1672,14 @@ impl Inner {
         let id = GenerationId::from(&row.record);
         let finish = |st: &mut State| {
             let run = st.runs.get_mut(&id.child)?;
-            let wait = run.background_wait.as_ref()?;
-            let mut proof = wait.proof?;
+            let mut proof = run.owned_wait?;
             proof.key.revision = proof.key.revision.checked_add(1)?;
             if GenerationId::from(&run.rec) != id
-                || matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Deferred)
-                || wait.epoch != run.background_epoch
-                || wait.proof != run.owned_wait
+                || run.background_wait.as_ref().is_some_and(|wait| {
+                    matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Deferred)
+                        || wait.epoch != run.background_epoch
+                        || wait.proof != run.owned_wait
+                })
                 || (proof.key, Some(proof.turn)) != (owner.key, owner.turn)
                 || proof.evidence != EndEvidence::Waiting(owner.wait?)
             {
@@ -1841,7 +1845,7 @@ impl Inner {
                 .remove(&(generation.child, generation.generation));
         }
         if let Some(mut entry) = entry {
-            Self::mark_released(st.runs.get(&entry.child), parent, &mut entry);
+            Self::mark_released(st, parent, &mut entry);
             let now = tokio::time::Instant::now().into_std();
             if entry.hold == Hold::No {
                 let limits = self.limits();
@@ -2086,7 +2090,14 @@ impl Inner {
                 st.enqueue_resume(root, child, from, text, true, authority);
             }
         } else {
-            st.runs.remove(&child);
+            if let Some(run) = st.runs.remove(&child)
+                && away == Some(Away::Stopped)
+                && record.reason.as_deref() == Some("background_wait_timeout")
+                && run.expiry_active()
+            {
+                st.released_waits.truncate(255);
+                st.released_waits.push_front((parent, child, generation));
+            }
             st.settlement_epoch += 1;
             if st.remove_kid(parent) == 0 && away == Some(Away::Stopped) {
                 st.away.remove(&parent);
@@ -2652,15 +2663,20 @@ impl Inner {
         let _ = tokio::time::timeout(REPORT_REOPEN_READ_BUDGET, scan).await;
     }
 
-    fn mark_released(run: Option<&super::state::Run>, parent: SessionId, entry: &mut NoticeEntry) {
+    fn mark_released(st: &mut State, parent: SessionId, entry: &mut NoticeEntry) {
         if entry.status == DelegationStatus::Failed
             && let Some((reason, released)) = &mut entry.reason
             && reason.as_str() == "background_wait_timeout"
-            && let Some(run) = run
-            && (run.rec.parent, run.rec.generation) == (parent, entry.generation)
         {
-            *released = run.pending_expiry.is_some()
-                || matches!(run.timed_wait(), Some(super::state::WaitView::Applying));
+            let key = (parent, entry.child, entry.generation);
+            if let Some(index) = st.released_waits.iter().position(|id| *id == key) {
+                st.released_waits.remove(index);
+                *released = true;
+            } else if let Some(run) = st.runs.get(&entry.child)
+                && (run.rec.parent, run.rec.generation) == (parent, entry.generation)
+            {
+                *released = run.expiry_active();
+            }
         }
     }
 
@@ -2696,15 +2712,14 @@ impl Inner {
             #[cfg(test)]
             self.gates.load_read.pause(parent).await;
             let mut st = self.state.lock();
-            let State { runs, notices, .. } = &mut *st;
-            let Some(batch) = notices.get_mut(&parent).filter(|batch| batch.life == life) else {
+            if st.notices.get(&parent).map(|batch| batch.life) != Some(life) {
                 return;
-            };
+            }
             let now = tokio::time::Instant::now().into_std();
             for mut entry in page.iter().filter_map(durable_entry) {
-                Self::mark_released(runs.get(&entry.child), parent, &mut entry);
+                Self::mark_released(&mut st, parent, &mut entry);
                 entry.hold = Hold::ForPerson;
-                batch.add_late(entry, now);
+                st.notices_of(parent, now).add_late(entry, now);
             }
             self.interest_changed(&st, parent);
             if st.runs.contains_key(&parent) {
