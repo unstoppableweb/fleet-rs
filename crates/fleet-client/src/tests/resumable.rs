@@ -1013,17 +1013,18 @@ async fn token_reread_sharing_violation_stays_retryable_instead_of_server_identi
     });
 
     let cn = daemon.connector();
-    let dl = tokio::time::Instant::now() + Duration::from_millis(60);
+    let dl = tokio::time::Instant::now() + Duration::from_millis(250);
     let err = cn.connect_until(dl).await.unwrap_err();
     let _ = done_tx.send(());
     assert!(!server.await.unwrap(), "must send zero Auth");
     assert!(
-        matches!(&err, ClientError::Io { source, .. } if source.raw_os_error() == Some(32))
-            || matches!(&err, ClientError::Timeout { .. }),
-        "expected retryable sharing violation or timeout, got {err:?}"
+        matches!(&err, ClientError::Io { source, .. } if source.raw_os_error() == Some(32)),
+        "expected raw sharing violation (32), got {err:?}"
     );
     assert!(err.is_retryable_connect(), "{err:?}");
     assert!(!crate::resumable::is_fatal(&err), "{err:?}");
+    let exp = cn.connect_until(tokio::time::Instant::now()).await;
+    assert!(matches!(exp, Err(ClientError::Timeout { .. })));
 }
 
 #[tokio::test]
@@ -1157,7 +1158,7 @@ async fn resumable_unauthorized_is_fatal() {
             if has_spawn {
                 tokio::select! { () = hk.0[0].notified() => {}, () = hk.0[3].notified() => panic!("no wait") }
                 let tmp = dm.paths.discovery.with_extension("tmp");
-                std::fs::write(&tmp, &disc).unwrap();
+                write_test_file(&tmp, &disc);
                 std::fs::rename(&tmp, &dm.paths.discovery).unwrap();
             }
         };
@@ -1170,7 +1171,7 @@ async fn resumable_unauthorized_is_fatal() {
         );
         let te = matches!(sub.error(), Some(ClientError::Rejected(Unauthorized)));
         assert!(se == sess && te != sess && ac.load(Ordering::SeqCst) == 1);
-        std::fs::write(&dm.paths.token, &tok).unwrap();
+        write_test_file(&dm.paths.token, tok.as_bytes());
         assert!(timeout(t2, sub.next()).await.unwrap().is_none() && ac.load(Ordering::SeqCst) == 1);
         srv.abort();
     }
@@ -1313,4 +1314,53 @@ async fn connect_reconnects_once_on_confirmed_token_rotation() {
     let r = tokio::time::timeout(Duration::from_secs(3), daemon.connector().connect()).await;
     assert!(r.unwrap().is_ok());
     srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn connect_inputs_recheck_deadline_before_and_between_reads() {
+    use crate::client::read_connect_inputs_until as read_in;
+    use std::sync::{atomic::AtomicBool, mpsc};
+    struct W(AtomicBool);
+    impl std::task::Wake for W {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    tokio::time::pause();
+    let ran = Arc::new(AtomicBool::new(false));
+    let wk = Arc::new(W(AtomicBool::new(false)));
+    let waker = std::task::Waker::from(Arc::clone(&wk));
+    let mut cx = std::task::Context::from_waker(&waker);
+    for mode in [0_u8, 1, 2] {
+        let ((tx, rx), (gx, gr)) = (mpsc::channel(), mpsc::channel::<()>());
+        let (dg, tg) = match mode {
+            1 => (Some((tx, gr)), None),
+            2 => (None, Some((tx, gr))),
+            _ => (None, None),
+        };
+        let mk = |g: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>, mark: bool| {
+            let r = Arc::clone(&ran);
+            move || {
+                g.map(|(a, b)| (a.send(()), b.recv()));
+                mark.then(|| r.store(true, Ordering::Release));
+                Ok(Some(vec![]))
+            }
+        };
+        let dl = tokio::time::Instant::now() + Duration::from_secs(u64::from(mode != 0));
+        let mut fut = Box::pin(read_in(dl, "".into(), mk(dg, mode == 0), mk(tg, mode != 2)));
+        if mode != 0 {
+            while rx.try_recv().is_err() {
+                assert!(fut.as_mut().poll(&mut cx).is_pending());
+                tokio::task::yield_now().await;
+            }
+            wk.0.store(false, Ordering::Release);
+            gx.send(()).unwrap();
+            while !wk.0.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            tokio::time::advance(Duration::from_secs(2)).await;
+        }
+        let timed_out = matches!(fut.await, Err(ClientError::Timeout { .. }));
+        assert!(timed_out && !ran.load(Ordering::Acquire));
+    }
 }

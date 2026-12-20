@@ -697,16 +697,8 @@ async fn connect_before(
     deadline: Instant,
     budget: &mut AuthBudget,
 ) -> Result<Client> {
-    #[cfg(windows)]
-    {
-        let limit = deadline.min(Instant::now() + connector.options().handshake_timeout);
-        connector.connect_until_detailed(limit, budget).await
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = deadline;
-        connector.connect_detailed(budget).await
-    }
+    let limit = deadline.min(Instant::now() + connector.options().handshake_timeout);
+    connector.connect_until_detailed(limit, budget).await
 }
 
 pub(crate) async fn connect_or_spawn(
@@ -749,7 +741,6 @@ async fn connect_or_spawn_inner(
             .await
         {
             Err(_) => return Err(timeout_error()),
-            #[cfg(windows)]
             Ok(Err(ClientError::Timeout { .. })) if Instant::now() >= deadline => {
                 return Err(timeout_error());
             }
@@ -798,7 +789,6 @@ async fn connect_or_spawn_inner(
             .await
         {
             Err(_) => return Err(timeout_error()),
-            #[cfg(windows)]
             Ok(Err(ClientError::Timeout { .. })) if Instant::now() >= deadline => {
                 return Err(timeout_error());
             }

@@ -130,14 +130,25 @@ impl Connector {
         #[cfg(not(windows))]
         {
             #[cfg(unix)]
-            if tokio::time::Instant::now() >= deadline {
-                return Err(handshake_timeout(Duration::ZERO));
-            }
-            let paths = &self.inner.paths;
-            let Some(discovery) = paths.read_discovery()? else {
-                return Err(ClientError::NotRunning(paths.socket.clone()));
+            let (discovery, token) = {
+                let (tok_p, disc_p) = (self.inner.paths.clone(), self.inner.paths.clone());
+                let (disc, tok) = read_connect_inputs_until(
+                    deadline,
+                    tok_p.socket.clone(),
+                    move || disc_p.read_discovery(),
+                    move || tok_p.read_token(),
+                )
+                .await?;
+                (disc, self.resolve_token(tok)?)
             };
-            let token = self.resolve_token(paths.read_token())?;
+            #[cfg(not(unix))]
+            let (discovery, token) = {
+                let paths = &self.inner.paths;
+                let Some(discovery) = paths.read_discovery()? else {
+                    return Err(ClientError::NotRunning(paths.socket.clone()));
+                };
+                (discovery, self.resolve_token(paths.read_token())?)
+            };
             #[cfg(unix)]
             {
                 let conn =
@@ -1687,6 +1698,25 @@ pub(crate) async fn run_handshake_blocking<T: Send + 'static>(
         guard.1 = None;
     }
     res.map_err(|_| ClientError::io(name, io::Error::other("handshake worker exited")))
+}
+
+/// Reads discovery and token inputs on detached blocking threads bounded by `dl`.
+#[cfg(any(unix, test))]
+pub(crate) async fn read_connect_inputs_until<D: Send + 'static>(
+    dl: tokio::time::Instant,
+    sock: std::path::PathBuf,
+    rd: impl FnOnce() -> Result<Option<D>> + Send + 'static,
+    rt: impl FnOnce() -> Result<Option<Vec<u8>>> + Send + 'static,
+) -> Result<(D, Result<Option<Vec<u8>>>)> {
+    let to = || handshake_timeout(Duration::ZERO);
+    let now = tokio::time::Instant::now;
+    let Some(d) = run_handshake_blocking("fleet-hs-disc", dl, move |_| rd()).await?? else {
+        return Err(ClientError::NotRunning(sock));
+    };
+    (now() < dl).then_some(()).ok_or_else(to)?;
+    let t = run_handshake_blocking("fleet-hs-token", dl, move |_| rt()).await?;
+    (now() < dl).then_some(()).ok_or_else(to)?;
+    Ok((d, t))
 }
 
 /// Classifies a token reread after a Challenge token-proof mismatch.

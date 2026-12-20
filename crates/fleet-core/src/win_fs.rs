@@ -774,9 +774,13 @@ fn walk_dirs_chk(
 /// # Errors
 /// Fails on invalid/relative/device paths, any reparse point, non-directories, or OS errors.
 pub fn open_dir_walk_no_follow(path: &Path) -> io::Result<File> {
+    open_dir_walk_no_follow_checked(path, &|| Ok(()))
+}
+
+pub(crate) fn open_dir_walk_no_follow_checked(path: &Path, chk: Step<'_>) -> io::Result<File> {
     let (root_w, parts) = parse_walk_path(path)?;
     let (a, s, oa) = (DIR_READ_ACCESS, SHARE_ALL, OBJ_CASE_INSENSITIVE);
-    walk_dirs_pinned(&root_w, &parts, a, s, oa)?
+    walk_dirs_chk(&root_w, &parts, a, s, oa, chk)?
         .pop()
         .ok_or_else(|| io::Error::other("no root"))
 }

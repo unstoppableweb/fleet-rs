@@ -143,19 +143,21 @@ pub fn same_dir_checked_with(
     id_fn: Option<SameDirStep<'_, Option<Option<crate::win_fs::StableFileId>>>>,
     canon: Option<SameDirStep<'_, std::io::Result<std::path::PathBuf>>>,
 ) -> Option<bool> {
-    use crate::win_fs::{file_identity as fi, open_dir_walk_no_follow as od, path_eq_ci};
-    use std::io::ErrorKind::NotFound as NF;
+    use crate::win_fs::{
+        file_identity_checked as fi, open_dir_walk_no_follow_checked as od, path_eq_ci,
+    };
+    use std::io::ErrorKind::{Interrupted as Int, NotFound as NF};
+    let chk = || if stop() { Err(Int.into()) } else { Ok(()) };
     let cn = |p: &std::path::Path| canon.map_or_else(|| std::fs::canonicalize(p), |f| f(p));
     let id = |p: &std::path::Path| {
         if let Some(f) = id_fn {
             return f(p);
         }
         let c = (!stop()).then(|| std::fs::canonicalize(p).ok())?;
-        match c.and_then(|c| (!stop()).then(|| od(&c).ok())) {
-            Some(Some(f)) if !stop() => Some(fi(&f).and_then(|i| i.stable_id()).ok()),
-            _ if stop() => None,
-            _ => Some(None),
-        }
+        let out = c
+            .and_then(|c| od(&c, &chk).ok())
+            .and_then(|f| fi(&f, &chk).and_then(|i| i.stable_id()).ok());
+        (!stop()).then_some(out)
     };
     let abs = || {
         let aa = (!stop()).then(|| std::path::absolute(a))?;
@@ -455,5 +457,21 @@ mod tests {
             std::path::Path::new("c:/temp/dir/"),
             denied
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_dir_checked_stops_inside_production_walk() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let root = tempfile::tempdir().unwrap();
+        let p = root.path().join("a").join("b");
+        std::fs::create_dir_all(&p).unwrap();
+        let run = |lim| {
+            let (n, f) = (AtomicUsize::new(0), same_dir_checked_with);
+            let s = || n.fetch_add(1, Relaxed) >= lim;
+            (f(&p, &p, &s, &|_| Ok(()), None, None), n.load(Relaxed))
+        };
+        let ((ok, total), (mid, used)) = (run(usize::MAX), run(5));
+        assert!(ok == Some(true) && total >= 30 && mid.is_none() && used <= 7);
     }
 }
