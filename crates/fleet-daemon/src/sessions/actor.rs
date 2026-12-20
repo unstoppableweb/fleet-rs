@@ -2717,8 +2717,11 @@ impl Actor {
                     && std::mem::take(&mut self.background_followup)
                     && self.background_grace.is_none()
                 {
-                    self.live.background.store(false, Ordering::Release);
-                    self.env.admission.maybe_victim();
+                    let has_tasks = !self.live.row.lock().background.is_empty();
+                    self.live.background.store(has_tasks, Ordering::Release);
+                    if !has_tasks {
+                        self.env.admission.maybe_victim();
+                    }
                 }
                 let _ = reply.send(Ok(()));
             }

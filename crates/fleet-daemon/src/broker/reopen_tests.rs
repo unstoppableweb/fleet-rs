@@ -20111,6 +20111,7 @@ async fn old_deadline_spares_work() {
 
 #[tokio::test]
 async fn refused_wait_keeps_background_tasks_live() {
+    use fleet_protocol::event::{EventBody, SubscriptionFilter};
     use fleet_store::broker_delivery::{EndDisposition, EndOwner, Write};
 
     let rig = Rig::new().await;
@@ -20145,6 +20146,29 @@ async fn refused_wait_keeps_background_tasks_live() {
     tokio::time::resume();
     sessions.open_snapshot(child, 1, false).await.unwrap();
     assert!(sessions.idle_mail_actor(child, false).is_some());
+    assert_eq!(sessions.get(child).await.unwrap().background.len(), 1);
+    let refusal = sessions.park(child).await.unwrap_err();
+    assert_eq!(refusal.code, fleet_protocol::ErrorCode::Conflict);
+
+    let mut events = rig
+        .kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .unwrap();
+    rig.probe
+        .sink(child)
+        .send(HarnessEvent::BackgroundWork {
+            tasks: Vec::new(),
+            truncated: false,
+        })
+        .await
+        .unwrap();
+    restart_event(&mut events, |body| {
+        matches!(body, EventBody::SessionUpserted(row) if row.id == child && row.background.is_empty())
+    })
+    .await;
+    assert_eq!(sessions.get(child).await.unwrap().background.len(), 0);
+    sessions.park(child).await.unwrap();
     rig.kernel.shutdown().await;
 }
 
