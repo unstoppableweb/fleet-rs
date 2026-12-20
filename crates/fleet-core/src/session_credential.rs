@@ -133,6 +133,57 @@ pub fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
     }
 }
 
+/// Cancellable Windows directory-comparison step callback.
+#[cfg(windows)]
+pub type SameDirStep<'a, T> = &'a dyn Fn(&std::path::Path) -> T;
+/// Cancellable Windows directory comparison; returns `None` once `stop()` is true.
+#[cfg(windows)]
+pub fn same_dir_checked_with(
+    a: &std::path::Path,
+    b: &std::path::Path,
+    stop: &dyn Fn() -> bool,
+    meta: Option<SameDirStep<'_, std::io::Result<()>>>,
+    id_fn: Option<SameDirStep<'_, Option<Option<crate::win_fs::StableFileId>>>>,
+    canon: Option<SameDirStep<'_, std::io::Result<std::path::PathBuf>>>,
+) -> Option<bool> {
+    use crate::win_fs::{
+        canonicalize_checked as cc, file_identity_checked as fi,
+        open_dir_walk_no_follow_checked as od, open_existing_follow_checked as oe, path_eq_ci,
+    };
+    use std::io::ErrorKind::{Interrupted as Int, NotFound as NF};
+    let chk = || if stop() { Err(Int.into()) } else { Ok(()) };
+    let mt = |p: &std::path::Path| meta.map_or_else(|| oe(p, &chk).map(|_| ()), |f| f(p));
+    let cn = |p: &std::path::Path| canon.map_or_else(|| cc(p, &chk), |f| f(p));
+    let id = |p: &std::path::Path| {
+        if let Some(f) = id_fn {
+            return f(p);
+        }
+        let out = cc(p, &chk)
+            .ok()
+            .and_then(|c| od(&c, &chk).ok())
+            .and_then(|f| fi(&f, &chk).and_then(|i| i.stable_id()).ok());
+        (!stop()).then_some(out)
+    };
+    let abs = || {
+        let aa = (!stop()).then(|| std::path::absolute(a))?;
+        let ab = (!stop()).then(|| std::path::absolute(b))?;
+        (!stop()).then(|| matches!((aa, ab), (Ok(x), Ok(y)) if path_eq_ci(&x, &y)))
+    };
+    let fb = || match ((!stop()).then(|| cn(a))?, (!stop()).then(|| cn(b))?) {
+        (Ok(x), Ok(y)) => Some(x == y),
+        _ => abs(),
+    };
+    match ((!stop()).then(|| mt(a))?, (!stop()).then(|| mt(b))?) {
+        (Ok(()), Ok(())) => match ((!stop()).then(|| id(a))??, (!stop()).then(|| id(b))??) {
+            (Some(x), Some(y)) => Some(x == y),
+            _ => fb(),
+        },
+        (Err(x), Err(y)) if x.kind() == NF && y.kind() == NF => abs(),
+        (Ok(()), Err(e)) | (Err(e), Ok(())) if e.kind() == NF => Some(false),
+        _ => fb(),
+    }
+}
+
 /// Secret length in bytes.
 pub const SESSION_SECRET_LEN: usize = 32;
 
@@ -411,5 +462,26 @@ mod tests {
             std::path::Path::new("c:/temp/dir/"),
             denied
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_dir_checked_stops_inside_production_walk() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let root = tempfile::tempdir().unwrap();
+        let p = root.path().join("a").join("b");
+        std::fs::create_dir_all(&p).unwrap();
+        let (cn, ek) = (AtomicUsize::new(0), std::io::ErrorKind::Interrupted);
+        let ok = || cn.fetch_add(1, Relaxed) == 0;
+        let ck = || ok().then_some(()).ok_or_else(|| ek.into());
+        let cerr = crate::win_fs::canonicalize_checked(&p, &ck).unwrap_err();
+        assert!(cerr.kind() == ek && cn.load(Relaxed) == 2);
+        let run = |lim| {
+            let (n, f) = (AtomicUsize::new(0), same_dir_checked_with);
+            let s = || n.fetch_add(1, Relaxed) >= lim;
+            (f(&p, &p, &s, None, None, None), n.load(Relaxed))
+        };
+        let ((ok, total), (mid, used)) = (run(usize::MAX), run(5));
+        assert!(ok == Some(true) && total >= 34 && mid.is_none() && used <= 7);
     }
 }

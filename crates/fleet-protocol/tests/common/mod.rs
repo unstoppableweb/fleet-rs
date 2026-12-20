@@ -2027,6 +2027,8 @@ pub(crate) fn all_client_messages() -> Vec<ClientMessage> {
                 version: "0.1.0".into(),
             },
             features: Vec::new(),
+            client_nonce: None,
+            session: None,
         }),
         ClientMessage::Auth(Auth {
             proof: Proof(auth_proof(b"token", fixed_nonce().as_bytes())),
@@ -2075,6 +2077,11 @@ pub(crate) fn all_server_messages() -> Vec<ServerMessage> {
         ServerMessage::Challenge(Challenge {
             nonce: fixed_nonce(),
             server_protocol: ProtocolRange::CURRENT,
+            daemon_pid: None,
+            instance_id: None,
+            server_proof: None,
+            session_server_proof: None,
+            remote_server_proof: None,
         }),
         ServerMessage::Welcome(Welcome {
             protocol: PROTOCOL_VERSION,

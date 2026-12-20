@@ -197,6 +197,8 @@ fn hello_as(
             ..client_info()
         },
         features,
+        client_nonce: None,
+        session: None,
     })
 }
 
@@ -592,6 +594,8 @@ async fn version_mismatch_is_rejected() {
         codec: Codec::Json,
         client: client_info(),
         features: Vec::new(),
+        client_nonce: None,
+        session: None,
     }))
     .await
     .unwrap();

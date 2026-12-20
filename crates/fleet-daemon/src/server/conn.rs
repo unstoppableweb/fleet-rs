@@ -2177,6 +2177,8 @@ mod windows_conn_tests {
                 version: "".into(),
             },
             features: vec![],
+            client_nonce: None,
+            session: None,
         };
         // Fill the server input buffer so the first write reaches the kernel before the second write.
         let target = PIPE_IN_BUF_SIZE as usize;
@@ -2334,6 +2336,8 @@ mod windows_conn_tests {
             codec: cod,
             client,
             features: Vec::new(),
+            client_nonce: None,
+            session: None,
         };
         cli.send(ClientMessage::Hello(hello)).await.unwrap();
         let (st, _) = lis.accept().await.unwrap();
@@ -2413,6 +2417,11 @@ mod windows_conn_tests {
             let challenge = ServerMessage::Challenge(Challenge {
                 nonce: Nonce::random(),
                 server_protocol: ProtocolRange::CURRENT,
+                daemon_pid: None,
+                instance_id: None,
+                server_proof: None,
+                session_server_proof: None,
+                remote_server_proof: None,
             });
             write_message(
                 &mut write_half,
@@ -2442,6 +2451,8 @@ mod windows_conn_tests {
                     version: "0.0.0".into(),
                 },
                 features: Vec::new(),
+                client_nonce: None,
+                session: None,
             }))
             .await
             .unwrap();

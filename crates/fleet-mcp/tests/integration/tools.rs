@@ -118,6 +118,11 @@ async fn create_reports_unknown_with_a_legacy_daemon_reply() {
         wire.send(ServerMessage::Challenge(Challenge {
             nonce: Nonce::random(),
             server_protocol: ProtocolRange::CURRENT,
+            daemon_pid: None,
+            instance_id: None,
+            server_proof: None,
+            session_server_proof: None,
+            remote_server_proof: None,
         }))
         .await
         .unwrap();
