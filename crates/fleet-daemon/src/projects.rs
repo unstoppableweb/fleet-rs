@@ -1249,6 +1249,9 @@ impl Inner {
                 project.slug
             )));
         }
+        if let ProjectSource::Remote { url } = &project.source {
+            let _ = parse_remote_file_url(url.trim())?;
+        }
         // The branch rides on the row until the mirror can check it; empty
         // means "detect".
         let default_branch = default_branch.map_or(project.default_branch.clone(), |b| {
@@ -1453,12 +1456,9 @@ impl Inner {
     where
         Fut: std::future::Future<Output = std::io::Result<PathBuf>>,
     {
-        if let Some((scheme, _)) = url.split_once("://")
-            && scheme.eq_ignore_ascii_case("file")
-        {
+        if let Some(path) = parse_remote_file_url(url)? {
             // Local file URLs only; percent encoding is intentionally refused
             // rather than letting git decode a different, unvetted path.
-            let path = parse_local_file_url(url)?;
             let canon = canon_fn(path)
                 .await
                 .map_err(|e| ServiceError::invalid(format!("source path: {e}")))?;
@@ -1923,6 +1923,15 @@ struct Prepared {
     adopt_seed: bool,
 }
 
+fn parse_remote_file_url(url: &str) -> ServiceResult<Option<PathBuf>> {
+    if let Some((scheme, _)) = url.split_once("://")
+        && scheme.eq_ignore_ascii_case("file")
+    {
+        return parse_local_file_url(url).map(Some);
+    }
+    Ok(None)
+}
+
 fn parse_local_file_url(url: &str) -> ServiceResult<PathBuf> {
     parse_local_file_url_for(url, cfg!(windows))
 }
@@ -2210,13 +2219,25 @@ pub(crate) fn checkout_key(path: &Path) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn is_local_windows_path(path: &Path) -> bool {
+fn is_local_windows_path_with(path: &Path, is_local_drive: impl FnOnce(u8) -> bool) -> bool {
     use std::path::{Component, Prefix};
-    matches!(
-        path.components().next(),
-        Some(Component::Prefix(p))
-            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
-    ) && path.is_absolute()
+    if !path.is_absolute() {
+        return false;
+    }
+    match path.components().next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => is_local_drive(drive),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn is_local_windows_path(path: &Path) -> bool {
+    is_local_windows_path_with(path, |drive| {
+        fleet_core::win_fs::ensure_local_drive_letter(drive).is_ok()
+    })
 }
 
 fn require_local_path(path: &Path, what: &str) -> ServiceResult<()> {
@@ -2278,6 +2299,7 @@ async fn prepare(source: ProjectSource) -> ServiceResult<Prepared> {
             if url.is_empty() || url.starts_with('-') || url.chars().any(char::is_control) {
                 return Err(ServiceError::invalid("invalid repository URL"));
             }
+            let _ = parse_remote_file_url(&url)?;
             let default_name = url
                 .trim_end_matches('/')
                 .rsplit(['/', ':'])
@@ -2822,8 +2844,32 @@ mod tests {
             fleet_core::file_uri::parse_unencoded_local_file_url("file://server/share/repo"),
             Some(PathBuf::from(r"\\server\share\repo"))
         );
+        let is_local = |d: u8| {
+            let kind = if d.eq_ignore_ascii_case(&b'Z') {
+                fleet_core::win_fs::DRIVE_REMOTE
+            } else {
+                fleet_core::win_fs::DRIVE_FIXED
+            };
+            fleet_core::win_fs::is_local_drive_type(kind)
+        };
+        assert!(!is_local_windows_path_with(Path::new(r"Z:\repo"), is_local));
+        assert!(!is_local_windows_path_with(
+            Path::new(r"\\?\Z:\repo"),
+            is_local
+        ));
+        assert!(is_local_windows_path_with(Path::new(r"C:\repo"), is_local));
+        assert!(is_local_windows_path(&git_repo));
         let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        for url in ["file://evil.example/share/repo", "file://localhost/c$/repo"] {
+        let non_local = (b'D'..=b'Z')
+            .rev()
+            .find(|&d| fleet_core::win_fs::ensure_local_drive_letter(d).is_err())
+            .unwrap() as char;
+        let non_local_url = format!("file:///{non_local}:/repo");
+        for url in [
+            "file://evil.example/share/repo",
+            "file://localhost/c$/repo",
+            non_local_url.as_str(),
+        ] {
             let hit = Arc::clone(&called);
             let res = Inner::validate_source_url_against_with(url, dirs, move |_| async move {
                 hit.store(true, std::sync::atomic::Ordering::Release);
@@ -2831,14 +2877,21 @@ mod tests {
             })
             .await;
             assert!(res.is_err() && !called.load(std::sync::atomic::Ordering::Acquire));
+            assert!(
+                prepare(ProjectSource::Remote { url: url.into() })
+                    .await
+                    .is_err()
+            );
         }
         let remote = ProjectSource::Remote {
             url: "https://example.invalid/r.git".into(),
         };
+        let non_local_path = format!(r"{non_local}:\repo");
         for unc in [
             r"\\evil.example\share\repo",
             r"\\?\UNC\evil.example\share\repo",
             "//evil.example/share/repo",
+            non_local_path.as_str(),
         ] {
             let p = PathBuf::from(unc);
             let prep = prepare(ProjectSource::Local { path: p.clone() }).await;
