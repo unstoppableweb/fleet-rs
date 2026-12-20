@@ -17,7 +17,7 @@ use crate::mcp::strip_mcp;
 use crate::source::SourceDefaults;
 
 /// Bump when any projection rule changes output; part of [`projection_key`].
-pub const PROJECTION_VERSION: u32 = 4;
+pub const PROJECTION_VERSION: u32 = 6;
 
 /// What to do with MCP declarations while projecting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -48,6 +48,9 @@ pub struct ProjectOptions {
     pub category: String,
     /// MCP handling.
     pub mcp: McpPolicy,
+    /// Expose commands to Codex sessions as discoverable skills. Off for
+    /// reference-compatible exports, which require explicit invocation.
+    pub discover_commands: bool,
     /// Replacement for the Codex-contract bullet list in generated Source ->
     /// Codex READMEs (`None` = the text agent-plugins ships).
     pub contract_summary: Option<String>,
@@ -61,6 +64,7 @@ impl Default for ProjectOptions {
             plugin_root: ".".into(),
             category: "development".into(),
             mcp: McpPolicy::Keep,
+            discover_commands: false,
             contract_summary: None,
         }
     }
@@ -71,7 +75,7 @@ impl Default for ProjectOptions {
 /// Supported: Source -> Claude, Source -> Codex (agent-plugins' generator),
 /// Claude -> Codex (Canopy's projector), Codex -> Claude (best effort, see
 /// the crate docs), and `from == to` (identity, subject to
-/// [`ProjectOptions::mcp`]). Anything else is
+/// [`ProjectOptions::mcp`] and [`ProjectOptions::discover_commands`]). Anything else is
 /// [`ProjectionError::Unsupported`].
 pub fn project(
     plugin: &FileMap,
@@ -80,6 +84,9 @@ pub fn project(
     opts: &ProjectOptions,
 ) -> Result<FileMap, ProjectionError> {
     let mut out = match (from, to) {
+        (Layout::Codex, Layout::Codex) if opts.discover_commands => {
+            common::native_command_skills(plugin)?
+        }
         (a, b) if a == b => plugin.clone(),
         (Layout::Source, Layout::Claude) => from_source::to_claude(plugin, opts)?,
         (Layout::Source, Layout::Codex) => from_source::to_codex(plugin, opts)?,
@@ -139,7 +146,12 @@ pub fn projection_key(
     hasher.update(b"fleet-plugin-projection\0");
     hasher.update(PROJECTION_VERSION.to_be_bytes());
     hasher.update(input.as_bytes());
-    hasher.update([from as u8, to as u8, opts.mcp as u8]);
+    hasher.update([
+        from as u8,
+        to as u8,
+        opts.mcp as u8,
+        u8::from(opts.discover_commands),
+    ]);
     for s in [&opts.plugin_root, &opts.category] {
         hasher.update(s.as_bytes());
         hasher.update([0]);

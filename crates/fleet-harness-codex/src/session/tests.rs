@@ -2549,18 +2549,40 @@ async fn eof_mid_turn_fails_the_turn_and_exits_every_session_on_the_process() {
 
 #[tokio::test]
 async fn close_park_unloads_the_thread_and_ends_a_running_turn() {
+    close_running_turn(false).await;
+}
+#[tokio::test]
+async fn report_steer_during_shell_call_waits_for_close() {
+    close_running_turn(true).await;
+}
+async fn close_running_turn(report: bool) {
     let mut rig = rig(test_config());
     let mut server = None;
     let mut o = rig.open(&mut server, spec(), "th-1").await;
     let server = server.as_mut().unwrap();
-    start_turn(&o, server, "work").await;
+    let (turn, _) = start_turn(&o, server, "work").await;
     server
         .send(turn_notice("turn/started", "th-1", "inProgress"))
         .await;
 
+    if report {
+        let item = json!({"item": cmd_item("inProgress"), "startedAtMs": 1});
+        let start = thread_notice("item/started", "th-1", item);
+        server.send(start).await;
+        wait_for_tool_item(&mut o.events).await;
+        let input = TurnInput::text("report");
+        let call = o.session.steer_report(turn, RequestId::new(), input);
+        let (result, ()) = tokio::join!(call, async {
+            let request = server.expect("turn/steer").await;
+            server.reply(&request, json!({"turnId": "turn-1"})).await;
+        });
+        result.unwrap();
+        assert!(futures::FutureExt::now_or_never(server.recv()).is_none());
+    }
     let session = Arc::clone(&o.session);
     let close = tokio::spawn(async move { session.close(CloseMode::Park).await });
     let interrupt = server.expect("turn/interrupt").await;
+    assert_eq!(interrupt["params"]["turnId"], "turn-1");
     server.reply(&interrupt, json!({})).await;
     let unsub = server.expect("thread/archive").await;
     assert_eq!(unsub["params"], json!({"threadId": "th-1"}));
@@ -2587,6 +2609,24 @@ async fn close_park_unloads_the_thread_and_ends_a_running_turn() {
         o.session.interrupt().await,
         Err(HarnessError::Closed)
     ));
+}
+
+#[tokio::test]
+async fn wait_history_process_exit_requires_a_successful_stop() {
+    let mut rig = rig(test_config());
+    let mut server = None;
+    let opened = rig.open(&mut server, spec(), "thread").await;
+    let handle = super::test_registry::handle_of(&opened.session);
+    let mut session = with_command_mailbox(&handle, handle.cmd_tx.clone());
+    let (sender, stop) = tokio::sync::watch::channel(Some(Ok(())));
+    session.process_floor.stop = stop;
+    assert!(session.wait_history_process_exit().await);
+    let failure = CodexError::Shutdown("stop failed".into());
+    sender.send(Some(Err(failure))).unwrap();
+    assert!(!session.wait_history_process_exit().await);
+    sender.send(None).unwrap();
+    drop(sender);
+    assert!(!session.wait_history_process_exit().await);
 }
 
 #[tokio::test]
@@ -4373,6 +4413,21 @@ fn with_command_mailbox(
 }
 
 #[tokio::test]
+async fn a_closed_route_cannot_claim_a_turn() {
+    let mut rig = rig(test_config());
+    let mut server = None;
+    let opened = rig.open(&mut server, spec(), "th-1").await;
+    let session = super::test_registry::handle_of(&opened.session);
+    session.conn.drop_route("th-1");
+    let input = TurnInput::text("hello");
+    let send = session.start_turn_checked(TurnId::new(), input, None);
+    let closed = matches!(send.await, Err(HarnessError::NotDispatched(error)) if matches!(*error, HarnessError::Closed));
+    assert!(closed, "Closed route accepted");
+    let state = session.shared.lock();
+    assert!(state.turn.is_none() && state.pending_start_reply_count == 0);
+}
+
+#[tokio::test]
 async fn gate230_closed_command_queue_proves_no_turn_submitted() {
     let mut rig = rig(test_config());
     let mut server = None;
@@ -5650,6 +5705,17 @@ async fn a_moved_authority_epoch_refuses_the_turn_before_it_is_queued() {
     let counter = Arc::new(AtomicU64::new(0));
     let stale = AuthorityEpoch::now(Arc::clone(&counter));
     counter.fetch_add(1, Ordering::SeqCst);
+    let conn = super::test_registry::handle_of(&o.session).conn.clone();
+    let check = Arc::new(move |_: &mut dyn FnMut()| {
+        assert!(!conn.pending_unlocked(), "Late authority");
+        false
+    });
+    let last = AuthorityEpoch::now(counter.clone()).with_check(check);
+    let input = TurnInput::text("late refusal");
+    let turn = TurnId::new();
+    let send = o.session.start_turn_checked(turn, input, Some(last));
+    let denied = matches!(send.await, Err(HarnessError::AuthorityChanged));
+    assert!(denied, "Late authority");
     let refused = o
         .session
         .start_turn_checked(TurnId::new(), TurnInput::text("refused turn"), Some(stale))

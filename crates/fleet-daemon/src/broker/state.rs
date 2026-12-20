@@ -33,7 +33,7 @@ use fleet_core::model::{Delegation, DelegationStatus, DelegationWait, HarnessRef
 use fleet_core::{EndpointId, ProjectId, ReservationId, SessionId, Timestamp, TurnId, WorktreeId};
 use fleet_harness::LaunchCancellation;
 use fleet_store::broker_delivery::cutover::InputCommit;
-use fleet_store::broker_delivery::{EndEvidence, GenerationId};
+use fleet_store::broker_delivery::{EndEvidence, GenerationId, InputOwner};
 use fleet_store::slot_reservation::{ReservationIssuer, SlotReservation, SlotReservationProof};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -359,9 +359,11 @@ pub(crate) struct Run {
     /// This is in-memory broker state; the persisted `Delegation` stays unchanged.
     pub(crate) planned_mode: Option<PermissionMode>,
     pub(crate) reservation: Option<SlotReservation>,
+    pub(super) report_park_pending: bool,
     /// The run is being settled by the event consumer; other paths leave it.
     pub(crate) settling: bool,
     pub(crate) settlement_pending: bool,
+    pub(super) pending_expiry: Option<crate::sessions::OwnedEnd>,
     pub(super) settlement_waiters: Vec<oneshot::Sender<bool>>,
     pub(super) resume_after_stop: bool,
     pub(crate) pending_end: Option<Uuid>,
@@ -375,6 +377,7 @@ pub(crate) struct Run {
     pub(super) retry_wait: Option<RetryWait>,
     pub(super) submitting: Option<TurnStamp>,
     pub(super) wait_completion: Option<(TurnStamp, super::settle::Outcome)>,
+    pub(super) installing: Option<crate::sessions::OwnedEnd>,
     pub(super) owned_wait: Option<crate::sessions::OwnedEnd>,
     pub(super) failed_reports: HashSet<(SessionId, u32)>,
     pub(super) unresolved_delivery: BTreeSet<(SessionId, u32)>,
@@ -451,7 +454,14 @@ pub(super) enum ExpiryPhase {
     Armed,
     Checking,
     CheckingAgain,
+    Applying,
     Deferred,
+}
+
+pub(super) enum WaitView {
+    Installing(InputOwner),
+    Open(InputOwner),
+    Applying,
 }
 
 impl BackgroundWait {
@@ -478,8 +488,10 @@ impl Run {
             rec,
             planned_mode: None,
             reservation: None,
+            report_park_pending: false,
             settling: false,
             settlement_pending: false,
+            pending_expiry: None,
             settlement_waiters: Vec::new(),
             resume_after_stop: false,
             pending_end: None,
@@ -493,6 +505,7 @@ impl Run {
             retry_wait: None,
             submitting: None,
             wait_completion: None,
+            installing: None,
             owned_wait: None,
             failed_reports: HashSet::new(),
             unresolved_delivery: BTreeSet::new(),
@@ -560,6 +573,60 @@ impl Run {
         Some(retry.id)
     }
 
+    pub(super) fn matches_install(&self, end: crate::sessions::OwnedEnd) -> bool {
+        self.matches_owner(end.key)
+            && end.key.life == Some(end.turn.life)
+            && self.observed_turn() == Some(self.stamp(end.turn.turn))
+    }
+
+    pub(super) fn expiry_active(&self) -> bool {
+        self.pending_expiry.is_some() || matches!(self.timed_wait(), Some(WaitView::Applying))
+    }
+
+    pub(super) fn timed_wait(&self) -> Option<WaitView> {
+        if let Some(end) = self.installing
+            && self.matches_install(end)
+        {
+            return Some(WaitView::Installing(end.key));
+        }
+        let end = self.owned_wait?;
+        let wait = self.background_wait.as_ref()?;
+        let mut proof = wait.proof?;
+        if wait.phase == ExpiryPhase::Armed
+            && end.key.life == Some(end.key.revision)
+            && u64::try_from(end.key.revision).ok() == Some(self.reopen_revision)
+        {
+            proof.key.life = end.key.life;
+        }
+        if wait.epoch != self.background_epoch
+            || proof != end
+            || !matches!(end.evidence, EndEvidence::Waiting(_))
+            || end.key.reservation.is_none()
+            || end.key.parent != Some(self.rec.parent)
+            || end.key.generation != Some(self.rec.generation)
+        {
+            return None;
+        }
+        if wait.phase == ExpiryPhase::Applying {
+            return Some(WaitView::Applying);
+        }
+        let (stamp, _) = self.wait_completion.as_ref()?;
+        (stamp.generation == self.rec.generation
+            && stamp.reservation == end.key.reservation
+            && stamp.turn == end.turn.turn
+            && self.observed_turn() == Some(*stamp))
+        .then_some(WaitView::Open(end.key))
+    }
+
+    pub(super) fn another_turn_waits(&self, turn: fleet_store::broker_delivery::TurnStamp) -> bool {
+        match self.timed_wait() {
+            Some(WaitView::Installing(_)) => self.installing,
+            Some(WaitView::Open(_)) => self.owned_wait,
+            _ => None,
+        }
+        .is_some_and(|end| end.turn != turn)
+    }
+
     pub(super) fn installed_timed_wait(&self) -> Option<(crate::sessions::OwnedEnd, u64)> {
         let proof = self.owned_wait?;
         let (stamp, _) = self.wait_completion.as_ref()?;
@@ -616,6 +683,7 @@ impl Run {
                 .observed_turn()
                 .is_none_or(|current| current.turn != turn)
         {
+            self.report_park_pending = false;
             self.submitting = Some(self.stamp(turn));
         }
         true
@@ -625,6 +693,7 @@ impl Run {
         if self.settling || self.turn.is_some_and(|current| current.turn == turn) {
             return;
         }
+        self.report_park_pending = false;
         self.turn = Some(
             self.submitting
                 .take()
@@ -632,6 +701,7 @@ impl Run {
                 .unwrap_or_else(|| self.stamp(turn)),
         );
         self.wait_completion = None;
+        self.installing = None;
         self.pending_retry = None;
         self.retry_wait = None;
         self.background_wait = None;
@@ -639,6 +709,8 @@ impl Run {
 
     pub(super) fn reset_turns(&mut self, keep_wait: bool) {
         self.turn_life = Uuid::now_v7();
+        self.pending_expiry = None;
+        self.installing = None;
         self.delivery_teardown = None;
         self.turn = None;
         self.submitting = None;
@@ -648,6 +720,7 @@ impl Run {
                 self.turn = Some(*stamp);
             }
         } else {
+            self.report_park_pending = false;
             self.wait_completion = None;
             self.owned_wait = None;
             self.retry_sender = None;
@@ -693,7 +766,7 @@ pub(crate) struct NoticeEntry {
     pub(crate) generation: u32,
     pub(crate) status: DelegationStatus,
     pub(crate) title: CompactString,
-    pub(crate) reason: Option<CompactString>,
+    pub(crate) reason: Option<(CompactString, bool)>,
     pub(crate) timing: ReportTiming,
     pub(crate) busy_steer_at: Option<Instant>,
     /// Whether it may be a notice turn of its own (see [`Hold`]).
@@ -999,6 +1072,11 @@ impl Notices {
                 .is_none_or(|seen| !seen.contains(&key))
         {
             self.add_unique(entry, now);
+        } else if matches!(entry.reason, Some((_, true)))
+            && let Some(queued) = self.entries.iter_mut().find(|item| item.key() == key)
+            && let Some((_, released)) = &mut queued.reason
+        {
+            *released = true;
         }
     }
 
@@ -1124,6 +1202,9 @@ impl Notices {
             self.reports.entry(e.key()).or_insert(e.timing);
             if let Some(&i) = queued.get(&e.key()) {
                 let q = &mut self.entries[i];
+                if matches!(e.reason, Some((_, true))) {
+                    q.reason = e.reason;
+                }
                 if q.hold == Hold::No {
                     q.hold = e.hold;
                 }
@@ -1209,11 +1290,12 @@ enum MailPhase {
     },
 }
 
-/// The verdict records the adapter result for one submission.
+/// The verdict records the adapter or provider result for one submission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MailVerdict {
     Sent,
     Refused,
+    Cancelled,
     Unknown,
 }
 
@@ -1223,7 +1305,7 @@ pub(crate) enum MailEvidence {
     WriterResult(Uuid, InputCommit),
     Submit(Uuid),
     Adapter(Uuid, MailVerdict),
-    Receipt(Uuid, Option<fleet_core::ItemId>),
+    Receipt(Uuid, MailVerdict),
 }
 
 pub(super) type MailWait = (ActorLife, tokio_util::sync::DropGuard);
@@ -1272,6 +1354,7 @@ pub(crate) enum Away {
 /// Everything under the broker's mutex.
 #[derive(Default)]
 pub(crate) struct State {
+    pub(super) terminal_epoch: u64,
     pub(crate) trees: HashMap<SessionId, Tree>,
     pub(crate) runs: HashMap<SessionId, Run>,
     pub(super) idle_wait_grants: HashMap<SessionId, (crate::sessions::OwnedEnd, u64)>,
@@ -1280,6 +1363,7 @@ pub(crate) struct State {
     pub(super) person_receipts:
         HashMap<(SessionId, CompactString), std::sync::Arc<super::person_send::PersonSendReceipt>>,
     pub(super) settlement_epoch: u64,
+    pub(super) released_waits: VecDeque<(SessionId, SessionId, u32)>,
     pub(crate) kids: HashMap<SessionId, u32>,
     pub(crate) notices: HashMap<SessionId, Notices>,
     pub(super) startup_wakes: Option<HashSet<SessionId>>,
@@ -1287,6 +1371,8 @@ pub(crate) struct State {
     pub(crate) mail: HashMap<SessionId, VecDeque<Mail>>,
     // The claimed prefix stays in the queue and counts against both caps.
     mail_claims: HashMap<SessionId, MailClaim>,
+    // A refusal holds the prefix through idle wakes until new mail or a person turn.
+    pub(super) mail_refused: HashSet<SessionId>,
     pub(super) mail_waits: HashMap<SessionId, MailWait>,
     /// Parents that cannot take a notice now (see [`Away`]).
     pub(crate) away: HashMap<SessionId, Away>,
@@ -1425,6 +1511,7 @@ impl State {
                 self.runs
                     .get(&e.child)
                     .is_some_and(|r| r.rec.generation > e.generation)
+                    || matches!(e.reason, Some((_, true)))
             })
             .map(|e| NoticeEntry {
                 hold: Hold::ForPerson,
@@ -2101,6 +2188,9 @@ impl State {
         on_idle: bool,
         actor: Option<crate::sessions::MailActor>,
     ) -> Option<Life> {
+        if self.mail_refused.contains(&to) {
+            return None;
+        }
         if let Some(claim) = self.mail_claims.get_mut(&to) {
             claim.idle_pending |= on_idle;
             return None;
@@ -2199,13 +2289,9 @@ impl State {
                     attempt: current,
                     outcome,
                 },
-                MailEvidence::Receipt(submission, item),
+                MailEvidence::Receipt(submission, verdict),
             ) if *current == submission => {
-                *outcome = Some(if item.is_some() {
-                    MailVerdict::Sent
-                } else {
-                    MailVerdict::Refused
-                });
+                *outcome = Some(verdict);
             }
             _ => return false,
         }
@@ -2216,6 +2302,16 @@ impl State {
         self.mail_claims
             .get(&to)
             .is_some_and(|claim| claim.token == token)
+    }
+
+    /// Transfers the prefix to the receipt owner and fences the old worker.
+    pub(super) fn transfer_mail(&mut self, to: SessionId, token: Life) -> Option<Life> {
+        if !self.mail_claim_is_current(to, token) {
+            return None;
+        }
+        let next = self.new_life();
+        self.mail_claims.get_mut(&to)?.token = next;
+        Some(next)
     }
 
     /// Returns the pending idle notice for the claim that settled.
@@ -2256,6 +2352,7 @@ impl State {
         }
         self.queued_bytes += mail.text.len();
         queue.push_back(mail);
+        self.mail_refused.remove(&to);
         Ok(())
     }
 
@@ -2265,6 +2362,7 @@ impl State {
         let mail = queue.pop_front();
         if queue.is_empty() {
             self.mail.remove(&to);
+            self.mail_refused.remove(&to);
         }
         if let Some(m) = &mail {
             self.queued_bytes = self.queued_bytes.saturating_sub(m.text.len());
@@ -2275,6 +2373,7 @@ impl State {
     /// Every message waiting for `to`, oldest first.
     pub(crate) fn take_mail(&mut self, to: SessionId) -> Vec<Mail> {
         self.mail_claims.remove(&to);
+        self.mail_refused.remove(&to);
         self.mail_waits.remove(&to);
         let taken: Vec<Mail> = self.mail.remove(&to).map(Vec::from).unwrap_or_default();
         let bytes: usize = taken.iter().map(|m| m.text.len()).sum();
@@ -2367,6 +2466,12 @@ mod tests {
                 MailPhase::InputCommitted => true,
                 _ => panic!("expected a held or committed mail claim"),
             }
+        }
+
+        pub(in crate::broker) fn mail_idle_pending(&self, session: SessionId) -> bool {
+            self.mail_claims
+                .get(&session)
+                .is_some_and(|claim| claim.idle_pending)
         }
 
         pub(in crate::broker) fn mail_submission(

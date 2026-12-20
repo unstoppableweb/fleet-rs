@@ -202,6 +202,12 @@ pub enum HarnessEvent {
         /// The harness's user item for it, when taken.
         item: Option<fleet_core::ItemId>,
     },
+    /// The input ended without proof of whether the provider took it.
+    InputDeliveryUnknown {
+        echo: fleet_core::ItemId,
+        /// The provider answered with cancellation, rather than the transport closing.
+        cancelled: bool,
+    },
     /// Provider HTTP status for a retryable turn failure.
     RetryHint { status: u16 },
     /// The Codex provider reports that the model is at capacity for the turn.

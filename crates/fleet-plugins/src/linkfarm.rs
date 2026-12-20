@@ -9,10 +9,9 @@
 //! <store>/live/<owner-digest>/<plugin-name>  ->  ../../roots/<sha256>
 //! ```
 //!
-//! Switching the plugin on, off or to a different skill selection is an
-//! atomic swap of one symlink (create beside it, `rename` over it), followed
-//! by the harness's own reload. Nothing under `roots/` is touched, and two
-//! sessions never share a farm.
+//! Each link is published by atomic rename. A harness that reads paths during
+//! reload needs an immutable path for additions and a fresh farm on restart
+//! for replacements. Nothing under `roots/` is touched or shared for writing.
 
 use std::fs;
 use std::io;

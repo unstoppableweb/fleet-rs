@@ -510,7 +510,7 @@ impl CodexSession {
     /// at the moment the turn was reserved.
     fn turn_params(
         &self,
-        st: &mut SharedState,
+        st: &SharedState,
         turn: TurnId,
         input: Vec<UserInput>,
     ) -> TurnStartParams {
@@ -551,14 +551,10 @@ impl CodexSession {
     /// default-mode instructions, once; otherwise nothing.
     fn collaboration_mode(
         &self,
-        st: &mut SharedState,
+        st: &SharedState,
         mode: PermissionMode,
     ) -> Option<CollaborationMode> {
         let plan = mode == PermissionMode::Plan;
-        if !plan {
-            // A turn outside plan mode settles any proposal.
-            st.proposal_outstanding = false;
-        }
         let model = st
             .model_override
             .clone()
@@ -582,7 +578,6 @@ impl CodexSession {
             let instructions =
                 plan_turn_instructions(self.cfg.developer_instructions.as_deref(), proposal);
             let settings = settings(Cow::Owned(instructions));
-            st.plan_sent = true;
             Some(CollaborationMode {
                 mode: "plan",
                 settings,
@@ -592,7 +587,6 @@ impl CodexSession {
             // an explicit instruction revokes the plan-mode restrictions
             // its history still holds.
             let settings = settings(Cow::Borrowed(DEFAULT_MODE_DEVELOPER_INSTRUCTIONS));
-            st.plan_sent = false;
             Some(CollaborationMode {
                 mode: "default",
                 settings,
@@ -626,6 +620,12 @@ impl HarnessSession for CodexSession {
 
     fn os_pid(&self) -> Option<u32> {
         self.os_pid
+    }
+
+    async fn wait_history_process_exit(&self) -> bool {
+        let mut stop = self.process_floor.stop.clone();
+        let result = stop.wait_for(Option::is_some).await;
+        matches!(result.as_deref(), Ok(Some(Ok(()))))
     }
 
     async fn start_turn(&self, turn: TurnId, input: TurnInput) -> Result<(), HarnessError> {
@@ -672,10 +672,22 @@ impl HarnessSession for CodexSession {
                 .not_dispatched());
             }
             check_admission(self.build_check.as_ref())?;
-            AuthorityEpoch::check(epoch.as_ref())?;
-            st.attach(&given);
+            let params = self.turn_params(&st, turn, input);
+            let conn = &self.conn;
+            let start = conn.submit_turn_start(slot, &params, turn, epoch.as_ref());
+            let submitted = match start {
+                Ok(sent) => sent,
+                Err(HarnessError::AuthorityChanged) => return Err(HarnessError::AuthorityChanged),
+                Err(error) => return Err(error.not_dispatched()),
+            };
             let mode_before = Some((st.plan_sent, st.proposal_outstanding));
-            let params = self.turn_params(&mut st, turn, input);
+            if st.mode != PermissionMode::Plan {
+                st.proposal_outstanding = false;
+            }
+            if let Some(mode) = &params.collaboration_mode {
+                st.plan_sent = mode.mode == "plan";
+            }
+            st.attach(&given);
             st.start_echo(turn, given.meta.echo());
             st.turn = Some(ActiveTurn {
                 mode_before,
@@ -688,11 +700,9 @@ impl HarnessSession for CodexSession {
                     .as_ref()
                     .is_some_and(|m| m.mode == "plan"),
             });
-            // A connection that closed meanwhile fails the turn in the actor,
-            // as a failed `turn/start` does.
             let cmd = Cmd::StartTurn {
                 fleet: turn,
-                submitted: self.conn.submit_turn_start(slot, &params, turn),
+                submitted: Ok(submitted),
                 deadline: Instant::now() + self.cfg.rpc_timeout(),
             };
             st.pending_start_reply_count += 1;

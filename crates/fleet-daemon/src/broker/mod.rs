@@ -28,8 +28,8 @@
 //! parent hear about it. Notices therefore travel one level up at a time.
 //! A completed turn with live harness background work also keeps its generation
 //! running/idle until a follow-up ends without work. Clearing the task set alone
-//! does not settle it. A one-hour wait bounds a missing follow-up: expiry stops
-//! the session and fails the run with `background_wait_timeout`.
+//! does not settle it. After one hour the wait fails with `background_wait_timeout`.
+//! The session continues.
 //!
 //! # Where state lives
 //!
@@ -179,6 +179,11 @@ impl FollowupDispatch {
 /// An event the session hooks hand to the consumer task.
 enum HookEvent {
     Started(SessionId),
+    BackgroundReclaimed {
+        child: SessionId,
+        parent: SessionId,
+        processes: crate::reach::Grant,
+    },
     BackgroundExpired {
         child: SessionId,
         generation: u32,
@@ -323,6 +328,7 @@ pub(crate) struct Gates {
     pub(crate) settlement_published: crate::test_gate::Gate,
     pub(crate) settlement_report_visible: crate::test_gate::Gate<u32>,
     pub(crate) wait_write_failed: crate::test_gate::Gate<(uuid::Uuid, uuid::Uuid)>,
+    pub(crate) install_released: crate::test_gate::Gate,
     pub(crate) settlement_receipt_ready: crate::test_gate::Gate,
     /// A `fleet_delegate` call of this parent, after its awaits and before
     /// it takes the state lock to decide admission.
@@ -699,8 +705,12 @@ impl SessionHooks for Hooks {
             }
             let check = inner.state.lock().runs.get_mut(&session).and_then(|run| {
                 let proof = run.owned_wait?;
+                let open = matches!(run.timed_wait(), Some(state::WaitView::Open(_)));
                 let wait = run.background_wait.as_mut()?;
                 let same_life = life == Some((proof.key.incarnation, proof.key.life?));
+                if same_life && open {
+                    wait.proof = Some(proof);
+                }
                 if !same_life || wait.proof != Some(proof) || wait.epoch != run.background_epoch {
                     return None;
                 }
@@ -798,6 +808,18 @@ impl SessionHooks for Hooks {
         }
     }
 
+    fn background_reclaimed(&self, child: SessionId, parent: SessionId, cap: crate::reach::Grant) {
+        if let Some(inner) = self.0.upgrade()
+            && !inner.closing()
+        {
+            let _ = inner.events.send(HookEvent::BackgroundReclaimed {
+                child,
+                parent,
+                processes: cap,
+            });
+        }
+    }
+
     fn session_ended(&self, event: SessionEnd) {
         if let Some(inner) = self.0.upgrade() {
             // Synchronously: the harness is gone, so its token must stop
@@ -821,11 +843,18 @@ impl SessionHooks for Hooks {
         }
     }
 
-    fn report_wait_exit_unconfirmed(&self, session: SessionId) {
+    fn report_wait_exit(&self, session: SessionId, parked: bool) {
         if let Some(inner) = self.0.upgrade() {
             inner.routes.revoke(session);
             let mut st = inner.state.lock();
             st.senders.remove(&session);
+            if parked {
+                if let Some(run) = st.runs.get_mut(&session) {
+                    run.report_park_pending = run.reservation.is_some();
+                }
+                st.park_mail(session);
+                return;
+            }
             st.away.insert(session, state::Away::Stopped);
             st.drop_batch(session);
             st.take_mail(session);
@@ -869,6 +898,23 @@ impl SessionHooks for Hooks {
         self.0
             .upgrade()
             .is_some_and(|inner| inner.state.lock().runs.contains_key(&session))
+    }
+
+    fn holds_followup(&self, session: SessionId, life: Option<(i64, i64)>) -> bool {
+        use state::WaitView::{Installing, Open};
+
+        self.0.upgrade().is_some_and(|inner| {
+            let state = inner.state.lock();
+            let run = state.runs.get(&session);
+            if inner.delivery.get().is_none() {
+                return run.is_some_and(|run| !run.settling);
+            }
+            matches!(
+                run.and_then(state::Run::timed_wait),
+                Some(Installing(key) | Open(key))
+                    if life.is_some() && life == key.life.map(|id| (key.incarnation, id))
+            )
+        })
     }
 
     fn protect_idle_wait(&self, session: SessionId, life: (i64, i64)) -> Option<bool> {

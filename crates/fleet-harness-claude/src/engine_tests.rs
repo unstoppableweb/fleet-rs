@@ -226,6 +226,7 @@ fn tag(e: &HarnessEvent) -> String {
         HarnessEvent::CapacityHint { turn } => format!("capacity_hint:{turn}"),
         HarnessEvent::SteerEcho { .. } => "steer_echo".into(),
         HarnessEvent::InputSettled { item, .. } => format!("settled:{}", item.is_some()),
+        HarnessEvent::InputDeliveryUnknown { .. } => "input_delivery_unknown".into(),
         HarnessEvent::HistoryTurnClosed(_) => "history_turn_closed".into(),
         HarnessEvent::ToolApprovalDisplay(_) | HarnessEvent::ToolWithApprovalDisplay { .. } => {
             "tool_approval_display".into()
@@ -274,6 +275,7 @@ fn tags(events: &[HarnessEvent]) -> Vec<String> {
 }
 
 struct RigOptions {
+    delegate: bool,
     tools: Option<Arc<dyn ToolHost>>,
     managed: Option<Arc<ManagedMcp>>,
     limits: Limits,
@@ -313,6 +315,7 @@ impl ProcessControl for UnreapedProcess {
 impl Default for RigOptions {
     fn default() -> Self {
         Self {
+            delegate: false,
             tools: None,
             managed: None,
             limits: Limits {
@@ -365,6 +368,7 @@ fn rig(opts: RigOptions) -> Rig {
         ew,
         Params {
             build_check: None,
+            delegate: opts.delegate,
             shared: Arc::clone(&shared),
             sink,
             tools: opts.tools,
@@ -4073,6 +4077,177 @@ async fn restricted_modes_still_prompt_for_heredocs_and_plan_exit() {
                 "{mode:?} {tool}"
             );
         }
+    }
+}
+
+fn plan_delegate() -> Rig {
+    let mut options = RigOptions {
+        delegate: true,
+        mode: PermissionMode::Plan,
+        ..RigOptions::default()
+    };
+    options.limits.interrupt_timeout = Duration::from_secs(1);
+    rig(options)
+}
+
+fn exit_plan_request() -> Value {
+    json!({"type":"control_request", "request_id":"exit", "request":{
+        "subtype":"can_use_tool", "tool_name":"ExitPlanMode", "input":{"plan":"Proposed text"}
+    }})
+}
+
+async fn capture_plan(rig: &mut Rig) {
+    rig.cli.send(&exit_plan_request().to_string()).await;
+    let reply = rig.cli.recv().await;
+    assert_eq!(reply["response"]["request_id"], "exit");
+    assert_eq!(reply["response"]["response"]["behavior"], "deny");
+    assert_eq!(reply["response"]["response"]["interrupt"], true);
+}
+
+fn assert_no_plan_report(events: &[HarnessEvent]) {
+    assert!(
+        !tags(events)
+            .iter()
+            .any(|tag| tag == "item:plan" || tag == "notice:plan_reported")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn delegate_plan_exit_is_turn_local_and_a_real_interrupt_wins() {
+    let mut rig = plan_delegate();
+    for stop in [false, true] {
+        rig.start("plan").await;
+        let pending = ask(&mut rig, "other", &json!([])).await;
+        capture_plan(&mut rig).await;
+        assert_eq!(rig.cli.recv().await["response"]["request_id"], "other");
+        assert_eq!(rig.shared.approvals.lock().len(), 0);
+        if stop {
+            rig.session.interrupt().await.unwrap();
+            let request = rig.cli.recv().await;
+            assert_eq!(request["request"], json!({"subtype":"interrupt"}));
+            rig.cli.ack(&request, json!({})).await;
+        }
+        rig.cli.send(IDLE).await;
+        let events = rig.events.until_turn_end().await;
+        assert!(kinds(&events).iter().any(|event| matches!(event,
+            EventKind::ApprovalResolved { request, decision: Decision::Cancelled } if *request == pending.id
+        )));
+        let tags = tags(&events);
+        assert!(!tags.iter().any(|tag| tag == "approval_requested"));
+        assert_eq!(tags.iter().any(|tag| tag == "item:plan"), !stop);
+        if stop {
+            assert_eq!(turn_ends(&events), [&TurnOutcome::Interrupted]);
+        } else {
+            assert_eq!(turn_ends(&events), [&TurnOutcome::Completed]);
+        }
+    }
+
+    rig.start("follow up").await;
+    let mut empty = exit_plan_request();
+    empty["request"]["input"]["plan"] = json!(" \n");
+    rig.cli.send(&empty.to_string()).await;
+    let (_, request) = rig.events.until_approval().await;
+    assert!(
+        matches!(request.subject, ApprovalSubject::Tool { name, .. } if name == "ExitPlanMode")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupt_after_plan_capture_cancels_queued_steers_and_times_out_only_the_turn() {
+    let mut rig = plan_delegate();
+    let (turn, _) = rig.start("plan").await;
+    let queued = steer(&mut rig, "revise the plan").await;
+    capture_plan(&mut rig).await;
+    rig.session.interrupt().await.unwrap();
+    let request = rig.cli.recv().await;
+    assert_eq!(
+        request["request"],
+        json!({"subtype":"interrupt", "cancel_queued":true})
+    );
+    rig.cli
+        .ack(&request, json!({"still_queued":[], "cancelled":[queued]}))
+        .await;
+    let events = rig.events.until_turn_end().await;
+    assert!(matches!(events.last(), Some(HarnessEvent::LocalTurnEnd {
+        turn: ended, outcome: TurnOutcome::Interrupted, ..
+    }) if *ended == turn));
+    assert_no_plan_report(&events);
+    rig.send_handled(IDLE).await;
+    rig.start("new turn").await;
+    rig.cli.send(RESULT_OK).await;
+    let events = rig.events.until_turn_end().await;
+    assert_eq!(turn_ends(&events), [&TurnOutcome::Completed]);
+    assert_no_plan_report(&events);
+}
+
+#[tokio::test(start_paused = true)]
+async fn delegate_plan_finish_timeout_without_a_stop_is_a_protocol_failure() {
+    let mut rig = plan_delegate();
+    rig.start("plan").await;
+    capture_plan(&mut rig).await;
+    let events = rig.events.until_turn_end().await;
+    assert!(matches!(turn_ends(&events).as_slice(),
+        [TurnOutcome::Failed { message, retryable: false }] if message.contains("protocol error")
+    ));
+    assert_no_plan_report(&events);
+    assert!(matches!(
+        rig.events.next().await,
+        HarnessEvent::Exited { error: Some(_) }
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn delegate_plan_capture_preserves_api_failure_and_unexpected_exit() {
+    let mut rig = plan_delegate();
+    rig.start("plan").await;
+    capture_plan(&mut rig).await;
+    rig.cli
+        .send(r#"{"type":"result","subtype":"success","is_error":true,"result":"overloaded","api_error_status":529}"#)
+        .await;
+    let events = rig.events.until_turn_end().await;
+    assert_eq!(
+        turn_ends(&events),
+        [&TurnOutcome::Failed {
+            message: "overloaded".into(),
+            retryable: true,
+        }]
+    );
+    assert_no_plan_report(&events);
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    rig.start("retry").await;
+    capture_plan(&mut rig).await;
+    rig.cli.exit().await;
+    let events = rig.events.until_turn_end().await;
+    assert!(matches!(turn_ends(&events).as_slice(),
+        [TurnOutcome::Failed { message, .. }] if message.contains("exited unexpectedly")
+    ));
+    assert_no_plan_report(&events);
+}
+
+#[tokio::test]
+async fn delegate_plan_capture_excludes_native_subagents_and_other_modes() {
+    let mut sidechain = exit_plan_request();
+    sidechain["parent_tool_use_id"] = json!("task");
+    let mut subagent = exit_plan_request();
+    subagent["request"]["agent_id"] = json!("worker");
+    for (mode, request) in [
+        (PermissionMode::Plan, sidechain),
+        (PermissionMode::Plan, subagent),
+        (PermissionMode::Ask, exit_plan_request()),
+    ] {
+        let mut rig = rig(RigOptions {
+            delegate: true,
+            mode,
+            ..RigOptions::default()
+        });
+        rig.start("review").await;
+        rig.cli.send(&request.to_string()).await;
+        let (_, approval) = rig.events.until_approval().await;
+        assert!(
+            matches!(&approval.subject, ApprovalSubject::Tool { name, input, .. }
+                if name == "ExitPlanMode" && input["plan"] == "Proposed text")
+        );
     }
 }
 

@@ -800,6 +800,10 @@ pub(super) fn project_owner_release(
     deps: &crate::kernel::Deps,
     operation: Uuid,
     generation: GenerationId,
+    stop: Option<(
+        Arc<super::Inner>,
+        fleet_store::broker_delivery::OwnerSnapshot,
+    )>,
 ) {
     let (store, bus, shutdown) = (deps.store.clone(), deps.bus.clone(), deps.shutdown.clone());
     tokio::spawn(async move {
@@ -818,7 +822,10 @@ pub(super) fn project_owner_release(
             () = shutdown.cancelled() => return,
             receipt = receipt => receipt,
         };
-        if receipt.is_some() {
+        if let Some(receipt) = receipt {
+            if let Some((inner, owner)) = stop {
+                tokio::spawn(inner.finish_wait_stop(owner, receipt));
+            }
             project_settlement(&store, &bus, &shutdown, operation, generation).await;
         }
     });

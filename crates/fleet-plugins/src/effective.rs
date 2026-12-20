@@ -142,6 +142,7 @@ fn build(
         target,
         &ProjectOptions {
             mcp: McpPolicy::Keep,
+            discover_commands: target == Layout::Codex && !parsed.commands.is_empty(),
             ..ProjectOptions::default()
         },
     )?;

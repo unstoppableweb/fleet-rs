@@ -384,6 +384,8 @@ pub struct InstanceLock {
     #[cfg(unix)]
     _file: FileLock,
     #[cfg(windows)]
+    pipe_name_file: Option<std::fs::File>,
+    #[cfg(windows)]
     file: Arc<std::fs::File>,
     #[cfg(windows)]
     run_dir: std::fs::File,
@@ -391,6 +393,10 @@ pub struct InstanceLock {
     home_id: fleet_core::win_fs::StableFileId,
     #[cfg(windows)]
     pipe: PathBuf,
+    #[cfg(windows)]
+    instance_id: fleet_protocol::Nonce,
+    #[cfg(windows)]
+    creation_time: u64,
     #[cfg(unix)]
     starting: Option<PathBuf>,
     #[cfg(windows)]
@@ -556,6 +562,21 @@ fn prepare_and_pin_home_and_run(
     Ok((home_id, run_pin))
 }
 
+#[cfg(windows)]
+fn read_pinned_pipe_name(mut file: &std::fs::File) -> std::io::Result<PathBuf> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    file.take(129).read_to_end(&mut bytes)?;
+    if bytes.len() > 128 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "persisted named pipe path exceeds size limit",
+        ));
+    }
+    win_pipe::validate_pipe_path(&bytes)
+}
+
 #[cfg(not(any(unix, windows)))]
 impl InstanceLock {
     /// Not implemented on this platform.
@@ -615,6 +636,11 @@ impl InstanceLock {
     }
 
     #[cfg(windows)]
+    pub(crate) const fn instance_id(&self) -> fleet_protocol::Nonce {
+        self.instance_id
+    }
+
+    #[cfg(windows)]
     pub(crate) const fn run_dir(&self) -> &std::fs::File {
         &self.run_dir
     }
@@ -652,7 +678,9 @@ impl InstanceLock {
         #[cfg(unix)]
         files::ensure_run_dir(&paths.run_dir)?;
         #[cfg(windows)]
-        let file = files::acquire_lock(&run_dir_h, &paths.run_dir).await?;
+        let file =
+            files::acquire_instance_lock_file(&run_dir_h, &paths.run_dir, files::LOCK_RETRY_BUDGET)
+                .await?;
         #[cfg(unix)]
         let file = FileLock::adopt(files::acquire_lock(&paths.run_dir, &paths.socket).await?);
         #[cfg(unix)]
@@ -684,6 +712,7 @@ impl InstanceLock {
             // Build `InstanceLock` inside the blocking task while holding `file`.
             // Dropping `InstanceLock` on cancellation removes `starting.json` before releasing `fleetd.lock`.
             tokio::task::spawn_blocking(move || {
+                use fleet_core::win_ipc_acl as acl;
                 before_sweep();
                 let pipe_file = abs_run.join(win_pipe::PIPE_NAME_FILE);
                 let stored = win_pipe::read_pipe_name_in_dir(&run_dir_h)
@@ -711,10 +740,51 @@ impl InstanceLock {
                 let swept_shared_session =
                     crate::win_fs::sweep_private_staging_leftovers_in(&run_dir_h)
                         .map_err(|e| ServerError::io("sweep run dir", &run_dir, e))?;
+                let pf = std::ffi::OsStr::new(win_pipe::PIPE_NAME_FILE);
                 if need_write {
                     let pipe_text = pipe.to_string_lossy();
-                    let pf = std::ffi::OsStr::new(win_pipe::PIPE_NAME_FILE);
                     files::write_atomic_in_dir(&run_dir_h, &pipe_file, pf, pipe_text.as_bytes())?;
+                }
+                let pin_dl = std::time::Instant::now() + acl::SHARING_RETRY_BUDGET;
+                let pipe_name_file = acl::open_private_read_in_dir(
+                    &run_dir_h,
+                    pf,
+                    fleet_core::win_fs::SHARE_READ,
+                    pin_dl,
+                )
+                .map_err(|e| ServerError::io("pin named pipe name", &pipe_file, e))?;
+                let pinned_pipe = read_pinned_pipe_name(&pipe_name_file)
+                    .map_err(|e| ServerError::io("verify pinned pipe name", &pipe_file, e))?;
+                if pinned_pipe != pipe {
+                    return Err(ServerError::io(
+                        "verify pinned pipe name",
+                        &pipe_file,
+                        std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "run/pipe-name changed before pin",
+                        ),
+                    ));
+                }
+                let instance_id = fleet_protocol::Nonce::random();
+                let creation_time = acl::current_process_creation_time()
+                    .map_err(|e| ServerError::io("read process creation time", &run_dir, e))?;
+                let holder = acl::LockHolder::new(
+                    std::process::id(),
+                    creation_time,
+                    pinned_pipe.to_string_lossy().into_owned(),
+                    instance_id.as_bytes(),
+                );
+                {
+                    let (_write_guard, rem) = files::lock_holder_write_guard(
+                        &run_dir_h,
+                        &run_dir,
+                        &file,
+                        files::LOCK_RETRY_BUDGET,
+                    )?;
+                    holder
+                        .write_to_file(&file)
+                        .map_err(|e| ServerError::io("write lock holder", &run_dir, e))?;
+                    files::lock_marker_exclusive_blocking(&run_dir_h, &run_dir, &file, rem)?;
                 }
                 let sf = std::ffi::OsStr::new("starting.json");
                 let wr = files::write_atomic_in_dir(&run_dir_h, &p, sf, status.as_bytes());
@@ -726,10 +796,13 @@ impl InstanceLock {
                     }
                 };
                 Ok::<_, ServerError>(Self {
+                    pipe_name_file: Some(pipe_name_file),
                     file: Arc::new(file),
                     run_dir: run_dir_h,
                     home_id,
-                    pipe,
+                    pipe: pinned_pipe,
+                    instance_id,
+                    creation_time,
                     starting,
                     mcp_token_id: std::sync::OnceLock::new(),
                     swept_shared_session,
@@ -768,6 +841,10 @@ impl Drop for InstanceLock {
         // Still holding the instance lock: a successor cannot publish its
         // marker until this one has been removed.
         self.startup_complete();
+        #[cfg(windows)]
+        {
+            self.pipe_name_file = None;
+        }
     }
 }
 
@@ -906,19 +983,69 @@ impl Server {
             let listener = match bind_pipe(socket_buf.clone()) {
                 Ok(l) => l,
                 Err(e) if e.is_first_instance_denied() => {
+                    use fleet_core::win_ipc_acl as acl;
                     tracing::warn!(
                         "first-instance named pipe creation from run/pipe-name was denied; rotating pipe name"
                     );
                     let fresh = win_pipe::generate_pipe_path();
                     let pf = std::ffi::OsStr::new(win_pipe::PIPE_NAME_FILE);
+                    let (write_guard, rem) = files::lock_holder_write_guard(
+                        lock.run_dir(),
+                        &paths.run_dir,
+                        &lock.file,
+                        files::LOCK_RETRY_BUDGET,
+                    )?;
+                    acl::unlock_range(&lock.file, acl::LOCK_MARKER_OFFSET, acl::LOCK_MARKER_LEN)
+                        .map_err(|err| {
+                            ServerError::io("unlock lock marker", &paths.run_dir, err)
+                        })?;
+                    lock.pipe_name_file = None;
                     files::write_atomic_in_dir(
                         lock.run_dir(),
                         &paths.pipe_name,
                         pf,
                         fresh.to_string_lossy().as_bytes(),
                     )?;
-                    socket_buf = fresh;
+                    let pin_dl = std::time::Instant::now() + acl::SHARING_RETRY_BUDGET;
+                    let pin = acl::open_private_read_in_dir(
+                        lock.run_dir(),
+                        pf,
+                        fleet_core::win_fs::SHARE_READ,
+                        pin_dl,
+                    )
+                    .map_err(|err| ServerError::io("pin named pipe name", &paths.pipe_name, err))?;
+                    let pinned_pipe = read_pinned_pipe_name(&pin).map_err(|err| {
+                        ServerError::io("verify pinned pipe name", &paths.pipe_name, err)
+                    })?;
+                    if pinned_pipe != fresh {
+                        return Err(ServerError::io(
+                            "verify pinned pipe name",
+                            &paths.pipe_name,
+                            std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "run/pipe-name changed before pin",
+                            ),
+                        ));
+                    }
+                    lock.pipe_name_file = Some(pin);
+                    socket_buf = pinned_pipe;
                     lock.pipe.clone_from(&socket_buf);
+                    let holder = acl::LockHolder::new(
+                        std::process::id(),
+                        lock.creation_time,
+                        socket_buf.to_string_lossy().into_owned(),
+                        lock.instance_id.as_bytes(),
+                    );
+                    holder
+                        .write_to_file(&lock.file)
+                        .map_err(|err| ServerError::io("write lock holder", &paths.run_dir, err))?;
+                    files::lock_marker_exclusive_blocking(
+                        lock.run_dir(),
+                        &paths.run_dir,
+                        &lock.file,
+                        rem,
+                    )?;
+                    drop(write_guard);
                     bind_pipe(socket_buf.clone()).map_err(|e2| {
                         ServerError::io("bind named pipe from run/pipe-name", &socket_buf, e2.1)
                     })?
@@ -1035,7 +1162,7 @@ impl Server {
         }
         let compaction_observers = Arc::new(tokio::sync::Semaphore::new(opts.max_requests));
         #[cfg(windows)]
-        let instance_id = fleet_protocol::Nonce::random();
+        let instance_id = files.lock.instance_id();
         #[cfg(not(windows))]
         let instance_id = fleet_protocol::Nonce([0; fleet_protocol::auth::AUTH_LEN]);
         let shared = Arc::new(Shared {
@@ -1426,6 +1553,28 @@ mod win_tests {
         let disc: Discovery =
             serde_json::from_slice(&std::fs::read(&p1.discovery).unwrap()).unwrap();
         assert_eq!(disc.socket, files.socket);
+        let lp = p1.run_dir.join("fleetd.lock");
+        let rd = fleet_core::win_ipc_acl::open_private_read(&lp).unwrap();
+        assert!(
+            !fleet_core::win_ipc_acl::try_lock_range(
+                &rd,
+                fleet_core::win_ipc_acl::LOCK_MARKER_OFFSET,
+                fleet_core::win_ipc_acl::LOCK_MARKER_LEN,
+                false,
+            )
+            .unwrap()
+        );
+        let raw = fleet_core::win_ipc_acl::read_lock_holder_bytes(&rd)
+            .unwrap()
+            .unwrap();
+        let holder = fleet_core::win_ipc_acl::LockHolder::parse(&raw).unwrap();
+        assert_eq!(Path::new(&holder.pipe), files.socket.as_path());
+        assert_eq!(
+            std::fs::remove_file(&p1.pipe_name)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(32)
+        );
     }
 
     #[tokio::test]
@@ -1468,5 +1617,63 @@ mod win_tests {
         })
         .unwrap();
         assert!(calls == 2 && f.socket != cur && read() == f.socket.to_string_lossy().as_bytes());
+    }
+
+    #[tokio::test]
+    async fn instance_lock_marks_startup_ownership_and_verifies_pinned_pipe_name() {
+        use fleet_core::win_ipc_acl::{
+            FULL_LOCK_PROBE_LEN, FULL_LOCK_PROBE_OFFSET, INSTANCE_MARKER_LEN,
+            INSTANCE_MARKER_OFFSET, LOCK_MARKER_LEN, LOCK_MARKER_OFFSET, open_private_read,
+            try_lock_range, unlock_range,
+        };
+        let d = crate::test_tempdir::tempdir().unwrap();
+        let p = crate::config::Paths::new(d.path());
+        let lp = p.run_dir.join("fleetd.lock");
+
+        // During startup before holder publication, byte 4097 is locked while 4096 and 4098 are free.
+        let lp_hook = lp.clone();
+        let lock = InstanceLock::acquire_with_sweep_hook(&p, move || {
+            let rd = open_private_read(&lp_hook).unwrap();
+            assert!(
+                !try_lock_range(&rd, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, false).unwrap()
+            );
+            assert!(try_lock_range(&rd, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, false).unwrap());
+            unlock_range(&rd, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN).unwrap();
+            assert!(
+                try_lock_range(&rd, FULL_LOCK_PROBE_OFFSET, FULL_LOCK_PROBE_LEN, false).unwrap()
+            );
+            unlock_range(&rd, FULL_LOCK_PROBE_OFFSET, FULL_LOCK_PROBE_LEN).unwrap();
+        })
+        .await
+        .unwrap();
+        let rd = open_private_read(&lp).unwrap();
+        assert!(!try_lock_range(&rd, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, false).unwrap());
+        assert!(!try_lock_range(&rd, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, false).unwrap());
+        assert!(try_lock_range(&rd, FULL_LOCK_PROBE_OFFSET, FULL_LOCK_PROBE_LEN, false).unwrap());
+        unlock_range(&rd, FULL_LOCK_PROBE_OFFSET, FULL_LOCK_PROBE_LEN).unwrap();
+        drop((rd, lock));
+
+        // Replacing run/pipe-name between initial read and pin fails verification on the pinned handle.
+        let pf = p.pipe_name.clone();
+        let err = InstanceLock::acquire_with_probe_hook(&p, move |_| {
+            let other = win_pipe::generate_pipe_path();
+            files::write_atomic(&pf, other.to_string_lossy().as_bytes(), 0o600).unwrap();
+            Ok(false)
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ServerError::Io { ref source, .. }
+                    if source.kind() == std::io::ErrorKind::PermissionDenied
+            ),
+            "{err:?}"
+        );
+
+        let bad_path = p.run_dir.join("bad-pipe-name");
+        files::write_atomic(&bad_path, b"not-a-pipe", 0o600).unwrap();
+        let bad_file = open_private_read(&bad_path).unwrap();
+        assert!(read_pinned_pipe_name(&bad_file).is_err());
     }
 }

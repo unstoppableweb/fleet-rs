@@ -483,7 +483,11 @@ async fn only_the_agents_response_to_its_prompt_settles_an_input() {
                 tokio::time::timeout(Duration::from_millis(50), peer.events.recv()).await
             {
                 assert!(
-                    !matches!(event, HarnessEvent::InputSettled { .. }),
+                    !matches!(
+                        event,
+                        HarnessEvent::InputSettled { .. }
+                            | HarnessEvent::InputDeliveryUnknown { .. }
+                    ),
                     "{event:?}"
                 );
             }
@@ -507,7 +511,7 @@ async fn only_the_agents_response_to_its_prompt_settles_an_input() {
                     "synthetic-session",
                     Inbound::PromptDone {
                         origin_route: peer.session.shared.route_token.load(Ordering::Acquire),
-                        first_sequence: *sequence,
+                        first_sequence: peer.sequence,
                         sequence: *sequence,
                         result,
                         settlement: None,
@@ -515,18 +519,25 @@ async fn only_the_agents_response_to_its_prompt_settles_an_input() {
                 )
                 .await;
             loop {
-                if let HarnessEvent::InputSettled { echo, item } = peer.event().await {
-                    settled.push((echo, item));
-                    break;
+                match peer.event().await {
+                    HarnessEvent::InputSettled { echo, item } => {
+                        settled.push((echo, Some(item), false));
+                        break;
+                    }
+                    HarnessEvent::InputDeliveryUnknown { echo, cancelled } => {
+                        settled.push((echo, None, cancelled));
+                        break;
+                    }
+                    _ => {}
                 }
             }
         }
         assert_eq!(
             settled,
             [
-                (sent[0].0, Some(sent[0].0)),
-                (sent[1].0, None),
-                (sent[2].0, None)
+                (sent[0].0, Some(Some(sent[0].0)), false),
+                (sent[1].0, Some(None), false),
+                (sent[2].0, None, true),
             ]
         );
         peer.queue_finish().await;

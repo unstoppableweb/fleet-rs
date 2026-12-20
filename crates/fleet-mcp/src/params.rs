@@ -467,6 +467,9 @@ pub(crate) struct SessionCreateArgs {
     pub speed: Option<SpeedArg>,
     /// Autonomy level (default: the daemon's default, normally `ask`).
     pub permission_mode: Option<PermissionArg>,
+    /// Exact list of catalog plugin names. Omit to inherit the project's plugins
+    /// and disabled skills. A list resets disabled skills; `[]` enables no plugins.
+    pub plugins: Option<Vec<String>>,
     /// Display title (default: derived from the first prompt).
     pub title: Option<String>,
     /// First prompt; starts a turn immediately. Follow with `fleet_session_wait`

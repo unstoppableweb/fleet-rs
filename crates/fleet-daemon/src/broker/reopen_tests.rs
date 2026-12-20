@@ -942,6 +942,792 @@ async fn accept_mail_input(rig: &Rig, root: SessionId, echo: fleet_core::ItemId)
 }
 
 #[tokio::test]
+async fn acp_queued_mail_is_consumed_on_provider_acceptance() {
+    Box::pin(acp_queued_mail_receipt(true)).await;
+}
+
+#[tokio::test]
+async fn acp_queued_mail_returns_in_order_on_provider_refusal() {
+    Box::pin(acp_queued_mail_receipt(false)).await;
+}
+
+async fn acp_queued_mail_receipt(accepted: bool) {
+    let (rig, root, mut attempts) = Box::pin(acp_mail_fixture(false)).await;
+    let inner = rig.inner();
+    let (finished, _signal) = inner.gates.mail_finished.arm(root);
+    queue_peer_mail(&rig, root, "head");
+    inner.spawn_mail(root, false);
+    let attempt = retry_dispatch(&mut attempts).await;
+    queue_peer_mail(&rig, root, "tail");
+    queue_peer_mail(&rig, root, "middle");
+    let echo = attempt.input.echo_id();
+    attempt.reply.send(Ok(())).unwrap();
+    mail_step("the local enqueue call returns", finished)
+        .await
+        .unwrap();
+    assert_eq!(mail_queue(&rig, root), ["head", "middle", "tail"]);
+    assert_eq!(inner.state.lock().mail_submission(root).unwrap().2, None);
+
+    acp_mail_event(&rig, root, mail_receipt(echo, accepted)).await;
+    assert!(inner.state.lock().mail_submission(root).is_none());
+    assert_eq!(
+        mail_queue(&rig, root),
+        &["head", "middle", "tail"][usize::from(accepted)..]
+    );
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+async fn acp_mail_fixture(
+    cutover: bool,
+) -> (
+    Rig,
+    SessionId,
+    tokio::sync::mpsc::UnboundedReceiver<DispatchAttempt>,
+) {
+    Box::pin(acp_mail_fixture_with_agent(
+        cutover,
+        "fake:dispatch_gate=1,local_ack=1",
+    ))
+    .await
+}
+
+async fn acp_mail_fixture_with_agent(
+    cutover: bool,
+    agent: &str,
+) -> (
+    Rig,
+    SessionId,
+    tokio::sync::mpsc::UnboundedReceiver<DispatchAttempt>,
+) {
+    let rig = Box::pin(Rig::with_policy(
+        Limits {
+            idle_park_after: Duration::from_hours(1),
+            ..quiet()
+        },
+        None,
+        false,
+    ))
+    .await;
+    if cutover {
+        Box::pin(enable_cutover(&rig)).await;
+    }
+    let (dispatch, attempts) = tokio::sync::mpsc::unbounded_channel();
+    *rig.probe.dispatch.lock() = Some(dispatch);
+    let root = Box::pin(rig.root_with_harness(HarnessKind::Acp, agent)).await;
+    (rig, root, attempts)
+}
+
+fn mail_receipt(echo: fleet_core::ItemId, accepted: bool) -> HarnessEvent {
+    HarnessEvent::InputSettled {
+        echo,
+        item: accepted.then_some(echo),
+    }
+}
+
+async fn acp_mail_event(rig: &Rig, root: SessionId, event: HarnessEvent) -> usize {
+    use fleet_protocol::event::SubscriptionFilter;
+
+    let events = rig
+        .kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .unwrap();
+    rig.probe.sink(root).send(event).await.unwrap();
+    acp_mail_warnings(rig, root, events).await
+}
+
+async fn acp_mail_warnings(
+    rig: &Rig,
+    root: SessionId,
+    mut events: crate::bus::Subscription,
+) -> usize {
+    use fleet_core::event::{EventKind, Notice, Severity};
+    use fleet_protocol::event::EventBody;
+
+    rig.probe
+        .sink(root)
+        .emit(EventKind::Notice {
+            notice: Notice {
+                severity: Severity::Info,
+                code: "after_mail_receipt".into(),
+                message: "mail receipt processed".into(),
+                limit: None,
+                compaction: None,
+            },
+        })
+        .await
+        .unwrap();
+    let warnings = std::cell::Cell::new(0);
+    restart_event(&mut events, |body| {
+        if let EventBody::Session { event, .. } = body
+            && event.session == root
+            && let EventKind::Notice { notice } = &event.kind
+        {
+            if notice.code == "delivery_unknown" {
+                warnings.set(warnings.get() + 1);
+            }
+            return notice.code == "after_mail_receipt";
+        }
+        false
+    })
+    .await;
+    warnings.get()
+}
+
+async fn enqueue_acp_worker(rig: &Rig, root: SessionId, attempt: DispatchAttempt) -> TurnId {
+    let (finished, _signal) = rig.inner().gates.mail_finished.arm(root);
+    attempt.reply.send(Ok(())).unwrap();
+    mail_step("the mail worker returns", finished)
+        .await
+        .unwrap();
+    acp_mail_event(
+        rig,
+        root,
+        HarnessEvent::Event(fleet_core::EventKind::TurnStarted {
+            turn: attempt.turn,
+            provenance: fleet_core::event::Provenance::System,
+        }),
+    )
+    .await;
+    attempt.turn
+}
+
+async fn end_acp_mail_turn(
+    rig: &Rig,
+    root: SessionId,
+    turn: TurnId,
+    outcome: fleet_core::event::TurnOutcome,
+) {
+    acp_mail_event(
+        rig,
+        root,
+        HarnessEvent::Event(fleet_core::EventKind::TurnEnded {
+            turn,
+            outcome,
+            usage: None,
+        }),
+    )
+    .await;
+    mail_step(
+        "the broker handles the idle wake",
+        drain_broker_events(rig.inner()),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn acp_refused_mail_waits_through_its_own_turn_end() {
+    use super::state::{Caps, Mail};
+    use fleet_core::event::TurnOutcome;
+
+    let (rig, root, mut attempts) = Box::pin(acp_mail_fixture(true)).await;
+    let inner = rig.inner();
+    queue_peer_mail(&rig, root, "head");
+    inner.after_idle(root);
+    for retry in [false, true] {
+        let attempt = retry_dispatch(&mut attempts).await;
+        assert_acp_mail(&attempt, "head");
+        let echo = attempt.input.echo_id();
+        let turn = enqueue_acp_worker(&rig, root, attempt).await;
+        let (mut spawned, _release) = inner.gates.mail_spawned.arm(root);
+        assert_eq!(
+            acp_mail_event(&rig, root, mail_receipt(echo, false)).await,
+            0
+        );
+        end_acp_mail_turn(
+            &rig,
+            root,
+            turn,
+            TurnOutcome::Failed {
+                message: "provider refused".into(),
+                retryable: false,
+            },
+        )
+        .await;
+        assert!(spawned.try_recv().is_err());
+        assert!(attempts.try_recv().is_err());
+        assert!(inner.state.lock().mail_submission(root).is_none());
+        if !retry {
+            inner
+                .state
+                .lock()
+                .push_mail(
+                    root,
+                    Mail {
+                        from: SessionId::new(),
+                        text: "tail".into(),
+                        authority: None,
+                    },
+                    Caps::UNBOUNDED,
+                )
+                .unwrap();
+            inner.after_idle(root);
+        }
+    }
+    assert_eq!(mail_queue(&rig, root), ["head", "tail"]);
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
+async fn acp_cancelled_mail_retires_once_and_leaves_the_tail() {
+    let (rig, root, mut attempts) = Box::pin(acp_mail_fixture(false)).await;
+    queue_peer_mail(&rig, root, "head");
+    rig.inner().after_idle(root);
+    let first = retry_dispatch(&mut attempts).await;
+    let echo = first.input.echo_id();
+    queue_peer_mail(&rig, root, "tail");
+    let turn = enqueue_acp_worker(&rig, root, first).await;
+    Box::pin(rig.kernel.sessions.interrupt(root)).await.unwrap();
+    assert_eq!(
+        acp_mail_event(
+            &rig,
+            root,
+            HarnessEvent::InputDeliveryUnknown {
+                echo,
+                cancelled: true
+            }
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        acp_mail_event(
+            &rig,
+            root,
+            HarnessEvent::InputDeliveryUnknown {
+                echo,
+                cancelled: true
+            }
+        )
+        .await,
+        0
+    );
+    assert_eq!(mail_queue(&rig, root), ["tail"]);
+    end_acp_mail_turn(
+        &rig,
+        root,
+        turn,
+        fleet_core::event::TurnOutcome::Interrupted,
+    )
+    .await;
+    let attempt = retry_dispatch(&mut attempts).await;
+    assert_acp_mail(&attempt, "tail");
+    let tail_echo = attempt.input.echo_id();
+    enqueue_acp_worker(&rig, root, attempt).await;
+    acp_mail_event(&rig, root, mail_receipt(echo, false)).await;
+    assert_eq!(
+        rig.inner().state.lock().mail_submission(root).unwrap().2,
+        None
+    );
+    acp_mail_event(&rig, root, mail_receipt(tail_echo, true)).await;
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
+async fn acp_late_worker_cancellation_wakes_the_unsent_tail() {
+    Box::pin(acp_late_mail_cancellation(false)).await;
+}
+
+#[tokio::test]
+async fn acp_late_report_carrier_cancellation_wakes_the_unsent_tail() {
+    Box::pin(acp_late_mail_cancellation(true)).await;
+}
+
+async fn acp_late_mail_cancellation(carrier: bool) {
+    use fleet_core::event::{EventKind, Provenance, TurnOutcome};
+
+    let (rig, root, mut attempts) = Box::pin(acp_mail_fixture(false)).await;
+    queue_peer_mail(&rig, root, "head");
+    let (turn, echo) = if carrier {
+        rig.report(root, SessionId::new());
+        let (turn, echo) = tokio::join!(Box::pin(rig.send(root, "read the report")), async {
+            let attempt = retry_dispatch(&mut attempts).await;
+            assert_eq!(attempt.input.content.len(), 3);
+            assert!(
+                matches!(&attempt.input.content[1], ContentBlock::Text { text } if text.contains("head"))
+            );
+            queue_peer_mail(&rig, root, "tail");
+            attempt.reply.send(Ok(())).unwrap();
+            attempt.input.echo_id()
+        });
+        acp_mail_event(
+            &rig,
+            root,
+            HarnessEvent::Event(EventKind::TurnStarted {
+                turn,
+                provenance: Provenance::Human,
+            }),
+        )
+        .await;
+        (turn, echo)
+    } else {
+        rig.inner().after_idle(root);
+        let attempt = retry_dispatch(&mut attempts).await;
+        assert_acp_mail(&attempt, "head");
+        let echo = attempt.input.echo_id();
+        queue_peer_mail(&rig, root, "tail");
+        (enqueue_acp_worker(&rig, root, attempt).await, echo)
+    };
+    Box::pin(rig.kernel.sessions.interrupt(root)).await.unwrap();
+    assert_eq!(
+        acp_mail_event(
+            &rig,
+            root,
+            HarnessEvent::LocalTurnEnd {
+                turn,
+                outcome: TurnOutcome::Interrupted,
+                usage: None,
+            },
+        )
+        .await,
+        0
+    );
+    mail_step(
+        "the idle wake reaches the claim",
+        drain_broker_events(rig.inner()),
+    )
+    .await;
+    assert!(rig.inner().state.lock().mail_idle_pending(root));
+    assert_eq!(mail_queue(&rig, root), ["head", "tail"]);
+    assert!(attempts.try_recv().is_err());
+    let cancelled = || HarnessEvent::InputDeliveryUnknown {
+        echo,
+        cancelled: true,
+    };
+    assert_eq!(acp_mail_event(&rig, root, cancelled()).await, 1);
+    assert_eq!(acp_mail_event(&rig, root, cancelled()).await, 0);
+    let tail = retry_dispatch(&mut attempts).await;
+    assert_acp_mail(&tail, "tail");
+    let tail_echo = tail.input.echo_id();
+    enqueue_acp_worker(&rig, root, tail).await;
+    assert_eq!(
+        acp_mail_event(&rig, root, mail_receipt(tail_echo, true)).await,
+        0
+    );
+    assert_eq!(mail_queue(&rig, root), Vec::<String>::new());
+    assert!(attempts.try_recv().is_err());
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
+async fn acp_stop_after_cancelled_mail_invalidates_the_next_worker() {
+    for scope in [StopScope::Session, StopScope::Tree] {
+        Box::pin(acp_end_after_mail_cancellation(Some(scope))).await;
+    }
+}
+
+#[tokio::test]
+async fn acp_failure_after_cancelled_mail_clears_unrelated_mail() {
+    Box::pin(acp_end_after_mail_cancellation(None)).await;
+}
+
+async fn acp_end_after_mail_cancellation(stop: Option<StopScope>) {
+    use fleet_core::event::TurnOutcome;
+
+    let agent = if stop.is_some() {
+        "fake:dispatch_gate=1,local_ack=1"
+    } else {
+        "fake:dispatch_gate=1,local_ack=1,resume=0"
+    };
+    let (rig, root, mut attempts) = Box::pin(acp_mail_fixture_with_agent(false, agent)).await;
+    let inner = rig.inner();
+    let sessions = &rig.kernel.sessions;
+    queue_peer_mail(&rig, root, "cancelled head");
+    inner.after_idle(root);
+    let attempt = retry_dispatch(&mut attempts).await;
+    let echo = attempt.input.echo_id();
+    let turn = enqueue_acp_worker(&rig, root, attempt).await;
+    assert_eq!(
+        acp_mail_event(
+            &rig,
+            root,
+            HarnessEvent::InputDeliveryUnknown {
+                echo,
+                cancelled: true
+            }
+        )
+        .await,
+        1
+    );
+    end_acp_mail_turn(&rig, root, turn, TurnOutcome::Interrupted).await;
+
+    queue_peer_mail(&rig, root, "unrelated mail");
+    let (taken, release) = inner.gates.mail_taken.arm(root);
+    let (token, worker) = inner.claim_mail_worker(root);
+    let mut worker = Box::pin(worker);
+    assert!(futures::poll!(worker.as_mut()).is_pending());
+    taken.await.unwrap();
+
+    let life = sessions.mail_actor(root).unwrap();
+    if let Some(scope) = stop {
+        Box::pin(sessions.stop_scoped(root, scope)).await.unwrap();
+        assert_eq!(rig.state(root).await, SessionState::Stopped);
+    } else {
+        rig.probe
+            .sink(root)
+            .send(HarnessEvent::Exited {
+                error: Some("provider failed".into()),
+            })
+            .await
+            .unwrap();
+        mail_step(
+            "the failed actor exits",
+            sessions.mail_actor_ended(root, &life),
+        )
+        .await;
+        assert!(matches!(rig.state(root).await, SessionState::Failed { .. }));
+    }
+    assert_eq!(mail_queue(&rig, root), Vec::<String>::new());
+    assert!(!inner.state.lock().mail_claim_is_current(root, token));
+    assert!(!inner.state.lock().mail_waits.contains_key(&root));
+    if stop.is_some() {
+        Box::pin(rig.resume(root)).await;
+    }
+    release.send(()).unwrap();
+    mail_step("the old worker returns", worker).await;
+    assert!(attempts.try_recv().is_err());
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
+async fn acp_actor_drop_retires_pending_mail_and_preserves_the_tail() {
+    use fleet_core::event::TurnOutcome;
+    use fleet_protocol::event::{EventBody, SubscriptionFilter};
+
+    let (rig, root, mut attempts) = Box::pin(acp_mail_fixture_with_agent(
+        false,
+        "fake:dispatch_gate=1,local_ack=1,panic_on_park=1",
+    ))
+    .await;
+    let sessions = &rig.kernel.sessions;
+    queue_peer_mail(&rig, root, "head");
+    rig.inner().after_idle(root);
+    let attempt = retry_dispatch(&mut attempts).await;
+    queue_peer_mail(&rig, root, "tail");
+    let turn = enqueue_acp_worker(&rig, root, attempt).await;
+    acp_mail_event(
+        &rig,
+        root,
+        HarnessEvent::LocalTurnEnd {
+            turn,
+            outcome: TurnOutcome::Interrupted,
+            usage: None,
+        },
+    )
+    .await;
+    assert!(rig.inner().state.lock().mail_submission(root).is_some());
+    let life = sessions.mail_actor(root).unwrap();
+    let mut events = rig
+        .kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .unwrap();
+    mail_step("the actor exits during park", async {
+        tokio::select! {
+            () = sessions.mail_actor_ended(root, &life) => {},
+            result = Box::pin(sessions.park(root)) => assert!(result.is_err()),
+        }
+    })
+    .await;
+    restart_event(&mut events, |body| {
+        matches!(body, EventBody::Session { event, .. } if event.session == root
+            && matches!(&event.kind, fleet_core::EventKind::Notice { notice } if notice.code == "delivery_unknown"))
+    }).await;
+    mail_step("the actor drops", sessions.mail_actor_ended(root, &life)).await;
+    assert!(rig.inner().state.lock().mail_submission(root).is_none());
+    assert_eq!(mail_queue(&rig, root), ["tail"]);
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
+async fn acp_person_send_reopens_after_preflight_or_dispatch_close() {
+    Box::pin(acp_send_across_close(false)).await;
+}
+
+#[tokio::test]
+async fn acp_scheduled_send_reopens_after_preflight_or_dispatch_close() {
+    Box::pin(acp_send_across_close(true)).await;
+}
+
+async fn acp_send_across_close(scheduled: bool) {
+    for preflight in [true, false] {
+        let agent = if preflight {
+            "fake:dispatch_gate=1,close_at_preflight=1"
+        } else {
+            "fake:dispatch_gate=1"
+        };
+        let (rig, root, mut attempts) = Box::pin(acp_mail_fixture_with_agent(false, agent)).await;
+        let sessions = &rig.kernel.sessions;
+        let previous = sessions.mail_actor(root).unwrap();
+        let send = async {
+            if !scheduled {
+                return Box::pin(rig.send(root, "person input")).await;
+            }
+            let reserved = TurnId::new();
+            let sent = Box::pin(sessions.send_turn_scheduled(
+                &RequestCtx::internal(),
+                root,
+                TurnInput::text("person input"),
+                &fleet_protocol::request::SendOptions::default(),
+                fleet_core::event::Provenance::Human,
+                reserved,
+                None,
+            ))
+            .await
+            .unwrap();
+            assert_eq!(sent, reserved);
+            sent
+        };
+        let (turn, reopened) = tokio::join!(send, async {
+            if !preflight {
+                let first = retry_dispatch(&mut attempts).await;
+                first
+                    .reply
+                    .send(Err(HarnessError::Closed.not_dispatched()))
+                    .unwrap();
+                let sink = rig.probe.sink(root);
+                assert!(sink.try_send(HarnessEvent::Exited { error: None }));
+            }
+            let retry = retry_dispatch(&mut attempts).await;
+            assert_ne!(sessions.mail_actor(root).unwrap(), previous);
+            assert_acp_mail(&retry, "person input");
+            retry.reply.send(Ok(())).unwrap();
+            retry.turn
+        });
+        assert_eq!(turn, reopened);
+        rig.turn_ended(root, turn).await;
+        assert!(attempts.try_recv().is_err());
+        Box::pin(rig.kernel.shutdown()).await;
+    }
+}
+
+#[tokio::test]
+async fn acp_pre_enqueue_close_keeps_unsent_mail_without_a_warning() {
+    use fleet_protocol::event::SubscriptionFilter;
+
+    let (rig, root, mut attempts) = Box::pin(acp_mail_fixture(false)).await;
+    queue_peer_mail(&rig, root, "head");
+    rig.inner().after_idle(root);
+    let attempt = retry_dispatch(&mut attempts).await;
+    let (exiting, release) = rig.inner().gates.mail_exiting.arm(root);
+    let (finished, _signal) = rig.inner().gates.mail_finished.arm(root);
+    let events = rig
+        .kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .unwrap();
+    attempt
+        .reply
+        .send(Err(HarnessError::Closed.not_dispatched()))
+        .unwrap();
+    assert_eq!(
+        mail_step("the adapter refuses before enqueue", exiting)
+            .await
+            .unwrap(),
+        Some(fleet_protocol::ErrorCode::Unavailable)
+    );
+    release.send(()).unwrap();
+    mail_step("the mail worker returns", finished)
+        .await
+        .unwrap();
+    assert_eq!(acp_mail_warnings(&rig, root, events).await, 0);
+    assert_eq!(mail_queue(&rig, root), ["head"]);
+    assert!(rig.inner().state.lock().mail_submission(root).is_none());
+
+    rig.inner().after_idle(root);
+    let attempt = retry_dispatch(&mut attempts).await;
+    assert_acp_mail(&attempt, "head");
+    let echo = attempt.input.echo_id();
+    enqueue_acp_worker(&rig, root, attempt).await;
+    acp_mail_event(&rig, root, mail_receipt(echo, true)).await;
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
+async fn acp_mail_receipt_before_enqueue_return_is_latched_once() {
+    let (rig, root, mut attempts) = Box::pin(acp_mail_fixture(false)).await;
+    queue_peer_mail(&rig, root, "head");
+    rig.inner().after_idle(root);
+    let attempt = retry_dispatch(&mut attempts).await;
+    let echo = attempt.input.echo_id();
+    acp_mail_event(&rig, root, mail_receipt(fleet_core::ItemId::new(), false)).await;
+    assert_eq!(
+        rig.inner().state.lock().mail_submission(root).unwrap().2,
+        None
+    );
+    acp_mail_event(&rig, root, mail_receipt(echo, true)).await;
+    acp_mail_event(&rig, root, mail_receipt(echo, false)).await;
+    assert_eq!(mail_queue(&rig, root), ["head"]);
+    enqueue_acp_worker(&rig, root, attempt).await;
+    acp_mail_event(&rig, root, mail_receipt(echo, false)).await;
+    assert_eq!(mail_queue(&rig, root), Vec::<String>::new());
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+fn assert_acp_mail(attempt: &DispatchAttempt, expected: &str) {
+    assert!(
+        matches!(attempt.input.content.as_slice(), [ContentBlock::Text { text }] if text.ends_with(expected))
+    );
+}
+
+#[tokio::test]
+async fn acp_mail_exit_reopens_with_only_the_unsent_tail() {
+    for transport_loss in [false, true] {
+        Box::pin(acp_mail_worker_exit(transport_loss)).await;
+    }
+}
+
+async fn acp_mail_worker_exit(transport_loss: bool) {
+    let (rig, root, mut attempts) = Box::pin(acp_mail_fixture(false)).await;
+    queue_peer_mail(&rig, root, "head");
+    rig.inner().after_idle(root);
+    let attempt = retry_dispatch(&mut attempts).await;
+    let echo = attempt.input.echo_id();
+    queue_peer_mail(&rig, root, "tail");
+    enqueue_acp_worker(&rig, root, attempt).await;
+    Box::pin(reopen_after_acp_mail_exit(
+        &rig,
+        root,
+        &mut attempts,
+        transport_loss.then_some(echo),
+    ))
+    .await;
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+async fn reopen_after_acp_mail_exit(
+    rig: &Rig,
+    root: SessionId,
+    attempts: &mut tokio::sync::mpsc::UnboundedReceiver<DispatchAttempt>,
+    transport_loss: Option<fleet_core::ItemId>,
+) {
+    use fleet_core::EventKind;
+    use fleet_protocol::event::{EventBody, SubscriptionFilter};
+
+    let sessions = &rig.kernel.sessions;
+    let life = sessions.mail_actor(root).unwrap();
+    let mut events = rig
+        .kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .unwrap();
+    let sink = rig.probe.sink(root);
+    if let Some(echo) = transport_loss {
+        sink.send(HarnessEvent::InputDeliveryUnknown {
+            echo,
+            cancelled: false,
+        })
+        .await
+        .unwrap();
+    }
+    sink.send(HarnessEvent::Exited {
+        error: Some("transport lost".into()),
+    })
+    .await
+    .unwrap();
+    let warnings = std::cell::Cell::new(0);
+    restart_event(&mut events, |body| {
+        if let EventBody::Session { event, .. } = body && event.session == root {
+            if matches!(&event.kind, EventKind::Notice { notice } if notice.code == "delivery_unknown") {
+                warnings.set(warnings.get() + 1);
+            }
+            return matches!(event.kind, EventKind::State { state: SessionState::Parked });
+        }
+        false
+    }).await;
+    assert_eq!(warnings.get(), 1);
+    mail_step(
+        "the old actor exits",
+        sessions.mail_actor_ended(root, &life),
+    )
+    .await;
+    assert_eq!(rig.state(root).await, SessionState::Parked);
+    assert_eq!(mail_queue(rig, root), ["tail"]);
+    assert!(rig.inner().state.lock().mail_submission(root).is_none());
+
+    Box::pin(rig.resume(root)).await;
+    rig.inner().after_idle(root);
+    let attempt = retry_dispatch(attempts).await;
+    assert_acp_mail(&attempt, "tail");
+    let echo = attempt.input.echo_id();
+    enqueue_acp_worker(rig, root, attempt).await;
+    acp_mail_event(rig, root, mail_receipt(echo, true)).await;
+    assert_eq!(mail_queue(rig, root), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn acp_report_carrier_settles_mail_independently_of_the_report() {
+    for receipt in [Some(true), Some(false), None] {
+        Box::pin(acp_report_carrier_receipt(receipt)).await;
+    }
+}
+
+async fn acp_report_carrier_receipt(receipt: Option<bool>) {
+    use fleet_core::event::{EventKind, Provenance};
+    use fleet_store::broker_delivery::generation;
+
+    let (rig, parent, mut attempts) = Box::pin(acp_mail_fixture(true)).await;
+    let child = rig.root().await;
+    let report = commit_test_report(rig.inner(), parent, child).await;
+    rig.report(parent, child);
+    queue_peer_mail(&rig, parent, "rider");
+    let (turn, echo) = tokio::join!(Box::pin(rig.send(parent, "read the report")), async {
+        let attempt = retry_dispatch(&mut attempts).await;
+        assert!(attempt.input.content.iter().any(|block| {
+            matches!(block, ContentBlock::Text { text } if text.contains("rider"))
+        }));
+        queue_peer_mail(&rig, parent, "tail");
+        attempt.reply.send(Ok(())).unwrap();
+        attempt.input.echo_id()
+    });
+
+    let store = &rig.kernel.deps.store;
+    let accepted_by =
+        move |conn: &rusqlite::Connection| Ok(generation(conn, report)?.unwrap().accepted_by);
+    let operation = store.read(accepted_by).await.unwrap().unwrap();
+    let accepted = accepted_test_report(store, report).await.unwrap();
+    assert_eq!(accepted.reports, [report]);
+    assert_eq!(accepted.target.turn, turn);
+    assert_eq!(mail_queue(&rig, parent), ["rider", "tail"]);
+    assert_eq!(
+        rig.inner().state.lock().mail_submission(parent).unwrap().2,
+        None
+    );
+    acp_mail_event(
+        &rig,
+        parent,
+        HarnessEvent::Event(EventKind::TurnStarted {
+            turn,
+            provenance: Provenance::Human,
+        }),
+    )
+    .await;
+
+    if let Some(accepted) = receipt {
+        assert_eq!(
+            acp_mail_event(&rig, parent, mail_receipt(echo, accepted)).await,
+            0
+        );
+        assert_eq!(
+            mail_queue(&rig, parent),
+            &["rider", "tail"][usize::from(accepted)..]
+        );
+        assert!(rig.inner().state.lock().mail_submission(parent).is_none());
+    } else {
+        Box::pin(reopen_after_acp_mail_exit(
+            &rig,
+            parent,
+            &mut attempts,
+            None,
+        ))
+        .await;
+    }
+    assert_eq!(store.read(accepted_by).await.unwrap(), Some(operation));
+    assert!(!rig.queued(parent).contains(&child));
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
 async fn a_carrier_with_an_ambiguous_dispatch_keeps_the_head_unsent_wake() {
     let (rig, root, mut attempts) = gated_mail_rig().await;
     let inner = rig.inner();
@@ -2969,7 +3755,9 @@ type InterruptProbe = Arc<Mutex<Option<tokio::sync::oneshot::Sender<InterruptAtt
 /// background clears and follow-up turns independently of user messages.
 #[derive(Debug, Default)]
 struct ControlledFake {
+    no_native: Mutex<bool>,
     driver: FakeDriver,
+    next_pid: Mutex<Option<u32>>,
     sinks: Mutex<HashMap<SessionId, EventSink>>,
     probe_env: Mutex<Vec<String>>,
     fail_open: Mutex<Option<SessionId>>,
@@ -2986,6 +3774,7 @@ struct ControlledFake {
     report_steer: Mutex<Option<tokio::sync::mpsc::UnboundedSender<ReportSteerAttempt>>>,
     interrupt: InterruptProbe,
     close_without_exit: Arc<crate::test_gate::Gate>,
+    history_process_exit: Arc<crate::test_gate::Gate>,
     close_refusal: std::sync::OnceLock<Arc<Mutex<Option<SessionId>>>>,
     shutdown_calls: AtomicUsize,
 }
@@ -3084,6 +3873,17 @@ impl HarnessDriver for ControlledFake {
             .and_then(|agent| agent.strip_prefix("fake:"))
             .filter(|options| options.split(',').any(|option| option == "dispatch_gate=1"))
             .and_then(|_| self.dispatch.lock().clone());
+        let local_ack = spec
+            .harness
+            .agent
+            .as_deref()
+            .is_some_and(|agent| agent.contains("local_ack=1"));
+        let preflight_exit = spec
+            .harness
+            .agent
+            .as_deref()
+            .filter(|agent| spec.resume.is_none() && agent.contains("close_at_preflight=1"))
+            .map(|_| sink.clone());
         let report_steer = spec
             .harness
             .agent
@@ -3122,6 +3922,9 @@ impl HarnessDriver for ControlledFake {
             .is_some_and(|agent| agent.contains("panic_on_park=1"));
         let session = spec.session;
         let close_refusal = self.close_refusal.get().cloned();
+        if let Some(pid) = self.next_pid.lock().take() {
+            spec.on_process.as_ref().unwrap()(pid);
+        }
         let fail_peer_steer = (*self.fail_peer_steer.lock() == Some(session))
             .then(|| Arc::clone(&self.fail_peer_steer));
         let handle = self.driver.open(spec, sink).await?;
@@ -3135,15 +3938,19 @@ impl HarnessDriver for ControlledFake {
             || open_model_report.is_some()
         {
             Ok(Arc::new(GatedHarness {
+                no_native: std::mem::take(&mut *self.no_native.lock()),
                 handle,
                 stage_timeout: Arc::clone(&self.stage_timeout),
                 dispatch,
+                local_ack,
+                preflight_exit,
                 report_steer,
                 interrupt: Arc::clone(&self.interrupt),
                 retry_failures: AtomicUsize::new(retry_failures),
                 capacity,
                 close_without_exit,
                 close_pause: Arc::clone(&self.close_without_exit),
+                history_process_exit: Arc::clone(&self.history_process_exit),
                 session,
                 close_refusal,
                 panic_on_park,
@@ -3177,15 +3984,19 @@ struct ReportSteerAttempt {
 
 #[derive(Debug)]
 struct GatedHarness {
+    no_native: bool,
     handle: Arc<dyn HarnessSession>,
     stage_timeout: Arc<Mutex<Option<SessionId>>>,
     dispatch: Option<tokio::sync::mpsc::UnboundedSender<DispatchAttempt>>,
+    local_ack: bool,
+    preflight_exit: Option<EventSink>,
     report_steer: Option<tokio::sync::mpsc::UnboundedSender<ReportSteerAttempt>>,
     interrupt: InterruptProbe,
     retry_failures: AtomicUsize,
     capacity: bool,
     close_without_exit: Option<(SessionId, Arc<crate::test_gate::Gate>)>,
     close_pause: Arc<crate::test_gate::Gate>,
+    history_process_exit: Arc<crate::test_gate::Gate>,
     session: SessionId,
     close_refusal: Option<Arc<Mutex<Option<SessionId>>>>,
     panic_on_park: bool,
@@ -3196,7 +4007,14 @@ struct GatedHarness {
 #[async_trait]
 impl HarnessSession for GatedHarness {
     fn native_ref(&self) -> fleet_core::model::NativeRef {
+        if self.no_native {
+            return fleet_core::model::NativeRef::default();
+        }
         self.handle.native_ref()
+    }
+    async fn wait_history_process_exit(&self) -> bool {
+        self.history_process_exit.pause(self.session).await;
+        self.report_steer.is_some()
     }
 
     fn confirms_settings(&self) -> bool {
@@ -3220,6 +4038,10 @@ impl HarnessSession for GatedHarness {
     }
 
     fn preflight_turn(&self, input: &TurnInput) -> Result<(), HarnessError> {
+        if let Some(sink) = &self.preflight_exit {
+            assert!(sink.try_send(HarnessEvent::Exited { error: None }));
+            return Err(HarnessError::Closed.not_dispatched());
+        }
         self.handle.preflight_turn(input)
     }
 
@@ -3239,6 +4061,9 @@ impl HarnessSession for GatedHarness {
                 })
                 .map_err(|_| HarnessError::Closed)?;
             verdict.await.map_err(|_| HarnessError::Closed)??;
+            if self.local_ack {
+                return Ok(());
+            }
         }
         if self.capacity {
             input.content = TurnInput::text(format!("!wait\n!fail-retry {CAPACITY}")).content;
@@ -3328,6 +4153,7 @@ impl HarnessSession for GatedHarness {
             gate.pause(*session).await;
             return Ok(self.handle.native_ref());
         }
+        self.close_pause.pause(self.session).await;
         self.handle.close(mode).await
     }
 }
@@ -15311,6 +16137,78 @@ enum RecoveryProof {
 }
 
 async fn assert_hung_steer_wait_outcome(batches: usize, restart: Option<RecoveryProof>) {
+    steer_exit(batches, restart, "legacy").await;
+}
+macro_rules! report_case { ($name:ident, $count:literal, $($cause:literal),+) => {
+    #[tokio::test] async fn $name() { $(steer_exit($count, None, $cause).await;)+ }
+}; }
+report_case! { codex_report_close_parks_active_generation, 1, "close" }
+report_case! { codex_report_exit_waits_for_exact_proof, 1, "exit" }
+report_case! { codex_report_park_never_replays_unresolved_ids, 2, "close" }
+report_case! { codex_report_park_preserves_terminal_causes, 1, "no_id", "person", "parent", "fault", "background_wait_timeout" }
+
+#[tokio::test]
+async fn codex_report_park_releases_uncharged_turn_and_launches_queued_wake() {
+    use super::state::{Job, Run};
+
+    let rig = Rig::new().await;
+    let root = rig
+        .root_with_harness(HarnessKind::Codex, "fake:chunks=1")
+        .await;
+    enable_cutover(&rig).await;
+    let parent = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+    rig.finish(root, parent).await;
+    let turn = rig.send_into_wait(parent, "!wait").await;
+    let inner = rig.inner();
+    let mut next = record(&rig, root, parent).await;
+    next.generation += 1;
+    next.status = DelegationStatus::Running;
+    next.phase = DelegationPhase::Idle;
+    {
+        let mut state = inner.state.lock();
+        assert_eq!(state.uncharged_turns.get(&parent), Some(&turn));
+        let mut run = Run::new(next);
+        run.wake_queued = true;
+        state.runs.insert(parent, run);
+        let batch = state.notices_of(parent, Instant::now());
+        assert!(!batch.redo);
+        batch.delivering = true;
+        state.push_job(root, Job::Wake { parent }, false);
+        assert_eq!(inner.pump(&mut state, root, 1).len(), 0);
+    }
+    let close = inner
+        .sessions
+        .end_report_wait(parent, turn, Arc::new(|| true));
+    close.await.unwrap();
+    drain_broker_events(inner).await;
+    assert_eq!(inner.state.lock().uncharged_turns.get(&parent), None);
+    assert!(!inner.state.lock().runs[&parent].wake_queued);
+    assert_eq!(rig.state(parent).await, SessionState::Parked);
+    wait_for("the queued wake to request another delivery", || async {
+        inner.state.lock().notices[&parent].redo.then_some(())
+    })
+    .await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn reserved_reopen_clears_the_previous_turn() {
+    let (rig, root, parent) = parked_wait().await;
+    let inner = rig.inner();
+    {
+        let mut state = inner.state.lock();
+        state.push_job(root, super::state::Job::Wake { parent }, false);
+        assert_eq!(inner.pump(&mut state, root, 1).len(), 1);
+        state.runs.get_mut(&parent).unwrap().pending_end = Some(uuid::Uuid::now_v7());
+    }
+    rig.resume(parent).await;
+    assert!(inner.state.lock().runs[&parent].pending_end.is_none());
+    assert!(inner.state.lock().runs[&parent].observed_turn().is_none());
+    rig.kernel.shutdown().await;
+}
+
+async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str) {
+    use HarnessKind::{Codex, Fake};
     use fleet_store::broker_delivery::{
         DispatchAttempt, DispatchTransport, EndDisposition, EndEvidence, EndOwner, GenerationId,
         GenerationState, TransportProcess, generation, owner_snapshot, steer, unread,
@@ -15323,9 +16221,11 @@ async fn assert_hung_steer_wait_outcome(batches: usize, restart: Option<Recovery
         WAIT + echo_budget * u32::try_from(batches).unwrap() + WAIT,
         async {
             let rig = Rig::new().await;
-            let root = rig.root().await;
+            let kind = if cause == "legacy" { Fake } else { Codex };
+            let root = rig.root_with_harness(kind, "fake:chunks=1").await;
             enable_cutover(&rig).await;
             let mut attempts = rig.probe.gate_report_steers();
+            *rig.probe.no_native.lock() = cause == "no_id";
             let parent = rig
                 .delegate(root, "fake:chunks=1,steer=1,report_steer_gate=1", "!wait")
                 .await;
@@ -15390,6 +16290,78 @@ async fn assert_hung_steer_wait_outcome(batches: usize, restart: Option<Recovery
                     .unwrap()
             };
             assert_eq!(unresolved(store.clone()).await, expected);
+            if kind == Codex {
+                let native = inner.sessions.get(parent).await.unwrap().native.id;
+                let sibling = rig.delegate(parent, "fake:steer=1", "!wait").await;
+                let (reached, release) = rig.probe.history_process_exit.arm(parent);
+                let owner = retry_owner(&rig, parent).await;
+                let error =
+                    matches!(cause, "fault" | "background_wait_timeout").then(|| cause.into());
+                let exit = HarnessEvent::UnconfirmedExit { error };
+                match cause {
+                    "person" => inner.sessions.stop(parent).await.unwrap(),
+                    "parent" => {
+                        let args = json!({"delegate": parent});
+                        let result = rig.tool(root, "fleet_delegate_stop", args).await;
+                        assert_eq!(result["stopped"], true, "{result}");
+                    }
+                    "close" => advance_retry_time(Duration::from_secs(25)).await,
+                    _ => rig.probe.sink(parent).send(exit).await.unwrap(),
+                }
+                while inner.sessions.is_live(parent) {
+                    tokio::task::yield_now().await;
+                }
+                let state = rig.state(parent).await;
+                let failed = |reason| SessionState::Failed { reason };
+                match cause {
+                    "person" | "parent" => assert_eq!(state, SessionState::Stopped),
+                    "fault" | "background_wait_timeout" => assert_eq!(state, failed(cause.into())),
+                    "no_id" => assert_eq!(state, failed("resume_failed".into())),
+                    _ => assert_eq!(state, SessionState::Parked),
+                }
+                if state != SessionState::Parked {
+                    return;
+                }
+                let submit = |turn| {
+                    let end = fleet_store::broker_delivery::Write::EndOwner(Box::new(EndOwner {
+                        operation: Uuid::now_v7(),
+                        session: parent,
+                        owner: owner.key,
+                        turn,
+                        evidence: EndEvidence::Confirmed(DispatchAttempt::First),
+                        disposition: EndDisposition::Wait(Uuid::now_v7()),
+                    }));
+                    store.write(WriteCmd::BrokerDelivery(Box::new(end)))
+                };
+                if cause == "exit" {
+                    reached.await.unwrap();
+                    let ctx = RequestCtx::internal();
+                    let resume = inner.sessions.resume(&ctx, parent, StopScope::Session);
+                    assert!(owner.slot_held && resume.await.is_err());
+                    let mut stale = owner.turn.unwrap();
+                    stale.turn = TurnId::new();
+                    assert!(submit(stale).await.is_err());
+                    assert_eq!(retry_owner(&rig, parent).await, owner);
+                    release.send(()).unwrap();
+                }
+                background_idle(&rig, root, parent).await;
+                let idle = retry_owner(&rig, parent).await;
+                assert!(idle.wait.is_some() && submit(owner.turn.unwrap()).await.is_err());
+                assert_eq!(retry_owner(&rig, parent).await, idle);
+                assert_eq!(rig.kernel.broker.tree_stats(root).running, 1);
+                assert!(retry_owner(&rig, sibling).await.slot_held);
+                rig.resume(parent).await;
+                assert_eq!(inner.sessions.get(parent).await.unwrap().native.id, native);
+                assert_eq!(retry_owner(&rig, parent).await.key.generation, Some(1));
+                rig.finish(parent, sibling).await;
+                assert_eq!(inner.deliver_now(parent).await, Some(Delivery::Delivered));
+                assert_eq!(unresolved(store.clone()).await, expected);
+                for report in expected {
+                    assert!(accepted_test_report(store, report).await.is_none());
+                }
+                assert!(attempts.try_recv().is_err());
+                return;
+            }
 
             let result = if let Some((proof, (_reached, release))) = recovery {
                 let crash = TempDir::new().unwrap();
@@ -18929,7 +19901,7 @@ async fn cutover_idle_scan_preserves_the_live_background_timeout() {
         (
             0,
             SessionState::Idle,
-            SessionState::Stopped,
+            SessionState::Idle,
             Some("background_wait_timeout"),
             1
         ),
@@ -18952,7 +19924,7 @@ async fn cutover_idle_scan_preserves_the_live_background_timeout() {
         })
         .await
         .unwrap();
-    assert_eq!(confirmed, 1);
+    assert_eq!(confirmed, 0);
     assert_eq!(rig.state(root).await, SessionState::Idle);
     rig.inner().deliver_now(root).await.unwrap();
     wait_for("one timeout report", || async {
@@ -19683,7 +20655,7 @@ async fn cutover_idle_wait_park_releases_an_exact_grant_without_a_reader() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cutover_background_expiry_commits_the_exact_timeout_before_close() {
+async fn cutover_background_expiry_commits_the_exact_wait_once() {
     use fleet_store::broker_delivery::{OwnerPhase, owner_snapshot};
 
     tokio::time::timeout(WAIT, async {
@@ -19706,7 +20678,7 @@ async fn cutover_background_expiry_commits_the_exact_timeout_before_close() {
             .await
             .unwrap()
             .unwrap();
-        let (closing, continue_close) = inner.gates.end.arm(child);
+        let (closing, continue_close) = inner.sessions.background_expiry_commit_gate().arm(child);
         let (settling, commit_settlement) = inner.persist.before_settle.arm(child);
         let (projecting, finish_projection) = inner.persist.receipt.before_projection.arm(child);
         inner.background_expired(child, generation, epoch);
@@ -19726,7 +20698,7 @@ async fn cutover_background_expiry_commits_the_exact_timeout_before_close() {
             })
             .await
             .unwrap();
-        assert_eq!(decisions, 1, "close overtook the durable timeout decision");
+        assert_eq!(decisions, 1);
         assert_eq!(owner.turn, previous.turn);
         assert_eq!(owner.wait, previous.wait);
         assert_eq!(owner.key.revision, previous.key.revision + 1);
@@ -19737,7 +20709,7 @@ async fn cutover_background_expiry_commits_the_exact_timeout_before_close() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(closed.phase, OwnerPhase::WaitClosed);
+        assert_eq!(closed.phase, OwnerPhase::WaitExpiring);
         let mut ctx = RequestCtx::internal();
         ctx.caller = crate::ctx::Caller::Person;
         let resume = || async {
@@ -19749,7 +20721,7 @@ async fn cutover_background_expiry_commits_the_exact_timeout_before_close() {
                 .unwrap_err()
                 .message
         };
-        assert_eq!(resume().await, EXPIRED_ANSWER, "close is committed");
+        assert_eq!(resume().await, RETRY_ANSWER);
         commit_settlement.send(()).unwrap();
         projecting.await.unwrap();
         let settled_owner = store
@@ -19767,7 +20739,8 @@ async fn cutover_background_expiry_commits_the_exact_timeout_before_close() {
             .unwrap()
             .unwrap();
         assert_ne!(legacy.reason.as_deref(), Some("background_wait_timeout"));
-        assert_eq!(resume().await, EXPIRED_ANSWER, "settlement is committed");
+        let check = store.read(move |conn| fleet_store::broker_delivery::wait_expired(conn, child));
+        assert!(!check.await.unwrap());
         finish_projection.send(()).unwrap();
         wait_for("exact background timeout settled", || async {
             rig.delegation_settled(root, child).await.then_some(())
@@ -19793,6 +20766,755 @@ async fn cutover_background_expiry_commits_the_exact_timeout_before_close() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn background_timeout_fails_wait_without_stopping_session() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    expire_background(&rig, child);
+    wait_for("background timeout settlement", || async {
+        rig.delegation_settled(root, child).await.then_some(())
+    })
+    .await;
+    assert_eq!(rig.state(child).await, SessionState::Idle);
+    let result = rig
+        .tool(root, "fleet_delegate_output", json!({"delegate": child}))
+        .await;
+    assert_eq!(result["result_status"], "failed");
+    assert_eq!(result["reason"], "background_wait_timeout");
+    rig.inner().deliver_now(root).await.unwrap();
+    wait_for("timeout report", || async {
+        (rig.mentions(root, child).await == 1).then_some(())
+    })
+    .await;
+    let notice = rig.user_texts(root).await.concat();
+    assert!(notice.contains("timed out") && notice.contains("session continues"));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn background_timeout_allows_fresh_input_and_followup() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    expire_background(&rig, child);
+    wait_for("background timeout settlement", || async {
+        rig.delegation_settled(root, child).await.then_some(())
+    })
+    .await;
+    let input = "!background clear\nfresh input";
+    let turn = rig
+        .kernel
+        .sessions
+        .send_turn(&RequestCtx::internal(), child, TurnInput::text(input))
+        .await
+        .expect("the child accepts fresh input");
+    rig.turn_ended(child, turn).await;
+    rig.actor_idle(child).await;
+    let page = rig
+        .kernel
+        .sessions
+        .transcript(child, PageRequest::default())
+        .await
+        .unwrap();
+    let answer = page
+        .items
+        .iter()
+        .filter(|item| item.turn == Some(turn))
+        .find_map(super::read::message_text);
+    assert_eq!(answer, Some(format!("echo: {input}")));
+    let followup = expiry_follow_up(&rig, root, child).await.unwrap();
+    assert_eq!(followup["generation"], 2);
+    let result = wait_for("follow-up answer", || async {
+        let result = record(&rig, root, child).await;
+        (result.generation == 2 && result.status.is_terminal()).then_some(result)
+    })
+    .await;
+    assert_eq!(result.status, DelegationStatus::Completed);
+    assert_eq!(result.latest_result().unwrap().excerpt, "echo: continue");
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn park_during_expiry_blocks_followup() {
+    let (rig, root) = delegate_open_fixture(None).await;
+    enable_cutover(&rig).await;
+    let child = idle_after_native_background_turn(&rig, root).await;
+    let gates = &rig.inner().gates;
+    let (live, probe) = gates.background_expiring.arm(child);
+    let (ready, apply) = gates.settlement_receipt_ready.arm(child);
+    expire_background(&rig, child);
+    tokio::time::timeout(WAIT, live).await.unwrap().unwrap();
+    rig.kernel.sessions.park(child).await.unwrap();
+    let parked = || async { (!rig.kernel.sessions.is_live(child)).then_some(()) };
+    wait_for("park", parked).await;
+    probe.send(()).unwrap();
+    tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+    let reply = expiry_follow_up(&rig, root, child).await;
+    assert!(matches!(reply, Err(error) if error.code == "conflict" && error.retryable));
+    apply.send(()).unwrap();
+    check_timeout(&rig, root, child).await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn expiry_followup_before_apply() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    let inner = rig.inner();
+    let (ready, apply) = inner.gates.settlement_receipt_ready.arm(child);
+    expire_background(&rig, child);
+    tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+    let reply = expiry_follow_up(&rig, root, child).await;
+    apply.send(()).unwrap();
+    assert!(matches!(reply, Err(error) if error.code == "conflict" && error.retryable));
+    let removed = || async { (!inner.state.lock().runs.contains_key(&child)).then_some(()) };
+    wait_for("expired run removal", removed).await;
+    clear_background(&rig, child).await;
+    let followup = expiry_follow_up(&rig, root, child).await.unwrap();
+    assert_eq!(followup["generation"], 2);
+    wait_for("follow-up settlement", removed).await;
+    let transcript = inner.sessions.transcript(child, PageRequest::default());
+    let page = transcript.await.unwrap();
+    let answers = page.items.iter().filter_map(super::read::message_text);
+    assert_eq!(answers.filter(|text| text == "echo: continue").count(), 1);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_after_expiry_can_park() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    let inner = rig.inner();
+    let (ready, apply) = inner.gates.settlement_receipt_ready.arm(child);
+    expire_background(&rig, child);
+    tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+    apply.send(()).unwrap();
+    let removed = || async { (!inner.state.lock().runs.contains_key(&child)).then_some(()) };
+    wait_for("expired run removal", removed).await;
+    let turn = native_start(&rig, child).await;
+    native_end(&rig, child, turn).await;
+    rig.actor_idle(child).await;
+    clear_background(&rig, child).await;
+    rig.kernel.sessions.park(child).await.unwrap();
+    assert_eq!(rig.state(child).await, SessionState::Parked);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn expiry_park_stop_resume() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    clear_background(&rig, child).await;
+    let (settling, settle) = rig.inner().persist.before_settle.arm(child);
+    expire_background(&rig, child);
+    tokio::time::timeout(WAIT, settling).await.unwrap().unwrap();
+    rig.kernel.sessions.park(child).await.unwrap();
+    let removed = || async { (!rig.kernel.sessions.is_live(child)).then_some(()) };
+    wait_for("the parked actor to unregister", removed).await;
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = crate::ctx::Caller::Person;
+    let stop = RequestBody::StopSession {
+        id: child,
+        scope: StopScope::Session,
+    };
+    rig.kernel.handle(&ctx, stop).await.unwrap();
+    settle.send(()).unwrap();
+    rig.resume(child).await;
+    assert!(!rig.inner().state.lock().runs.contains_key(&child));
+    let result = record(&rig, root, child).await;
+    assert_eq!(result.results.len(), 1);
+    assert_eq!(result.results[0].status, DelegationStatus::Stopped);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_pair_while_marked() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    clear_background(&rig, child).await;
+    let (settling, settle) = rig.inner().persist.before_settle.arm(child);
+    expire_background(&rig, child);
+    tokio::time::timeout(WAIT, settling).await.unwrap().unwrap();
+    let phase = retry_owner(&rig, child).await.phase;
+    assert_eq!(
+        phase,
+        fleet_store::broker_delivery::OwnerPhase::WaitExpiring
+    );
+    let turn = native_start(&rig, child).await;
+    native_end(&rig, child, turn).await;
+    rig.actor_idle(child).await;
+    assert_eq!(rig.state(child).await, SessionState::Idle);
+    settle.send(()).unwrap();
+    check_timeout(&rig, root, child).await;
+    assert_eq!(retry_owner(&rig, child).await.provider_fence, None);
+    rig.person_writes(child, "continue").await;
+    rig.kernel.shutdown().await;
+}
+
+async fn check_timeout(rig: &Rig, root: SessionId, child: SessionId) {
+    wait_for("expired run removal", || async {
+        (!rig.inner().state.lock().runs.contains_key(&child)).then_some(())
+    })
+    .await;
+    let result = record(rig, root, child).await;
+    assert_eq!(result.reason.as_deref(), Some("background_wait_timeout"));
+    assert_eq!(result.results.len(), 1);
+}
+
+async fn expired_tasks() -> (Rig, SessionId, SessionId) {
+    let rig = Rig::with(Limits {
+        max_live_sessions: 2,
+        idle_park_after: Duration::from_hours(1),
+        ..quiet()
+    })
+    .await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    let turn = native_start(&rig, child).await;
+    let fail = fleet_core::event::TurnOutcome::Failed {
+        message: "native failure".into(),
+        retryable: false,
+    };
+    let sink = rig.probe.sink(child);
+    sink.emit_turn_end(turn, fail, None, false).await.unwrap();
+    rig.turn_ended(child, turn).await;
+    rig.actor_idle(child).await;
+    expire_background(&rig, child);
+    check_timeout(&rig, root, child).await;
+    (rig, root, child)
+}
+
+#[tokio::test]
+async fn reclaim_notifies_idle_busy_and_parked_parents() {
+    for case in ["idle", "busy", "parked"] {
+        Box::pin(check_reclaim(case)).await;
+    }
+}
+
+#[tokio::test]
+async fn reclaim_checks_stop_cause_authority_and_retries() {
+    for case in ["manual", "shutdown", "gone", "denied", "close", "conflict"] {
+        Box::pin(check_reclaim(case)).await;
+    }
+}
+
+#[tokio::test]
+async fn reclaim_keeps_process_authority_after_exit() {
+    Box::pin(check_reclaim("narrow")).await;
+    Box::pin(check_reclaim("pid")).await;
+}
+
+#[tokio::test]
+async fn reclaim_rechecks_stopped_parents() {
+    Box::pin(check_reclaim("live_stop")).await;
+    Box::pin(check_reclaim("cold_stop")).await;
+}
+
+#[tokio::test]
+async fn reclaim_respects_capacity_and_shutdown() {
+    Box::pin(check_reclaim("full")).await;
+    Box::pin(check_reclaim("closing")).await;
+}
+
+async fn check_reclaim(case: &str) {
+    let (rig, root, mut attempts) = Box::pin(mail_timer_rig()).await;
+    let sessions = &rig.kernel.sessions;
+    let inner = rig.inner();
+    let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
+    let process = matches!(case, "pid" | "narrow").then(|| {
+        let child = tokio::process::Command::new("git")
+            .args(["hash-object", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        *rig.probe.next_pid.lock() = child.id();
+        child
+    });
+    let mode = (case == "denied").then_some("plan");
+    let args = json!({"agent":"fake:chunks=1,plan=1", "prompt":"!background shell build", "permission_mode":mode});
+    let out = rig.tool(root, "fleet_delegate", args).await;
+    let child = out["delegate"].as_str().unwrap().parse().unwrap();
+    background_idle(&rig, root, child).await;
+    let (committed, release) = sessions.background_expiry_commit_gate().arm(child);
+    expire_background(&rig, child);
+    mail_step("wait expiry", committed).await.unwrap();
+    release.send(()).unwrap();
+    check_timeout(&rig, root, child).await;
+    let accept = async |attempts: &mut _| {
+        let attempt = retry_dispatch(attempts).await;
+        assert_eq!(attempt.session, root);
+        attempt.reply.send(Ok(())).unwrap();
+        rig.turn_ended(root, attempt.turn).await;
+        rig.actor_idle(root).await;
+    };
+    tokio::join!(Box::pin(inner.deliver_now(root)), accept(&mut attempts));
+    drain_broker_events(inner).await;
+    let (taken, send) = inner.gates.mail_taken.arm(root);
+    let mut busy = None;
+    match case {
+        "busy" => busy = Some(native_start(&rig, root).await),
+        "parked" | "cold_stop" => sessions.park(root).await.unwrap(),
+        "gone" => sessions.stop(root).await.unwrap(),
+        _ => (),
+    }
+    advance_retry_time(Duration::from_secs(299)).await;
+    assert!(sessions.is_live(child));
+    assert_eq!(mail_queue(&rig, root).len(), 0);
+    if case == "shutdown" {
+        rig.kernel.shutdown().await;
+    } else if case == "manual" {
+        sessions.stop(child).await.unwrap();
+    } else {
+        if case == "close" {
+            *refusal.lock() = Some(child);
+            let (closing, resume) = rig.probe.close_without_exit.arm(child);
+            advance_retry_time(Duration::from_secs(1)).await;
+            mail_step("first close", closing).await.unwrap();
+            resume.send(()).unwrap();
+            rig.actor_idle(child).await;
+            drain_broker_events(inner).await;
+            assert_eq!(mail_queue(&rig, root).len(), 0);
+        }
+        let (ended, _) = inner.gates.ended.arm(child);
+        let credentials = &rig.kernel.deps.credentials;
+        let count = inner.limits().max_queued_messages as usize;
+        if case == "full" {
+            for _ in 0..count {
+                queue_peer_mail(&rig, root, "x");
+            }
+        }
+        let stop = matches!(case, "live_stop" | "cold_stop");
+        let push = stop.then(|| inner.gates.peer_sending.arm(root));
+        let pause = (process.is_some() || case == "closing")
+            .then(|| rig.probe.close_without_exit.arm(child));
+        if case == "narrow" {
+            let identity = sessions.harness_identities(child).identities[0];
+            credentials.lower_floor(identity, PermissionMode::Plan);
+        }
+        advance_retry_time(Duration::from_secs(1)).await;
+        if let Some((closing, resume)) = pause {
+            mail_step("close started", closing).await.unwrap();
+            if let Some(mut process) = process {
+                let identity = sessions.harness_identities(child).identities[0];
+                assert_eq!(process.id(), Some(identity.pid));
+                assert!(credentials.process_authority(identity).is_some());
+                assert!(process.wait().await.unwrap().success());
+                assert!(credentials.process_authority(identity).is_none());
+            } else {
+                rig.kernel.deps.shutdown.cancel();
+            }
+            resume.send(()).unwrap();
+        }
+        if let Some((ready, resume)) = push {
+            mail_step("parent read", ready).await.unwrap();
+            assert_eq!(inner.state.lock().kids_of(root), 0);
+            sessions.stop(root).await.unwrap();
+            assert_eq!(rig.state(root).await, SessionState::Stopped);
+            resume.send(()).unwrap();
+        }
+        mail_step("confirmed stop", ended).await.unwrap();
+        if case == "full" {
+            assert_eq!(mail_queue(&rig, root), vec!["x"; count]);
+            assert_eq!(inner.state.lock().queued_bytes, count);
+            sessions.stop(root).await.unwrap();
+        }
+        assert_eq!(rig.state(child).await, SessionState::Stopped);
+        check_timeout(&rig, root, child).await;
+    }
+    drain_broker_events(inner).await;
+    if case == "pid" || matches!(case, "idle" | "busy" | "parked" | "close" | "conflict") {
+        let text = format!(
+            "Fleet stopped delegate {child} because background tasks remained five minutes after wait expiry."
+        );
+        assert_eq!(mail_queue(&rig, root), [text.as_str()], "{case}");
+        if case == "conflict" {
+            mail_step("mail claim", taken).await.unwrap();
+            let (exiting, finish) = inner.gates.mail_exiting.arm(root);
+            busy = Some(native_start(&rig, root).await);
+            send.send(()).unwrap();
+            let error = mail_step("busy refusal", exiting).await.unwrap();
+            assert_eq!(error, Some(fleet_protocol::ErrorCode::Conflict));
+            let (finished, _) = inner.gates.mail_finished.arm(root);
+            finish.send(()).unwrap();
+            mail_step("worker exit", finished).await.unwrap();
+            assert_eq!(mail_queue(&rig, root), [text.as_str()]);
+        } else {
+            drop(send);
+        }
+        if let Some(turn) = busy {
+            native_end(&rig, root, turn).await;
+        }
+        let carrier = async {
+            if case == "parked" {
+                assert_eq!(rig.state(root).await, SessionState::Parked);
+                rig.person_writes(root, "continue").await;
+            }
+        };
+        tokio::join!(Box::pin(carrier), accept(&mut attempts));
+        let expected = format!("[message from agent session {child}]\n{text}");
+        let inputs = rig.user_texts(root).await.concat();
+        assert_eq!(inputs.matches(&expected).count(), 1);
+        drain_broker_events(inner).await;
+    }
+    assert!(attempts.try_recv().is_err());
+    assert_eq!(mail_queue(&rig, root).len(), 0);
+    assert_eq!(inner.state.lock().queued_bytes, 0);
+    if case != "shutdown" {
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn native_turn_cancels_background_grace() {
+    let (rig, _, child) = expired_tasks().await;
+    native_end(&rig, child, native_start(&rig, child).await).await;
+    rig.actor_idle(child).await;
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(301)).await;
+    tokio::time::resume();
+    assert!(rig.kernel.sessions.idle_mail_actor(child, false).is_some());
+    assert_eq!(rig.inner().state.lock().mail.len(), 0);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn expired_tasks_free_permit() {
+    let (rig, root, child) = expired_tasks().await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(300 - 1)).await;
+    assert!(rig.kernel.sessions.is_live(child));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+    rig.wait_state(child, &SessionState::Stopped).await;
+    check_timeout(&rig, root, child).await;
+    rig.delegate(root, "fake:chunks=1", "!wait").await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn reordered_tasks_keep_deadline() {
+    refresh_tasks("!background shell A\n!background shell B", true).await;
+}
+
+#[tokio::test]
+async fn refreshed_unkeyed_task_cancels_deadline() {
+    refresh_tasks("!background-norun shell A\n!background shell B", false).await;
+}
+
+async fn refresh_tasks(prompt: &str, keyed: bool) {
+    let (rig, root) = delegate_open_fixture(None).await;
+    enable_cutover(&rig).await;
+    let args = json!({"agent": "fake:chunks=1", "prompt": prompt});
+    let out = rig.tool(root, "fleet_delegate", args).await;
+    let child = out["delegate"].as_str().unwrap().parse().unwrap();
+    background_idle(&rig, root, child).await;
+    expire_background(&rig, child);
+    check_timeout(&rig, root, child).await;
+    let mut tasks = rig.kernel.sessions.get(child).await.unwrap().background;
+    assert_eq!(tasks[0].run.is_some(), keyed);
+    tasks[0].token = None;
+    tasks.swap(0, 1);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(299)).await;
+    let work = HarnessEvent::BackgroundWork {
+        tasks,
+        truncated: false,
+    };
+    rig.probe.sink(child).send(work).await.unwrap();
+    wait_for("reordered tasks", || async {
+        let row = rig.kernel.sessions.get(child).await.unwrap();
+        (row.background[0].description == "B").then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::resume();
+    if keyed {
+        rig.wait_state(child, &SessionState::Stopped).await;
+    } else {
+        assert!(rig.kernel.sessions.idle_mail_actor(child, false).is_some());
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn old_deadline_spares_work() {
+    let (rig, root, child) = expired_tasks().await;
+    clear_background(&rig, child).await;
+    rig.person_writes(child, "!background clear\n!background shell next")
+        .await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(301)).await;
+    tokio::time::resume();
+    check_timeout(&rig, root, child).await;
+    rig.actor_idle(child).await;
+    assert_eq!(mail_queue(&rig, root).len(), 0);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn refused_wait_keeps_background_tasks_live() {
+    use fleet_protocol::event::{EventBody, SubscriptionFilter};
+    use fleet_store::broker_delivery::{EndDisposition, EndOwner, Write};
+
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let prompt = "!wait\n!background shell build";
+    let child = rig.delegate(root, "fake:chunks=1,steer=1", prompt).await;
+    let inner = rig.inner();
+    let sessions = &rig.kernel.sessions;
+    let (ended, proceed) = inner.gates.turn.arm(child);
+    let input = TurnInput::text("finish");
+    sessions.steer(child, input).await.unwrap();
+    tokio::time::timeout(WAIT, ended).await.unwrap().unwrap();
+    let pending = inner.state.lock().runs[&child].installing.unwrap();
+    let first = EndOwner {
+        operation: uuid::Uuid::now_v7(),
+        session: child,
+        owner: pending.key,
+        turn: pending.turn,
+        evidence: pending.evidence,
+        disposition: EndDisposition::Wait(uuid::Uuid::now_v7()),
+    };
+    let write = Write::EndOwner(Box::new(first));
+    let command = fleet_store::WriteCmd::BrokerDelivery(Box::new(write));
+    inner.deps.store.write(command).await.unwrap();
+    let (released, _) = inner.gates.install_released.arm(child);
+    proceed.send(()).unwrap();
+    tokio::time::timeout(WAIT, released).await.unwrap().unwrap();
+    assert_eq!(sessions.get(child).await.unwrap().background.len(), 1);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(301)).await;
+    tokio::time::resume();
+    sessions.open_snapshot(child, 1, false).await.unwrap();
+    assert!(sessions.idle_mail_actor(child, false).is_some());
+    assert_eq!(sessions.get(child).await.unwrap().background.len(), 1);
+    let refusal = sessions.park(child).await.unwrap_err();
+    assert_eq!(refusal.code, fleet_protocol::ErrorCode::Conflict);
+
+    let mut events = rig
+        .kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .unwrap();
+    rig.probe
+        .sink(child)
+        .send(HarnessEvent::BackgroundWork {
+            tasks: Vec::new(),
+            truncated: false,
+        })
+        .await
+        .unwrap();
+    restart_event(&mut events, |body| {
+        matches!(body, EventBody::SessionUpserted(row) if row.id == child && row.background.is_empty())
+    })
+    .await;
+    assert_eq!(sessions.get(child).await.unwrap().background.len(), 0);
+    sessions.park(child).await.unwrap();
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn release_skips_later_wait() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    {
+        let state = rig.inner().state.lock();
+        let run = &state.runs[&child];
+        let turn = run.owned_wait.unwrap().turn;
+        let mut other = turn;
+        other.turn = TurnId::new();
+        assert!(run.another_turn_waits(other));
+        assert!(!run.another_turn_waits(turn));
+        let fresh = super::state::Run::new(run.rec.clone());
+        assert!(!fresh.another_turn_waits(other));
+    }
+    rig.kernel.shutdown().await;
+}
+
+async fn parked_wait() -> (Rig, SessionId, SessionId) {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = idle_after_native_background_turn(&rig, root).await;
+    rig.kernel.sessions.park(child).await.unwrap();
+    let removed = || async { (!rig.kernel.sessions.is_live(child)).then_some(()) };
+    wait_for("the parked actor to unregister", removed).await;
+    (rig, root, child)
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn parked_stop_beats_expiry() {
+    let (rig, root, child) = parked_wait().await;
+    let gates = &rig.inner().gates;
+    let (expiring, decide) = gates.background_expiring.arm(child);
+    let (checked, _) = gates.background_checked.arm(child);
+    expire_background(&rig, child);
+    tokio::time::timeout(WAIT, expiring).await.unwrap().unwrap();
+    let (_, settle) = gates.end.arm(child);
+    rig.kernel.sessions.stop(child).await.unwrap();
+    decide.send(()).unwrap();
+    tokio::time::timeout(WAIT, checked).await.unwrap().unwrap();
+    settle.send(()).unwrap();
+    wait_for_retry_settlement(&rig, root, child).await;
+    let result = retry_generation(&rig, root, child).await.record;
+    assert_eq!(result.status, DelegationStatus::Stopped);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn parked_expiry_before_stop() {
+    stop_during_expiry(false, false).await;
+    stop_during_expiry(false, true).await;
+}
+
+#[tokio::test]
+async fn person_stop_before_expiry_projection() {
+    stop_during_expiry(true, false).await;
+}
+
+async fn stop_during_expiry(person: bool, late: bool) {
+    let (rig, root, child) = parked_wait().await;
+    let inner = rig.inner();
+    let (ready, write) = inner.gates.background_expiring.arm(child);
+    let (pending, settle) = inner.persist.before_settle.arm(child);
+    expire_background(&rig, child);
+    tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+    let (written, project) = inner.gates.background_expiring.arm(child);
+    write.send(()).unwrap();
+    tokio::time::timeout(WAIT, written).await.unwrap().unwrap();
+    let (sender, verdict) = tokio::sync::oneshot::channel();
+    {
+        let mut state = inner.state.lock();
+        let run = state.runs.get_mut(&child).unwrap();
+        run.settlement_waiters.push(sender);
+    }
+    if person {
+        let mut ctx = RequestCtx::internal();
+        ctx.caller = crate::ctx::Caller::Person;
+        let stop = RequestBody::StopSession {
+            id: child,
+            scope: StopScope::Session,
+        };
+        rig.kernel.handle(&ctx, stop).await.unwrap();
+        assert!(tokio::time::timeout(WAIT, verdict).await.unwrap().unwrap());
+        project.send(()).unwrap();
+        drop(settle);
+        assert!(!inner.state.lock().runs.contains_key(&child));
+        let result = record(&rig, root, child).await;
+        assert_eq!(result.status, DelegationStatus::Stopped);
+        assert_eq!(result.reason.as_deref(), Some("stale_owner_released"));
+        rig.kernel.shutdown().await;
+        return;
+    }
+    rig.kernel.sessions.stop(child).await.unwrap();
+    tokio::time::timeout(WAIT, pending).await.unwrap().unwrap();
+    project.send(()).unwrap();
+    if late {
+        wait_for("pending expiry", || async {
+            inner.state.lock().runs[&child].pending_expiry
+        })
+        .await;
+        tokio::time::pause();
+        let budget = super::persist::SETTLEMENT_ACK_BUDGET + WAIT;
+        let confirmed = tokio::time::timeout(budget, verdict).await.unwrap();
+        assert!(!confirmed.unwrap());
+        tokio::time::resume();
+    }
+    settle.send(()).unwrap();
+    check_timeout(&rig, root, child).await;
+    let result = record(&rig, root, child).await;
+    assert_eq!(result.status, DelegationStatus::Failed);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn parent_reads_wait_release_after_settlement() {
+    let (rig, root, child) = parked_wait().await;
+    rig.kernel.sessions.stop(root).await.unwrap();
+    drain_broker_events(rig.inner()).await;
+    expire_background(&rig, child);
+    check_timeout(&rig, root, child).await;
+    rig.resume(root).await;
+    wait_for("timeout notice", || async {
+        (!rig.inner().state.lock().notices.get(&root)?.is_empty()).then_some(())
+    })
+    .await;
+    rig.person_writes(root, "Show the session status.").await;
+    let notice = rig.user_texts(root).await.concat();
+    assert_eq!(notice.matches("the session continues").count(), 1);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn reopened_parent_reads_wait_release() {
+    let (rig, root, child) = parked_wait().await;
+    let inner = rig.inner();
+    let (ready, apply) = inner.gates.settlement_receipt_ready.arm(child);
+    expire_background(&rig, child);
+    tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+    rig.kernel.sessions.stop(root).await.unwrap();
+    rig.resume(root).await;
+    wait_for("queued timeout", || async {
+        let mut state = inner.state.lock();
+        let batch = state.notices.get_mut(&root)?;
+        let mut entries = batch.take();
+        let (_, released) = entries.first_mut()?.reason.as_mut().unwrap();
+        assert!(std::mem::take(released));
+        batch.restore(entries);
+        Some(())
+    })
+    .await;
+    apply.send(()).unwrap();
+    check_timeout(&rig, root, child).await;
+    rig.person_writes(root, "what happened?").await;
+    let notice = rig.user_texts(root).await.concat();
+    assert_eq!(notice.matches("the session continues").count(), 1);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn parked_due() {
+    let (rig, root, child) = parked_wait().await;
+    expire_background(&rig, child);
+    wait_for("the parked wait to settle", || async {
+        rig.delegation_settled(root, child).await.then_some(())
+    })
+    .await;
+    let result = record(&rig, root, child).await;
+    assert_eq!(result.results.len(), 1);
+    assert_eq!(result.results[0].status, DelegationStatus::Failed);
+    assert_eq!(result.reason.as_deref(), Some("background_wait_timeout"));
+    assert!(!rig.inner().state.lock().runs.contains_key(&child));
+    assert_eq!(rig.state(child).await, SessionState::Parked);
+    rig.kernel.sessions.stop(root).await.unwrap();
+    rig.resume(root).await;
+    rig.person_writes(root, "what happened?").await;
+    let notice = rig.user_texts(root).await.concat();
+    assert_eq!(notice.matches("the session continues").count(), 1);
+    rig.resume(child).await;
+    rig.actor_idle(child).await;
+    assert_eq!(record(&rig, root, child).await.results.len(), 1);
+    rig.kernel.shutdown().await;
+}
+
+const RETRY_ANSWER: &str = "Retry this delegate after settlement.";
 const EXPIRED_ANSWER: &str = "the wait expired; start a new delegate";
 
 fn expire_background(rig: &Rig, child: SessionId) {
@@ -19820,6 +21542,27 @@ async fn expiry_follow_up(
             None,
         )
         .await
+}
+
+#[tokio::test]
+async fn notice_requires_release() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let args = json!({"prompt": "!fail background_wait_timeout", "agent": "fake:chunks=1"});
+    let response = rig.tool(root, "fleet_delegate", args).await;
+    let child = response["delegate"].as_str().unwrap().parse().unwrap();
+    wait_for("failure report", || async {
+        rig.inner().deliver_now(root).await;
+        (rig.mentions(root, child).await == 1).then_some(())
+    })
+    .await;
+    let notice = rig.user_texts(root).await.concat();
+    assert!(notice.contains(&format!(
+        "({child}) finished: failed (background_wait_timeout)"
+    )));
+    assert!(!notice.contains("session continues"));
+    rig.kernel.shutdown().await;
 }
 
 #[tokio::test]
@@ -19895,10 +21638,9 @@ async fn assert_live_expiry_answer(resume: bool) {
     })
     .await;
     close.send(()).unwrap();
-    assert_eq!(
-        response.expect("reply before close").unwrap_err().message,
-        EXPIRED_ANSWER
-    );
+    let error = response.expect("reply before close").unwrap_err();
+    assert_eq!(error.message, RETRY_ANSWER);
+    assert_eq!(error.code, fleet_protocol::ErrorCode::Unavailable);
     rig.kernel.shutdown().await;
 }
 
@@ -19953,7 +21695,10 @@ async fn expiry_answers_parent_refuses_before_projection() {
         .await
         .unwrap();
     project.send(()).unwrap();
-    assert_eq!(reply.unwrap_err().message, EXPIRED_ANSWER);
+    let error = reply.unwrap_err();
+    assert_eq!(error.message, RETRY_ANSWER);
+    assert_eq!(error.code, "runtime_error");
+    assert!(error.retryable);
     assert_eq!(writes, 0);
     rig.kernel.shutdown().await;
 }
@@ -20019,7 +21764,7 @@ async fn expiry_answers_person_continuation_refuses_before_projection() {
     project.send(()).unwrap();
     assert_eq!(
         reply.expect("reply before projection").unwrap_err().message,
-        EXPIRED_ANSWER
+        RETRY_ANSWER
     );
     rig.kernel.shutdown().await;
 }
@@ -20085,6 +21830,11 @@ async fn seed_stopped_wait(rig: &Rig, root: SessionId, expired: bool) -> Session
     let child = start_background(rig, root).await;
     if expired {
         expire_background(rig, child);
+        wait_for("timeout report", || async {
+            rig.queued(root).first().copied()
+        })
+        .await;
+        rig.kernel.sessions.stop(child).await.unwrap();
     } else {
         rig.kernel.sessions.stop(child).await.unwrap();
     }
@@ -20168,7 +21918,23 @@ async fn expiry_answers_plain_stop_stays_reopenable() {
 }
 
 async fn seed_receipt_matched_stopped_wait(rig: &Rig, root: SessionId) -> SessionId {
+    use fleet_store::WriteCmd::BrokerDelivery;
+    use fleet_store::broker_delivery::{EndDisposition, Write};
+
     let child = start_background(rig, root).await;
+    let inner = rig.inner();
+    inner.state.lock().runs.get_mut(&child).unwrap().settling = true;
+    let store = &inner.deps.store;
+    store.write(expiry_write(rig, child, false)).await.unwrap();
+    rig.kernel.sessions.stop(child).await.unwrap();
+    if let BrokerDelivery(mut close) = expiry_write(rig, child, false)
+        && let Write::EndOwner(end) = close.as_mut()
+    {
+        end.owner.revision += 1;
+        end.disposition = EndDisposition::ConfirmExpiredWaitClose;
+        store.write(BrokerDelivery(close)).await.unwrap();
+    }
+    inner.state.lock().runs.get_mut(&child).unwrap().settling = false;
     expire_background(rig, child);
     let sessions = &rig.kernel.sessions;
     wait_for("owned timeout settles and the child closes", || async {
@@ -20529,9 +22295,12 @@ async fn refused_wake_allows_next_send(parked: bool, replay: bool, reopened: boo
         native_end(&rig, child, turn).await;
         restore.send(()).unwrap();
         wait_for("the wake slot is released", || async {
-            inner.state.lock().runs[&child]
-                .reservation
-                .is_none()
+            inner
+                .state
+                .lock()
+                .runs
+                .get(&child)
+                .is_none_or(|run| run.reservation.is_none())
                 .then_some(())
         })
         .await;
@@ -20894,7 +22663,7 @@ async fn expiry_gate_person_send_undoes_wake(check_timer: Option<UndoTimer>) {
             (
                 1,
                 SessionState::Idle,
-                SessionState::Stopped,
+                SessionState::Idle,
                 Some("background_wait_timeout"),
                 1
             ),
@@ -21198,6 +22967,113 @@ async fn cutover_armed_wait_expires_after_reopen() {
 }
 
 #[cfg(feature = "test-support")]
+#[tokio::test]
+async fn native_end_before_install() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let prompt = "!wait\n!background shell build";
+    let child = rig.delegate(root, "fake:chunks=1,steer=1", prompt).await;
+    let sessions = &rig.kernel.sessions;
+    let (at_end, release_end) = rig.inner().gates.turn.arm(child);
+    let input = TurnInput::text("finish the turn");
+    sessions.steer(child, input).await.unwrap();
+    tokio::time::timeout(WAIT, at_end).await.unwrap().unwrap();
+    let turn = native_start(&rig, child).await;
+    native_end(&rig, child, turn).await;
+    rig.actor_idle(child).await;
+    clear_background(&rig, child).await;
+    let refusal = sessions.park(child).await.unwrap_err();
+    assert_eq!(refusal.code, fleet_protocol::ErrorCode::Conflict);
+    release_end.send(()).unwrap();
+    background_idle(&rig, root, child).await;
+    expire_background(&rig, child);
+    assert_due_timeout(&rig, root, child).await;
+    assert!(sessions.is_live(child));
+    rig.kernel.shutdown().await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn native_end_after_reopen() {
+    use fleet_core::background::{BackgroundKind, BackgroundTask};
+
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = idle_after_native_background_turn(&rig, root).await;
+    let sessions = &rig.kernel.sessions;
+    let life = sessions.writer_life(child).unwrap();
+    sessions.park(child).await.unwrap();
+    rig.resume(child).await;
+    rig.actor_idle(child).await;
+    assert_ne!(sessions.writer_life(child).unwrap(), life);
+    let turn = native_start(&rig, child).await;
+    let task = BackgroundTask::new("test", BackgroundKind::Shell, "test");
+    rig.probe
+        .sink(child)
+        .send(HarnessEvent::BackgroundWork {
+            tasks: vec![task],
+            truncated: false,
+        })
+        .await
+        .unwrap();
+    native_end(&rig, child, turn).await;
+    rig.actor_idle(child).await;
+    clear_background(&rig, child).await;
+    let refusal = sessions.park(child).await.unwrap_err();
+    assert_eq!(refusal.code, fleet_protocol::ErrorCode::Conflict);
+    expire_background(&rig, child);
+    assert_due_timeout(&rig, root, child).await;
+    assert!(sessions.is_live(child));
+    rig.kernel.shutdown().await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn parent_wins_during_check() {
+    use super::state::ExpiryPhase::{Checking, CheckingAgain};
+
+    for phase in [Checking, CheckingAgain] {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let child = start_background(&rig, root).await;
+        let inner = rig.inner();
+        let (expiring, decide) = inner.gates.background_expiring.arm(child);
+        expire_background(&rig, child);
+        tokio::time::timeout(WAIT, expiring).await.unwrap().unwrap();
+        clear_background(&rig, child).await;
+        if phase == CheckingAgain {
+            let turn = native_start(&rig, child).await;
+            native_end(&rig, child, turn).await;
+            rig.actor_idle(child).await;
+        }
+        {
+            let state = inner.state.lock();
+            let wait = state.runs[&child].background_wait.as_ref().unwrap();
+            assert!(wait.phase == phase);
+        }
+        let reply = expiry_follow_up(&rig, root, child).await.unwrap();
+        assert_eq!(reply["generation"], 1);
+        assert_eq!(reply["delivery"], "started");
+        wait_for("follow-up settlement", || async {
+            rig.delegation_settled(root, child).await.then_some(())
+        })
+        .await;
+        let (checked, _release) = inner.gates.background_checked.arm(child);
+        decide.send(()).unwrap();
+        tokio::time::timeout(WAIT, checked).await.unwrap().unwrap();
+        let result = record(&rig, root, child).await;
+        assert_eq!(result.results.len(), 1);
+        assert_eq!(result.results[0].generation, 1);
+        assert_eq!(result.results[0].status, DelegationStatus::Completed);
+        assert_eq!(result.results[0].excerpt, "echo: continue");
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[cfg(feature = "test-support")]
 async fn assert_due_timeout(rig: &Rig, root: SessionId, child: SessionId) {
     let result = tokio::time::timeout(Duration::from_secs(5), async {
         wait_for("the confirmed timeout", || async {
@@ -21210,7 +23086,7 @@ async fn assert_due_timeout(rig: &Rig, root: SessionId, child: SessionId) {
     .expect("the due wait must settle after the blocker ends");
     assert_eq!(result.reason.as_deref(), Some("background_wait_timeout"));
     assert_eq!(result.results.len(), 1);
-    assert_eq!(rig.state(child).await, SessionState::Stopped);
+    assert_eq!(rig.state(child).await, SessionState::Idle);
     let confirmed: u32 = rig
         .inner()
         .deps
@@ -21225,7 +23101,7 @@ async fn assert_due_timeout(rig: &Rig, root: SessionId, child: SessionId) {
         })
         .await
         .unwrap();
-    assert_eq!(confirmed, 1);
+    assert_eq!(confirmed, 0);
     rig.inner().deliver_now(root).await.unwrap();
     wait_for("one timeout report", || async {
         (rig.mentions(root, child).await == 1).then_some(())
@@ -21376,9 +23252,16 @@ async fn cutover_background_expiry_restart_requires_proof_for_the_recorded_actor
         let (id, epoch) = {
             let state = inner.state.lock();
             let run = &state.runs[&child];
-            (GenerationId::from(&run.rec), run.background_wait.as_ref().unwrap().epoch)
+            (
+                GenerationId::from(&run.rec),
+                run.background_wait.as_ref().unwrap().epoch,
+            )
         };
-        let (committed, close) = rig.kernel.sessions.background_expiry_commit_gate().arm(child);
+        let (committed, close) = rig
+            .kernel
+            .sessions
+            .background_expiry_commit_gate()
+            .arm(child);
         inner.background_expired(child, id.generation, epoch);
         committed.await.unwrap();
         for transport_missing in [false, true] {
@@ -21386,31 +23269,53 @@ async fn cutover_background_expiry_restart_requires_proof_for_the_recorded_actor
             let paths = Paths::new(crash.path());
             {
                 let db = rusqlite::Connection::open_with_flags(
-                    Paths::new(&rig.home).db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-                ).unwrap();
-                db.execute("VACUUM INTO ?1", [paths.db.to_str().unwrap()]).unwrap();
+                    Paths::new(&rig.home).db,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap();
+                db.execute("VACUUM INTO ?1", [paths.db.to_str().unwrap()])
+                    .unwrap();
                 if transport_missing {
                     let copy = rusqlite::Connection::open(&paths.db).unwrap();
-                    assert_eq!(copy.execute(
-                        "UPDATE broker_delivery_owner_operations SET outcome = json_set(outcome, '$.transport', NULL)
-                         WHERE session_id = ?1 AND kind = 'expire_wait'", [child.as_uuid()],
-                    ).unwrap(), 1);
+                    assert_eq!(
+                        copy.execute(
+                            "UPDATE broker_delivery_owner_operations
+                         SET outcome = json_remove(outcome, '$.released_only', '$.transport')
+                         WHERE session_id = ?1 AND kind = 'expire_wait'",
+                            [child.as_uuid()],
+                        )
+                        .unwrap(),
+                        1
+                    );
                 }
             }
             let instance = crate::server::InstanceLock::acquire(&paths).await.unwrap();
             let kernel = Kernel::open_after_sweep(
-                paths, DaemonConfig {
+                paths,
+                DaemonConfig {
                     vault_keys: crate::secrets::sealed::VaultKeys::Ephemeral,
                     limits: rig.limits.into(),
                     ..DaemonConfig::default()
                 },
                 DriverRegistry::new().with(Arc::new(ControlledFake::default())),
-                Supervisor::new(), crate::endpoints::RoutingConfig::default(),
-                &fleet_proc::SweepReport::default(), &instance,
-            ).await.unwrap();
-            let (owner, result) = kernel.deps.store.read(move |conn| {
-                Ok((owner_snapshot(conn, child)?.unwrap(), generation(conn, id)?.unwrap()))
-            }).await.unwrap();
+                Supervisor::new(),
+                crate::endpoints::RoutingConfig::default(),
+                &fleet_proc::SweepReport::default(),
+                &instance,
+            )
+            .await
+            .unwrap();
+            let (owner, result) = kernel
+                .deps
+                .store
+                .read(move |conn| {
+                    Ok((
+                        owner_snapshot(conn, child)?.unwrap(),
+                        generation(conn, id)?.unwrap(),
+                    ))
+                })
+                .await
+                .unwrap();
             if transport_missing {
                 assert_eq!(owner.phase, OwnerPhase::WaitExpiring);
                 assert_eq!(result.state, GenerationState::Active);
@@ -21418,7 +23323,18 @@ async fn cutover_background_expiry_restart_requires_proof_for_the_recorded_actor
             } else {
                 assert_eq!(owner.phase, OwnerPhase::Idle);
                 assert_eq!(result.state, GenerationState::Settled);
-                assert_eq!(result.record.reason.as_deref(), Some("background_wait_timeout"));
+                assert_eq!(
+                    result.record.reason.as_deref(),
+                    Some("background_wait_timeout")
+                );
+                assert!(
+                    !kernel
+                        .deps
+                        .store
+                        .read(move |conn| fleet_store::broker_delivery::wait_expired(conn, child))
+                        .await
+                        .unwrap()
+                );
                 assert_eq!(result.record.results.len(), 1);
                 assert!(result.report);
             }
@@ -21427,9 +23343,12 @@ async fn cutover_background_expiry_restart_requires_proof_for_the_recorded_actor
         close.send(()).unwrap();
         wait_for("original expires after the restart snapshots", || async {
             rig.delegation_settled(root, child).await.then_some(())
-        }).await;
+        })
+        .await;
         rig.kernel.shutdown().await;
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -21457,7 +23376,16 @@ async fn cutover_background_expiry_cannot_settle_from_an_unconfirmed_close() {
             )
         };
         let (closing, release_close) = rig.probe.close_without_exit.arm(child);
-        inner.background_expired(child, id.generation, epoch);
+        assert_eq!(epoch, inner.state.lock().runs[&child].background_epoch);
+        inner
+            .deps
+            .store
+            .write(expiry_write(&rig, child, false))
+            .await
+            .unwrap();
+        inner.state.lock().runs.get_mut(&child).unwrap().settling = true;
+        let sessions = Arc::clone(&rig.kernel.sessions);
+        let stop = tokio::spawn(async move { sessions.stop(child).await });
         closing.await.unwrap();
         let store = &inner.deps.store;
         let decided = store
@@ -21472,12 +23400,13 @@ async fn cutover_background_expiry_cannot_settle_from_an_unconfirmed_close() {
             .await
             .unwrap();
         release_close.send(()).unwrap();
+        let _ = stop.await.unwrap();
         wait_for(
             "the unconfirmed actor left without proving cessation",
             || async { (!rig.kernel.sessions.has_slot(child)).then_some(()) },
         )
         .await;
-        assert_eq!(
+        assert_ne!(
             rig.state(child).await,
             SessionState::Failed {
                 reason: "background_wait_timeout".into()
@@ -21502,7 +23431,7 @@ async fn cutover_background_expiry_cannot_settle_from_an_unconfirmed_close() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn background_timeout_stops_session_even_after_tasks_clear() {
+async fn background_timeout_keeps_session_with_or_without_tasks() {
     for clear in [false, true] {
         let rig = Rig::new().await;
         *rig.inner().background_wait_limit.lock() = Duration::from_secs(1);
@@ -21519,7 +23448,7 @@ async fn background_timeout_stops_session_even_after_tasks_clear() {
         })
         .await
         .expect("background wait must expire even if no follow-up ever starts");
-        assert_eq!(rig.state(child).await, SessionState::Stopped);
+        assert_eq!(rig.state(child).await, SessionState::Idle);
         let page = rig
             .kernel
             .broker

@@ -2672,6 +2672,7 @@ fn verify_challenge_proofs_enforces_strict_and_rollout_modes() {
         client_nonce: &cn,
         challenge: &empty,
         expected_pid: Some(pid),
+        expected_instance_id: None,
         token: Some(TOKEN),
         session_credential: None,
         is_session_home: false,
@@ -2815,18 +2816,7 @@ async fn windows_connect_until_cancels_on_sharing_violation() {
 #[cfg(windows)]
 #[tokio::test(flavor = "current_thread")]
 async fn windows_connect_until_bounds_handshake_by_deadline() {
-    use tokio::net::windows::named_pipe::ServerOptions;
-    let home = tempfile::tempdir().unwrap();
-    let paths = crate::Paths::new(home.path());
-    std::fs::create_dir_all(&paths.run_dir).unwrap();
-    let pipe = format!(r"\\.\pipe\fleetd-{:016x}", std::process::id());
-    let srv = ServerOptions::new().create(&pipe).unwrap();
-    let disc = serde_json::json!({
-        "pid": std::process::id(), "started_at": fleet_core::Timestamp(0),
-        "version": "0.1.0", "protocol": fleet_protocol::ProtocolRange::CURRENT, "socket": pipe
-    });
-    super::write_private_test_file(&paths.discovery, disc.to_string().as_bytes());
-    super::write_private_test_file(&paths.token, b"tok\n");
+    let (_home, paths, srv, _lock, _inst) = win_pipe_fixture(0);
     let (acc_tx, acc_rx) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         srv.connect().await.unwrap();
@@ -2894,7 +2884,16 @@ async fn windows_expired_deadline_stops_before_discovery_and_pipe_open() {
 type WinPipe = tokio::net::windows::named_pipe::NamedPipeServer;
 
 #[cfg(windows)]
-fn win_pipe_fixture(tag: u32) -> (tempfile::TempDir, crate::Paths, WinPipe) {
+fn win_pipe_fixture(
+    tag: u32,
+) -> (
+    tempfile::TempDir,
+    crate::Paths,
+    WinPipe,
+    std::fs::File,
+    fleet_protocol::Nonce,
+) {
+    use fleet_core::win_ipc_acl as acl;
     let (home, pid) = (tempfile::tempdir().unwrap(), std::process::id());
     let pipe = format!(r"\\.\pipe\fleetd-{:016x}", pid ^ tag);
     let paths = crate::Paths::new(home.path());
@@ -2902,10 +2901,29 @@ fn win_pipe_fixture(tag: u32) -> (tempfile::TempDir, crate::Paths, WinPipe) {
     let srv = tokio::net::windows::named_pipe::ServerOptions::new()
         .create(&pipe)
         .unwrap();
+    let inst = fleet_protocol::Nonce::random();
+    super::write_private_test_file(&paths.run_dir.join("pipe-name"), pipe.as_bytes());
+    let dir_h = fleet_core::win_fs::open_dir_walk_no_follow(&paths.run_dir).unwrap();
+    let dl = std::time::Instant::now() + acl::SHARING_RETRY_BUDGET;
+    let lk = acl::open_exclusive_lock_file_in_dir(&dir_h, "fleetd.lock".as_ref(), dl).unwrap();
+    let ct = acl::current_process_creation_time().unwrap();
+    assert!(
+        acl::try_lock_range(
+            &lk,
+            acl::INSTANCE_MARKER_OFFSET,
+            acl::INSTANCE_MARKER_LEN,
+            true
+        )
+        .unwrap()
+    );
+    acl::LockHolder::new(pid, ct, pipe.clone(), inst.as_bytes())
+        .write_to_file(&lk)
+        .unwrap();
+    assert!(acl::try_lock_range(&lk, acl::LOCK_MARKER_OFFSET, acl::LOCK_MARKER_LEN, true).unwrap());
     let disc = serde_json::json!({"pid": pid, "started_at": fleet_core::Timestamp(0), "version": "0.1.0", "protocol": fleet_protocol::ProtocolRange::CURRENT, "socket": pipe});
     super::write_private_test_file(&paths.discovery, disc.to_string().as_bytes());
     super::write_private_test_file(&paths.token, TOKEN);
-    (home, paths, srv)
+    (home, paths, srv, lk, inst)
 }
 
 #[cfg(windows)]
@@ -2988,7 +3006,7 @@ async fn windows_connect_until_rejects_ready_handshake_frames_after_deadline() {
     use futures::SinkExt as _;
     use std::sync::Arc;
     use tokio::time::{Instant, advance, pause};
-    let (_home, paths, srv) = win_pipe_fixture(0x1357);
+    let (_home, paths, srv, _lock, _inst) = win_pipe_fixture(0x1357);
     let ready = Arc::new(tokio::sync::Notify::new());
     let go = Arc::new(tokio::sync::Notify::new());
     let (r_s, g_s) = (Arc::clone(&ready), Arc::clone(&go));
@@ -3024,7 +3042,7 @@ async fn windows_connect_until_rejects_ready_handshake_frames_after_deadline() {
 async fn windows_connect_or_spawn_retries_first_probe_timeout_within_startup_deadline() {
     use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering::Relaxed};
     use tokio::net::windows::named_pipe::ServerOptions;
-    let (_home, paths, s1) = win_pipe_fixture(0x2468);
+    let (_home, paths, s1, _lock, inst) = win_pipe_fixture(0x2468);
     let pipe = paths.read_discovery().unwrap().unwrap().socket;
     let accepted = Arc::new(AtomicUsize::new(0));
     let acc = Arc::clone(&accepted);
@@ -3036,6 +3054,7 @@ async fn windows_connect_or_spawn_retries_first_probe_timeout_within_startup_dea
         acc.fetch_add(1, Relaxed);
         let script = Script {
             daemon_pid: Some(std::process::id()),
+            instance_id: Some(inst),
             ..Script::default()
         };
         let _fake = Fake::accept(s2, &script).await.unwrap();

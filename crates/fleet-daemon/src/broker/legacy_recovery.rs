@@ -25,6 +25,7 @@ impl Inner {
         owner: fleet_store::broker_delivery::InputOwner,
         operation: Uuid,
         report: bool,
+        stop: Option<OwnerSnapshot>,
     ) {
         let jobs = {
             let mut state = self.state.lock();
@@ -52,8 +53,9 @@ impl Inner {
                 child: session,
                 generation,
             };
-            super::persist::project_owner_release(&self.deps, operation, id);
-            if report {
+            let pending = stop.map(|snapshot| (Arc::clone(self), snapshot));
+            super::persist::project_owner_release(&self.deps, operation, id, pending);
+            if report && stop.is_none() {
                 let inner = Arc::clone(self);
                 tokio::spawn(async move { inner.reconcile_settlement_report(id, true).await });
             }
@@ -143,6 +145,7 @@ impl Inner {
                 owner,
                 operation,
                 snapshot.phase != OwnerPhase::RecoveryOnly,
+                (snapshot.phase == OwnerPhase::WaitExpiring).then_some(snapshot),
             );
             if owner.generation.is_none()
                 && let Some(turn) = snapshot.turn
@@ -286,6 +289,7 @@ impl Broker {
                                     end.owner,
                                     end.operation,
                                     report,
+                                    None,
                                 );
                             }
                             EndDisposition::Idle => {

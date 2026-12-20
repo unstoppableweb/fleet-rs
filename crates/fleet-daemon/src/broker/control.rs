@@ -85,7 +85,11 @@ impl Inner {
         for _ in 0..4 {
             let epoch = {
                 let st = self.state.lock();
-                if self.delivery.get().is_none() || st.runs.contains_key(&child) {
+                let run = st.runs.get(&child);
+                if run.is_some_and(Run::expiry_active) {
+                    return Err(ToolError::conflict("Retry this delegate later.").retryable());
+                }
+                if self.delivery.get().is_none() || run.is_some() {
                     return Ok((st, None));
                 }
                 if let Some((epoch, record)) = snapshot.take()

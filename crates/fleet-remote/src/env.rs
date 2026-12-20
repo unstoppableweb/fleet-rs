@@ -55,6 +55,7 @@ pub struct RelayTrust {
 pub trait Lease: Send + Sync + 'static {
     /// The opaque session id `disconnect_remote_session` takes.
     fn id(&self) -> &str;
+    fn pin_current(&self) -> bool;
     /// Resolves when the daemon ends this session, with the reason. Never
     /// resolves while the session may continue.
     fn ended(&self) -> Pin<Box<dyn Future<Output = LeaseEnd> + Send + '_>>;
@@ -65,6 +66,16 @@ pub trait Lease: Send + Sync + 'static {
 
 /// The daemon's remote-control state, as the host sees it.
 pub trait HostEnv: Send + Sync + 'static {
+    fn deliver_slack(
+        &self,
+        _owner: &str,
+        _id: &str,
+        _command: &fleet_relay::codec::Value,
+        _active: impl Fn(&mut dyn FnMut()) -> bool + Send + Sync + 'static,
+    ) -> impl Future<Output = Result<fleet_relay::codec::Value, &'static str>> + Send {
+        std::future::ready(Err("This computer isn't listening for Slack mentions yet."))
+    }
+
     /// The relay identity (loaded from the sealed vault by the daemon).
     fn identity(&self) -> Arc<Identity>;
 
