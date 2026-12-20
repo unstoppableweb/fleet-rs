@@ -926,12 +926,7 @@ impl Server {
     }
 
     /// Not implemented on this platform.
-    #[expect(
-        clippy::unused_async,
-        clippy::unused_async_trait_impl,
-        reason = "matches the async signature while transport is unimplemented"
-    )]
-    pub async fn bind_locked(
+    pub fn bind_locked(
         _kernel: Arc<Kernel>,
         _opts: ServerOptions,
         _lock: InstanceLock,
@@ -1071,41 +1066,23 @@ impl Server {
     /// Takes the [`InstanceLock`] and binds; see [`Server::bind_locked`].
     pub async fn bind(kernel: Arc<Kernel>, opts: ServerOptions) -> Result<Self> {
         let lock = InstanceLock::acquire(&kernel.deps.paths).await?;
-        Self::bind_locked(kernel, opts, lock).await
+        #[cfg(windows)]
+        {
+            Self::bind_locked(kernel, opts, lock).await
+        }
+        #[cfg(not(windows))]
+        {
+            Self::bind_locked(kernel, opts, lock)
+        }
     }
 
-    async fn publish_ipc(
+    #[cfg(unix)]
+    fn publish_ipc(
         paths: &crate::config::Paths,
         info: &fleet_protocol::DaemonInfo,
         mcp_http: Option<&fleet_protocol::McpHttpInfo>,
         lock: InstanceLock,
     ) -> Result<(Listener, FilesGuard, String, peer::Sessions)> {
-        Self::publish_ipc_with(
-            paths,
-            info,
-            mcp_http,
-            lock,
-            #[cfg(windows)]
-            win_pipe::WinPipeListener::bind,
-        )
-        .await
-    }
-
-    #[cfg_attr(
-        not(windows),
-        expect(
-            clippy::unused_async,
-            reason = "Windows pipe rotation executes blocking lock retries via spawn_blocking"
-        )
-    )]
-    async fn publish_ipc_with(
-        paths: &crate::config::Paths,
-        info: &fleet_protocol::DaemonInfo,
-        mcp_http: Option<&fleet_protocol::McpHttpInfo>,
-        lock: InstanceLock,
-        #[cfg(windows)] mut bind_pipe: impl FnMut(PathBuf) -> win_pipe::BindResult,
-    ) -> Result<(Listener, FilesGuard, String, peer::Sessions)> {
-        #[cfg(unix)]
         if paths.socket.exists() {
             // We hold the lock and the probe found nobody listening.
             tracing::info!(socket = %paths.socket.display(), "removing stale socket");
@@ -1113,9 +1090,31 @@ impl Server {
         }
 
         let token = files::new_token();
-        #[cfg(unix)]
         files::write_atomic(&paths.token, token.as_bytes(), 0o600)?;
-        #[cfg(windows)]
+        let listener = UnixListener::bind(&paths.socket)
+            .map_err(|e| ServerError::io("bind socket", &paths.socket, e))?;
+        Self::finalize_ipc(paths, &paths.socket, info, mcp_http, lock, listener, token)
+    }
+
+    #[cfg(windows)]
+    async fn publish_ipc(
+        paths: &crate::config::Paths,
+        info: &fleet_protocol::DaemonInfo,
+        mcp_http: Option<&fleet_protocol::McpHttpInfo>,
+        lock: InstanceLock,
+    ) -> Result<(Listener, FilesGuard, String, peer::Sessions)> {
+        Self::publish_ipc_with(paths, info, mcp_http, lock, win_pipe::WinPipeListener::bind).await
+    }
+
+    #[cfg(windows)]
+    async fn publish_ipc_with(
+        paths: &crate::config::Paths,
+        info: &fleet_protocol::DaemonInfo,
+        mcp_http: Option<&fleet_protocol::McpHttpInfo>,
+        mut lock: InstanceLock,
+        mut bind_pipe: impl FnMut(PathBuf) -> win_pipe::BindResult,
+    ) -> Result<(Listener, FilesGuard, String, peer::Sessions)> {
+        let token = files::new_token();
         files::write_atomic_in_dir(
             lock.run_dir(),
             &paths.token,
@@ -1123,73 +1122,79 @@ impl Server {
             token.as_bytes(),
         )?;
 
-        #[cfg(unix)]
-        let socket: &Path = &paths.socket;
-        #[cfg(unix)]
-        let listener = UnixListener::bind(&paths.socket)
-            .map_err(|e| ServerError::io("bind socket", &paths.socket, e))?;
-        #[cfg(windows)]
-        let (socket_buf, listener, lock) = {
-            let mut lock = lock;
-            let mut socket_buf = lock.pipe_path().to_path_buf();
-            let listener = match bind_pipe(socket_buf.clone()) {
-                Ok(l) => l,
-                Err(e) if e.is_first_instance_denied() => {
-                    tracing::warn!(
-                        "first-instance named pipe creation from run/pipe-name was denied; rotating pipe name"
-                    );
-                    let fresh = win_pipe::generate_pipe_path();
-                    let (run_dir, pipe_name) = (paths.run_dir.clone(), paths.pipe_name.clone());
-                    let (rotated_lock, new_pipe, new_pipe_id) =
-                        tokio::task::spawn_blocking(move || {
-                            rotate_pipe_name_blocking(lock, &run_dir, &pipe_name, &fresh)
+        let mut socket_buf = lock.pipe_path().to_path_buf();
+        let listener = match bind_pipe(socket_buf.clone()) {
+            Ok(l) => l,
+            Err(e) if e.is_first_instance_denied() => {
+                tracing::warn!(
+                    "first-instance named pipe creation from run/pipe-name was denied; rotating pipe name"
+                );
+                let fresh = win_pipe::generate_pipe_path();
+                let (run_dir, pipe_name) = (paths.run_dir.clone(), paths.pipe_name.clone());
+                let (rotated_lock, new_pipe, new_pipe_id) =
+                    tokio::task::spawn_blocking(move || {
+                        rotate_pipe_name_blocking(lock, &run_dir, &pipe_name, &fresh)
+                    })
+                    .await
+                    .map_err(|err| {
+                        ServerError::io(
+                            "rotate named pipe",
+                            &paths.run_dir,
+                            std::io::Error::other(err),
+                        )
+                    })??;
+                lock = rotated_lock;
+                socket_buf = new_pipe;
+                match bind_pipe(socket_buf.clone()) {
+                    Ok(l) => l,
+                    Err(e2) => {
+                        let run_dir = paths.run_dir.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            rollback_rotated_pipe_blocking(&mut lock, &run_dir, new_pipe_id);
                         })
-                        .await
-                        .map_err(|err| {
-                            ServerError::io(
-                                "rotate named pipe",
-                                &paths.run_dir,
-                                std::io::Error::other(err),
-                            )
-                        })??;
-                    lock = rotated_lock;
-                    socket_buf = new_pipe;
-                    match bind_pipe(socket_buf.clone()) {
-                        Ok(l) => l,
-                        Err(e2) => {
-                            let run_dir = paths.run_dir.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                rollback_rotated_pipe_blocking(&mut lock, &run_dir, new_pipe_id);
-                            })
-                            .await;
-                            return Err(ServerError::io(
-                                "bind named pipe from run/pipe-name",
-                                &socket_buf,
-                                e2.1,
-                            ));
-                        }
+                        .await;
+                        return Err(ServerError::io(
+                            "bind named pipe from run/pipe-name",
+                            &socket_buf,
+                            e2.1,
+                        ));
                     }
                 }
-                Err(e) => {
-                    return Err(ServerError::io(
-                        "bind named pipe from run/pipe-name",
-                        &socket_buf,
-                        e.1,
-                    ));
-                }
-            };
-            (socket_buf, listener, lock)
+            }
+            Err(e) => {
+                return Err(ServerError::io(
+                    "bind named pipe from run/pipe-name",
+                    &socket_buf,
+                    e.1,
+                ));
+            }
         };
-        #[cfg(windows)]
-        let socket: &Path = &socket_buf;
+        Self::finalize_ipc(paths, &socket_buf, info, mcp_http, lock, listener, token)
+    }
+
+    fn finalize_ipc(
+        paths: &crate::config::Paths,
+        socket: &Path,
+        info: &fleet_protocol::DaemonInfo,
+        mcp_http: Option<&fleet_protocol::McpHttpInfo>,
+        lock: InstanceLock,
+        listener: Listener,
+        token: String,
+    ) -> Result<(Listener, FilesGuard, String, peer::Sessions)> {
         // From here on the guard removes the socket if anything below fails.
-        #[cfg_attr(unix, expect(unused_mut, reason = "Windows sets discovery_id below"))]
+        #[cfg(windows)]
         let mut files = FilesGuard {
             socket: socket.to_path_buf(),
             discovery: paths.discovery.clone(),
             mcp_token: paths.mcp_token.clone(),
-            #[cfg(windows)]
             discovery_id: None,
+            lock,
+        };
+        #[cfg(unix)]
+        let files = FilesGuard {
+            socket: socket.to_path_buf(),
+            discovery: paths.discovery.clone(),
+            mcp_token: paths.mcp_token.clone(),
             lock,
         };
         #[cfg(unix)]
@@ -1255,14 +1260,35 @@ impl Server {
     /// daemon can never clobber the token of a running one; the token is
     /// written before the socket appears, so a client that sees the socket
     /// can always read a valid token; the discovery file comes last.
+    #[cfg(windows)]
     pub async fn bind_locked(
         kernel: Arc<Kernel>,
         opts: ServerOptions,
         lock: InstanceLock,
     ) -> Result<Self> {
         let paths = Arc::clone(&kernel.deps.paths);
-        let (listener, files, token, sessions) =
-            Self::publish_ipc(&paths, kernel.info(), kernel.mcp_http(), lock).await?;
+        let ipc = Self::publish_ipc(&paths, kernel.info(), kernel.mcp_http(), lock).await?;
+        Ok(Self::finish_bind(kernel, opts, ipc))
+    }
+
+    /// Binds under an owned [`InstanceLock`], publishing the token and
+    /// discovery file.
+    #[cfg(unix)]
+    pub fn bind_locked(
+        kernel: Arc<Kernel>,
+        opts: ServerOptions,
+        lock: InstanceLock,
+    ) -> Result<Self> {
+        let paths = Arc::clone(&kernel.deps.paths);
+        let ipc = Self::publish_ipc(&paths, kernel.info(), kernel.mcp_http(), lock)?;
+        Ok(Self::finish_bind(kernel, opts, ipc))
+    }
+
+    fn finish_bind(
+        kernel: Arc<Kernel>,
+        opts: ServerOptions,
+        (listener, files, token, sessions): (Listener, FilesGuard, String, peer::Sessions),
+    ) -> Self {
         let request_slots = Arc::new(tokio::sync::Semaphore::new(opts.max_requests.max(1)));
         // The restart sweep's survivors: never taken for the person.
         if !sessions.shared_before.is_empty() {
@@ -1299,13 +1325,13 @@ impl Server {
             next_conn: AtomicU64::new(1),
             sessions,
         });
-        Ok(Self {
+        Self {
             inner: UnixServer {
                 shared,
                 listener,
                 files,
             },
-        })
+        }
     }
 
     /// The socket this server listens on.
