@@ -1701,6 +1701,15 @@ impl Client {
         .await
     }
 
+    /// Start a daemon-owned job or read its private result.
+    pub async fn background_job(
+        &self,
+        session: SessionId,
+        action: fleet_protocol::request::BackgroundAction,
+    ) -> Result<fleet_protocol::response::BackgroundJob> {
+        expect!(self, RequestBody::BackgroundJob { session, action }, ResponseBody::BackgroundJob(job) => job)
+    }
+
     /// Releases the session's harness process, keeping it resumable.
     pub async fn park_session(&self, id: SessionId) -> Result<()> {
         self.acknowledged(RequestBody::ParkSession { id }).await

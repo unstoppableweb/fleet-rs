@@ -1161,6 +1161,7 @@ impl Kernel {
                 catalogs.clone(),
             )
             .await?
+            .with_acp_defaults(drivers.get(HarnessKind::Acp).map(Arc::as_ref))
             .with_clock(Arc::clone(&clock)),
         );
         let vault_dir = paths.secrets.clone();
@@ -1507,21 +1508,38 @@ impl Kernel {
                             .await
                             .ok()
                             .flatten();
-                        let guarded = driver.confirms_settings(Some(&agent.id));
+                        driver.warm_select_catalog(&agent.id);
                         let selects = |endpoint| {
-                            if guarded {
-                                Vec::new()
-                            } else {
-                                driver.select_options_for_route(Some(&agent.id), endpoint)
-                            }
+                            self.deps.endpoints.select_options(
+                                driver.as_ref(),
+                                Some(&agent.id),
+                                endpoint,
+                            )
                         };
                         let ids = driver.catalog_routes(&agent.id);
-                        let routed_catalogs = if ids.is_some() || default_endpoint.is_some() {
+                        let explicit = match required {
+                            Some((api, None)) if !driver.select_templates(&agent.id).is_empty() => {
+                                self.deps.endpoints.proxy_routes_for_api(api)
+                            }
+                            _ => Vec::new(),
+                        };
+                        let routed_catalogs = if ids.is_some()
+                            || default_endpoint.is_some()
+                            || !explicit.is_empty()
+                        {
                             let ids = ids.unwrap_or_default();
+                            let cold = default_endpoint
+                                .into_iter()
+                                .chain(explicit)
+                                .filter(|id| !ids.contains(id));
                             let mut routes = Vec::with_capacity(ids.len());
-                            for endpoint in ids {
+                            for (index, endpoint) in ids.iter().copied().chain(cold).enumerate() {
+                                let select_options = selects(Some(endpoint));
+                                if index >= ids.len() && select_options.is_empty() {
+                                    continue;
+                                }
                                 routes.push(RoutedCatalog {
-                                    select_options: selects(Some(endpoint)),
+                                    select_options,
                                     endpoint,
                                     models: driver
                                         .models_for_route(Some(&agent.id), Some(endpoint))
@@ -2063,7 +2081,7 @@ impl Kernel {
                     method,
                 ))
                 .await?;
-                Ok(if create_with_turn {
+                Ok(if create_with_turn || ctx.meta.include_initial_turn {
                     S::SessionCreated(receipt)
                 } else {
                     S::Session(receipt.session)
@@ -2195,6 +2213,11 @@ impl Kernel {
                     .await
                     .map(|()| S::Ok)
             }
+            R::BackgroundJob { session, action } => self
+                .sessions
+                .background_job(&self.reach, &ctx.caller, session, action)
+                .await
+                .map(S::BackgroundJob),
             R::ParkSession { id } => self
                 .sessions
                 .close_from_request(
@@ -3048,6 +3071,9 @@ impl Kernel {
             return Err(error);
         }
         self.sessions.acp_binding_released();
+        if !force {
+            self.sessions.stop_worktree_jobs(id).await;
+        }
         if let Err(error) = self.sessions.clear_removed_worktree_usage(id).await {
             tracing::warn!(worktree = %id, %error, "could not clear usage limits after worktree removal");
         }

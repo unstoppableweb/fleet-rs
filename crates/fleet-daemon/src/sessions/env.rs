@@ -84,6 +84,7 @@ pub(super) struct Env {
     pub(super) attachments: crate::attachments::Attachments,
     pub(super) worktrees: Arc<WorktreeService>,
     pub(super) index: Index,
+    pub(super) jobs: super::jobs::Pool,
     pub(super) held_input_pool: Arc<std::sync::atomic::AtomicU64>,
     pub(super) admission: Admission,
     pub(super) counters: Counters,
@@ -143,6 +144,8 @@ pub(super) struct Env {
     /// Pauses `Env::wait_for_attempt` right before its barrier.
     #[cfg(test)]
     pub(crate) barrier_gate: crate::test_gate::Gate,
+    #[cfg(test)]
+    pub(crate) before_settings_edit: crate::test_gate::Gate,
     /// Pauses `Env::respond_live` after the actor answered, before it reads
     /// the row.
     #[cfg(test)]
@@ -509,9 +512,18 @@ impl Env {
     /// it, the authority generation moves. Called under the
     /// row lock, right after the change, so no reader sees the lower mode
     /// before the generation moved.
-    pub(super) fn mode_changed(&self, before: PermissionMode, after: PermissionMode) {
+    pub(super) fn mode_changed(
+        &self,
+        live: &super::index::Live,
+        before: PermissionMode,
+        row: &fleet_core::model::Session,
+    ) {
+        let after = row.permission_mode;
         if lowers(before, after) {
+            self.jobs.revoke(live.id);
             self.deps.credentials.floor_lowered();
+        } else if before != after && row.reopen_mode() == PermissionMode::FullAccess {
+            live.jobs_revoked.store(false, Ordering::Release);
         }
     }
 
@@ -602,6 +614,7 @@ impl Env {
             },
             attachments: crate::attachments::Attachments::new(&deps.paths),
             queued_opens: Mutex::new(HashMap::new()),
+            jobs: super::jobs::Pool::new(deps.supervisor.clone(), &deps.shutdown),
             deps,
             drivers,
             worktrees,
@@ -636,6 +649,8 @@ impl Env {
             refused_handoff_sends: Mutex::default(),
             #[cfg(test)]
             barrier_gate: crate::test_gate::Gate::default(),
+            #[cfg(test)]
+            before_settings_edit: crate::test_gate::Gate::default(),
             #[cfg(test)]
             answered_gate: crate::test_gate::Gate::default(),
             #[cfg(test)]

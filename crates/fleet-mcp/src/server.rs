@@ -857,7 +857,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_create",
-        description = "Start a new agent session in a worktree (or an absolute cwd) with a harness (claude, codex, acp, fake), optional model, permission mode and title. With `prompt` the first turn starts immediately; then call fleet_session_wait for the reply. Do not combine `select` and `prompt`. Create the session with `select`, then call `fleet_session_send`.",
+        description = "Start a new agent session in a worktree (or an absolute cwd) with a harness (claude, codex, acp, fake), optional model, permission mode and title. With `prompt`, check `initial_turn_status` and `initial_turn_error` before waiting. Call fleet_session_wait for the reply when the status is `started`. Do not combine `select` and `prompt`. Create the session with `select`, then call `fleet_session_send`.",
         annotations(
             title = "Create session",
             read_only_hint = false,
@@ -1864,7 +1864,7 @@ impl FleetMcp {
             (None, Some(cwd)) => Some(absolute_path("cwd", &cwd)?),
             (Some(_), None) => None,
         };
-        let meta = meta(args.idempotency_key)?;
+        let mut meta = meta(args.idempotency_key)?;
         let params = CreateSession {
             select: args.select.map(|choice| {
                 Box::new(fleet_core::capabilities::SelectChoice {
@@ -1894,25 +1894,38 @@ impl FleetMcp {
             disabled_skills: Vec::new(),
             initial_prompt: opt_text(args.prompt).map(TurnInput::text),
         };
-        let started = params.initial_prompt.is_some();
-        if started && params.select.is_some() {
+        let has_prompt = params.initial_prompt.is_some();
+        if has_prompt && params.select.is_some() {
             return Err(ToolError::invalid("Use select without a prompt."));
         }
+        meta.include_initial_turn = has_prompt;
         let client = self.client().await?;
-        match mutate(&client, meta, RequestBody::CreateSession(params)).await? {
-            ResponseBody::Session(session) => {
-                let mut value = serde_json::to_value(SessionView::from(session))
-                    .map_err(|e| ToolError::failed(e.to_string()))?;
-                if started && let Some(object) = value.as_object_mut() {
-                    object.insert(
-                        "next".into(),
-                        "first turn started; call fleet_session_wait to get the reply".into(),
-                    );
+        let response = mutate(&client, meta, RequestBody::CreateSession(params)).await?;
+        let (session, initial_turn) = match response {
+            ResponseBody::SessionCreated(receipt) => (receipt.session, receipt.initial_turn),
+            ResponseBody::Session(session) => (session, None),
+            other => return Err(unexpected("create_session", &other)),
+        };
+        let mut value = serde_json::to_value(SessionView::from(session))
+            .map_err(|e| ToolError::failed(e.to_string()))?;
+        if has_prompt {
+            let status = match initial_turn {
+                Some(Ok(turn)) => {
+                    value["initial_turn"] = turn.to_string().into();
+                    value["next"] =
+                        "first turn started; call fleet_session_wait to get the reply".into();
+                    "started"
                 }
-                to_text(&value)
-            }
-            other => Err(unexpected("create_session", &other)),
+                Some(Err(error)) => {
+                    value["initial_turn_error"] = serde_json::to_value(error)
+                        .map_err(|e| ToolError::failed(e.to_string()))?;
+                    "error"
+                }
+                None => "unknown",
+            };
+            value["initial_turn_status"] = status.into();
         }
+        to_text(&value)
     }
 
     async fn session_send(&self, args: SessionSendArgs) -> Result<String, ToolError> {

@@ -190,6 +190,9 @@ impl Env {
                 .map_err(|_| ServiceError::internal("ACP close recovery task failed"))?;
             }
         }
+        if mode == CloseMode::Stop {
+            self.jobs.stop(id).await;
+        }
         if mode == CloseMode::Stop && session.interrupted.take().is_some() {
             self.store()
                 .write(WriteCmd::UpsertSession(session.clone()))

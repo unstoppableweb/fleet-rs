@@ -74,11 +74,14 @@ project   a repository fleet knows (it keeps its own bare mirror)
   run `fleet session resume`. A missing or unreadable program counts as no change.
 - The `fleet status` running count can be zero before an accepted turn starts.
   Use `fleet session send --wait` to wait for the turn that the send accepts.
-- **`idle+bg` (and `running+bg`)** in a STATE column: the agent has background work it
-  started still running (a shell job such as a polling loop or a gate script, or a
-  background subagent). `idle+bg` is *not* finished: the agent is between turns, waiting
-  on that work, and Claude Code starts a new turn when it ends. A bare `idle` means
-  the agent has no background tasks of its own; it can still have working delegates.
+- **`idle+bg` and `running+bg`** mean Fleet tracks background work.
+  `idle+bg` is not finished: the agent is between turns, and Claude Code
+  starts a new turn when the background work ends.
+  Bare `idle` means no harness-reported work on this seat. Delegates can
+  still be busy. `cmd &` and `nohup cmd &` alone do not prevent
+  parking or wake you. A park does not prove exit. Check before
+  restarting work. In Claude Code, use Bash with `run_in_background`
+  set to `true` or a non-ambient Monitor for tracked work.
   `fleet session tree` shows delegates separately. The GUI includes working delegates
   in its waiting state; CLI `+bg` and MCP `background` report only the agent's own tasks. `fleet session show <ses>` lists the tasks (kind, how long, a
   scrubbed one-line description, and the token a forced handoff names with `--stop`) and
@@ -86,6 +89,17 @@ project   a repository fleet knows (it keeps its own bare mirror)
   work keeps a session from being parked; if the agent exits with tasks still listed
   the list is cleared and the transcript gets a `background_work_ended` notice. Only
   Claude Code reports background work today; Codex and ACP sessions never show `+bg`.
+- **Daemon jobs** (Linux and macOS) are separate from `+bg`. Use
+  `fleet bg <ses> -- <program> [args...]` in a live `full_access` session.
+  Only the local person or that session's verified full-access agent can do this.
+  No sandbox or implicit shell: session cwd, null stdin, only `PATH=/usr/bin:/bin`.
+  Keep the returned ID. Idle parking does not stop the job. `fleet watch`
+  reports completion and Fleet tries to wake the session with a system turn.
+  If busy, check `fleet bg <ses> --get <id>` (`--json` for status, stdout,
+  stderr and truncation flags). Exit 0 means the RPC succeeded, not the job.
+  Limits: four running per owner, 64 total, 30 minutes; last 16 results for
+  15 minutes, 4 KiB per stream. Stop, handoff, permission withdrawal and
+  daemon shutdown cancel jobs and discard results.
 - **A bare `idle` does not mean the last turn worked.** A turn that fails (a provider
   error such as a 401, a crash) or is interrupted ends the session `idle` all the same.
   `fleet session show <ses>` has a `last turn` row (`failed: <message> (5m ago)`,
@@ -175,8 +189,10 @@ project   a repository fleet knows (it keeps its own bare mirror)
   Fleet can omit learned route rows or select options near the wire frame limit.
   Use `fleet session new --select ID=VALUE` for one extra ACP option.
   Use the exact option ID and value ID from the selected route, not the names.
-  If the list is empty, open a session on that route without `--select` first.
-  Agents with a model guard do not accept this choice.
+  For custom agents with `catalog_command`, the first read can start discovery.
+  If the route lists no choices, list again once.
+  If it is still empty, open a session on that route without `--select`.
+  An extra choice works with `require_model` but cannot replace the primary model.
   Fleet checks the value before the first prompt. After resume, Fleet cannot promise the value.
   To change or clear the choice, create a new session.
   **Native Antigravity terms.** Section 6 of Google's
@@ -425,6 +441,9 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   stays in your session: it takes you for its person and its agents for
   agents. fleetd knows which session a command comes from (its process tree,
   plus the credential), whatever `--home` or the token file say.
+- Claude and Codex tool shells get `FLEET_SESSION_ID` as a hint for seat-bound
+  tools. Authentication uses the session credential. ACP provides the hint
+  only in dedicated adapters with a session credential.
 - **Person-only commands.** fleetd refuses these to an agent session, and to any caller
   it cannot verify, with `Unauthorized` ("…so only the person can do it…; ask the person"):
   - account binding: `fleet canopy login`, `logout`, `telemetry`, `ingest`;
@@ -1503,6 +1522,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   refused at once, naming the accepted levels. Model ids are advisory: a model the
   catalog does not list is accepted and passed through (behind an endpoint, through its
   model map).
+  For a custom ACP agent, an update that names a model requires `model_select = true`
+  in its `[[acp.custom]]` entry. The setting defaults to false. `require_model`
+  still controls confirmation before each prompt.
 - `fleet session set <ses> --speed normal|fast|ultrafast` changes Codex inference
   speed independently of reasoning effort. It is stored with the session and applies
   **before the next turn**, including after park/resume; it never changes a running
@@ -1577,6 +1599,8 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   transcript shows one line per handoff. An unresolved source checkpoint can
   postpone the handoff. A send then uses the current harness and the session
   posts a notice, whether or not it had to reopen. The handoff stays pending.
+  A Codex capacity retry uses the current harness and leaves a queued handoff pending.
+  Fleet refuses the retry if the endpoint ID or native sign-in choice changes.
   After Fleet confirms the old process exited, a failed transcript write alone
   does not postpone the handoff. Fleet uses its stored transcript and posts a
   `handoff_transcript_gap` notice if some records may be missing. A checked
@@ -1671,7 +1695,10 @@ skill). The `fleet_delegate` tool takes `prompt` or `prompt_file`, not both.
 Use `expect_prompt_sha256` to check the prompt before launch. These arguments apply only to MCP.
 The CLI is how a human or supervising agent *observes* that:
 
-Automatic delegate retries are off by default. To enable them, set `[daemon].delegate_retries` to `true`. Fleet tracks the known limits of automatic delegate retries as follow-up work.
+Fleet retries a Codex delegate up to five times if the selected model is at capacity.
+The delegate stays `running` during each wait. The transcript shows `Capacity: retry n/5 in N s`.
+Set `[daemon].delegate_capacity_retries` to `false` to disable this default.
+HTTP retries use `[daemon].delegate_retries` separately. They are off by default.
 
 If a delegate enters a retry wait with an accepted follow-up still pending, Fleet records a `followup_requires_new_request` notice in the sender's transcript. The notice is available on the next transcript read or refresh. A daemon restart before admission produces a notice with the same code. The notice gives the follow-up ID and target. Match the tool reply's `followup_id` to the notice item's `id`. Send a new request if the work is still needed.
 
@@ -1862,6 +1889,8 @@ short version:
 - `fleet proxy set --url URL [--key-ref REF]|show|test|rm` connects fleet to one account proxy
   (CLIProxyAPI); its `cpa-claude`, `cpa-codex` and `cpa-chat` profiles appear in `fleet endpoint list`.
   `set` checks the proxy and saves only if it is ok; a rejected key is never retried.
+  `test` refreshes the displayed connection, configured defaults and matching
+  explicit-only ACP proxies. It reports the displayed connection's result.
   **Google account risk.** With `[antigravity] account_proxy` or
   `quota_account_proxy`, CLIProxyAPI can reuse a Google subscription sign-in
   outside Google's Antigravity client. With `quota_account_proxy`, the proxy

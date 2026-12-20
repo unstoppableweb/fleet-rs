@@ -77,6 +77,7 @@ mod implement_restart_tests;
 mod index;
 pub(crate) use index::Generation as ActorLife;
 mod interrupted;
+mod jobs;
 mod lifecycle;
 mod open;
 mod ops;
@@ -138,6 +139,10 @@ pub use turn_signal::{
     EndedTurn, INGEST_CLAUDE_ACP_ID, INGEST_CODEX_ACP_ID, IngestProvider, IngestStatus, IngestTap,
     TurnSignalTap,
 };
+
+pub(crate) type ModelEffort = (Option<CompactString>, Option<CompactString>);
+type SettingsCapture = Arc<std::sync::OnceLock<ModelEffort>>;
+type RetryRoute = (Option<u64>, Option<CompactString>);
 
 #[cfg(test)]
 pub(crate) static FAIL_WAIT_EXPIRY_READ: std::sync::LazyLock<crate::test_gate::FailOnce> =
@@ -547,6 +552,11 @@ impl SessionManager {
     #[cfg(test)]
     pub(crate) fn barrier_gate(&self) -> &crate::test_gate::Gate {
         &self.env.barrier_gate
+    }
+
+    #[cfg(test)]
+    pub(crate) fn before_settings_edit(&self) -> &crate::test_gate::Gate {
+        &self.env.before_settings_edit
     }
 
     /// Drops every kept implement attempt outcome, as the pruning timer does
@@ -1932,6 +1942,40 @@ impl SessionManager {
             .await
     }
 
+    pub(crate) async fn restore_followup_settings(
+        &self,
+        id: SessionId,
+        (model, effort): ModelEffort,
+        expected: ModelEffort,
+    ) -> ServiceResult<Session> {
+        let undo = |old, to| {
+            if &old == to {
+                Change::Keep
+            } else {
+                Change::of(old)
+            }
+        };
+        let mut retries = 3;
+        loop {
+            let edit = self.env.update_settings_from(
+                id,
+                undo(model.clone(), &expected.0),
+                undo(effort.clone(), &expected.1),
+                None,
+                None,
+                None,
+                (false, crate::ctx::OpenOrigin::Internal),
+                Some(Arc::new(expected.clone().into())),
+            );
+            match edit.await {
+                Err(error) if retries > 0 && error.code == fleet_protocol::ErrorCode::Conflict => {
+                    retries -= 1;
+                }
+                result => return result,
+            }
+        }
+    }
+
     /// [`SessionManager::update_settings`] from a request: `by_person` is the
     /// caller's class (`Caller::is_person`), never a flag the caller sets.
     /// Only the person's model choice ends a harness's model fault.
@@ -1975,6 +2019,7 @@ impl SessionManager {
                 speed,
                 None,
                 (caller.is_person(), caller.open_origin()),
+                None,
             )
             .await
     }
@@ -2065,11 +2110,25 @@ impl SessionManager {
         id: SessionId,
         model: Change<CompactString>,
         reasoning_effort: Change<CompactString>,
-        guard: crate::reach::SendGuard,
-    ) -> ServiceResult<Session> {
-        self.env
-            .update_settings_guarded(id, model, reasoning_effort, None, None, Some(guard), false)
-            .await
+        guard: Option<crate::reach::SendGuard>,
+    ) -> ServiceResult<(Session, Option<ModelEffort>)> {
+        let capture = SettingsCapture::default();
+        let origin = (false, crate::ctx::OpenOrigin::Internal);
+        let pair = Some(capture.clone());
+        let row = self
+            .env
+            .update_settings_from(id, model, reasoning_effort, None, None, guard, origin, pair)
+            .await?;
+        let old = capture
+            .get()
+            .filter(|(name, level)| name != &row.model || level != &row.reasoning_effort);
+        Ok((row, old.cloned()))
+    }
+
+    pub(crate) async fn retry_route(&self, row: &Session) -> Option<RetryRoute> {
+        let endpoints = &self.env.deps.endpoints;
+        let model = row.model.as_ref();
+        endpoints.retry_route(row.endpoint, model).await
     }
 
     #[cfg(feature = "test-support")]

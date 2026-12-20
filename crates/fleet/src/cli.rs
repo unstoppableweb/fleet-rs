@@ -49,6 +49,15 @@ pub(crate) struct Cli {
 pub(crate) enum Command {
     /// Show daemon status (starts the daemon if needed).
     Status,
+    /// Run a daemon-owned command in a full-access session or read its result.
+    Bg {
+        session: String,
+        /// Read a job's status and output instead of starting a command.
+        #[arg(long, value_name = "ID", conflicts_with = "argv")]
+        get: Option<String>,
+        #[arg(last = true, required_unless_present = "get", num_args = 1..)]
+        argv: Vec<String>,
+    },
     /// Start, stop and inspect the daemon.
     Daemon {
         #[command(subcommand)]

@@ -145,4 +145,5 @@ expression: "lines.join(\"\\n\")"
 {"type":"request","data":{"id":141,"body":{"method":"list_session_mcp_servers"}}}
 {"type":"request","data":{"id":142,"body":{"method":"get_remote_messaging"}}}
 {"type":"request","data":{"id":143,"body":{"method":"set_remote_messaging","params":{"scope":"channel","channel":"slack","worktree":"wt_00000000000000000000000208","model":null}}}}
-{"type":"request","data":{"id":144,"body":{"method":"call_session_mcp_tool","params":{"server":"docs","tool":"search","arguments":{}}}}}
+{"type":"request","data":{"id":144,"body":{"method":"background_job","params":{"session":"ses_0000000000000000000000030c","action":{"kind":"start","argv":["true"]}}}}}
+{"type":"request","data":{"id":145,"body":{"method":"call_session_mcp_tool","params":{"server":"docs","tool":"search","arguments":{}}}}}

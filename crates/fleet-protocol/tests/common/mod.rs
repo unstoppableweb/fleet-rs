@@ -586,6 +586,7 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
                 // Off, so the `requests` snapshot keeps the bytes it had before
                 // the field; `subscribe_catalogs` has the one that asks.
                 include_catalogs: false,
+                include_jobs: false,
                 topics: Topics {
                     sessions: true,
                     projects: false,
@@ -1130,6 +1131,12 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
             worktree: fleet_core::Change::Set(worktree_id()),
             model: fleet_core::Change::Reset,
         }),
+        RequestBody::BackgroundJob {
+            session: session_id(),
+            action: fleet_protocol::request::BackgroundAction::Start {
+                argv: vec!["true".into()],
+            },
+        },
         RequestBody::CallSessionMcpTool(CallSessionMcpTool {
             server: "docs".parse().unwrap(),
             tool: "search".into(),
@@ -2008,6 +2015,12 @@ pub(crate) fn all_events() -> Vec<EventBody> {
         EventBody::WorktreeGroupRemoved {
             id: group_id(),
             project: project_id(),
+        },
+        EventBody::BackgroundJobFinished {
+            session: session_id(),
+            project: Some(project_id()),
+            id: "job".into(),
+            status: fleet_protocol::response::JobStatus::Exited(7),
         },
     ]
 }

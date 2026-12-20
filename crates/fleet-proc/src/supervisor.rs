@@ -437,6 +437,7 @@ impl Supervisor {
         let buf = StderrBuf::new(
             spec.stderr_tail_bytes
                 .unwrap_or(self.inner.config.stderr_tail_bytes),
+            spec.private_stderr,
         );
         let (tx, rx) = watch::channel(None);
         let shared = Arc::new(ChildShared {
@@ -508,16 +509,10 @@ impl Supervisor {
         self.inner.children.lock().values().cloned().collect()
     }
 
-    /// Close admission and wait up to 50 ms for admitted launches.
-    /// New spawns fail at once with `ShuttingDown`.
-    /// Kill the process groups in the snapshot and return the number signalled.
-    /// A late registration kills its own tree.
-    /// Emergency stop: SIGKILL the process group of every live child, right
-    /// now, synchronously (no ladder, no awaiting, no allocation beyond a
-    /// small list). For a daemon that must exit immediately (second signal)
-    /// without leaving agents running. After this call the supervisor refuses
-    /// new spawns. Returns how many groups were signalled. A child reaped
-    /// meanwhile is skipped by its gate.
+    /// Emergency stop for daemon exit. Refuses new spawns, waits up to 50 ms
+    /// for admitted launches, then synchronously sends SIGKILL through the
+    /// gates of the snapshot's children. Returns the count of successful
+    /// kill requests, including no-ops for gates that already closed.
     pub fn kill_all_now(&self) -> usize {
         let victims = self.close_and_snapshot();
         let mut signalled = 0;
@@ -529,8 +524,6 @@ impl Supervisor {
                 }
             }
         }
-        #[cfg(unix)]
-        reaper::drain_deferred_unowned_reaps();
         signalled
     }
 
@@ -589,8 +582,6 @@ impl Supervisor {
         if let Some(orphans) = &self.inner.config.orphans {
             orphans.flush().await;
         }
-        #[cfg(unix)]
-        reaper::drain_deferred_unowned_reaps();
         report
     }
 }
@@ -645,7 +636,11 @@ async fn run_child(
                 }
             }, if stderr.is_some() => {
                 match read {
-                    Ok(0) | Err(_) => stderr = None,
+                    Ok(0) => stderr = None,
+                    Err(_) => {
+                        buf.mark_truncated();
+                        stderr = None;
+                    }
                     Ok(n) => {
                         buf.push(&chunk[..n]);
                         if let Some(lines) = &mut lines {
@@ -659,7 +654,10 @@ async fn run_child(
                     Some(d) => tokio::time::sleep_until(d).await,
                     None => std::future::pending().await,
                 }
-            }, if drain_deadline.is_some() => break,
+            }, if drain_deadline.is_some() => {
+                buf.mark_truncated();
+                break;
+            }
         }
     }
     if let Some(mut lines) = lines {

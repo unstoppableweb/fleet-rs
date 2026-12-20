@@ -20,11 +20,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
-use fleet_core::Timestamp;
+use fleet_core::capabilities::SelectValueInfo;
 use fleet_core::endpoint::{
     EndpointApi, EndpointAuth, EndpointCompat, EndpointProfile, EndpointVia, SecretRef,
 };
 use fleet_core::model::HarnessKind;
+use fleet_core::{EndpointId, Timestamp};
 use fleet_gateway::{ProbeError, probe_get};
 use fleet_protocol::Catalog;
 use fleet_protocol::routing::{
@@ -119,6 +120,7 @@ pub(super) struct Connection {
 /// What the service keeps about the account proxy.
 #[derive(Debug, Default)]
 pub(super) struct ProxyState {
+    revision: u64,
     /// Config connections, with the one shown in the summary first.
     config: Vec<Connection>,
     /// A configured connection name, even if all config connections were skipped.
@@ -352,6 +354,19 @@ fn printable(text: &str, max: usize) -> bool {
     text.len() <= max && !text.chars().any(char::is_control)
 }
 
+fn compatible_owner(api: EndpointApi, owner: Option<&str>) -> bool {
+    let Some(owner) = owner else { return true };
+    if owner.eq_ignore_ascii_case("anthropic") || owner.eq_ignore_ascii_case("claude") {
+        api == EndpointApi::Anthropic
+    } else if owner.eq_ignore_ascii_case("openai") || owner.eq_ignore_ascii_case("codex") {
+        matches!(api, EndpointApi::OpenAiChat | EndpointApi::OpenAiResponses)
+    } else if owner.eq_ignore_ascii_case("google") || owner.eq_ignore_ascii_case("gemini") {
+        api == EndpointApi::Gemini
+    } else {
+        true
+    }
+}
+
 /// The answer's `X-CPA-VERSION`, when it is a short printable token.
 fn version_of(header: Option<&fleet_gateway::HeaderValue>) -> Option<String> {
     let value = header?.to_str().ok()?.trim();
@@ -557,6 +572,7 @@ pub(super) async fn load(
             .any(|conn| conn.name == *name && conn.url == check.url)
     });
     ProxyState {
+        revision: 0,
         config,
         configured_name,
         stored,
@@ -600,6 +616,48 @@ impl EndpointService {
                 }
             })
             .collect()
+    }
+
+    pub(crate) fn proxy_routes_for_api(&self, api: EndpointApi) -> Vec<EndpointId> {
+        let state = self.proxy.lock();
+        state
+            .config
+            .iter()
+            .chain(&state.stored)
+            .flat_map(|conn| &conn.profiles)
+            .filter(|(profile, _)| profile.api == api)
+            .map(|(profile, _)| profile.id)
+            .collect()
+    }
+
+    pub(super) fn proxy_select_values(
+        &self,
+        endpoint: EndpointId,
+        required: Option<EndpointApi>,
+    ) -> Option<Vec<SelectValueInfo>> {
+        let state = self.proxy.lock();
+        let (connection, api) = state.config.iter().chain(&state.stored).find_map(|conn| {
+            conn.profiles.iter().find_map(|(profile, _)| {
+                (profile.id == endpoint && required.is_none_or(|api| profile.api == api))
+                    .then_some((conn, profile.api))
+            })
+        })?;
+        let mut seen = BTreeSet::new();
+        Some(
+            state
+                .cached(connection)
+                .into_iter()
+                .flat_map(|cache| &cache.models)
+                .filter(|model| !model.id.trim().is_empty())
+                .filter(|model| compatible_owner(api, model.owned_by.as_deref()))
+                .filter(|model| seen.insert(model.id.as_str()))
+                .take(MAX_PROXY_MODELS)
+                .map(|model| SelectValueInfo {
+                    id: model.id.to_string(),
+                    name: model.id.to_string(),
+                })
+                .collect(),
+        )
     }
 
     /// The models of the last ok check of the native harness's default
@@ -688,6 +746,7 @@ impl EndpointService {
             let mut state = self.proxy.lock();
             state.stored = Some(conn);
             state.cache = Some(cache);
+            state.revision += 1;
             state.current().map(|c| self.proxy_view(c, state.cached(c)))
         };
         tracing::info!(url = %row.url, models = check.models.len(), "account proxy saved");
@@ -713,35 +772,49 @@ impl EndpointService {
         Ok(())
     }
 
-    /// Re-checks the summary connection and refreshes the catalog of each
-    /// configured default connection.
+    /// Refreshes the summary, configured defaults and explicit ACP routes.
     ///
     /// # Errors
     ///
-    /// `NotFound` when there is no connection; a failed check is an `Ok`
-    /// result.
+    /// `NotFound` when there is no connection, `Conflict` if another write
+    /// superseded the probe; a failed check is an `Ok` result.
     pub async fn test_account_proxy(&self) -> ServiceResult<AccountProxyResult> {
-        let _writing = self.proxy_writing.lock().await;
-        let config = {
+        let (revision, connections) = {
             let state = self.proxy.lock();
-            state
+            let connections = state
                 .config
                 .iter()
+                .chain(&state.stored)
                 .enumerate()
-                .filter(|(index, conn)| *index == 0 || !self.proxy_routes(conn).is_empty())
+                .filter(|(index, conn)| {
+                    *index == 0
+                        || !self.proxy_routes(conn).is_empty()
+                        || conn.profiles.iter().any(|(profile, _)| {
+                            self.acp_proxy_defaults.contains(&profile.id)
+                                || self.acp_explicit_apis.contains(&profile.api)
+                        })
+                })
                 .map(|(_, conn)| conn.clone())
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (state.revision, connections)
         };
-        if let Some(summary) = config.first() {
-            let results = futures::future::join_all(
-                config
-                    .iter()
-                    .map(|conn| async { self.check_proxy(&conn.url, conn.key.as_ref()).await }),
-            )
-            .await;
+        let summary = connections
+            .first()
+            .ok_or_else(|| ServiceError::not_found("account proxy (set one first)"))?;
+        let mut results = futures::future::join_all(
+            connections
+                .iter()
+                .map(|conn| self.check_proxy(&conn.url, conn.key.as_ref())),
+        )
+        .await;
+        let _writing = self.proxy_writing.lock().await;
+        if self.proxy.lock().revision != revision {
+            return Err(ServiceError::conflict("account proxy changed during check"));
+        }
+        if summary.source == EndpointSource::Config {
             let mut caches = self.proxy.lock().config_checks.clone();
             let mut changed = false;
-            for (conn, check) in config.iter().zip(results) {
+            for (conn, check) in connections.iter().zip(results) {
                 let (cache, updated) =
                     CachedCheck::refreshed(conn.url.clone(), check, caches.get(&conn.name));
                 caches.insert(conn.name.clone(), cache);
@@ -755,18 +828,18 @@ impl EndpointService {
                 proxy: Some(self.proxy_view(summary, Some(cache))),
             };
             self.store.write(kv_put(KV_CONFIG_CHECKS, &caches)?).await?;
-            self.proxy.lock().config_checks = caches;
+            {
+                let mut state = self.proxy.lock();
+                state.config_checks = caches;
+                state.revision += 1;
+            }
             self.announce_proxy_check(changed);
             return Ok(result);
         }
-        let (url, key) = {
-            let state = self.proxy.lock();
-            let conn = state
-                .current()
-                .ok_or_else(|| ServiceError::not_found("account proxy (set one first)"))?;
-            (conn.url.clone(), conn.key.clone())
-        };
-        let check = self.check_proxy(&url, key.as_ref()).await;
+        let url = summary.url.clone();
+        let check = results
+            .pop()
+            .ok_or_else(|| ServiceError::internal("missing proxy check"))?;
         let previous = {
             let state = self.proxy.lock();
             state.cache.clone().filter(|c| c.url == url)
@@ -786,6 +859,7 @@ impl EndpointService {
         let proxy = {
             let mut state = self.proxy.lock();
             state.cache = Some(cache);
+            state.revision += 1;
             state.current().map(|c| self.proxy_view(c, state.cached(c)))
         };
         self.announce_proxy_check(changed);
@@ -825,6 +899,7 @@ impl EndpointService {
             let mut state = self.proxy.lock();
             state.stored = None;
             state.cache = None;
+            state.revision += 1;
         }
         if had {
             tracing::info!("account proxy removed");
@@ -902,6 +977,48 @@ fn finish(outcome: Outcome, started: Instant) -> ProxyCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn proxy_select_values_filter_deduplicate_and_cap_in_order() {
+        let home = crate::test_tempdir::tempdir().unwrap();
+        let kernel = crate::Kernel::open(
+            crate::Paths::new(home.path()),
+            crate::DaemonConfig::default(),
+            crate::DriverRegistry::new(),
+            fleet_proc::Supervisor::new(),
+        )
+        .await
+        .unwrap();
+        let endpoints = &kernel.deps.endpoints;
+        let conn = stored_connection("http://127.0.0.1:1".into(), None);
+        let body = br#"{"data":[{"id":"gpt","owned_by":"openai"},
+            {"id":"a","owned_by":"Anthropic"},{"id":"local","owned_by":"custom"}]}"#;
+        let check = finish(classify(200, None, body, "test"), Instant::now());
+        let (mut cache, _) = CachedCheck::refreshed(conn.url.clone(), check, None);
+        cache.models.push(cache.models[1].clone());
+        cache.models.extend((0..1025).map(|index| ProxyModel {
+            id: format!("extra-{index}").into(),
+            owned_by: None,
+        }));
+        endpoints.proxy.lock().cache = Some(cache);
+        endpoints.proxy.lock().stored = Some(conn);
+        let values = |name| {
+            endpoints
+                .proxy_select_values(config_profile_id(name), None)
+                .unwrap()
+        };
+        let claude = values("cpa-claude");
+        assert_eq!(claude.len(), 1024);
+        assert_eq!(claude[0].id, "a");
+        assert_eq!(claude[1].id, "local");
+        assert_eq!(claude[1023].id, "extra-1021");
+        for name in ["cpa-chat", "cpa-codex"] {
+            let choices = values(name);
+            assert_eq!(choices[0].id, "gpt");
+            assert_eq!(choices[1].id, "local");
+        }
+        kernel.shutdown().await;
+    }
 
     #[test]
     fn urls_are_normalized_like_canopy() {

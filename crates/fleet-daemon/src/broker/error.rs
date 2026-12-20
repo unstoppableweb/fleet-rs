@@ -7,6 +7,9 @@ use serde_json::json;
 
 use crate::error::ServiceError;
 
+pub(super) const DELEGATE_RETRY_WAIT: &str = "This delegate is waiting to retry a failed turn. \
+    Fleet did not send your message. You can send it again after the wait ends.";
+
 /// A failed tool call, rendered as `{"ok":false,"error":{code,message,retryable}}`.
 ///
 /// Codes (also listed in the tool descriptions): `invalid_request`,
@@ -89,6 +92,9 @@ impl From<ServiceError> for ToolError {
         let (code, retryable) = match e.code {
             ErrorCode::NotFound => ("not_found", false),
             ErrorCode::InvalidRequest => ("invalid_request", false),
+            ErrorCode::Conflict if e.message == DELEGATE_RETRY_WAIT => {
+                ("delegate_retry_wait", true)
+            }
             ErrorCode::Conflict => ("conflict", false),
             ErrorCode::ResourceExhausted => ("capacity_exceeded", true),
             ErrorCode::Unavailable | ErrorCode::Timeout => ("runtime_error", true),

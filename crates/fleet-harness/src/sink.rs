@@ -204,6 +204,8 @@ pub enum HarnessEvent {
     },
     /// Provider HTTP status for a retryable turn failure.
     RetryHint { status: u16 },
+    /// The Codex provider reports that the model is at capacity for the turn.
+    CapacityHint { turn: TurnId },
     /// The adapter ended with confirmation that its provider turn cannot continue.
     Exited {
         /// `None` for a requested close, otherwise the failure cause.

@@ -1,0 +1,758 @@
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::future::poll_fn;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::task::Poll;
+use std::time::Duration;
+
+use fleet_core::event::{Provenance, TurnInput};
+use fleet_core::model::PermissionMode;
+use fleet_core::{SessionId, WorktreeId};
+use fleet_proc::{Child, EnvPolicy, ExitKind, ShutdownLadder, SpawnSpec, StdioMode, Supervisor};
+use fleet_protocol::request::BackgroundAction;
+use fleet_protocol::response::{BackgroundJob, JobStatus};
+use fleet_protocol::{ErrorCode, EventBody};
+use futures::FutureExt as _;
+use parking_lot::Mutex;
+use tokio::io::{AsyncRead, AsyncReadExt as _};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout, timeout_at};
+use tokio_util::sync::CancellationToken;
+
+use super::{SessionManager, index::Phase};
+use crate::ctx::{Caller, RequestCtx};
+use crate::reach::{Reach, SendGuard};
+use crate::{ServiceError, ServiceResult};
+
+const TAIL: usize = 4096;
+const LIFETIME: Duration = Duration::from_mins(30);
+const RETENTION: Duration = Duration::from_mins(15);
+pub(super) const OPEN_LIMIT: usize = 4;
+
+pub(super) type Owner = (SessionId, u64);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Key {
+    pub(super) owner: Owner,
+    pub(super) id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Status {
+    Exit(ExitKind),
+    TimedOut,
+    ReapUnconfirmed,
+}
+
+pub(super) struct Output {
+    expires: Instant,
+    pub(super) status: Status,
+    pub(super) stdout: String,
+    pub(super) stderr: String,
+    pub(super) stdout_cut: bool,
+    pub(super) stderr_cut: bool,
+}
+
+impl fmt::Debug for Output {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.debug_struct("Output")
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Lookup<'a> {
+    Running,
+    Complete(&'a Output),
+}
+
+pub(super) enum Event {
+    Started(Key),
+    Finished(Key, Status),
+    Failed(Key, ServiceError),
+    Expired,
+    Closed,
+}
+
+#[derive(Clone)]
+pub(super) struct Pool {
+    owners: Arc<Mutex<HashMap<SessionId, Seat>>>,
+    supervisor: Supervisor,
+    slots: Arc<Semaphore>,
+    shutdown: CancellationToken,
+    #[cfg(test)]
+    simulate_reap_timeout: bool,
+}
+
+impl Pool {
+    pub(super) fn new(supervisor: Supervisor, shutdown: &CancellationToken) -> Self {
+        Self {
+            owners: Arc::default(),
+            supervisor,
+            slots: Arc::new(Semaphore::new(64)),
+            shutdown: shutdown.child_token(),
+            #[cfg(test)]
+            simulate_reap_timeout: false,
+        }
+    }
+
+    pub(super) fn close(&self) {
+        self.slots.close();
+        self.shutdown.cancel();
+    }
+
+    pub(super) fn open(&self, owner: Owner, revoked: &CancellationToken) -> Registry {
+        Registry {
+            pool: self.clone(),
+            owner,
+            stop: revoked.child_token(),
+            slots: Arc::new(Semaphore::new(OPEN_LIMIT)),
+            active: Vec::new(),
+            results: VecDeque::new(),
+        }
+    }
+}
+
+struct Reservation {
+    open: OwnedSemaphorePermit,
+    global: OwnedSemaphorePermit,
+}
+
+type Reply = oneshot::Sender<ServiceResult<BackgroundJob>>;
+type Authorize = Box<dyn FnOnce(CancellationToken) -> ServiceResult<PathBuf> + Send>;
+
+enum Command {
+    Start(Vec<String>, Authorize, super::env::Hold, Reply),
+    Get(String, Reply),
+}
+
+struct Seat {
+    epoch: u64,
+    worktree: Option<WorktreeId>,
+    stop: CancellationToken,
+    tx: mpsc::Sender<Command>,
+}
+
+impl Pool {
+    pub(super) fn revoke(&self, id: SessionId) {
+        if let Some(seat) = self.owners.lock().get(&id) {
+            seat.stop.cancel();
+        }
+    }
+
+    pub(super) async fn stop(&self, id: SessionId) {
+        let tx = self.owners.lock().get(&id).map(|seat| {
+            seat.stop.cancel();
+            seat.tx.clone()
+        });
+        if let Some(tx) = tx {
+            tx.closed().await;
+        }
+    }
+
+    pub(super) async fn stop_in_worktree(&self, worktree: WorktreeId) {
+        let mut senders = Vec::new();
+        for seat in self.owners.lock().values() {
+            if seat.worktree == Some(worktree) {
+                seat.stop.cancel();
+                senders.push(seat.tx.clone());
+            }
+        }
+        for tx in senders {
+            tx.closed().await;
+        }
+    }
+
+    pub(super) async fn drain(&self) {
+        let senders: Vec<_> = {
+            let owners = self.owners.lock();
+            owners.values().map(|seat| seat.tx.clone()).collect()
+        };
+        for tx in senders {
+            tx.closed().await;
+        }
+    }
+
+    fn current(&self, (session, epoch): Owner) -> ServiceResult<()> {
+        let owners = self.owners.lock();
+        let seat = owners.get(&session).ok_or_else(stopped)?;
+        (seat.epoch == epoch && !seat.stop.is_cancelled())
+            .then_some(())
+            .ok_or_else(stopped)
+    }
+
+    fn wake_guard(&self, owner: Owner) -> SendGuard {
+        let pool = self.clone();
+        Arc::new(move || std::future::ready(pool.current(owner)).boxed())
+    }
+}
+
+async fn authorize(reach: &Reach, caller: &Caller, session: SessionId) -> ServiceResult<()> {
+    let auth = reach.authority(caller).await;
+    if !caller.is_person() && (caller.session() != Some(&session) || !auth.tree.contains(&session))
+    {
+        return Err(ServiceError::new(
+            ErrorCode::Unauthorized,
+            "background jobs are owner-only",
+        ));
+    }
+    Reach::check_mode(&auth, PermissionMode::FullAccess, "use background jobs")?;
+    reach.check_reach(&auth, session).await
+}
+
+impl SessionManager {
+    pub(crate) async fn stop_worktree_jobs(&self, worktree: WorktreeId) {
+        self.env.jobs.stop_in_worktree(worktree).await;
+    }
+
+    pub(crate) async fn background_job(
+        self: &Arc<Self>,
+        reach: &Arc<Reach>,
+        caller: &Caller,
+        session: SessionId,
+        action: BackgroundAction,
+    ) -> ServiceResult<BackgroundJob> {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return Err(ServiceError::unsupported(
+                "background jobs require Linux or macOS",
+            ));
+        }
+        let live = self.env.index.live(session);
+        let seen = reach
+            .settled_check(|| authorize(reach, caller, session))
+            .await?;
+        let pool = &self.env.jobs;
+        let (reply, result) = oneshot::channel();
+        let command = match action {
+            BackgroundAction::Get { id } => Command::Get(id, reply),
+            BackgroundAction::Start { argv } => {
+                let live = live.as_ref().ok_or_else(stopped)?;
+                if live.autonomy().floor != PermissionMode::FullAccess {
+                    return Err(ServiceError::new(
+                        ErrorCode::Unauthorized,
+                        "background jobs require full_access",
+                    ));
+                }
+                let (cwd, checkout, project) = live.with_shown_row(|row| {
+                    (
+                        row.cwd.clone(),
+                        row.worktree_id.or(row.checkout),
+                        row.project_id,
+                    )
+                });
+                let hold = self.env.hold(checkout)?;
+                hold.set_project(project);
+                let reach = Arc::clone(reach);
+                let caller = caller.clone();
+                let check = move |token: CancellationToken| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        tokio::select! {
+                            () = token.cancelled() => Err(stopped()),
+                            verdict = reach.settled_check(|| authorize(&reach, &caller, session)) => verdict.map(|_| cwd),
+                        }
+                    })
+                };
+                Command::Start(argv, Box::new(check), hold, reply)
+            }
+        };
+        {
+            let mut owners = pool.owners.lock();
+            self.env.check_open()?;
+            if !self.env.deps.credentials.authority_settled(seen) {
+                return Err(crate::credentials::authority_unsettled());
+            }
+            let seat = if let Command::Start(_, _, lease, _) = &command {
+                let live = live.ok_or_else(stopped)?;
+                if !matches!(live.phase(), Phase::Idle | Phase::Busy)
+                    || live.jobs_revoked.load(Ordering::Acquire)
+                    || live.mode_edits_pending()
+                {
+                    return Err(stopped());
+                }
+                owners.entry(session).or_insert_with(|| {
+                    let epoch = rand::random();
+                    let registry = pool.open((session, epoch), &pool.shutdown);
+                    let stop = registry.stop.clone();
+                    let (tx, rx) = mpsc::channel(OPEN_LIMIT);
+                    tokio::spawn(registry.serve(Arc::clone(self), rx));
+                    Seat {
+                        epoch,
+                        worktree: lease.worktree_id(),
+                        stop,
+                        tx,
+                    }
+                })
+            } else {
+                owners
+                    .get_mut(&session)
+                    .ok_or_else(|| ServiceError::not_found("background job"))?
+            };
+            seat.tx.try_send(command).map_err(|_| full())?;
+        }
+        result.await.map_err(|_| stopped())?
+    }
+}
+
+impl Reservation {
+    fn forget(self) {
+        self.open.forget();
+        self.global.forget();
+    }
+}
+
+struct Slot {
+    key: Key,
+    started: Option<oneshot::Receiver<()>>,
+    worker: JoinHandle<ServiceResult<Output>>,
+}
+
+pub(super) struct Registry {
+    pool: Pool,
+    owner: Owner,
+    stop: CancellationToken,
+    slots: Arc<Semaphore>,
+    active: Vec<Slot>,
+    results: VecDeque<(Key, Output)>,
+}
+
+impl Drop for Registry {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+fn stopped() -> ServiceError {
+    ServiceError::unavailable("background job stopped")
+}
+
+fn failed() -> ServiceError {
+    ServiceError::unavailable("background job failed")
+}
+
+fn full() -> ServiceError {
+    ServiceError::conflict("background job limit reached")
+}
+
+impl Registry {
+    async fn serve(mut self, sessions: Arc<SessionManager>, mut rx: mpsc::Receiver<Command>) {
+        let session = self.owner.0;
+        let mut replies = HashMap::<String, Reply>::new();
+        let mut hold = None::<super::env::Hold>;
+        loop {
+            self.expire();
+            if self.active.is_empty() {
+                hold = None;
+                if self.results.is_empty() {
+                    let mut owners = self.pool.owners.lock();
+                    if rx.is_empty() {
+                        owners.remove(&session);
+                        return;
+                    }
+                }
+            }
+            let removal = hold.as_ref().map(|lease| lease.cancel_token().cancelled());
+            tokio::select! {
+                biased;
+                Some(()) = futures::future::OptionFuture::from(removal), if !self.closed() => self.cancel(),
+                event = self.next() => match event {
+                    Event::Closed => break,
+                    Event::Expired => (),
+                    Event::Started(key) => {
+                        if let Some(reply) = replies.remove(&key.id) {
+                            let _ = reply.send(Ok(snapshot(key.id, Lookup::Running)));
+                        }
+                    }
+                    Event::Failed(key, error) => {
+                        if let Some(reply) = replies.remove(&key.id) {
+                            let _ = reply.send(Err(error));
+                        }
+                    }
+                    Event::Finished(key, status) => {
+                        let sessions = Arc::clone(&sessions);
+                        tokio::spawn(async move { sessions.job_finished(key, status.into()).await });
+                    }
+                },
+                Some(command) = rx.recv() => match command {
+                    Command::Start(argv, check, lease, reply) => {
+                        hold.get_or_insert(lease);
+                        match self.start(argv, check) {
+                            Ok(key) => { replies.insert(key.id, reply); }
+                            Err(error) => { let _ = reply.send(Err(error)); }
+                        }
+                    }
+                    Command::Get(id, reply) => {
+                        let key = Key { owner: self.owner, id };
+                        let result = self.lookup(&key).map(|found| snapshot(key.id, found))
+                            .ok_or_else(|| ServiceError::not_found("background job"));
+                        let _ = reply.send(result);
+                    }
+                }
+            }
+        }
+        self.pool.owners.lock().remove(&session);
+    }
+
+    fn closed(&self) -> bool {
+        self.stop.is_cancelled() || self.pool.shutdown.is_cancelled()
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.stop.cancel();
+        self.results.clear();
+    }
+
+    pub(super) fn start(
+        &mut self,
+        argv: Vec<String>,
+        authorize: impl FnOnce(CancellationToken) -> ServiceResult<PathBuf> + Send + 'static,
+    ) -> ServiceResult<Key> {
+        if self.closed() || self.pool.supervisor.orphan_registry().is_none() {
+            return Err(stopped());
+        }
+        let Some(program) = argv.first() else {
+            return Err(ServiceError::invalid("missing background command"));
+        };
+        if program.is_empty()
+            || program.starts_with('-')
+            || program.contains('=')
+            || argv.len() > 128
+            || argv.iter().map(String::len).sum::<usize>() > 16_384
+            || argv.iter().any(|arg| arg.contains('\0'))
+        {
+            return Err(ServiceError::invalid("invalid background command"));
+        }
+        let key = Key {
+            owner: self.owner,
+            id: format!("{:032x}", rand::random::<u128>()),
+        };
+        if self.lookup(&key).is_some() {
+            return Err(failed());
+        }
+        let pool = self.pool.clone();
+        let permit = Reservation {
+            open: Arc::clone(&self.slots)
+                .try_acquire_owned()
+                .map_err(|_| full())?,
+            global: Arc::clone(&pool.slots)
+                .try_acquire_owned()
+                .map_err(|_| full())?,
+        };
+        let stop = self.stop.clone();
+        let (notify, started) = oneshot::channel();
+        let worker = tokio::spawn(async move {
+            let token = stop.child_token();
+            let _guard = token.clone().drop_guard();
+            let mut check = tokio::task::spawn_blocking(move || authorize(token));
+            let checked = tokio::select! {
+                biased;
+                () = stop.cancelled() => Err(stopped()),
+                () = pool.shutdown.cancelled() => Err(stopped()),
+                () = tokio::time::sleep(Duration::from_secs(5)) => Err(ServiceError::new(
+                    fleet_protocol::error::ErrorCode::Timeout,
+                    "background job authorization timed out",
+                )),
+                result = &mut check => Ok(result),
+            };
+            let cwd = match checked {
+                Ok(result) => result.map_err(|_| failed())??,
+                Err(error) => {
+                    tokio::spawn(async move {
+                        let _ = check.await;
+                        drop(permit);
+                    });
+                    return Err(error);
+                }
+            };
+            let cancel = stop.clone();
+            let closing = pool.shutdown.clone();
+            let supervisor = pool.supervisor.clone();
+            let (child, permit) = tokio::task::spawn_blocking(move || {
+                let spec = SpawnSpec::new("/usr/bin/env")
+                    .label("background job")
+                    .stdin(StdioMode::Null)
+                    .env(EnvPolicy::clean().set("PATH", "/usr/bin:/bin"))
+                    .stderr_tail_bytes(TAIL)
+                    .private_stderr()
+                    .args(argv);
+                if cancel.is_cancelled() || closing.is_cancelled() {
+                    return Err(stopped());
+                }
+                let child = supervisor.spawn(spec.cwd(cwd)).map_err(|_| failed())?;
+                Ok((child, permit))
+            })
+            .await
+            .map_err(|_| failed())??;
+            let deadline = Instant::now() + LIFETIME;
+            let _ = notify.send(());
+            collect(child, deadline, stop, pool, permit).await
+        });
+        self.active.push(Slot {
+            key: key.clone(),
+            started: Some(started),
+            worker,
+        });
+        Ok(key)
+    }
+
+    fn expire(&mut self) {
+        let now = Instant::now();
+        while self.results.front().is_some_and(|row| row.1.expires <= now) {
+            self.results.pop_front();
+        }
+    }
+
+    pub(super) fn lookup(&mut self, key: &Key) -> Option<Lookup<'_>> {
+        if self.closed() || key.owner != self.owner {
+            return None;
+        }
+        if self.active.iter().any(|slot| slot.key == *key) {
+            return Some(Lookup::Running);
+        }
+        self.expire();
+        self.results
+            .iter()
+            .find(|(candidate, _)| candidate == key)
+            .map(|(_, output)| Lookup::Complete(output))
+    }
+
+    async fn change(active: &mut Vec<Slot>) -> (Key, Option<ServiceResult<Output>>) {
+        poll_fn(|ctx| {
+            for (index, slot) in active.iter_mut().enumerate() {
+                if let Some(started) = &mut slot.started {
+                    let Poll::Ready(result) = started.poll_unpin(ctx) else {
+                        continue;
+                    };
+                    slot.started = None;
+                    if result.is_ok() {
+                        return Poll::Ready((slot.key.clone(), None));
+                    }
+                }
+                if let Poll::Ready(result) = slot.worker.poll_unpin(ctx) {
+                    let key = active.swap_remove(index).key;
+                    return Poll::Ready((key, Some(result.unwrap_or_else(|_| Err(failed())))));
+                }
+            }
+            Poll::Pending
+        })
+        .await
+    }
+
+    pub(super) async fn next(&mut self) -> Event {
+        loop {
+            let idle = self.active.is_empty();
+            if !idle {
+                self.expire();
+            }
+            let change = Self::change(&mut self.active);
+            let expiry = self.results.front().map(|row| row.1.expires);
+            let (key, result) = tokio::select! {
+                biased;
+                () = self.stop.cancelled() => break,
+                () = self.pool.shutdown.cancelled() => break,
+                ready = async {
+                    match expiry {
+                        Some(at) => timeout_at(at, change).await.ok(),
+                        None => Some(change.await),
+                    }
+                } => match ready {
+                    Some(event) => event,
+                    None if idle => return Event::Expired,
+                    None => continue,
+                },
+            };
+            if self.closed() {
+                break;
+            }
+            return match result {
+                None => Event::Started(key),
+                Some(Err(error)) => Event::Failed(key, error),
+                Some(Ok(output)) => {
+                    let status = output.status;
+                    let index = self
+                        .results
+                        .partition_point(|row| row.1.expires <= output.expires);
+                    self.results.insert(index, (key.clone(), output));
+                    if self.results.len() > 16 {
+                        self.results.pop_front();
+                    }
+                    self.expire();
+                    Event::Finished(key, status)
+                }
+            };
+        }
+        self.cancel();
+        while let Some(slot) = self.active.last_mut() {
+            let _ = (&mut slot.worker).await;
+            self.active.pop();
+        }
+        Event::Closed
+    }
+}
+
+async fn drain(mut pipe: impl AsyncRead + Unpin, bytes: &mut Vec<u8>) -> bool {
+    let mut cut = false;
+    let mut chunk = [0; TAIL];
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) => return cut,
+            Err(_) => return true,
+            Ok(count) => {
+                let excess = (bytes.len() + count).saturating_sub(TAIL);
+                cut |= excess > 0;
+                bytes.drain(..excess);
+                bytes.extend_from_slice(&chunk[..count]);
+            }
+        }
+    }
+}
+
+fn clip(text: &mut String) -> bool {
+    let excess = text.len().saturating_sub(TAIL);
+    text.drain(..text.ceil_char_boundary(excess));
+    excess > 0
+}
+
+async fn collect(
+    mut child: Child,
+    deadline: Instant,
+    stop: CancellationToken,
+    pool: Pool,
+    permit: Reservation,
+) -> ServiceResult<Output> {
+    let pipe = child.take_stdout().ok_or_else(failed)?;
+    let wait = async {
+        let expired = tokio::select! {
+            biased;
+            () = stop.cancelled() => false,
+            () = pool.shutdown.cancelled() => false,
+            result = timeout_at(deadline, child.wait()) => match result {
+                Ok(Ok(exit)) => return Ok(Status::Exit(exit.into())),
+                Ok(Err(_)) => return Ok(Status::ReapUnconfirmed),
+                Err(_) => true,
+            },
+        };
+        let shutdown = async {
+            #[cfg(test)]
+            if pool.simulate_reap_timeout {
+                return false;
+            }
+            child.shutdown(ShutdownLadder::default()).await.is_ok()
+        };
+        if !shutdown.await {
+            let reap = timeout(Duration::from_millis(250), child.wait()).await;
+            if !matches!(reap, Ok(Ok(_))) {
+                return Ok(Status::ReapUnconfirmed);
+            }
+        }
+        if expired {
+            Ok(Status::TimedOut)
+        } else {
+            Err(stopped())
+        }
+    };
+    let mut bytes = Vec::with_capacity(TAIL);
+    let (status, stdout_cut) = {
+        let read = drain(pipe, &mut bytes);
+        tokio::pin!(wait, read);
+        tokio::select! {
+            status = &mut wait => {
+                let cut = timeout(Duration::from_millis(250), read).await.unwrap_or(true);
+                (status?, cut)
+            }
+            cut = &mut read => (wait.await?, cut),
+        }
+    };
+    let mut stdout = String::from_utf8_lossy(&bytes).into_owned();
+    let mut stderr = child.stderr_tail();
+    let stderr_cut = child.stderr_truncated();
+    if status == Status::ReapUnconfirmed {
+        tracing::warn!("background job reap unconfirmed; retaining both capacity slots");
+        tokio::spawn(async move {
+            if child.wait().await.is_err() {
+                tracing::warn!("background job reap failed; forfeiting both capacity slots");
+                permit.forget();
+            }
+        });
+    }
+    Ok(Output {
+        expires: Instant::now() + RETENTION,
+        status,
+        stdout_cut: clip(&mut stdout) || stdout_cut,
+        stderr_cut: clip(&mut stderr) || stderr_cut || status == Status::ReapUnconfirmed,
+        stdout,
+        stderr,
+    })
+}
+
+impl From<Status> for JobStatus {
+    fn from(status: Status) -> Self {
+        match status {
+            Status::Exit(ExitKind::Success) => Self::Exited(0),
+            Status::Exit(ExitKind::Code(code)) => Self::Exited(code),
+            Status::Exit(ExitKind::Signal(signal)) => Self::Signaled(signal),
+            Status::Exit(ExitKind::Unknown) => Self::Unknown,
+            Status::TimedOut => Self::TimedOut,
+            Status::ReapUnconfirmed => Self::ReapUnconfirmed,
+        }
+    }
+}
+
+fn snapshot(id: String, found: Lookup<'_>) -> BackgroundJob {
+    let output = match found {
+        Lookup::Complete(output) => Some(output),
+        Lookup::Running => None,
+    };
+    BackgroundJob {
+        id,
+        status: output.map_or(JobStatus::Running, |out| out.status.into()),
+        stdout: output.map(|out| out.stdout.clone()).unwrap_or_default(),
+        stderr: output.map(|out| out.stderr.clone()).unwrap_or_default(),
+        stdout_cut: output.is_some_and(|out| out.stdout_cut),
+        stderr_cut: output.is_some_and(|out| out.stderr_cut),
+    }
+}
+
+impl SessionManager {
+    async fn job_finished(self: Arc<Self>, key: Key, status: JobStatus) {
+        let Key { owner, id } = key;
+        let session = owner.0;
+        let Ok(row) = self.get(session).await else {
+            return;
+        };
+        if row.hidden
+            || row.permission_mode != PermissionMode::FullAccess
+            || self.env.jobs.current(owner).is_err()
+        {
+            return;
+        }
+        let input = TurnInput::text(format!(
+            "Background job {id} finished: {status:?}. Read with fleet bg {session} --get {id}."
+        ));
+        self.env.bus().publish(EventBody::BackgroundJobFinished {
+            session,
+            project: row.project_id,
+            id,
+            status,
+        });
+        let guard = self.env.jobs.wake_guard(owner);
+        let ctx = RequestCtx::internal();
+        let wake = self.send_turn_with_dispatch_fence(
+            &ctx,
+            session,
+            input,
+            Provenance::System,
+            Some(guard),
+            None,
+            true,
+        );
+        let _ = Box::pin(wake).await;
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod tests;
