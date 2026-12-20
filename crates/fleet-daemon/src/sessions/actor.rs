@@ -1284,6 +1284,7 @@ struct LimitHit {
 struct Closing {
     mode: CloseMode,
     policy: ClosePolicy,
+    reclaimed: Option<Box<crate::reach::Grant>>,
     /// Set once `close` returned: when to stop waiting for `Exited`.
     deadline: Option<Instant>,
     _history: super::source_use::SourceHold,
@@ -7513,7 +7514,15 @@ impl Actor {
             None
         };
         let history = self.env.source_uses.invalidate(self.id).await;
+        let mut reclaimed = None;
         if self.reclaiming {
+            let env = Arc::clone(&self.env);
+            let sessions = super::SessionManager { env };
+            let reach = super::Reach::new(Arc::clone(&self.env.deps.credentials), sessions.into());
+            let roots = self.live.harness_identities();
+            let auth = Box::pin(reach.session_authority_from(self.id, &roots)).await;
+            let ok = !roots.unresolved && (roots.identities.is_empty() || auth.process.is_some());
+            reclaimed = auth.floor.zip(ok.then_some(roots)).map(Box::new);
             if self.apply_queued_events().await.is_err()
                 || !self.live.idle_without_input()
                 || self.provider_turn.is_some()
@@ -7545,6 +7554,7 @@ impl Actor {
         self.closing = Some(Closing {
             mode,
             policy,
+            reclaimed,
             deadline: None,
             _history: history,
         });
@@ -11720,6 +11730,14 @@ impl Actor {
             } else {
                 None
             };
+            if let Some(cap) = self.closing.as_mut().and_then(|end| end.reclaimed.take())
+                && confirmed
+                && terminal_committed
+                && terminal == SessionState::Stopped
+                && let Some(parent) = parent
+            {
+                hooks.background_reclaimed(self.id, parent, *cap);
+            }
             hooks.session_ended(SessionEnd {
                 session: self.id,
                 parent,

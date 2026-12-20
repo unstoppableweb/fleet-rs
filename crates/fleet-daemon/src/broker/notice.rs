@@ -299,6 +299,77 @@ impl Inner {
         });
     }
 
+    pub(super) async fn queue_reclaim(
+        self: &Arc<Self>,
+        child: SessionId,
+        parent: SessionId,
+        (floor, processes): crate::reach::Grant,
+    ) {
+        let skip = |reason: &str| tracing::debug!(%child, %parent, reason, "reclaim mail skipped");
+        if self.closing() || processes.unresolved || self.state.lock().runs.contains_key(&child) {
+            skip("shutdown or invalid sender");
+            return;
+        }
+        let Ok(sender) = self.sessions.get(child).await else {
+            skip("sender unavailable");
+            return;
+        };
+        let before_epoch = self.state.lock().terminal_epoch;
+        let Ok(Some(target)) = self.notice_receiver(parent).await else {
+            skip("parent unavailable");
+            return;
+        };
+        let modes = self.sessions.autonomy(parent, target.permission_mode);
+        if sender.parent != Some(parent)
+            || sender.state != SessionState::Stopped
+            || sender.project_id.is_none()
+            || sender.project_id != target.project_id
+            || target.hidden
+            || !(target.state.is_busy()
+                || matches!(target.state, SessionState::Idle | SessionState::Parked))
+            || !modes.ceiling.within(floor)
+        {
+            skip("state, project or authority");
+            return;
+        }
+        let mail = Mail {
+            from: child,
+            text: format!(
+                "Fleet stopped delegate {child} because background tasks remained five minutes after wait expiry."
+            ),
+            authority: Some(crate::reach::QueuedAuthority {
+                floor,
+                processes,
+                senders: vec![child],
+                followups: Vec::new(),
+            }),
+        };
+        let Some(auth) = &mail.authority else { return };
+        let limit = self.reach.queued_sender_floor(child, auth).await;
+        #[cfg(test)]
+        self.gates.peer_sending.pause(parent).await;
+        let mut st = self.state.lock();
+        if st.terminal_epoch != before_epoch {
+            let hooks = super::Hooks(Arc::downgrade(self));
+            let cap = (floor, auth.processes.clone());
+            return super::SessionHooks::background_reclaimed(&hooks, child, parent, cap);
+        }
+        let gone = st.away.get(&parent) == Some(&Away::Stopped) || st.ends.contains_key(&parent);
+        if self.closing() || gone || st.runs.contains_key(&child) || !modes.ceiling.within(limit) {
+            skip("shutdown, session or authority changed");
+            return;
+        }
+        if let Err(error) = st.push_mail(parent, mail, super::state::Caps::of(&self.limits())) {
+            tracing::warn!(%child, %parent, reason = error.code, "reclaim mail refused");
+            return;
+        }
+        self.interest_changed(&st, parent);
+        drop(st);
+        if self.sessions.is_live(parent) {
+            self.after_idle(parent);
+        }
+    }
+
     /// Called when `session` just became idle: deliver what waits for it.
     pub(super) fn after_idle(self: &Arc<Self>, session: SessionId) {
         let (notices, mail) = {

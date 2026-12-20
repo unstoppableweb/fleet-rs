@@ -1349,6 +1349,7 @@ pub(crate) enum Away {
 /// Everything under the broker's mutex.
 #[derive(Default)]
 pub(crate) struct State {
+    pub(super) terminal_epoch: u64,
     pub(crate) trees: HashMap<SessionId, Tree>,
     pub(crate) runs: HashMap<SessionId, Run>,
     pub(super) idle_wait_grants: HashMap<SessionId, (crate::sessions::OwnedEnd, u64)>,

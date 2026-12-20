@@ -195,6 +195,11 @@ daemon. Capacity eviction and explicit Park can still close the session. A perso
 without steering returns `Conflict` while a protected delegate runs a native turn. Only the wait fails with `background_wait_timeout`.
 A parked session stays parked. Resume adds no second result.
 If the same background tasks remain listed five minutes after expiry with no new work or task list change, Fleet stops the session through normal close and writes the stop notice to the child session stream.
+After a confirmed stop, Fleet sends the direct parent one best-effort message.
+The parent must be visible, non-terminal and in the same project.
+Fleet checks reach, autonomy and queue limits. Daemon shutdown can prevent delivery.
+The message does not persist across restarts.
+The child keeps its notice. Fleet does not create a second delegation result.
 After settlement the live session accepts input and follow-ups. After the one-hour deadline, a confirmed
 timeout replaces an uncommitted saved success. It does not replace a committed result,
 an owned follow-up that won, or a Stop that won. If a request says

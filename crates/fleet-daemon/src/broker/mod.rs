@@ -179,6 +179,11 @@ impl FollowupDispatch {
 /// An event the session hooks hand to the consumer task.
 enum HookEvent {
     Started(SessionId),
+    BackgroundReclaimed {
+        child: SessionId,
+        parent: SessionId,
+        processes: crate::reach::Grant,
+    },
     BackgroundExpired {
         child: SessionId,
         generation: u32,
@@ -800,6 +805,18 @@ impl SessionHooks for Hooks {
             if st.kids_of(session) > 0 {
                 inner.cancel_child_retries(&mut st, session);
             }
+        }
+    }
+
+    fn background_reclaimed(&self, child: SessionId, parent: SessionId, cap: crate::reach::Grant) {
+        if let Some(inner) = self.0.upgrade()
+            && !inner.closing()
+        {
+            let _ = inner.events.send(HookEvent::BackgroundReclaimed {
+                child,
+                parent,
+                processes: cap,
+            });
         }
     }
 
