@@ -3774,6 +3774,7 @@ struct ControlledFake {
     report_steer: Mutex<Option<tokio::sync::mpsc::UnboundedSender<ReportSteerAttempt>>>,
     interrupt: InterruptProbe,
     close_without_exit: Arc<crate::test_gate::Gate>,
+    history_process_exit: Arc<crate::test_gate::Gate>,
     close_refusal: std::sync::OnceLock<Arc<Mutex<Option<SessionId>>>>,
     shutdown_calls: AtomicUsize,
 }
@@ -3949,6 +3950,7 @@ impl HarnessDriver for ControlledFake {
                 capacity,
                 close_without_exit,
                 close_pause: Arc::clone(&self.close_without_exit),
+                history_process_exit: Arc::clone(&self.history_process_exit),
                 session,
                 close_refusal,
                 panic_on_park,
@@ -3994,6 +3996,7 @@ struct GatedHarness {
     capacity: bool,
     close_without_exit: Option<(SessionId, Arc<crate::test_gate::Gate>)>,
     close_pause: Arc<crate::test_gate::Gate>,
+    history_process_exit: Arc<crate::test_gate::Gate>,
     session: SessionId,
     close_refusal: Option<Arc<Mutex<Option<SessionId>>>>,
     panic_on_park: bool,
@@ -4010,7 +4013,7 @@ impl HarnessSession for GatedHarness {
         self.handle.native_ref()
     }
     async fn wait_history_process_exit(&self) -> bool {
-        self.close_pause.pause(self.session).await;
+        self.history_process_exit.pause(self.session).await;
         self.report_steer.is_some()
     }
 
@@ -16290,7 +16293,7 @@ async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str)
             if kind == Codex {
                 let native = inner.sessions.get(parent).await.unwrap().native.id;
                 let sibling = rig.delegate(parent, "fake:steer=1", "!wait").await;
-                let (reached, release) = rig.probe.close_without_exit.arm(parent);
+                let (reached, release) = rig.probe.history_process_exit.arm(parent);
                 let owner = retry_owner(&rig, parent).await;
                 let error =
                     matches!(cause, "fault" | "background_wait_timeout").then(|| cause.into());
