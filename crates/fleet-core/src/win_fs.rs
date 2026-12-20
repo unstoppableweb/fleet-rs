@@ -612,6 +612,10 @@ fn parse_walk_path(path: &Path) -> io::Result<(Vec<u16>, Vec<OsString>)> {
     if raw.is_empty() || raw.contains(&0) {
         return Err(inv("empty or NUL path"));
     }
+    let verbatim = raw.len() >= 4 && eq_ascii_w(&raw[..4], br"\\?\");
+    if verbatim && raw.contains(&u16::from(b'/')) {
+        return Err(inv("forward slash in verbatim path"));
+    }
     let is_drv = |s: &[u16]| {
         s.len() >= 3
             && u8::try_from(s[0]).is_ok_and(|c| c.is_ascii_alphabetic())
@@ -620,7 +624,7 @@ fn parse_walk_path(path: &Path) -> io::Result<(Vec<u16>, Vec<OsString>)> {
     };
     let (root_w, tail) = if raw.len() >= 8 && eq_ascii_w(&raw[..8], br"\\?\UNC\") {
         parse_unc_walk(&raw[8..])?
-    } else if raw.len() >= 4 && eq_ascii_w(&raw[..4], br"\\?\") {
+    } else if verbatim {
         let rest = &raw[4..];
         if !is_drv(rest) {
             return Err(inv("unsupported verbatim namespace"));
@@ -645,6 +649,13 @@ fn parse_walk_path(path: &Path) -> io::Result<(Vec<u16>, Vec<OsString>)> {
         parts.push(os);
     }
     Ok((root_w, parts))
+}
+
+/// Returns `true` when a validated Windows path names a root or ends with a path separator.
+pub(crate) fn is_directory_spelling(path: &Path) -> io::Result<bool> {
+    let (_, parts) = parse_walk_path(path)?;
+    let trailing = path.as_os_str().encode_wide().last().is_some_and(is_sep);
+    Ok(parts.is_empty() || trailing)
 }
 
 fn parse_unc_walk(rest: &[u16]) -> io::Result<(Vec<u16>, &[u16])> {
@@ -1344,13 +1355,16 @@ fn eq_wide_ci_checked(a: &[u16], b: &[u16], chk: Step<'_>) -> io::Result<bool> {
 
 fn norm_sep_wide(path: &Path) -> Vec<u16> {
     let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
-    let mut out = if raw.len() >= 8 && eq_ascii_w(&raw[..8], br"\\?\UNC\") {
-        [&[92u16, 92][..], &raw[8..]].concat()
-    } else if raw.len() >= 4 && eq_ascii_w(&raw[..4], br"\\?\") {
-        raw[4..].to_vec()
-    } else {
-        raw
-    };
+    if raw.len() >= 4 && eq_ascii_w(&raw[..4], br"\\?\") {
+        if raw.contains(&u16::from(b'/')) {
+            return raw;
+        }
+        if raw.len() >= 8 && eq_ascii_w(&raw[..8], br"\\?\UNC\") {
+            return [&[92u16, 92][..], &raw[8..]].concat();
+        }
+        return raw[4..].to_vec();
+    }
+    let mut out = raw;
     for u in &mut out {
         if *u == u16::from(b'/') {
             *u = u16::from(b'\\');
