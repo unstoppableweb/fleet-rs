@@ -75,11 +75,12 @@ mod tests {
 
     #[test]
     fn keeps_tail_within_capacity() {
-        let mut r = Ring::new(10);
+        let mut r = Ring::new(12);
         r.push(b"hello ");
         r.push(b"world, again\nlast line\n");
-        assert!(r.len() <= 10);
+        assert!(r.len() <= 12);
         assert_eq!(r.to_tail_string(true), "last line\n");
+        assert_eq!(r.to_tail_string(false), "n\nlast line\n");
         assert!(r.dropped() > 0);
     }
 

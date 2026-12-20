@@ -34,6 +34,7 @@ pub(super) struct Key {
 pub(super) enum Status {
     Exit(ExitKind),
     TimedOut,
+    ReapUnconfirmed,
 }
 
 pub(super) struct Output {
@@ -70,6 +71,8 @@ pub(super) struct Pool {
     supervisor: Supervisor,
     slots: Arc<Semaphore>,
     shutdown: CancellationToken,
+    #[cfg(test)]
+    simulate_reap_timeout: bool,
 }
 
 impl Pool {
@@ -78,6 +81,8 @@ impl Pool {
             supervisor,
             slots: Arc::new(Semaphore::new(64)),
             shutdown: shutdown.child_token(),
+            #[cfg(test)]
+            simulate_reap_timeout: false,
         }
     }
 
@@ -142,7 +147,7 @@ impl Registry {
     pub(super) fn start(
         &mut self,
         argv: Vec<String>,
-        authorize: impl FnOnce() -> ServiceResult<PathBuf> + Send + 'static,
+        authorize: impl FnOnce(CancellationToken) -> ServiceResult<PathBuf> + Send + 'static,
     ) -> ServiceResult<Key> {
         if self.closed() || self.pool.supervisor.orphan_registry().is_none() {
             return Err(stopped());
@@ -176,9 +181,21 @@ impl Registry {
         let stop = self.stop.clone();
         let (notify, started) = oneshot::channel();
         let worker = tokio::spawn(async move {
+            let token = stop.child_token();
+            let _guard = token.clone().drop_guard();
+            let check = tokio::task::spawn_blocking(move || authorize(token));
+            let cwd = tokio::select! {
+                biased;
+                () = stop.cancelled() => return Err(stopped()),
+                () = pool.shutdown.cancelled() => return Err(stopped()),
+                result = timeout(Duration::from_secs(5), check) => {
+                    result.map_err(|_| stopped())?.map_err(|_| failed())??
+                }
+            };
             let cancel = stop.clone();
             let closing = pool.shutdown.clone();
-            let (child, _permit) = tokio::task::spawn_blocking(move || {
+            let supervisor = pool.supervisor.clone();
+            let (child, permit) = tokio::task::spawn_blocking(move || {
                 let spec = SpawnSpec::new("/usr/bin/env")
                     .label("background job")
                     .stdin(StdioMode::Null)
@@ -189,18 +206,14 @@ impl Registry {
                 if cancel.is_cancelled() || closing.is_cancelled() {
                     return Err(stopped());
                 }
-                let cwd = authorize()?;
-                if cancel.is_cancelled() || closing.is_cancelled() {
-                    return Err(stopped());
-                }
-                let child = pool.supervisor.spawn(spec.cwd(cwd)).map_err(|_| failed())?;
+                let child = supervisor.spawn(spec.cwd(cwd)).map_err(|_| failed())?;
                 Ok((child, permit))
             })
             .await
             .map_err(|_| failed())??;
             let deadline = Instant::now() + LIFETIME;
             let _ = notify.send(());
-            collect(child, deadline, stop, pool.shutdown).await
+            collect(child, deadline, stop, pool, permit).await
         });
         self.active.push(Slot {
             key: key.clone(),
@@ -328,21 +341,33 @@ async fn collect(
     mut child: Child,
     deadline: Instant,
     stop: CancellationToken,
-    shutdown: CancellationToken,
+    pool: Pool,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) -> ServiceResult<Output> {
     let pipe = child.take_stdout().ok_or_else(failed)?;
     let wait = async {
         let expired = tokio::select! {
             biased;
             () = stop.cancelled() => false,
-            () = shutdown.cancelled() => false,
+            () = pool.shutdown.cancelled() => false,
             result = timeout_at(deadline, child.wait()) => match result {
-                Ok(exit) => return Ok(Status::Exit(exit.map_or(ExitKind::Unknown, ExitKind::from))),
+                Ok(Ok(exit)) => return Ok(Status::Exit(exit.into())),
+                Ok(Err(_)) => return Ok(Status::ReapUnconfirmed),
                 Err(_) => true,
             },
         };
-        if child.shutdown(ShutdownLadder::default()).await.is_err() && child.wait().await.is_err() {
-            return Ok(Status::Exit(ExitKind::Unknown));
+        let shutdown = async {
+            #[cfg(test)]
+            if pool.simulate_reap_timeout {
+                return false;
+            }
+            child.shutdown(ShutdownLadder::default()).await.is_ok()
+        };
+        if !shutdown.await {
+            let reap = timeout(Duration::from_millis(250), child.wait()).await;
+            if !matches!(reap, Ok(Ok(_))) {
+                return Ok(Status::ReapUnconfirmed);
+            }
         }
         if expired {
             Ok(Status::TimedOut)
@@ -364,11 +389,19 @@ async fn collect(
     };
     let mut stdout = String::from_utf8_lossy(&bytes).into_owned();
     let mut stderr = child.stderr_tail();
+    let stderr_cut = child.stderr_truncated();
+    if status == Status::ReapUnconfirmed {
+        tokio::spawn(async move {
+            if child.wait().await.is_err() {
+                permit.forget();
+            }
+        });
+    }
     Ok(Output {
         expires: Instant::now() + RETENTION,
         status,
         stdout_cut: clip(&mut stdout) || stdout_cut,
-        stderr_cut: clip(&mut stderr) || child.stderr_dropped_bytes() > 0,
+        stderr_cut: clip(&mut stderr) || stderr_cut || status == Status::ReapUnconfirmed,
         stdout,
         stderr,
     })

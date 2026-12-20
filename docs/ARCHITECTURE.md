@@ -5981,8 +5981,15 @@ A park does not prove exit. Check before restarting the command.
 
 **Internal job runner (not connected to sessions).** No client can
 start a job through this runner. It does not change park or wake
-behavior. A pool admits 64 jobs, at most four per open. Each worker
-owns its child until reap. It starts shutdown after 30 minutes.
+behavior. A pool admits 64 jobs, at most four per open. Authorization
+must honor cancellation. After five seconds or on close the worker
+abandons it without spawning. Revocation racing the final pre-spawn
+check can still launch a child, which the worker then shuts down.
+Shutdown starts on close or after 30 minutes. If the ladder fails,
+the worker waits up to 250 ms more for reap. Without confirmation it
+reports `ReapUnconfirmed` (unless closing) and hands the child and
+pool slot to a detached waiter. Close does not join that waiter.
+Only confirmed reap releases the slot; a lost reaper costs a slot.
 Each open retains up to 16 results for 15 minutes, with up to 4 KiB
 per output stream. Results do not survive restart. The supervisor
 records the group in the orphan registry. After a crash, the sweep

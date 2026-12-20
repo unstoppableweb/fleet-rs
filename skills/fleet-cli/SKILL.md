@@ -75,6 +75,8 @@ project   a repository fleet knows (it keeps its own bare mirror)
 - The `fleet status` running count can be zero before an accepted turn starts.
   Use `fleet session send --wait` to wait for the turn that the send accepts.
 - **`idle+bg` and `running+bg`** mean Fleet tracks background work.
+  `idle+bg` is not finished: the agent is between turns, and Claude Code
+  starts a new turn when the background work ends.
   Bare `idle` means no tracked work on this seat. Delegates can
   still be busy. `cmd &` and `nohup cmd &` alone do not prevent
   parking or wake you. A park does not prove exit. Check before

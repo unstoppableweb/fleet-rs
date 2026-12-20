@@ -622,7 +622,11 @@ async fn run_child(
                 }
             }, if stderr.is_some() => {
                 match read {
-                    Ok(0) | Err(_) => stderr = None,
+                    Ok(0) => stderr = None,
+                    Err(_) => {
+                        buf.mark_truncated();
+                        stderr = None;
+                    }
                     Ok(n) => {
                         buf.push(&chunk[..n]);
                         if let Some(lines) = &mut lines {
@@ -636,7 +640,10 @@ async fn run_child(
                     Some(d) => tokio::time::sleep_until(d).await,
                     None => std::future::pending().await,
                 }
-            }, if drain_deadline.is_some() => break,
+            }, if drain_deadline.is_some() => {
+                buf.mark_truncated();
+                break;
+            }
         }
     }
     if let Some(mut lines) = lines {

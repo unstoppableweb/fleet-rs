@@ -31,7 +31,7 @@ impl Rig {
 
     fn start(&self, jobs: &mut Registry, argv: &[&str]) -> ServiceResult<Key> {
         let cwd = self.home.path().to_owned();
-        jobs.start(args(argv), move || Ok(cwd))
+        jobs.start(args(argv), move |_| Ok(cwd))
     }
 
     async fn blocked(&self, jobs: &mut Registry) -> Key {
@@ -40,6 +40,7 @@ impl Rig {
         let key = self.start(jobs, &["cat", "gate"]).unwrap();
         assert!(matches!(event(jobs).await, Event::Started(ref id) if id == &key));
         assert_eq!(self.pool.supervisor.live_count(), 1);
+        assert_eq!(self.pool.slots.available_permits(), 63);
         let orphans = self.pool.supervisor.orphan_registry().unwrap();
         orphans.flush().await;
         let records = OrphanRegistry::open(orphans.path()).unwrap().inherited();
@@ -132,6 +133,11 @@ async fn timeout_reaps_before_releasing_capacity() {
     let mut jobs = rig.open();
     let key = rig.blocked(&mut jobs).await;
     assert!(matches!(jobs.lookup(&key), Some(Lookup::Running)));
+    tokio::select! {
+        biased;
+        _ = jobs.next() => panic!("blocked job completed"),
+        () = tokio::task::yield_now() => {}
+    }
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(1801)).await;
     tokio::time::resume();
@@ -140,6 +146,53 @@ async fn timeout_reaps_before_releasing_capacity() {
     };
     assert_eq!(key, done);
     rig.drained();
+}
+
+#[tokio::test]
+async fn unconfirmed_reap_outlives_close() {
+    for cancel in [false, true] {
+        let rig = Rig::new();
+        let mut jobs = rig.open();
+        jobs.pool.simulate_reap_timeout = true;
+        rig.blocked(&mut jobs).await;
+        if !cancel {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(1801)).await;
+            tokio::time::resume();
+            let done = event(&mut jobs).await;
+            assert!(matches!(done, Event::Finished(_, Status::ReapUnconfirmed)));
+        }
+        jobs.cancel();
+        assert!(matches!(event(&mut jobs).await, Event::Closed));
+        assert_eq!(rig.pool.slots.available_permits(), 63);
+        let supervisor = &rig.pool.supervisor;
+        assert_eq!(supervisor.live_count(), 1);
+        supervisor.shutdown_all(ShutdownLadder::default()).await;
+        let all = rig.pool.slots.acquire_many(64);
+        drop(timeout(Duration::from_secs(5), all).await.unwrap().unwrap());
+        rig.drained();
+    }
+}
+
+#[tokio::test]
+async fn split_utf8_and_inherited_stderr_are_cut() {
+    let rig = Rig::new();
+    let mut jobs = rig.open();
+    let script = r"import os, subprocess
+os.write(1, b'\xc3\xa9' + b'x' * 4095)
+subprocess.Popen(['sleep', '2'], stdout=subprocess.DEVNULL, start_new_session=True)";
+    let key = rig.start(&mut jobs, &["python3", "-c", script]).unwrap();
+    assert!(matches!(event(&mut jobs).await, Event::Started(_)));
+    let done = event(&mut jobs).await;
+    assert!(matches!(
+        done,
+        Event::Finished(_, Status::Exit(ExitKind::Success))
+    ));
+    let Some(Lookup::Complete(output)) = jobs.lookup(&key) else {
+        panic!("missing output")
+    };
+    assert_eq!(output.stdout, "x".repeat(4095));
+    assert!(output.stdout_cut && output.stderr_cut);
 }
 
 #[tokio::test]
@@ -191,7 +244,7 @@ async fn slots_cover_preflight_and_roll_back_on_refusal() {
     let mut jobs = rig.open();
     let held = rig.pool.slots.try_acquire_many(60).unwrap();
     for _ in 0..4 {
-        jobs.start(args(&["true"]), || Err(stopped())).unwrap();
+        jobs.start(args(&["true"]), |_| Err(stopped())).unwrap();
     }
     assert!(rig.start(&mut rig.open(), &["true"]).is_err());
     drop(held);
@@ -213,10 +266,14 @@ async fn revocation_during_preflight_prevents_spawn() {
     let mut jobs = rig.open();
     let cwd = rig.home.path().to_owned();
     let (entered, ready) = oneshot::channel();
-    let (release, gate) = std::sync::mpsc::sync_channel(1);
-    jobs.start(args(&["true"]), move || {
+    let (finished, cancelled) = oneshot::channel();
+    jobs.start(args(&["true"]), move |token| {
         entered.send(()).unwrap();
-        gate.recv_timeout(Duration::from_secs(10)).unwrap();
+        tokio::runtime::Handle::current().block_on(async {
+            let wait = timeout(Duration::from_secs(5), token.cancelled());
+            wait.await.unwrap();
+        });
+        finished.send(()).unwrap();
         Ok(cwd)
     })
     .unwrap();
@@ -225,8 +282,9 @@ async fn revocation_during_preflight_prevents_spawn() {
         .unwrap()
         .unwrap();
     rig.revoked.cancel();
-    release.send(()).unwrap();
     assert!(matches!(event(&mut jobs).await, Event::Closed));
+    let result = timeout(Duration::from_secs(2), cancelled).await.unwrap();
+    result.unwrap();
     assert_eq!(rig.pool.supervisor.spawned_total(), 0);
     rig.drained();
 }
@@ -256,7 +314,7 @@ async fn launch_refuses_missing_tracking_and_invalid_programs() {
     let mut untracked = pool.open(rig.owner, &rig.revoked);
     assert!(rig.start(&mut untracked, &["true"]).is_err());
     let missing = rig.home.path().join("missing");
-    let key = jobs.start(args(&["true"]), move || Ok(missing)).unwrap();
+    let key = jobs.start(args(&["true"]), move |_| Ok(missing)).unwrap();
     let Event::Failed(done, error) = event(&mut jobs).await else {
         panic!("expected spawn failure")
     };

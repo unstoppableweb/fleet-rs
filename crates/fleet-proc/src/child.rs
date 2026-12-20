@@ -316,6 +316,12 @@ impl Child {
     pub fn stderr_dropped_bytes(&self) -> u64 {
         self.shared.stderr.dropped()
     }
+
+    /// Capture overflowed, failed, or timed out before EOF.
+    #[must_use]
+    pub fn stderr_truncated(&self) -> bool {
+        self.shared.stderr.truncated()
+    }
 }
 
 impl Drop for Child {
