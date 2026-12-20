@@ -127,6 +127,10 @@ impl Paths {
     /// The first directory that cannot be created or chmod-ed.
     pub fn create_private_dirs(&self) -> std::io::Result<()> {
         for dir in self.private_dirs() {
+            #[cfg(windows)]
+            if dir == self.attachments {
+                continue;
+            }
             create_private_dir(dir)?;
         }
         crate::attachments::Directory::prepare_root(&self.home)?;
@@ -862,5 +866,33 @@ mod tests {
         assert_eq!(agent.send_message_interval, Duration::from_millis(100));
         assert_eq!(agent.notice_cap, Duration::from_mins(10));
         assert_eq!(agent.max_prompt_bytes, 1024 * 1024);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_create_private_dirs_refuses_weak_attachments_root_without_tightening() {
+        let fresh = tempfile::tempdir().unwrap();
+        let fresh_paths = Paths::new(fresh.path());
+        fresh_paths.create_private_dirs().unwrap();
+        assert!(fresh_paths.attachments.is_dir());
+
+        let base = tempfile::tempdir().unwrap();
+        let paths = Paths::new(base.path());
+        std::fs::create_dir(&paths.attachments).unwrap();
+        crate::win_fs::test_apply_sddl(&paths.attachments, "D:P(A;OICI;FA;;;WD)", true);
+        let dir_handle = fleet_core::win_fs::open_dir_walk_no_follow(
+            &std::path::absolute(&paths.attachments).unwrap(),
+        )
+        .unwrap();
+        let before = crate::win_fs::test_sd_snapshot(&dir_handle);
+        drop(dir_handle);
+
+        let err = paths.create_private_dirs().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        let after_handle = fleet_core::win_fs::open_dir_walk_no_follow(
+            &std::path::absolute(&paths.attachments).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(crate::win_fs::test_sd_snapshot(&after_handle), before);
     }
 }

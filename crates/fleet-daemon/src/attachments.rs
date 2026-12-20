@@ -401,6 +401,11 @@ impl Attachments {
         hide_diagnostics: bool,
         receiver: Option<ReferenceReceiver>,
     ) -> ServiceResult<Resolved> {
+        if !cfg!(unix) && !input.attachments.is_empty() {
+            return Err(ServiceError::unsupported(
+                "attachment delivery is unavailable on this platform",
+            ));
+        }
         refuse_forged(&input)?;
         if input.attachments.is_empty() {
             self.reference_blocks(&input, receiver, false).await?;
@@ -408,11 +413,6 @@ impl Attachments {
                 input,
                 undo: Undo::default(),
             });
-        }
-        if !cfg!(unix) {
-            return Err(ServiceError::unsupported(
-                "attachment delivery is unavailable on this platform",
-            ));
         }
         self.resolve_local(session, input, hide_diagnostics, receiver)
             .await
@@ -792,9 +792,15 @@ impl Attachments {
             let (leaf, mut file) = with_free_name(&name, |name| dir.create(name))
                 .map_err(|e| internal("store an upload", &e))?;
             if let Err(e) = file.write_all(&data).and_then(|()| file.sync_all()) {
-                let expected =
-                    directory::EntryToken::from_file(&file).map_err(|_| rollback_conflict())?;
-                drop(file);
+                #[cfg(unix)]
+                let expected = directory::EntryToken::from_owned(file);
+                #[cfg(not(unix))]
+                let expected = {
+                    let token =
+                        directory::EntryToken::from_file(&file).map_err(|_| rollback_conflict())?;
+                    drop(file);
+                    token
+                };
                 dir.with_claim(&leaf, &expected, &parent, directory::Claim::discard)
                     .map_err(|_| rollback_conflict())?;
                 return Err(internal("store an upload", &e));
@@ -977,7 +983,7 @@ impl Attachments {
         tokio::task::spawn_blocking(move || {
             let cutoff = SystemTime::now().checked_sub(STAGED_MAX_AGE);
             let mut removed = 0;
-            for (id, (_reservation, folder)) in folders {
+            for (id, (_reservation, mut folder)) in folders {
                 if keep(id) {
                     if let Some(before) = cutoff {
                         cleanup_ok(folder.expire(before));
@@ -1168,7 +1174,14 @@ fn internal(what: &str, e: &io::Error) -> ServiceError {
 fn cleanup_ok(result: io::Result<()>) -> bool {
     match result {
         Ok(()) => true,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::WouldBlock
+            ) =>
+        {
+            false
+        }
         Err(e) => {
             tracing::warn!(kind = ?e.kind(), "could not remove attachments");
             false
@@ -1336,8 +1349,11 @@ mod tests {
             .stage_local(session, "note".into(), vec![1])
             .await
             .unwrap();
-        let mut folder = store.cleanup_root().unwrap().folder(session).unwrap();
-        let lock = folder.dir.try_lock_staged_exclusive().unwrap();
+        let mut folder = store
+            .cleanup_root()
+            .unwrap()
+            .folder_for_discard(session)
+            .unwrap();
         folder.stop().unwrap();
         let files = || Some(vec![AttachmentRequest::new(&upload.path)]);
         let busy = store
@@ -1345,7 +1361,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(busy.code, ErrorCode::Conflict);
-        drop((lock, folder));
+        drop(folder);
         let missing = store
             .staged_uploads_local(session, files())
             .await
@@ -1811,6 +1827,24 @@ mod tests {
                 assert!(!store.session_dir(session).exists());
             }
         }
+        let mut forged_mixed = input();
+        forged_mixed.content.push(ContentBlock::attached(
+            "file:///C:/forged.txt",
+            Attachment {
+                name: "forged.txt".into(),
+                kind: fleet_core::attachment::AttachmentKind::File,
+                mime: "text/plain".into(),
+                size: 1,
+            },
+        ));
+        assert_eq!(
+            store
+                .resolve_with_privacy(session, forged_mixed, false, None)
+                .await
+                .unwrap_err()
+                .code,
+            fleet_protocol::ErrorCode::Unsupported
+        );
         assert!(
             store
                 .resolve(session, TurnInput::text("plain"))

@@ -33,28 +33,19 @@ impl Root {
         self.pin_folder(id, true)
     }
 
-    fn pin_folder(self: &Arc<Self>, id: SessionId, for_discard: bool) -> io::Result<Folder> {
+    fn pin_folder(self: &Arc<Self>, id: SessionId, exclusive: bool) -> io::Result<Folder> {
         let name = id.to_string();
         let dir = self.dir.existing(name.as_ref())?;
-        let lock = for_discard
+        let lock = exclusive
             .then(|| dir.try_lock_staged_exclusive())
             .transpose()?;
-        let staged = match optional_directory(&dir, STAGED) {
-            Err(error)
-                if for_discard
-                    && error.kind() == io::ErrorKind::NotADirectory
-                    && dir.entry(STAGED.as_ref()).is_ok() =>
-            {
-                None
-            }
-            result => result?,
-        };
+        let staged = optional_staged_directory(&dir)?;
         Ok(Folder {
             root: Arc::clone(self),
             name,
             dir,
             staged,
-            _lock: lock,
+            lock,
         })
     }
 }
@@ -64,7 +55,7 @@ pub(crate) struct Folder {
     name: String,
     pub(super) dir: Directory,
     staged: Option<Directory>,
-    _lock: Option<FileLock<Arc<File>>>,
+    lock: Option<FileLock<Arc<File>>>,
 }
 
 impl Folder {
@@ -73,7 +64,30 @@ impl Folder {
         self.root.dir.verify_child(self.name.as_ref(), &self.dir)
     }
 
-    pub(super) fn expire(&self, before: SystemTime) -> io::Result<()> {
+    fn acquire_exclusive(&mut self) -> io::Result<()> {
+        if self.lock.is_none() {
+            self.lock = Some(self.dir.try_lock_staged_exclusive()?);
+        }
+        self.verify()?;
+        match &self.staged {
+            Some(staged) => self.dir.verify_child(STAGED.as_ref(), staged)?,
+            None => {
+                if optional_staged_directory(&self.dir)?.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ResourceBusy,
+                        "attachment directory changed",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn expire(&mut self, before: SystemTime) -> io::Result<()> {
+        if self.staged.is_none() {
+            return Ok(());
+        }
+        self.acquire_exclusive()?;
         self.staged_files(|file| Ok(file.metadata()?.modified()? < before))
     }
 
@@ -101,14 +115,26 @@ impl Folder {
     }
 
     pub(super) fn stop(&mut self) -> io::Result<()> {
-        self.verify()?;
+        if self.staged.is_none() {
+            return Ok(());
+        }
+        self.acquire_exclusive()?;
         let staged = self.staged.take();
         clear_staged_dir(&self.dir, &self.root.dir, staged, || self.verify())
     }
 
     pub(super) fn discard(mut self) -> io::Result<()> {
-        self.verify()?;
+        self.acquire_exclusive()?;
+        #[cfg(unix)]
+        let expected = super::directory::EntryToken::from_arc(&self.dir.fd);
+        #[cfg(not(unix))]
         let expected = super::directory::EntryToken::from_file(&self.dir.fd)?;
+        #[cfg(unix)]
+        let staged_expected = self
+            .staged
+            .take()
+            .map(|staged| super::directory::EntryToken::from_arc(&staged.fd));
+        #[cfg(not(unix))]
         let staged_expected = self
             .staged
             .take()
@@ -120,9 +146,9 @@ impl Folder {
             dir,
             staged: _,
             #[cfg(windows)]
-                _lock: lock,
+            lock,
             #[cfg(not(windows))]
-            _lock,
+                lock: _lock,
         } = self;
         drop(dir);
         #[cfg(windows)]
@@ -133,12 +159,17 @@ impl Folder {
                 bound()?;
                 let claimed = open_claimed_dir(claim, &expected)?;
                 let inner = (|| -> io::Result<()> {
+                    #[cfg(windows)]
+                    claimed.remove_staged_lock()?;
                     if let Some(staged_expected) = &staged_expected {
                         clear_staged_expected(&claimed, &root.dir, staged_expected, bound)
                             .or_else(keep_nonempty)?;
                     }
                     if let Some(operations) = optional_directory(&claimed, ".operations")? {
                         claimed.verify_child(".operations".as_ref(), &operations)?;
+                        #[cfg(unix)]
+                        let ops_expected = super::directory::EntryToken::from_arc(&operations.fd);
+                        #[cfg(not(unix))]
                         let ops_expected = super::directory::EntryToken::from_file(&operations.fd)?;
                         drop(operations);
                         claimed
@@ -154,8 +185,6 @@ impl Folder {
                             .or_else(keep_nonempty)?;
                     }
                     clean_files(&claimed, &root.dir, |_| Ok(true), bound)?;
-                    #[cfg(windows)]
-                    claimed.remove_staged_lock()?;
                     Ok(())
                 })();
                 drop(claimed);
@@ -176,6 +205,9 @@ fn clear_staged_dir(
         return Ok(());
     };
     parent.verify_child(STAGED.as_ref(), &staged)?;
+    #[cfg(unix)]
+    let expected = super::directory::EntryToken::from_arc(&staged.fd);
+    #[cfg(not(unix))]
     let expected = super::directory::EntryToken::from_file(&staged.fd)?;
     drop(staged);
     clear_staged_expected(parent, root_dir, &expected, bound)
@@ -238,8 +270,14 @@ fn clean_files(
             continue;
         }
         bound()?;
-        let expected = super::directory::EntryToken::from_file(&file)?;
-        drop(file);
+        #[cfg(unix)]
+        let expected = super::directory::EntryToken::from_owned(file);
+        #[cfg(not(unix))]
+        let expected = {
+            let token = super::directory::EntryToken::from_file(&file)?;
+            drop(file);
+            token
+        };
         dir.claim_in(&name, &expected, root_dir.clone(), |claim| {
             bound()?;
             let opened = claim.open_file()?;
@@ -288,6 +326,18 @@ fn optional_directory(dir: &Directory, name: &str) -> io::Result<Option<Director
     }
 }
 
+fn optional_staged_directory(dir: &Directory) -> io::Result<Option<Directory>> {
+    match optional_directory(dir, STAGED) {
+        Err(error)
+            if error.kind() == io::ErrorKind::NotADirectory
+                && dir.entry(STAGED.as_ref()).is_ok() =>
+        {
+            Ok(None)
+        }
+        result => result,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,8 +351,16 @@ mod tests {
         let dir_a = sess_a.child(STAGED).unwrap();
         let dir_b = sess_b.child(STAGED).unwrap();
         drop(dir_b.create("keep.txt").unwrap());
-        let tok_a = super::super::directory::EntryToken::from_file(&dir_a.fd).unwrap();
-        let tok_b = super::super::directory::EntryToken::from_file(&dir_b.fd).unwrap();
+        #[cfg(unix)]
+        let (tok_a, tok_b) = (
+            super::super::directory::EntryToken::from_arc(&dir_a.fd),
+            super::super::directory::EntryToken::from_arc(&dir_b.fd),
+        );
+        #[cfg(not(unix))]
+        let (tok_a, tok_b) = (
+            super::super::directory::EntryToken::from_file(&dir_a.fd).unwrap(),
+            super::super::directory::EntryToken::from_file(&dir_b.fd).unwrap(),
+        );
         drop((dir_a, dir_b));
         let err = sess_b
             .claim_in(STAGED.as_ref(), &tok_b, root, |claim| {
@@ -311,5 +369,70 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::ResourceBusy);
         assert!(sess_b.path.join(STAGED).join("keep.txt").exists());
+    }
+
+    #[test]
+    fn orphan_with_regular_staged_file_is_swept() {
+        let base = tempfile::tempdir().unwrap();
+        let sid = SessionId::new();
+        let sess = Directory::session(base.path(), sid).unwrap();
+        let sess_path = sess.path.clone();
+        let mut f = sess.create(STAGED).unwrap();
+        std::io::Write::write_all(&mut f, b"sent").unwrap();
+        drop((f, sess));
+
+        let root = Arc::new(Root::open(base.path()).unwrap());
+        let mut folder = root.folder(sid).unwrap();
+        assert!(folder.staged.is_none());
+        folder.expire(SystemTime::now()).unwrap();
+        folder.stop().unwrap();
+        #[cfg(windows)]
+        assert!(!sess_path.join(".staged.lock").exists());
+        folder.discard().unwrap();
+        assert!(!sess_path.exists());
+    }
+
+    #[test]
+    fn cleanup_routes_skip_while_shared_staging_lock_held() {
+        let base = tempfile::tempdir().unwrap();
+        let sid = SessionId::new();
+        let sess = Directory::session(base.path(), sid).unwrap();
+        let sess_path = sess.path.clone();
+        let staged = sess.child(STAGED).unwrap();
+        let mut f = staged.create("note.txt").unwrap();
+        std::io::Write::write_all(&mut f, b"upload").unwrap();
+        let note_path = staged.path.join("note.txt");
+        drop((f, staged));
+
+        let shared = sess.try_lock_staged_shared().unwrap();
+        let root = Arc::new(Root::open(base.path()).unwrap());
+        let future = SystemTime::now() + std::time::Duration::from_secs(60);
+
+        let mut f_exp = root.folder(sid).unwrap();
+        assert_eq!(
+            f_exp.expire(future).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(f_exp);
+        assert_eq!(std::fs::read(&note_path).unwrap(), b"upload");
+
+        let mut f_stop = root.folder(sid).unwrap();
+        assert_eq!(f_stop.stop().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(f_stop);
+        assert_eq!(std::fs::read(&note_path).unwrap(), b"upload");
+
+        let f_disc = root.folder(sid).unwrap();
+        assert_eq!(
+            f_disc.discard().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(sess_path.exists());
+        assert_eq!(std::fs::read(&note_path).unwrap(), b"upload");
+
+        drop((shared, sess));
+        root.folder(sid).unwrap().stop().unwrap();
+        assert!(!note_path.exists());
+        root.folder(sid).unwrap().discard().unwrap();
+        assert!(!sess_path.exists());
     }
 }
