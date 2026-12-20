@@ -601,6 +601,8 @@ async fn claude_plugin_build_failure_does_not_block_an_empty_managed_selection()
         .create(&RequestCtx::internal(), req)
         .await
         .unwrap();
+    let opens = rig.log.opens();
+    assert_native_command(&opens[0].roots[0]);
     let root = rig.kernel.deps.plugins.store().root_path(&source);
     #[cfg(unix)]
     {
@@ -773,6 +775,7 @@ async fn native_agy_selection_is_materialized_only_for_antigravity() {
     );
     assert_eq!(opens[1].roots.len(), 1);
     assert_eq!(names(&opens[1].view), ALL);
+    assert_native_command(&opens[1].roots[0]);
 
     rig.patch(
         session.id,
@@ -2034,6 +2037,11 @@ async fn a_harness_without_plugin_support_keeps_the_selection_and_says_so() {
 
 // ---- projection per harness ---------------------------------------------------
 
+fn assert_native_command(root: &Path) {
+    assert!(root.join("commands/codeword-cmd.md").is_file());
+    assert!(!root.join("skills/codeword-cmd").exists());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_claude_layout_plugin_enabled_on_a_codex_session_is_projected_to_codex_roots() {
     let rig = rig_with(Options {
@@ -2065,6 +2073,10 @@ async fn a_claude_layout_plugin_enabled_on_a_codex_session_is_projected_to_codex
     );
     assert!(root.join(".codex-plugin/plugin.json").is_file());
     assert!(root.join("skills/codeword-alpha/SKILL.md").is_file());
+    assert!(!root.join("commands/codeword-cmd.md").exists());
+    let command = std::fs::read_to_string(root.join("skills/codeword-cmd/SKILL.md")).unwrap();
+    assert!(command.contains("DELTA-5150"));
+    assert!(!command.contains("only through explicit"));
     assert!(!root.join("skills/codeword-beta").exists());
     assert!(!root.join(".mcp.json").exists());
     assert!(open.fingerprint.is_some());

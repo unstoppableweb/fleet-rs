@@ -4,9 +4,9 @@
 //! `templating.ts` and Canopy's `plugin-interop/src/projection.ts`.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
+pub(crate) use fleet_core::plugins::{generated_skill_name, sanitize_kebab};
 use regex::{Captures, Regex};
 
 use crate::path::{relative_between, resolve_within};
@@ -451,64 +451,6 @@ pub(crate) fn rewrite_agent_refs(
 
 // ── naming ──
 
-/// Lowercase, non `[a-z0-9-]` runs to `-`, collapse and trim dashes.
-pub(crate) fn sanitize_kebab(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    let mut pending_dash = false;
-    for c in value.chars().flat_map(char::to_lowercase) {
-        if c.is_ascii_lowercase() || c.is_ascii_digit() {
-            if pending_dash && !out.is_empty() {
-                out.push('-');
-            }
-            pending_dash = false;
-            out.push(c);
-        } else {
-            // `-` and every other character both act as a separator.
-            pending_dash = true;
-        }
-    }
-    out
-}
-
-const MAX_SKILL_NAME: usize = 64;
-
-fn with_counter_suffix(candidate: &str, counter: usize) -> String {
-    let suffix = format!("-{counter}");
-    let max_base = MAX_SKILL_NAME - suffix.len();
-    let truncated: String = candidate.chars().take(max_base).collect();
-    let truncated = truncated.trim_end_matches('-');
-    format!(
-        "{}{suffix}",
-        if truncated.is_empty() {
-            "skill"
-        } else {
-            truncated
-        }
-    )
-}
-
-/// Deterministic, collision-free skill name for a generated command/agent skill.
-pub(crate) fn generated_skill_name(source: &str, used: &mut BTreeSet<String>) -> String {
-    let sanitized = sanitize_kebab(source);
-    let base = if sanitized.is_empty() {
-        "skill".to_owned()
-    } else {
-        sanitized
-    };
-    let truncated: String = base.chars().take(MAX_SKILL_NAME).collect();
-    let mut resolved = truncated.trim_end_matches('-').to_owned();
-    if resolved.is_empty() {
-        "skill".clone_into(&mut resolved);
-    }
-    let mut counter = 2;
-    while used.contains(&resolved) {
-        resolved = with_counter_suffix(&base, counter);
-        counter += 1;
-    }
-    used.insert(resolved.clone());
-    resolved
-}
-
 const KNOWN_ACRONYMS: [&str; 12] = [
     "pr", "cli", "api", "ci", "cd", "ui", "url", "id", "sdk", "mcp", "gcp", "aws",
 ];
@@ -719,6 +661,8 @@ mod tests {
 
     #[test]
     fn naming() {
+        use std::collections::BTreeSet;
+
         assert_eq!(sanitize_kebab("Open PR!! now"), "open-pr-now");
         assert_eq!(sanitize_kebab("--a__b--"), "a-b");
         let mut used = BTreeSet::from(["open-pr".to_owned()]);

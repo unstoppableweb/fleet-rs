@@ -1,10 +1,111 @@
 //! Pieces shared by the projections.
 
-use serde::Serialize;
+use std::collections::BTreeSet;
 
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::error::ProjectionError;
+use crate::filemap::{FileMap, FileMapExt, below};
+use crate::frontmatter::{self, Frontmatter};
+use crate::layout::Layout;
+use crate::markdown::{Dialect, generated_skill_name, rewrite_relative_links, title_case_kebab};
 use crate::path::RelPath;
+use crate::plugin::{Member, SkillIndex, manifest_paths, parse_manifest_layout};
 use crate::source::Author;
 use crate::yaml::{self, EmitStyle, Yaml};
+
+pub(super) fn order_commands(commands: &mut Vec<Member>) {
+    commands.sort_by(|left, right| left.name.cmp(&right.name));
+    commands.dedup_by(|left, right| left.name == right.name);
+}
+
+pub(super) fn occupied_dirs(files: &FileMap, root: &str) -> BTreeSet<String> {
+    below(files, root)
+        .map(|(_, rest, _)| {
+            rest.split_once('/')
+                .map_or(rest, |(dir, _)| dir)
+                .to_ascii_lowercase()
+        })
+        .collect()
+}
+
+pub(super) fn write_command_skill(
+    out: &mut FileMap,
+    dir: &str,
+    generated: &str,
+    command: &Member,
+    meta: &Frontmatter,
+    body: &str,
+) -> Result<(), ProjectionError> {
+    let description = if command.description.is_empty() {
+        format!("Run the {} command.", command.name)
+    } else {
+        command.description.clone()
+    };
+    let skill = frontmatter::render(
+        &[("name", generated), ("description", &description)],
+        body,
+        None,
+    );
+    out.insert_text(&format!("{dir}/SKILL.md"), skill)?;
+    let implicit = meta.bool("disable-model-invocation") != Some(true);
+    let title = title_case_kebab(&command.name, Dialect::AgentPlugins);
+    if let Some(policy) = policy_yaml(
+        implicit,
+        Some(&title),
+        Some(&description),
+        EmitStyle::YamlLib,
+    ) {
+        out.insert_text(&format!("{dir}/agents/openai.yaml"), policy)?;
+    }
+    Ok(())
+}
+
+pub(super) fn native_command_skills(files: &FileMap) -> Result<FileMap, ProjectionError> {
+    let index = SkillIndex::new(files);
+    let mut plugin = parse_manifest_layout(files, Layout::Codex, &index)?;
+    let mut out = files.clone();
+    if plugin.commands.is_empty() {
+        return Ok(out);
+    }
+    let marker = Layout::Codex.marker_path();
+    let mut manifest: Value = serde_json::from_slice(&files[marker])?;
+    let paths = manifest_paths(manifest.get("skills"), None);
+    let container = paths
+        .iter()
+        .find(|path| !path.is_empty() && index.count(path) == 0);
+    let root = container.map_or("skills", String::as_str);
+    let mut used = plugin
+        .skills
+        .iter()
+        .map(|skill| skill.name.clone())
+        .collect();
+    let mut dirs = occupied_dirs(files, root);
+    let mut listed = (container.is_none() && manifest.get("skills").is_some()).then(|| {
+        paths
+            .iter()
+            .map(|path| Value::String(format!("./{path}")))
+            .collect::<Vec<_>>()
+    });
+    order_commands(&mut plugin.commands);
+    for command in &plugin.commands {
+        let generated = generated_skill_name(&command.name, &mut used);
+        let dir = format!("{root}/{}", generated_skill_name(&generated, &mut dirs));
+        let (meta, raw) = frontmatter::parse(files.text(&command.path).unwrap_or_default());
+        let body = rewrite_relative_links(raw, &command.path, &format!("{dir}/SKILL.md"));
+        write_command_skill(&mut out, &dir, &generated, command, &meta, &body)?;
+        if let Some(listed) = &mut listed {
+            listed.push(Value::String(format!("./{dir}")));
+        }
+    }
+    if container.is_some() {
+        return Ok(out);
+    }
+    manifest["skills"] = listed.map_or_else(|| Value::String("./skills/".into()), Value::Array);
+    out.insert_text(marker, json_pretty(&manifest)?)?;
+    Ok(out)
+}
 
 /// Build artifacts that never reach a generated tree (agent-plugins'
 /// `ALWAYS_EXCLUDED_NAMES`, matched on any path component).

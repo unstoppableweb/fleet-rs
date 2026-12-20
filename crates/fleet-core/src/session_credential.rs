@@ -307,7 +307,7 @@ impl fmt::Debug for SessionCredential {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::SessionId;
 
@@ -352,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn same_dir_matches_identical_and_missing_paths_and_rejects_distinct() {
+    pub(crate) fn same_dir_matches_identical_and_missing_paths_and_rejects_distinct() {
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
         assert!(same_dir(dir_a.path(), dir_a.path()));
@@ -372,7 +372,11 @@ mod tests {
 
             let junc = dir_b.path().join("redirect");
             crate::win_fs::tests::create_ntfs_junction(&junc, dir_a.path()).unwrap();
-            assert!(same_dir(dir_a.path(), &junc));
+            if crate::win_fs::tests::junction_follow_blocked_by_redirection_trust(&junc) {
+                assert!(!same_dir(dir_a.path(), &junc));
+            } else {
+                assert!(same_dir(dir_a.path(), &junc));
+            }
             std::fs::remove_dir(&junc).unwrap();
 
             let miss_alt = crate::file_uri::strip_verbatim(&missing_a.to_string_lossy())
@@ -394,7 +398,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn same_dir_windows_falls_back_on_identity_errors() {
+    pub(crate) fn same_dir_windows_falls_back_on_identity_errors() {
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
         let raw = crate::file_uri::strip_verbatim(&dir_a.path().to_string_lossy());
@@ -412,7 +416,11 @@ mod tests {
                 std::path::Path::new(&alt),
                 fail
             ));
-            assert!(same_windows_existing_with(dir_a.path(), &junc, fail));
+            if crate::win_fs::tests::junction_follow_blocked_by_redirection_trust(&junc) {
+                assert!(!same_windows_existing_with(dir_a.path(), &junc, fail));
+            } else {
+                assert!(same_windows_existing_with(dir_a.path(), &junc, fail));
+            }
             assert!(!same_windows_existing_with(
                 dir_a.path(),
                 dir_b.path(),

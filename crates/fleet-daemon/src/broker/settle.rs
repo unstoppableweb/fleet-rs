@@ -354,6 +354,18 @@ impl Inner {
         let State { runs, away, .. } = &mut *st;
         let run = runs.get_mut(&ev.session)?;
         let stamp = run.observed_turn().filter(|stamp| stamp.turn == ev.turn)?;
+        if ev.background
+            && !ev.closing
+            && !ev.report_wait_close
+            && !run.settling
+            && ev.source == TurnEndSource::Provider
+            && matches!(ev.outcome, TurnOutcome::Completed)
+            && let Some(end) = ev.owned
+            && matches!(end.evidence, EndEvidence::Confirmed(_))
+            && run.matches_install(end)
+        {
+            run.installing = Some(end);
+        }
         if ev.retry && !matches!(away.get(&run.rec.parent), Some(Away::Stopped)) {
             let sender = capacity.as_ref().and_then(|_| run.retry_sender.take());
             run.pending_retry = Some((stamp, capacity, sender));
@@ -470,6 +482,32 @@ impl Inner {
         }
     }
 
+    fn release_install(self: &Arc<Self>, run: &mut super::state::Run, proof: OwnedEnd) {
+        if run.installing != Some(proof) || !run.matches_install(proof) {
+            return;
+        }
+        run.installing = None;
+        let inner = Arc::clone(self);
+        let child = run.rec.child;
+        tokio::spawn(async move {
+            let sessions = &inner.sessions;
+            if sessions.writer_life(child) == Some((proof.key.incarnation, proof.turn.life)) {
+                let skip = |run: &super::state::Run| run.another_turn_waits(proof.turn);
+                if inner.state.lock().runs.get(&child).is_some_and(skip) {
+                    return;
+                }
+                let release = sessions.release_wait_install(child).await;
+                #[cfg(test)]
+                if release.is_ok() {
+                    inner.gates.install_released.signal(child);
+                }
+                if let Err(error) = release {
+                    tracing::warn!(%child, %error, "could not release the background wait");
+                }
+            }
+        });
+    }
+
     fn on_owned_turn_end(
         self: &Arc<Self>,
         ev: &TurnEnd,
@@ -537,6 +575,9 @@ impl Inner {
             return;
         }
         let Some(revision) = proof.key.revision.checked_add(1) else {
+            if let Some(run) = st.runs.get_mut(&child) {
+                self.release_install(run, proof);
+            }
             tracing::error!(session = %child, "owner_epoch_exhausted");
             return;
         };
@@ -592,6 +633,7 @@ impl Inner {
                         && run.observed_turn() == Some(stamp)
                     {
                         run.settling = false;
+                        inner.release_install(run, proof);
                         if run
                             .retry_wait
                             .as_ref()
@@ -628,6 +670,7 @@ impl Inner {
                 run.turn = Some(stamp);
                 run.submitting = None;
                 run.wait_completion = Some((stamp, outcome));
+                run.installing.take_if(|end| *end == proof);
                 run.owned_wait = Some(OwnedEnd {
                     key: fleet_store::broker_delivery::InputOwner {
                         revision,
@@ -930,8 +973,6 @@ impl Inner {
                     waiting.phase = ExpiryPhase::Checking;
                 }
             } else {
-                // Reserve settlement before stopping: its session-end hook must
-                // not replace the timeout reason or start a later generation.
                 run.settling = true;
                 run.background_wait = None;
             }
@@ -954,8 +995,11 @@ impl Inner {
                 inner.gates.background_checked.signal(child);
                 return;
             }
-            if let Err(error) = inner.sessions.stop(child).await {
-                tracing::warn!(%child, %error, "stopping a delegate after its background wait expired failed");
+            let release = inner
+                .sessions
+                .expire_wait(child, None, Uuid::now_v7(), false, || {});
+            if let Err(error) = release.await {
+                tracing::warn!(%child, %error, "could not release the background wait");
             }
             inner.settle_and_follow(
                 child,
@@ -983,12 +1027,20 @@ impl Inner {
             let EndEvidence::Waiting(wait) = proof.evidence else {
                 return;
             };
-            let observation = store.read(move |conn| owner_snapshot(conn, child)).await;
+            let cold = !self.sessions.has_slot(child);
+            let observation = store
+                .read(move |conn| {
+                    let parked = cold
+                        && fleet_store::sessions::get(conn, child)?
+                            .is_some_and(|row| row.state == SessionState::Parked);
+                    Ok((owner_snapshot(conn, child)?, parked))
+                })
+                .await;
             #[cfg(all(test, feature = "test-support"))]
             self.gates.background_observed.pause_bounded(child).await;
             let (current, native) = 'observe: {
                 match observation {
-                    Ok(Some(current))
+                    Ok((Some(current), parked))
                         if current.turn == Some(proof.turn) && current.wait == Some(wait) =>
                     {
                         if current.key == expired.key && current.phase == OwnerPhase::WaitClosed {
@@ -997,9 +1049,8 @@ impl Inner {
                         let key = proof.key;
                         let life = key.life.map(|life| (key.incarnation, life));
                         let live = life.is_some() && self.sessions.writer_life(child) == life;
-                        let eligible =
-                            live && !current.reopening && current.dispatch_attempt.is_none();
-                        let waiting = eligible
+                        let available = !current.reopening && current.dispatch_attempt.is_none();
+                        let waiting = available
                             && current.key == proof.key
                             && current.phase == OwnerPhase::Waiting
                             && !current.slot_held;
@@ -1010,9 +1061,10 @@ impl Inner {
                         }
                         let fenced = current.provider_fence.is_some();
                         let ready = waiting && !fenced && refusal.is_none();
-                        if !(expiring && live || ready) {
-                            let native = waiting && (fenced || refusal == Some(true));
-                            break 'observe (eligible.then_some(current), native);
+                        let parked = ready && parked && !self.sessions.has_slot(child);
+                        if !(live && (expiring || ready) || parked) {
+                            let native = live && waiting && (fenced || refusal == Some(true));
+                            break 'observe ((live && available).then_some(current), native);
                         }
                         #[cfg(test)]
                         self.gates.background_expiring.pause(child).await;
@@ -1022,15 +1074,46 @@ impl Inner {
                                 let mut state = inner.state.lock();
                                 if let Some(run) = state.runs.get_mut(&child)
                                     && run.owned_wait == Some(proof)
+                                    && run.background_epoch == epoch
                                 {
                                     run.settling = true;
-                                    run.background_wait = None;
+                                    run.pending_expiry = Some(expired);
+                                    if let Some(wait) = &mut run.background_wait
+                                        && wait.epoch == epoch
+                                        && wait.proof == Some(proof)
+                                    {
+                                        wait.phase = ExpiryPhase::Applying;
+                                    }
                                 }
                             }
                         };
-                        if let Err(error) = self
+                        if parked {
+                            let end = Write::EndOwner(Box::new(EndOwner {
+                                operation,
+                                session: child,
+                                owner: proof.key,
+                                turn: proof.turn,
+                                evidence: proof.evidence,
+                                disposition: EndDisposition::FailParkedWait,
+                            }));
+                            match store.write(WriteCmd::BrokerDelivery(Box::new(end))).await {
+                                Ok(_) => {
+                                    #[cfg(test)]
+                                    self.gates.background_expiring.pause(child).await;
+                                    projection();
+                                    break 'check expired;
+                                }
+                                Err(fleet_store::StoreError::Refused(_)) => {
+                                    refusal = Some(false);
+                                    continue 'check;
+                                }
+                                Err(error) => {
+                                    tracing::debug!(%child, %error, "wait_expiry_unknown");
+                                }
+                            }
+                        } else if let Err(error) = self
                             .sessions
-                            .close_expired_wait(child, proof, operation, expiring, projection)
+                            .expire_wait(child, Some(proof), operation, expiring, projection)
                             .await
                         {
                             let active = error.message == "background_wait_blocked";
@@ -1040,7 +1123,9 @@ impl Inner {
                                 refusal = Some(active);
                                 continue 'check;
                             }
-                            tracing::debug!(session = %child, %error, "background_wait_close_unconfirmed");
+                            tracing::debug!(session = %child, %error, "wait_expiry_unknown");
+                        } else {
+                            break 'check expired;
                         }
                     }
                     Ok(_) => break 'observe (None, false),
@@ -1065,11 +1150,13 @@ impl Inner {
             refusal = None;
         };
         let mut state = self.state.lock();
-        if state.runs.get(&child).is_some_and(|run| {
-            Some(run.rec.generation) == proof.key.generation
-                && run.background_epoch == epoch
-                && !run.settlement_pending
+        if let Some(run) = state.runs.get_mut(&child).filter(|run| {
+            Some(run.rec.generation) == expired.key.generation && run.background_epoch == epoch
         }) {
+            if run.settlement_pending {
+                run.pending_expiry = Some(expired);
+                return;
+            }
             self.begin_durable_settlement_with(
                 &mut state,
                 child,
@@ -1158,7 +1245,7 @@ impl Inner {
             && (proof.key.incarnation, proof.key.life) == (life.0, Some(life.1))
         {
             wait.wake_undo = None;
-            if wait.phase != ExpiryPhase::Armed {
+            if !matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Applying) {
                 run.background_wait = None;
             }
         }
@@ -1472,7 +1559,11 @@ impl Inner {
         });
         run.settling = true;
         run.settlement_pending = true;
-        run.background_wait = None;
+        if let Some(end) = run.installing {
+            self.release_install(run, end);
+        }
+        run.background_wait
+            .take_if(|wait| matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Deferred));
         run.wait_completion = None;
         let (operation, mut ack, activation_checked) =
             self.persist.settle_tracked(record.clone(), proof);
@@ -1499,6 +1590,48 @@ impl Inner {
                 verdict,
                 SettlementCommit::Unresolved | SettlementCommit::Refused
             ) {
+                use fleet_store::broker_delivery::{GenerationState, generation as lookup};
+                let store = &inner.deps.store;
+                let stopped = record.status == DelegationStatus::Stopped;
+                let retry_expiry = async || {
+                    let waiting = inner.state.lock().runs.get(&child).and_then(|run| {
+                        (same_run(run) && run.pending_expiry.is_none()).then_some(run.owned_wait?)
+                    });
+                    let mut observed = None;
+                    if let Some(mut end) = waiting
+                        && let Ok(Some(owner)) =
+                            store.read(move |db| owner_snapshot(db, child)).await
+                        && owner.phase == OwnerPhase::WaitExpiring
+                        && owner.turn == Some(end.turn)
+                        && owner.wait.map(EndEvidence::Waiting) == Some(end.evidence)
+                    {
+                        end.key.revision = owner.key.revision;
+                        observed = (end.key == owner.key).then_some(end);
+                    }
+                    let mut st = inner.state.lock();
+                    if let Some(run) = st.runs.get_mut(&child).filter(|run| same_run(run))
+                        && let Some(end) = run.pending_expiry.or(observed)
+                    {
+                        run.pending_expiry = Some(end);
+                        run.settlement_pending = false;
+                        let reason = Some("background_wait_timeout".into());
+                        let outcome = Outcome::new(DelegationStatus::Failed, reason);
+                        inner.begin_durable_settlement_with(&mut st, child, outcome, Some(end));
+                        return true;
+                    }
+                    false
+                };
+                if stopped && verdict == SettlementCommit::Refused && retry_expiry().await {
+                    return;
+                }
+                if record.reason.as_deref() == Some("background_wait_timeout")
+                    && let Ok(Some(row)) = store.read(move |db| lookup(db, generation)).await
+                    && row.state == GenerationState::Settled
+                    && row.record.status == DelegationStatus::Stopped
+                    && row.record.reason.as_deref() == Some("stale_owner_released")
+                {
+                    return;
+                }
                 tracing::error!(
                     ?generation,
                     ?operation,
@@ -1537,6 +1670,9 @@ impl Inner {
                             }
                         }
                     };
+                }
+                if stopped && verdict == SettlementCommit::Refused && retry_expiry().await {
+                    return;
                 }
             }
             let confirmed = matches!(
@@ -1619,6 +1755,36 @@ impl Inner {
                 SettlementCommit::Unresolved
             }
             Err(_) => SettlementCommit::Unresolved,
+        }
+    }
+
+    pub(super) async fn finish_wait_stop(self: Arc<Self>, owner: OwnerSnapshot, row: Generation) {
+        let id = GenerationId::from(&row.record);
+        let finish = |st: &mut State| {
+            let run = st.runs.get_mut(&id.child)?;
+            let mut proof = run.owned_wait?;
+            proof.key.revision = proof.key.revision.checked_add(1)?;
+            if GenerationId::from(&run.rec) != id
+                || run.background_wait.as_ref().is_some_and(|wait| {
+                    matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Deferred)
+                        || wait.epoch != run.background_epoch
+                        || wait.proof != run.owned_wait
+                })
+                || (proof.key, Some(proof.turn)) != (owner.key, owner.turn)
+                || proof.evidence != EndEvidence::Waiting(owner.wait?)
+            {
+                return None;
+            }
+            let waiters = std::mem::take(&mut run.settlement_waiters);
+            let settled = self.finish_settlement(st, row.record, SettlementState::Committed);
+            Some((settled, waiters))
+        };
+        let apply = self.reconcile_settlement_report_with(id, row.report, finish);
+        if let Some((settled, waiters)) = apply.await {
+            self.follow(settled);
+            for waiter in waiters {
+                let _ = waiter.send(true);
+            }
         }
     }
 
@@ -1769,6 +1935,7 @@ impl Inner {
                 .remove(&(generation.child, generation.generation));
         }
         if let Some(mut entry) = entry {
+            Self::mark_released(st, parent, &mut entry);
             let now = tokio::time::Instant::now().into_std();
             if entry.hold == Hold::No {
                 let limits = self.limits();
@@ -1979,7 +2146,7 @@ impl Inner {
                     generation,
                     status,
                     title: record.description.clone(),
-                    reason: record.reason.clone(),
+                    reason: record.reason.clone().map(|reason| (reason, false)),
                     timing: ReportTiming::Queued(self.deps.clock.now()),
                     busy_steer_at,
                     hold,
@@ -2019,7 +2186,14 @@ impl Inner {
                 st.enqueue_resume(root, child, from, text, true, authority);
             }
         } else {
-            st.runs.remove(&child);
+            if let Some(run) = st.runs.remove(&child)
+                && away == Some(Away::Stopped)
+                && record.reason.as_deref() == Some("background_wait_timeout")
+                && run.expiry_active()
+            {
+                st.released_waits.truncate(255);
+                st.released_waits.push_front((parent, child, generation));
+            }
             st.settlement_epoch += 1;
             if st.remove_kid(parent) == 0 && away == Some(Away::Stopped) {
                 st.away.remove(&parent);
@@ -2588,6 +2762,23 @@ impl Inner {
         let _ = tokio::time::timeout(REPORT_REOPEN_READ_BUDGET, scan).await;
     }
 
+    fn mark_released(st: &mut State, parent: SessionId, entry: &mut NoticeEntry) {
+        if entry.status == DelegationStatus::Failed
+            && let Some((reason, released)) = &mut entry.reason
+            && reason.as_str() == "background_wait_timeout"
+        {
+            let key = (parent, entry.child, entry.generation);
+            if let Some(index) = st.released_waits.iter().position(|id| *id == key) {
+                st.released_waits.remove(index);
+                *released = true;
+            } else if let Some(run) = st.runs.get(&entry.child)
+                && (run.rec.parent, run.rec.generation) == (parent, entry.generation)
+            {
+                *released = run.expiry_active();
+            }
+        }
+    }
+
     async fn load_cutover_unread(self: &Arc<Self>, parent: SessionId, life: Life) {
         let _loading = Loading {
             inner: self,
@@ -2620,13 +2811,14 @@ impl Inner {
             #[cfg(test)]
             self.gates.load_read.pause(parent).await;
             let mut st = self.state.lock();
-            let Some(batch) = st.notices_in(parent, life) else {
+            if st.notices.get(&parent).map(|batch| batch.life) != Some(life) {
                 return;
-            };
+            }
             let now = tokio::time::Instant::now().into_std();
             for mut entry in page.iter().filter_map(durable_entry) {
+                Self::mark_released(&mut st, parent, &mut entry);
                 entry.hold = Hold::ForPerson;
-                batch.add_late(entry, now);
+                st.notices_of(parent, now).add_late(entry, now);
             }
             self.interest_changed(&st, parent);
             if st.runs.contains_key(&parent) {
@@ -2744,7 +2936,7 @@ fn recovered_entry(rec: &Delegation, result: &DelegationResult) -> NoticeEntry {
         generation: result.generation,
         status: result.status,
         title: rec.description.clone(),
-        reason: result.reason.clone(),
+        reason: result.reason.clone().map(|reason| (reason, false)),
         timing: ReportTiming::Recovered(result.finished_at),
         busy_steer_at: None,
         hold: Hold::ForPerson,

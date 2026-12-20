@@ -826,8 +826,9 @@ To retry debris from an older failed add, run `fleet wt new <project> --slug <sl
 --branch <same-branch>` **without `--base`**: the retained branch is reattached,
 and a missing checkout's stale initialization registration is recovered, even if
 its old path differs. Existing directories and deliberate worktree locks are
-preserved and explained. If a `Failed` fleet row still reserves the slug, remove
-that row with `fleet wt rm <project>/<slug>` first. No manual edits under
+preserved and explained. If a `Failed` worktree still reserves the slug, retry
+with another `--slug` or use `fleet wt rm <id>` with the ID from the conflict
+to remove the failed worktree before reusing its slug. No manual edits under
 `$FLEET_HOME` are needed. Use one worktree per agent that edits files.
 
 To use checkouts you already have:
@@ -1283,10 +1284,11 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   session that cannot be resumed (or that fleet failed), or whose tab is closed, withdraws
   the plan with a notice; it stays in the transcript (`proposed plan:`).
 - A delegate in plan mode is not asked: its plan is its report to the delegating session.
-- Claude's plan mode is Claude's own: its `ExitPlanMode` is an ordinary tool approval
-  (`approve` lets it leave plan mode and implement, `deny -m` keeps it planning). In a
-  delegate fleet denies it itself (notice `plan_exit_denied`) and tells the agent to end its
-  turn with its answer, so there is nothing to `approve` or `deny`.
+- In a top-level Claude session, `ExitPlanMode` is an ordinary tool approval
+  (`approve` lets it leave plan mode and implement, `deny -m` keeps it planning).
+  A Claude delegate in plan mode returns `input.plan` as its report (`plan_reported`)
+  without leaving plan mode or waiting for approval. If the plan is missing or blank,
+  fleet denies the exit and asks for a final answer instead (`plan_exit_denied`).
 
 ### Lifecycle
 
@@ -1603,7 +1605,10 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   fleetd after upgrading"), since an older daemon could stop work nobody was shown.
 - `fleet session commands <ses>` lists the skills and slash commands the session offers
   (`$name` on Codex). Right after creation it may say "(still discovering)": the agent
-  reports them once it has started.
+  reports them once it has started. Codex lists enabled plugin commands as
+  skills: invoke `$plugin:command` directly. An existing skill keeps its name;
+  use the listed suffix (such as `-2`) for a colliding command. For
+  `--disable-skill`, use the original catalog name, which disables both if shared.
 - `fleet session plugins <ses> [--enable P] [--disable P] [--enable-skill P:S]
   [--disable-skill P:S] [--enable-mcp NAME] [--disable-mcp NAME]
   [--none | --only P1,P2]` shows (no flags) or changes the selection. A change
@@ -1723,11 +1728,15 @@ follow-up turn ends without background work (or other delegates) left. The deadl
 for a background wait is one hour. A native turn can delay expiry. Stop can end the
 wait sooner. The periodic idle scan protects up to eight timed waits across the
 daemon. Capacity eviction and explicit Park can still close the session. A person send without steering
-returns `Conflict` while a protected delegate runs a native turn. A confirmed timeout
-fails the run with `background_wait_timeout`. After the one-hour deadline, a confirmed
+returns `Conflict` while a protected delegate runs a native turn. Only the wait fails with `background_wait_timeout`.
+Only a verified wait release adds “the session continues” to the notice.
+After settlement the live session accepts input and follow-ups. After the one-hour deadline, a confirmed
 timeout replaces an uncommitted saved success. It does not replace a committed result,
 an owned follow-up that won, or a Stop that won. Only Claude reports background work.
 Codex and ACP keep settling at turn end. If a request says
+`Retry this delegate after settlement.` or `Retry this delegate later.`, retry
+the same delegate when the wait settles.
+If a legacy close returns
 `the wait expired; start a new delegate`, do not resume or send to that delegate.
 If the expiry check is unavailable, retry the request.
 PHASE `queued on max_tree_concurrency` or `queued on max_live_sessions` says which
