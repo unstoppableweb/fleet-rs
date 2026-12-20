@@ -998,6 +998,21 @@ fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<
             expected.map(|value| ("review".to_owned(), value.to_owned()))
         );
     }
+    let stale = catalog(endpoint, [&alternate, &quick], &daemon)?;
+    let revision = app.with_state(|state, _| state.harnesses_rev);
+    app.push(&mut vec![
+        Update::Model(Box::default()),
+        Update::Event(EventBody::CatalogChanged(
+            fleet_protocol::Catalog::Harnesses,
+        )),
+        stale,
+    ]);
+    app.settle();
+    assert_eq!(
+        app.with_state(|state, _| state.harnesses_rev),
+        revision,
+        "model refresh masked harness invalidation"
+    );
     Ok(())
 }
 

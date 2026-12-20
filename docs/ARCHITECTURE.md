@@ -8047,7 +8047,9 @@ A process-free daemon config test checks that omitting `telemetry` adds
   from the cached check for that profile's proxy, never another route's
   list. A required proxy must match the endpoint and API. The daemon includes
   the create default in `routed_catalogs.routes` if it has cold choices,
-  even before the driver has observed that route. Template changes emit
+  even before the driver has observed that route. For agents requiring an
+  explicit proxy with no default, it includes compatible proxy profiles with
+  cold choices so callers can select before opening a session. Template changes emit
   `catalog_changed` for `harnesses`. The GUI discards outstanding pre-change
   replies and refreshes the open picker through the normal sequenced read,
   without polling or changing the connection that owns a selection.
@@ -8552,7 +8554,8 @@ one connection. It comes from one of two places:
   `probe_get`): not through a route; `Authorization: Bearer` only when there is a
   key; 15 s timeout; body capped at 256 KiB; redirects not followed. No error
   quotes the body or the key. A manual check of config connections checks the
-  displayed connection and any other connection used by a harness default.
+  displayed connection and any other connection used by a harness default,
+  including a custom ACP agent's proxy default.
   It returns the result for the displayed connection.
 - *Ok* is a 2xx with an OpenAI-style list (`{"data":[{"id","owned_by"}]}`).
   `X-CPA-VERSION` is recorded when sent but never required (it is unproven on

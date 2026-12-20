@@ -787,6 +787,7 @@ pub struct EndpointService {
     gateway_env_names: GatewayEnvNames,
     defaults: EndpointDefaults,
     antigravity_default: Option<EndpointId>,
+    acp_proxy_defaults: BTreeSet<EndpointId>,
     gateway: OnceCell<Arc<Gateway>>,
     /// Settings the gateway is bound with (first routed session).
     gateway_config: GatewayConfig,
@@ -1109,6 +1110,7 @@ impl EndpointService {
             gateway_env_names: Arc::new(RwLock::new(startup_env_names)),
             defaults,
             antigravity_default,
+            acp_proxy_defaults: BTreeSet::new(),
             gateway: OnceCell::new(),
             gateway_config,
             table: Arc::new(RouteTable::new(
@@ -1130,6 +1132,17 @@ impl EndpointService {
         if let Some(name) = name {
             self.gateway_env_names.write().insert(name.to_owned());
         }
+    }
+
+    pub(crate) fn with_acp_defaults(mut self, driver: Option<&dyn HarnessDriver>) -> Self {
+        if let Some(driver) = driver {
+            for agent in driver.agents() {
+                if let Some((_, Some(name))) = driver.required_account_proxy(Some(&agent.id)) {
+                    self.acp_proxy_defaults.insert(config_profile_id(name));
+                }
+            }
+        }
+        self
     }
 
     /// Uses the daemon's clock for gateway rate-limit reset parsing.

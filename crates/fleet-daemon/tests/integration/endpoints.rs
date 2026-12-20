@@ -1927,6 +1927,17 @@ fn profile(name: &str, base_url: &str, via: EndpointVia) -> EndpointProfile {
 #[cfg(unix)]
 #[tokio::test]
 async fn cold_catalog_before_first_acp_session() {
+    check_cold_catalog(Some("cpa-claude")).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cold_catalog_for_explicit_proxy_without_default() {
+    check_cold_catalog(None).await;
+}
+
+#[cfg(unix)]
+async fn check_cold_catalog(default: Option<&str>) {
     use fleet_core::capabilities::SelectChoice;
     use fleet_harness_acp::{AcpDriver, AcpDriverConfig, EndpointEnvMapping};
 
@@ -1963,11 +1974,18 @@ async fn cold_catalog_before_first_acp_session() {
     let mut agent = AcpAgentConfig::new("custom", "/bin/sh")
         .args(["-c", script, "fixture", directory])
         .endpoint_mapping(EndpointEnvMapping::Claude);
-    agent.required_account_proxy = Some((EndpointApi::Anthropic, Some("cpa-claude".into())));
+    agent.required_account_proxy = Some((EndpointApi::Anthropic, default.map(Into::into)));
     agent.catalog_command = Some("/bin/sh".into());
     agent.catalog_args = ["-c", probe, "fixture", directory].map(String::from).into();
     agent.catalog_home = Some(home.path().into());
     let stub = Stub::start().await;
+    let other = Stub::start().await;
+    let mut proxies = vec![proxy(&stub, false)];
+    if default.is_some() {
+        let mut summary = proxy(&other, false);
+        summary.name = "summary".into();
+        proxies.insert(0, summary);
+    }
     let supervisor = Supervisor::new();
     let config = AcpDriverConfig::new()
         .agent(agent)
@@ -1978,7 +1996,7 @@ async fn cold_catalog_before_first_acp_session() {
         DriverRegistry::new().with(Arc::new(AcpDriver::new(config))),
         supervisor,
         RoutingConfig {
-            account_proxies: vec![proxy(&stub, false)],
+            account_proxies: proxies,
             ..RoutingConfig::default()
         },
     ))
@@ -2010,13 +2028,18 @@ async fn cold_catalog_before_first_acp_session() {
             [],
             "proxy-only agent offered native choices"
         );
-        let catalog = agent.routed_catalogs.unwrap();
-        assert_eq!(catalog.default_endpoint, Some(endpoint));
-        catalog
-            .routes
-            .into_iter()
-            .find(|route| route.endpoint == endpoint)
-            .map_or_else(Vec::new, |route| route.select_options)
+        let Some(catalog) = agent.routed_catalogs else {
+            assert!(default.is_none());
+            return Vec::new();
+        };
+        assert_eq!(catalog.default_endpoint, default.map(profile_id));
+        let mut routes = catalog.routes.into_iter();
+        let Some(route) = routes.next() else {
+            return Vec::new();
+        };
+        assert_eq!(route.endpoint, endpoint);
+        assert!(routes.next().is_none(), "unexpected or duplicate route");
+        route.select_options
     };
     for _ in 0..2 {
         assert_eq!(
@@ -2041,6 +2064,7 @@ async fn cold_catalog_before_first_acp_session() {
     assert_eq!(options.len(), 1, "missing cold static offer");
     assert_eq!(options[0].values[0].id, "safe");
     assert_eq!(stub.seen().len(), 0, "discovery contacted the proxy");
+    other.reply_body(200, r#"{"data":[{"id":"unrelated"}]}"#, false);
     stub.reply_body(200, r#"{"data":[{"id":"quick"},{"id":"deep"}]}"#, false);
     assert!(
         kernel
@@ -2053,6 +2077,7 @@ async fn cold_catalog_before_first_acp_session() {
             .ok
     );
     let options = list().await;
+    assert_eq!(other.seen().len(), usize::from(default.is_some()));
     assert_eq!(options.len(), 2, "missing cold route models");
     assert_eq!(options[0].default_value.as_deref(), Some("quick"));
     assert_eq!(options[0].values[1].id, "deep");
@@ -2061,6 +2086,10 @@ async fn cold_catalog_before_first_acp_session() {
         "probe\n"
     );
     assert!(!cwd.path().join("opened").exists());
+    if default.is_none() {
+        kernel.shutdown().await;
+        return;
+    }
     let create = async |value: &str| {
         let mut request = create_req(cwd.path());
         request.harness = proxy_test_agent("custom");

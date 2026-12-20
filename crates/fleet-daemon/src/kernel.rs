@@ -1070,6 +1070,7 @@ impl Kernel {
                 catalogs.clone(),
             )
             .await?
+            .with_acp_defaults(drivers.get(HarnessKind::Acp).map(Arc::as_ref))
             .with_clock(Arc::clone(&clock)),
         );
         let vault_dir = paths.secrets.clone();
@@ -1427,13 +1428,25 @@ impl Kernel {
                             )
                         };
                         let ids = driver.catalog_routes(&agent.id);
-                        let routed_catalogs = if ids.is_some() || default_endpoint.is_some() {
+                        let explicit = match required {
+                            Some((api, None)) if !driver.select_templates(&agent.id).is_empty() => {
+                                self.deps.endpoints.proxy_routes_for_api(api)
+                            }
+                            _ => Vec::new(),
+                        };
+                        let routed_catalogs = if ids.is_some()
+                            || default_endpoint.is_some()
+                            || !explicit.is_empty()
+                        {
                             let ids = ids.unwrap_or_default();
-                            let cold = default_endpoint.filter(|id| !ids.contains(id));
+                            let cold = default_endpoint
+                                .into_iter()
+                                .chain(explicit)
+                                .filter(|id| !ids.contains(id));
                             let mut routes = Vec::with_capacity(ids.len());
-                            for endpoint in ids.into_iter().chain(cold) {
+                            for (index, endpoint) in ids.iter().copied().chain(cold).enumerate() {
                                 let select_options = selects(Some(endpoint));
-                                if cold == Some(endpoint) && select_options.is_empty() {
+                                if index >= ids.len() && select_options.is_empty() {
                                     continue;
                                 }
                                 routes.push(RoutedCatalog {

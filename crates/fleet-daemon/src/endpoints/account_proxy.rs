@@ -603,6 +603,18 @@ impl EndpointService {
             .collect()
     }
 
+    pub(crate) fn proxy_routes_for_api(&self, api: EndpointApi) -> Vec<EndpointId> {
+        let state = self.proxy.lock();
+        state
+            .config
+            .iter()
+            .chain(&state.stored)
+            .flat_map(|conn| &conn.profiles)
+            .filter(|(profile, _)| profile.api == api)
+            .map(|(profile, _)| profile.id)
+            .collect()
+    }
+
     pub(super) fn proxy_select_values(
         &self,
         endpoint: EndpointId,
@@ -759,7 +771,14 @@ impl EndpointService {
                 .config
                 .iter()
                 .enumerate()
-                .filter(|(index, conn)| *index == 0 || !self.proxy_routes(conn).is_empty())
+                .filter(|(index, conn)| {
+                    *index == 0
+                        || !self.proxy_routes(conn).is_empty()
+                        || conn
+                            .profiles
+                            .iter()
+                            .any(|(profile, _)| self.acp_proxy_defaults.contains(&profile.id))
+                })
                 .map(|(_, conn)| conn.clone())
                 .collect::<Vec<_>>()
         };

@@ -1040,7 +1040,7 @@ impl AppState {
                 Update::Event(EventBody::CatalogChanged(catalog)) => {
                     // Nothing shown changes until the re-read answers (and a
                     // closed page reads nothing).
-                    if catalog == fleet_protocol::Catalog::Harnesses && !refetch.harnesses {
+                    if catalog == fleet_protocol::Catalog::Harnesses {
                         self.harnesses_seen = crate::bridge::next_harness_read();
                     }
                     refetch.note(catalog, &showing);
