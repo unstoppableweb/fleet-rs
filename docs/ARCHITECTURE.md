@@ -3476,7 +3476,8 @@ that harness is gone or at its usage limit and costs no model call.
   (`set_claude_setting_sources`, when the stored choice changed), `harnesses`
   (what `list_harnesses` answers changed: Claude's model list learned from a
   live session, announced as `model_catalog.rs` saves it; an ACP agent's
-  capabilities or offers learned at open; Codex's model list refreshed in the
+  capabilities or offers learned at open or its cold select templates changing;
+  Codex's model list refreshed in the
   background. Drivers report the last two through the harness SPI,
   `HarnessDriver::on_list_changed`, only when the answer really differs; the
   harness crates know nothing of the daemon. Endpoint profile changes also
@@ -8032,8 +8033,26 @@ A process-free daemon config test checks that omitting `telemetry` adds
   `list_harnesses` only if the daemon advertises both `session.select` and
   `session.routed_select`. The latter means the catalog uses the create
   route and omits choices that the model guard rejects.
-  Default sends no choice. A route with no learned choices
-  has no extra dropdown. The picker does not start a catalog read for it.
+  Default sends no choice. A route with no choices has no extra dropdown.
+  On Unix a custom ACP agent may configure an absolute `catalog_command`
+  and optional `catalog_args`. `list_harnesses` requests a background warm
+  for unguarded agents and reads memory only for discovery. The ACP driver
+  owns single-flight, retry and expiry. It appends `--fleet-catalog-v1`
+  and the agent ID, runs in a private scratch home without session credentials,
+  and accepts a version 1 `configOptions` document (3 seconds, 256 KiB).
+  Discovery never opens a session or initiates a proxy check.
+  Listing and create use the same resolver. An exact-route observation,
+  even an empty list, replaces all templates. Until then, `options` supplies
+  static values; `optionsSource: "route_models"` uses up to 32 model IDs
+  from the cached check for that profile's proxy, never another route's
+  list. A required proxy must match the endpoint and API. The daemon includes
+  the create default in `routed_catalogs.routes` if it has cold choices,
+  even before the driver has observed that route. For agents requiring an
+  explicit proxy with no default, it includes compatible proxy profiles with
+  cold choices so callers can select before opening a session. Template changes emit
+  `catalog_changed` for `harnesses`. The GUI discards outstanding pre-change
+  replies and refreshes the open picker through the normal sequenced read,
+  without polling or changing the connection that owns a selection.
   Fleet stores the request in the session row. A fork does not copy the extra
   select choice. A handoff clears it.
   A select open admits peer work before Fleet sets the permission mode.
@@ -8535,7 +8554,8 @@ one connection. It comes from one of two places:
   `probe_get`): not through a route; `Authorization: Bearer` only when there is a
   key; 15 s timeout; body capped at 256 KiB; redirects not followed. No error
   quotes the body or the key. A manual check of config connections checks the
-  displayed connection and any other connection used by a harness default.
+  displayed connection and any other connection used by a harness default,
+  including a custom ACP agent's proxy default.
   It returns the result for the displayed connection.
 - *Ok* is a 2xx with an OpenAI-style list (`{"data":[{"id","owned_by"}]}`).
   `X-CPA-VERSION` is recorded when sent but never required (it is unproven on

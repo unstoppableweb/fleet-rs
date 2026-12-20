@@ -175,7 +175,9 @@ project   a repository fleet knows (it keeps its own bare mirror)
   Fleet can omit learned route rows or select options near the wire frame limit.
   Use `fleet session new --select ID=VALUE` for one extra ACP option.
   Use the exact option ID and value ID from the selected route, not the names.
-  If the list is empty, open a session on that route without `--select` first.
+  For custom agents with `catalog_command`, the first read can start discovery.
+  If the route lists no choices, list again once.
+  If it is still empty, open a session on that route without `--select`.
   Agents with a model guard do not accept this choice.
   Fleet checks the value before the first prompt. After resume, Fleet cannot promise the value.
   To change or clear the choice, create a new session.
