@@ -272,7 +272,10 @@ pub(super) fn references(plugin: &Plugin) -> Vec<(String, String)> {
 }
 
 pub(super) fn to_codex(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap, ProjectionError> {
-    let (plugin, config) = load(files, opts)?;
+    let (mut plugin, config) = load(files, opts)?;
+    if opts.discover_commands {
+        super::common::order_commands(&mut plugin.commands);
+    }
     let plan = Plan::build(&plugin, &opts.extra_references);
     let name = plugin.manifest.name.as_str();
     let mut out = FileMap::new();
@@ -324,9 +327,11 @@ pub(super) fn to_codex(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap
         }
     }
 
-    let mut dirs = opts
-        .discover_commands
-        .then(|| super::common::occupied_dirs(&out, "skills"));
+    let mut dirs = opts.discover_commands.then(|| {
+        let mut dirs = super::common::occupied_dirs(&out, "skills");
+        dirs.extend(plan.agent_names.values().cloned());
+        dirs
+    });
     for command in &plugin.commands {
         let generated = &plan.command_names[&command.name];
         projected.push((generated.clone(), "command", command.name.clone()));

@@ -160,6 +160,45 @@ fn codex_sessions_discover_command_skills_until_switched_off() {
 }
 
 #[test]
+fn codex_commands_and_agents_cannot_overwrite_each_others_folders() {
+    let (_guard, store) = store();
+    for (marker, manifest) in [
+        ("plugin.yaml", "name: demo\nversion: 1.0.0\n"),
+        (".claude-plugin/plugin.json", r#"{"name":"demo"}"#),
+    ] {
+        let mut files = FileMap::new();
+        for (path, text) in [
+            (marker, manifest),
+            (
+                "skills/ship/SKILL.md",
+                "---\nname: publish\ndescription: Publish\n---\nAuthored skill.\n",
+            ),
+            ("commands/ship.md", "Command body.\n"),
+            ("agents/ship-2.md", "Agent body.\n"),
+        ] {
+            files.insert_text(path, text).unwrap();
+        }
+        let source = store.ingest_map(&files).unwrap();
+        let built = build_effective(&store, &source, Layout::Codex, &off(&[])).unwrap();
+        let projected = store.read_root(&built.plugin).unwrap();
+        let parsed = Plugin::parse(&projected, Layout::Codex).unwrap();
+        for (name, text) in [
+            ("publish", "Authored skill."),
+            ("ship", "Command body."),
+            ("ship-2", "Agent body."),
+        ] {
+            let skill = parsed
+                .skills
+                .iter()
+                .find(|skill| skill.name == name)
+                .unwrap();
+            let body = projected.text(&format!("{}/SKILL.md", skill.dir)).unwrap();
+            assert!(body.contains(text), "{marker}: {name}");
+        }
+    }
+}
+
+#[test]
 fn native_codex_commands_are_listed_without_widening_skill_allowlists() {
     let (_guard, store) = store();
     for (manifest, expected) in [

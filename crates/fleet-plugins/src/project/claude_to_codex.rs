@@ -193,9 +193,11 @@ pub(super) fn project(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap,
         }
     }
 
-    let mut dirs = opts
-        .discover_commands
-        .then(|| super::common::occupied_dirs(&out, "skills"));
+    let mut dirs = opts.discover_commands.then(|| {
+        let mut dirs = super::common::occupied_dirs(&out, "skills");
+        dirs.extend(ctx.agent_names.values().cloned());
+        dirs
+    });
     for command in &plugin.commands {
         consumed.insert(command.path.as_str());
         let generated = &ctx.command_names[&command.name];
