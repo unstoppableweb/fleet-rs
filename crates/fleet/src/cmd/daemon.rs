@@ -122,7 +122,7 @@ async fn start(ctx: &Ctx, foreground: bool) -> Result<ExitCode> {
             bail!("--foreground is not implemented on this platform");
         }
     }
-    let (client, already_running) = match ctx.running_client().await? {
+    let (client, already_running) = match Ctx::running_or_handoff(ctx.running_client().await)? {
         Some(client) => (client, true),
         None => (ctx.client().await?, false),
     };
@@ -149,8 +149,37 @@ struct StopReport {
     pid: Option<u32>,
 }
 
+#[cfg(windows)]
+async fn stop_connect(ctx: &Ctx, timeout: Duration) -> Result<Option<Client>> {
+    let res = ctx
+        .running_client_with(&Ctx::connect_options(), timeout)
+        .await;
+    stop_connect_result(ctx, res).await
+}
+
+#[cfg(windows)]
+async fn stop_connect_result(ctx: &Ctx, running: Result<Option<Client>>) -> Result<Option<Client>> {
+    match running {
+        Ok(client) => Ok(client),
+        Err(err) if Ctx::is_outdated_discovery_error(&err) => {
+            if let Some(pid) = ctx.starting_pid_async().await {
+                bail!(
+                    "fleetd is still starting (pid {pid}); retry `fleet daemon stop` once startup finishes"
+                );
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(windows))]
+async fn stop_connect(ctx: &Ctx, _timeout: Duration) -> Result<Option<Client>> {
+    ctx.running_client().await
+}
+
 async fn stop(ctx: &Ctx, timeout: Duration) -> Result<ExitCode> {
-    let Some(client) = ctx.running_client().await? else {
+    let Some(client) = stop_connect(ctx, timeout).await? else {
         if ctx.json {
             json(&StopReport {
                 stopped: false,
@@ -187,14 +216,10 @@ async fn status_connect(
         Ok(Some(c)) => Ok((Some(c), None)),
         Ok(None) => Ok((None, ctx.starting_pid_async().await)),
         #[cfg(windows)]
-        Err(e)
-            if e.downcast_ref::<fleet_client::ClientError>()
-                .is_some_and(fleet_client::ClientError::is_outdated_discovery) =>
-        {
-            ctx.starting_pid_async()
-                .await
-                .map_or(Err(e), |pid| Ok((None, Some(pid))))
-        }
+        Err(e) if Ctx::is_outdated_discovery_error(&e) => ctx
+            .starting_pid_async()
+            .await
+            .map_or(Err(e), |pid| Ok((None, Some(pid)))),
         Err(e) => Err(e),
     }
 }
@@ -275,7 +300,7 @@ async fn restart(ctx: &Ctx, timeout: Duration) -> Result<ExitCode> {
     // Before stopping anything: an agent could stop the person's daemon but
     // not start it again.
     refuse_if_session_home(ctx, "restarting")?;
-    let stopped_pid = match ctx.running_client().await? {
+    let stopped_pid = match Ctx::running_or_handoff(ctx.running_client().await)? {
         Some(client) => {
             let pid = client.daemon().pid;
             client
@@ -754,7 +779,7 @@ mod tests {
         let disc = serde_json::json!({"pid": old, "started_at": 0, "version": "0.1.0",
             "protocol": fleet_protocol::ProtocolRange::CURRENT, "socket": r"\\.\pipe\fleetd-000000000000cafe"});
         wr(&ctx.paths.discovery, disc.to_string().as_bytes());
-        let (opts, dt) = (ConnectOptions::default(), Duration::from_millis(30));
+        let (opts, dt) = (ConnectOptions::default(), Duration::from_millis(200));
         let e = ctx.running_client_with(&opts, dt).await.unwrap_err();
         assert!(
             e.downcast_ref::<ClientError>()
@@ -771,6 +796,69 @@ mod tests {
         std::fs::remove_file(&m).unwrap();
         let r = ctx.running_client_with(&opts, dt).await;
         assert!(status_connect(&ctx, r).await.is_err());
+        drop(lock);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_start_restart_and_stop_handle_outdated_discovery() {
+        use fleet_client::{ClientError, ConnectOptions, Paths, SpawnOptions};
+        use std::io::Write as _;
+        let home = fleet_test_tempdir::tempdir().unwrap();
+        let dp = fleet_daemon::config::Paths::new(home.path());
+        let lock = fleet_daemon::server::InstanceLock::acquire(&dp)
+            .await
+            .unwrap();
+        let ctx = Ctx {
+            paths: Paths::new(home.path()),
+            json: false,
+            spawn: SpawnOptions::default(),
+        };
+        let (cur, old) = (std::process::id(), u32::from(std::process::id() == 1) + 1);
+        let disc = serde_json::json!({"pid": old, "started_at": 0, "version": "0.1.0",
+            "protocol": fleet_protocol::ProtocolRange::CURRENT, "socket": r"\\.\pipe\fleetd-000000000000cafe"});
+        let mut f = fleet_core::win_ipc_acl::create_private_file_new(&ctx.paths.discovery).unwrap();
+        f.write_all(disc.to_string().as_bytes()).unwrap();
+        drop(f);
+        let (opts, dt) = (ConnectOptions::default(), Duration::from_millis(200));
+        let outdated = ctx.running_client_with(&opts, dt).await;
+        assert!(
+            outdated
+                .as_ref()
+                .is_err_and(Ctx::is_outdated_discovery_error)
+        );
+        assert!(Ctx::running_or_handoff(outdated).unwrap().is_none());
+        let id_err: Result<Option<Client>> =
+            Err(anyhow::Error::new(ClientError::ServerIdentity("id".into())));
+        assert!(matches!(
+            Ctx::running_or_handoff(id_err)
+                .unwrap_err()
+                .downcast_ref::<ClientError>(),
+            Some(ClientError::ServerIdentity(_))
+        ));
+        let stop_err = stop_connect_result(&ctx, ctx.running_client_with(&opts, dt).await)
+            .await
+            .unwrap_err();
+        let msg = stop_err.to_string();
+        assert!(
+            msg.contains("still starting") && msg.contains(&cur.to_string()),
+            "{msg}"
+        );
+        let stop_id = stop_connect_result(
+            &ctx,
+            Err(anyhow::Error::new(ClientError::ServerIdentity("id".into()))),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            stop_id.downcast_ref::<ClientError>(),
+            Some(ClientError::ServerIdentity(_))
+        ));
+        std::fs::remove_file(ctx.paths.run_dir.join("starting.json")).unwrap();
+        let stop_raw = stop_connect_result(&ctx, ctx.running_client_with(&opts, dt).await)
+            .await
+            .unwrap_err();
+        assert!(Ctx::is_outdated_discovery_error(&stop_raw));
         drop(lock);
     }
 }

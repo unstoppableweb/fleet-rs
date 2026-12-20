@@ -1805,6 +1805,43 @@ fn windows_lock_holder_read_protocol_rejects_cross_owner_pairing_and_classifies_
 }
 
 #[cfg(windows)]
+#[test]
+fn windows_lock_holder_requires_both_readiness_and_ownership_markers() {
+    use crate::paths::{LiveLockHolder as H, read_live_lock_holder_with_hook as read_h};
+    use fleet_core::win_ipc_acl::{
+        INSTANCE_MARKER_LEN as IL, INSTANCE_MARKER_OFFSET as IO, LOCK_MARKER_LEN as ML,
+        LOCK_MARKER_OFFSET as MO, LockHolder, current_process_creation_time, ensure_private_dir,
+        open_private_file, try_lock_range as lock_r, unlock_range as unlock_r,
+    };
+
+    let base = tempfile::tempdir().unwrap();
+    let paths = Paths::new(base.path().join("home"));
+    ensure_private_dir(&paths.home).unwrap();
+    ensure_private_dir(&paths.run_dir).unwrap();
+    let lp = paths.run_dir.join("fleetd.lock");
+    let pipe = format!(r"\\.\pipe\fleetd-{}", "c".repeat(32));
+    let holder = LockHolder::new(
+        std::process::id(),
+        current_process_creation_time().unwrap(),
+        pipe,
+        fleet_protocol::Nonce::random().as_bytes(),
+    );
+
+    let owner = open_private_file(&lp, true).unwrap();
+    holder.write_to_file(&owner).unwrap();
+    assert!(lock_r(&owner, MO, ML, true).unwrap());
+    assert_eq!(read_h(&lp, &|| true, || {}).unwrap(), H::Unbound);
+
+    assert!(lock_r(&owner, IO, IL, true).unwrap());
+    assert_eq!(read_h(&lp, &|| true, || {}).unwrap(), H::Bound(holder));
+
+    assert_eq!(
+        read_h(&lp, &|| true, || unlock_r(&owner, IO, IL).unwrap()).unwrap(),
+        H::Unbound
+    );
+}
+
+#[cfg(windows)]
 #[tokio::test]
 async fn windows_startup_lock_waiting_unsupported_format_diagnostic_and_pipe_rotation_handoff() {
     use crate::client::ConnectTarget;

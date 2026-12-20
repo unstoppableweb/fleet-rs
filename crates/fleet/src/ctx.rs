@@ -84,6 +84,23 @@ impl Ctx {
         std::future::ready(self.paths.starting_pid())
     }
 
+    #[cfg(windows)]
+    pub(crate) fn is_outdated_discovery_error(error: &anyhow::Error) -> bool {
+        error
+            .downcast_ref::<ClientError>()
+            .is_some_and(ClientError::is_outdated_discovery)
+    }
+
+    /// Treats a Windows outdated-discovery error as `None` so callers that fall back
+    /// to [`Self::client`] wait for startup instead of failing early.
+    pub(crate) fn running_or_handoff(res: Result<Option<Client>>) -> Result<Option<Client>> {
+        #[cfg(windows)]
+        if res.as_ref().is_err_and(Self::is_outdated_discovery_error) {
+            return Ok(None);
+        }
+        res
+    }
+
     /// Connects to a running daemon; `None` when there is none (never
     /// starts one).
     pub(crate) async fn running_client(&self) -> Result<Option<Client>> {

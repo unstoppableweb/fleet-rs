@@ -432,6 +432,15 @@ pub(crate) fn read_live_lock_holder_with_hook(
             Ok(LiveLockHolder::Unlocked)
         }
     };
+    let check_markers = |file: &std::fs::File| -> io::Result<Option<LiveLockHolder>> {
+        let owned = probe_range_locked(file, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, active)?;
+        let ready = probe_range_locked(file, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, active)?;
+        match (owned, ready) {
+            (true, true) => Ok(None),
+            (false, true) => Ok(Some(LiveLockHolder::Unbound)),
+            (_, false) => unready_state(file).map(Some),
+        }
+    };
 
     let file = match open_private_read_no_retry_checked(p, active) {
         Ok(f) => f,
@@ -457,8 +466,8 @@ pub(crate) fn read_live_lock_holder_with_hook(
             return Ok(LiveLockHolder::UnsupportedFormat);
         }
     };
-    if !probe_range_locked(&file, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, active)? {
-        return unready_state(&file);
+    if let Some(state) = check_markers(&file)? {
+        return Ok(state);
     }
     let parsed = match read_lock_holder_bytes_checked(&file, active) {
         Ok(bytes) => bytes.as_deref().and_then(LockHolder::parse),
@@ -466,8 +475,8 @@ pub(crate) fn read_live_lock_holder_with_hook(
         Err(e) => return Err(e),
     };
     after_read();
-    if !probe_range_locked(&file, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, active)? {
-        return unready_state(&file);
+    if let Some(state) = check_markers(&file)? {
+        return Ok(state);
     }
     Ok(parsed.map_or(LiveLockHolder::Unbound, LiveLockHolder::Bound))
 }
