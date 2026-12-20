@@ -341,7 +341,7 @@ async fn plugin_off_and_on(live: &Live) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "runs the real claude CLI; set FLEET_LIVE_TESTS=1"]
-async fn claude_skills_toggle_between_turns_in_place_and_plugins_with_a_resume() {
+async fn claude_resumes_with_changed_skills_and_plugins_between_turns() {
     if !live() {
         eprintln!("FLEET_LIVE_TESTS=1 not set; skipping");
         return;
@@ -368,12 +368,8 @@ async fn claude_skills_toggle_between_turns_in_place_and_plugins_with_a_resume()
     let codes = live.codes();
     assert_eq!(
         codes.iter().filter(|c| *c == "starting").count(),
-        1,
-        "skill toggles switched in place: the process was never restarted ({codes:?})"
-    );
-    assert!(
-        codes.iter().filter(|c| *c == "plugins_applied").count() >= 2,
-        "{codes:?}"
+        3,
+        "each skill change requires a fresh set of plugin directories: {codes:?}"
     );
 
     // The plugin declares an MCP server, which Claude only takes at launch:
@@ -383,7 +379,7 @@ async fn claude_skills_toggle_between_turns_in_place_and_plugins_with_a_resume()
     eprintln!("notices and starts: {codes:?}");
     assert_eq!(
         codes.iter().filter(|c| *c == "starting").count(),
-        3,
+        5,
         "off and on each restarted the process once: {codes:?}"
     );
     live.kernel.shutdown().await;

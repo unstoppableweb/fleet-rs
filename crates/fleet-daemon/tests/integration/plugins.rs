@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use fleet_core::event::{EventKind, TurnInput};
+use fleet_core::mcp_servers::{McpAuth, McpServerConfig, McpServerSource, McpServerTransport};
 use fleet_core::model::{HarnessKind, HarnessRef, ProjectSource, Session, SessionState};
 use fleet_core::plugins::{
     CatalogEffect, MAX_USAGE_SESSIONS, MarketplacePreview, PluginEntry, PluginPatch,
@@ -115,11 +116,13 @@ struct TurnRec {
 #[derive(Debug, Default)]
 struct LogInner {
     opens: Vec<OpenRec>,
+    during_apply: Vec<Vec<String>>,
     applies: Vec<ApplyRec>,
     turns: Vec<TurnRec>,
     install: u64,
     install_checks: usize,
     install_hangs: bool,
+    park_blocked: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -143,6 +146,9 @@ enum Switch {
     InPlace,
     /// `apply_plugins` is unsupported: the daemon must restart + resume.
     Restart,
+    Deferred,
+    Failed,
+    Timeout,
 }
 
 struct RecDriver {
@@ -226,8 +232,14 @@ impl HarnessSession for RecSession {
     }
 
     async fn apply_plugins(&self, set: PluginSet) -> Result<(), HarnessError> {
-        if self.switch == Switch::Restart {
-            return Err(HarnessError::Unsupported("apply_plugins"));
+        self.log.0.lock().during_apply.push(view_of(&set.roots));
+        match self.switch {
+            Switch::Restart | Switch::Deferred => {
+                return Err(HarnessError::Unsupported("apply_plugins"));
+            }
+            Switch::Failed => return Err(HarnessError::Protocol("reload refused".into())),
+            Switch::Timeout => return Err(HarnessError::Timeout("apply_plugins")),
+            Switch::InPlace => {}
         }
         self.log
             .0
@@ -236,6 +248,10 @@ impl HarnessSession for RecSession {
             .push(ApplyRec { set: set.clone() });
         *self.roots.lock() = set.roots;
         Ok(())
+    }
+
+    fn parkable(&self) -> bool {
+        self.switch != Switch::Deferred && !self.log.0.lock().park_blocked
     }
 
     async fn close(&self, mode: CloseMode) -> Result<fleet_core::model::NativeRef, HarnessError> {
@@ -576,7 +592,7 @@ async fn claude_plugin_build_failure_does_not_block_an_empty_managed_selection()
         ..Options::default()
     })
     .await;
-    rig.add("claude").await;
+    let source = fleet_plugins_ref(&rig.add("claude").await);
     let mut req = rig.req("fake", Some(vec![CODEWORD]), &[]);
     req.harness = HarnessRef::new(HarnessKind::Claude);
     let session = rig
@@ -587,9 +603,13 @@ async fn claude_plugin_build_failure_does_not_block_an_empty_managed_selection()
         .unwrap();
     let opens = rig.log.opens();
     assert_native_command(&opens[0].roots[0]);
-    let farm = opens[0].roots[0].parent().unwrap();
-    std::fs::rename(farm, rig.home.join("saved-farm")).unwrap();
-    std::fs::write(farm, "not a directory").unwrap();
+    let root = rig.kernel.deps.plugins.store().root_path(&source);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::rename(root, rig.home.join("saved-source")).unwrap();
     let mut sub = rig.subscribe();
     let info = rig
         .patch(
@@ -600,7 +620,8 @@ async fn claude_plugin_build_failure_does_not_block_an_empty_managed_selection()
             },
         )
         .await;
-    assert!(info.selection.mcp_servers.is_empty() && info.pending);
+    assert_eq!(info.selection.mcp_servers.len(), 0);
+    assert!(info.pending);
     let result = rig.send(session.id).await;
     until(&mut sub, |body| notice_code(body) == Some("plugins_failed")).await;
     let turn = result
@@ -1474,6 +1495,46 @@ async fn sessions_start_from_the_project_default_unless_overridden() {
         sel(&[CODEWORD], &[])
     );
 
+    let server = McpServerConfig {
+        name: "docs".parse().unwrap(),
+        description: None,
+        transport: McpServerTransport::Http {
+            url: "https://example.test/mcp".into(),
+            headers: Vec::new(),
+        },
+        auth: McpAuth::None,
+        source: McpServerSource::User,
+    };
+    kernel.deps.mcp_servers.put(server, None).await.unwrap();
+    let defaults = kernel
+        .deps
+        .plugins
+        .change_project_selection(
+            project.id,
+            SelectionChange::Patch(PluginPatch {
+                enable_mcp: vec!["docs".into()],
+                ..PluginPatch::default()
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(defaults.selection.mcp_servers, ["docs"]);
+    let nested = worktree.worktree.path.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let mut by_cwd = create(None, vec![]);
+    by_cwd.worktree = None;
+    by_cwd.cwd = Some(nested);
+    let sessions = &kernel.sessions;
+    let root = sessions.create(&ctx, by_cwd.clone()).await.unwrap();
+    let child = sessions.create_child(&ctx, root.id, by_cwd).await.unwrap();
+    for session in [root, child] {
+        assert!(session.project_id.is_none() && session.worktree_id.is_none());
+        assert_eq!(session.checkout, Some(worktree.worktree.id));
+        let info = sessions.plugins(session.id).await.unwrap();
+        assert_eq!(info.selection.mcp_servers.len(), 0);
+        assert_eq!(info.selection, record.selection);
+    }
+
     // Existing sessions are not touched by a later default change.
     kernel
         .deps
@@ -1510,6 +1571,64 @@ async fn sessions_start_from_the_project_default_unless_overridden() {
 }
 
 // ---- settle at the boundary ----------------------------------------------------
+
+#[tokio::test]
+async fn claude_reads_additions_during_reload_and_reopens_for_replacements() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let rig = rig_with(Options {
+        kind: HarnessKind::Claude,
+        ..Options::default()
+    })
+    .await;
+    rig.add("claude").await;
+    let mut req = rig.req("fake", Some(vec![CODEWORD]), &[]);
+    req.harness = HarnessRef::new(HarnessKind::Claude);
+    let session = rig
+        .kernel
+        .sessions
+        .create(&RequestCtx::internal(), req)
+        .await
+        .unwrap();
+    let link = &rig.log.opens()[0].roots[0];
+    let original = link.symlink_metadata().unwrap().ino();
+    let add = PluginPatch {
+        enable: vec!["fleet-tools".into()],
+        ..PluginPatch::default()
+    };
+    rig.patch(session.id, add.clone()).await;
+    rig.patch(
+        session.id,
+        PluginPatch {
+            disable: vec!["fleet-tools".into()],
+            ..PluginPatch::default()
+        },
+    )
+    .await;
+    rig.turn(session.id).await;
+    assert_eq!(link.symlink_metadata().unwrap().ino(), original);
+    assert_eq!(rig.log.0.lock().during_apply.len(), 0);
+
+    rig.patch(session.id, add).await;
+    rig.turn(session.id).await;
+    let turns = rig.log.turns();
+    assert!(turns[1].view.len() > turns[0].view.len());
+    assert_eq!(rig.log.0.lock().during_apply[0], turns[1].view);
+    assert_eq!(link.symlink_metadata().unwrap().ino(), original);
+
+    rig.patch(
+        session.id,
+        PluginPatch {
+            disable_skills: vec![SkillRef::new(CODEWORD, "codeword-beta")],
+            ..PluginPatch::default()
+        },
+    )
+    .await;
+    rig.turn(session.id).await;
+    assert_eq!(rig.log.0.lock().during_apply.len(), 1);
+    assert!(rig.log.opens()[1].resumed);
+    assert!(!names(&rig.log.turns()[2].view).contains(&"fleet-codeword:codeword-beta"));
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_toggle_while_idle_applies_right_before_the_next_turn() {
@@ -2076,6 +2195,126 @@ async fn default_gc_keeps_recent_and_pinned_roots() {
     assert!(store.contains(&recent), "the 2-hour-old root must stay");
     assert!(!store.contains(&expired), "GC must collect the old root");
     assert!(store.contains(&pinned), "the pinned root must stay");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deferred_switch_keeps_the_running_harness_links_and_pins() {
+    for switch in [Switch::Deferred, Switch::Failed] {
+        check_unaccepted_switch(switch).await;
+    }
+}
+
+async fn check_unaccepted_switch(switch: Switch) {
+    let rig = rig_with(Options {
+        switch,
+        ..Options::default()
+    })
+    .await;
+    let source = fleet_plugins_ref(&rig.add("claude").await);
+    let session = rig.create(Some(vec![CODEWORD]), &[]).await;
+    let opened = &rig.log.opens()[0];
+    let original = opened.roots[0].canonicalize().unwrap();
+    rig.patch(
+        session.id,
+        PluginPatch {
+            enable: vec!["fleet-tools".into()],
+            disable_skills: vec![SkillRef::new(CODEWORD, "codeword-beta")],
+            ..PluginPatch::default()
+        },
+    )
+    .await;
+    rig.turn(session.id).await;
+    assert!(rig.info(session.id).await.pending);
+    assert_eq!(rig.log.0.lock().during_apply[0], opened.view);
+    assert_eq!(rig.log.turns()[0].view, opened.view);
+    assert!(!opened.roots[0].with_file_name("fleet-tools").is_symlink());
+    let plugins = &rig.kernel.deps.plugins;
+    plugins.gc_older_than(Duration::ZERO).await.unwrap();
+    assert_eq!(opened.roots[0].canonicalize().unwrap(), original);
+    assert_eq!(effective_roots(&rig, plugins.store(), &source).len(), 1);
+}
+
+#[tokio::test]
+async fn a_reload_timeout_requires_resume_before_dispatch() {
+    for blocked in [false, true] {
+        let rig = rig_with(Options {
+            switch: Switch::Timeout,
+            ..Options::default()
+        })
+        .await;
+        let source = fleet_plugins_ref(&rig.add("claude").await);
+        let session = rig.create(Some(vec![CODEWORD]), &[]).await;
+        rig.turn(session.id).await;
+        rig.patch(
+            session.id,
+            PluginPatch {
+                disable_skills: vec![SkillRef::new(CODEWORD, "codeword-beta")],
+                ..PluginPatch::default()
+            },
+        )
+        .await;
+        if blocked {
+            rig.log.0.lock().park_blocked = true;
+            for _ in 0..2 {
+                let error = rig.send(session.id).await.unwrap_err();
+                assert_eq!(error.code, ErrorCode::Conflict);
+                assert!(error.message.contains("stop and resume"), "{error}");
+            }
+            assert_eq!(rig.log.turns().len(), 1);
+            assert!(rig.info(session.id).await.pending);
+            let plugins = &rig.kernel.deps.plugins;
+            plugins.gc_older_than(Duration::ZERO).await.unwrap();
+            assert_eq!(effective_roots(&rig, plugins.store(), &source).len(), 2);
+            let opened = &rig.log.opens()[0];
+            assert_eq!(view_of(&opened.roots), opened.view);
+            rig.log.0.lock().park_blocked = false;
+        }
+        rig.turn(session.id).await;
+        let opens = rig.log.opens();
+        assert_eq!(opens.len(), 2);
+        assert!(opens[1].resumed);
+        assert_ne!(opens[0].view, opens[1].view);
+        assert_eq!(rig.log.0.lock().during_apply.len(), 1);
+        assert_eq!(rig.log.0.lock().during_apply[0], opens[0].view);
+        assert_eq!(rig.log.turns().len(), 2);
+        assert_eq!(rig.log.turns()[1].view, opens[1].view);
+        assert!(!rig.info(session.id).await.pending);
+    }
+}
+
+#[tokio::test]
+async fn a_partial_link_publish_keeps_both_roots_and_refuses_the_turn() {
+    let rig = rig().await;
+    let source = fleet_plugins_ref(&rig.add("claude").await);
+    let request = rig.req("fake:resume=0", Some(vec![CODEWORD]), &[]);
+    let session = rig
+        .kernel
+        .sessions
+        .create(&RequestCtx::internal(), request)
+        .await
+        .unwrap();
+    let link = &rig.log.opens()[0].roots[0];
+    std::fs::create_dir(link.with_file_name("fleet-tools")).unwrap();
+    rig.patch(
+        session.id,
+        PluginPatch {
+            enable: vec!["fleet-tools".into()],
+            disable_skills: vec![SkillRef::new(CODEWORD, "codeword-beta")],
+            ..PluginPatch::default()
+        },
+    )
+    .await;
+    for _ in 0..2 {
+        let error = rig.send(session.id).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(error.message.contains("new session"), "{error}");
+    }
+    assert_eq!(rig.log.applies().len(), 1);
+    assert_eq!(rig.log.turns().len(), 0);
+    let plugins = &rig.kernel.deps.plugins;
+    plugins.gc_older_than(Duration::ZERO).await.unwrap();
+    assert!(link.is_dir());
+    assert_eq!(effective_roots(&rig, plugins.store(), &source).len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

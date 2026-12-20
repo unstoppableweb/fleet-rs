@@ -424,6 +424,47 @@ async fn claude_refuses_unreadable_selection_and_revoked_route() {
 }
 
 #[tokio::test]
+async fn claude_discards_staged_roots_on_managed_spec_failure_and_revocation() {
+    use std::time::Duration;
+
+    let rig = Rig::new(false).await;
+    rig.stdio("stdio", false).await;
+    let (session, cwd) = Box::pin(prior_background(&rig)).await;
+    let sessions = &rig.kernel.sessions;
+    let plugins = &rig.kernel.deps.plugins;
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../fleet-plugins/tests/fixtures/codeword/claude");
+    let (plugin, _) = plugins
+        .add(PluginSource::Path { path, root: None })
+        .await
+        .unwrap();
+    plugins.gc_older_than(Duration::ZERO).await.unwrap();
+    let baseline = plugins.store().list().unwrap();
+    for (generation, name) in [(1, "invalid name"), (2, NAME)] {
+        let mut selection = prior_selection(generation);
+        selection["selection"]["enabled"] = serde_json::json!([plugin.name]);
+        selection["selection"]["mcp_servers"] = serde_json::json!([name]);
+        write_prior_selection(&rig, session, &selection);
+        sessions.plugins_catalog_changed(vec![session]).await;
+        let error = sessions
+            .send_turn(
+                &RequestCtx::internal(),
+                session,
+                TurnInput::text("must not start"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, fleet_protocol::error::ErrorCode::Conflict);
+        assert!(error.message.contains("managed MCP"), "{error}");
+        assert_eq!(observed(&cwd, "submissions")["count"], 1);
+        assert_eq!(plugins.store().list().unwrap().len(), baseline.len() + 1);
+        let report = plugins.gc_older_than(Duration::ZERO).await.unwrap();
+        assert_eq!(report.removed.len(), 1, "{name}");
+        assert_eq!(plugins.store().list().unwrap(), baseline);
+    }
+}
+
+#[tokio::test]
 async fn claude_managed_diagnostics_use_fixed_text() {
     let logs = crate::logs();
     let rig = Rig::new(false).await;
