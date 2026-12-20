@@ -11565,12 +11565,12 @@ directly, outside the remote method list. It checks the worktree in the store, s
 Text has remote source and system provenance. `remote.slack/<origin key>` maps each signed-in
 account's worktree and thread pairs to sessions across starts. Parked chats count toward the cap
 only while their worktree has a Ready row. Admission and the send check verify the checkout on a
-worker, then compare its identity and availability with the index. At enqueue the adapter checks
-the index and signed connection without disk access. A later external move is visible only after
+worker. Both require a registered Git admin directory. Enqueue holds the matching checkout index,
+daemon authority and both input locks through the queue write. A later external move is visible only after
 an index update. Plan and Ask permit messages. Higher modes do not. A refusal stops a new chat
 only if it is still unused. Accepted commands still count as sent if the reply is cancelled.
 Pairing and first-party calls take an answer slot only when the reply is ready.
-One lock protects the map, the last 256 successful command IDs for the current account and limits:
+One lock protects the map, the last 256 successful account and command pairs across sign-ins and limits:
 three active sessions, 4,000 characters per message and one attempt per two seconds, even if it fails.
 Retries of accepted commands do not consume another attempt. Replies carry
 `commandId` and `revision: 0`. `applied` adds `entityId`, `messageId`, `worktreeId` and `delivery: accepted`.

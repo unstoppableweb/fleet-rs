@@ -252,6 +252,7 @@ fn is_false(value: &bool) -> bool {
 struct LiveSession {
     display: RemoteSession,
     public_key: String,
+    pinned: Arc<AtomicBool>,
     end: watch::Sender<Option<LeaseEnd>>,
 }
 struct Inner {
@@ -458,8 +459,14 @@ impl RemoteService {
                         && pin.kind == session.display.kind
                         && pin.public_key == session.public_key
                         && admissible(inner, pin)
+                        && session.pinned.load(Ordering::Acquire)
                 })
             })
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn authority_held(&self) -> bool {
+        self.inner.try_lock().is_none()
     }
 
     #[cfg(feature = "test-support")]
@@ -471,8 +478,14 @@ impl RemoteService {
         text: &str,
         active: impl Fn() -> bool + Send + Sync + 'static,
     ) -> SlackReply {
-        self.deliver_slack_for_run(None, id, thread, message, text, active)
-            .await
+        self.deliver_slack_for_run(None, id, thread, message, text, move |run| {
+            if !active() {
+                return false;
+            }
+            run();
+            true
+        })
+        .await
     }
 
     pub async fn deliver_slack_for_run(
@@ -482,7 +495,7 @@ impl RemoteService {
         thread: &str,
         message: &str,
         text: &str,
-        active: impl Fn() -> bool + Send + Sync + 'static,
+        active: impl Fn(&mut dyn FnMut()) -> bool + Send + Sync + 'static,
     ) -> SlackReply {
         Self::check_slack_text(text)?;
         let invalid = |key: &str| !(1..=1024).contains(&key.len());
@@ -494,7 +507,7 @@ impl RemoteService {
             if inner.stopped
                 || !inner.messaging.active(Slack)
                 || !Self::slack_owner(&inner, source.as_ref())
-                || (source.is_some() && !active())
+                || (source.is_some() && !active(&mut || {}))
             {
                 return Err(SLACK_OFF);
             }
@@ -544,17 +557,12 @@ impl RemoteService {
                     let send = owner.send_slack(&pending, thread, text, worktree, model);
                     let sent = send.await;
                     let mut inner = owner.inner.lock();
-                    let same_account =
-                        matches!(&inner.auth, Some(auth) if auth.account == pending.account);
                     let state = &mut inner.slack;
                     if matches!(&state.pending, Some(current) if Arc::ptr_eq(current, &pending)) {
                         state.pending = None;
                     }
                     let recorded = sent.map(|session| {
                         reply["entityId"] = session.to_string().into();
-                        if !same_account {
-                            return reply;
-                        }
                         let entry = (pending.account.clone(), reply.clone());
                         state.recent.push_front(entry);
                         state.recent.truncate(256);
@@ -598,11 +606,11 @@ impl RemoteService {
             .read(move |db| fleet_store::worktrees::get(db, worktree))
             .await
             .map_err(|_| MISSING)?;
-        if !target.is_some_and(|row| row.state == WorktreeState::Ready)
-            || !sessions.verify_checkout(worktree).await
-        {
+        if !target.is_some_and(|row| row.state == WorktreeState::Ready) {
             return Err(MISSING);
         }
+        let trees = sessions.worktrees();
+        let verified = trees.verify_checkout(worktree).await.ok_or(MISSING)?;
         let mut ctx = RequestCtx::internal();
         ctx.cancel = pending.cancel.child_token();
         ctx.caller = Caller::Remote(RemoteCaller { controller: None });
@@ -610,7 +618,7 @@ impl RemoteService {
         let (account, cancel) = (pending.account.clone(), pending.cancel.clone());
         let active = pending.active.clone();
         let source = pending.source.clone();
-        let allowed: crate::reach::CommitCheck = Arc::new(move || {
+        let authorize: crate::reach::CommitCheck = Arc::new(move |action| {
             let inner = owner.inner.lock();
             let settings = &inner.messaging;
             !inner.stopped
@@ -619,8 +627,9 @@ impl RemoteService {
                 && settings.active(Slack)
                 && settings.channels.get("slack").and_then(|row| row.worktree) == Some(worktree)
                 && Self::slack_owner(&inner, source.as_ref())
-                && active()
+                && active(action)
         });
+        let allowed = || authorize(&mut || {});
         let mut worktrees = HashMap::new();
         let mut dead = HashSet::new();
         for &id in accounts.values().flat_map(HashMap::values) {
@@ -726,15 +735,17 @@ impl RemoteService {
         let mut input = TurnInput::text(text).from_origin(fleet_core::handoff::InputOrigin::Fleet);
         input.meta.set_source(ctx.sent_source(None).ok_or(REFUSED)?);
         let manager = Arc::clone(&sessions);
-        let check = allowed.clone();
+        let check = authorize.clone();
+        let expected = Arc::new(verified.clone());
         let guard: crate::reach::SendGuard = Arc::new(move || {
             let manager = Arc::clone(&manager);
             let allowed = Arc::clone(&check);
+            let expected = expected.clone();
             Box::pin(async move {
                 let row = manager.get(id).await?;
                 let ceiling = manager.autonomy(id, row.permission_mode).ceiling;
-                if !manager.verify_checkout(worktree).await
-                    || !allowed()
+                if manager.worktrees().verify_checkout(worktree).await.as_ref() != Some(&*expected)
+                    || !allowed(&mut || {})
                     || row.hidden
                     || row.worktree_id != Some(worktree)
                     || !ceiling.within(Ask)
@@ -744,9 +755,13 @@ impl RemoteService {
                 Ok(())
             })
         });
-        let manager = Arc::clone(&sessions);
-        let check = allowed.clone();
-        let current = Arc::new(move || manager.is_leaseable_now(worktree) && check());
+        let index = trees.clone();
+        let check = authorize.clone();
+        let current = Arc::new(move |action: &mut dyn FnMut()| {
+            let mut sent = false;
+            index.with_verified_checkout(worktree, &verified, &mut || sent = check(action));
+            sent
+        });
         #[cfg(feature = "test-support")]
         {
             let pause = self.inner.lock().slack.before_send.take();
@@ -775,7 +790,7 @@ impl RemoteService {
             }
             return Err(if !allowed() {
                 SLACK_OFF
-            } else if !sessions.verify_checkout(worktree).await {
+            } else if trees.verify_checkout(worktree).await.is_none() {
                 MISSING
             } else {
                 REFUSED
@@ -875,7 +890,8 @@ impl RemoteService {
     fn cancel_inactive(&self) {
         let inner = self.inner.lock();
         if let Some(pending) = inner.slack.pending.clone()
-            && (!Self::slack_owner(&inner, pending.source.as_ref()) || !(pending.active)())
+            && (!Self::slack_owner(&inner, pending.source.as_ref())
+                || !(pending.active)(&mut || {}))
         {
             drop(inner);
             pending.cancel.cancel();
@@ -889,6 +905,7 @@ impl RemoteService {
     }
     fn end_sessions(inner: &mut Inner, reason: LeaseEnd) {
         for (_, session) in inner.sessions.drain() {
+            session.pinned.store(false, Ordering::Release);
             session.end.send_replace(Some(reason));
         }
         Self::cancel_slack(inner);
@@ -947,7 +964,6 @@ impl RemoteService {
         let changed = inner.auth != auth || (!inner.stopped && shutdown);
         if inner.auth != auth {
             if inner.auth.as_ref().map(|old| &old.account) != auth.as_ref().map(|to| &to.account) {
-                inner.slack.recent.clear();
                 inner.slack.last = None;
             }
             inner.auth = auth;
@@ -1437,6 +1453,9 @@ impl RemoteService {
         }
         // Apply only this pin: a removal of another device during the saves
         // already changed memory, and its own save follows this one.
+        if admissible(&inner, &pin) {
+            Self::unpin(&inner, &pin.device_id);
+        }
         inner.pins.retain(|other| !same(other));
         inner.pins.push(pin);
         PairingOutcome::Approved
@@ -1676,11 +1695,9 @@ impl RemoteService {
             if let Some(id) = except {
                 // `pair.revoke`: its session must still be live, under this
                 // lock, so an ended session cannot remove a pin.
-                if inner
-                    .sessions
-                    .get(id)
-                    .is_none_or(|session| session.display.device != device)
-                {
+                if inner.sessions.get(id).is_none_or(|session| {
+                    session.display.device != device || !session.pinned.load(Ordering::Acquire)
+                }) {
                     return Err(ServiceError::conflict("Remote session already ended"));
                 }
             } else if !inner
@@ -1702,6 +1719,7 @@ impl RemoteService {
             let epoch = inner.removal_epochs.entry(key.clone()).or_default();
             *epoch = epoch.wrapping_add(1);
             let account = key.0.clone();
+            Self::unpin(&inner, device);
             inner.pins.retain(|p| {
                 !(p.device_id == device && p.account.as_deref() == Some(account.as_str()))
             });
@@ -1769,6 +1787,14 @@ impl RemoteService {
         self.admit_in(Some(run), device_id, public_key, kind)
     }
 
+    fn unpin(inner: &Inner, device: &str) {
+        for session in inner.sessions.values() {
+            if session.display.device == device {
+                session.pinned.store(false, Ordering::Release);
+            }
+        }
+    }
+
     fn admit_in(
         self: &Arc<Self>,
         run: Option<u64>,
@@ -1799,14 +1825,17 @@ impl RemoteService {
             started_at: Timestamp::now(),
         };
         let (end, ended) = watch::channel(None);
+        let pinned = Arc::new(AtomicBool::new(true));
         let session = LiveSession {
             display,
             public_key: public_key.to_owned(),
+            pinned: pinned.clone(),
             end,
         };
         inner.sessions.insert(id.clone(), session);
         self.announce();
         Ok(SessionLease {
+            pinned,
             id,
             device: device_id.to_owned(),
             service: Arc::clone(self),
@@ -1971,12 +2000,17 @@ impl Drop for PairingGuard {
 /// One live session. Dropping it deregisters and announces the change.
 #[derive(Debug)]
 pub struct SessionLease {
+    pinned: Arc<AtomicBool>,
     id: String,
     device: String,
     service: Arc<RemoteService>,
     ended: watch::Receiver<Option<LeaseEnd>>,
 }
 impl SessionLease {
+    pub fn pin_current(&self) -> bool {
+        self.pinned.load(Ordering::Acquire)
+    }
+
     /// Opaque public session id.
     pub fn id(&self) -> &str {
         &self.id

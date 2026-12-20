@@ -879,7 +879,10 @@ impl Connection {
         method: &'static str,
         params: &P,
     ) -> Result<Submitted, CodexError> {
-        self.submit_with(slot, method, params, Pending::Plain, || Ok(()))
+        self.submit_with(slot, method, params, Pending::Plain, |send| {
+            send();
+            Ok(())
+        })
     }
 
     pub(crate) fn submit_turn_start(
@@ -906,7 +909,7 @@ impl Connection {
                 fleet,
                 lease,
             },
-            || fleet_harness::AuthorityEpoch::check(epoch),
+            |send| fleet_harness::AuthorityEpoch::commit(epoch, send),
         )
     }
 
@@ -933,7 +936,10 @@ impl Connection {
                     thread: thread.to_owned(),
                     lease,
                 },
-                || Ok::<(), CodexError>(()),
+                |send| {
+                    send();
+                    Ok::<(), CodexError>(())
+                },
             )?
             .response::<Value>(timeout)
             .await
@@ -950,7 +956,7 @@ impl Connection {
         method: &'static str,
         params: &P,
         entry: impl FnOnce(oneshot::Sender<CallResult>) -> Pending,
-        authorize: impl FnOnce() -> Result<(), Error>,
+        authorize: impl FnOnce(&mut dyn FnMut()) -> Result<(), Error>,
     ) -> Result<Submitted, Error> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let line = to_line(&OutRequest {
@@ -966,9 +972,13 @@ impl Connection {
             if let Some(err) = self.inner.closed_error() {
                 return Err(err.into());
             }
-            authorize()?;
-            pending.insert(id, request);
-            slot.0.send(line);
+            let mut outbound = Some((request, slot, line));
+            authorize(&mut || {
+                if let Some((request, slot, line)) = outbound.take() {
+                    pending.insert(id, request);
+                    slot.0.send(line);
+                }
+            })?;
         }
         Ok(Submitted {
             conn: self.clone(),

@@ -38,7 +38,7 @@ struct Env {
     stub: Arc<StubRelay>,
     identity: Arc<Identity>,
     name: watch::Sender<String>,
-    pins: Mutex<HashMap<String, PinRecord>>,
+    pins: Arc<Mutex<HashMap<String, PinRecord>>>,
     requests: Mutex<Vec<PairingRequest>>,
     outcome: watch::Sender<Option<PairingOutcome>>,
     end: watch::Sender<Option<LeaseEnd>>,
@@ -67,12 +67,16 @@ struct Admitted {
 }
 
 struct TestLease {
+    current: Box<dyn Fn() -> bool + Send + Sync>,
     id: String,
     end: watch::Receiver<Option<LeaseEnd>>,
     revoked: watch::Receiver<Option<LeaseEnd>>,
     quiet: watch::Receiver<Option<LeaseEnd>>,
 }
 impl Lease for TestLease {
+    fn pin_current(&self) -> bool {
+        (self.current)()
+    }
     fn id(&self) -> &str {
         &self.id
     }
@@ -142,7 +146,7 @@ impl HostEnv for Env {
         _owner: &str,
         _id: &str,
         _command: &Value,
-        _active: impl Fn() -> bool + Send + Sync + 'static,
+        _active: impl Fn(&mut dyn FnMut()) -> bool + Send + Sync + 'static,
     ) -> Result<Value, &'static str> {
         self.pending.fetch_add(1, Ordering::SeqCst);
         let _guard = Pending(&self.pending);
@@ -273,7 +277,13 @@ impl HostEnv for Env {
             device: peer.to_owned(),
             end,
         });
+        let (pins, device, key) = (self.pins.clone(), peer.to_owned(), key.to_owned());
         Ok(Box::new(TestLease {
+            current: Box::new(move || {
+                pins.lock().unwrap().get(&device).is_some_and(|pin| {
+                    pin.public_key == key && pin.kind == kind && pin.device_id == device
+                })
+            }),
             id,
             end: self.end.subscribe(),
             revoked,
@@ -327,7 +337,7 @@ async fn setup_kind(kind: DeviceKind) -> (Arc<Env>, HostHandle, Controller) {
                 .expect("load generated host identity"),
         ),
         name: watch::channel("Fleet host".to_owned()).0,
-        pins: Mutex::default(),
+        pins: Arc::default(),
         requests: Mutex::default(),
         outcome: watch::channel(Some(PairingOutcome::Approved)).0,
         end: watch::channel(None).0,

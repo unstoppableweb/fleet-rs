@@ -5666,7 +5666,10 @@ async fn a_moved_authority_epoch_refuses_the_turn_before_it_is_queued() {
     let stale = AuthorityEpoch::now(Arc::clone(&counter));
     counter.fetch_add(1, Ordering::SeqCst);
     let conn = super::test_registry::handle_of(&o.session).conn.clone();
-    let check = Arc::new(move || conn.pending_unlocked());
+    let check = Arc::new(move |_: &mut dyn FnMut()| {
+        assert!(!conn.pending_unlocked(), "Late authority");
+        false
+    });
     let last = AuthorityEpoch::now(counter.clone()).with_check(check);
     let input = TurnInput::text("late refusal");
     let turn = TurnId::new();

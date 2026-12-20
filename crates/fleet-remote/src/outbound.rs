@@ -182,8 +182,20 @@ struct State {
     last_push: Option<Instant>,
 }
 
+#[derive(Default)]
+pub(crate) struct HostInput {
+    pub(crate) closed: Mutex<bool>,
+    pub(crate) revoked: AtomicBool,
+}
+
+impl HostInput {
+    pub(crate) fn can_reply(&self) -> bool {
+        !self.revoked.load(Ordering::Acquire)
+    }
+}
+
 struct Session {
-    closing: Arc<AtomicBool>,
+    closing: Arc<HostInput>,
     transport: Arc<dyn Transport>,
     authorized: Box<dyn Fn() -> bool + Send + Sync>,
     // Whether a successful reply may still go out. Every successful reply
@@ -362,7 +374,7 @@ impl Outbound {
         transport: T,
         authorized: impl Fn() -> bool + Send + Sync + 'static,
         replies: impl Fn() -> bool + Send + Sync + 'static,
-        closing: Arc<AtomicBool>,
+        closing: Arc<HostInput>,
     ) -> QueuedTransport {
         QueuedTransport {
             outbound: self.clone(),
@@ -552,7 +564,7 @@ impl Transport for QueuedTransport {
     }
 
     fn close(&self, reason: CloseReason) {
-        self.session.closing.store(true, Ordering::Release);
+        *lock(&self.session.closing.closed) = true;
         let mut state = lock(&self.session.state);
         if state.closing.is_none() {
             state.closing = Some(reason);
@@ -1013,14 +1025,15 @@ mod tests {
         let (outbound, writer) = Outbound::start();
         let sent = Arc::new(Mutex::new(Vec::new()));
         let closed = Arc::new(AtomicBool::new(false));
-        let closing = Arc::new(AtomicBool::new(false));
+        let closing = Arc::new(HostInput::default());
+        let access = closing.clone();
         let transport = outbound.session_with_replies(
             Sink {
                 sent: Arc::clone(&sent),
                 closed: Arc::clone(&closed),
             },
             || true,
-            || true,
+            move || access.can_reply(),
             Arc::clone(&closing),
         );
         let mut held = Vec::new();
@@ -1038,6 +1051,7 @@ mod tests {
             transport
                 .send(&Value::object([
                     ("kind", Value::from("response")),
+                    ("ok", Value::Bool(true)),
                     ("value", Value::Null),
                 ]))
                 .unwrap();
@@ -1048,13 +1062,14 @@ mod tests {
                 ("name", Value::from("session.ended")),
             ]))
             .unwrap();
-        assert!(!closing.load(Ordering::Acquire));
-        transport.close(CloseReason::Revoked);
-        assert!(closing.load(Ordering::Acquire), "Input after close");
+        assert!(!*lock(&closing.closed));
+        transport.close(CloseReason::Closed);
+        assert!(*lock(&closing.closed), "Input after close");
         assert!(!closed.load(Ordering::Acquire));
         transport.closed().await;
         assert!(closed.load(Ordering::Relaxed));
         assert_eq!(lock(&sent).len(), ANSWERS + 1);
+        assert!(is_success(&lock(&sent)[0]), "Queued reply");
         assert_eq!(
             lock(&sent)
                 .last()

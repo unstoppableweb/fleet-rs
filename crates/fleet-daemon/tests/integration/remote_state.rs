@@ -1170,7 +1170,7 @@ async fn a_sign_in_to_another_account_ends_the_old_run_and_its_sessions() {
     // A sign-in to another account starts while the old key is still held.
     provider.second_account.store(true, Ordering::SeqCst);
     let started = rig.canopy.start().await.expect("start the second sign-in");
-    let lease = rig
+    let previous = rig
         .remote
         .admit(
             &controller.device_id,
@@ -1198,7 +1198,8 @@ async fn a_sign_in_to_another_account_ends_the_old_run_and_its_sessions() {
         .await
         .expect("finish the second sign-in");
     // The new account and key replace the old run and end its sessions.
-    tokio::time::timeout(Duration::from_secs(5), lease.ended())
+    assert!(!previous.pin_current());
+    tokio::time::timeout(Duration::from_secs(5), previous.ended())
         .await
         .expect("the old account's session ends");
     assert_ne!(
@@ -2254,6 +2255,11 @@ async fn self_revoke_keeps_only_the_requesting_lease_until_its_caller_closes() {
     rig.enable().await;
     let controller = request();
     pair(&rig.remote, controller.clone()).await;
+    let pin = &controller;
+    let prior = rig.remote.admit(&pin.device_id, &pin.public_key, pin.kind);
+    let prior = prior.unwrap();
+    pair(&rig.remote, controller.clone()).await;
+    assert!(!prior.pin_current());
     let requesting = rig
         .remote
         .admit(
@@ -2270,7 +2276,9 @@ async fn self_revoke_keeps_only_the_requesting_lease_until_its_caller_closes() {
             controller.kind,
         )
         .unwrap();
+    assert!(requesting.pin_current());
     rig.remote.revoke(&requesting).await.unwrap();
+    assert!(!requesting.pin_current() && !other.pin_current());
     assert_eq!(other.ended().await, LeaseEnd::Revoked);
     assert!(requesting.ended().now_or_never().is_none());
     assert!(rig.remote.pinned(&controller.device_id).is_none());

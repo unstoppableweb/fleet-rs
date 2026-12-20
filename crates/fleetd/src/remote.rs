@@ -66,6 +66,10 @@ struct DaemonLease {
 }
 
 impl Lease for DaemonLease {
+    fn pin_current(&self) -> bool {
+        self.inner.pin_current()
+    }
+
     fn id(&self) -> &str {
         self.inner.id()
     }
@@ -91,7 +95,7 @@ impl HostEnv for DaemonHostEnv {
         owner: &str,
         id: &str,
         command: &fleet_relay::codec::Value,
-        active: impl Fn() -> bool + Send + Sync + 'static,
+        active: impl Fn(&mut dyn FnMut()) -> bool + Send + Sync + 'static,
     ) -> Result<fleet_relay::codec::Value, &'static str> {
         use fleet_core::remote::MessagingChannel::Slack;
         use fleet_relay::codec::Value;

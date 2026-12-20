@@ -14793,6 +14793,11 @@ mod leases {
         assert_ne!(worker.await.unwrap(), runtime, "Checkout worker");
         assert!(!available, "Checkout drain");
         rig.kernel.worktrees.set_draining(target, false).unwrap();
+        let index = &rig.kernel.worktrees;
+        assert!(index.observe_checkout(target, || {}).await);
+        index.change_admin(target, None);
+        let missing = index.observe_checkout(target, || {}).await;
+        assert!(!missing, "Missing admin");
         rig.remove(true).await.unwrap();
         let missing = Err("Slack target worktree is not available on this computer.");
         for target in [rig.worktree, WorktreeId::new()] {
@@ -14872,9 +14877,9 @@ mod leases {
     async fn slack_checks_access_at_commit() {
         for action in [
             "open", "disable", "expire", "missing", "attached", "accept", "owner", "other",
-            "drain", "local", "retarget",
+            "drain", "local", "retarget", "swap", "logout",
         ] {
-            let accepted = matches!(action, "accept" | "owner" | "other");
+            let accepted = matches!(action, "accept" | "owner" | "other" | "logout");
             let moved = matches!(action, "missing" | "attached");
             let probe = Arc::new(Probe {
                 codex: true,
@@ -14921,11 +14926,23 @@ mod leases {
             });
             if let Some((run, owner)) = source.clone() {
                 let stale = Some((run.wrapping_sub(1), owner));
-                let old = remote.deliver_slack_for_run(stale, "one", "chat", "m", "hi", || true);
+                let old = remote.deliver_slack_for_run(stale, "one", "chat", "m", "hi", |_| true);
                 assert!(old.await.is_err(), "Stale host run");
             }
             let pause = (moved || action == "local").then(|| remote.pause_slack());
-            let active = move || now.load(Ordering::Acquire) < 1;
+            let service = remote.clone();
+            let trees = kernel.worktrees.clone();
+            let active = move |run: &mut dyn FnMut()| {
+                if now.load(Ordering::Acquire) == 0 {
+                    run();
+                    return true;
+                }
+                if now.swap(2, Ordering::AcqRel) == 1 {
+                    assert!(service.authority_held(), "Authority scope");
+                    assert!(trees.index_held(), "Index scope");
+                }
+                false
+            };
             let send = remote.deliver_slack_for_run(source, "one", "chat", "m", "hi", active);
             let change = async {
                 if let Some((ready, resume)) = pause {
@@ -14945,6 +14962,10 @@ mod leases {
                 paused.await.unwrap();
                 if action == "expire" {
                     clock.store(1, Ordering::Release);
+                } else if action == "swap" {
+                    kernel.worktrees.change_admin(target, Some("other"));
+                } else if action == "logout" {
+                    kernel.deps.canopy.sign_out(false).await.unwrap();
                 } else if action == "drain" {
                     kernel.worktrees.set_draining(target, true).unwrap();
                 } else if action == "retarget" {
@@ -14958,8 +14979,9 @@ mod leases {
             };
             let (reply, ()) = tokio::join!(send, change);
             let denied = probe.denied.load(Ordering::Acquire);
-            assert_eq!(denied, !accepted && !moved && action != "local");
-            let reason = if moved || action == "drain" {
+            let blocked = !accepted && !moved && action != "local";
+            assert_eq!(denied, blocked, "Case {action}");
+            let reason = if moved || matches!(action, "drain" | "swap") {
                 "Slack target worktree is not available on this computer."
             } else {
                 "This computer isn't listening for Slack mentions yet."
@@ -14982,9 +15004,12 @@ mod leases {
                 assert!(items[0].state.is_live(), "Local turn stopped");
                 assert!(remote.slack_slots_match(0).await);
             } else if accepted {
+                if action == "logout" {
+                    sign_in(&kernel.deps.canopy).await;
+                }
                 slack_settings(kernel, rig.worktree, true, true).await;
                 let retry = remote.deliver_slack("one", "chat", "m", "hi", || true);
-                let cached = retry.await.expect("Slack accepted reply");
+                let cached = retry.await.expect("Slack replay outcome: no reply");
                 assert_eq!(cached["outcome"], "already_applied", "Slack replay outcome");
                 assert_eq!(cached["entityId"], items[0].id.to_string());
             } else {
@@ -15183,6 +15208,8 @@ mod leases {
         let more = restored.deliver_slack("more", "new", "m", "hi", || true);
         let full = Err("Slack reached the limit of 3 sessions on this computer.");
         assert_eq!(more.await, full, "Slack capacity");
+        let index = &reopened.worktrees;
+        assert!(index.observe_checkout(rig.worktree, || {}).await);
         restored.advance_slack_time();
         let again = restored.deliver_slack("again", &thread, "m", "hi", || true);
         let resumed = again.await.unwrap();

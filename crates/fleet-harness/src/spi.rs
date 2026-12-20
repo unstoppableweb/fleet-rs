@@ -529,6 +529,8 @@ pub const DAEMON_ROUTED_TOOLS: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ModeEditId(pub u64);
 
+pub type CommitGate = Arc<dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync>;
+
 /// The authority a guarded input was last checked under: a
 /// daemon-wide counter that every lowering of an autonomy floor advances,
 /// and the value it had before that check. An adapter asks
@@ -541,7 +543,7 @@ pub struct ModeEditId(pub u64);
 pub struct AuthorityEpoch {
     counter: Arc<AtomicU64>,
     seen: u64,
-    extra: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    extra: Option<CommitGate>,
 }
 
 impl std::fmt::Debug for AuthorityEpoch {
@@ -572,7 +574,7 @@ impl AuthorityEpoch {
     }
 
     #[must_use]
-    pub fn with_check(mut self, check: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+    pub fn with_check(mut self, check: CommitGate) -> Self {
         self.extra = Some(check);
         self
     }
@@ -580,17 +582,30 @@ impl AuthorityEpoch {
     /// Whether no floor was lowered since this epoch was taken.
     #[must_use]
     pub fn is_current(&self) -> bool {
-        self.counter.load(Ordering::SeqCst) == self.seen
-            && self.extra.as_ref().is_none_or(|check| check())
+        Self::check(Some(self)).is_ok()
     }
 
     /// `Err(AuthorityChanged)` unless [`AuthorityEpoch::is_current`]; `Ok`
     /// for no epoch (an input with no guard).
     pub fn check(epoch: Option<&Self>) -> Result<(), HarnessError> {
-        match epoch {
-            Some(epoch) if !epoch.is_current() => Err(HarnessError::AuthorityChanged),
-            _ => Ok(()),
+        Self::commit(epoch, || {})
+    }
+
+    pub fn commit(epoch: Option<&Self>, action: impl FnOnce()) -> Result<(), HarnessError> {
+        let mut pending = Some(action);
+        let mut submit = || {
+            if epoch.is_none_or(|auth| auth.counter.load(Ordering::SeqCst) == auth.seen)
+                && let Some(run) = pending.take()
+            {
+                run();
+            }
+        };
+        if let Some(check) = epoch.and_then(|auth| auth.extra.as_ref()) {
+            check(&mut submit);
+        } else {
+            submit();
         }
+        pending.map_or(Ok(()), |_| Err(HarnessError::AuthorityChanged))
     }
 }
 

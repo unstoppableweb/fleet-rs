@@ -354,12 +354,8 @@ impl SessionManager {
         self.env.worktrees.wait_ready().await
     }
 
-    pub(crate) async fn verify_checkout(&self, id: WorktreeId) -> bool {
-        self.env.worktrees.verify_checkout(id).await
-    }
-
-    pub(crate) fn is_leaseable_now(&self, id: WorktreeId) -> bool {
-        self.env.worktrees.is_leaseable_now(id)
+    pub(crate) fn worktrees(&self) -> &Arc<WorktreeService> {
+        &self.env.worktrees
     }
 
     /// Lists sessions.
