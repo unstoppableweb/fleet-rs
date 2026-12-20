@@ -33,7 +33,7 @@ use fleet_core::model::{
     Session, SessionState, UsageLimitKind,
 };
 use fleet_core::scheduled::{ScheduledBy, ScheduledSend, ScheduledState};
-use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_HOME_ENV};
+use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_HOME_ENV, SESSION_ID_ENV};
 use fleet_core::{EndpointId, SessionId, TurnId};
 use fleet_daemon::bus::{Delivery, Subscription};
 use fleet_daemon::config::Limits;
@@ -5773,6 +5773,7 @@ async fn gemini_and_native_antigravity_cannot_switch_auth_homes() {
     let expected_env = [
         ("CARGO_BUILD_JOBS".into(), Some("8".into())),
         (SESSION_CREDENTIAL_ENV.into(), None),
+        (SESSION_ID_ENV.into(), None),
         (
             SESSION_HOME_ENV.into(),
             Some(home_chain.into_string().unwrap()),
