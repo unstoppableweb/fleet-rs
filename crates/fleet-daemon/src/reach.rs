@@ -105,6 +105,8 @@ impl QueuedAuthority {
 
 /// Rechecks authorization immediately before each attempt to start a turn.
 pub type SendGuard = Arc<dyn Fn() -> BoxFuture<'static, ServiceResult<()>> + Send + Sync>;
+pub type Grant = (PermissionMode, HarnessProcesses);
+pub(crate) type CommitCheck = fleet_harness::spi::CommitGate;
 
 /// Shared authority checks for socket requests and scheduled delivery.
 #[derive(Debug)]
@@ -377,6 +379,19 @@ impl Reach {
             "answer an approval without a full_access caller floor for session"
         };
         Err(refusal(&format!("{reason} {target}"), ceiling, floor, auth))
+    }
+
+    pub(crate) fn replacement_floor(
+        &self,
+        session: SessionId,
+        previous: ProcessIdentity,
+        recorded: PermissionMode,
+    ) -> Option<PermissionMode> {
+        match self.credentials.process_authority(previous) {
+            Some((served, _)) if served.contains(&session) => None,
+            Some((_, sticky)) => Some(lower(recorded, sticky)),
+            None => Some(recorded),
+        }
     }
 
     /// Rechecks a scheduled send's recorded authority against current floors.

@@ -4,7 +4,10 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     future::pending,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -835,10 +838,14 @@ struct SecureSessionInner {
     router: Weak<Mutex<ManagerState>>,
     write_cap: usize,
     memory: Arc<MemoryBudget>,
+    serial: Arc<Mutex<()>>,
+    closing: Arc<AtomicBool>,
     state: Mutex<SecureSessionState>,
 }
 
 struct SecureSessionState {
+    serial: Arc<Mutex<()>>,
+    closing: Arc<AtomicBool>,
     sealer: Sealer,
     opener: Opener,
     assembler: Assembler,
@@ -1013,6 +1020,19 @@ impl std::fmt::Debug for SecureSession {
 }
 
 impl SecureSession {
+    pub fn is_closing(&self) -> bool {
+        self.inner.closing.load(Ordering::Acquire)
+    }
+
+    pub fn with_open_input(&self, action: impl FnOnce()) -> bool {
+        let _guard = lock(&self.inner.serial);
+        if self.is_closing() {
+            return false;
+        }
+        action();
+        true
+    }
+
     /// Returns whether this session has already closed.
     pub fn is_closed(&self) -> bool {
         lock(&self.inner.state).closed.is_some()
@@ -1055,6 +1075,8 @@ impl SecureSession {
             peer: established.peer.clone(),
             session_id: established.session_id,
         };
+        let serial = Arc::new(Mutex::new(()));
+        let closing = Arc::new(AtomicBool::new(false));
         let secure_session = Self {
             inner: Arc::new(SecureSessionInner {
                 key: key.clone(),
@@ -1062,7 +1084,11 @@ impl SecureSession {
                 relay,
                 router: Arc::downgrade(router),
                 write_cap: options.write_cap.min(MAX_SESSION_WRITE_BYTES),
+                serial: serial.clone(),
+                closing: Arc::clone(&closing),
                 state: Mutex::new(SecureSessionState {
+                    serial,
+                    closing,
                     sealer,
                     opener,
                     assembler: Assembler::new(message::MAX_READ_BYTES),
@@ -1118,6 +1144,9 @@ impl SecureSession {
     fn close_after_received(&self, reason: CloseReason) {
         let mut state = lock(&self.inner.state);
         if state.closed.is_none() && state.close_after.is_none() {
+            let serial = lock(&state.serial);
+            state.closing.store(true, Ordering::Release);
+            drop(serial);
             state.close_after = Some(reason);
             state.decoder = None;
         }
@@ -1282,6 +1311,8 @@ fn mark_closed(
     if state.closed.is_some() {
         return None;
     }
+    let _guard = lock(&state.serial);
+    state.closing.store(true, Ordering::Release);
     state.closed = Some(reason);
     state.assembler = Assembler::new(message::MAX_READ_BYTES);
     state.reassembly.resize(0);
@@ -2354,6 +2385,8 @@ mod tests {
         let (sealer, opener) =
             channel::pair(&keys, handshake::Role::Responder, &SessionId([0; 16])).unwrap();
         Mutex::new(SecureSessionState {
+            serial: Arc::default(),
+            closing: Arc::default(),
             sealer,
             opener,
             assembler: Assembler::new(message::MAX_READ_BYTES),
@@ -2384,6 +2417,9 @@ mod tests {
         let stub = StubRelay::start().await.unwrap();
         let controller = Controller::new(&stub, DeviceKind::Browser).await.unwrap();
         let (sender, receiver) = mpsc::channel(INBOUND_CAPACITY);
+        let state = state_on(sender);
+        let closing = lock(&state).closing.clone();
+        let serial = lock(&state).serial.clone();
         let session = SecureSession {
             inner: Arc::new(SecureSessionInner {
                 key: SessionKey {
@@ -2395,7 +2431,9 @@ mod tests {
                 router: Weak::new(),
                 write_cap: MAX_SESSION_WRITE_BYTES,
                 memory: MemoryBudget::new(64),
-                state: state_on(sender),
+                serial,
+                closing,
+                state,
             }),
         };
         (stub, controller, session, receiver)
@@ -2503,7 +2541,12 @@ mod tests {
                 .await
         });
         wait_for_reservation(&session, 1).await;
+        assert!(session.with_open_input(|| {
+            assert!(session.inner.serial.try_lock().is_err(), "Input scope");
+        }));
         session.close_after_received(CloseReason::PeerClosed);
+        assert!(session.is_closing(), "Input during drain");
+        assert!(!session.with_open_input(|| unreachable!()));
 
         tokio::select! {
             refused = rpc.request("ask", Value::Null, RequestTimeout::Never) => {

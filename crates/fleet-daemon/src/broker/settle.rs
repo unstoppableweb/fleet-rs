@@ -103,6 +103,11 @@ pub(super) async fn consume(inner: Weak<Inner>, mut rx: mpsc::UnboundedReceiver<
             } => {
                 inner.on_uncharged_release(session, turn, wake);
             }
+            HookEvent::BackgroundReclaimed {
+                child,
+                parent,
+                processes,
+            } => inner.queue_reclaim(child, parent, processes).await,
             HookEvent::End {
                 event,
                 scope,
@@ -1302,6 +1307,7 @@ impl Inner {
         if !ended {
             return scope;
         }
+        st.terminal_epoch = st.terminal_epoch.wrapping_add(1);
         if delivery {
             st.senders.remove(&ev.session);
             st.cancel_waiting_person_sends(ev.session);

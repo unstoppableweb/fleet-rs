@@ -205,6 +205,7 @@ async fn compaction_lifecycle_keeps_wire_order_after_prompt_reply_timeout() {
                 summary: None,
             },
             fleet,
+            None,
         )
         .unwrap();
     let request = server.expect("turn/start").await;

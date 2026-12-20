@@ -12,6 +12,8 @@ use std::{
 
 use data_encoding::BASE64URL_NOPAD;
 use fleet_canopy::{CanopyError, Origin};
+use fleet_core::SessionId;
+use fleet_core::remote::MessagingChannel::{self, Slack};
 use fleet_core::{
     Timestamp,
     remote::{
@@ -30,6 +32,7 @@ use fleet_store::{Store, WriteCmd};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, watch};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use zeroize::Zeroizing;
 
@@ -43,6 +46,44 @@ use crate::{
 
 const PAIRING_TTL: Duration = Duration::from_secs(180);
 const MAX_PENDING: usize = 16;
+
+const SLACK_OFF: &str = "This computer isn't listening for Slack mentions yet.";
+const MISSING: &str = "Slack target worktree is not available on this computer.";
+const RATE: &str = "Slack message rate limit reached. Try again shortly.";
+const REFUSED: &str = "Slack message could not be delivered.";
+type SlackReply = Result<serde_json::Value, &'static str>;
+type SlackThreads = HashMap<String, HashMap<String, fleet_core::SessionId>>;
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SlackIndex {
+    Accounts(SlackThreads),
+    Unscoped {
+        #[serde(flatten)]
+        _chats: HashMap<String, fleet_core::SessionId>,
+    },
+}
+
+struct SlackPending {
+    source: Option<(u64, String)>,
+    active: crate::reach::CommitCheck,
+    account: String,
+    id: String,
+    result: watch::Receiver<Option<SlackReply>>,
+    cancel: CancellationToken,
+}
+
+#[derive(Default)]
+struct SlackState {
+    threads: SlackThreads,
+    recent: std::collections::VecDeque<(String, serde_json::Value)>,
+    last: Option<std::time::Instant>,
+    #[cfg(feature = "test-support")]
+    clock: Option<std::time::Instant>,
+    #[cfg(feature = "test-support")]
+    before_send: Option<(oneshot::Sender<SessionId>, oneshot::Receiver<()>)>,
+    pending: Option<Arc<SlackPending>>,
+}
 
 /// One live host generation. Secret bytes are zeroized and never formatted.
 #[derive(Clone)]
@@ -210,9 +251,12 @@ fn is_false(value: &bool) -> bool {
 }
 struct LiveSession {
     display: RemoteSession,
+    public_key: String,
+    pinned: Arc<AtomicBool>,
     end: watch::Sender<Option<LeaseEnd>>,
 }
 struct Inner {
+    slack: SlackState,
     settings: Settings,
     messaging: RemoteMessaging,
     identity: Option<(PublicIdentity, Zeroizing<Vec<u8>>)>,
@@ -242,6 +286,7 @@ struct Inner {
 
 /// Owns durable settings, identity and pins, and the atomic authorization fence.
 pub struct RemoteService {
+    pub(crate) sessions: OnceLock<Weak<crate::sessions::SessionManager>>,
     origin: Origin,
     store: Store,
     vault: Arc<dyn Vault>,
@@ -286,7 +331,12 @@ impl RemoteService {
                 .filter(|stored| !stored.staged)
                 .map(|stored| stored.pin)
                 .collect();
+        let threads = match load(&store, format!("remote.slack/{}", origin.key())).await? {
+            Some(SlackIndex::Accounts(map)) => map,
+            _ => HashMap::new(),
+        };
         let service = Arc::new(Self {
+            sessions: OnceLock::new(),
             origin,
             store,
             vault,
@@ -297,6 +347,10 @@ impl RemoteService {
             run: watch::channel(None).0,
             name: watch::channel(settings.name.clone()).0,
             inner: Mutex::new(Inner {
+                slack: SlackState {
+                    threads,
+                    ..SlackState::default()
+                },
                 settings,
                 messaging,
                 identity: None,
@@ -355,6 +409,396 @@ impl RemoteService {
         self.inner.lock().messaging.clone()
     }
 
+    pub fn messaging_active_for_run(&self, run: u64, channel: MessagingChannel) -> bool {
+        let inner = self.inner.lock();
+        Self::live(&inner) && inner.generation == run && inner.messaging.active(channel)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn pause_slack(&self) -> (oneshot::Receiver<SessionId>, oneshot::Sender<()>) {
+        let (send, ready) = oneshot::channel();
+        let (resume, wait) = oneshot::channel();
+        self.inner.lock().slack.before_send = Some((send, wait));
+        (ready, resume)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn advance_slack_time(&self) {
+        let state = &mut self.inner.lock().slack;
+        let last = state.last.unwrap_or_else(std::time::Instant::now);
+        state.clock = Some(last + Duration::from_secs(2));
+    }
+
+    #[cfg(feature = "test-support")]
+    pub async fn slack_slots_match(&self, count: usize) -> bool {
+        let key = format!("remote.slack/{}", self.origin.key());
+        let Ok(Some(rows)) = load::<SlackThreads>(&self.store, key).await else {
+            return false;
+        };
+        rows == self.inner.lock().slack.threads
+            && rows.values().all(|threads| !threads.is_empty())
+            && rows.values().map(HashMap::len).sum::<usize>() == count
+    }
+
+    pub fn check_slack_text(text: &str) -> Result<(), &'static str> {
+        if text.chars().take(4001).count() > 4000 {
+            return Err("Slack message exceeds the 4,000-character limit.");
+        }
+        Ok(())
+    }
+
+    fn slack_owner(inner: &Inner, source: Option<&(u64, String)>) -> bool {
+        let Some((run, id)) = source else {
+            return cfg!(feature = "test-support");
+        };
+        Self::live(inner)
+            && inner.generation == *run
+            && inner.sessions.get(id).is_some_and(|session| {
+                inner.pins.iter().any(|pin| {
+                    pin.device_id == session.display.device
+                        && pin.kind == session.display.kind
+                        && pin.public_key == session.public_key
+                        && admissible(inner, pin)
+                        && session.pinned.load(Ordering::Acquire)
+                })
+            })
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn authority_held(&self) -> bool {
+        self.inner.try_lock().is_none()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub async fn deliver_slack(
+        self: &Arc<Self>,
+        id: &str,
+        thread: &str,
+        message: &str,
+        text: &str,
+        active: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> SlackReply {
+        self.deliver_slack_for_run(None, id, thread, message, text, move |run| {
+            if !active() {
+                return false;
+            }
+            run();
+            true
+        })
+        .await
+    }
+
+    pub async fn deliver_slack_for_run(
+        self: &Arc<Self>,
+        source: Option<(u64, String)>,
+        id: &str,
+        thread: &str,
+        message: &str,
+        text: &str,
+        active: impl Fn(&mut dyn FnMut()) -> bool + Send + Sync + 'static,
+    ) -> SlackReply {
+        Self::check_slack_text(text)?;
+        let invalid = |key: &str| !(1..=1024).contains(&key.len());
+        if text.trim().is_empty() || [id, thread, message].into_iter().any(invalid) {
+            return Err(REFUSED);
+        }
+        let (mut result, duplicate) = {
+            let mut inner = self.inner.lock();
+            if inner.stopped
+                || !inner.messaging.active(Slack)
+                || !Self::slack_owner(&inner, source.as_ref())
+                || (source.is_some() && !active(&mut || {}))
+            {
+                return Err(SLACK_OFF);
+            }
+            let target = inner.messaging.channels.get("slack").ok_or(SLACK_OFF)?;
+            let worktree = target.worktree.ok_or(MISSING)?;
+            let model = target.model.clone();
+            let account = inner.auth.as_ref().ok_or(SLACK_OFF)?.account.clone();
+            let state = &mut inner.slack;
+            if let Some((_, reply)) = state
+                .recent
+                .iter()
+                .find(|(owner, reply)| owner == &account && reply["commandId"] == id)
+            {
+                return Ok(reply.clone());
+            }
+            if let Some(current) = &state.pending {
+                if current.account != account || current.id != id {
+                    return Err(RATE);
+                }
+                (current.result.clone(), true)
+            } else {
+                let now = std::time::Instant::now();
+                #[cfg(feature = "test-support")]
+                let now = state.clock.unwrap_or(now);
+                if state
+                    .last
+                    .is_some_and(|last| now.duration_since(last).as_secs() < 2)
+                {
+                    return Err(RATE);
+                }
+                state.last = Some(now);
+                let (done, result) = watch::channel(None);
+                let pending = Arc::new(SlackPending {
+                    source,
+                    active: Arc::new(active),
+                    account,
+                    id: id.to_owned(),
+                    result: result.clone(),
+                    cancel: CancellationToken::new(),
+                });
+                state.pending = Some(Arc::clone(&pending));
+                let owner = Arc::clone(self);
+                let (thread, text) = (thread.to_owned(), text.to_owned());
+                let mut reply = serde_json::json!({"commandId": id, "revision": 0, "worktreeId": worktree,
+                    "messageId": message, "outcome":"already_applied"});
+                self.tasks.spawn(async move {
+                    let send = owner.send_slack(&pending, thread, text, worktree, model);
+                    let sent = send.await;
+                    let mut inner = owner.inner.lock();
+                    let state = &mut inner.slack;
+                    if matches!(&state.pending, Some(current) if Arc::ptr_eq(current, &pending)) {
+                        state.pending = None;
+                    }
+                    let recorded = sent.map(|session| {
+                        reply["entityId"] = session.to_string().into();
+                        let entry = (pending.account.clone(), reply.clone());
+                        state.recent.push_front(entry);
+                        state.recent.truncate(256);
+                        reply
+                    });
+                    let cancelled = pending.cancel.is_cancelled();
+                    done.send_replace(Some(if cancelled { Err(SLACK_OFF) } else { recorded }));
+                });
+                (result, false)
+            }
+        };
+        result.changed().await.map_err(|_| REFUSED)?;
+        let mut reply = result.borrow().clone().ok_or(REFUSED)??;
+        if !duplicate {
+            reply["outcome"] = "applied".into();
+            reply["delivery"] = "accepted".into();
+        }
+        Ok(reply)
+    }
+
+    async fn send_slack(
+        self: &Arc<Self>,
+        pending: &SlackPending,
+        thread: String,
+        text: String,
+        worktree: fleet_core::WorktreeId,
+        model: Option<String>,
+    ) -> Result<SessionId, &'static str> {
+        use crate::ctx::{Caller, RemoteCaller};
+        use fleet_core::event::TurnInput;
+        use fleet_core::model::{HarnessKind, HarnessRef, WorktreeState};
+        use fleet_core::model::{PermissionMode::Ask, SessionState::Parked};
+        use fleet_protocol::error::ErrorCode::NotFound;
+        let sessions = self.sessions.get().and_then(Weak::upgrade).ok_or(REFUSED)?;
+        sessions.wait_for_worktrees().await.map_err(|_| REFUSED)?;
+        let commit = self.commit.lock().await;
+        let mut accounts = self.inner.lock().slack.threads.clone();
+        drop(commit);
+        let target = self
+            .store
+            .read(move |db| fleet_store::worktrees::get(db, worktree))
+            .await
+            .map_err(|_| MISSING)?;
+        if !target.is_some_and(|row| row.state == WorktreeState::Ready) {
+            return Err(MISSING);
+        }
+        let trees = sessions.worktrees();
+        let verified = trees.verify_checkout(worktree).await.ok_or(MISSING)?;
+        let mut ctx = RequestCtx::internal();
+        ctx.cancel = pending.cancel.child_token();
+        ctx.caller = Caller::Remote(RemoteCaller { controller: None });
+        let owner = Arc::clone(self);
+        let (account, cancel) = (pending.account.clone(), pending.cancel.clone());
+        let active = pending.active.clone();
+        let source = pending.source.clone();
+        let authorize: crate::reach::CommitCheck = Arc::new(move |action| {
+            let inner = owner.inner.lock();
+            let settings = &inner.messaging;
+            !inner.stopped
+                && !cancel.is_cancelled()
+                && matches!(&inner.auth, Some(auth) if auth.account == account)
+                && settings.active(Slack)
+                && settings.channels.get("slack").and_then(|row| row.worktree) == Some(worktree)
+                && Self::slack_owner(&inner, source.as_ref())
+                && active(action)
+        });
+        let allowed = || authorize(&mut || {});
+        let mut worktrees = HashMap::new();
+        let mut dead = HashSet::new();
+        for &id in accounts.values().flat_map(HashMap::values) {
+            let keep = match sessions.get(id).await {
+                Ok(row) => {
+                    worktrees.insert(id, row.worktree_id);
+                    let parked = if !row.hidden
+                        && row.state == Parked
+                        && let Some(target) = row.worktree_id
+                    {
+                        self.store
+                            .read(move |db| fleet_store::worktrees::get(db, target))
+                            .await
+                            .map_err(|_| REFUSED)?
+                            .is_some_and(|tree| tree.state == WorktreeState::Ready)
+                    } else {
+                        false
+                    };
+                    !row.hidden && (row.state.is_live() || parked)
+                }
+                Err(error) if error.code == NotFound => false,
+                Err(_) => return Err(REFUSED),
+            };
+            if !keep {
+                dead.insert(id);
+            }
+        }
+        let prune = |_: &String, threads: &mut HashMap<_, _>| {
+            threads.retain(|_, id| !dead.contains(id));
+            !threads.is_empty()
+        };
+        if !dead.is_empty() {
+            let _commit = self.commit.lock().await;
+            accounts.clone_from(&self.inner.lock().slack.threads);
+            accounts.retain(prune);
+            self.save("slack", &accounts).await.map_err(|_| REFUSED)?;
+            self.inner.lock().slack.threads.clone_from(&accounts);
+        }
+        let threads = accounts.get(&pending.account);
+        let thread = format!("{worktree}:{thread}");
+        let mut created = false;
+        let id = if let Some(&id) = threads.and_then(|map| map.get(&thread))
+            && worktrees.get(&id).copied().flatten() == Some(worktree)
+        {
+            id
+        } else {
+            if accounts.values().map(HashMap::len).sum::<usize>() >= 3 {
+                return Err("Slack reached the limit of 3 sessions on this computer.");
+            }
+            if !allowed() {
+                return Err(SLACK_OFF);
+            }
+            let request = fleet_protocol::request::CreateSession {
+                harness: HarnessRef::new(HarnessKind::Codex),
+                worktree: Some(worktree),
+                model: model.map(Into::into),
+                permission_mode: Some(Ask),
+                initial_prompt: None,
+                cwd: None,
+                select: None,
+                speed: None,
+                reasoning_effort: None,
+                endpoint: None,
+                title: None,
+                labels: fleet_core::session_labels::SessionLabels::default(),
+                mcp_servers: None,
+                no_endpoint: false,
+                plugins: None,
+                disabled_skills: Vec::new(),
+            };
+            let id = match sessions.create(&ctx, request).await {
+                Ok(row) => row.id,
+                Err(error) if error.code == NotFound => return Err(MISSING),
+                Err(_) => return Err(REFUSED),
+            };
+            let commit = self.commit.lock().await;
+            let previous = self.inner.lock().slack.threads.clone();
+            if !allowed() {
+                drop(commit);
+                sessions.stop_if_unused(id).await;
+                return Err(SLACK_OFF);
+            }
+            accounts.clone_from(&previous);
+            let chats = accounts.entry(pending.account.clone()).or_default();
+            chats.insert(thread.clone(), id);
+            if self.save("slack", &accounts).await.is_err() {
+                drop(commit);
+                sessions.stop_if_unused(id).await;
+                return Err(REFUSED);
+            }
+            if !allowed() {
+                if self.save("slack", &previous).await.is_err() {
+                    tracing::warn!("Could not restore Slack chats");
+                }
+                drop(commit);
+                sessions.stop_if_unused(id).await;
+                return Err(SLACK_OFF);
+            }
+            self.inner.lock().slack.threads = accounts;
+            created = true;
+            id
+        };
+        let mut input = TurnInput::text(text).from_origin(fleet_core::handoff::InputOrigin::Fleet);
+        input.meta.set_source(ctx.sent_source(None).ok_or(REFUSED)?);
+        let manager = Arc::clone(&sessions);
+        let check = authorize.clone();
+        let expected = Arc::new(verified.clone());
+        let guard: crate::reach::SendGuard = Arc::new(move || {
+            let manager = Arc::clone(&manager);
+            let allowed = Arc::clone(&check);
+            let expected = expected.clone();
+            Box::pin(async move {
+                let row = manager.get(id).await?;
+                let ceiling = manager.autonomy(id, row.permission_mode).ceiling;
+                if manager.worktrees().verify_checkout(worktree).await.as_ref() != Some(&*expected)
+                    || !allowed(&mut || {})
+                    || row.hidden
+                    || row.worktree_id != Some(worktree)
+                    || !ceiling.within(Ask)
+                {
+                    return Err(ServiceError::unavailable(REFUSED).not_sent());
+                }
+                Ok(())
+            })
+        });
+        let index = trees.clone();
+        let check = authorize.clone();
+        let current = Arc::new(move |action: &mut dyn FnMut()| {
+            let mut sent = false;
+            index.with_verified_checkout(worktree, &verified, &mut || sent = check(action));
+            sent
+        });
+        #[cfg(feature = "test-support")]
+        {
+            let pause = self.inner.lock().slack.before_send.take();
+            if let Some((ready, wait)) = pause {
+                let _ = ready.send(id);
+                let _ = wait.await;
+            }
+        }
+        let send = sessions.send_checked(&ctx, id, input, guard, current);
+        if let Err(error) = send.await {
+            if created && (error.not_sent || !allowed()) {
+                let commit = self.commit.lock().await;
+                let mut rows = self.inner.lock().slack.threads.clone();
+                if let Some(chats) = rows.get_mut(&pending.account)
+                    && chats.get(&thread) == Some(&id)
+                {
+                    chats.remove(&thread);
+                    rows.retain(|_, chats| !chats.is_empty());
+                    if self.save("slack", &rows).await.is_err() {
+                        tracing::warn!("Could not save Slack chats after refusal");
+                    }
+                    self.inner.lock().slack.threads = rows;
+                }
+                drop(commit);
+                sessions.stop_if_unused(id).await;
+            }
+            return Err(if !allowed() {
+                SLACK_OFF
+            } else if trees.verify_checkout(worktree).await.is_none() {
+                MISSING
+            } else {
+                REFUSED
+            });
+        }
+        Ok(id)
+    }
+
     async fn set_remote_messaging(
         self: &Arc<Self>,
         mut change: MessagingChange,
@@ -383,7 +827,17 @@ impl RemoteService {
                 return Ok(settings);
             }
             owner.save("messaging", &settings).await?;
-            owner.inner.lock().messaging.clone_from(&settings);
+            let mut inner = owner.inner.lock();
+            let old = inner.messaging.channels.get("slack");
+            let new = settings.channels.get("slack");
+            let changed = (inner.messaging.master && !settings.master)
+                || (old.is_some_and(|row| row.enabled) && !new.is_some_and(|row| row.enabled))
+                || old.and_then(|row| row.worktree) != new.and_then(|row| row.worktree);
+            inner.messaging.clone_from(&settings);
+            if changed {
+                Self::cancel_slack(&mut inner);
+            }
+            drop(inner);
             owner.announce();
             Ok(settings)
         })
@@ -433,10 +887,28 @@ impl RemoteService {
     fn live(inner: &Inner) -> bool {
         inner.settings.enabled && inner.identity.is_some() && inner.auth.is_some() && !inner.stopped
     }
+    fn cancel_inactive(&self) {
+        let inner = self.inner.lock();
+        if let Some(pending) = inner.slack.pending.clone()
+            && (!Self::slack_owner(&inner, pending.source.as_ref())
+                || !(pending.active)(&mut || {}))
+        {
+            drop(inner);
+            pending.cancel.cancel();
+        }
+    }
+
+    fn cancel_slack(inner: &mut Inner) {
+        if let Some(pending) = &inner.slack.pending {
+            pending.cancel.cancel();
+        }
+    }
     fn end_sessions(inner: &mut Inner, reason: LeaseEnd) {
         for (_, session) in inner.sessions.drain() {
+            session.pinned.store(false, Ordering::Release);
             session.end.send_replace(Some(reason));
         }
+        Self::cancel_slack(inner);
     }
     // A request whose approval is saving is left in place: its commit
     // answers it, so the host and the person always get the same outcome.
@@ -491,12 +963,15 @@ impl RemoteService {
         let auth = auth.filter(|auth| inner.suspended_auth != Some(auth.epoch));
         let changed = inner.auth != auth || (!inner.stopped && shutdown);
         if inner.auth != auth {
+            if inner.auth.as_ref().map(|old| &old.account) != auth.as_ref().map(|to| &to.account) {
+                inner.slack.last = None;
+            }
+            inner.auth = auth;
             inner.pairing_window = None;
             self.run.send_replace(None);
             Self::end_sessions(&mut inner, LeaseEnd::Disabled);
             Self::cancel_pending(&mut inner);
         }
-        inner.auth = auth;
         inner.stopped |= shutdown;
         self.sync_run(&mut inner);
         // While Remote Control is off its public state stays `off` whatever
@@ -978,6 +1453,9 @@ impl RemoteService {
         }
         // Apply only this pin: a removal of another device during the saves
         // already changed memory, and its own save follows this one.
+        if admissible(&inner, &pin) {
+            Self::unpin(&inner, &pin.device_id);
+        }
         inner.pins.retain(|other| !same(other));
         inner.pins.push(pin);
         PairingOutcome::Approved
@@ -1217,11 +1695,9 @@ impl RemoteService {
             if let Some(id) = except {
                 // `pair.revoke`: its session must still be live, under this
                 // lock, so an ended session cannot remove a pin.
-                if inner
-                    .sessions
-                    .get(id)
-                    .is_none_or(|session| session.display.device != device)
-                {
+                if inner.sessions.get(id).is_none_or(|session| {
+                    session.display.device != device || !session.pinned.load(Ordering::Acquire)
+                }) {
                     return Err(ServiceError::conflict("Remote session already ended"));
                 }
             } else if !inner
@@ -1243,6 +1719,7 @@ impl RemoteService {
             let epoch = inner.removal_epochs.entry(key.clone()).or_default();
             *epoch = epoch.wrapping_add(1);
             let account = key.0.clone();
+            Self::unpin(&inner, device);
             inner.pins.retain(|p| {
                 !(p.device_id == device && p.account.as_deref() == Some(account.as_str()))
             });
@@ -1268,6 +1745,7 @@ impl RemoteService {
             }
             key
         };
+        self.cancel_inactive();
         self.announce();
         let _commit = self.commit.lock().await;
         let pins = self.inner.lock().pins.clone();
@@ -1309,6 +1787,14 @@ impl RemoteService {
         self.admit_in(Some(run), device_id, public_key, kind)
     }
 
+    fn unpin(inner: &Inner, device: &str) {
+        for session in inner.sessions.values() {
+            if session.display.device == device {
+                session.pinned.store(false, Ordering::Release);
+            }
+        }
+    }
+
     fn admit_in(
         self: &Arc<Self>,
         run: Option<u64>,
@@ -1339,11 +1825,17 @@ impl RemoteService {
             started_at: Timestamp::now(),
         };
         let (end, ended) = watch::channel(None);
-        inner
-            .sessions
-            .insert(id.clone(), LiveSession { display, end });
+        let pinned = Arc::new(AtomicBool::new(true));
+        let session = LiveSession {
+            display,
+            public_key: public_key.to_owned(),
+            pinned: pinned.clone(),
+            end,
+        };
+        inner.sessions.insert(id.clone(), session);
         self.announce();
         Ok(SessionLease {
+            pinned,
             id,
             device: device_id.to_owned(),
             service: Arc::clone(self),
@@ -1353,13 +1845,14 @@ impl RemoteService {
 
     /// Ends exactly one live session.
     pub fn disconnect_remote_session(&self, session: &str) -> ServiceResult<RemoteControl> {
-        let ended = self
-            .inner
-            .lock()
+        let mut inner = self.inner.lock();
+        let ended = inner
             .sessions
             .remove(session)
             .ok_or_else(|| ServiceError::not_found("Remote session"))?;
         ended.end.send_replace(Some(LeaseEnd::Disconnected));
+        drop(inner);
+        self.cancel_inactive();
         self.announce();
         Ok(self.get_remote_control())
     }
@@ -1507,12 +2000,17 @@ impl Drop for PairingGuard {
 /// One live session. Dropping it deregisters and announces the change.
 #[derive(Debug)]
 pub struct SessionLease {
+    pinned: Arc<AtomicBool>,
     id: String,
     device: String,
     service: Arc<RemoteService>,
     ended: watch::Receiver<Option<LeaseEnd>>,
 }
 impl SessionLease {
+    pub fn pin_current(&self) -> bool {
+        self.pinned.load(Ordering::Acquire)
+    }
+
     /// Opaque public session id.
     pub fn id(&self) -> &str {
         &self.id
@@ -1551,6 +2049,7 @@ impl Drop for SessionLease {
             .remove(&self.id)
             .is_some()
         {
+            self.service.cancel_inactive();
             self.service.announce();
         }
     }

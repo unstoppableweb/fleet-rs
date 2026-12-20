@@ -1290,11 +1290,12 @@ enum MailPhase {
     },
 }
 
-/// The verdict records the adapter result for one submission.
+/// The verdict records the adapter or provider result for one submission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MailVerdict {
     Sent,
     Refused,
+    Cancelled,
     Unknown,
 }
 
@@ -1304,7 +1305,7 @@ pub(crate) enum MailEvidence {
     WriterResult(Uuid, InputCommit),
     Submit(Uuid),
     Adapter(Uuid, MailVerdict),
-    Receipt(Uuid, Option<fleet_core::ItemId>),
+    Receipt(Uuid, MailVerdict),
 }
 
 pub(super) type MailWait = (ActorLife, tokio_util::sync::DropGuard);
@@ -1353,6 +1354,7 @@ pub(crate) enum Away {
 /// Everything under the broker's mutex.
 #[derive(Default)]
 pub(crate) struct State {
+    pub(super) terminal_epoch: u64,
     pub(crate) trees: HashMap<SessionId, Tree>,
     pub(crate) runs: HashMap<SessionId, Run>,
     pub(super) idle_wait_grants: HashMap<SessionId, (crate::sessions::OwnedEnd, u64)>,
@@ -1369,6 +1371,8 @@ pub(crate) struct State {
     pub(crate) mail: HashMap<SessionId, VecDeque<Mail>>,
     // The claimed prefix stays in the queue and counts against both caps.
     mail_claims: HashMap<SessionId, MailClaim>,
+    // A refusal holds the prefix through idle wakes until new mail or a person turn.
+    pub(super) mail_refused: HashSet<SessionId>,
     pub(super) mail_waits: HashMap<SessionId, MailWait>,
     /// Parents that cannot take a notice now (see [`Away`]).
     pub(crate) away: HashMap<SessionId, Away>,
@@ -2184,6 +2188,9 @@ impl State {
         on_idle: bool,
         actor: Option<crate::sessions::MailActor>,
     ) -> Option<Life> {
+        if self.mail_refused.contains(&to) {
+            return None;
+        }
         if let Some(claim) = self.mail_claims.get_mut(&to) {
             claim.idle_pending |= on_idle;
             return None;
@@ -2282,13 +2289,9 @@ impl State {
                     attempt: current,
                     outcome,
                 },
-                MailEvidence::Receipt(submission, item),
+                MailEvidence::Receipt(submission, verdict),
             ) if *current == submission => {
-                *outcome = Some(if item.is_some() {
-                    MailVerdict::Sent
-                } else {
-                    MailVerdict::Refused
-                });
+                *outcome = Some(verdict);
             }
             _ => return false,
         }
@@ -2299,6 +2302,16 @@ impl State {
         self.mail_claims
             .get(&to)
             .is_some_and(|claim| claim.token == token)
+    }
+
+    /// Transfers the prefix to the receipt owner and fences the old worker.
+    pub(super) fn transfer_mail(&mut self, to: SessionId, token: Life) -> Option<Life> {
+        if !self.mail_claim_is_current(to, token) {
+            return None;
+        }
+        let next = self.new_life();
+        self.mail_claims.get_mut(&to)?.token = next;
+        Some(next)
     }
 
     /// Returns the pending idle notice for the claim that settled.
@@ -2339,6 +2352,7 @@ impl State {
         }
         self.queued_bytes += mail.text.len();
         queue.push_back(mail);
+        self.mail_refused.remove(&to);
         Ok(())
     }
 
@@ -2348,6 +2362,7 @@ impl State {
         let mail = queue.pop_front();
         if queue.is_empty() {
             self.mail.remove(&to);
+            self.mail_refused.remove(&to);
         }
         if let Some(m) = &mail {
             self.queued_bytes = self.queued_bytes.saturating_sub(m.text.len());
@@ -2358,6 +2373,7 @@ impl State {
     /// Every message waiting for `to`, oldest first.
     pub(crate) fn take_mail(&mut self, to: SessionId) -> Vec<Mail> {
         self.mail_claims.remove(&to);
+        self.mail_refused.remove(&to);
         self.mail_waits.remove(&to);
         let taken: Vec<Mail> = self.mail.remove(&to).map(Vec::from).unwrap_or_default();
         let bytes: usize = taken.iter().map(|m| m.text.len()).sum();
@@ -2450,6 +2466,12 @@ mod tests {
                 MailPhase::InputCommitted => true,
                 _ => panic!("expected a held or committed mail claim"),
             }
+        }
+
+        pub(in crate::broker) fn mail_idle_pending(&self, session: SessionId) -> bool {
+            self.mail_claims
+                .get(&session)
+                .is_some_and(|claim| claim.idle_pending)
         }
 
         pub(in crate::broker) fn mail_submission(

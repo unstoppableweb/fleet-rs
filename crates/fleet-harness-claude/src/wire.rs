@@ -442,6 +442,8 @@ pub(crate) struct ControlRequestPeek<'a> {
 pub(crate) struct CanUseTool {
     pub(crate) tool_name: CompactString,
     #[serde(default)]
+    pub(crate) agent_id: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
     pub(crate) input: Value,
     #[serde(default)]
     pub(crate) display_name: Option<String>,

@@ -2524,15 +2524,18 @@ approval.
   `plan_reported` notice instead of a request nobody would answer. The parent
   decides what follows (delegate the implementation, or message the
   delegate).
-- **Claude** keeps its own flow: `ExitPlanMode` is a blocking tool permission
-  (`ApprovalSubject::Tool`) that Claude answers by switching modes itself.
-  Only the GUI shows it on the plan card.
-  In a **delegate** (a session with a parent) nobody would answer it, so the
-  daemon denies it at once (`auto_respond`, notice `plan_exit_denied`) with a
-  message telling the agent it is a delegate in plan mode and to end its turn
-  with its final answer (the plan included); the session stays in plan mode
-  and the answer reaches the parent as the delegation's report. A top-level
-  session's person still gets the plan card.
+- **Claude** keeps `ExitPlanMode` as a blocking tool permission
+  (`ApprovalSubject::Tool`) in a top-level session. The person decides on
+  the plan card and Claude switches modes itself if approved.
+  In a **delegate** (`SessionSpec.parent` is set) running in plan mode, the
+  Claude engine takes a nonblank `input.plan` from the delegate's own
+  `ExitPlanMode`. It denies the mode change with `interrupt: true` instead
+  of opening an approval or asking the model to repeat the plan. The engine
+  owns that intentional abort until the CLI's `result` or `idle`: it emits
+  the Markdown plan item and `plan_reported` before the completed turn end.
+  An external interrupt, close or failure does not become a successful plan.
+  Without a usable plan the daemon still denies the delegate's request
+  (`auto_respond`, notice `plan_exit_denied`) and asks for a final answer.
 - A session is `AwaitingApproval` only while its pending list holds the
   blocking request it waits on (asserted at the one transition into it).
 
@@ -3419,10 +3422,14 @@ that harness is gone or at its usage limit and costs no model call.
     caller's own tree: an agent never answers its own session's approvals,
     whatever a credential names. A scheduled send records its creator
     (`ScheduledSend.creator`: the person, or the session caller's tree, floor
-    and harness process). A non-person caller may change a send (its text or
-    due time, delivered under the creator's authority) only from the
-    creator's own harness process, and cancel one its tree created; delivery
-    re-checks reach against the creator's floor then
+    and harness process). An agent may cancel a send its tree created. It may
+    edit the text or due time from the creator's harness process. Once that
+    process no longer serves the creating session, a replacement may edit
+    after resume: the same attributed session (`notify`) must be in both the
+    recorded and current process trees. Neither a credential alone nor a
+    shared tree suffices. The edit retains the original tree and any lower
+    sticky floor of the old process, and records the replacement process so
+    later permission drops still apply. Delivery re-checks the creator's floor
     (the lowest of the recorded floor, the tree's current floors and the
     process's sticky floor). The check runs before every attempt while the
     send waits on a busy target, before a parked target's harness is opened
@@ -4282,7 +4289,7 @@ that harness is gone or at its usage limit and costs no model call.
   a protected owner-only DACL on `$FLEET_HOME/secrets` without tightening an
   existing directory; if `$FLEET_HOME/secrets` fails that check, inspect and fix
   its ACL or back up existing entries before moving aside an empty unprotected
-  directory. Private move helpers remain unwired for the attachments follow-up.
+  directory. Attachment workspaces use the private move helpers on Windows.
 
 ## 5. Persistence (`fleet-store`)
 
@@ -5886,9 +5893,8 @@ settings writes). A structured `permission_auto_approved` info log identifies th
 session, CLI request and tool. The adapter's success notice stays internal and
 does not enter the session event journal. Questions, including an unparseable
 `AskUserQuestion` input, still go to the person. `Ask`, `AcceptEdits` and `Plan`
-retain their approval flow, including plan-mode writes and `ExitPlanMode`
-(which a delegate's daemon denies, see
-"Plan mode"). A requested tightening disables auto-approval
+retain their approval flow, including plan-mode writes and top-level
+`ExitPlanMode` (for delegates see "Plan mode"). A requested tightening disables auto-approval
 as soon as the engine receives the mode command, before its acknowledgement.
 Cancellation takes precedence: the Claude handle marks interruption before
 queuing it, the engine denies late/stale permissions without creating a new
@@ -5931,7 +5937,8 @@ and full access set during a connection grants automatic allows only after the
 restart before the next turn (`permission_mode_deferred`). Tools the daemon
 routes by its own policy (`fleet_harness::DAEMON_ROUTED_TOOLS`: `AskUserQuestion`,
 a delegate's `ExitPlanMode`) reach the daemon, except for Antigravity FullAccess
-permission requests. Actual question forms still require a person.
+permission requests and a Claude delegate returning its plan as described in
+"Plan mode". Actual question forms still require a person.
 A successful auto-approval publishes neither an `AwaitingApproval` state
 transition nor a `permission_auto_approved` notice. The daemon logs its
 automatic decisions. Logs omit tool input, prompts, paths and permission
@@ -9484,8 +9491,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     marker from `FailReleasedWait` is present.
     If the same tasks stay listed for five minutes from expiry, the actor stops
     the session through normal close. The close frees the slot and ends the tasks.
-    The five-minute stop writes its notice only to the child session stream.
-    It sends no second notice to the parent after expiry.
+    The five-minute stop keeps the notice in the child session stream.
+    After a confirmed stop, Fleet sends the direct parent one best-effort message.
+    The parent must be visible, non-terminal and in the same project.
+    Fleet checks reach, autonomy and queue limits. Daemon shutdown can prevent delivery.
+    The message does not persist across restarts.
+    It does not create a second delegation result.
     New work or a change to the task list cancels the stop.
     After the one-hour deadline, a confirmed timeout replaces an uncommitted
     saved success. It does not replace a committed result, an owned follow-up
@@ -9639,10 +9650,20 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     `max_tree_queue` stay refusal points on purpose: they bound the memory a
     flood of accepted work can hold, which waiting longer cannot.
 
-    After a send of queued mail succeeds, a waiting message arms one timer for
-    that actor life. An active timer takes priority over idle wakes. The timer
-    checks a store snapshot before it claims the next head. The timer treats a
-    success result from the session API as the signal to claim the next head.
+    A successful queued mail send arms one timer for the next waiting message
+    on that actor life. An active timer takes priority over idle wakes, and
+    checks a store snapshot before claiming the next head. ACP keeps the mail
+    prefix claimed after local enqueue, including mail riding another turn.
+    The matching provider receipt consumes the prefix on acceptance or releases
+    it in queue order on refusal. A refusal holds the queue through automatic
+    idle wakes until new mail arrives or a person starts a turn. Transport loss,
+    exit without a receipt, and a cancelled prompt (including an error in
+    reply to cancellation) retire the uncertain prefix. Unsent tail mail stays
+    queued when the session is parked, including after a reopenable unexpected
+    exit. A stop or failure clears queued mail and invalidates its claims.
+    The actor emits one live `delivery_unknown` warning when it retires the
+    uncertain prefix.
+    Durable delivery notices are tracked separately.
     When the durable write that accepts a report-carrying carrier or worker
     returns `Unresolved`, no `delivery_unknown` notice is sent for its mail.
   - *Notices* are batched `Limits.notice_quiet` (750 ms) after the latest,
@@ -10691,6 +10712,17 @@ change. `GetSessionDetail.plugins` and `session_plugins` events carry it plus
 `pending` (a live harness still runs an older generation). Old-shape
 `SetSessionPlugins` and `SetProjectPlugins` writes leave managed MCP choices
 unchanged; an explicitly present `mcp_servers` list replaces them.
+A cwd-only session in a fleet-owned checkout uses the leased checkout project
+for plugin and disabled-skill defaults when it has no project of its own. This
+keeps skills consistent across entry points without granting project membership
+or inheriting managed MCP servers. Resume and handoff use the session snapshot.
+Management MCP's `fleet_session_create.plugins` matches `fleet session new
+--plugin` (exact list) and `--no-plugins` (`[]`) for one session. Omission
+inherits project plugins and disabled skills. Either override clears inherited
+disabled skills and leaves managed MCP server choices and project defaults
+unchanged. Only names already installed in the catalog are valid, not paths
+or URLs. The tool does not install or fetch plugins. Plugin hooks remain inert
+in Fleet, and Fleet strips plugin MCP server declarations from effective roots.
 
 **Effective roots.** What a harness loads is derived per plugin, per selection
 (`fleet_plugins::build_effective`): read the stored root in the layout nearest
@@ -10715,6 +10747,18 @@ server). The stored (catalog) root includes MCP files and omits rejected
 extension files. It lives in the 0700 data root. Harnesses load
 effective roots.
 
+**Codex command skills.** The reference Claude and Source exporters make
+commands explicit-only, which keeps them out of a worker's skill discovery.
+Effective Codex roots instead publish each enabled command as a discoverable
+`SKILL.md`, including `commands/*.md` in a native Codex layout. An authored
+`disable-model-invocation: true` still requires explicit invocation. Authored
+skills and generated agent policies do not change. The dollar menu uses the
+same names and reports these commands as skills: `$plugin:member`. Authored
+skill names win; commands in catalog name order get lowercase kebab names
+with `-2`, `-3`, etc. on collision. Selection uses the original catalog name
+before projection, so disabling a name shared by a skill and command removes
+both. Claude and ACP continue to receive their original layouts.
+
 Codex's `features.plugins` follows the effective plugin roots, not the applied
 fingerprint. An MCP-only selection therefore does not load the person's own
 Codex plugins. A plugin selection that materializes no roots or plugin MCP
@@ -10725,9 +10769,22 @@ generation immediately; a running turn is never touched. Right before the next
 turn starts, the session actor materializes the stored selection and brings the
 harness up to date (`sessions/plugins.rs`): `HarnessSession::apply_plugins`, or,
 when the harness answers `Unsupported`, park + resume with the new set in the
-`SessionSpec` (restart + resume). A session that is busy with background work
-or cannot resume keeps its old plugins and emits `plugins_deferred`. The
-managed MCP checks for Claude are described below.
+`SessionSpec` (restart + resume). If the harness declines the switch and cannot
+restart safely, it keeps its known old plugins and emits `plugins_deferred`.
+The lease stages pins without changing live links and publishes the links only
+on open or after acceptance. On open or resume, no harness has seen the new
+links yet. If publication fails, Fleet discards the entire new lease, emits
+`plugins_failed` and starts without plugins, with the selection still pending.
+
+A live reload timeout or partial link publication leaves the loaded set
+unknown. Fleet keeps both sets pinned until the harness closes and never sends
+the current or a later turn to that process. It parks and resumes before
+dispatch if the session is idle, resumable and parkable, with no background
+work or live delegates. Otherwise it refuses the send. Retry after the work
+and delegates finish, or stop and resume the session to get a fresh process.
+If the session cannot resume, stop it and start a new session. The managed MCP
+checks for Claude are described below.
+
 The one thing that does *not* wait for the boundary is the list of skills and
 commands the composer offers (§7): it follows the stored selection at once, so
 a skill switched off disappears from the `/` menu when it is clicked, not when
@@ -10738,7 +10795,7 @@ compatible selection, not just whether it selected any plugin.
 
 | Harness | Mechanism | Verified |
 |---|---|---|
-| Claude Code | Launched with `--plugin-dir <link>` per enabled plugin, where each link is a symlink in the session's **link farm** (`plugins/live/<digest>/<plugin>` → content-addressed root). A change re-points links (atomic rename; a switched-off plugin points at an empty stub root) and sends the control request `reload_plugins` (`add_plugins` for links the process has not seen). A changed plugin-MCP set needs a restart + `--resume`. | Live against 2.1.316: `reload_plugins` re-reads `--plugin-dir`s (skill removed, link re-pointed, link removed, link re-added), `add_plugins` loads a new directory; end to end in `tests/live_plugins.rs` |
+| Claude Code | Launched with `--plugin-dir <link>` per enabled plugin in `plugins/live/<digest>/`. `reload_plugins` reads directories before acknowledging and cannot forget old paths. Fleet passes immutable roots for additions (`add_plugins`) and uses restart + `--resume` for replacements, removals and plugin MCP changes. A background reader never sees a proposed replacement through a launch link. | `crates/fleet-daemon/tests/integration/plugins.rs` and `crates/fleet-daemon/tests/live_plugins.rs` |
 | Codex | `selectedCapabilityRoots` + `features.plugins=true` on `thread/start` (roots are Codex-layout, MCP stripped; the user's own `~/.codex` plugins also load for these threads). `thread/resume` cannot change capabilities, so a changed selection is Canopy's **capability transition** at open: `thread/start` with the new roots, the old thread's model-visible history replayed with `thread/inject_items`, the new thread id becomes the session's native ref. The applied fingerprint lives in `NativeRef.extra`. | `crates/fleet-harness-codex/tests/live.rs` (roots + transition), `crates/fleet-daemon/tests/live_plugins.rs` |
 | ACP | `_meta.claudeCode.options.plugins` on `session/new`/`session/load` for `claude-agent-acp` (`AcpAgentConfig::claude_code_plugins`); for `agy` (`AcpAgentConfig::agents_dir_plugins`) a read-only per-selection copy in `.agents/` passed as `additionalDirectories` on `session/new`/`load`/`resume` (§7, Antigravity preset). A change is a new `session/load` or `session/resume`. Other agents: `plugins_unsupported` warning. | mock agent; `agy` 1.5.13 lists the copied skills at `session/new` (live, phase 09) |
 
@@ -10828,8 +10885,9 @@ content**: nothing refers to the other tool's files afterwards.
 * A name already in the catalog that the importer did not create is a
   **conflict**: the item is skipped with a reason and the plugin is never
   replaced. "Already imported" needs the ledger and the catalog entry.
-* Enabling is the user's call (`fleet project plugins`, `fleet session new
-  --plugin`); an import adds to the catalog only.
+* Import adds to the catalog only. Only the owner can change project defaults
+  (`fleet project plugins`). Callers set `fleet_session_create.plugins` only
+  when the user, task or brief requests a per-session override.
 
 **MCP servers are managed records (§10a).** Each Canopy configuration becomes
 one server with a bounded, deduplicated fleet slug, a description, transport and
@@ -11584,8 +11642,23 @@ Expiry closes the session. Removal closes every session attributed to the root.
 Desktop and mobile controllers are refused.
 
 The signed v2 delegation binds `firstPartyClient` to the session. After hello,
-Slack, Telegram, Discord and webhook receive a `rejected` reply to `chat:command`
-with the command ID, revision zero and the client's fixed unavailable reason.
+Telegram, Discord, webhook and disabled Slack reject `chat:command` with a constant reason.
+Only signed Slack sessions can send text to `slack-conversations`. `fleetd` calls the daemon
+directly, outside the remote method list. It checks the worktree in the store, starts Codex at
+`Ask` with the owner's model and checks live host authority and the `Ask` ceiling again at send.
+Text has remote source and system provenance. `remote.slack/<origin key>` maps each signed-in
+account's worktree and thread pairs to sessions across starts. Parked chats count toward the cap
+only while their worktree has a Ready row. Admission and the send check verify the checkout on a
+worker. Both require a registered Git admin directory. Enqueue holds the matching checkout index,
+daemon authority and both input locks through the queue write. A later external move is visible only after
+an index update. Plan and Ask permit messages. Higher modes do not. A refusal stops a new chat
+only if it is still unused. Accepted commands still count as sent if the reply is cancelled.
+Pairing and first-party calls take an answer slot only when the reply is ready.
+One lock protects the map, the last 256 successful account and command pairs across sign-ins and limits:
+three active sessions, 4,000 characters per message and one attempt per two seconds, even if it fails.
+Retries of accepted commands do not consume another attempt. Replies carry
+`commandId` and `revision: 0`. `applied` adds `entityId`, `messageId`, `worktreeId` and `delivery: accepted`.
+`already_applied` omits delivery. `rejected` gives a reason instead of IDs.
 All other calls, including `pair.revoke`, and all calls from webhook-workflow,
 linear and bot-triggers get `remote_channel_unavailable`. First-party sessions
 cannot read hosted data, activate the mirror or receive stale pushes.
@@ -12459,8 +12532,11 @@ Windows does not recover named jobs after a supervisor restart. Daemon IPC
 uses local named pipes with owner-only protected DACLs, mutual `TokenUser`
 SID checks, file-based startup and instance locks, and fail-closed caller
 classification. Windows `FileVault` and daemon runtime file writes use
-`StagedPrivateFile` and handle-relative no-reparse checks; attachment storage,
-git worktrees, harness adapters, and the GUI follow in later changes.
+`StagedPrivateFile` and handle-relative no-reparse checks. `fleet-daemon`
+implements the Windows NTFS attachment directory workspace and cleanup sweeps,
+while public upload staging and attachment delivery remain unsupported on
+Windows until `fleet-core` Windows delivery preparation lands; git worktrees,
+harness adapters, and the GUI follow in later changes.
 
 **Secure storage needs an OS keychain** (owner decision, 2026-11-10).
 - The vault's key-encryption key lives in the macOS login Keychain or the

@@ -730,10 +730,11 @@ List and show report the interval, next due time, and latest outcome. The receip
 limit described above applies only to one-shot sends. Fleet does not replay an accepted
 or uncertain occurrence. Cancel while the send is pending to stop future occurrences.
 
-An agent can update only the sends it scheduled itself (from the same agent process), and
-cancel those its session tree scheduled; the person can change any. A send
-an agent scheduled is checked again when it is delivered, against the agent's autonomy then:
-if that has dropped, the send fails instead of being delivered.
+An agent can update its own pending sends from the original process or, once that
+process stops serving it, from the same session after resume. The target must still
+be within reach. An agent can cancel sends its session tree scheduled; the person
+can change any. Fleet checks the agent's autonomy again at delivery. If the target
+is then out of reach, the send fails.
 
 - `fleet scheduled list [--session S] [--all] [--json]` shows pending and sending ones,
   soonest first. `--all` adds sent, failed, outcome-unknown and cancelled ones.
@@ -826,8 +827,9 @@ To retry debris from an older failed add, run `fleet wt new <project> --slug <sl
 --branch <same-branch>` **without `--base`**: the retained branch is reattached,
 and a missing checkout's stale initialization registration is recovered, even if
 its old path differs. Existing directories and deliberate worktree locks are
-preserved and explained. If a `Failed` fleet row still reserves the slug, remove
-that row with `fleet wt rm <project>/<slug>` first. No manual edits under
+preserved and explained. If a `Failed` worktree still reserves the slug, retry
+with another `--slug` or use `fleet wt rm <id>` with the ID from the conflict
+to remove the failed worktree before reusing its slug. No manual edits under
 `$FLEET_HOME` are needed. Use one worktree per agent that edits files.
 
 To use checkouts you already have:
@@ -1064,6 +1066,8 @@ fleet session new --harness claude --worktree app/fix-x \
   every event is a JSON line and the last line has `"type":"result"`.
 - Plugins: `--plugin a,b` (replaces the project default), `--no-plugins`,
   `--disable-skill PLUGIN:SKILL`. Routing: `--endpoint PROFILE`, `--no-endpoint`.
+  A projectless `--cwd` inside a fleet-owned checkout inherits its project plugin
+  and disabled-skill defaults, not project membership or managed MCP defaults.
 
 ### Turns, waiting and approvals
 
@@ -1281,10 +1285,11 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   session that cannot be resumed (or that fleet failed), or whose tab is closed, withdraws
   the plan with a notice; it stays in the transcript (`proposed plan:`).
 - A delegate in plan mode is not asked: its plan is its report to the delegating session.
-- Claude's plan mode is Claude's own: its `ExitPlanMode` is an ordinary tool approval
-  (`approve` lets it leave plan mode and implement, `deny -m` keeps it planning). In a
-  delegate fleet denies it itself (notice `plan_exit_denied`) and tells the agent to end its
-  turn with its answer, so there is nothing to `approve` or `deny`.
+- In a top-level Claude session, `ExitPlanMode` is an ordinary tool approval
+  (`approve` lets it leave plan mode and implement, `deny -m` keeps it planning).
+  A Claude delegate in plan mode returns `input.plan` as its report (`plan_reported`)
+  without leaving plan mode or waiting for approval. If the plan is missing or blank,
+  fleet denies the exit and asks for a final answer instead (`plan_exit_denied`).
 
 ### Lifecycle
 
@@ -1601,7 +1606,10 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   fleetd after upgrading"), since an older daemon could stop work nobody was shown.
 - `fleet session commands <ses>` lists the skills and slash commands the session offers
   (`$name` on Codex). Right after creation it may say "(still discovering)": the agent
-  reports them once it has started.
+  reports them once it has started. Codex lists enabled plugin commands as
+  skills: invoke `$plugin:command` directly. An existing skill keeps its name;
+  use the listed suffix (such as `-2`) for a colliding command. For
+  `--disable-skill`, use the original catalog name, which disables both if shared.
 - `fleet session plugins <ses> [--enable P] [--disable P] [--enable-skill P:S]
   [--disable-skill P:S] [--enable-mcp NAME] [--disable-mcp NAME]
   [--none | --only P1,P2]` shows (no flags) or changes the selection. A change

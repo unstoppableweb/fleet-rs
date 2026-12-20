@@ -38,7 +38,7 @@ struct Env {
     stub: Arc<StubRelay>,
     identity: Arc<Identity>,
     name: watch::Sender<String>,
-    pins: Mutex<HashMap<String, PinRecord>>,
+    pins: Arc<Mutex<HashMap<String, PinRecord>>>,
     requests: Mutex<Vec<PairingRequest>>,
     outcome: watch::Sender<Option<PairingOutcome>>,
     end: watch::Sender<Option<LeaseEnd>>,
@@ -57,6 +57,7 @@ struct Env {
     daemon_connector: Mutex<Option<fleet_client::Connector>>,
     daemon_calls: AtomicUsize,
     messaging_checks: Mutex<Vec<(MessagingChannel, bool)>>,
+    slack_hold: watch::Sender<bool>,
 }
 
 struct Admitted {
@@ -66,12 +67,16 @@ struct Admitted {
 }
 
 struct TestLease {
+    current: Box<dyn Fn() -> bool + Send + Sync>,
     id: String,
     end: watch::Receiver<Option<LeaseEnd>>,
     revoked: watch::Receiver<Option<LeaseEnd>>,
     quiet: watch::Receiver<Option<LeaseEnd>>,
 }
 impl Lease for TestLease {
+    fn pin_current(&self) -> bool {
+        (self.current)()
+    }
     fn id(&self) -> &str {
         &self.id
     }
@@ -135,6 +140,19 @@ impl HostEnv for Env {
             relay_url: token.relay_url,
             expires_at: Timestamp::now(),
         }))
+    }
+    async fn deliver_slack(
+        &self,
+        _owner: &str,
+        _id: &str,
+        _command: &Value,
+        _active: impl Fn(&mut dyn FnMut()) -> bool + Send + Sync + 'static,
+    ) -> Result<Value, &'static str> {
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        let _guard = Pending(&self.pending);
+        let mut hold = self.slack_hold.subscribe();
+        let _ = hold.wait_for(|held| !*held).await;
+        Err("This computer isn't listening for Slack mentions yet.")
     }
     fn messaging_active(&self, channel: MessagingChannel) -> bool {
         let mut settings = RemoteMessaging::default();
@@ -259,7 +277,13 @@ impl HostEnv for Env {
             device: peer.to_owned(),
             end,
         });
+        let (pins, device, key) = (self.pins.clone(), peer.to_owned(), key.to_owned());
         Ok(Box::new(TestLease {
+            current: Box::new(move || {
+                pins.lock().unwrap().get(&device).is_some_and(|pin| {
+                    pin.public_key == key && pin.kind == kind && pin.device_id == device
+                })
+            }),
             id,
             end: self.end.subscribe(),
             revoked,
@@ -313,7 +337,7 @@ async fn setup_kind(kind: DeviceKind) -> (Arc<Env>, HostHandle, Controller) {
                 .expect("load generated host identity"),
         ),
         name: watch::channel("Fleet host".to_owned()).0,
-        pins: Mutex::default(),
+        pins: Arc::default(),
         requests: Mutex::default(),
         outcome: watch::channel(Some(PairingOutcome::Approved)).0,
         end: watch::channel(None).0,
@@ -329,6 +353,7 @@ async fn setup_kind(kind: DeviceKind) -> (Arc<Env>, HostHandle, Controller) {
         daemon_connector: Mutex::default(),
         daemon_calls: AtomicUsize::new(0),
         messaging_checks: Mutex::default(),
+        slack_hold: watch::channel(false).0,
     });
     let host = Host::start(Arc::clone(&env));
     wait(|| {
@@ -1387,6 +1412,50 @@ async fn an_ended_lease_refuses_the_next_request_before_its_notification() {
         );
         finish(host, root).await;
     }
+}
+
+#[tokio::test]
+async fn pending_slack_calls_leave_controller_answers_free() {
+    use fleet_relay::delegation::FirstPartyClient::Slack;
+    use serde_json::json;
+    let (env, host, root) = setup_kind(DeviceKind::Hosted).await;
+    pair(&env, &root).await;
+    let (controller, _) = control(&env, &root, web_version()).await;
+    let child = Controller::new(&env.stub, DeviceKind::Hosted)
+        .await
+        .unwrap();
+    let claim = root.delegate_for(*child.public_key(), now_ms() + 60_000, Some(Slack));
+    let peer = env.identity.device_id();
+    let incoming = child
+        .connect_raw_with_delegation(peer, Purpose::Control, None, json!(claim))
+        .await
+        .unwrap();
+    let (rpc, _) = rpc_session(incoming);
+    let hello = ask(&rpc, "session.hello", web_hello(child.kind()));
+    hello.await.unwrap();
+    env.slack_hold.send_replace(true);
+    let mut waiting = Vec::new();
+    for index in 0..4 {
+        let rpc = rpc.clone();
+        let command = json!({"channel":"chat:command","args":[{"schemaVersion":1,
+            "commandId":index.to_string(),"projectId":"app-advisor","worktreeId":"slack-conversations",
+            "command":{"type":"chat.send_message","chatId":"thread","userMessageId":"m","text":"hi"}}]});
+        waiting.push(tokio::spawn(async move {
+            rpc.request("ipc.invoke", command.into(), RequestTimeout::Never)
+                .await
+        }));
+    }
+    wait(|| env.pending.load(Ordering::SeqCst) == 4).await;
+    let request = channel("remote-control:install-id");
+    let answer = ask(&controller, "ipc.invoke", request).await;
+    env.slack_hold.send_replace(false);
+    for task in waiting {
+        task.await.unwrap().unwrap();
+    }
+    let reply = answer.expect("Slack blocked controller");
+    let install = reply.get("installId").and_then(Value::as_str);
+    assert_eq!(install, Some("stable-test-install"));
+    finish(host, root).await;
 }
 
 #[tokio::test]

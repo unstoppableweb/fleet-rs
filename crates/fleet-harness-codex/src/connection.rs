@@ -476,6 +476,11 @@ impl Drop for ThreadInbox {
 
 impl Connection {
     #[cfg(test)]
+    pub(crate) fn pending_unlocked(&self) -> bool {
+        self.inner.pending.try_lock().is_some()
+    }
+
+    #[cfg(test)]
     pub(crate) fn request_pending(&self, id: i64) -> bool {
         self.inner.pending.lock().contains_key(&id)
     }
@@ -874,7 +879,10 @@ impl Connection {
         method: &'static str,
         params: &P,
     ) -> Result<Submitted, CodexError> {
-        self.submit_with(slot, method, params, Pending::Plain)
+        self.submit_with(slot, method, params, Pending::Plain, |send| {
+            send();
+            Ok(())
+        })
     }
 
     pub(crate) fn submit_turn_start(
@@ -882,7 +890,8 @@ impl Connection {
         slot: WriterSlot,
         params: &TurnStartParams,
         fleet: fleet_core::TurnId,
-    ) -> Result<Submitted, CodexError> {
+        epoch: Option<&fleet_harness::AuthorityEpoch>,
+    ) -> Result<Submitted, fleet_harness::HarnessError> {
         let lease = self
             .inner
             .routes
@@ -890,14 +899,18 @@ impl Connection {
             .get(&params.thread_id)
             .map(|route| route.lease)
             .ok_or_else(|| CodexError::Closed(Arc::from("thread route is closed")))?;
-        self.submit_with(slot, client::TURN_START, params, |reply| {
-            Pending::TurnStart {
+        self.submit_with(
+            slot,
+            client::TURN_START,
+            params,
+            |reply| Pending::TurnStart {
                 reply: Some(reply),
                 thread: params.thread_id.clone(),
                 fleet,
                 lease,
-            }
-        })
+            },
+            |send| fleet_harness::AuthorityEpoch::commit(epoch, send),
+        )
     }
 
     pub(crate) async fn read_thread_for_compaction(
@@ -923,6 +936,10 @@ impl Connection {
                     thread: thread.to_owned(),
                     lease,
                 },
+                |send| {
+                    send();
+                    Ok::<(), CodexError>(())
+                },
             )?
             .response::<Value>(timeout)
             .await
@@ -933,13 +950,14 @@ impl Connection {
         }))
     }
 
-    fn submit_with<P: Serialize + ?Sized>(
+    fn submit_with<P: Serialize + ?Sized, Error: From<CodexError>>(
         &self,
         slot: WriterSlot,
         method: &'static str,
         params: &P,
         entry: impl FnOnce(oneshot::Sender<CallResult>) -> Pending,
-    ) -> Result<Submitted, CodexError> {
+        authorize: impl FnOnce(&mut dyn FnMut()) -> Result<(), Error>,
+    ) -> Result<Submitted, Error> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let line = to_line(&OutRequest {
             id,
@@ -948,14 +966,20 @@ impl Connection {
         })
         .map_err(|e| CodexError::Protocol(format!("serializing `{method}`: {e}")))?;
         let (reply_tx, reply) = oneshot::channel();
+        let request = entry(reply_tx);
         {
             let mut pending = self.inner.pending.lock();
             if let Some(err) = self.inner.closed_error() {
-                return Err(err);
+                return Err(err.into());
             }
-            pending.insert(id, entry(reply_tx));
+            let mut outbound = Some((request, slot, line));
+            authorize(&mut || {
+                if let Some((request, slot, line)) = outbound.take() {
+                    pending.insert(id, request);
+                    slot.0.send(line);
+                }
+            })?;
         }
-        slot.0.send(line);
         Ok(Submitted {
             conn: self.clone(),
             id,
