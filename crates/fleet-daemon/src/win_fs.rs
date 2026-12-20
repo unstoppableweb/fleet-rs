@@ -15,7 +15,7 @@ use std::ptr::{self, null_mut};
 use fleet_core::win_fs::{
     ChainedError, ChildDisposition, ChildKind, DELETE, DIR_READ_ACCESS, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    FileIdentity, READ_CONTROL, SHARE_ALL, SHARE_NO_DELETE, SYNCHRONIZE, StableFileId,
+    FileIdentity, READ_CONTROL, SHARE_ALL, SHARE_NO_DELETE, SHARE_READ, SYNCHRONIZE, StableFileId,
     delete_handle, delete_handle_on_error, dir_is_empty, file_identity,
     open_child_metadata_allow_reparse, open_child_no_follow, open_child_no_follow_raw,
     open_child_no_follow_sd, open_child_no_follow_sd_async, open_dir_walk_pinned_no_follow,
@@ -52,11 +52,15 @@ fn os_err(code: u32) -> io::Error {
 }
 
 #[derive(Debug)]
-struct StepError(&'static str, io::Error);
+struct StepError(&'static str, io::Error, bool);
 
 impl std::fmt::Display for StepError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.0, self.1)
+        if self.2 {
+            f.write_str(self.0)
+        } else {
+            write!(f, "{}: {}", self.0, self.1)
+        }
     }
 }
 
@@ -67,7 +71,34 @@ impl std::error::Error for StepError {
 }
 
 fn with_step(step: &'static str, source: io::Error) -> io::Error {
-    io::Error::new(source.kind(), StepError(step, source))
+    io::Error::new(source.kind(), StepError(step, source, false))
+}
+
+fn retryable_publish_os_error(err: &io::Error) -> Option<i32> {
+    err.raw_os_error().or_else(|| {
+        err.get_ref()
+            .and_then(|r| r.downcast_ref::<StepError>())
+            .filter(|s| matches!(s.0, "pin existing target" | "move existing target"))
+            .and_then(|s| s.1.raw_os_error())
+    })
+}
+
+fn exhausted_retry_error(e: io::Error) -> io::Error {
+    let (k, mut step) = (e.kind(), "publish rename");
+    let src = if let Some(s) = e.get_ref().and_then(|r| r.downcast_ref::<StepError>()) {
+        step = s.0;
+        e.into_inner()
+            .and_then(|b| b.downcast::<StepError>().ok())
+            .map_or_else(|| io::Error::new(k, step), |s| s.1)
+    } else {
+        e
+    };
+    let msg = match step {
+        "pin existing target" => "pin existing target: target busy after retries",
+        "move existing target" => "move existing target: target busy after retries",
+        _ => "publish rename: target busy after retries",
+    };
+    io::Error::new(k, StepError(msg, src, true))
 }
 
 fn chain_err(
@@ -1268,6 +1299,8 @@ pub(crate) fn is_reserved_prefix(name: &OsStr) -> bool {
     [b".fleet-stage-".as_slice(), b".fleet-move-"]
         .into_iter()
         .any(|p| b.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p)))
+        || b.get(..20)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b".fleet-delete-vault-"))
 }
 
 pub(crate) fn check_existing_leaf(requested: &OsStr, actual: &OsStr) -> io::Result<()> {
@@ -1354,9 +1387,17 @@ impl StagedIoError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VaultSizeClass {
+    Standard,
+    StandardJson,
+    OAuth,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReplaceMode {
     CreateOnly,
     Any,
+    VaultRecoverable(VaultSizeClass),
     OnlyId(StableFileId),
 }
 
@@ -1460,7 +1501,8 @@ impl StagedPrivateFile {
                 ErrorKind::Interrupted => ErrorKind::Other,
                 other => other,
             };
-            io::Error::new(kind, StepError("staged file write or sync failed", source))
+            let err = StepError("staged file write or sync failed", source, false);
+            io::Error::new(kind, err)
         })
     }
     fn sync_file(&self) -> io::Result<()> {
@@ -1491,6 +1533,10 @@ impl StagedPrivateFile {
         after_restore: impl FnOnce(&File, wf::HANDLE) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut mode = replace.into();
+        let vault_class = match mode {
+            ReplaceMode::VaultRecoverable(c) => Some(c),
+            _ => None,
+        };
         if let Some(err) = self.prior_io_err() {
             self.published = true;
             return Err(delete_handle_on_error(&self.file, err));
@@ -1504,7 +1550,8 @@ impl StagedPrivateFile {
                     .map_err(|e| with_step("sync staged file", e))?;
                 self.synced = true;
             }
-            if matches!(mode, ReplaceMode::Any) {
+            let mut pinned_meta = None;
+            if matches!(mode, ReplaceMode::Any | ReplaceMode::VaultRecoverable(_)) {
                 mode = match open_child_attrs_allow_reparse(dst, name) {
                     Ok(cur) => {
                         let leaf = long_leaf_name_from_handle(&cur)
@@ -1515,7 +1562,9 @@ impl StagedPrivateFile {
                         if id.is_reparse_point() || id.is_dir() {
                             return Err(denied("replace target is not a regular file"));
                         }
-                        ReplaceMode::OnlyId(id.stable_id()?)
+                        let sid = id.stable_id()?;
+                        pinned_meta = Some(cur);
+                        ReplaceMode::OnlyId(sid)
                     }
                     Err(e) if e.kind() == ErrorKind::NotFound => ReplaceMode::CreateOnly,
                     Err(e) => return Err(with_step("check existing target", e)),
@@ -1562,7 +1611,7 @@ impl StagedPrivateFile {
                     Err(e) if e.kind() == ErrorKind::NotFound => {
                         return Err(denied("replace target missing"));
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(with_step("pin existing target", e)),
                 };
                 let leaf = long_leaf_name_from_handle(&existing)
                     .map_err(|e| with_step("query existing target name", e))?;
@@ -1579,13 +1628,29 @@ impl StagedPrivateFile {
                     verify_ow_locked_handle(&existing, false, FILE_GENERIC_READ)
                         .map_err(|e| with_step("verify existing target", e))?;
                 }
-                let ss = name.eq_ignore_ascii_case("shared-session");
-                let aside = format!(
-                    ".fleet-move-old-{}{:032x}",
-                    if ss { "shared-session-" } else { "" },
-                    rand::random::<u128>()
-                );
-                rename_handle_to(&existing, dst, OsStr::new(&aside), false)?;
+                let aside = if let Some(class) = vault_class {
+                    let leaf = name.to_str().ok_or_else(|| {
+                        io::Error::new(ErrorKind::InvalidInput, "non-utf8 target")
+                    })?;
+                    let tag = match class {
+                        VaultSizeClass::Standard => "s",
+                        VaultSizeClass::StandardJson => "j",
+                        VaultSizeClass::OAuth => "o",
+                    };
+                    format!(
+                        ".fleet-move-old-vault-{tag}-{leaf}-{:032x}",
+                        rand::random::<u128>()
+                    )
+                } else {
+                    let ss = name.eq_ignore_ascii_case("shared-session");
+                    format!(
+                        ".fleet-move-old-{}{:032x}",
+                        if ss { "shared-session-" } else { "" },
+                        rand::random::<u128>()
+                    )
+                };
+                rename_handle_to(&existing, dst, OsStr::new(&aside), false)
+                    .map_err(|e| with_step("move existing target", e))?;
                 if let Err(err) = rename_handle_to(&self.file, dst, name, false) {
                     return Err(match rename_handle_to(&existing, dst, name, false) {
                         Ok(()) => err,
@@ -1594,6 +1659,7 @@ impl StagedPrivateFile {
                         }
                     });
                 }
+                drop(pinned_meta.take());
                 if let Err(err) = delete_handle(&existing) {
                     tracing::warn!(error = %err, "failed to unlink moved target");
                 }
@@ -1622,6 +1688,15 @@ impl StagedPrivateFile {
         self.publish_into_with(d, n, m, || Ok(()), |_, _| Ok(()))
     }
 
+    pub(crate) fn publish_into_recoverable(
+        self,
+        dst: &File,
+        name: &OsStr,
+        class: VaultSizeClass,
+    ) -> io::Result<()> {
+        self.publish_into_mode(dst, name, ReplaceMode::VaultRecoverable(class))
+    }
+
     pub fn publish_into(self, dst: &File, name: &OsStr, replace: bool) -> io::Result<()> {
         self.publish_into_with(dst, name, replace, || Ok(()), |_, _| Ok(()))
     }
@@ -1632,7 +1707,17 @@ fn retry_publish_rename(mut step: impl FnMut(usize) -> io::Result<()>) -> io::Re
     loop {
         match step(attempt) {
             Ok(()) => return Ok(()),
-            Err(e) if attempt < 9 && matches!(e.raw_os_error(), Some(5 | 32)) => attempt += 1,
+            Err(e) if matches!(retryable_publish_os_error(&e), Some(5 | 32)) => {
+                if attempt < 9 {
+                    attempt += 1;
+                } else {
+                    return Err(exhausted_retry_error(e));
+                }
+            }
+            Err(e) if matches!(e.get_ref(), Some(r) if r.is::<StepError>() || r.is::<ChainedError>()) =>
+            {
+                return Err(e);
+            }
             Err(e) => return Err(with_step("publish rename", e)),
         }
     }
@@ -2365,13 +2450,354 @@ fn sweep_entry_recursive_with(
     delete_handle(&h)
 }
 
+type AsideGroups = std::collections::BTreeMap<String, (VaultSizeClass, Vec<OsString>)>;
+
+fn parse_aside_leaf(
+    mid: &str,
+    valid_leaf: &impl Fn(&str) -> bool,
+) -> Option<(String, VaultSizeClass)> {
+    let low = mid.to_ascii_lowercase();
+    if let Some(rest) = low.strip_prefix("s-").filter(|r| valid_leaf(r)) {
+        return Some((rest.to_owned(), VaultSizeClass::Standard));
+    }
+    if let Some(rest) = low.strip_prefix("j-").filter(|r| valid_leaf(r)) {
+        return Some((rest.to_owned(), VaultSizeClass::StandardJson));
+    }
+    if let Some(rest) = low.strip_prefix("o-").filter(|r| valid_leaf(r)) {
+        return Some((rest.to_owned(), VaultSizeClass::OAuth));
+    }
+    valid_leaf(&low).then_some((low, VaultSizeClass::Standard))
+}
+
+fn collect_move_asides_in(
+    dir: &File,
+    prefix: &str,
+    valid_leaf: &impl Fn(&str) -> bool,
+) -> io::Result<AsideGroups> {
+    verify_private_handle(dir, true, true)?;
+    let mut groups = AsideGroups::new();
+    let (pb, bad) = (
+        prefix.as_bytes(),
+        FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT,
+    );
+    for (name, attrs) in enumerate_dir_children(dir)? {
+        let b = name.as_encoded_bytes();
+        if !b
+            .get(..pb.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(pb))
+        {
+            continue;
+        }
+        if (attrs & bad) != 0 {
+            return Err(denied("non-file move-aside entry"));
+        }
+        let (leaf, class) = name
+            .to_str()
+            .filter(|s| s.is_ascii())
+            .and_then(|s| s.get(prefix.len()..))
+            .and_then(|r| r.len().checked_sub(33).map(|i| (&r[..i], &r[i..])))
+            .filter(|(_, s)| {
+                s.as_bytes()[0] == b'-' && s[1..].bytes().all(|c| c.is_ascii_hexdigit())
+            })
+            .and_then(|(m, _)| parse_aside_leaf(m, valid_leaf))
+            .ok_or_else(|| denied("invalid move-aside leaf"))?;
+        groups
+            .entry(leaf)
+            .and_modify(|(c, v)| {
+                if class != *c {
+                    *c = VaultSizeClass::Standard;
+                }
+                v.push(name.clone());
+            })
+            .or_insert_with(|| (class, vec![name]));
+    }
+    Ok(groups)
+}
+
+fn verify_delete_marker_handle(f: &File) -> io::Result<()> {
+    verify_private_handle(f, false, true)?;
+    if file_identity(f)?.size != 0 {
+        return Err(denied("nonempty delete marker"));
+    }
+    Ok(())
+}
+
+fn del_private_in(dir: &File, name: &OsStr) -> io::Result<()> {
+    let a = DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+    let (oe, cf) = (ChildDisposition::OpenExisting, ChildKind::File);
+    match open_child_no_follow(dir, name, a, SHARE_NO_DELETE, oe, cf) {
+        Ok(f) => verify_private_handle(&f, false, true).and_then(|()| delete_handle(&f)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Creates or verifies a zero-byte private delete-intent marker `<prefix><leaf>` inside `dir`.
+pub(crate) fn write_delete_marker_in(dir: &File, prefix: &str, leaf: &str) -> io::Result<()> {
+    verify_private_handle(dir, true, true)?;
+    let (name, sd) = (format!("{prefix}{leaf}"), owner_only_sd(false)?);
+    let (n, cn, cf, raw) = (
+        OsStr::new(&name),
+        ChildDisposition::CreateNew,
+        ChildKind::File,
+        sd.raw_descriptor(),
+    );
+    // SAFETY: `sd` owns a valid Win32 descriptor alive for this call.
+    match unsafe { open_child_no_follow_sd(dir, n, PRIVATE_FILE_ACCESS, SHARE_ALL, cn, cf, raw) } {
+        Ok(f) => verify_delete_marker_handle(&f)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| delete_handle_on_error(&f, e)),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let a = FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+            let f = open_child_no_follow(dir, n, a, SHARE_ALL, ChildDisposition::OpenExisting, cf)?;
+            verify_delete_marker_handle(&f)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Returns `Ok(true)` only when marker, backups, and live entry are all absent.
+pub(crate) fn entry_absent_in(
+    dir: &File,
+    pfx: (&str, &str),
+    leaf: &str,
+    ok: impl Fn(&str) -> bool,
+) -> io::Result<bool> {
+    if delete_marker_leaves_in(dir, pfx.1, &ok)?
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(leaf))
+        || collect_move_asides_in(dir, pfx.0, &ok)?.contains_key(&leaf.to_ascii_lowercase())
+    {
+        return Ok(false);
+    }
+    let (a, oe) = (
+        FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        ChildDisposition::OpenExisting,
+    );
+    match open_child_no_follow(dir, OsStr::new(leaf), a, SHARE_ALL, oe, ChildKind::Any) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(true),
+        Ok(_) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Returns `Ok(true)` if a verified zero-byte delete marker exists, `Ok(false)` if absent.
+pub(crate) fn has_delete_marker_in(dir: &File, prefix: &str, leaf: &str) -> io::Result<bool> {
+    verify_private_handle(dir, true, true)?;
+    let (name, acc) = (
+        format!("{prefix}{leaf}"),
+        FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+    );
+    match open_child_no_follow(
+        dir,
+        OsStr::new(&name),
+        acc,
+        SHARE_ALL,
+        ChildDisposition::OpenExisting,
+        ChildKind::Any,
+    ) {
+        Ok(f) => verify_delete_marker_handle(&f).map(|()| true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn finish_delete_with_asides_in(
+    dir: &File,
+    leaf: &str,
+    marker: &File,
+    asides: &[OsString],
+) -> io::Result<()> {
+    for a in asides {
+        del_private_in(dir, a)?;
+    }
+    del_private_in(dir, OsStr::new(leaf))?;
+    delete_handle(marker)
+}
+
+/// Completes a marked deletion: verify marker, remove backups, unlink live, remove marker.
+pub(crate) fn finish_delete_in(
+    dir: &File,
+    aside_prefix: &str,
+    del_prefix: &str,
+    leaf: &str,
+    valid_leaf: impl Fn(&str) -> bool,
+) -> io::Result<()> {
+    verify_private_handle(dir, true, true)?;
+    let acc = DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+    let (oe, cf) = (ChildDisposition::OpenExisting, ChildKind::File);
+    let m_name = format!("{del_prefix}{leaf}");
+    let m = open_child_no_follow(dir, OsStr::new(&m_name), acc, SHARE_NO_DELETE, oe, cf)?;
+    verify_delete_marker_handle(&m)?;
+    let asides = collect_move_asides_in(dir, aside_prefix, &valid_leaf)?
+        .remove(&leaf.to_ascii_lowercase())
+        .map_or_else(Vec::new, |(_, names)| names);
+    finish_delete_with_asides_in(dir, leaf, &m, &asides)
+}
+
+/// Retires superseded backups for `leaf` before publishing a replacement; fails closed otherwise.
+pub(crate) fn reconcile_asides_before_put_in(
+    dir: &File,
+    aside_prefix: &str,
+    leaf: &str,
+    valid_leaf: impl Fn(&str) -> bool,
+    valid_live: impl Fn(&str, VaultSizeClass, &File) -> io::Result<()>,
+) -> io::Result<()> {
+    let Some((class, names)) =
+        collect_move_asides_in(dir, aside_prefix, &valid_leaf)?.remove(&leaf.to_ascii_lowercase())
+    else {
+        return Ok(());
+    };
+    let r_acc = FILE_GENERIC_READ | READ_CONTROL;
+    let (oe, cf) = (ChildDisposition::OpenExisting, ChildKind::File);
+    let live = match open_child_no_follow(dir, OsStr::new(leaf), r_acc, SHARE_READ, oe, cf) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err(denied("unrecovered move-aside without live entry"));
+        }
+        Err(e) => return Err(e),
+    };
+    valid_live(leaf, class, &live)?;
+    for name in names {
+        del_private_in(dir, &name)?;
+    }
+    drop(live);
+    Ok(())
+}
+
+fn marker_leaf(
+    name: &OsStr,
+    attrs: u32,
+    del_prefix: &str,
+    valid_leaf: &impl Fn(&str) -> bool,
+) -> io::Result<Option<String>> {
+    let (dpb, bad) = (
+        del_prefix.as_bytes(),
+        FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT,
+    );
+    if !name
+        .as_encoded_bytes()
+        .get(..dpb.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(dpb))
+    {
+        return Ok(None);
+    }
+    if (attrs & bad) != 0 {
+        return Err(denied("non-file delete marker"));
+    }
+    name.to_str()
+        .filter(|s| s.is_ascii())
+        .and_then(|s| s.get(del_prefix.len()..))
+        .map(str::to_ascii_lowercase)
+        .filter(|k| valid_leaf(k))
+        .map(Some)
+        .ok_or_else(|| denied("invalid delete marker leaf"))
+}
+
+/// Lists parsed delete-marker leaves inside `dir`, failing closed on invalid markers.
+pub(crate) fn delete_marker_leaves_in(
+    dir: &File,
+    del_prefix: &str,
+    valid_leaf: impl Fn(&str) -> bool,
+) -> io::Result<Vec<String>> {
+    verify_private_handle(dir, true, true)?;
+    let mut leaves = Vec::new();
+    for (name, attrs) in enumerate_dir_children(dir)? {
+        if let Some(key) = marker_leaf(&name, attrs, del_prefix, &valid_leaf)? {
+            leaves.push(key);
+        }
+    }
+    Ok(leaves)
+}
+
+/// Prevalidates and pins all delete markers inside `dir`, finishes every marked deletion, and
+/// returns the remaining move-aside groups.
+pub(crate) fn settle_delete_markers_in(
+    dir: &File,
+    pfx: (&str, &str),
+    ok: &impl Fn(&str) -> bool,
+) -> io::Result<AsideGroups> {
+    let acc = DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+    let (oe, cf) = (ChildDisposition::OpenExisting, ChildKind::File);
+    let mut asides = collect_move_asides_in(dir, pfx.0, ok)?;
+    let mut markers = Vec::new();
+    for (name, attrs) in enumerate_dir_children(dir)? {
+        let Some(key) = marker_leaf(&name, attrs, pfx.1, ok)? else {
+            continue;
+        };
+        let m = open_child_no_follow(dir, &name, acc, SHARE_NO_DELETE, oe, cf)?;
+        verify_delete_marker_handle(&m)?;
+        markers.push((key, m));
+    }
+    for (key, m) in markers {
+        let names = asides.remove(&key).map_or_else(Vec::new, |(_, n)| n);
+        finish_delete_with_asides_in(dir, &key, &m, &names)?;
+    }
+    Ok(asides)
+}
+
+/// Recovers `<prefix>[s-|j-|o-]<leaf>-<32-hex>` backups and finishes `<del_prefix><leaf>` deletes.
+pub(crate) fn recover_move_aside_in(
+    dir: &File,
+    prefix: &str,
+    del_prefix: &str,
+    valid_leaf: impl Fn(&str) -> bool,
+    valid_live: impl Fn(&str, VaultSizeClass, &File) -> io::Result<()>,
+) -> io::Result<()> {
+    let m_acc = FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+    let r_acc = FILE_GENERIC_READ | READ_CONTROL;
+    let (oe, cf) = (ChildDisposition::OpenExisting, ChildKind::File);
+    let asides = settle_delete_markers_in(dir, (prefix, del_prefix), &valid_leaf)?;
+    for (leaf, (class, names)) in asides {
+        match open_child_no_follow(dir, OsStr::new(&leaf), r_acc, SHARE_READ, oe, cf) {
+            Ok(live) => {
+                valid_live(&leaf, class, &live)?;
+                for name in names {
+                    let a =
+                        open_child_no_follow(dir, &name, DELETE | m_acc, SHARE_NO_DELETE, oe, cf)?;
+                    verify_private_handle(&a, false, true).and_then(|()| delete_handle(&a))?;
+                }
+                drop(live);
+                continue;
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        if names.len() > 1 {
+            return Err(denied("duplicate move-aside entry"));
+        }
+        let aside = open_child_no_follow(dir, &names[0], DELETE | m_acc, SHARE_NO_DELETE, oe, cf)?;
+        verify_private_handle(&aside, false, true)?;
+        match rename_handle_to(&aside, dir, OsStr::new(&leaf), false) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                let live = open_child_no_follow(dir, OsStr::new(&leaf), r_acc, SHARE_READ, oe, cf)?;
+                valid_live(&leaf, class, &live)?;
+                delete_handle(&aside)?;
+                drop(live);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Sweeps `.fleet-stage-*` and `.fleet-move-*` leftovers inside an open strict private directory.
 pub(crate) fn sweep_private_staging_leftovers_in(dir: &File) -> io::Result<bool> {
     verify_private_handle(dir, true, true)?;
     let (mut swept, tag) = (false, b".fleet-move-old-shared-session-".as_slice());
+    let vtag = b".fleet-move-old-vault-".as_slice();
+    let dtag = b".fleet-delete-vault-".as_slice();
     for (name, attrs) in enumerate_dir_children(dir)? {
         if is_reserved_prefix(&name) {
             let b = name.as_encoded_bytes();
+            if b.get(..vtag.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(vtag))
+                || b.get(..dtag.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(dtag))
+            {
+                return Err(denied("unrecovered vault entry"));
+            }
             swept |= b
                 .get(..tag.len())
                 .is_some_and(|p| p.eq_ignore_ascii_case(tag));
@@ -4823,7 +5249,7 @@ mod tests {
         drop(pin_del_hold);
         assert!(
             pin_del_e.kind() == K::PermissionDenied
-                && pin_del_e.to_string().contains("publish rename")
+                && pin_del_e.to_string().contains("pin existing target")
                 && src_os(&pin_del_e) == Some(5)
                 && !pdir.join("stg_pin_del.bin").exists()
                 && !dst_p.join("pin_del.bin").exists()
@@ -5271,18 +5697,98 @@ mod tests {
         RETRY_HOOK.with(|h| *h.borrow_mut() = None);
         drop(held);
         assert_eq!(seen.get(), 10);
-        assert!(err.to_string().contains("publish rename"), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "pin existing target: target busy after retries"
+        );
         let raw = std::error::Error::source(&err)
             .and_then(|s| s.downcast_ref::<io::Error>())
             .and_then(io::Error::raw_os_error);
         assert!(matches!(raw, Some(5 | 32)), "{err} (raw={raw:?})");
         assert_eq!(std::fs::read(&target_path).unwrap(), b"updated");
-        assert!(
-            std::fs::read_dir(&pdir)
+        let no_leftovers = || {
+            enumerate_dir_children(&ph)
                 .unwrap()
-                .filter_map(Result::ok)
-                .all(|e| !e.file_name().to_string_lossy().starts_with(".fleet-stage-"))
+                .iter()
+                .all(|(n, _)| !is_reserved_prefix(n))
+        };
+        assert!(no_leftovers());
+        let retry_pub = |body: &[u8], mut cb: Box<dyn FnMut()>| {
+            let held = std::rc::Rc::new(std::cell::RefCell::new(Some(open_no_del())));
+            let (hh, sh) = (std::rc::Rc::clone(&held), std::rc::Rc::clone(&seen));
+            seen.set(0);
+            RETRY_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |n| {
+                    sh.set(n + 1);
+                    if n == 1 {
+                        let _ = hh.borrow_mut().take();
+                        cb();
+                    }
+                }));
+            });
+            let mut s = StagedPrivateFile::create_temp_in(&ph).unwrap();
+            s.write_all(body).and_then(|()| s.sync_all()).unwrap();
+            let err = s.publish_into(&ph, target_name, true).unwrap_err();
+            RETRY_HOOK.with(|h| *h.borrow_mut() = None);
+            drop(held.borrow_mut().take());
+            err
+        };
+        let check = |e: io::Error, pat: &str| {
+            assert!(
+                seen.get() == 2
+                    && e.kind() == ErrorKind::PermissionDenied
+                    && e.to_string().contains(pat)
+                    && std::fs::read(&target_path).unwrap() == b"swapped-at-retry"
+                    && no_leftovers(),
+                "{e}"
+            );
+        };
+        let (tp, pd, ph2) = (target_path.clone(), pdir.clone(), ph.try_clone().unwrap());
+        let sw_err = retry_pub(
+            b"old-writer",
+            Box::new(move || {
+                let (aside, mut fl) = (pd.join("swapped-aside.bin"), 1u8);
+                std::fs::rename(&tp, &aside).unwrap();
+                let (oe, cf) = (ChildDisposition::OpenExisting, ChildKind::File);
+                let d = open_child_no_follow(
+                    &ph2,
+                    OsStr::new("swapped-aside.bin"),
+                    DELETE | SYNCHRONIZE,
+                    SHARE_ALL,
+                    oe,
+                    cf,
+                )
+                .unwrap();
+                // SAFETY: `d` is valid and `fl` matches `FILE_DISPOSITION_INFO`.
+                let ok = unsafe {
+                    wfs::SetFileInformationByHandle(d.as_raw_handle(), 4, (&raw mut fl).cast(), 1)
+                };
+                drop(d);
+                assert!(
+                    ok != 0
+                        && File::open(&aside).unwrap_err().kind() == ErrorKind::PermissionDenied
+                );
+                create_private_file_new_in(&ph2, OsStr::new("target.json"))
+                    .unwrap()
+                    .write_all(b"swapped-at-retry")
+                    .unwrap();
+            }),
         );
+        check(sw_err, "replace target id mismatch");
+        assert!(!pdir.join("swapped-aside.bin").exists());
+        let us = current_user_sid_string().unwrap();
+        let weak = sd_from_sddl(&format!("D:P(A;OICI;FA;;;{us})(A;OICI;FR;;;WD)")).unwrap();
+        let rw =
+            reopen_dir_handle_no_follow(&ph, wfs::WRITE_DAC | READ_CONTROL, SHARE_ALL).unwrap();
+        let (orig_sd, _, _, orig_guard) = query_security(&rw).unwrap();
+        let rw_h = rw.try_clone().unwrap();
+        let dst_err = retry_pub(
+            b"dst-weakened",
+            Box::new(move || apply_protected_dacl(rw_h.as_handle(), weak.0).unwrap()),
+        );
+        apply_protected_dacl(rw.as_handle(), orig_sd).unwrap();
+        drop(orig_guard);
+        check(dst_err, "retry dst verify");
     }
 
     #[test]
@@ -5400,6 +5906,11 @@ mod tests {
         })
         .unwrap();
         assert_eq!(calls, 3);
+        let (f, w, k) = (retryable_publish_os_error, with_step, ErrorKind::Other);
+        let ce = chain_err(k, "move-back".into(), os_err(32), Some(os_err(5)));
+        assert!(f(&os_err(32)) == Some(32) && f(&w("pin existing target", os_err(32))) == Some(32));
+        assert!(f(&w("move existing target", os_err(5))) == Some(5) && f(&ce).is_none());
+        assert!(f(&w("retry dst verify", os_err(32))).is_none());
     }
 
     #[test]
