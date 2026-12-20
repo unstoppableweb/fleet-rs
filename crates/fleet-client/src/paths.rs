@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use compact_str::CompactString;
 use fleet_core::Timestamp;
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 use fleet_core::file_lock::FileLock;
 use fleet_protocol::ProtocolRange;
 use serde::{Deserialize, Serialize};
@@ -118,21 +118,23 @@ impl Paths {
 
     #[cfg(windows)]
     pub(crate) fn daemon_is_locked_until(&self, deadline: std::time::Instant) -> Result<bool> {
+        use fleet_core::win_ipc_acl::{
+            LOCK_MARKER_LEN, LOCK_MARKER_OFFSET, open_private_read_until, try_lock_range,
+            unlock_range,
+        };
         let path = self.run_dir.join("fleetd.lock");
-        let file = match fleet_core::win_ipc_acl::open_private_file_until(&path, false, deadline) {
+        let file = match open_private_read_until(&path, deadline) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(ClientError::io("open daemon lock", error)),
         };
-        match file.try_lock() {
-            Ok(()) => {
-                drop(FileLock::adopt(file));
+        match try_lock_range(&file, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, false) {
+            Ok(true) => {
+                let _ = unlock_range(&file, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN);
                 Ok(false)
             }
-            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
-            Err(std::fs::TryLockError::Error(error)) => {
-                Err(ClientError::io("probe daemon lock", error))
-            }
+            Ok(false) => Ok(true),
+            Err(error) => Err(ClientError::io("probe daemon lock", error)),
         }
     }
 
@@ -292,6 +294,89 @@ impl Paths {
             res => self.decode_token(res),
         }
     }
+
+    #[cfg(windows)]
+    pub(crate) async fn read_pipe_name_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<PathBuf>> {
+        let path = self.run_dir.join("pipe-name");
+        match read_runtime_file_until(&path, deadline).await {
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(ClientError::Timeout {
+                method: "connect",
+                after: std::time::Duration::ZERO,
+            }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(ClientError::io("read run/pipe-name", e)),
+            Ok(bytes) => {
+                let text = std::str::from_utf8(&bytes).map_err(|_| {
+                    ClientError::ServerIdentity("invalid persisted named pipe path".into())
+                })?;
+                let pipe = PathBuf::from(text);
+                crate::client::validate_local_pipe_path(&pipe).map_err(|_| {
+                    ClientError::ServerIdentity("invalid persisted named pipe path".into())
+                })?;
+                Ok(Some(pipe))
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn read_live_lock_holder_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<LiveLockHolder> {
+        let path = self.run_dir.join("fleetd.lock");
+        match run_runtime_op_with(&path, deadline, |p, a| read_live_lock_holder_checked(p, a)).await
+        {
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(ClientError::Timeout {
+                method: "connect",
+                after: std::time::Duration::ZERO,
+            }),
+            Err(e) => Err(ClientError::io("read daemon lock", e)),
+            Ok(holder) => Ok(holder),
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LiveLockHolder {
+    Unlocked,
+    Bound(fleet_core::win_ipc_acl::LockHolder),
+    Unbound,
+}
+
+#[cfg(windows)]
+fn read_live_lock_holder_checked(
+    p: &Path,
+    active: &dyn Fn() -> bool,
+) -> io::Result<LiveLockHolder> {
+    use fleet_core::win_ipc_acl::{
+        LOCK_MARKER_LEN, LOCK_MARKER_OFFSET, LockHolder, open_private_read_no_retry_checked,
+        read_lock_holder_bytes_checked, try_lock_range, unlock_range,
+    };
+    let file = match open_private_read_no_retry_checked(p, active) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(LiveLockHolder::Unlocked),
+        Err(e) => return Err(e),
+    };
+    active().then_some(()).ok_or_else(runtime_read_timeout)?;
+    if try_lock_range(&file, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, false)? {
+        let _ = unlock_range(&file, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN);
+        return Ok(LiveLockHolder::Unlocked);
+    }
+    let parsed = match read_lock_holder_bytes_checked(&file, active) {
+        Ok(bytes) => bytes.as_deref().and_then(LockHolder::parse),
+        Err(e) if e.raw_os_error() == Some(33) => None,
+        Err(e) => return Err(e),
+    };
+    active().then_some(()).ok_or_else(runtime_read_timeout)?;
+    if try_lock_range(&file, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, false)? {
+        let _ = unlock_range(&file, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN);
+        return Ok(LiveLockHolder::Unlocked);
+    }
+    Ok(parsed.map_or(LiveLockHolder::Unbound, LiveLockHolder::Bound))
 }
 
 #[cfg(windows)]
@@ -342,11 +427,11 @@ pub(crate) fn read_bounded(
     }
 }
 #[cfg(windows)]
-fn run_worker_read(
+fn run_worker_op<T>(
     dl: std::time::Instant,
     st: &std::sync::atomic::AtomicU8,
-    op: impl FnOnce(&dyn Fn() -> bool) -> io::Result<Vec<u8>>,
-) -> Option<io::Result<Vec<u8>>> {
+    op: impl FnOnce(&dyn Fn() -> bool) -> io::Result<T>,
+) -> Option<io::Result<T>> {
     use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
     st.compare_exchange(0, 1, AcqRel, Acquire).ok()?;
     let active = || st.load(Acquire) == 1 && std::time::Instant::now() < dl;
@@ -364,6 +449,14 @@ pub(crate) async fn read_runtime_file_with(
     deadline: tokio::time::Instant,
     read_op: impl Fn(&Path, &dyn Fn() -> bool) -> io::Result<Vec<u8>> + Send + Sync + 'static,
 ) -> io::Result<Vec<u8>> {
+    run_runtime_op_with(path, deadline, read_op).await
+}
+#[cfg(windows)]
+async fn run_runtime_op_with<T: Send + 'static>(
+    path: &Path,
+    deadline: tokio::time::Instant,
+    read_op: impl Fn(&Path, &dyn Fn() -> bool) -> io::Result<T> + Send + Sync + 'static,
+) -> io::Result<T> {
     use std::os::windows::io::AsRawHandle as _;
     use std::sync::{
         Arc,
@@ -405,7 +498,7 @@ pub(crate) async fn read_runtime_file_with(
         let (tx, rx) = tokio::sync::oneshot::channel();
         let (st, op) = (Arc::clone(&state), Arc::clone(&read_op));
         let handle = std::thread::spawn(move || {
-            let _ = run_worker_read(std_dl, &st, |a| op(&owned, a)).map(|r| tx.send(r));
+            let _ = run_worker_op(std_dl, &st, |a| op(&owned, a)).map(|r| tx.send(r));
         });
         let mut guard = CancelGuard(state, Some(handle));
         let Ok(Ok(res)) = tokio::time::timeout_at(deadline, rx).await else {

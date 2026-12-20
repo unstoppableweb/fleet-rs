@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::ffi::{OsStr, c_void};
 use std::fs::File;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::mem::{offset_of, size_of};
 use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::io::{AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle};
@@ -17,14 +18,32 @@ type P16 = *const u16;
 const NOOP: Step<'static> = &|| Ok(());
 #[repr(C)]
 struct Ace(u8, u8, u16, u32, u32);
+#[repr(C)]
+struct Overlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    event: Raw,
+}
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentProcess() -> Raw;
     fn GetFullPathNameW(path: P16, len: u32, buf: *mut u16, file_part: *mut *mut u16) -> u32;
+    fn GetProcessTimes(
+        p: Raw,
+        ct: *mut [u32; 2],
+        et: *mut [u32; 2],
+        kt: *mut [u32; 2],
+        ut: *mut [u32; 2],
+    ) -> i32;
     fn LocalFree(mem: Raw) -> Raw;
+    fn LockFileEx(h: Raw, flags: u32, res: u32, lo: u32, hi: u32, ov: *mut Overlapped) -> i32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Raw;
     fn GetNamedPipeServerProcessId(pipe: Raw, pid: *mut u32) -> i32;
     fn ReOpenFile(h: Raw, a: u32, s: u32, f: u32) -> Raw;
+    fn UnlockFileEx(h: Raw, res: u32, lo: u32, hi: u32, ov: *mut Overlapped) -> i32;
+    fn WaitForSingleObject(h: Raw, ms: u32) -> u32;
 }
 #[link(name = "advapi32")]
 unsafe extern "system" {
@@ -161,6 +180,196 @@ impl std::error::Error for OutdatedPipeServer {}
 #[must_use]
 pub fn is_outdated_pipe_server(err: &io::Error) -> bool {
     matches!(err.get_ref(), Some(inner) if inner.is::<OutdatedPipeServer>())
+}
+
+/// Builds a typed `ConnectionAborted` error when discovery and lock PIDs differ.
+#[must_use]
+pub fn outdated_pipe_server_pid(expected: u32, actual: u32) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        OutdatedPipeServer::PidChanged { expected, actual },
+    )
+}
+
+/// Byte offset of the 1-byte Windows `fleetd.lock` liveness marker lock.
+pub const LOCK_MARKER_OFFSET: u64 = 4096;
+/// Byte length of the Windows `fleetd.lock` liveness marker lock.
+pub const LOCK_MARKER_LEN: u64 = 1;
+/// Maximum byte length of the serialized [`LockHolder`] record at offset `0`.
+pub const MAX_LOCK_HOLDER_BYTES: usize = 4096;
+const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+const WAIT_TIMEOUT: u32 = 0x0000_0102;
+const ERROR_LOCK_VIOLATION: i32 = 33;
+
+/// Live Windows daemon identity stored in `run/fleetd.lock` at offset `0`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LockHolder {
+    pub pid: u32,
+    pub creation_time: u64,
+    pub pipe: String,
+    pub instance_id: String,
+}
+
+impl LockHolder {
+    /// Builds a [`LockHolder`] encoding `instance_id` as 64 lowercase hex characters.
+    #[must_use]
+    pub fn new(pid: u32, creation_time: u64, pipe: String, instance_id: &[u8; 32]) -> Self {
+        Self {
+            pid,
+            creation_time,
+            pipe,
+            instance_id: data_encoding::HEXLOWER.encode(instance_id),
+        }
+    }
+
+    /// Parses and validates a serialized [`LockHolder`] record.
+    #[must_use]
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        if bytes.is_empty() || bytes.len() > MAX_LOCK_HOLDER_BYTES {
+            return None;
+        }
+        let holder: Self = serde_json::from_slice(bytes).ok()?;
+        (holder.pid != 0
+            && holder.creation_time != 0
+            && !holder.pipe.is_empty()
+            && holder.instance_id_bytes().is_some())
+        .then_some(holder)
+    }
+
+    /// Decodes the 32-byte lowercase hex `instance_id`.
+    #[must_use]
+    pub fn instance_id_bytes(&self) -> Option<[u8; 32]> {
+        if self.instance_id.len() != 64 {
+            return None;
+        }
+        let raw = data_encoding::HEXLOWER
+            .decode(self.instance_id.as_bytes())
+            .ok()?;
+        raw.try_into().ok()
+    }
+
+    /// Overwrites offset `0` of `file`, truncates to the record length, and flushes.
+    pub fn write_to_file(&self, mut file: &File) -> io::Result<()> {
+        let bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
+        if bytes.len() > MAX_LOCK_HOLDER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "lock holder record exceeds size limit",
+            ));
+        }
+        let len = u64::try_from(bytes.len()).map_err(io::Error::other)?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&bytes)?;
+        file.set_len(len)?;
+        file.flush()
+    }
+}
+
+fn overlapped_at(offset: u64) -> Overlapped {
+    Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: u32::try_from(offset & 0xFFFF_FFFF).unwrap_or(0),
+        offset_high: u32::try_from(offset >> 32).unwrap_or(0),
+        event: ptr::null_mut(),
+    }
+}
+
+/// Non-blocking Win32 `LockFileEx` on `[offset, offset + len)`.
+/// Returns `Ok(true)` when acquired and `Ok(false)` on `ERROR_LOCK_VIOLATION`.
+pub fn try_lock_range(file: &File, offset: u64, len: u64, exclusive: bool) -> io::Result<bool> {
+    let mut ov = overlapped_at(offset);
+    let flags = LOCKFILE_FAIL_IMMEDIATELY
+        | if exclusive {
+            LOCKFILE_EXCLUSIVE_LOCK
+        } else {
+            0
+        };
+    let lo = u32::try_from(len & 0xFFFF_FFFF).unwrap_or(0);
+    let hi = u32::try_from(len >> 32).unwrap_or(0);
+    // SAFETY: `file` owns a valid handle and `ov` is an initialized `OVERLAPPED`.
+    if unsafe { LockFileEx(file.as_raw_handle(), flags, 0, lo, hi, &raw mut ov) } != 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(ERROR_LOCK_VIOLATION) {
+        Ok(false)
+    } else {
+        Err(err)
+    }
+}
+
+/// Win32 `UnlockFileEx` on `[offset, offset + len)`.
+pub fn unlock_range(file: &File, offset: u64, len: u64) -> io::Result<()> {
+    let mut ov = overlapped_at(offset);
+    let lo = u32::try_from(len & 0xFFFF_FFFF).unwrap_or(0);
+    let hi = u32::try_from(len >> 32).unwrap_or(0);
+    // SAFETY: `file` owns a valid handle and `ov` is an initialized `OVERLAPPED`.
+    nz(unsafe { UnlockFileEx(file.as_raw_handle(), 0, lo, hi, &raw mut ov) } != 0)
+}
+
+/// Reads at most `MAX_LOCK_HOLDER_BYTES` from offset `0` of `file`.
+pub fn read_lock_holder_bytes(file: &File) -> io::Result<Option<Vec<u8>>> {
+    read_lock_holder_bytes_checked(file, &|| true)
+}
+
+/// Reads at most `MAX_LOCK_HOLDER_BYTES` from offset `0` of `file`, checking
+/// `active` before seeking and before each read call.
+pub fn read_lock_holder_bytes_checked(
+    mut file: &File,
+    active: &dyn Fn() -> bool,
+) -> io::Result<Option<Vec<u8>>> {
+    let check = || {
+        active()
+            .then_some(())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "runtime file read timed out"))
+    };
+    check()?;
+    file.seek(SeekFrom::Start(0))?;
+    let (mut buf, mut chunk) = (Vec::new(), [0u8; 1024]);
+    loop {
+        check()?;
+        match file.read(&mut chunk)? {
+            0 => return Ok(Some(buf)),
+            n => {
+                if buf.len().saturating_add(n) > MAX_LOCK_HOLDER_BYTES {
+                    return Ok(None);
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        }
+    }
+}
+
+/// Returns the 64-bit `FILETIME` creation time of `proc_handle` via `GetProcessTimes`.
+pub fn process_creation_time(proc_handle: BorrowedHandle<'_>) -> io::Result<u64> {
+    let (mut ct, mut et, mut kt, mut ut) = ([0u32; 2], [0u32; 2], [0u32; 2], [0u32; 2]);
+    // SAFETY: `proc_handle` is a valid process handle and all four outputs are 8-byte `FILETIME`s.
+    nz(unsafe {
+        GetProcessTimes(
+            proc_handle.as_raw_handle(),
+            &raw mut ct,
+            &raw mut et,
+            &raw mut kt,
+            &raw mut ut,
+        )
+    } != 0)?;
+    Ok((u64::from(ct[1]) << 32) | u64::from(ct[0]))
+}
+
+/// Returns the current process's 64-bit `FILETIME` creation time.
+pub fn current_process_creation_time() -> io::Result<u64> {
+    // SAFETY: `GetCurrentProcess` returns the valid pseudo-handle for this process.
+    let h = unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess()) };
+    process_creation_time(h)
+}
+
+/// Reports whether `proc_handle` is still alive (`WaitForSingleObject(_, 0) == WAIT_TIMEOUT`).
+#[must_use]
+pub fn is_process_handle_alive(proc_handle: BorrowedHandle<'_>) -> bool {
+    // SAFETY: `proc_handle` is a valid process handle with `SYNCHRONIZE` access.
+    unsafe { WaitForSingleObject(proc_handle.as_raw_handle(), 0) == WAIT_TIMEOUT }
 }
 
 /// Verifies `pid` runs under the current user's `TokenUser` SID, opening it with `access | 0x1000`.
@@ -830,15 +1039,66 @@ pub fn open_private_file_until(
     let abs = resolve_walk_path(path)?;
     let (parent, leaf) =
         retry_sharing_until(deadline, || win_fs::open_parent_and_leaf_no_follow(&abs))?;
-    open_in_dir(parent.dir(), &leaf, create, deadline)
+    open_in_dir_share(
+        parent.dir(),
+        &leaf,
+        create,
+        win_fs::SHARE_NO_DELETE,
+        deadline,
+    )
 }
 
 /// Opens or creates a private file relative to an open directory handle.
 pub fn open_private_file_in_dir(parent: &File, leaf: &OsStr, create: bool) -> io::Result<File> {
-    open_in_dir(parent, leaf, create, Instant::now() + SHARING_RETRY_BUDGET)
+    open_in_dir_share(
+        parent,
+        leaf,
+        create,
+        win_fs::SHARE_NO_DELETE,
+        Instant::now() + SHARING_RETRY_BUDGET,
+    )
 }
 
-fn open_in_dir(dir: &File, leaf: &OsStr, create: bool, deadline: Instant) -> io::Result<File> {
+/// Opens or creates a private lock file relative to `parent` with `FILE_SHARE_READ` only.
+pub fn open_exclusive_lock_file_in_dir(
+    parent: &File,
+    leaf: &OsStr,
+    deadline: Instant,
+) -> io::Result<File> {
+    open_in_dir_share(parent, leaf, true, win_fs::SHARE_READ, deadline)
+}
+
+/// Opens an existing private file relative to `parent` for reading with `share`.
+pub fn open_private_read_in_dir(
+    parent: &File,
+    leaf: &OsStr,
+    share: u32,
+    deadline: Instant,
+) -> io::Result<File> {
+    verify_trusted_parent_dir(parent)?;
+    let acc = win_fs::FILE_GENERIC_READ | win_fs::READ_CONTROL;
+    let file = retry_sharing_until(deadline, || {
+        win_fs::open_child_no_follow(
+            parent,
+            leaf,
+            acc,
+            share,
+            win_fs::ChildDisposition::OpenExisting,
+            win_fs::ChildKind::Any,
+        )
+    })
+    .map_err(map_dir_as_denied)?;
+    verify_private_handle(&file, false)?;
+    Ok(file)
+}
+
+fn open_in_dir_share(
+    dir: &File,
+    leaf: &OsStr,
+    create: bool,
+    share: u32,
+    deadline: Instant,
+) -> io::Result<File> {
     verify_trusted_parent_dir(dir)?;
     if create {
         let sd = OwnerOnlySd::for_user_ace("A;;FA")?;
@@ -892,7 +1152,7 @@ fn open_in_dir(dir: &File, leaf: &OsStr, create: bool, deadline: Instant) -> io:
                         dir,
                         leaf,
                         PRIVATE_RW_ACCESS,
-                        win_fs::SHARE_NO_DELETE,
+                        share,
                         win_fs::ChildDisposition::OpenExisting,
                         win_fs::ChildKind::Any,
                     )
@@ -918,7 +1178,7 @@ fn open_in_dir(dir: &File, leaf: &OsStr, create: bool, deadline: Instant) -> io:
             dir,
             leaf,
             PRIVATE_RW_ACCESS,
-            win_fs::SHARE_NO_DELETE,
+            share,
             win_fs::ChildDisposition::OpenExisting,
             win_fs::ChildKind::Any,
         )
@@ -931,14 +1191,13 @@ fn open_in_dir(dir: &File, leaf: &OsStr, create: bool, deadline: Instant) -> io:
 /// Opens an existing non-reparse owner-only file for reading without following ancestor reparse
 /// points.
 pub fn open_private_read(path: &Path) -> io::Result<File> {
+    open_private_read_until(path, Instant::now() + SHARING_RETRY_BUDGET)
+}
+
+/// Like [`open_private_read`], sharing `deadline` across all internal sharing retries.
+pub fn open_private_read_until(path: &Path, deadline: Instant) -> io::Result<File> {
     let acc = win_fs::FILE_GENERIC_READ | win_fs::READ_CONTROL;
-    open_private_existing_checked(
-        path,
-        acc,
-        win_fs::SHARE_ALL,
-        Instant::now() + SHARING_RETRY_BUDGET,
-        None,
-    )
+    open_private_existing_checked(path, acc, win_fs::SHARE_ALL, deadline, None)
 }
 
 /// Opens an existing non-reparse owner-only file for reading with a single attempt and zero
@@ -978,7 +1237,7 @@ pub fn open_private_append_until(path: &Path, deadline: std::time::Instant) -> i
 #[cfg(test)]
 mod tests {
     use std::fs::OpenOptions;
-    use std::io::{ErrorKind as K, Read as _, Write as _};
+    use std::io::ErrorKind as K;
     use std::os::windows::fs::OpenOptionsExt as _;
 
     use super::*;
@@ -1596,5 +1855,67 @@ mod tests {
             std::fs::remove_file(&excl_path).unwrap(),
             std::fs::remove_dir(&run_dir).unwrap(),
         );
+    }
+
+    #[test]
+    fn lock_holder_range_locks_and_process_creation_time_contract() {
+        use std::os::windows::io::AsHandle as _;
+        let base = tempfile::tempdir().unwrap();
+        let run = base.path().join("run");
+        ensure_private_dir(&run).unwrap();
+        let dir = win_fs::open_dir_walk_no_follow(&run).unwrap();
+        let lp = run.join("fleetd.lock");
+
+        let now = Instant::now();
+        let lk = open_exclusive_lock_file_in_dir(&dir, OsStr::new("fleetd.lock"), now).unwrap();
+        let err =
+            open_exclusive_lock_file_in_dir(&dir, OsStr::new("fleetd.lock"), now).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(32));
+
+        let ct = current_process_creation_time().unwrap();
+        assert_ne!(ct, 0);
+        let me = verify_process_same_user_access(std::process::id(), 0x0010_1000).unwrap();
+        assert_eq!(process_creation_time(me.as_handle()).unwrap(), ct);
+        assert!(is_process_handle_alive(me.as_handle()));
+
+        let h1 = LockHolder {
+            pid: std::process::id(),
+            creation_time: ct,
+            pipe: r"\\.\pipe\fleetd-0123456789abcdef0123456789abcdef".into(),
+            instance_id: "ab".repeat(32),
+        };
+        h1.write_to_file(&lk).unwrap();
+        assert!(try_lock_range(&lk, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, true).unwrap());
+
+        let rd = open_private_read_until(&lp, Instant::now() + SHARING_RETRY_BUDGET).unwrap();
+        assert!(!try_lock_range(&rd, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, false).unwrap());
+        let raw = read_lock_holder_bytes(&rd).unwrap().unwrap();
+        assert_eq!(LockHolder::parse(&raw), Some(h1.clone()));
+
+        let h2 = LockHolder {
+            pipe: r"\\.\pipe\fleetd-fedcba9876543210fedcba9876543210".into(),
+            ..h1
+        };
+        h2.write_to_file(&lk).unwrap();
+        let raw2 = read_lock_holder_bytes(&rd).unwrap().unwrap();
+        assert_eq!(LockHolder::parse(&raw2), Some(h2));
+        assert_eq!(
+            read_lock_holder_bytes_checked(&rd, &|| false)
+                .unwrap_err()
+                .kind(),
+            K::TimedOut
+        );
+
+        unlock_range(&lk, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN).unwrap();
+        assert!(try_lock_range(&rd, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, false).unwrap());
+        unlock_range(&rd, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN).unwrap();
+        assert!(LockHolder::parse(b"").is_none());
+        assert!(
+            LockHolder::parse(br#"{"pid":0,"creation_time":1,"pipe":"p","instance_id":"00"}"#)
+                .is_none()
+        );
+        let out = outdated_pipe_server_pid(1, 2);
+        assert_eq!(out.kind(), K::ConnectionAborted);
+        assert!(is_outdated_pipe_server(&out));
     }
 }

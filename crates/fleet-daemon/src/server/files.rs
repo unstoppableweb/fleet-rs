@@ -56,13 +56,9 @@ pub(super) fn ensure_run_dir(dir: &Path) -> Result<(), ServerError> {
 /// Takes the exclusive, advisory single-instance lock for `dir`. The lock is
 /// released when the returned file is dropped (or the process dies), so a
 /// crashed daemon never leaves a stale lock behind.
-pub(super) async fn acquire_lock(
-    #[cfg(windows)] dir_h: &File,
-    dir: &Path,
-    #[cfg(unix)] socket: &Path,
-) -> Result<File, ServerError> {
+#[cfg(unix)]
+pub(super) async fn acquire_lock(dir: &Path, socket: &Path) -> Result<File, ServerError> {
     let path = dir.join(LOCK_FILE);
-    #[cfg(unix)]
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -70,45 +66,113 @@ pub(super) async fn acquire_lock(
         .mode(0o600)
         .open(&path)
         .map_err(|e| ServerError::io("open lock file", &path, e))?;
-    #[cfg(windows)]
-    let file = fleet_core::win_ipc_acl::open_private_file_in_dir(dir_h, LOCK_FILE.as_ref(), true)
-        .map_err(|e| ServerError::io("open lock file", &path, e))?;
     // Clients briefly take this lock to observe whether an owner exists.
     // A probe must not reject the actual starter. Keep the retry bounded for
     // real competing daemons, and yield instead of blocking a runtime worker.
     let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
     loop {
-        #[cfg(unix)]
-        let attempt = match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(()),
-            Err(rustix::io::Errno::WOULDBLOCK) => Err(None),
-            Err(e) => Err(Some(io::Error::from(e))),
-        };
-        #[cfg(windows)]
-        let attempt = match file.try_lock() {
-            Ok(()) => Ok(()),
-            Err(std::fs::TryLockError::WouldBlock) => Err(None),
-            Err(std::fs::TryLockError::Error(e)) => Err(Some(e)),
-        };
-        match attempt {
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => return Ok(file),
-            Err(None) => {
+            Err(rustix::io::Errno::WOULDBLOCK) => {
                 if tokio::time::Instant::now() >= deadline {
-                    #[cfg(windows)]
-                    let socket = super::win_pipe::read_pipe_name_in_dir(dir_h)
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| path.clone());
-                    #[cfg(unix)]
-                    let socket = socket.to_owned();
-                    return Err(ServerError::AlreadyRunning { socket });
+                    return Err(ServerError::AlreadyRunning {
+                        socket: socket.to_owned(),
+                    });
                 }
                 tokio::time::sleep_until(
                     (tokio::time::Instant::now() + Duration::from_millis(10)).min(deadline),
                 )
                 .await;
             }
-            Err(Some(e)) => return Err(ServerError::io("lock run dir", &path, e)),
+            Err(e) => return Err(ServerError::io("lock run dir", &path, io::Error::from(e))),
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(super) const LOCK_RETRY_BUDGET: Duration = Duration::from_millis(250);
+
+#[cfg(windows)]
+fn already_running_socket(dir_h: &File, lock_path: &Path) -> PathBuf {
+    super::win_pipe::read_pipe_name_in_dir(dir_h)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| lock_path.to_owned())
+}
+
+/// Opens `run/fleetd.lock` with `FILE_SHARE_READ` only, retrying sharing
+/// violations within `budget` and returning the remaining retry budget.
+#[cfg(windows)]
+pub(super) async fn open_lock_file_exclusive(
+    dir_h: &File,
+    dir: &Path,
+    budget: Duration,
+) -> Result<(File, Duration), ServerError> {
+    let path = dir.join(LOCK_FILE);
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        match fleet_core::win_ipc_acl::open_exclusive_lock_file_in_dir(
+            dir_h,
+            LOCK_FILE.as_ref(),
+            std::time::Instant::now(),
+        ) {
+            Ok(file) => {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                return Ok((file, rem));
+            }
+            Err(e) if e.raw_os_error() == Some(32) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(ServerError::AlreadyRunning {
+                        socket: already_running_socket(dir_h, &path),
+                    });
+                }
+                tokio::time::sleep_until(
+                    (tokio::time::Instant::now() + Duration::from_millis(10)).min(deadline),
+                )
+                .await;
+            }
+            Err(e) => return Err(ServerError::io("open lock file", &path, e)),
+        }
+    }
+}
+
+/// Acquires the exclusive byte-range marker lock on `run/fleetd.lock`,
+/// retrying lock violations within `budget`.
+#[cfg(windows)]
+pub(super) fn lock_marker_exclusive_blocking(
+    dir_h: &File,
+    dir: &Path,
+    file: &File,
+    budget: Duration,
+) -> Result<(), ServerError> {
+    use fleet_core::win_ipc_acl::{LOCK_MARKER_LEN, LOCK_MARKER_OFFSET, try_lock_range};
+    let path = dir.join(LOCK_FILE);
+    let deadline = std::time::Instant::now() + budget;
+    let mut delay_ms = 0u64;
+    loop {
+        match try_lock_range(file, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, true) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {
+                let now = std::time::Instant::now();
+                let Some(rem) = deadline.checked_duration_since(now) else {
+                    return Err(ServerError::AlreadyRunning {
+                        socket: already_running_socket(dir_h, &path),
+                    });
+                };
+                if rem.is_zero() {
+                    return Err(ServerError::AlreadyRunning {
+                        socket: already_running_socket(dir_h, &path),
+                    });
+                }
+                if delay_ms == 0 {
+                    std::thread::yield_now();
+                    delay_ms = 1;
+                } else {
+                    std::thread::sleep(Duration::from_millis(delay_ms).min(rem));
+                    delay_ms = (delay_ms * 2).min(10);
+                }
+            }
+            Err(e) => return Err(ServerError::io("lock run dir", &path, e)),
         }
     }
 }
@@ -657,5 +721,74 @@ mod tests {
         assert!(st.exists());
         assert!(d.exists());
         assert!(paths.mcp_token.exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn concurrent_client_shared_probes_do_not_cause_false_already_running() {
+        use fleet_core::win_ipc_acl::{
+            LOCK_MARKER_LEN, LOCK_MARKER_OFFSET, LockHolder, SHARING_RETRY_BUDGET,
+            open_private_read_until, read_lock_holder_bytes, try_lock_range, unlock_range,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let paths = Paths::new(base.path());
+        drop(InstanceLock::acquire(&paths).await.unwrap());
+
+        let lp = paths.run_dir.join(LOCK_FILE);
+        let stop = Arc::new(AtomicBool::new(false));
+        let probes = Arc::new(AtomicUsize::new(0));
+        let (st, cnt, p_lp) = (Arc::clone(&stop), Arc::clone(&probes), lp.clone());
+        let prober = std::thread::spawn(move || {
+            while !st.load(Ordering::Acquire) {
+                let dl = std::time::Instant::now() + SHARING_RETRY_BUDGET;
+                if let Ok(f) = open_private_read_until(&p_lp, dl) {
+                    if let Ok(true) = try_lock_range(&f, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, false)
+                    {
+                        let _ = unlock_range(&f, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN);
+                    }
+                    cnt.fetch_add(1, Ordering::Release);
+                }
+            }
+        });
+        while probes.load(Ordering::Acquire) == 0 {
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..5 {
+            let lock = InstanceLock::acquire(&paths)
+                .await
+                .expect("client shared probes must not trigger AlreadyRunning");
+            // `run/pipe-name` stays pinned against overwrite and delete while running.
+            assert_eq!(
+                fs::write(&paths.pipe_name, b"other")
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(32)
+            );
+            assert_eq!(
+                fs::remove_file(&paths.pipe_name)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(32)
+            );
+            let rd = open_private_read_until(&lp, std::time::Instant::now() + SHARING_RETRY_BUDGET)
+                .unwrap();
+            assert!(!try_lock_range(&rd, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, false).unwrap());
+            let raw = read_lock_holder_bytes(&rd).unwrap().unwrap();
+            let holder = LockHolder::parse(&raw).expect("valid lock holder");
+            assert_eq!(holder.pid, std::process::id());
+            assert_eq!(Path::new(&holder.pipe), lock.pipe_path());
+            assert_eq!(
+                holder.instance_id_bytes(),
+                Some(*lock.instance_id().as_bytes())
+            );
+            drop((rd, lock));
+        }
+        stop.store(true, Ordering::Release);
+        prober.join().unwrap();
     }
 }
