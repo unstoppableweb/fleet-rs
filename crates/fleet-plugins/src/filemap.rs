@@ -43,8 +43,13 @@ impl Default for FileMapLimits {
 fn fold_windows_case(s: &str) -> String {
     s.chars()
         .map(|ch| {
+            if u32::from(ch) > 0xFFFF {
+                return ch;
+            }
             let mut up = ch.to_uppercase();
-            up.next().filter(|_| up.next().is_none()).unwrap_or(ch)
+            up.next()
+                .filter(|&c| u32::from(c) <= 0xFFFF && up.next().is_none())
+                .unwrap_or(ch)
         })
         .collect()
 }
@@ -55,21 +60,25 @@ fn check_map_structure_for(
     windows: bool,
 ) -> Result<(), FileMapError> {
     if !windows {
-        let (mut seen, mut dirs) = (BTreeMap::new(), BTreeMap::new());
+        let mut seen = BTreeMap::new();
+        let mut prefix = String::new();
         for path in files.keys() {
             let raw = path.as_str();
             if let Some(other) = seen.insert(raw.to_ascii_lowercase(), path) {
                 return Err(FileMapError::CaseCollision(other.to_string(), raw.into()));
             }
-            for (idx, _) in raw.match_indices('/') {
-                dirs.entry(&raw[..idx]).or_insert(path);
+            prefix.clear();
+            prefix.push_str(raw);
+            prefix.push('/');
+            let bounds = (
+                std::ops::Bound::Included(prefix.as_str()),
+                std::ops::Bound::Unbounded,
+            );
+            if let Some((next, _)) = files.range::<str, _>(bounds).next()
+                && next.as_str().starts_with(prefix.as_str())
+            {
+                return Err(FileMapError::CaseCollision(raw.into(), next.to_string()));
             }
-        }
-        if let Some((p, o)) = files
-            .keys()
-            .find_map(|p| dirs.get(p.as_str()).map(|o| (p, *o)))
-        {
-            return Err(FileMapError::CaseCollision(p.to_string(), o.to_string()));
         }
         return Ok(());
     }
@@ -877,15 +886,36 @@ mod tests {
                 "{a} vs {b}"
             );
         }
-        let ok_win = map(&["Stra\u{00df}e.md", "STRASSE.md"]);
+        let ok_win = map(&[
+            "Stra\u{00df}e.md",
+            "STRASSE.md",
+            "\u{10428}.md",
+            "\u{10400}.md",
+        ]);
         assert!(check_map_structure_for(&ok_win, &lim, true).is_ok());
-        let ok_unix = map(&["Docs/setup.md", "docs/usage.md"]);
+        let ok_unix = map(&[
+            "Docs/setup.md",
+            "docs/usage.md",
+            "a/b",
+            "a/b-1",
+            "a/b.txt",
+            "a/b0",
+            &format!("{}f.md", "u/".repeat(100)),
+        ]);
         assert!(check_map_structure_for(&ok_unix, &lim, false).is_ok());
-        let bad_unix = map(&["Docs/setup.md", "Docs"]);
-        assert!(matches!(
-            check_map_structure_for(&bad_unix, &lim, false),
-            Err(FileMapError::CaseCollision(..))
-        ));
+        for bad_pair in [
+            &["Docs/setup.md", "Docs"][..],
+            &["a/b", "a/b.txt", "a/b/c"][..],
+            &["a/b", "a/b-1", "a/b/c"][..],
+        ] {
+            assert!(
+                matches!(
+                    check_map_structure_for(&map(bad_pair), &lim, false),
+                    Err(FileMapError::CaseCollision(..))
+                ),
+                "{bad_pair:?}"
+            );
+        }
         for bad in ["foo./bar.md", "dir/file.", "CON/a.md"] {
             assert!(
                 matches!(
