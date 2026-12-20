@@ -130,6 +130,15 @@ fn has_dotdot(path: &str, windows: bool) -> bool {
         .any(|seg| seg == "..")
 }
 
+/// Reports whether a path component is invalid on Windows.
+#[must_use]
+pub fn is_invalid_windows_component(seg: &str) -> bool {
+    seg.is_empty()
+        || matches!(seg, "." | "..")
+        || seg.bytes().any(|b| b < 0x20 || b"<>:\"/\\|?*".contains(&b))
+        || has_reserved_windows_segment(seg)
+}
+
 fn has_reserved_windows_segment(tail: &str) -> bool {
     tail.split(['/', '\\'])
         .filter(|seg| !seg.is_empty() && !matches!(*seg, "." | ".."))

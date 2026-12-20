@@ -14,6 +14,7 @@ live = []
 [dependencies]
 bytes.workspace = true
 data-encoding.workspace = true
+fleet-core.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -15,7 +15,6 @@
 //! carry the layout the harness reads) but starts nothing.
 
 use std::ffi::OsString;
-use std::fmt::Write as _;
 use std::path::Path;
 
 use serde::Serialize;
@@ -180,7 +179,7 @@ impl InjectionPlan {
                         environment_id: "local".into(),
                         path: match style {
                             CodexPathStyle::Absolute => text.to_owned(),
-                            CodexPathStyle::FileUrl => file_url(path, text),
+                            CodexPathStyle::FileUrl => file_url(path)?,
                         },
                     },
                 })
@@ -287,23 +286,61 @@ fn resolve(
         .collect()
 }
 
-fn file_url(path: &Path, text: &str) -> String {
-    debug_assert!(
-        path.is_absolute(),
-        "store paths are absolute when the store base is"
-    );
-    let mut url = String::from("file://");
-    for b in text.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
-                url.push(char::from(b));
-            }
-            other => {
-                let _ = write!(url, "%{other:02X}");
-            }
+fn file_url(path: &Path) -> Result<String, PlanError> {
+    let raw = path.to_str().ok_or(PlanError::Unsupported {
+        harness: "codex",
+        reason: "the store path cannot be encoded as a file URL",
+    })?;
+    file_url_for(raw, cfg!(windows)).ok_or(PlanError::Unsupported {
+        harness: "codex",
+        reason: "the store path cannot be encoded as a file URL",
+    })
+}
+
+fn file_url_for(raw: &str, windows: bool) -> Option<String> {
+    if windows {
+        encode_windows_file_url(raw)
+    } else {
+        encode_posix_file_url(raw)
+    }
+}
+
+fn encode_windows_file_url(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let is_sep = |b: u8| matches!(b, b'/' | b'\\');
+    if bytes.len() >= 2 && is_sep(bytes[0]) && is_sep(bytes[1]) {
+        if raw.starts_with(r"\\?\") {
+            return fleet_core::file_uri::path_to_encoded_uri(Path::new(raw));
+        }
+        let rest = &raw[2..];
+        if rest.starts_with(['/', '\\', '?', '.']) {
+            return None;
+        }
+        let normalized = format!(r"\\{rest}");
+        return fleet_core::file_uri::path_to_encoded_uri(Path::new(&normalized));
+    }
+    if raw.starts_with(['/', '\\']) || !fleet_core::file_uri::is_windows_drive_path(raw) {
+        return None;
+    }
+    fleet_core::file_uri::path_to_encoded_uri(Path::new(raw))
+}
+
+fn encode_posix_file_url(raw: &str) -> Option<String> {
+    use std::fmt::Write as _;
+
+    if !raw.starts_with('/') || raw.contains('\0') {
+        return None;
+    }
+    let mut out = String::with_capacity("file://".len() + raw.len());
+    out.push_str("file://");
+    for &byte in raw.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
         }
     }
-    url
+    Some(out)
 }
 
 #[cfg(test)]
@@ -389,10 +426,85 @@ mod tests {
 
     #[test]
     fn file_urls_escape_special_characters() {
+        for (raw, want) in [
+            ("/a b/c#d", "file:///a%20b/c%23d"),
+            ("/tmp/a\tb\nc", "file:///tmp/a%09b%0Ac"),
+            (r"/tmp/a\b", "file:///tmp/a%5Cb"),
+        ] {
+            assert_eq!(file_url_for(raw, false).as_deref(), Some(want), "{raw}");
+        }
+        for bad in ["relative/path", "/tmp/a\0b"] {
+            assert_eq!(file_url_for(bad, false), None, "{bad}");
+        }
+        for (raw, want) in [
+            (
+                r"\\?\unc\srv\my share\dir a",
+                "file://srv/my%20share/dir%20a",
+            ),
+            (r"\\?\C:\a b\c#d", "file:///C:/a%20b/c%23d"),
+            (r"C:\plain\p", "file:///C:/plain/p"),
+            ("C:/a b/c#d", "file:///C:/a%20b/c%23d"),
+            ("//server/share/plugins", "file://server/share/plugins"),
+            ("//srv/my share/dir a", "file://srv/my%20share/dir%20a"),
+            (r"//server\share\plugins", "file://server/share/plugins"),
+            (r"\/server/share/plugins", "file://server/share/plugins"),
+            (r"/\server\share\plugins", "file://server/share/plugins"),
+            (r"\/srv\my share/dir a", "file://srv/my%20share/dir%20a"),
+        ] {
+            assert_eq!(file_url_for(raw, true).as_deref(), Some(want), "{raw}");
+        }
+        for bad in [
+            "/plugins",
+            r"\plugins",
+            "C:foo",
+            "relative/path",
+            "///server/share/plugins",
+            r"//\server\share\plugins",
+            r"\/\server/share/plugins",
+            r"/\\server\share\plugins",
+            "//?/C:/plugins",
+            r"//?\C:\plugins",
+            r"\/?/C:/plugins",
+            r"/\?\C:\plugins",
+            "//./pipe/x",
+            r"\/./pipe/x",
+            r"/\.\pipe\x",
+            "//localhost/share/plugins",
+            r"\/localhost/share/plugins",
+            r"/\localhost\share\plugins",
+            "//server/share/a\tb",
+            "//server/share/../x",
+            "//server/share/CON",
+            "C:\\a\nb",
+        ] {
+            assert_eq!(file_url_for(bad, true), None, "{bad}");
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                file_url(Path::new("//server/share/plugins")).unwrap(),
+                "file://server/share/plugins"
+            );
+            assert!(matches!(
+                file_url(Path::new("/plugins")),
+                Err(PlanError::Unsupported {
+                    harness: "codex",
+                    ..
+                })
+            ));
+        }
+        #[cfg(not(windows))]
         assert_eq!(
-            file_url(Path::new("/a b/c#d"), "/a b/c#d"),
-            "file:///a%20b/c%23d"
+            file_url(Path::new("/tmp/a\tb\nc")).unwrap(),
+            "file:///tmp/a%09b%0Ac"
         );
+        assert!(matches!(
+            file_url(Path::new("relative/path")),
+            Err(PlanError::Unsupported {
+                harness: "codex",
+                ..
+            })
+        ));
     }
 
     #[test]
