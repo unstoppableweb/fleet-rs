@@ -308,6 +308,7 @@ fn serve<E: HostEnv>(
     };
     let handler = Arc::new(HostHandler {
         env,
+        session: incoming.secure_session.clone(),
         purpose: incoming.purpose,
         kind: grant.kind,
         peer,
@@ -334,7 +335,7 @@ fn serve<E: HostEnv>(
     let transport = outbound.session_with_replies(
         incoming.secure_session,
         move || access.push_eligible(),
-        move || replies.purpose != Purpose::Control || replies.still_authorized(),
+        move || replies.purpose != Purpose::Control || replies.authorized_for_write(),
         Arc::clone(&handler.closed),
     );
     let mut eligibility_changes = handler.eligibility_changes.subscribe();
@@ -427,8 +428,13 @@ fn serve<E: HostEnv>(
     }))
 }
 
+fn input_open(session: &manager::SecureSession, closed: &AtomicBool) -> bool {
+    !closed.load(Ordering::Acquire) && !session.is_closed()
+}
+
 struct HostHandler<E> {
     env: Arc<E>,
+    session: manager::SecureSession,
     purpose: Purpose,
     kind: DeviceKind,
     peer: String,
@@ -468,6 +474,10 @@ impl<E: HostEnv> HostHandler<E> {
     }
 
     fn still_authorized(&self) -> bool {
+        self.authorized_for_write() && input_open(&self.session, &self.closed)
+    }
+
+    fn authorized_for_write(&self) -> bool {
         !self.revoked.load(Ordering::Acquire)
             && !self.closed.load(Ordering::Acquire)
             && self
@@ -503,7 +513,7 @@ impl<E: HostEnv> HostHandler<E> {
             && self.compatible.load(Ordering::Relaxed) == 1
             && (self.kind == DeviceKind::Browser
                 || (self.kind == DeviceKind::Hosted && self.expires_at_ms.is_some()))
-            && self.still_authorized()
+            && self.authorized_for_write()
     }
 
     // The undelegated hosted root can read only its pairing identity. The
@@ -647,6 +657,33 @@ impl<E: HostEnv> HostHandler<E> {
             _ => Err(RemoteError::unknown_method(&method)),
         }
     }
+}
+
+#[tokio::test]
+async fn input_ends_before_the_queue_closes() {
+    use fleet_relay::testing::{controller::Controller, stub_relay::StubRelay};
+    struct Admit;
+    impl Authorizer for Admit {
+        fn authorize(&self, _: AuthRequest<'_>) -> impl Future<Output = Option<Grant>> {
+            std::future::ready(Some(Grant {
+                kind: DeviceKind::Browser,
+                kind_authenticated: true,
+                delegated: None,
+            }))
+        }
+    }
+    let stub = StubRelay::start().await.unwrap();
+    let kind = DeviceKind::Browser;
+    let accept = Controller::with_authorizer(&stub, kind, Admit);
+    let host = accept.await.unwrap();
+    let client = Controller::new(&stub, kind).await.unwrap();
+    let open = client.connect_raw(host.device_id().clone(), Purpose::Control, None);
+    let incoming = open.await.unwrap();
+    let session = incoming.secure_session;
+    let closed = AtomicBool::new(false);
+    assert!(input_open(&session, &closed));
+    session.close(CloseReason::Closed);
+    assert!(!input_open(&session, &closed), "Input on closed session");
 }
 
 // How long a stopping host waits for an in-flight pairing reply. It fits in

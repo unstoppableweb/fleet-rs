@@ -419,15 +419,6 @@ impl WorktreeService {
         self.inner.scheduler.wait_idle().await;
     }
 
-    #[cfg(feature = "test-support")]
-    pub async fn set_missing_for_test(&self, id: WorktreeId) {
-        self.wait_for_status_idle().await;
-        if let Some(entry) = self.inner.state.write().get_mut(id) {
-            entry.forced_missing = true;
-            entry.status.get_or_insert_default().missing = true;
-        }
-    }
-
     /// Lists worktrees (optionally of one project) with cached status.
     pub async fn list(
         &self,
@@ -704,11 +695,31 @@ impl WorktreeService {
     }
 
     pub(crate) fn is_available(&self, id: WorktreeId) -> bool {
-        self.inner
-            .state
-            .read()
-            .get(id)
-            .is_some_and(|entry| check_leaseable(entry).is_ok())
+        use fleet_git::attach::{CheckoutLink, admin_dir, resolve_link};
+        let state = self.inner.state.read();
+        let Some(entry) = state.get(id).filter(|entry| check_leaseable(entry).is_ok()) else {
+            return false;
+        };
+        let path = entry.row.path.clone();
+        let attached = entry.row.origin.is_attached();
+        let expected = if attached {
+            let Some(link) = &entry.attachment else {
+                return false;
+            };
+            Some(admin_dir(&link.common, &link.admin))
+        } else {
+            entry.admin.as_ref().map(|name| {
+                let mirror = self.inner.deps.paths.mirror(entry.row.project_id);
+                fleet_git::worktree::admin_dir(&mirror, name)
+            })
+        };
+        drop(state);
+        match resolve_link(&path) {
+            CheckoutLink::GitDir(dir) => expected.is_none_or(|admin| {
+                admin == dir || (!attached && admin.canonicalize().is_ok_and(|real| real == dir))
+            }),
+            CheckoutLink::Missing | CheckoutLink::Broken => false,
+        }
     }
 
     /// Leases a `Ready` worktree for use by a session. While any lease is

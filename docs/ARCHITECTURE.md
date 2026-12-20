@@ -11399,8 +11399,8 @@ directly, outside the remote method list. It checks the worktree in the store, s
 `Ask` with the owner's model and checks live host authority and the `Ask` ceiling again at send.
 Text has remote source and system provenance. `remote.slack/<origin key>` maps each signed-in
 account's worktree and thread pairs to sessions across starts. Parked chats count toward the cap
-only while their worktree has a Ready row. The adapter checks host access and checkout availability
-at submission. Transport close ends access immediately without changing local authority. Loss of access
+only while their worktree has a Ready row. At submission the adapter checks the checkout on disk
+and the signed connection. Plan and Ask permit messages. Higher modes do not. Loss of access
 discards new unsent chats. Accepted commands still count as sent if the reply is cancelled.
 Pairing and first-party calls take an answer slot only when the reply is ready.
 One lock protects the map, the last 256 successful command IDs for the current account and limits:

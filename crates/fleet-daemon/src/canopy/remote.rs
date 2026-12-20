@@ -64,6 +64,7 @@ enum SlackIndex {
 }
 
 struct SlackPending {
+    active: crate::reach::CommitCheck,
     account: String,
     id: String,
     result: watch::Receiver<Option<SlackReply>>,
@@ -480,6 +481,7 @@ impl RemoteService {
                 state.last = Some(now);
                 let (done, result) = watch::channel(None);
                 let pending = Arc::new(SlackPending {
+                    active: Arc::new(active),
                     account,
                     id: id.to_owned(),
                     result: result.clone(),
@@ -491,7 +493,7 @@ impl RemoteService {
                 let mut reply = serde_json::json!({"commandId": id, "revision": 0, "worktreeId": worktree,
                     "messageId": message, "outcome":"already_applied"});
                 self.tasks.spawn(async move {
-                    let send = owner.send_slack(&pending, thread, text, worktree, model, active);
+                    let send = owner.send_slack(&pending, thread, text, worktree, model);
                     let sent = send.await;
                     let mut inner = owner.inner.lock();
                     let same_account =
@@ -532,7 +534,6 @@ impl RemoteService {
         text: String,
         worktree: fleet_core::WorktreeId,
         model: Option<String>,
-        active: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<fleet_core::SessionId, &'static str> {
         use crate::ctx::{Caller, RemoteCaller};
         use fleet_core::event::TurnInput;
@@ -559,16 +560,17 @@ impl RemoteService {
         ctx.caller = Caller::Remote(RemoteCaller { controller: None });
         let owner = Arc::clone(self);
         let (account, cancel) = (pending.account.clone(), pending.cancel.clone());
+        let active = pending.active.clone();
         let allowed: crate::reach::CommitCheck = Arc::new(move || {
-            let authorized = active();
             let inner = owner.inner.lock();
             let settings = &inner.messaging;
-            authorized
-                && !inner.stopped
+            let enabled = !inner.stopped
                 && !cancel.is_cancelled()
                 && matches!(&inner.auth, Some(auth) if auth.account == account)
                 && settings.active(Slack)
-                && settings.channels.get("slack").and_then(|row| row.worktree) == Some(worktree)
+                && settings.channels.get("slack").and_then(|row| row.worktree) == Some(worktree);
+            drop(inner);
+            enabled && active()
         });
         let mut worktrees = HashMap::new();
         let mut dead = HashSet::new();
@@ -681,11 +683,12 @@ impl RemoteService {
             let allowed = Arc::clone(&check);
             Box::pin(async move {
                 let row = manager.get(id).await?;
+                let ceiling = manager.autonomy(id, row.permission_mode).ceiling;
                 if !allowed()
                     || !manager.worktree_available(worktree)
                     || row.hidden
                     || row.worktree_id != Some(worktree)
-                    || manager.autonomy(id, row.permission_mode).ceiling != Ask
+                    || !ceiling.within(Ask)
                 {
                     return Err(ServiceError::unavailable(REFUSED).not_sent());
                 }
@@ -694,7 +697,7 @@ impl RemoteService {
         });
         let manager = Arc::clone(&sessions);
         let check = allowed.clone();
-        let current = Arc::new(move || check() && manager.worktree_available(worktree));
+        let current = Arc::new(move || manager.worktree_available(worktree) && check());
         let send = sessions.send_checked(&ctx, id, input, guard, current);
         if let Err(error) = send.await {
             if created && (error.not_sent || !allowed()) {
@@ -812,6 +815,13 @@ impl RemoteService {
     fn live(inner: &Inner) -> bool {
         inner.settings.enabled && inner.identity.is_some() && inner.auth.is_some() && !inner.stopped
     }
+    fn cancel_inactive(&self) {
+        let pending = self.inner.lock().slack.pending.clone();
+        if let Some(pending) = pending.filter(|chat| !(chat.active)()) {
+            pending.cancel.cancel();
+        }
+    }
+
     fn cancel_slack(inner: &mut Inner) {
         if let Some(pending) = &inner.slack.pending {
             pending.cancel.cancel();
@@ -1657,6 +1667,7 @@ impl RemoteService {
             }
             key
         };
+        self.cancel_inactive();
         self.announce();
         let _commit = self.commit.lock().await;
         let pins = self.inner.lock().pins.clone();
@@ -1749,6 +1760,7 @@ impl RemoteService {
             .ok_or_else(|| ServiceError::not_found("Remote session"))?;
         ended.end.send_replace(Some(LeaseEnd::Disconnected));
         drop(inner);
+        self.cancel_inactive();
         self.announce();
         Ok(self.get_remote_control())
     }
@@ -1940,6 +1952,7 @@ impl Drop for SessionLease {
             .remove(&self.id)
             .is_some()
         {
+            self.service.cancel_inactive();
             self.service.announce();
         }
     }

@@ -103,8 +103,12 @@ impl HostEnv for DaemonHostEnv {
             return Err("Invalid Slack message.");
         }
         let (chat, message) = (field("chatId"), field("userMessageId"));
-        let (svc, run) = (Arc::clone(&self.service), self.run);
-        let active = move || active() && svc.messaging_active_for_run(run, Slack);
+        let (svc, run) = (Arc::downgrade(&self.service), self.run);
+        let active = move || {
+            svc.upgrade()
+                .is_some_and(|service| service.messaging_active_for_run(run, Slack))
+                && active()
+        };
         self.service
             .deliver_slack(id, chat, message, field("text"), active)
             .await

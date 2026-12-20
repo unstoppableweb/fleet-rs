@@ -633,7 +633,7 @@ pub(crate) async fn sign_in(canopy: &Arc<CanopyService>) {
     assert!(matches!(result, CanopySignInResult::SignedIn { .. }));
 }
 
-fn request() -> PairingRequest {
+pub(crate) fn request() -> PairingRequest {
     let identity =
         Identity::from_pkcs8(&Identity::generate_pkcs8().expect("generate controller identity"))
             .expect("load generated controller identity");
@@ -669,7 +669,7 @@ async fn pending(
         task,
     )
 }
-async fn pair(remote: &Arc<RemoteService>, request: PairingRequest) {
+pub(crate) async fn pair(remote: &Arc<RemoteService>, request: PairingRequest) {
     let (id, task) = pending(remote, request).await;
     remote
         .decide_remote_pairing(&id, true)

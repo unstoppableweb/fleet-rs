@@ -108,6 +108,14 @@ impl Controller {
         stub: &super::stub_relay::StubRelay,
         kind: DeviceKind,
     ) -> Result<Self, ControllerError> {
+        Self::with_authorizer(stub, kind, DenyIncoming).await
+    }
+
+    pub async fn with_authorizer(
+        stub: &super::stub_relay::StubRelay,
+        kind: DeviceKind,
+        authorizer: impl handshake::Authorizer + 'static,
+    ) -> Result<Self, ControllerError> {
         let identity = Arc::new(Identity::from_pkcs8(&Identity::generate_pkcs8()?)?);
         let device = controller_device(&identity, kind);
         let token_source = stub.token_source(&device.device_id, Some(kind));
@@ -132,7 +140,7 @@ impl Controller {
             Arc::clone(&identity),
             relay.clone(),
             relay_events,
-            DenyIncoming,
+            authorizer,
             ManagerOptions::default(),
         );
         if tokio::time::timeout(READY_TIMEOUT, wait_ready(&manager))

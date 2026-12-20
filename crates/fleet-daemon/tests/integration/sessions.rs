@@ -14540,11 +14540,12 @@ mod leases {
         project: ProjectId,
         worktree: WorktreeId,
         path: PathBuf,
-        _tmp: TempDir,
+        tmp: TempDir,
     }
 
     fn slack_drivers() -> DriverRegistry {
-        fake(FakeConfig::default()).with(Arc::new(FocusCodex(FakeDriver::default())))
+        let config = FakeConfig::default().with_agent_overrides(Some("fake:plan=1"));
+        fake(FakeConfig::default()).with(Arc::new(FocusCodex(FakeDriver::new(config))))
     }
 
     async fn slack_rig() -> (WtRig, Provider) {
@@ -14590,12 +14591,14 @@ mod leases {
         rig.kernel.shutdown().await;
     }
 
-    async fn slack_idle(kernel: &Kernel, reply: &serde_json::Value) {
+    async fn slack_idle(kernel: &Kernel, reply: &serde_json::Value, old: Option<TurnId>) -> TurnId {
         let id = reply["entityId"].as_str().unwrap().parse().unwrap();
         wait_for("Slack idle", || async {
-            (kernel.sessions.get(id).await.unwrap().state == SessionState::Idle).then_some(())
+            let row = kernel.sessions.get(id).await.unwrap();
+            let turn = row.last_turn?.turn;
+            (row.state == SessionState::Idle && Some(turn) != old).then_some(turn)
         })
-        .await;
+        .await
     }
 
     #[tokio::test]
@@ -14606,7 +14609,7 @@ mod leases {
         sign_in(&rig.kernel.deps.canopy).await;
         slack_settings(&rig.kernel, rig.worktree, true, true).await;
         let first = send().await.unwrap();
-        slack_idle(&rig.kernel, &first).await;
+        slack_idle(&rig.kernel, &first, None).await;
         provider.second_account.store(true, Ordering::SeqCst);
         sign_in(&rig.kernel.deps.canopy).await;
         let second = send().await.unwrap();
@@ -14652,8 +14655,11 @@ mod leases {
 
     #[tokio::test]
     async fn slack_checks_access_at_commit() {
-        for action in ["open", "disable", "expire", "missing", "accept"] {
-            let accepted = action == "accept";
+        for action in [
+            "open", "disable", "expire", "missing", "attached", "accept", "owner", "other",
+        ] {
+            let accepted = matches!(action, "accept" | "owner" | "other");
+            let moved = matches!(action, "missing" | "attached");
             let probe = Arc::new(Probe {
                 codex: true,
                 pause_after_start: (action != "open").then_some(accepted),
@@ -14665,7 +14671,16 @@ mod leases {
             let kernel = &rig.kernel;
             let remote = kernel.remote_control();
             sign_in(&kernel.deps.canopy).await;
-            slack_settings(kernel, rig.worktree, true, true).await;
+            let (target, path) = if action == "attached" {
+                let ctx = RequestCtx::internal();
+                let src = rig.tmp.path().join("src");
+                let attach = kernel.worktrees.attach(&ctx, rig.project, src, None);
+                let tree = attach.await.unwrap().worktree;
+                (tree.id, tree.path)
+            } else {
+                (rig.worktree, rig.path.clone())
+            };
+            slack_settings(kernel, target, true, true).await;
             if action == "open" {
                 check_failed_attempt(&rig, &probe).await;
                 kernel.shutdown().await;
@@ -14673,16 +14688,33 @@ mod leases {
             }
             let clock = Arc::new(AtomicU64::new(0));
             let now = clock.clone();
+            let mut links = Vec::new();
+            if matches!(action, "owner" | "other") {
+                let pin = crate::remote_state::request();
+                remote.set_remote_control(Some(true), None).await.unwrap();
+                crate::remote_state::pair(&remote, pin.clone()).await;
+                let count = if action == "owner" { 1 } else { 2 };
+                for _ in 0..count {
+                    let link = remote.admit(&pin.device_id, &pin.public_key, pin.kind);
+                    links.push(Arc::new(link.unwrap()));
+                }
+            }
+            let owner = links.first().map(Arc::downgrade);
             let send = remote.deliver_slack("one", "chat", "m", "hi", move || {
                 now.load(Ordering::Acquire) < 1
+                    && owner
+                        .as_ref()
+                        .is_none_or(|link| link.upgrade().is_some_and(|live| live.end().is_none()))
             });
             let change = async {
                 let paused = tokio::time::timeout(WAIT, probe.paused.notified());
                 paused.await.unwrap();
                 if action == "expire" {
                     clock.store(1, Ordering::Release);
-                } else if action == "missing" {
-                    kernel.worktrees.set_missing_for_test(rig.worktree).await;
+                } else if moved {
+                    std::fs::rename(&path, path.with_extension("away")).unwrap();
+                } else if let Some(end) = links.last() {
+                    remote.disconnect_remote_session(end.id()).unwrap();
                 } else {
                     slack_settings(kernel, rig.worktree, false, true).await;
                 }
@@ -14691,12 +14723,21 @@ mod leases {
             let (reply, ()) = tokio::join!(send, change);
             let denied = probe.denied.load(Ordering::Acquire);
             assert_eq!(denied, !accepted, "Slack check {action}");
-            let reason = if action == "missing" {
+            let reason = if moved {
                 "Slack target worktree is not available on this computer."
             } else {
                 "This computer isn't listening for Slack mentions yet."
             };
-            assert_eq!(reply, Err(reason));
+            if action == "other" {
+                assert_eq!(reply.unwrap()["outcome"], "applied", "Slack unrelated");
+            } else {
+                assert_eq!(reply, Err(reason), "Slack result {action}");
+            }
+            if moved {
+                remote.advance_slack_time();
+                let next = remote.deliver_slack("two", "chat", "m", "hi", || true);
+                assert_eq!(next.await, Err(reason), "Slack checkout {action}");
+            }
             let sessions = &kernel.sessions;
             let rows = sessions.list(SessionFilter::default(), PageRequest::default());
             let items = rows.await.unwrap().items;
@@ -14718,6 +14759,7 @@ mod leases {
 
     #[tokio::test]
     async fn slack_target_keeps_previous_chat_in_capacity() {
+        use fleet_core::Change::Keep;
         let (rig, _provider) = slack_rig().await;
         let kernel = &rig.kernel;
         let remote = kernel.remote_control();
@@ -14727,6 +14769,7 @@ mod leases {
         let other = next.await.unwrap().worktree.id;
         let send = |id, chat| remote.deliver_slack(id, chat, "m", "hi", || true);
         let mut previous = None;
+        let mut last = None;
         for (id, chat, target) in [
             ("1", "a", rig.worktree),
             ("2", "a", other),
@@ -14738,7 +14781,7 @@ mod leases {
             let session = reply["entityId"].as_str().unwrap().parse().unwrap();
             let row = kernel.sessions.get(session).await.unwrap();
             assert_eq!(row.worktree_id, Some(target));
-            slack_idle(kernel, &reply).await;
+            last = Some(slack_idle(kernel, &reply, None).await);
             if target == rig.worktree {
                 kernel.sessions.park(session).await.unwrap();
                 previous = Some(session);
@@ -14753,12 +14796,27 @@ mod leases {
         remote.advance_slack_time();
         let reused = send("five", "b").await.unwrap();
         assert!(remote.slack_slots_match(2).await, "Slack parked target");
-        slack_idle(kernel, &reused).await;
+        slack_idle(kernel, &reused, last).await;
         remote.advance_slack_time();
         let fresh = send("six", "c").await.unwrap();
-        slack_idle(kernel, &fresh).await;
+        let turn = slack_idle(kernel, &fresh, None).await;
+        let idle = std::pin::pin!(slack_idle(kernel, &fresh, Some(turn)));
+        assert!(futures::poll!(idle).is_pending(), "Slack prior turn");
+        let id = fresh["entityId"].as_str().unwrap().parse().unwrap();
+        let chats = &kernel.sessions;
+        let mode = |mode| chats.update_settings(id, Keep, Keep, Some(mode), None);
+        mode(PermissionMode::Plan).await.unwrap();
         remote.advance_slack_time();
-        kernel.worktrees.set_missing_for_test(other).await;
+        let plan = send("plan", "c").await.expect("Slack Plan");
+        slack_idle(kernel, &plan, Some(turn)).await;
+        mode(PermissionMode::AcceptEdits).await.unwrap();
+        remote.advance_slack_time();
+        let refused = Err("Slack message could not be delivered.");
+        assert_eq!(send("edit", "c").await, refused);
+        mode(PermissionMode::Ask).await.unwrap();
+        remote.advance_slack_time();
+        let path = kernel.worktrees.get(other).await.unwrap().path;
+        std::fs::rename(&path, path.with_extension("away")).unwrap();
         let missing = Err("Slack target worktree is not available on this computer.");
         assert_eq!(send("seven", "c").await, missing, "Slack live target");
         kernel.shutdown().await;
@@ -14850,7 +14908,7 @@ mod leases {
         assert_eq!(sent.len(), 1);
         let source = sent[0].source.as_ref().unwrap().source;
         assert_eq!(source, MessageSource::Remote, "Slack source");
-        slack_idle(kernel, &reply).await;
+        let first = slack_idle(kernel, &reply, None).await;
         let same = thread.as_str();
         for (left, right) in [
             (("two", same), ("three", same)),
@@ -14864,7 +14922,7 @@ mod leases {
                 assert_eq!(accepted["entityId"], reply["entityId"]);
             }
             assert_eq!(refused, rate, "Slack rate");
-            slack_idle(kernel, &accepted).await;
+            slack_idle(kernel, &accepted, (left.1 == right.1).then_some(first)).await;
         }
         kernel.shutdown().await;
         let home = &kernel.deps.paths.home;
@@ -14890,6 +14948,7 @@ mod leases {
         let resumed = again.await.unwrap();
         boot.await.unwrap();
         assert_eq!(resumed["entityId"], reply["entityId"], "Slack restart");
+        slack_idle(&reopened, &resumed, parked.last_turn.map(|last| last.turn)).await;
         reopened.sessions.stop(id).await.unwrap();
         restored.advance_slack_time();
         let fresh = restored.deliver_slack("fresh", &thread, "m", "hi", || true);
@@ -14941,7 +15000,7 @@ mod leases {
             project: project.id,
             worktree: entry.worktree.id,
             path: entry.worktree.path,
-            _tmp: tmp,
+            tmp,
         }
     }
 
