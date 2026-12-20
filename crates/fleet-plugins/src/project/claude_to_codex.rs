@@ -109,7 +109,10 @@ fn member_body<'a>(files: &'a FileMap, member: &Member) -> &'a str {
 }
 
 pub(super) fn project(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap, ProjectionError> {
-    let plugin = Plugin::parse(files, Layout::Claude)?;
+    let mut plugin = Plugin::parse(files, Layout::Claude)?;
+    if opts.discover_commands {
+        super::common::order_commands(&mut plugin.commands);
+    }
     let manifest_json: Value = serde_json::from_slice(&files[Layout::Claude.marker_path()])?;
     let name = plugin.manifest.name.as_str();
 
@@ -190,12 +193,22 @@ pub(super) fn project(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap,
         }
     }
 
+    let mut dirs = opts
+        .discover_commands
+        .then(|| super::common::occupied_dirs(&out, "skills"));
     for command in &plugin.commands {
         consumed.insert(command.path.as_str());
         let generated = &ctx.command_names[&command.name];
-        let invocation = format!("${name}:{generated}");
+        projected.push(generated.clone());
         let dest = format!("skills/{generated}/SKILL.md");
-        let body = ctx.markdown(member_body(files, command), Some((&command.path, &dest)));
+        let (meta, raw) = frontmatter::parse(files.text(&command.path).unwrap_or_default());
+        let body = ctx.markdown(raw, Some((&command.path, &dest)));
+        if let Some(dirs) = &mut dirs {
+            let dir = format!("skills/{}", generated_skill_name(generated, dirs));
+            super::common::write_command_skill(&mut out, &dir, generated, command, &meta, &body)?;
+            continue;
+        }
+        let invocation = format!("${name}:{generated}");
         let skill_body = format!(
             "# {} Command\n\nThis skill is generated from `{}`.\nUse it only through explicit `{invocation}` invocation. Codex will not invoke it implicitly.\n\n{}\n",
             title_case_kebab(&command.name, DIALECT),
@@ -226,7 +239,6 @@ pub(super) fn project(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap,
         ) {
             out.insert_text(&format!("skills/{generated}/agents/openai.yaml"), yaml)?;
         }
-        projected.push(generated.clone());
     }
 
     for agent in &plugin.agents {

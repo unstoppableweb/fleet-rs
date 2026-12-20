@@ -324,13 +324,23 @@ pub(super) fn to_codex(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap
         }
     }
 
-    // Commands -> explicit-only skills.
+    let mut dirs = opts
+        .discover_commands
+        .then(|| super::common::occupied_dirs(&out, "skills"));
     for command in &plugin.commands {
         let generated = &plan.command_names[&command.name];
-        let invocation = format!("${name}:{generated}");
+        projected.push((generated.clone(), "command", command.name.clone()));
         let dest = format!("skills/{generated}/SKILL.md");
-        let (body, path) = member_body(files, command, Target::Codex)?;
+        let (meta, body, path) = member_body(files, command, Target::Codex)?;
         let rewritten = plan.transform(&body, &path, Some((&command.path, &dest)))?;
+        if let Some(dirs) = &mut dirs {
+            let dir = format!("skills/{}", generated_skill_name(generated, dirs));
+            super::common::write_command_skill(
+                &mut out, &dir, generated, command, &meta, &rewritten,
+            )?;
+            continue;
+        }
+        let invocation = format!("${name}:{generated}");
         let description = format!(
             "{invocation} only. {}",
             non_empty(&command.description).unwrap_or_else(|| format!(
@@ -359,14 +369,13 @@ pub(super) fn to_codex(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap
         ) {
             out.insert_text(&format!("skills/{generated}/agents/openai.yaml"), yaml)?;
         }
-        projected.push((generated.clone(), "command", command.name.clone()));
     }
 
     // Agents -> explicit-only skills.
     for agent in &plugin.agents {
         let generated = &plan.agent_names[&agent.name];
         let invocation = format!("${name}:{generated}");
-        let (body, path) = member_body(files, agent, Target::Codex)?;
+        let (_, body, path) = member_body(files, agent, Target::Codex)?;
         let rewritten = plan.transform(&body, &path, None)?;
         let description = format!(
             "{invocation} only. {}",
@@ -457,12 +466,12 @@ fn member_body(
     files: &FileMap,
     member: &Member,
     target: Target,
-) -> Result<(String, RelPath), ProjectionError> {
+) -> Result<(frontmatter::Frontmatter, String, RelPath), ProjectionError> {
     let path = RelPath::new(member.path.clone())?;
     let raw = files.text(&member.path).unwrap_or_default();
     let rendered = render_conditionals(raw, target).map_err(|r| template_err(&path, r))?;
-    let (_, body) = frontmatter::parse(&rendered);
-    Ok((body.to_owned(), path))
+    let (meta, body) = frontmatter::parse(&rendered);
+    Ok((meta, body.to_owned(), path))
 }
 
 fn readme(

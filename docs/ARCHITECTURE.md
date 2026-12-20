@@ -10689,6 +10689,18 @@ server). The stored (catalog) root includes MCP files and omits rejected
 extension files. It lives in the 0700 data root. Harnesses load
 effective roots.
 
+**Codex command skills.** The reference Claude and Source exporters make
+commands explicit-only, which keeps them out of a worker's skill discovery.
+Effective Codex roots instead publish each enabled command as a discoverable
+`SKILL.md`, including `commands/*.md` in a native Codex layout. An authored
+`disable-model-invocation: true` still requires explicit invocation. Authored
+skills and generated agent policies do not change. The dollar menu uses the
+same names and reports these commands as skills: `$plugin:member`. Authored
+skill names win; commands in catalog name order get lowercase kebab names
+with `-2`, `-3`, etc. on collision. Selection uses the original catalog name
+before projection, so disabling a name shared by a skill and command removes
+both. Claude and ACP continue to receive their original layouts.
+
 Codex's `features.plugins` follows the effective plugin roots, not the applied
 fingerprint. An MCP-only selection therefore does not load the person's own
 Codex plugins. A plugin selection that materializes no roots or plugin MCP

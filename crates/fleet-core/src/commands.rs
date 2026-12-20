@@ -14,12 +14,12 @@
 //! keystroke by the GUI.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
 
-use crate::plugins::{PluginEntry, PluginSelection};
+use crate::plugins::{PluginEntry, PluginSelection, generated_skill_name};
 use crate::{ProjectId, SessionId};
 
 /// Most entries one set carries; the rest are dropped (alphabetically last
@@ -264,7 +264,7 @@ impl CommandReport {
     ///   member is switched off, is removed;
     /// * a skill or command of an enabled catalog plugin that the report does
     ///   not list is added under the name `plugin:member` (what Claude Code and
-    ///   Codex call it), with its description and kind from the catalog.
+    ///   Codex call it). Dollar menus use the projected skill name and kind.
     ///
     /// Agents of a plugin are not invocable from the menu and never appear.
     ///
@@ -288,22 +288,32 @@ impl CommandReport {
             .cloned()
             .collect();
         for plugin in catalog.iter().filter(|p| selection.is_enabled(&p.name)) {
-            let skills = plugin
-                .inventory
-                .skills
-                .iter()
-                .map(|m| (m, CommandKind::Skill));
-            let commands = plugin
-                .inventory
-                .commands
-                .iter()
-                .map(|m| (m, CommandKind::Command));
-            for (member, kind) in skills.chain(commands) {
-                if disabled(selection, &plugin.name, &member.name) {
+            let mut add = |name: &str, kind, description: &str| {
+                let name = format!("{}:{name}", plugin.name);
+                out.push(CommandInfo::new(name, kind).described(description));
+            };
+            let project =
+                self.syntax == CommandSyntax::Dollar && !plugin.inventory.commands.is_empty();
+            let mut used = BTreeSet::new();
+            for skill in &plugin.inventory.skills {
+                if disabled(selection, &plugin.name, &skill.name) {
                     continue;
                 }
-                let name = CompactString::from(format!("{}:{}", plugin.name, member.name));
-                out.push(CommandInfo::new(name, kind).described(member.description.clone()));
+                if project {
+                    used.insert(skill.name.to_string());
+                }
+                add(&skill.name, CommandKind::Skill, &skill.description);
+            }
+            for command in &plugin.inventory.commands {
+                if disabled(selection, &plugin.name, &command.name) {
+                    continue;
+                }
+                if project {
+                    let name = generated_skill_name(&command.name, &mut used);
+                    add(&name, CommandKind::Skill, &command.description);
+                } else {
+                    add(&command.name, CommandKind::Command, &command.description);
+                }
             }
         }
         // The report's own entries come first, so a harness-reported entry
@@ -522,6 +532,27 @@ mod tests {
         assert_eq!(write.description, "write of docs");
         let fmt = on.commands.iter().find(|c| c.name == "docs:fmt").unwrap();
         assert_eq!(fmt.kind, CommandKind::Command);
+    }
+
+    #[test]
+    fn dollar_menu_uses_projected_skill_names_and_authored_toggles() {
+        let catalog = [plugin("demo", &["ship"], &["open_pr", "ship"])];
+        let mut selection = PluginSelection::of(["demo"]);
+        let report = CommandReport::new(CommandSyntax::Dollar, []);
+        let on = report.through_plugins(&selection, &catalog);
+        assert_eq!(names(&on), ["demo:open-pr", "demo:ship", "demo:ship-2"]);
+        assert!(
+            on.commands
+                .iter()
+                .all(|entry| entry.kind == CommandKind::Skill)
+        );
+        selection
+            .disabled_skills
+            .push(SkillRef::new("demo", "ship"));
+        assert_eq!(
+            names(&report.through_plugins(&selection, &catalog)),
+            ["demo:open-pr"]
+        );
     }
 
     #[test]

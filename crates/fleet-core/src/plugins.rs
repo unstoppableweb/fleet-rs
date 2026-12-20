@@ -11,6 +11,7 @@
 //! an agent of the plugin (commands and agents are skills in Codex's layout,
 //! so one vocabulary toggles all three).
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -35,6 +36,63 @@ pub const EXTENSION_WARNING_PREFIX: &str = "extension ignored ";
 
 /// Most disabled-skill entries one selection may carry.
 pub const MAX_DISABLED_SKILLS: usize = 4096;
+
+/// Lowercase, non `[a-z0-9-]` runs to `-`, collapse and trim dashes.
+pub fn sanitize_kebab(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut pending_dash = false;
+    for character in value.chars().flat_map(char::to_lowercase) {
+        if character.is_ascii_lowercase() || character.is_ascii_digit() {
+            if pending_dash && !out.is_empty() {
+                out.push('-');
+            }
+            pending_dash = false;
+            out.push(character);
+        } else {
+            pending_dash = true;
+        }
+    }
+    out
+}
+
+const MAX_SKILL_NAME: usize = 64;
+
+fn with_counter_suffix(candidate: &str, counter: usize) -> String {
+    let suffix = format!("-{counter}");
+    let max_base = MAX_SKILL_NAME - suffix.len();
+    let truncated: String = candidate.chars().take(max_base).collect();
+    let truncated = truncated.trim_end_matches('-');
+    format!(
+        "{}{suffix}",
+        if truncated.is_empty() {
+            "skill"
+        } else {
+            truncated
+        }
+    )
+}
+
+/// Deterministic, collision-free skill name for a generated command/agent skill.
+pub fn generated_skill_name(source: &str, used: &mut BTreeSet<String>) -> String {
+    let sanitized = sanitize_kebab(source);
+    let base = if sanitized.is_empty() {
+        "skill".to_owned()
+    } else {
+        sanitized
+    };
+    let truncated: String = base.chars().take(MAX_SKILL_NAME).collect();
+    let mut resolved = truncated.trim_end_matches('-').to_owned();
+    if resolved.is_empty() {
+        "skill".clone_into(&mut resolved);
+    }
+    let mut counter = 2;
+    while used.contains(&resolved) {
+        resolved = with_counter_suffix(&base, counter);
+        counter += 1;
+    }
+    used.insert(resolved.clone());
+    resolved
+}
 
 /// Where a catalog plugin was read from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
