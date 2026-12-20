@@ -80,6 +80,7 @@ pub(super) struct RowPatch {
     pub(super) permission_mode: Option<PermissionMode>,
     pub(super) speed: Option<fleet_core::SessionSpeed>,
     pub(super) validated_settings: Option<ValidatedSettings>,
+    pub(super) expected_pair: Option<super::SettingsCapture>,
     /// The person asked for it (`Caller::is_person`); only such a model
     /// choice ends a harness's model fault.
     pub(super) by_person: bool,
@@ -93,6 +94,7 @@ pub(super) struct RowPatch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ValidatedSettings {
     model: Option<CompactString>,
+    reasoning_effort: Option<CompactString>,
     speed: fleet_core::SessionSpeed,
     endpoint: Option<fleet_core::EndpointId>,
 }
@@ -101,6 +103,7 @@ impl ValidatedSettings {
     pub(super) fn from_row(row: &Session) -> Self {
         Self {
             model: row.model.clone(),
+            reasoning_effort: row.reasoning_effort.clone(),
             speed: row.speed,
             endpoint: row.endpoint,
         }
@@ -108,6 +111,20 @@ impl ValidatedSettings {
 }
 
 impl RowPatch {
+    pub(super) fn narrow_restore(&mut self, row: &Session) -> bool {
+        let Some((model, effort)) = self.expected_pair.as_ref().and_then(|pair| pair.get()) else {
+            return false;
+        };
+        if !self.model.is_keep() && model != &row.model {
+            self.model = Change::Keep;
+        }
+        if !self.reasoning_effort.is_keep() && effort != &row.reasoning_effort {
+            self.reasoning_effort = Change::Keep;
+        }
+        self.expected_pair = None;
+        self.model.is_keep() && self.reasoning_effort.is_keep()
+    }
+
     pub(super) fn check_live_focus(
         &self,
         row: &Session,
@@ -176,6 +193,9 @@ impl RowPatch {
                 }
             }
             None => {}
+        }
+        if let Some(pair) = &self.expected_pair {
+            pair.get_or_init(|| (row.model.clone(), row.reasoning_effort.clone()));
         }
         changed |= self.model.apply_to(&mut row.model);
         changed |= self.reasoning_effort.apply_to(&mut row.reasoning_effort);
@@ -690,6 +710,7 @@ pub(super) mod tests {
                 focus: Some(row.focus),
                 speed: Some(row.speed),
                 validated_settings: None,
+                expected_pair: None,
                 interruption: None,
                 title: Some(row.title.clone()),
                 hidden: Some(row.hidden),

@@ -1562,6 +1562,8 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   transcript shows one line per handoff. An unresolved source checkpoint can
   postpone the handoff. A send then uses the current harness and the session
   posts a notice, whether or not it had to reopen. The handoff stays pending.
+  A Codex capacity retry uses the current harness and leaves a queued handoff pending.
+  Fleet refuses the retry if the endpoint ID or native sign-in choice changes.
   After Fleet confirms the old process exited, a failed transcript write alone
   does not postpone the handoff. Fleet uses its stored transcript and posts a
   `handoff_transcript_gap` notice if some records may be missing. A checked
@@ -1656,7 +1658,10 @@ skill). The `fleet_delegate` tool takes `prompt` or `prompt_file`, not both.
 Use `expect_prompt_sha256` to check the prompt before launch. These arguments apply only to MCP.
 The CLI is how a human or supervising agent *observes* that:
 
-Automatic delegate retries are off by default. To enable them, set `[daemon].delegate_retries` to `true`. Fleet tracks the known limits of automatic delegate retries as follow-up work.
+Fleet retries a Codex delegate up to five times if the selected model is at capacity.
+The delegate stays `running` during each wait. The transcript shows `Capacity: retry n/5 in N s`.
+Set `[daemon].delegate_capacity_retries` to `false` to disable this default.
+HTTP retries use `[daemon].delegate_retries` separately. They are off by default.
 
 If a delegate enters a retry wait with an accepted follow-up still pending, Fleet records a `followup_requires_new_request` notice in the sender's transcript. The notice is available on the next transcript read or refresh. A daemon restart before admission produces a notice with the same code. The notice gives the follow-up ID and target. Match the tool reply's `followup_id` to the notice item's `id`. Send a new request if the work is still needed.
 

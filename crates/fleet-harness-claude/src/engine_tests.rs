@@ -223,6 +223,7 @@ fn tag(e: &HarnessEvent) -> String {
         HarnessEvent::AutomaticWithdrawn { at_open } => format!("withdrawn:{at_open}"),
         HarnessEvent::ModelFault { standing, .. } => format!("model_fault:{standing}"),
         HarnessEvent::RetryHint { status } => format!("retry_hint:{status}"),
+        HarnessEvent::CapacityHint { turn } => format!("capacity_hint:{turn}"),
         HarnessEvent::SteerEcho { .. } => "steer_echo".into(),
         HarnessEvent::InputSettled { item, .. } => format!("settled:{}", item.is_some()),
         HarnessEvent::HistoryTurnClosed(_) => "history_turn_closed".into(),

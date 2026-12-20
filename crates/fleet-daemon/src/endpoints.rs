@@ -329,11 +329,22 @@ pub struct Prepared {
     base: ResolvedEndpoint,
 }
 
+fn profile_route_digest(profile: &EndpointProfile) -> u64 {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+    let mut hasher = DefaultHasher::new();
+    (profile.api, profile.via, &profile.base_url).hash(&mut hasher);
+    hasher.finish()
+}
+
 impl Prepared {
     /// The profile id (recorded on the session).
     #[must_use]
     pub fn id(&self) -> EndpointId {
         self.profile.id
+    }
+
+    pub(crate) fn route_digest(&self) -> u64 {
+        profile_route_digest(&self.profile)
     }
 
     pub(crate) fn gateway_credential_env(&self) -> Option<&str> {
@@ -1531,6 +1542,25 @@ impl EndpointService {
             return Err(Self::skipped_config_error(&info.profile.name));
         }
         Ok(info)
+    }
+
+    pub(crate) async fn retry_route(
+        &self,
+        id: Option<EndpointId>,
+        model: Option<&CompactString>,
+    ) -> Option<(Option<u64>, Option<CompactString>)> {
+        if model.is_some_and(|name| name.trim().is_empty()) {
+            return None;
+        }
+        let Some(id) = id else {
+            return Some((None, model.cloned()));
+        };
+        let profile = self.get_for_use(id).await.ok()?;
+        let resolved = model.map(|name| profile.model_map.get(name).unwrap_or(name));
+        if resolved.is_some_and(|name| name.trim().is_empty()) {
+            return None;
+        }
+        Some((Some(profile_route_digest(&profile)), resolved.cloned()))
     }
 
     pub(crate) async fn inherited_endpoint(
