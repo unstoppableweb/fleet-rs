@@ -46,10 +46,20 @@ fn fold_windows_case(s: &str) -> String {
             if u32::from(ch) > 0xFFFF {
                 return ch;
             }
-            let mut up = ch.to_uppercase();
-            up.next()
-                .filter(|&c| u32::from(c) <= 0xFFFF && up.next().is_none())
-                .unwrap_or(ch)
+            match ch {
+                '\u{1F80}'..='\u{1F87}' | '\u{1F90}'..='\u{1F97}' | '\u{1FA0}'..='\u{1FA7}' => {
+                    char::from_u32(u32::from(ch) + 8).unwrap_or(ch)
+                }
+                '\u{1FB3}' => '\u{1FBC}',
+                '\u{1FC3}' => '\u{1FCC}',
+                '\u{1FF3}' => '\u{1FFC}',
+                _ => {
+                    let mut up = ch.to_uppercase();
+                    up.next()
+                        .filter(|&c| u32::from(c) <= 0xFFFF && up.next().is_none())
+                        .unwrap_or(ch)
+                }
+            }
         })
         .collect()
 }
@@ -877,6 +887,15 @@ mod tests {
             ("caf\u{00e9}.md", "CAF\u{00c9}.md"),
             ("Dir/a.md", "dir/b.md"),
             ("Dir/a.md", "dir"),
+            ("\u{1F80}.md", "\u{1F88}.md"),
+            ("\u{1F87}.md", "\u{1F8F}.md"),
+            ("\u{1F90}.md", "\u{1F98}.md"),
+            ("\u{1F97}.md", "\u{1F9F}.md"),
+            ("\u{1FA0}.md", "\u{1FA8}.md"),
+            ("\u{1FA7}.md", "\u{1FAF}.md"),
+            ("\u{1FB3}.md", "\u{1FBC}.md"),
+            ("\u{1FC3}.md", "\u{1FCC}.md"),
+            ("\u{1FF3}.md", "\u{1FFC}.md"),
         ] {
             assert!(
                 matches!(
