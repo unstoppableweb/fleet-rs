@@ -1602,7 +1602,10 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   fleetd after upgrading"), since an older daemon could stop work nobody was shown.
 - `fleet session commands <ses>` lists the skills and slash commands the session offers
   (`$name` on Codex). Right after creation it may say "(still discovering)": the agent
-  reports them once it has started.
+  reports them once it has started. Codex lists enabled plugin commands as
+  skills: invoke `$plugin:command` directly. An existing skill keeps its name;
+  use the listed suffix (such as `-2`) for a colliding command. For
+  `--disable-skill`, use the original catalog name, which disables both if shared.
 - `fleet session plugins <ses> [--enable P] [--disable P] [--enable-skill P:S]
   [--disable-skill P:S] [--enable-mcp NAME] [--disable-mcp NAME]
   [--none | --only P1,P2]` shows (no flags) or changes the selection. A change

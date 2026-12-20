@@ -14,12 +14,12 @@
 //! keystroke by the GUI.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
 
-use crate::plugins::{PluginEntry, PluginSelection};
+use crate::plugins::{PluginEntry, PluginSelection, generated_skill_name};
 use crate::{ProjectId, SessionId};
 
 /// Most entries one set carries; the rest are dropped (alphabetically last
@@ -264,7 +264,7 @@ impl CommandReport {
     ///   member is switched off, is removed;
     /// * a skill or command of an enabled catalog plugin that the report does
     ///   not list is added under the name `plugin:member` (what Claude Code and
-    ///   Codex call it), with its description and kind from the catalog.
+    ///   Codex call it). Dollar menus use the projected skill name and kind.
     ///
     /// Agents of a plugin are not invocable from the menu and never appear.
     ///
@@ -277,38 +277,71 @@ impl CommandReport {
     #[must_use]
     pub fn through_plugins(&self, selection: &PluginSelection, catalog: &[PluginEntry]) -> Self {
         let owned = |namespace: &str| catalog.iter().any(|p| p.name == namespace);
-        let mut out: Vec<CommandInfo> = self
-            .commands
-            .iter()
-            .filter(|c| {
-                c.namespace().is_none_or(|ns| {
-                    !owned(ns) || (selection.is_enabled(ns) && !disabled(selection, ns, c.member()))
-                })
-            })
-            .cloned()
-            .collect();
+        let mut stale = HashSet::new();
+        let mut additions = Vec::new();
         for plugin in catalog.iter().filter(|p| selection.is_enabled(&p.name)) {
-            let skills = plugin
-                .inventory
-                .skills
-                .iter()
-                .map(|m| (m, CommandKind::Skill));
-            let commands = plugin
-                .inventory
-                .commands
-                .iter()
-                .map(|m| (m, CommandKind::Command));
-            for (member, kind) in skills.chain(commands) {
-                if disabled(selection, &plugin.name, &member.name) {
+            let mut add = |name: &str, kind, description: &str| {
+                let name = format!("{}:{name}", plugin.name);
+                additions.push(CommandInfo::new(name, kind).described(description));
+            };
+            let project =
+                self.syntax == CommandSyntax::Dollar && !plugin.inventory.commands.is_empty();
+            let mut used = BTreeSet::new();
+            for skill in &plugin.inventory.skills {
+                if disabled(selection, &plugin.name, &skill.name) {
                     continue;
                 }
-                let name = CompactString::from(format!("{}:{}", plugin.name, member.name));
-                out.push(CommandInfo::new(name, kind).described(member.description.clone()));
+                if project {
+                    used.insert(skill.name.to_string());
+                }
+                add(&skill.name, CommandKind::Skill, &skill.description);
+            }
+            if !project {
+                for command in &plugin.inventory.commands {
+                    if !disabled(selection, &plugin.name, &command.name) {
+                        add(&command.name, CommandKind::Command, &command.description);
+                    }
+                }
+                continue;
+            }
+            let mut unfiltered = (!self.commands.is_empty()
+                && selection.disabled_of(&plugin.name).next().is_some())
+            .then(|| {
+                plugin
+                    .inventory
+                    .skills
+                    .iter()
+                    .map(|skill| skill.name.to_string())
+                    .collect()
+            });
+            let mut commands: Vec<_> = plugin.inventory.commands.iter().collect();
+            commands.sort_by(|left, right| left.name.cmp(&right.name));
+            commands.dedup_by(|left, right| left.name == right.name);
+            for command in commands {
+                let current = (!disabled(selection, &plugin.name, &command.name))
+                    .then(|| generated_skill_name(&command.name, &mut used));
+                if let Some(all) = &mut unfiltered {
+                    let original = generated_skill_name(&command.name, all);
+                    if current.as_ref() != Some(&original) {
+                        stale.insert(format!("{}:{original}", plugin.name));
+                    }
+                }
+                if let Some(name) = current {
+                    add(&name, CommandKind::Skill, &command.description);
+                }
             }
         }
         // The report's own entries come first, so a harness-reported entry
         // beats a catalog one of the same name.
-        Self::new(self.syntax, out)
+        let reported = self.commands.iter().filter(|entry| {
+            entry.namespace().is_none_or(|ns| {
+                !owned(ns)
+                    || (selection.is_enabled(ns)
+                        && !disabled(selection, ns, entry.member())
+                        && !stale.contains(entry.name.as_str()))
+            })
+        });
+        Self::new(self.syntax, reported.cloned().chain(additions))
     }
 }
 
@@ -522,6 +555,78 @@ mod tests {
         assert_eq!(write.description, "write of docs");
         let fmt = on.commands.iter().find(|c| c.name == "docs:fmt").unwrap();
         assert_eq!(fmt.kind, CommandKind::Command);
+    }
+
+    #[test]
+    fn dollar_menu_uses_projected_skill_names_and_authored_toggles() {
+        let catalog = [plugin("demo", &["ship"], &["open_pr", "ship"])];
+        let mut selection = PluginSelection::of(["demo"]);
+        let report = CommandReport::new(CommandSyntax::Dollar, []);
+        let on = report.through_plugins(&selection, &catalog);
+        assert_eq!(names(&on), ["demo:open-pr", "demo:ship", "demo:ship-2"]);
+        assert!(
+            on.commands
+                .iter()
+                .all(|entry| entry.kind == CommandKind::Skill)
+        );
+        selection
+            .disabled_skills
+            .push(SkillRef::new("demo", "ship"));
+        assert_eq!(
+            names(&report.through_plugins(&selection, &catalog)),
+            ["demo:open-pr"]
+        );
+    }
+
+    #[test]
+    fn dollar_menu_removes_reported_aliases_without_hiding_enabled_members() {
+        let catalog = [plugin(
+            "demo",
+            &["ship-it"],
+            &["open_pr", "ship_it", "verify"],
+        )];
+        let report = CommandReport::new(
+            CommandSyntax::Dollar,
+            [
+                "demo:open-pr",
+                "demo:ship-it",
+                "demo:ship-it-2",
+                "demo:verify",
+            ]
+            .map(|name| CommandInfo::new(name, CommandKind::Skill).described("reported")),
+        );
+        let mut selection = PluginSelection::of(["demo"]);
+        selection.disabled_skills = vec![
+            SkillRef::new("demo", "open_pr"),
+            SkillRef::new("demo", "ship_it"),
+        ];
+        let filtered = report.through_plugins(&selection, &catalog);
+        assert_eq!(names(&filtered), ["demo:ship-it", "demo:verify"]);
+        assert!(
+            filtered
+                .commands
+                .iter()
+                .all(|entry| entry.description == "reported")
+        );
+    }
+
+    #[test]
+    fn dollar_menu_assigns_suffixes_in_authored_order_and_reclaims_them_on_disable() {
+        let unsorted = [plugin("demo", &[], &["open_pr", "open-pr"])];
+        let sorted = [plugin("demo", &[], &["open-pr", "open_pr"])];
+        let mut selection = PluginSelection::of(["demo"]);
+        let report = CommandReport::new(CommandSyntax::Dollar, []);
+        let on = report.through_plugins(&selection, &unsorted);
+        assert_eq!(on, report.through_plugins(&selection, &sorted));
+        assert_eq!(names(&on), ["demo:open-pr", "demo:open-pr-2"]);
+        assert_eq!(on.commands[0].description, "open-pr of demo");
+        assert_eq!(on.commands[1].description, "open_pr of demo");
+        selection
+            .disabled_skills
+            .push(SkillRef::new("demo", "open-pr"));
+        let remaining = on.through_plugins(&selection, &unsorted);
+        assert_eq!(names(&remaining), ["demo:open-pr"]);
+        assert_eq!(remaining.commands[0].description, "open_pr of demo");
     }
 
     #[test]

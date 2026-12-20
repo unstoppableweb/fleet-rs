@@ -69,6 +69,10 @@ in that build. Existing selections are preserved and resumed sessions receive
 the new roots through the normal plugin transition. Update fleetd to update the
 built-in; it cannot be removed or replaced by a folder or marketplace plugin.
 
+In a Codex worker brief, invoke an enabled plugin command as a skill, for
+example `$ud-git:open-pr`. No plugin file path is needed. If a skill already
+has that name, use the command's suffixed name from `fleet session commands <ses>`.
+
 ## Mental model
 
 `project` (a repository) → `worktree` (a checkout, isolated branch) → `session` (one
