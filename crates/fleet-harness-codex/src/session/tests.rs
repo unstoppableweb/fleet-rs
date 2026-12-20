@@ -4373,6 +4373,21 @@ fn with_command_mailbox(
 }
 
 #[tokio::test]
+async fn a_closed_route_cannot_claim_a_turn() {
+    let mut rig = rig(test_config());
+    let mut server = None;
+    let opened = rig.open(&mut server, spec(), "th-1").await;
+    let session = super::test_registry::handle_of(&opened.session);
+    session.conn.drop_route("th-1");
+    let input = TurnInput::text("hello");
+    let send = session.start_turn_checked(TurnId::new(), input, None);
+    let closed = matches!(send.await, Err(HarnessError::NotDispatched(error)) if matches!(*error, HarnessError::Closed));
+    assert!(closed, "Closed route accepted");
+    let state = session.shared.lock();
+    assert!(state.turn.is_none() && state.pending_start_reply_count == 0);
+}
+
+#[tokio::test]
 async fn gate230_closed_command_queue_proves_no_turn_submitted() {
     let mut rig = rig(test_config());
     let mut server = None;
@@ -5650,6 +5665,14 @@ async fn a_moved_authority_epoch_refuses_the_turn_before_it_is_queued() {
     let counter = Arc::new(AtomicU64::new(0));
     let stale = AuthorityEpoch::now(Arc::clone(&counter));
     counter.fetch_add(1, Ordering::SeqCst);
+    let conn = super::test_registry::handle_of(&o.session).conn.clone();
+    let check = Arc::new(move || conn.pending_unlocked());
+    let last = AuthorityEpoch::now(counter.clone()).with_check(check);
+    let input = TurnInput::text("late refusal");
+    let turn = TurnId::new();
+    let send = o.session.start_turn_checked(turn, input, Some(last));
+    let denied = matches!(send.await, Err(HarnessError::AuthorityChanged));
+    assert!(denied, "Late authority");
     let refused = o
         .session
         .start_turn_checked(TurnId::new(), TurnInput::text("refused turn"), Some(stale))

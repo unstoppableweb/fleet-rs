@@ -320,7 +320,7 @@ fn serve<E: HostEnv>(
         lease: lease.clone(),
         asked: AtomicBool::new(false),
         compatible: AtomicU8::new(0),
-        revoked: AtomicBool::new(false),
+        revoked: Arc::default(),
         closed: Arc::new(AtomicBool::new(false)),
         revoking: AtomicBool::new(false),
         stopping: AtomicBool::new(false),
@@ -429,7 +429,7 @@ fn serve<E: HostEnv>(
 }
 
 fn input_open(session: &manager::SecureSession, closed: &AtomicBool) -> bool {
-    !closed.load(Ordering::Acquire) && !session.is_closed()
+    !closed.load(Ordering::Acquire) && !session.is_closing()
 }
 
 struct HostHandler<E> {
@@ -446,7 +446,7 @@ struct HostHandler<E> {
     lease: Option<Arc<dyn Lease>>,
     asked: AtomicBool,
     compatible: AtomicU8,
-    revoked: AtomicBool,
+    revoked: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
     // A `pair.revoke` waits for the daemon: its reply must go out before a
     // refusal of another request can close the session.
@@ -760,9 +760,16 @@ async fn first_party_reply(
     };
     let reason = if enabled && client == FirstPartyClient::Slack {
         let command = request.get("command").ok_or_else(channel_unavailable)?;
-        let control = Arc::downgrade(host);
-        let active = move || matches!(control.upgrade(), Some(link) if link.still_authorized());
-        match host.env.deliver_slack(id, command, active).await {
+        let owner = host.lease.as_ref().ok_or_else(channel_unavailable)?.id();
+        let session = host.session.clone();
+        let (closed, revoked) = (host.closed.clone(), host.revoked.clone());
+        let expiry = host.expires_at_ms;
+        let active = move || {
+            !revoked.load(Ordering::Acquire)
+                && expiry.is_none_or(|at| now_ms() < at)
+                && input_open(&session, &closed)
+        };
+        match host.env.deliver_slack(owner, id, command, active).await {
             Ok(value) => return Ok(Reply::Value(value)),
             Err(reason) => reason,
         }

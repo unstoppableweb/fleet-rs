@@ -258,6 +258,7 @@ pub(super) enum ClosePolicy {
     /// Only an idle, parkable, resumable session may be parked (eviction,
     /// idle parking, `park`).
     IdleOnly,
+    Unused,
     RequestPark(OpenOrigin),
     /// Idle timeout: the same validation, counted before Parked is announced.
     IdleTimeout,
@@ -2667,6 +2668,18 @@ impl Actor {
                 tree_stop,
                 guard,
             } => {
+                if policy == ClosePolicy::Unused
+                    && (self.state != SessionState::Idle
+                        || !self.live.idle_without_input()
+                        || self.is_busy()
+                        || self.held_input.is_some()
+                        || self.held_start.is_some()
+                        || self.queued_compact.is_some()
+                        || self.live.row.lock().last_turn.is_some())
+                {
+                    let _ = reply.send(Ok(()));
+                    return;
+                }
                 let policy = if let ClosePolicy::RequestPark(origin) = policy {
                     if let Err(error) = self
                         .env

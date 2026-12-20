@@ -14781,6 +14781,18 @@ mod leases {
             slack_settings(&rig.kernel, rig.worktree, enabled, master).await;
             assert_eq!(send().await, off, "Slack switches");
         }
+        let trees = rig.kernel.worktrees.clone();
+        let target = rig.worktree;
+        let runtime = std::thread::current().id();
+        let (send_id, worker) = tokio::sync::oneshot::channel();
+        let observe = move || {
+            send_id.send(std::thread::current().id()).unwrap();
+            trees.set_draining(target, true).unwrap();
+        };
+        let available = rig.kernel.worktrees.observe_checkout(target, observe).await;
+        assert_ne!(worker.await.unwrap(), runtime, "Checkout worker");
+        assert!(!available, "Checkout drain");
+        rig.kernel.worktrees.set_draining(target, false).unwrap();
         rig.remove(true).await.unwrap();
         let missing = Err("Slack target worktree is not available on this computer.");
         for target in [rig.worktree, WorktreeId::new()] {
@@ -14860,12 +14872,13 @@ mod leases {
     async fn slack_checks_access_at_commit() {
         for action in [
             "open", "disable", "expire", "missing", "attached", "accept", "owner", "other",
+            "drain", "local", "retarget",
         ] {
             let accepted = matches!(action, "accept" | "owner" | "other");
             let moved = matches!(action, "missing" | "attached");
             let probe = Arc::new(Probe {
                 codex: true,
-                pause_after_start: (action != "open").then_some(accepted),
+                pause_after_start: (!moved && action != "local").then_some(accepted),
                 ..Probe::default()
             });
             let provider = Provider::new().await;
@@ -14902,20 +14915,40 @@ mod leases {
                     links.push(Arc::new(link.unwrap()));
                 }
             }
-            let owner = links.first().map(Arc::downgrade);
-            let send = remote.deliver_slack("one", "chat", "m", "hi", move || {
-                now.load(Ordering::Acquire) < 1
-                    && owner
-                        .as_ref()
-                        .is_none_or(|link| link.upgrade().is_some_and(|live| live.end().is_none()))
+            let source = links.first().map(|link| {
+                let run = remote.run().borrow().as_ref().unwrap().generation;
+                (run, link.id().to_owned())
             });
+            if let Some((run, owner)) = source.clone() {
+                let stale = Some((run.wrapping_sub(1), owner));
+                let old = remote.deliver_slack_for_run(stale, "one", "chat", "m", "hi", || true);
+                assert!(old.await.is_err(), "Stale host run");
+            }
+            let pause = (moved || action == "local").then(|| remote.pause_slack());
+            let active = move || now.load(Ordering::Acquire) < 1;
+            let send = remote.deliver_slack_for_run(source, "one", "chat", "m", "hi", active);
             let change = async {
+                if let Some((ready, resume)) = pause {
+                    let id = tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+                    if moved {
+                        std::fs::rename(&path, path.with_extension("away")).unwrap();
+                    } else {
+                        let ctx = RequestCtx::internal();
+                        let input = TurnInput::text("local");
+                        kernel.sessions.send_turn(&ctx, id, input).await.unwrap();
+                        slack_settings(kernel, target, false, true).await;
+                    }
+                    resume.send(()).unwrap();
+                    return;
+                }
                 let paused = tokio::time::timeout(WAIT, probe.paused.notified());
                 paused.await.unwrap();
                 if action == "expire" {
                     clock.store(1, Ordering::Release);
-                } else if moved {
-                    std::fs::rename(&path, path.with_extension("away")).unwrap();
+                } else if action == "drain" {
+                    kernel.worktrees.set_draining(target, true).unwrap();
+                } else if action == "retarget" {
+                    slack_settings(kernel, WorktreeId::new(), true, true).await;
                 } else if let Some(end) = links.last() {
                     remote.disconnect_remote_session(end.id()).unwrap();
                 } else {
@@ -14925,8 +14958,8 @@ mod leases {
             };
             let (reply, ()) = tokio::join!(send, change);
             let denied = probe.denied.load(Ordering::Acquire);
-            assert_eq!(denied, !accepted, "Slack check {action}");
-            let reason = if moved {
+            assert_eq!(denied, !accepted && !moved && action != "local");
+            let reason = if moved || action == "drain" {
                 "Slack target worktree is not available on this computer."
             } else {
                 "This computer isn't listening for Slack mentions yet."
@@ -14945,7 +14978,10 @@ mod leases {
             let rows = sessions.list(SessionFilter::default(), PageRequest::default());
             let items = rows.await.unwrap().items;
             assert_eq!(items.len(), 1);
-            if accepted {
+            if action == "local" {
+                assert!(items[0].state.is_live(), "Local turn stopped");
+                assert!(remote.slack_slots_match(0).await);
+            } else if accepted {
                 slack_settings(kernel, rig.worktree, true, true).await;
                 let retry = remote.deliver_slack("one", "chat", "m", "hi", || true);
                 let cached = retry.await.expect("Slack accepted reply");
@@ -14955,7 +14991,8 @@ mod leases {
                 assert!(remote.slack_slots_match(0).await, "Slack cleanup");
                 assert_eq!(items[0].state, SessionState::Stopped);
             }
-            assert_eq!(probe.starts.load(Ordering::Acquire), u64::from(accepted));
+            let starts = u64::from(accepted || action == "local");
+            assert_eq!(probe.starts.load(Ordering::Acquire), starts);
             kernel.shutdown().await;
         }
     }

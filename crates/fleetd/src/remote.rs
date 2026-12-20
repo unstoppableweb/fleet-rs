@@ -88,6 +88,7 @@ impl Drop for DaemonLease {
 impl HostEnv for DaemonHostEnv {
     async fn deliver_slack(
         &self,
+        owner: &str,
         id: &str,
         command: &fleet_relay::codec::Value,
         active: impl Fn() -> bool + Send + Sync + 'static,
@@ -103,14 +104,9 @@ impl HostEnv for DaemonHostEnv {
             return Err("Invalid Slack message.");
         }
         let (chat, message) = (field("chatId"), field("userMessageId"));
-        let (svc, run) = (Arc::downgrade(&self.service), self.run);
-        let active = move || {
-            svc.upgrade()
-                .is_some_and(|service| service.messaging_active_for_run(run, Slack))
-                && active()
-        };
+        let source = (self.run, owner.to_owned());
         self.service
-            .deliver_slack(id, chat, message, field("text"), active)
+            .deliver_slack_for_run(Some(source), id, chat, message, field("text"), active)
             .await
             .map(Into::into)
     }

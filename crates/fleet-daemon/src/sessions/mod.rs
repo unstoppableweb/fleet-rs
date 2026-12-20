@@ -354,8 +354,12 @@ impl SessionManager {
         self.env.worktrees.wait_ready().await
     }
 
-    pub(crate) fn worktree_available(&self, id: WorktreeId) -> bool {
-        self.env.worktrees.is_available(id)
+    pub(crate) async fn verify_checkout(&self, id: WorktreeId) -> bool {
+        self.env.worktrees.verify_checkout(id).await
+    }
+
+    pub(crate) fn is_leaseable_now(&self, id: WorktreeId) -> bool {
+        self.env.worktrees.is_leaseable_now(id)
     }
 
     /// Lists sessions.
@@ -1692,6 +1696,20 @@ impl SessionManager {
     /// parkable session can be parked; parking a parked session is a no-op.
     pub async fn park(&self, id: SessionId) -> ServiceResult<()> {
         self.env.park(id, None).await
+    }
+
+    pub(crate) async fn stop_if_unused(&self, id: SessionId) {
+        if let Some(live) = self.env.index.live(id) {
+            let stop = live.call(|reply| Command::Close {
+                mode: fleet_harness::CloseMode::Stop,
+                policy: actor::ClosePolicy::Unused,
+                reply,
+                ancestor: false,
+                tree_stop: None,
+                guard: None,
+            });
+            let _ = stop.await;
+        }
     }
 
     /// Stops a session. Its children (if any) keep running.

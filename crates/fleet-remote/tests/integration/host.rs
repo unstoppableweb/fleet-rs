@@ -139,6 +139,7 @@ impl HostEnv for Env {
     }
     async fn deliver_slack(
         &self,
+        _owner: &str,
         _id: &str,
         _command: &Value,
         _active: impl Fn() -> bool + Send + Sync + 'static,

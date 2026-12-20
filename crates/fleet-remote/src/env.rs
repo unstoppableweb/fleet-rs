@@ -67,6 +67,7 @@ pub trait Lease: Send + Sync + 'static {
 pub trait HostEnv: Send + Sync + 'static {
     fn deliver_slack(
         &self,
+        _owner: &str,
         _id: &str,
         _command: &fleet_relay::codec::Value,
         _active: impl Fn() -> bool + Send + Sync + 'static,
