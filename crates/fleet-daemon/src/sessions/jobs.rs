@@ -10,7 +10,7 @@ use fleet_core::SessionId;
 use fleet_proc::{Child, EnvPolicy, ExitKind, ShutdownLadder, SpawnSpec, StdioMode, Supervisor};
 use futures::FutureExt as _;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
@@ -96,9 +96,22 @@ impl Pool {
             pool: self.clone(),
             owner,
             stop: revoked.child_token(),
+            slots: Arc::new(Semaphore::new(OPEN_LIMIT)),
             active: Vec::new(),
             results: VecDeque::new(),
         }
+    }
+}
+
+struct Reservation {
+    open: OwnedSemaphorePermit,
+    global: OwnedSemaphorePermit,
+}
+
+impl Reservation {
+    fn forget(self) {
+        self.open.forget();
+        self.global.forget();
     }
 }
 
@@ -112,6 +125,7 @@ pub(super) struct Registry {
     pool: Pool,
     owner: Owner,
     stop: CancellationToken,
+    slots: Arc<Semaphore>,
     active: Vec<Slot>,
     results: VecDeque<(Key, Output)>,
 }
@@ -175,21 +189,38 @@ impl Registry {
             return Err(failed());
         }
         let pool = self.pool.clone();
-        let permit = Arc::clone(&pool.slots)
-            .try_acquire_owned()
-            .map_err(|_| full())?;
+        let permit = Reservation {
+            open: Arc::clone(&self.slots)
+                .try_acquire_owned()
+                .map_err(|_| full())?,
+            global: Arc::clone(&pool.slots)
+                .try_acquire_owned()
+                .map_err(|_| full())?,
+        };
         let stop = self.stop.clone();
         let (notify, started) = oneshot::channel();
         let worker = tokio::spawn(async move {
             let token = stop.child_token();
             let _guard = token.clone().drop_guard();
-            let check = tokio::task::spawn_blocking(move || authorize(token));
-            let cwd = tokio::select! {
+            let mut check = tokio::task::spawn_blocking(move || authorize(token));
+            let checked = tokio::select! {
                 biased;
-                () = stop.cancelled() => return Err(stopped()),
-                () = pool.shutdown.cancelled() => return Err(stopped()),
-                result = timeout(Duration::from_secs(5), check) => {
-                    result.map_err(|_| stopped())?.map_err(|_| failed())??
+                () = stop.cancelled() => Err(stopped()),
+                () = pool.shutdown.cancelled() => Err(stopped()),
+                result = &mut check => Ok(result),
+                () = tokio::time::sleep(Duration::from_secs(5)) => Err(ServiceError::new(
+                    fleet_protocol::error::ErrorCode::Timeout,
+                    "background job authorization timed out",
+                )),
+            };
+            let cwd = match checked {
+                Ok(result) => result.map_err(|_| failed())??,
+                Err(error) => {
+                    tokio::spawn(async move {
+                        let _ = check.await;
+                        drop(permit);
+                    });
+                    return Err(error);
                 }
             };
             let cancel = stop.clone();
@@ -342,7 +373,7 @@ async fn collect(
     deadline: Instant,
     stop: CancellationToken,
     pool: Pool,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    permit: Reservation,
 ) -> ServiceResult<Output> {
     let pipe = child.take_stdout().ok_or_else(failed)?;
     let wait = async {

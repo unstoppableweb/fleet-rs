@@ -175,14 +175,74 @@ async fn unconfirmed_reap_outlives_close() {
 }
 
 #[tokio::test]
-async fn split_utf8_and_inherited_stderr_are_cut() {
+async fn unconfirmed_reaps_hold_open_capacity_until_reaped() {
     let rig = Rig::new();
     let mut jobs = rig.open();
-    let script = r"import os, subprocess
-os.write(1, b'\xc3\xa9' + b'x' * 4095)
-subprocess.Popen(['sleep', '2'], stdout=subprocess.DEVNULL, start_new_session=True)";
-    let key = rig.start(&mut jobs, &["python3", "-c", script]).unwrap();
+    jobs.pool.simulate_reap_timeout = true;
+    for index in 0..4 {
+        let gate = format!("gate-{index}");
+        make_fifo(&rig.home.path().join(&gate)).await;
+        rig.start(&mut jobs, &["cat", &gate]).unwrap();
+        assert!(matches!(event(&mut jobs).await, Event::Started(_)));
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(1801)).await;
+    tokio::time::resume();
+    for _ in 0..4 {
+        let done = event(&mut jobs).await;
+        assert!(matches!(done, Event::Finished(_, Status::ReapUnconfirmed)));
+    }
+    assert_eq!(rig.pool.supervisor.live_count(), 4);
+    assert_eq!(rig.pool.slots.available_permits(), 60);
+    let fifth = rig.start(&mut jobs, &["true"]);
+    for index in 0..4 {
+        let gate = rig.home.path().join(format!("gate-{index}"));
+        tokio::fs::write(gate, []).await.unwrap();
+    }
+    assert_eq!(fifth, Err(full()));
+    let all = rig.pool.slots.acquire_many(64);
+    drop(timeout(Duration::from_secs(5), all).await.unwrap().unwrap());
+    rig.start(&mut jobs, &["true"]).unwrap();
     assert!(matches!(event(&mut jobs).await, Event::Started(_)));
+    assert!(matches!(event(&mut jobs).await, Event::Finished(..)));
+    rig.drained();
+}
+
+#[tokio::test]
+async fn split_utf8_and_inherited_stderr_are_cut() {
+    use tokio::io::AsyncWriteExt as _;
+    use tokio::net::{UnixListener, UnixStream};
+
+    if std::env::var_os("FLEET_TEST_HOLD_STDERR").is_some() {
+        rustix::process::setsid().unwrap();
+        let mut hold = UnixStream::connect("hold").await.unwrap();
+        timeout(Duration::from_secs(10), hold.read_u8())
+            .await
+            .unwrap()
+            .unwrap();
+        return;
+    }
+    let rig = Rig::new();
+    let mut jobs = rig.open();
+    make_fifo(&rig.home.path().join("ready")).await;
+    let mut ready = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(rig.home.path().join("ready"))
+        .unwrap();
+    let listener = UnixListener::bind(rig.home.path().join("hold")).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let script = r#"printf '\303\251%4095s' ''
+FLEET_TEST_HOLD_STDERR=1 "$1" --exact sessions::jobs::tests::split_utf8_and_inherited_stderr_are_cut >/dev/null &
+read -r ready <ready"#;
+    let argv = ["/bin/sh", "-c", script, "sh", exe.to_str().unwrap()];
+    let key = rig.start(&mut jobs, &argv).unwrap();
+    assert!(matches!(event(&mut jobs).await, Event::Started(_)));
+    let (mut hold, _) = timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    std::io::Write::write_all(&mut ready, b"ready\n").unwrap();
     let done = event(&mut jobs).await;
     assert!(matches!(
         done,
@@ -191,8 +251,14 @@ subprocess.Popen(['sleep', '2'], stdout=subprocess.DEVNULL, start_new_session=Tr
     let Some(Lookup::Complete(output)) = jobs.lookup(&key) else {
         panic!("missing output")
     };
-    assert_eq!(output.stdout, "x".repeat(4095));
+    hold.write_u8(1).await.unwrap();
+    timeout(Duration::from_secs(5), hold.read_to_end(&mut Vec::new()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(output.stdout, " ".repeat(4095));
     assert!(output.stdout_cut && output.stderr_cut);
+    rig.drained();
 }
 
 #[tokio::test]
@@ -261,6 +327,60 @@ async fn slots_cover_preflight_and_roll_back_on_refusal() {
 }
 
 #[tokio::test]
+async fn stalled_authorization_holds_capacity_after_timeout_or_close() {
+    for close in [false, true] {
+        let rig = Rig::new();
+        let mut jobs = rig.open();
+        let mut releases = Vec::new();
+        for _ in 0..4 {
+            let (entered, ready) = oneshot::channel();
+            let (release, gate) = oneshot::channel();
+            releases.push(release);
+            let cwd = rig.home.path().to_owned();
+            jobs.start(args(&["true"]), move |_| {
+                entered.send(()).unwrap();
+                gate.blocking_recv().map_err(|_| stopped())?;
+                Ok(cwd)
+            })
+            .unwrap();
+            timeout(Duration::from_secs(5), ready)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        if close {
+            jobs.cancel();
+            assert!(matches!(event(&mut jobs).await, Event::Closed));
+        } else {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(6)).await;
+            tokio::time::resume();
+            for _ in 0..4 {
+                let Event::Failed(_, error) = event(&mut jobs).await else {
+                    panic!("missing authorization timeout")
+                };
+                assert_eq!(rig.pool.slots.available_permits(), 60);
+                assert_eq!(error.code, fleet_protocol::error::ErrorCode::Timeout);
+            }
+            assert_eq!(rig.start(&mut jobs, &["true"]), Err(full()));
+        }
+        assert_eq!(rig.pool.slots.available_permits(), 60);
+        for release in releases {
+            release.send(()).unwrap();
+        }
+        let all = rig.pool.slots.acquire_many(64);
+        drop(timeout(Duration::from_secs(5), all).await.unwrap().unwrap());
+        assert_eq!(rig.pool.supervisor.spawned_total(), 0);
+        if !close {
+            rig.start(&mut jobs, &["true"]).unwrap();
+            assert!(matches!(event(&mut jobs).await, Event::Started(_)));
+            assert!(matches!(event(&mut jobs).await, Event::Finished(..)));
+        }
+        rig.drained();
+    }
+}
+
+#[tokio::test]
 async fn revocation_during_preflight_prevents_spawn() {
     let rig = Rig::new();
     let mut jobs = rig.open();
@@ -285,6 +405,8 @@ async fn revocation_during_preflight_prevents_spawn() {
     assert!(matches!(event(&mut jobs).await, Event::Closed));
     let result = timeout(Duration::from_secs(2), cancelled).await.unwrap();
     result.unwrap();
+    let all = rig.pool.slots.acquire_many(64);
+    drop(timeout(Duration::from_secs(5), all).await.unwrap().unwrap());
     assert_eq!(rig.pool.supervisor.spawned_total(), 0);
     rig.drained();
 }
