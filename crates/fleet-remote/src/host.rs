@@ -29,8 +29,8 @@ use tokio::{
 use crate::{
     HostEnv, Lease,
     channels::{self, Reply},
-    mirror::Mirror,
-    outbound::{Outbound, QueuedTransport},
+    mirror::{Mirror, lock},
+    outbound::{HostInput, Outbound, QueuedTransport},
 };
 
 /// Mobile waits for Phase 08; desktop is never served.
@@ -308,6 +308,7 @@ fn serve<E: HostEnv>(
     };
     let handler = Arc::new(HostHandler {
         env,
+        session: incoming.secure_session.clone(),
         purpose: incoming.purpose,
         kind: grant.kind,
         peer,
@@ -319,7 +320,7 @@ fn serve<E: HostEnv>(
         lease: lease.clone(),
         asked: AtomicBool::new(false),
         compatible: AtomicU8::new(0),
-        revoked: AtomicBool::new(false),
+        input: Arc::default(),
         revoking: AtomicBool::new(false),
         stopping: AtomicBool::new(false),
         eligibility_changes: watch::channel(()).0,
@@ -333,7 +334,8 @@ fn serve<E: HostEnv>(
     let transport = outbound.session_with_replies(
         incoming.secure_session,
         move || access.push_eligible(),
-        move || replies.purpose != Purpose::Control || replies.still_authorized(),
+        move || replies.purpose != Purpose::Control || replies.authorized_for_write(),
+        Arc::clone(&handler.input),
     );
     let mut eligibility_changes = handler.eligibility_changes.subscribe();
     let mut changes = mirror.changes();
@@ -413,6 +415,7 @@ fn serve<E: HostEnv>(
                 _ = changes.changed(), if eligibility.active => { dirty = true; },
             }
         };
+        *lock(&handler.input.closed) = true;
         drop(eligibility);
         if let Some(reason) = reason {
             let _ = rpc
@@ -424,8 +427,13 @@ fn serve<E: HostEnv>(
     }))
 }
 
+fn input_open(session: &manager::SecureSession, input: &HostInput) -> bool {
+    !*lock(&input.closed) && !session.is_closing()
+}
+
 struct HostHandler<E> {
     env: Arc<E>,
+    session: manager::SecureSession,
     purpose: Purpose,
     kind: DeviceKind,
     peer: String,
@@ -437,7 +445,7 @@ struct HostHandler<E> {
     lease: Option<Arc<dyn Lease>>,
     asked: AtomicBool,
     compatible: AtomicU8,
-    revoked: AtomicBool,
+    input: Arc<HostInput>,
     // A `pair.revoke` waits for the daemon: its reply must go out before a
     // refusal of another request can close the session.
     revoking: AtomicBool,
@@ -464,17 +472,16 @@ impl<E: HostEnv> HostHandler<E> {
     }
 
     fn still_authorized(&self) -> bool {
-        !self.revoked.load(Ordering::Relaxed)
+        self.authorized_for_write() && input_open(&self.session, &self.input)
+    }
+
+    fn authorized_for_write(&self) -> bool {
+        self.input.can_reply()
             && self
                 .lease
                 .as_ref()
-                .is_none_or(|lease| lease.end().is_none())
+                .is_some_and(|link| link.pin_current() && link.end().is_none())
             && self.expires_at_ms.is_none_or(|expiry| now_ms() < expiry)
-            && self.env.pinned(&self.peer).is_some_and(|pin| {
-                pin.device_id == self.peer
-                    && pin.public_key == self.public_key
-                    && pin.kind == remote_kind(self.kind)
-            })
     }
 
     // An ended lease gives its own reason; an expired delegation disconnects;
@@ -498,7 +505,7 @@ impl<E: HostEnv> HostHandler<E> {
             && self.compatible.load(Ordering::Relaxed) == 1
             && (self.kind == DeviceKind::Browser
                 || (self.kind == DeviceKind::Hosted && self.expires_at_ms.is_some()))
-            && self.still_authorized()
+            && self.authorized_for_write()
     }
 
     // The undelegated hosted root can read only its pairing identity. The
@@ -568,7 +575,11 @@ impl<E: HostEnv> HostHandler<E> {
         ]))
     }
 
-    async fn request(&self, method: String, params: Value) -> Result<Reply, RemoteError> {
+    async fn request(
+        self: &Arc<Self>,
+        method: String,
+        params: Value,
+    ) -> Result<Reply, RemoteError> {
         if self.purpose == Purpose::Control && !self.still_authorized() {
             return Err(refused());
         }
@@ -606,7 +617,7 @@ impl<E: HostEnv> HostHandler<E> {
             ));
         }
         if let Some(client) = self.first_party_client {
-            return first_party_reply(self.env.as_ref(), client, &method, &params);
+            return first_party_reply(self, client, &method, &params).await;
         }
         match method.as_str() {
             "ipc.invoke" => self.invoke(&params).await,
@@ -617,8 +628,11 @@ impl<E: HostEnv> HostHandler<E> {
                         "The controller is not admitted.",
                     ));
                 };
-                self.revoking.store(true, Ordering::Relaxed);
-                self.revoked.store(true, Ordering::Relaxed);
+                {
+                    let _guard = lock(&self.input.closed);
+                    self.revoking.store(true, Ordering::Relaxed);
+                    self.input.revoked.store(true, Ordering::Release);
+                }
                 self.eligibility_changes.send_replace(());
                 let revoked = self.env.revoke(lease.as_ref()).await;
                 // On success the RPC closes the session after this reply. On
@@ -640,6 +654,36 @@ impl<E: HostEnv> HostHandler<E> {
     }
 }
 
+#[tokio::test]
+async fn input_ends_before_the_queue_closes() {
+    use fleet_relay::testing::{controller::Controller, stub_relay::StubRelay};
+    struct Admit;
+    impl Authorizer for Admit {
+        fn authorize(&self, _: AuthRequest<'_>) -> impl Future<Output = Option<Grant>> {
+            std::future::ready(Some(Grant {
+                kind: DeviceKind::Browser,
+                kind_authenticated: true,
+                delegated: None,
+            }))
+        }
+    }
+    let stub = StubRelay::start().await.unwrap();
+    let kind = DeviceKind::Browser;
+    let accept = Controller::with_authorizer(&stub, kind, Admit);
+    let host = accept.await.unwrap();
+    let client = Controller::new(&stub, kind).await.unwrap();
+    let open = client.connect_raw(host.device_id().clone(), Purpose::Control, None);
+    let incoming = open.await.unwrap();
+    let session = incoming.secure_session;
+    let closed = HostInput::default();
+    assert!(input_open(&session, &closed));
+    *lock(&closed.closed) = true;
+    assert!(!input_open(&session, &closed));
+    *lock(&closed.closed) = false;
+    session.close(CloseReason::Closed);
+    assert!(!input_open(&session, &closed), "Input on closed session");
+}
+
 // How long a stopping host waits for an in-flight pairing reply. It fits in
 // fleetd's five-second pre-shutdown budget. A pairing whose final save takes
 // longer can still end with the browser disconnected.
@@ -657,8 +701,8 @@ fn app_version() -> String {
     format!("fleet {}", env!("CARGO_PKG_VERSION"))
 }
 
-fn first_party_reply(
-    env: &impl HostEnv,
+async fn first_party_reply(
+    host: &Arc<HostHandler<impl HostEnv>>,
     client: FirstPartyClient,
     method: &str,
     params: &Value,
@@ -705,11 +749,38 @@ fn first_party_reply(
     if !valid {
         return Err(channel_unavailable());
     }
-    let _active = match client {
+    let env = &host.env;
+    let enabled = match client {
         FirstPartyClient::Slack => env.messaging_active(MessagingChannel::Slack),
         FirstPartyClient::Telegram => env.messaging_active(MessagingChannel::Telegram),
         FirstPartyClient::Discord => env.messaging_active(MessagingChannel::Discord),
         _ => false,
+    };
+    let reason = if enabled && client == FirstPartyClient::Slack {
+        let command = request.get("command").ok_or_else(channel_unavailable)?;
+        let owner = host.lease.as_ref().ok_or_else(channel_unavailable)?.id();
+        let session = host.session.clone();
+        let input = host.input.clone();
+        let expiry = host.expires_at_ms;
+        let active = move |action: &mut dyn FnMut()| {
+            let closed = lock(&input.closed);
+            let mut sent = false;
+            if !*closed && input.can_reply() {
+                session.with_open_input(|| {
+                    if expiry.is_none_or(|at| now_ms() < at) {
+                        action();
+                        sent = true;
+                    }
+                });
+            }
+            sent
+        };
+        match host.env.deliver_slack(owner, id, command, active).await {
+            Ok(value) => return Ok(Reply::Value(value)),
+            Err(reason) => reason,
+        }
+    } else {
+        reason
     };
     Ok(Reply::Value(Value::object([
         ("commandId", command_id.clone()),
@@ -753,12 +824,8 @@ struct BudgetedHandler<E> {
 impl<E: HostEnv> Handler for BudgetedHandler<E> {
     async fn request(&self, method: String, params: Value) -> Result<Value, RemoteError> {
         let ended = |_| RemoteError::new("remote_unavailable", "This connection has ended.");
-        // A code pairing waits up to three minutes for the person. It must
-        // not hold one of the host's few answer slots while it waits, so it
-        // takes its slot once its small reply is ready. Every other request
-        // takes the slot first, which bounds the snapshots built at once.
-        let pairing = method == "pair.request";
-        let early = if pairing {
+        let late_slot = method == "pair.request" || self.handler.first_party_client.is_some();
+        let early = if late_slot {
             None
         } else {
             Some(self.transport.answer().await.map_err(ended)?)

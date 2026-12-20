@@ -354,6 +354,14 @@ impl SessionManager {
         self.env.start_acp_recovery();
     }
 
+    pub(crate) async fn wait_for_worktrees(&self) -> ServiceResult<()> {
+        self.env.worktrees.wait_ready().await
+    }
+
+    pub(crate) fn worktrees(&self) -> &Arc<WorktreeService> {
+        &self.env.worktrees
+    }
+
     /// Lists sessions.
     pub async fn list(
         &self,
@@ -975,6 +983,29 @@ impl SessionManager {
             .map(|(turn, _, life)| (turn, life))
     }
 
+    pub(crate) async fn send_checked(
+        &self,
+        ctx: &RequestCtx,
+        id: SessionId,
+        input: TurnInput,
+        guard: crate::reach::SendGuard,
+        check: crate::reach::CommitCheck,
+    ) -> ServiceResult<()> {
+        let provenance = ctx.caller.provenance();
+        let origin = OpenOrigin::from_turn(&ctx.caller, &provenance);
+        let plan = ops::TurnPlan {
+            guard: Some(guard),
+            commit_check: Some(check),
+            ..ops::TurnPlan::default()
+        };
+        let wait = create::wait_of(ctx);
+        let request = OpenRequest::new(&wait, &ctx.cancel, origin);
+        self.env
+            .send_turn_inner(id, input, provenance, request, None, plan)
+            .await?;
+        Ok(())
+    }
+
     pub(crate) async fn send_queued_mail(
         &self,
         ctx: &RequestCtx,
@@ -1140,6 +1171,7 @@ impl SessionManager {
                 Some(options),
                 ops::TurnPlan {
                     guard,
+                    commit_check: None,
                     dispatch_fence: None,
                     usage_stop,
                     riders: Vec::new(),
@@ -1678,6 +1710,20 @@ impl SessionManager {
     /// parkable session can be parked; parking a parked session is a no-op.
     pub async fn park(&self, id: SessionId) -> ServiceResult<()> {
         self.env.park(id, None).await
+    }
+
+    pub(crate) async fn stop_if_unused(&self, id: SessionId) {
+        if let Some(live) = self.env.index.live(id) {
+            let stop = live.call(|reply| Command::Close {
+                mode: fleet_harness::CloseMode::Stop,
+                policy: actor::ClosePolicy::Unused,
+                reply,
+                ancestor: false,
+                tree_stop: None,
+                guard: None,
+            });
+            let _ = stop.await;
+        }
     }
 
     /// Stops a session. Its children (if any) keep running.

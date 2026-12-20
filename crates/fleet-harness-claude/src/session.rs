@@ -53,9 +53,7 @@ pub struct ClaudeSession {
 /// The plugin state of a running `claude` process.
 #[derive(Debug, Default)]
 pub(crate) struct LoadedPlugins {
-    /// Plugin directories the process knows. A path stays known for the life
-    /// of the process; re-pointing what it resolves to is how it is
-    /// switched, so it is never forgotten.
+    /// Plugin directories the process knows for its entire lifetime.
     pub(crate) dirs: BTreeSet<PathBuf>,
     /// Plugin MCP servers passed with `--mcp-config` at launch (they cannot
     /// change in place).
@@ -459,10 +457,9 @@ impl HarnessSession for ClaudeSession {
         Ok(())
     }
 
-    /// Switches plugins in place with `reload_plugins` (verified live against
-    /// Claude Code 2.1.316): the CLI re-reads every `--plugin-dir`, so the
-    /// daemon re-points the session's stable link paths at the new roots and
-    /// this asks for the re-read, adding any path the process has not seen.
+    /// `reload_plugins` reads every `--plugin-dir` before replying. The daemon
+    /// keeps launch paths stable and supplies immutable paths for additions.
+    /// Replacing or removing a loaded directory requires a fresh process.
     /// A changed MCP server set cannot be applied this way (they were passed
     /// at launch): the daemon then restarts the session instead.
     async fn apply_plugins(&self, set: PluginSet) -> Result<(), HarnessError> {

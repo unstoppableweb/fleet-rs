@@ -124,7 +124,8 @@ async fn run_turn(
             | HarnessEvent::CapacityHint { .. }
             | HarnessEvent::SteerEcho { .. }
             | HarnessEvent::HistoryTurnClosed(_)
-            | HarnessEvent::InputSettled { .. } => {}
+            | HarnessEvent::InputSettled { .. }
+            | HarnessEvent::InputDeliveryUnknown { .. } => {}
         }
     }
 }

@@ -6262,10 +6262,6 @@ async fn an_editor_in_the_creator_tree_must_still_reach_the_target() {
     kernel.shutdown().await;
 }
 
-// Only the creator's own harness process may change a scheduled send (its
-// text is delivered under the creator's authority): another process in the
-// same tree is refused, and narrowing the creator's process AFTER its edit
-// refuses the delivery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_the_creator_process_edits_and_narrowing_it_after_the_edit_refuses_delivery() {
     let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
@@ -6334,6 +6330,89 @@ async fn only_the_creator_process_edits_and_narrowing_it_after_the_edit_refuses_
     assert_eq!(turns_started(&kernel, target).await, Vec::<TurnId>::new());
 
     child.kill().await.ok();
+    kernel.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resumed_creator_can_edit_its_pending_send_from_a_replacement_process() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    let creator = session(&kernel, cwd.path()).await;
+    let target = session(&kernel, cwd.path()).await;
+    let (mut child, original) = scheduled_caller_child();
+    let binding = kernel.deps.credentials.bind_process(
+        original.pid,
+        original.start_time,
+        creator,
+        PermissionMode::Ask,
+    );
+    let send = request_schedule(
+        &kernel,
+        &session_ctx(creator, original),
+        target,
+        "before restart",
+        Timestamp(T0.0 + 60_000),
+    )
+    .await;
+    drop(binding);
+    child.kill().await.unwrap();
+    kernel.shutdown().await;
+    drop(kernel);
+
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    let replacement = current_process();
+    let bind = |session| {
+        kernel.deps.credentials.bind_process(
+            replacement.pid,
+            replacement.start_time,
+            session,
+            PermissionMode::Ask,
+        )
+    };
+    let edit = || RequestBody::UpdateScheduledSend {
+        id: send.id,
+        due_at: None,
+        text: Some("after restart".into()),
+        expected_revision: Some(send.revision),
+    };
+    let other = bind(target);
+    for attributed in [target, creator] {
+        let refused = kernel
+            .handle(&session_ctx(attributed, replacement), edit())
+            .await
+            .expect_err("neither the target nor stale creator attribution grants ownership");
+        assert_eq!(refused.code, ErrorCode::Unauthorized);
+    }
+    drop(other);
+
+    kernel
+        .sessions
+        .resume(
+            &RequestCtx::internal(),
+            creator,
+            fleet_protocol::StopScope::Session,
+        )
+        .await
+        .unwrap();
+    let _resumed = bind(creator);
+    kernel
+        .handle(&session_ctx(creator, replacement), edit())
+        .await
+        .expect("the resumed creator can edit its pending send");
+    assert_eq!(
+        kernel.scheduled.get(send.id).await.unwrap().text(),
+        "after restart"
+    );
+
+    kernel
+        .deps
+        .credentials
+        .lower_floor(replacement, PermissionMode::Plan);
+    clock.advance(2 * MINUTE);
+    let failed = final_record(&kernel, send.id).await;
+    assert_eq!(failed.state, ScheduledState::Failed);
+    assert_eq!(failed.error.unwrap().code, "unauthorized");
     kernel.shutdown().await;
 }
 

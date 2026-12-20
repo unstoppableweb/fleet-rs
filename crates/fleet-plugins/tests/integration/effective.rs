@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use fleet_plugins::{
-    FileMap, Layout, LinkFarm, McpTransport, Plugin, PluginRef, PluginStore, build_effective,
-    declared_mcp_servers, stub_root,
+    FileMap, FileMapExt, Layout, LinkFarm, McpTransport, Plugin, PluginRef, PluginStore,
+    build_effective, declared_mcp_servers, parse_frontmatter, stub_root,
 };
 
 fn fixtures() -> PathBuf {
@@ -130,26 +130,163 @@ fn switched_off_skills_leave_every_target_layout() {
 }
 
 #[test]
-fn a_command_can_be_switched_off_like_a_skill_and_loses_its_generated_codex_skill() {
+fn codex_sessions_discover_command_skills_until_switched_off() {
     let (_g, store) = store();
-    let source = ingest(&store, &codeword("claude"));
+    for layout in ["source", "claude"] {
+        let source = ingest(&store, &codeword(layout));
+        let with = build_effective(&store, &source, Layout::Codex, &off(&[])).unwrap();
+        let files = store.read_root(&with.plugin).unwrap();
+        let skill = files.text("skills/codeword-cmd/SKILL.md").unwrap();
+        let (meta, body) = parse_frontmatter(skill);
+        assert_eq!(meta.str("name"), Some("codeword-cmd"));
+        assert_eq!(meta.str("description"), Some("Prints the delta codeword."));
+        assert!(body.contains("DELTA-5150"));
+        assert!(!body.contains("only through explicit"));
+        assert!(
+            files
+                .text("skills/codeword-cmd/agents/openai.yaml")
+                .unwrap()
+                .contains("allow_implicit_invocation: true")
+        );
+        let without =
+            build_effective(&store, &source, Layout::Codex, &off(&["codeword-cmd"])).unwrap();
+        let files = store.read_root(&without.plugin).unwrap();
+        assert!(
+            !files
+                .keys()
+                .any(|path| path.as_str().contains("codeword-cmd"))
+        );
+    }
+}
+
+#[test]
+fn codex_commands_and_agents_cannot_overwrite_each_others_folders() {
+    let (_guard, store) = store();
+    for (marker, manifest) in [
+        ("plugin.yaml", "name: demo\nversion: 1.0.0\n"),
+        (".claude-plugin/plugin.json", r#"{"name":"demo"}"#),
+    ] {
+        let mut files = FileMap::new();
+        for (path, text) in [
+            (marker, manifest),
+            (
+                "skills/ship/SKILL.md",
+                "---\nname: publish\ndescription: Publish\n---\nAuthored skill.\n",
+            ),
+            ("commands/ship.md", "Command body.\n"),
+            ("agents/ship-2.md", "Agent body.\n"),
+        ] {
+            files.insert_text(path, text).unwrap();
+        }
+        let source = store.ingest_map(&files).unwrap();
+        let built = build_effective(&store, &source, Layout::Codex, &off(&[])).unwrap();
+        let projected = store.read_root(&built.plugin).unwrap();
+        let parsed = Plugin::parse(&projected, Layout::Codex).unwrap();
+        for (name, text) in [
+            ("publish", "Authored skill."),
+            ("ship", "Command body."),
+            ("ship-2", "Agent body."),
+        ] {
+            let skill = parsed
+                .skills
+                .iter()
+                .find(|skill| skill.name == name)
+                .unwrap();
+            let body = projected.text(&format!("{}/SKILL.md", skill.dir)).unwrap();
+            assert!(body.contains(text), "{marker}: {name}");
+        }
+    }
+}
+
+#[test]
+fn native_codex_commands_are_listed_without_widening_skill_allowlists() {
+    let (_guard, store) = store();
+    for (manifest, expected) in [
+        (r#"{"name":"demo"}"#, vec!["open-pr"]),
+        (
+            r#"{"name":"demo","skills":["./tools/only"]}"#,
+            vec!["only", "open-pr"],
+        ),
+    ] {
+        let mut files = FileMap::new();
+        files
+            .insert_text(".codex-plugin/plugin.json", manifest)
+            .unwrap();
+        files
+            .insert_text("commands/open-pr.md", "Open the pull request.\n")
+            .unwrap();
+        if expected.contains(&"only") {
+            files
+                .insert_text("tools/only/SKILL.md", "---\nname: only\n---\n")
+                .unwrap();
+            files
+                .insert_text("skills/hidden/SKILL.md", "---\nname: hidden\n---\n")
+                .unwrap();
+        }
+        let source = store.ingest_map(&files).unwrap();
+        let built = build_effective(&store, &source, Layout::Codex, &off(&[])).unwrap();
+        let projected = store.read_root(&built.plugin).unwrap();
+        let parsed = Plugin::parse(&projected, Layout::Codex).unwrap();
+        let names: Vec<_> = parsed
+            .skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect();
+        assert_eq!(names, expected);
+        assert_ne!(parsed.skills.last().unwrap().description, "");
+    }
+}
+
+#[test]
+fn native_codex_commands_respect_authored_skills_and_selection() {
+    let (_guard, store) = store();
+    let mut files = FileMap::new();
+    files
+        .insert_text(
+            ".codex-plugin/plugin.json",
+            r#"{"name":"demo","skills":"./tools/","version":"1.0.0"}"#,
+        )
+        .unwrap();
+    let original = "---\nname: ship\ndescription: Existing skill\n---\nOriginal.\n";
+    files.insert_text("tools/ship/SKILL.md", original).unwrap();
+    files
+        .insert_text(
+            "commands/ship.md",
+            "---\ndescription: Ship it\n---\nRead [guide](../guide.md).\n",
+        )
+        .unwrap();
+    files
+        .insert_text(
+            "commands/manual.md",
+            "---\ndisable-model-invocation: true\n---\nManual.\n",
+        )
+        .unwrap();
+    let source = store.ingest_map(&files).unwrap();
     let with = build_effective(&store, &source, Layout::Codex, &off(&[])).unwrap();
-    let without = build_effective(&store, &source, Layout::Codex, &off(&["codeword-cmd"])).unwrap();
-    let generated = |p: &PluginRef| -> Vec<String> {
-        paths(&store.read_root(p).unwrap())
-            .into_iter()
-            .filter(|p| p.contains("codeword-cmd"))
-            .collect()
-    };
+    let projected = store.read_root(&with.plugin).unwrap();
+    assert_eq!(projected.text("tools/ship/SKILL.md"), Some(original));
+    let parsed = Plugin::parse(&projected, Layout::Codex).unwrap();
+    let names: Vec<_> = parsed
+        .skills
+        .iter()
+        .map(|skill| skill.name.as_str())
+        .collect();
+    assert_eq!(names, ["manual", "ship", "ship-2"]);
+    let (meta, body) = parse_frontmatter(projected.text("tools/ship-2/SKILL.md").unwrap());
+    assert_eq!(meta.str("name"), Some("ship-2"));
+    assert_eq!(meta.str("description"), Some("Ship it"));
+    assert!(body.contains("[guide](../../guide.md)"));
     assert!(
-        !generated(&with.plugin).is_empty(),
-        "the command became a skill"
+        projected
+            .text("tools/manual/agents/openai.yaml")
+            .unwrap()
+            .contains("allow_implicit_invocation: false")
     );
-    assert!(
-        generated(&without.plugin).is_empty(),
-        "{:?}",
-        generated(&without.plugin)
-    );
+    let without = build_effective(&store, &source, Layout::Codex, &off(&["ship"])).unwrap();
+    assert_eq!(without.removed, ["ship"]);
+    let remaining = store.read_root(&without.plugin).unwrap();
+    assert!(!remaining.keys().any(|path| path.as_str().contains("ship")));
+    assert_eq!(store.read_root(&source).unwrap(), files);
 }
 
 #[test]

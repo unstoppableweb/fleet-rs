@@ -652,8 +652,6 @@ async fn open_session_inner(
             }
         },
     };
-    // The session's stored plugin selection, materialized for this harness.
-    // Never fails the open: problems become notices and a pending selection.
     let plugins = env.plugins_for_open(&session, &caps).await;
     notices.extend(plugins.notices);
     admitted.replace_mcp_routes(plugins.route_guards);
@@ -1444,7 +1442,7 @@ async fn open_session_inner(
             let row = classify_scheduled_send(DeliveryEvidence::Reopen);
             (
                 Err(CallError::Reopen.into_service(live.id).not_sent()),
-                (row == DeliveryOutcome::Restartable).then_some(turn),
+                (row == DeliveryOutcome::Restartable).then_some(*turn),
             )
         }
         Err(_) => (
