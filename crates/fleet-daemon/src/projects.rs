@@ -770,7 +770,7 @@ impl Inner {
                 "seed_from only applies to a project from a URL; a local repository is mirrored directly",
             ));
         }
-        require_absolute(&path, "seed path")?;
+        require_local_path(&path, "seed path")?;
         let Ok(canon) = canonicalize_path(&path).await else {
             return Ok(Seeding::Missing(format!(
                 "The local clone at {} does not exist; cloning from the network instead.",
@@ -1441,13 +1441,25 @@ impl Inner {
     }
 
     async fn validate_source_url_against(url: &str, dirs: [&Path; 2]) -> ServiceResult<()> {
+        let cf = |p: PathBuf| async move { canonicalize_path(&p).await };
+        Self::validate_source_url_against_with(url, dirs, cf).await
+    }
+
+    async fn validate_source_url_against_with<Fut>(
+        url: &str,
+        dirs: [&Path; 2],
+        canon_fn: impl FnOnce(PathBuf) -> Fut,
+    ) -> ServiceResult<()>
+    where
+        Fut: std::future::Future<Output = std::io::Result<PathBuf>>,
+    {
         if let Some((scheme, _)) = url.split_once("://")
             && scheme.eq_ignore_ascii_case("file")
         {
             // Local file URLs only; percent encoding is intentionally refused
             // rather than letting git decode a different, unvetted path.
             let path = parse_local_file_url(url)?;
-            let canon = canonicalize_path(&path)
+            let canon = canon_fn(path)
                 .await
                 .map_err(|e| ServiceError::invalid(format!("source path: {e}")))?;
             Self::refuse_dirs(&canon, dirs).await?;
@@ -1459,7 +1471,7 @@ impl Inner {
     /// project's repository: same git common dir as a `Local` source, or an
     /// `origin` matching a `Remote` source's URL.
     async fn validate_local_repo(&self, project: &Project, path: &Path) -> ServiceResult<PathBuf> {
-        require_absolute(path, "local repository path")?;
+        require_local_path(path, "local repository path")?;
         let canon = canonicalize_path(path)
             .await
             .map_err(|e| ServiceError::invalid(format!("{}: {e}", path.display())))?;
@@ -1917,7 +1929,16 @@ fn parse_local_file_url(url: &str) -> ServiceResult<PathBuf> {
 
 fn parse_local_file_url_for(url: &str, windows: bool) -> ServiceResult<PathBuf> {
     if windows {
-        fleet_core::file_uri::parse_unencoded_local_file_url(url).ok_or_else(|| {
+        let local = url
+            .split_once("://")
+            .and_then(|(_, rest)| rest.split_once('/'))
+            .is_some_and(|(auth, _)| auth.is_empty() || auth.eq_ignore_ascii_case("localhost"));
+        let path = local
+            .then(|| fleet_core::file_uri::parse_unencoded_local_file_url(url))
+            .flatten();
+        #[cfg(windows)]
+        let path = path.filter(|p| is_local_windows_path(p));
+        path.ok_or_else(|| {
             ServiceError::invalid("use an absolute local file:// URL without percent encoding")
         })
     } else {
@@ -2149,10 +2170,27 @@ async fn git_path_for(canon: &Path) -> std::io::Result<PathBuf> {
 pub(crate) fn checkout_key(path: &Path) -> PathBuf {
     #[cfg(windows)]
     if let Some(raw) = path.to_str() {
+        use std::path::{Component, Prefix};
         let sv = fleet_core::win_fs::strip_verbatim(raw);
-        let bad = |s: &str| !s.is_empty() && fleet_core::win_fs::is_reserved_device_name(s);
-        if sv != raw && (sv.contains('/') || sv.split('\\').any(bad)) {
-            return path.to_path_buf();
+        if sv != raw {
+            let mut comps = path.components();
+            let root_ok = matches!(
+                comps.next(),
+                Some(Component::Prefix(p))
+                    if matches!(p.kind(), Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(..))
+            );
+            let bad = !root_ok
+                || sv.contains('/')
+                || comps.any(|c| match c {
+                    Component::RootDir => false,
+                    Component::Normal(s) => s
+                        .to_str()
+                        .is_none_or(fleet_core::win_fs::is_reserved_device_name),
+                    _ => true,
+                });
+            if bad {
+                return path.to_path_buf();
+            }
         }
         let mut out = sv;
         if out == raw {
@@ -2171,14 +2209,39 @@ pub(crate) fn checkout_key(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+#[cfg(windows)]
+fn is_local_windows_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(p))
+            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    ) && path.is_absolute()
+}
+
+fn require_local_path(path: &Path, what: &str) -> ServiceResult<()> {
+    require_absolute(path, what)?;
+    #[cfg(windows)]
+    if !is_local_windows_path(path) {
+        return Err(ServiceError::invalid(format!(
+            "{what} must be a local drive path"
+        )));
+    }
+    Ok(())
+}
+
 async fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(windows)]
+    if !is_local_windows_path(path) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
     tokio::fs::canonicalize(path).await
 }
 
 async fn prepare(source: ProjectSource) -> ServiceResult<Prepared> {
     match source {
         ProjectSource::Local { path } => {
-            require_absolute(&path, "source path")?;
+            require_local_path(&path, "source path")?;
             let canon = canonicalize_path(&path).await.map_err(|e| {
                 ServiceError::invalid(format!("source path {}: {e}", path.display()))
             })?;
@@ -2759,6 +2822,30 @@ mod tests {
             fleet_core::file_uri::parse_unencoded_local_file_url("file://server/share/repo"),
             Some(PathBuf::from(r"\\server\share\repo"))
         );
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for url in ["file://evil.example/share/repo", "file://localhost/c$/repo"] {
+            let hit = Arc::clone(&called);
+            let res = Inner::validate_source_url_against_with(url, dirs, move |_| async move {
+                hit.store(true, std::sync::atomic::Ordering::Release);
+                Err(std::io::Error::other("unexpected"))
+            })
+            .await;
+            assert!(res.is_err() && !called.load(std::sync::atomic::Ordering::Acquire));
+        }
+        let remote = ProjectSource::Remote {
+            url: "https://example.invalid/r.git".into(),
+        };
+        for unc in [
+            r"\\evil.example\share\repo",
+            r"\\?\UNC\evil.example\share\repo",
+            "//evil.example/share/repo",
+        ] {
+            let p = PathBuf::from(unc);
+            let prep = prepare(ProjectSource::Local { path: p.clone() }).await;
+            let sd = Inner::resolve_seed_against(&remote, Some(p.clone()), dirs).await;
+            let cn = canonicalize_path(&p).await.unwrap_err().kind();
+            assert!(prep.is_err() && sd.is_err() && cn == std::io::ErrorKind::InvalidInput);
+        }
     }
 
     #[cfg(windows)]

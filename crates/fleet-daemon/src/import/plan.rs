@@ -849,6 +849,18 @@ mod tests {
         assert_eq!((f(r"\\?\C:\w\o"), f(r"c:/w/o/")), (Some(0), Some(0)));
         assert_eq!((f(r"C:\w\v"), f(r"\\?\UNC\S\sh\r")), (Some(1), Some(3)));
         assert_eq!((f(r"C:\w\d"), f(r"\\?\C:\w\O")), (None, None));
+        let u = ProjectIndex::build(&[
+            mk(r"\\con.example\aux\repo"),
+            mk(r"\\?\UNC\srv\sh\con"),
+            mk(r"\\?\C:\a\.\b"),
+            mk(r"\\?\C:\a\..\b"),
+        ]);
+        let uf = |q| u.find(Some(Path::new(q)), None);
+        assert_eq!(
+            (uf(r"\\?\UNC\con.example\aux\repo"), uf(r"\\srv\sh\con")),
+            (Some(0), None)
+        );
+        assert_eq!((uf(r"C:\a\.\b"), uf(r"C:\a\..\b")), (None, None));
     }
 
     #[test]
