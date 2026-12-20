@@ -115,6 +115,7 @@ use fleet_protocol::page::{Page, PageRequest};
 use fleet_protocol::request::{CreateSession, SessionFilter, StopScope};
 use fleet_store::Store;
 use fleet_store::broker_delivery::{WaitExpiryState, wait_expiry_state};
+use tokio::time::Instant;
 
 use crate::credentials::{ToolBusy, ToolRetry};
 use crate::ctx::{Caller, OpenOrigin, RequestCtx};
@@ -2019,6 +2020,7 @@ impl SessionManager {
                 Change::of(old)
             }
         };
+        let deadline = Instant::now() + tabs::EDIT_WAIT;
         let mut retries = 3;
         loop {
             let edit = self.env.update_settings_from(
@@ -2030,9 +2032,10 @@ impl SessionManager {
                 None,
                 (false, crate::ctx::OpenOrigin::Internal),
                 Some(Arc::new(expected.clone().into())),
+                Some(deadline),
             );
             match edit.await {
-                Err(error) if retries > 0 && error.code == fleet_protocol::ErrorCode::Conflict => {
+                Err(err) if retries > 0 && err.stale_settings && Instant::now() < deadline => {
                     retries -= 1;
                 }
                 result => return result,
@@ -2083,6 +2086,7 @@ impl SessionManager {
                 speed,
                 None,
                 (caller.is_person(), caller.open_origin()),
+                None,
                 None,
             )
             .await
@@ -2179,9 +2183,10 @@ impl SessionManager {
         let capture = SettingsCapture::default();
         let origin = (false, crate::ctx::OpenOrigin::Internal);
         let pair = Some(capture.clone());
+        let effort = reasoning_effort;
         let row = self
             .env
-            .update_settings_from(id, model, reasoning_effort, None, None, guard, origin, pair)
+            .update_settings_from(id, model, effort, None, None, guard, origin, pair, None)
             .await?;
         let old = capture
             .get()

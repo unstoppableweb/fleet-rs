@@ -45,7 +45,7 @@ use fleet_protocol::event::EventBody;
 pub(super) const MAX_TITLE_CHARS: usize = 200;
 /// Longest an edit waits for a session that is starting, resuming or ending
 /// before it gives up with `Conflict` (the caller may retry).
-const EDIT_WAIT: Duration = Duration::from_secs(30);
+pub(super) const EDIT_WAIT: Duration = Duration::from_secs(30);
 /// Tab edits of one `reorder_tabs` in flight at once.
 const REORDER_CONCURRENCY: usize = 8;
 
@@ -93,6 +93,7 @@ pub(super) struct RowPatch {
 /// invalidate the model/speed pair that was admitted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ValidatedSettings {
+    restore_deadline: Option<Instant>,
     model: Option<CompactString>,
     reasoning_effort: Option<CompactString>,
     speed: fleet_core::SessionSpeed,
@@ -100,13 +101,25 @@ pub(super) struct ValidatedSettings {
 }
 
 impl ValidatedSettings {
-    pub(super) fn from_row(row: &Session) -> Self {
+    pub(super) fn from_row(row: &Session, restore_deadline: Option<Instant>) -> Self {
         Self {
+            restore_deadline,
             model: row.model.clone(),
             reasoning_effort: row.reasoning_effort.clone(),
             speed: row.speed,
             endpoint: row.endpoint,
         }
+    }
+
+    fn stale(&self, row: &Session, patch: &RowPatch) -> bool {
+        let restore = self.restore_deadline.is_some();
+        let uses_model = patch.model.is_keep()
+            && (patch.reasoning_effort.value().is_some()
+                || patch.speed == Some(fleet_core::SessionSpeed::Ultrafast));
+        self.endpoint != row.endpoint
+            || (restore || uses_model) && self.model != row.model
+            || (restore || !patch.model.is_keep()) && self.speed != row.speed
+            || restore && self.reasoning_effort != row.reasoning_effort
     }
 }
 
@@ -146,11 +159,11 @@ impl RowPatch {
         if self
             .validated_settings
             .as_ref()
-            .is_some_and(|expected| *expected != ValidatedSettings::from_row(row))
+            .is_some_and(|expected| expected.stale(row, self))
         {
-            return Err(ServiceError::conflict(
-                "session settings changed while validation ran; retry",
-            ));
+            let mut error = ServiceError::conflict("session settings changed during validation");
+            error.stale_settings = true;
+            return Err(error);
         }
         if let Some(handoff) = &self.handoff {
             handoff.check(row, truncated)?;
@@ -515,8 +528,16 @@ impl Env {
         guard: Option<crate::reach::SendGuard>,
         origin: Option<crate::ctx::OpenOrigin>,
     ) -> ServiceResult<Session> {
-        let deadline = Instant::now() + EDIT_WAIT;
+        let validated = patch.validated_settings.as_ref();
+        let restore = validated.and_then(|set| set.restore_deadline);
+        let deadline = restore.unwrap_or_else(|| Instant::now() + EDIT_WAIT);
         loop {
+            if let Some(at) = restore {
+                self.check_open()?;
+                if Instant::now() >= at {
+                    return Err(ServiceError::conflict("settings restore timed out"));
+                }
+            }
             // Listen before looking, so a slot change in between wakes us.
             let changed = self.index.slot_changed();
             tokio::pin!(changed);

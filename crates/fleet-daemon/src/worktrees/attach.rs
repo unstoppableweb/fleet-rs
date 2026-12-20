@@ -185,6 +185,7 @@ impl Inner {
                 unsent_cause: None,
                 harness_open: false,
                 acp_admission_deferred: false,
+                stale_settings: false,
             }),
             None => Err(ServiceError::internal("attach produced no result")),
         }

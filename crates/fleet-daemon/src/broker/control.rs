@@ -461,6 +461,10 @@ impl Inner {
                 {
                     tracing::warn!(%child, %restore_err, "could not restore follow-up settings");
                 }
+                if error.code == "delegate_retry_wait" && cleanup.is_err() {
+                    tracing::warn!(%child, "could not discard held follow-up");
+                    return Err(error);
+                }
                 cleanup?;
                 return Err(error);
             }
