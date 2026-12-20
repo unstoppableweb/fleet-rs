@@ -264,6 +264,14 @@ impl Connector {
                 .await);
             }
             Err(err @ ClientError::Timeout { .. }) => return Err(err),
+            Err(err)
+                if matches!(
+                    &err,
+                    ClientError::Io { source, .. } if source.raw_os_error() == Some(32)
+                ) =>
+            {
+                return Err(err);
+            }
             Err(err) => return Err(check_unsupported_lock_or(paths, deadline, err).await),
         };
         if discovery.pid == 0 {
@@ -387,7 +395,7 @@ impl Connector {
 }
 
 #[cfg(windows)]
-async fn check_unsupported_lock_or(
+pub(crate) async fn check_unsupported_lock_or(
     paths: &Paths,
     deadline: tokio::time::Instant,
     fallback: ClientError,
@@ -396,12 +404,13 @@ async fn check_unsupported_lock_or(
         Ok(crate::paths::LiveLockHolder::UnsupportedFormat) => {
             crate::paths::unsupported_lock_format_error()
         }
+        Err(err @ ClientError::Timeout { .. }) => err,
         _ => fallback,
     }
 }
 
 #[cfg(windows)]
-async fn pipe_mismatch_error(
+pub(crate) async fn pipe_mismatch_error(
     paths: &Paths,
     deadline: tokio::time::Instant,
     holder: &fleet_core::win_ipc_acl::LockHolder,

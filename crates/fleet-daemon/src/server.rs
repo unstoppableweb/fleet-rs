@@ -965,12 +965,44 @@ impl Server {
 }
 
 #[cfg(windows)]
+struct PendingPipeRotation {
+    lock: Option<InstanceLock>,
+    run_dir: PathBuf,
+    new_pipe: PathBuf,
+    new_pipe_id: fleet_core::win_fs::StableFileId,
+    #[cfg(test)]
+    on_drop: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+#[cfg(windows)]
+impl PendingPipeRotation {
+    fn disarm(mut self) -> Option<InstanceLock> {
+        self.lock.take()
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PendingPipeRotation {
+    fn drop(&mut self) {
+        if let Some(mut lock) = self.lock.take() {
+            rollback_rotated_pipe_blocking(&mut lock, &self.run_dir, self.new_pipe_id);
+        }
+        #[cfg(test)]
+        if let Some(tx) = self.on_drop.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+#[cfg(windows)]
 fn rotate_pipe_name_blocking(
     mut lock: InstanceLock,
     run_dir: &Path,
     pipe_name: &Path,
     fresh: &Path,
-) -> Result<(InstanceLock, PathBuf, fleet_core::win_fs::StableFileId)> {
+    #[cfg(test)] before_return: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)] on_drop: Option<tokio::sync::oneshot::Sender<()>>,
+) -> Result<PendingPipeRotation> {
     use fleet_core::win_ipc_acl as acl;
     let deadline = std::time::Instant::now() + files::LOCK_RETRY_BUDGET;
     let pf = std::ffi::OsStr::new(win_pipe::PIPE_NAME_FILE);
@@ -1024,7 +1056,19 @@ fn rotate_pipe_name_blocking(
             lock.pipe_name_file = Some(pin);
             lock.pipe.clone_from(&pinned_pipe);
             drop(write_guard);
-            Ok((lock, pinned_pipe, new_pipe_id))
+            let pending = PendingPipeRotation {
+                lock: Some(lock),
+                run_dir: run_dir.to_path_buf(),
+                new_pipe: pinned_pipe,
+                new_pipe_id,
+                #[cfg(test)]
+                on_drop,
+            };
+            #[cfg(test)]
+            if let Some(hook) = before_return {
+                hook();
+            }
+            Ok(pending)
         }
         Err(err) => {
             let _ = lock.file.set_len(0);
@@ -1111,8 +1155,32 @@ impl Server {
         paths: &crate::config::Paths,
         info: &fleet_protocol::DaemonInfo,
         mcp_http: Option<&fleet_protocol::McpHttpInfo>,
-        mut lock: InstanceLock,
+        lock: InstanceLock,
+        bind_pipe: impl FnMut(PathBuf) -> win_pipe::BindResult,
+    ) -> Result<(Listener, FilesGuard, String, peer::Sessions)> {
+        Self::publish_ipc_with_hooks(
+            paths,
+            info,
+            mcp_http,
+            lock,
+            bind_pipe,
+            #[cfg(test)]
+            None,
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+
+    #[cfg(windows)]
+    async fn publish_ipc_with_hooks(
+        paths: &crate::config::Paths,
+        info: &fleet_protocol::DaemonInfo,
+        mcp_http: Option<&fleet_protocol::McpHttpInfo>,
+        lock: InstanceLock,
         mut bind_pipe: impl FnMut(PathBuf) -> win_pipe::BindResult,
+        #[cfg(test)] before_rotate_return: Option<Box<dyn FnOnce() + Send>>,
+        #[cfg(test)] on_rotate_drop: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<(Listener, FilesGuard, String, peer::Sessions)> {
         let token = files::new_token();
         files::write_atomic_in_dir(
@@ -1123,36 +1191,48 @@ impl Server {
         )?;
 
         let mut socket_buf = lock.pipe_path().to_path_buf();
-        let listener = match bind_pipe(socket_buf.clone()) {
-            Ok(l) => l,
+        let (listener, lock) = match bind_pipe(socket_buf.clone()) {
+            Ok(l) => (l, lock),
             Err(e) if e.is_first_instance_denied() => {
                 tracing::warn!(
                     "first-instance named pipe creation from run/pipe-name was denied; rotating pipe name"
                 );
                 let fresh = win_pipe::generate_pipe_path();
                 let (run_dir, pipe_name) = (paths.run_dir.clone(), paths.pipe_name.clone());
-                let (rotated_lock, new_pipe, new_pipe_id) =
-                    tokio::task::spawn_blocking(move || {
-                        rotate_pipe_name_blocking(lock, &run_dir, &pipe_name, &fresh)
-                    })
-                    .await
-                    .map_err(|err| {
-                        ServerError::io(
-                            "rotate named pipe",
-                            &paths.run_dir,
-                            std::io::Error::other(err),
-                        )
-                    })??;
-                lock = rotated_lock;
-                socket_buf = new_pipe;
+                let pending = tokio::task::spawn_blocking(move || {
+                    rotate_pipe_name_blocking(
+                        lock,
+                        &run_dir,
+                        &pipe_name,
+                        &fresh,
+                        #[cfg(test)]
+                        before_rotate_return,
+                        #[cfg(test)]
+                        on_rotate_drop,
+                    )
+                })
+                .await
+                .map_err(|err| {
+                    ServerError::io(
+                        "rotate named pipe",
+                        &paths.run_dir,
+                        std::io::Error::other(err),
+                    )
+                })??;
+                socket_buf = pending.new_pipe.clone();
                 match bind_pipe(socket_buf.clone()) {
-                    Ok(l) => l,
+                    Ok(l) => {
+                        let Some(rotated_lock) = pending.disarm() else {
+                            return Err(ServerError::io(
+                                "rotate named pipe",
+                                &paths.run_dir,
+                                std::io::Error::other("missing rotated instance lock"),
+                            ));
+                        };
+                        (l, rotated_lock)
+                    }
                     Err(e2) => {
-                        let run_dir = paths.run_dir.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            rollback_rotated_pipe_blocking(&mut lock, &run_dir, new_pipe_id);
-                        })
-                        .await;
+                        let _ = tokio::task::spawn_blocking(move || drop(pending)).await;
                         return Err(ServerError::io(
                             "bind named pipe from run/pipe-name",
                             &socket_buf,
@@ -1859,5 +1939,67 @@ mod win_tests {
         files::write_atomic(&bad_path, b"not-a-pipe", 0o600).unwrap();
         let bad_file = open_private_read(&bad_path).unwrap();
         assert!(read_pinned_pipe_name(&bad_file).is_err());
+    }
+
+    #[tokio::test]
+    async fn cancelling_publish_during_pipe_rotation_rolls_back_lock_and_pipe_name() {
+        use std::sync::mpsc::sync_channel;
+        use std::time::Duration;
+        use win_pipe::{BindError, BindStage};
+
+        let d = crate::test_tempdir::tempdir().unwrap();
+        let p = crate::config::Paths::new(d.path());
+        let info = fleet_protocol::DaemonInfo {
+            pid: std::process::id(),
+            version: "test".into(),
+            started_at: fleet_core::Timestamp::now(),
+            build: None,
+        };
+        let lock = InstanceLock::acquire(&p).await.unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = sync_channel(1);
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+
+        let p_task = p.clone();
+        let task = tokio::spawn(async move {
+            Server::publish_ipc_with_hooks(
+                &p_task,
+                &info,
+                None,
+                lock,
+                |_| {
+                    Err(BindError(
+                        BindStage::AnchorCreate,
+                        std::io::Error::from_raw_os_error(5),
+                    ))
+                },
+                Some(Box::new(move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                })),
+                Some(dropped_tx),
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(p.pipe_name.exists());
+        task.abort();
+        let _ = task.await;
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), dropped_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(!p.pipe_name.exists(), "replacement run/pipe-name remained");
+        assert_eq!(
+            std::fs::read(p.run_dir.join("fleetd.lock")).unwrap().len(),
+            0,
+            "fleetd.lock holder record was not truncated"
+        );
     }
 }

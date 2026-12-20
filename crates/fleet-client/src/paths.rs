@@ -229,10 +229,16 @@ impl Paths {
         .await
         {
             Ok(matched) => Ok(matched),
-            Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(ClientError::Timeout {
-                method: "connect",
-                after: std::time::Duration::ZERO,
-            }),
+            Err(e)
+                if e.kind() == io::ErrorKind::TimedOut
+                    || matches!(e.raw_os_error(), Some(32 | 33))
+                    || e.kind() == io::ErrorKind::WouldBlock =>
+            {
+                Err(ClientError::Timeout {
+                    method: "connect",
+                    after: std::time::Duration::ZERO,
+                })
+            }
             Err(_) => Ok(false),
         }
     }

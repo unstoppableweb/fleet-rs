@@ -2059,3 +2059,119 @@ async fn windows_startup_lock_waiting_unsupported_format_diagnostic_and_pipe_rot
     assert!(is_unsup(&err_wait) && ch3.is_none());
     drop(whole);
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_fallback_lock_probe_propagates_timeout_over_not_running() {
+    let dm = FakeDaemon::start_private();
+    std::fs::remove_file(&dm.paths.discovery).unwrap();
+    let err = crate::client::check_unsupported_lock_or(
+        &dm.paths,
+        tokio::time::Instant::now(),
+        ClientError::NotRunning(dm.paths.socket.clone()),
+    )
+    .await;
+    assert!(
+        matches!(
+            err,
+            ClientError::Timeout {
+                method: "connect",
+                ..
+            }
+        ),
+        "expected Timeout on expired fallback lock probe, got {err:?}"
+    );
+    let fallback = crate::client::check_unsupported_lock_or(
+        &dm.paths,
+        tokio::time::Instant::now() + Duration::from_secs(3),
+        ClientError::NotRunning(dm.paths.socket.clone()),
+    )
+    .await;
+    assert!(
+        matches!(fallback, ClientError::NotRunning(_)),
+        "{fallback:?}"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_starting_marker_sharing_violation_returns_timeout() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let dm = FakeDaemon::start_private();
+    let pid = std::process::id();
+    let ct = fleet_core::win_ipc_acl::current_process_creation_time().unwrap();
+    let holder = fleet_core::win_ipc_acl::LockHolder::new(
+        pid,
+        ct,
+        dm.pipe.0.to_string_lossy().into_owned(),
+        dm.instance_id.as_bytes(),
+    );
+    let marker = dm.paths.run_dir.join("starting.json");
+    write_test_file(
+        &marker,
+        format!(r#"{{"pid":{pid},"state":"starting"}}"#).as_bytes(),
+    );
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&marker)
+        .unwrap();
+    let short_dl = tokio::time::Instant::now() + Duration::from_millis(15);
+    let marker_err = dm
+        .paths
+        .starting_marker_matches_holder_until(&holder, short_dl)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            marker_err,
+            ClientError::Timeout {
+                method: "connect",
+                ..
+            }
+        ),
+        "expected Timeout on sharing violation, got {marker_err:?}"
+    );
+    let mismatch_err = crate::client::pipe_mismatch_error(
+        &dm.paths,
+        tokio::time::Instant::now() + Duration::from_millis(15),
+        &holder,
+        "mismatched discovery",
+        true,
+    )
+    .await;
+    assert!(
+        matches!(
+            mismatch_err,
+            ClientError::Timeout {
+                method: "connect",
+                ..
+            }
+        ),
+        "expected Timeout from pipe_mismatch_error on locked starting.json, got {mismatch_err:?}"
+    );
+    drop(held);
+
+    // Corrupt and absent starting.json still return Ok(false).
+    write_test_file(&marker, b"{bad");
+    assert!(
+        !dm.paths
+            .starting_marker_matches_holder_until(
+                &holder,
+                tokio::time::Instant::now() + Duration::from_secs(3)
+            )
+            .await
+            .unwrap()
+    );
+    std::fs::remove_file(&marker).unwrap();
+    assert!(
+        !dm.paths
+            .starting_marker_matches_holder_until(
+                &holder,
+                tokio::time::Instant::now() + Duration::from_secs(3)
+            )
+            .await
+            .unwrap()
+    );
+}
