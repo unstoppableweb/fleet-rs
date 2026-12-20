@@ -713,7 +713,7 @@ impl Inner {
     /// that makes the mirror.
     fn claim(self: &Arc<Self>, source: &ProjectSource) -> ServiceResult<Claim> {
         let key = match source {
-            ProjectSource::Local { path } => format!("path:{}", path.display()),
+            ProjectSource::Local { path } => format!("path:{}", checkout_key(path).display()),
             ProjectSource::Remote { url } => {
                 format!("url:{}", fleet_git::attach::normalize_url(url))
             }
@@ -779,7 +779,7 @@ impl Inner {
         };
         Self::refuse_dirs(&canon, dirs).await?;
         match git_path_for(&canon).await {
-            Ok(git_path) => Ok(Seeding::Use(git_path)),
+            Ok(_) => Ok(Seeding::Use(canon)),
             Err(e) => Ok(Seeding::Missing(format!(
                 "The local clone at {} cannot be used as a git seed ({e}); cloning from the network instead.",
                 path.display()
@@ -831,8 +831,11 @@ impl Inner {
     /// Builds the mirror from `seed`, or says why not (the caller clones from
     /// the URL).
     async fn try_seed(&self, url: &str, seed: &Path, mirror_path: &Path) -> SeedTry {
-        let error = match fleet_git::seed::seed_mirror(&self.deps.git, url, seed, mirror_path).await
-        {
+        let res = match git_path_for(seed).await {
+            Ok(s) => fleet_git::seed::seed_mirror(&self.deps.git, url, &s, mirror_path).await,
+            Err(e) => Err(SeedError::Unusable(e.to_string())),
+        };
+        let error = match res {
             Ok(cloned) => return SeedTry::Seeded(cloned),
             Err(e) => e,
         };
@@ -1472,7 +1475,11 @@ impl Inner {
             .map_err(not_repo)?;
         let same = match &project.source {
             ProjectSource::Local { path: source } => {
-                match fleet_git::attach::common_dir(git, source, Priority::Interactive).await {
+                let common_src = match git_path_for(source).await {
+                    Ok(s) => fleet_git::attach::common_dir(git, &s, Priority::Interactive).await,
+                    Err(e) => Err(fleet_git::GitError::InvalidInput(e.to_string())),
+                };
+                match common_src {
                     Ok(c) => {
                         #[cfg(windows)]
                         {
@@ -1508,7 +1515,7 @@ impl Inner {
                 }
             )));
         }
-        Ok(git_path)
+        Ok(canon)
     }
 
     // ---- remove ---------------------------------------------------------
@@ -1953,18 +1960,35 @@ fn windows_authority_from_final(final_path: &Path) -> std::io::Result<WindowsAut
 }
 
 #[cfg(windows)]
-fn path_stable_id(path: &Path) -> std::io::Result<WindowsDirId> {
+fn lookup_dir_id_with(
+    path: &Path,
+    id_of: impl FnOnce(&std::fs::File) -> std::io::Result<WindowsDirId>,
+) -> std::io::Result<Option<WindowsDirId>> {
     use std::os::windows::fs::OpenOptionsExt as _;
 
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    let file = std::fs::OpenOptions::new()
+    match std::fs::OpenOptions::new()
         .access_mode(fleet_core::win_fs::FILE_READ_ATTRIBUTES)
         .share_mode(fleet_core::win_fs::SHARE_ALL)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)?;
-    let id = fleet_core::win_fs::file_identity(&file)?.stable_id()?;
-    let final_path = fleet_core::win_fs::handle_final_path(&file)?;
+        .open(path)
+    {
+        Ok(file) => id_of(&file).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(windows)]
+fn handle_dir_id(file: &std::fs::File) -> std::io::Result<WindowsDirId> {
+    let final_path = fleet_core::win_fs::handle_final_path(file)?;
+    let id = fleet_core::win_fs::file_identity(file)?.stable_id()?;
     Ok((windows_authority_from_final(&final_path)?, id))
+}
+
+#[cfg(windows)]
+fn path_stable_id(path: &Path) -> std::io::Result<WindowsDirId> {
+    lookup_dir_id_with(path, handle_dir_id)?.ok_or_else(|| std::io::ErrorKind::NotFound.into())
 }
 
 #[cfg(windows)]
@@ -1986,19 +2010,15 @@ async fn same_windows_dir(a: PathBuf, b: PathBuf) -> bool {
 #[cfg(windows)]
 fn deepest_existing_anchor_with(
     path: &Path,
-    mut id_fn: impl FnMut(&Path) -> std::io::Result<WindowsDirId>,
+    mut id_fn: impl FnMut(&Path) -> std::io::Result<Option<WindowsDirId>>,
 ) -> std::io::Result<(WindowsDirId, Vec<std::ffi::OsString>)> {
     let abs = std::path::absolute(path)?;
     let mut cur = abs.as_path();
     let mut tail = Vec::new();
     loop {
-        match id_fn(cur) {
-            Ok(id) => {
-                tail.reverse();
-                return Ok((id, tail));
-            }
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            Err(_) => {}
+        if let Some(id) = id_fn(cur)? {
+            tail.reverse();
+            return Ok((id, tail));
         }
         let Some(name) = cur.file_name() else {
             return Err(std::io::Error::new(
@@ -2021,20 +2041,32 @@ fn deepest_existing_anchor_with(
 fn windows_path_within_dir_with(
     canon: &Path,
     dir: &Path,
-    mut id_fn: impl FnMut(&Path) -> std::io::Result<WindowsDirId>,
+    mut id_fn: impl FnMut(&Path) -> std::io::Result<Option<WindowsDirId>>,
 ) -> bool {
     let Ok(abs_canon) = std::path::absolute(canon) else {
         return true;
     };
+    let is_unc = |id: &WindowsDirId| matches!(id.0, WindowsAuthority::Unc(_));
+    let mut unc = matches!(
+        abs_canon.components().next(),
+        Some(std::path::Component::Prefix(p))
+            if matches!(p.kind(), std::path::Prefix::UNC(..) | std::path::Prefix::VerbatimUNC(..))
+    );
     match id_fn(dir) {
-        Ok(dir_id) => {
+        Ok(Some(dir_id)) => {
             return abs_canon.ancestors().any(|anc| match id_fn(anc) {
-                Ok(id) => id == dir_id,
-                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-            });
+                Ok(Some(id)) => {
+                    unc |= is_unc(&id);
+                    id == dir_id
+                }
+                Ok(None) => false,
+                Err(_) => true,
+            }) || unc
+                || is_unc(&dir_id);
         }
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return true,
-        Err(_) => {}
+        Err(_) => return true,
+        Ok(None) if unc => return true,
+        Ok(None) => {}
     }
     let Ok((dir_anchor, dir_tail)) = deepest_existing_anchor_with(dir, &mut id_fn) else {
         return true;
@@ -2043,6 +2075,9 @@ fn windows_path_within_dir_with(
     else {
         return true;
     };
+    if is_unc(&dir_anchor) || is_unc(&canon_anchor) {
+        return true;
+    }
     if dir_anchor != canon_anchor || canon_tail.len() < dir_tail.len() {
         return false;
     }
@@ -2054,7 +2089,7 @@ fn windows_path_within_dir_with(
 
 #[cfg(windows)]
 fn windows_path_within_dir(canon: &Path, dir: &Path) -> bool {
-    windows_path_within_dir_with(canon, dir, path_stable_id)
+    windows_path_within_dir_with(canon, dir, |p| lookup_dir_id_with(p, handle_dir_id))
 }
 
 #[cfg(windows)]
@@ -2111,6 +2146,31 @@ async fn git_path_for(canon: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
+pub(crate) fn checkout_key(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(raw) = path.to_str() {
+        let sv = fleet_core::win_fs::strip_verbatim(raw);
+        let bad = |s: &str| !s.is_empty() && fleet_core::win_fs::is_reserved_device_name(s);
+        if sv != raw && (sv.contains('/') || sv.split('\\').any(bad)) {
+            return path.to_path_buf();
+        }
+        let mut out = sv;
+        if out == raw {
+            out = raw.replace('/', "\\");
+        }
+        out.truncate(out.trim_end_matches('\\').len().max(out.len().min(3)));
+        if matches!(out.as_bytes(), [dr, b':', ..] if dr.is_ascii_alphabetic()) {
+            out[..1].make_ascii_uppercase();
+        } else if let Some(hl) = out.strip_prefix(r"\\").and_then(|rest| rest.find('\\'))
+            && !matches!(&out[2..2 + hl], "" | "." | "?")
+        {
+            out[2..2 + hl].make_ascii_lowercase();
+        }
+        return PathBuf::from(out);
+    }
+    path.to_path_buf()
+}
+
 async fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
     tokio::fs::canonicalize(path).await
 }
@@ -2144,7 +2204,7 @@ async fn prepare(source: ProjectSource) -> ServiceResult<Prepared> {
                 .map_or_else(|| CompactString::from("project"), CompactString::from);
             Ok(Prepared {
                 clone_source,
-                source: ProjectSource::Local { path: git_path },
+                source: ProjectSource::Local { path: canon },
                 default_name,
                 seeding: Seeding::Off,
                 adopt_seed: true,
@@ -2643,6 +2703,10 @@ mod tests {
             path_stable_id(&canon_repo).unwrap(),
             path_stable_id(&git_repo).unwrap()
         );
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let prep = prepare(ProjectSource::Local { path: repo }).await.unwrap();
+        assert_eq!(prep.source, ProjectSource::Local { path: canon_repo });
+        assert_eq!(prep.clone_source, git_repo.to_str().unwrap());
 
         let repo_slash = git_repo.to_string_lossy().replace('\\', "/");
         let git_inside = git_path_for(&canonicalize_path(&inside).await.unwrap())
@@ -2794,16 +2858,19 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_refuse_dirs_distinguishes_case_sensitive_siblings() {
-        let loc = |fid| (WindowsAuthority::Local, (1u64, fid));
+        let loc = |fid| Some((WindowsAuthority::Local, (1u64, fid)));
+        let unc = |h: &str, fid| Some((WindowsAuthority::Unc(h.to_owned()), (1u64, fid)));
         let lookup = |p: &Path| match p.to_str() {
             Some(r"C:\cs") => Ok(loc(10)),
             Some(r"C:\cs\FleetHome") => Ok(loc(100)),
             Some(r"C:\cs\fleethome") => Ok(loc(200)),
             Some(r"C:\cs\fleethome\repo") => Ok(loc(300)),
             Some(r"C:\cs\missinghome\repo") => Ok(loc(400)),
-            Some(r"C:\cs\DeniedHome\sub") => Ok(loc(500)),
+            Some(r"C:\cs\DeniedHome\sub" | r"C:\cs\NoDos\sub") => Ok(loc(500)),
             Some(r"C:\cs\DeniedHome") => Err(std::io::ErrorKind::PermissionDenied.into()),
-            _ => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            Some(r"C:\cs\NoDos") => Err(std::io::ErrorKind::NotFound.into()),
+            Some(r"\\localhost\c$\F\r" | r"\\?\UNC\srv\s\r" | r"Z:\mapped\r") => Ok(unc("srv", 9)),
+            _ => Ok(None),
         };
         assert!(!windows_path_within_dir_with(
             Path::new(r"C:\cs\fleethome\repo"),
@@ -2830,5 +2897,15 @@ mod tests {
             Path::new(r"C:\cs\DeniedHome"),
             lookup,
         ));
+        let has = |ca, dr| windows_path_within_dir_with(Path::new(ca), Path::new(dr), lookup);
+        let (home, miss) = (r"C:\cs\FleetHome", r"C:\cs\MissingHome");
+        assert!(has(r"C:\cs\NoDos\sub", r"C:\cs\NoDos") && has(r"C:\cs\NoDos\sub", home));
+        assert!(has(r"C:\cs\NoDos\new", miss) && has(r"Z:\mapped\r", home));
+        assert!(has(r"\\localhost\c$\F\r", home) && has(r"\\?\UNC\srv\s\r", miss));
+        let tmp = tempfile::tempdir().unwrap();
+        let err = lookup_dir_id_with(tmp.path(), |_| Err(std::io::ErrorKind::NotFound.into()));
+        assert_eq!(err.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        let no = tmp.path().join("no");
+        assert!(matches!(lookup_dir_id_with(&no, handle_dir_id), Ok(None)));
     }
 }

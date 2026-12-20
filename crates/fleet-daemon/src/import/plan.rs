@@ -18,6 +18,7 @@ use fleet_git::{Priority, attach};
 use fleet_import::{GitOrigin, Intent, McpIntent, ProjectIntent, SkillIntent, SourceItem};
 
 use crate::kernel::Deps;
+use crate::projects::checkout_key;
 
 /// What fleet has, read once per scan or apply.
 #[derive(Debug)]
@@ -403,11 +404,11 @@ impl ProjectIndex {
         let mut index = Self::default();
         for (at, project) in projects.iter().enumerate() {
             if let Some(repo) = &project.local_repo {
-                index.by_checkout.entry(repo.clone()).or_insert(at);
+                index.by_checkout.entry(checkout_key(repo)).or_insert(at);
             }
             match &project.source {
                 ProjectSource::Local { path } => {
-                    index.by_checkout.entry(path.clone()).or_insert(at);
+                    index.by_checkout.entry(checkout_key(path)).or_insert(at);
                 }
                 ProjectSource::Remote { url } => {
                     index
@@ -423,7 +424,7 @@ impl ProjectIndex {
     /// The earliest project that is the same checkout or the same (already
     /// normalised) remote.
     fn find(&self, checkout: Option<&Path>, remote: Option<&str>) -> Option<usize> {
-        let by_checkout = checkout.and_then(|c| self.by_checkout.get(c));
+        let by_checkout = checkout.and_then(|c| self.by_checkout.get(&checkout_key(c)));
         let by_remote = remote.and_then(|r| self.by_remote.get(r));
         by_checkout.into_iter().chain(by_remote).min().copied()
     }
@@ -836,6 +837,18 @@ mod tests {
         );
         assert_eq!(at(Some("/work/other"), Some("https://h.test/o/none")), None);
         assert_eq!(at(None, None), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_project_index_matches_verbatim_and_ordinary_checkouts() {
+        let mk = |p: &str| project(ProjectSource::Local { path: p.into() }, Some(p));
+        let ps = [r"C:\w\o", r"\\?\C:\w\v", r"\\?\C:\w\d.", r"\\s\sh\r"].map(mk);
+        let idx = ProjectIndex::build(&ps);
+        let f = |q| idx.find(Some(Path::new(q)), None);
+        assert_eq!((f(r"\\?\C:\w\o"), f(r"c:/w/o/")), (Some(0), Some(0)));
+        assert_eq!((f(r"C:\w\v"), f(r"\\?\UNC\S\sh\r")), (Some(1), Some(3)));
+        assert_eq!((f(r"C:\w\d"), f(r"\\?\C:\w\O")), (None, None));
     }
 
     #[test]
