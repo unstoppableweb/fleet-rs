@@ -3302,6 +3302,9 @@ impl Actor {
         } else {
             Ok(())
         };
+        if scheduled && steering && !self.caps.steer_mid_turn {
+            return Err(self.busy_send().unsent(UnsentCause::Busy).into());
+        }
         if compact_preflight.is_ok() && steering && !self.caps.steer_mid_turn {
             return Err(
                 ServiceError::unsupported("harness cannot steer a running turn")
@@ -3488,6 +3491,14 @@ impl Actor {
             self.sync_pending_plan().await;
         }
         match result {
+            Err(CallError::Rejected(error))
+                if scheduled
+                    && steering
+                    && error.not_sent
+                    && error.code == fleet_protocol::ErrorCode::Unsupported =>
+            {
+                Err(error.unsent(UnsentCause::Busy).into())
+            }
             Err(CallError::Busy(error)) if ended_unsent => {
                 Ok(StartTurnOutcome::RetryAfterUnsentEnd(error))
             }

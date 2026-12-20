@@ -1443,11 +1443,13 @@ daemon restart without a persisted counter or deleted-child records.
     until the settling deadline. Fleet then attempts delivery. A session that is
     still settling can refuse the send with `conflict`. For a send that does not
     steer, Fleet checks a running turn every 5 s with no limit. Fleet sends when
-    the turn ends. A failed send an agent made posts one `scheduled_send_failed`
-    notice to the session that made it
+    the turn ends. Unsupported steers wait in the same queue and recheck `if_state`.
+    A failed send an agent made posts one `scheduled_send_failed` notice with the
+    reason to the session that made it
     (`ScheduledCreator::Session.notify`, the caller's attributed session,
     never an authority; none when fleet does not know it; best effort, so a
-    stop right after the failure can lose it). A record whose session row
+    stop right after the failure can lose it). Consecutive recurring failures share
+    one notice. A record whose session row
     is deleted (the delete cascades to the stored record) ends in memory
     when a due-time, reservation or outcome write for it fails
     (`end_gone`): it leaves the line, its usage group moves on, the end is

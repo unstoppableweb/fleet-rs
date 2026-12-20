@@ -964,11 +964,12 @@ for example `state_mismatch`), `outcome_unknown` or `cancelled`. A send that cam
 sent once at start. Fleet waits for the session to start, resume, or complete another
 scheduled send, up to the settling deadline. Without `steer`, Fleet waits until the running
 turn ends, with no limit. Fleet retries a send without `steer` if the harness refuses it as busy.
-With `steer`, the send joins the running turn. Fleet checks `if_state` at delivery.
+With `steer`, the send joins the running turn if the harness supports it, or waits
+to start a new turn. Fleet checks `if_state` at delivery.
 A send whose session is deleted fails `not_found`, unless its outcome is already known.
 Deletion removes the stored record but does not change a `sent` or `outcome_unknown` outcome.
-When a send that an agent made ends `failed`, the session that made it gets one `scheduled_send_failed` notice, if
-fleet knows that session. A send that
+When a send that an agent made ends `failed`, the session that made it gets one `scheduled_send_failed` notice
+with the reason, if Fleet knows that session. Consecutive recurring failures post one notice. A send that
 shutdown cut off before anything reached the session goes back to `pending`; one cut off
 mid-send without a known outcome is `outcome_unknown`, never sent twice. If an idle park
 or harness handoff closes the actor before dispatch, Fleet resolves the session again and
