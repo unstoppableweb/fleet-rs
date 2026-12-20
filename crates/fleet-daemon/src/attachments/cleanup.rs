@@ -109,7 +109,11 @@ impl Folder {
     pub(super) fn discard(mut self) -> io::Result<()> {
         self.verify()?;
         let expected = super::directory::EntryToken::from_file(&self.dir.fd)?;
-        let had_staged = self.staged.take().is_some();
+        let staged_expected = self
+            .staged
+            .take()
+            .map(|staged| super::directory::EntryToken::from_file(&staged.fd))
+            .transpose()?;
         let Self {
             root,
             name,
@@ -129,9 +133,8 @@ impl Folder {
                 bound()?;
                 let claimed = claim.open_dir()?;
                 let inner = (|| -> io::Result<()> {
-                    if had_staged {
-                        let staged = optional_directory(&claimed, STAGED)?;
-                        clear_staged_dir(&claimed, &root.dir, staged, bound)
+                    if let Some(staged_expected) = &staged_expected {
+                        clear_staged_expected(&claimed, &root.dir, staged_expected, bound)
                             .or_else(keep_nonempty)?;
                     }
                     if let Some(operations) = optional_directory(&claimed, ".operations")? {
@@ -175,14 +178,34 @@ fn clear_staged_dir(
     parent.verify_child(STAGED.as_ref(), &staged)?;
     let expected = super::directory::EntryToken::from_file(&staged.fd)?;
     drop(staged);
-    parent.claim_in(STAGED.as_ref(), &expected, root_dir.clone(), |claim| {
+    clear_staged_expected(parent, root_dir, &expected, bound)
+}
+
+fn clear_staged_expected(
+    parent: &Directory,
+    root_dir: &Directory,
+    expected: &super::directory::EntryToken,
+    bound: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    let Some(staged) = optional_directory(parent, STAGED)? else {
+        return Ok(());
+    };
+    let same = expected.matches(&staged.fd)?;
+    drop(staged);
+    if !same {
+        return Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "attachment directory changed",
+        ));
+    }
+    parent.claim_in(STAGED.as_ref(), expected, root_dir.clone(), |claim| {
         bound()?;
         let claimed = claim.open_dir()?;
         let inner = clean_files(&claimed, root_dir, |_| Ok(true), &bound);
         drop(claimed);
         inner?;
         bound()?;
-        claim.dispose(&expected)
+        claim.dispose(expected)
     })
 }
 

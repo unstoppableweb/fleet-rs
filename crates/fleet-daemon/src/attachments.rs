@@ -30,7 +30,9 @@ mod directory;
 pub(crate) use directory::Directory;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, Read as _, Write as _};
+#[cfg(any(unix, test))]
+use std::io::Write as _;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -40,9 +42,10 @@ use fleet_core::SessionId;
 use fleet_core::attachment::paths::SourceLocation;
 use fleet_core::attachment::{
     Attachment, AttachmentRequest, MAX_FILE_BYTES, MAX_MESSAGE_BYTES, MAX_NAME_BYTES,
-    MAX_PER_MESSAGE, MAX_STAGED_BYTES, MAX_STAGED_PER_SESSION, SNIFF_BYTES, Size, classify,
-    disk_name,
+    MAX_PER_MESSAGE, SNIFF_BYTES, Size, classify, disk_name,
 };
+#[cfg(any(unix, test))]
+use fleet_core::attachment::{MAX_STAGED_BYTES, MAX_STAGED_PER_SESSION};
 use fleet_core::event::{ContentBlock, TurnInput};
 use fleet_core::file_lock::FileLock;
 use fleet_protocol::StagedAttachment;
@@ -572,10 +575,8 @@ impl Attachments {
                 // Already this session's (sent before): attach it again.
                 (real, Arc::new(source))
             } else {
-                let (to, file, workspace) =
+                let (to, file, expected, workspace) =
                     copy_file(source, &dir, &file_name).map_err(read_failure)?;
-                let file = Arc::new(file);
-                let expected = directory::EntryToken::from_file(&file).map_err(read_failure)?;
                 undo.0
                     .push(Step::Remove(dir.clone(), to.clone(), expected, workspace));
                 (dir.path.join(to), file)
@@ -614,9 +615,35 @@ impl Attachments {
     ///
     /// `InvalidRequest` for an empty or oversized upload or a bad name,
     /// `Conflict` when the session already holds
-    /// [`MAX_STAGED_PER_SESSION`] unsent uploads, `Internal` when the folder
-    /// cannot be written.
+    /// [`fleet_core::attachment::MAX_STAGED_PER_SESSION`] unsent uploads,
+    /// `Internal` when the folder cannot be written.
+    #[cfg_attr(
+        not(unix),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "Unix stages uploads asynchronously in the attachment workspace"
+        )
+    )]
     pub async fn stage(
+        &self,
+        session: SessionId,
+        name: String,
+        data: Vec<u8>,
+    ) -> ServiceResult<StagedAttachment> {
+        #[cfg(not(unix))]
+        {
+            let _ = (session, name, data);
+            Err(ServiceError::unsupported(
+                "attachment staging is unavailable on this platform",
+            ))
+        }
+        #[cfg(unix)]
+        self.stage_local(session, name, data).await
+    }
+
+    #[cfg(any(unix, test))]
+    async fn stage_local(
         &self,
         session: SessionId,
         name: String,
@@ -1055,30 +1082,47 @@ fn copy_file(
     mut source: File,
     dir: &Directory,
     name: &str,
-) -> io::Result<(OsString, File, Directory)> {
+) -> io::Result<(OsString, Arc<File>, directory::EntryToken, Directory)> {
     let (entry, mut dest) = directory::Claim::create(dir)?;
     let copied = io::copy(&mut (&mut source).take(MAX_FILE_BYTES + 1), &mut dest)
         .and_then(|n| dest.sync_all().map(|()| n));
-    #[cfg(windows)]
-    let expected_id = directory::file_ino(&dest);
+    #[cfg(not(unix))]
+    let expected = directory::EntryToken::from_file(&dest);
     #[cfg(windows)]
     drop(dest);
     let error = match copied {
         Ok(n) if n <= MAX_FILE_BYTES => {
-            match with_free_name(name, |name| entry.move_to(dir, name.as_ref())) {
-                Ok((leaf, ())) => {
+            let moved =
+                || with_free_name(name, |n| entry.move_to(dir, n.as_ref())).map(|(l, ())| l);
+            #[cfg(not(unix))]
+            let res = expected.and_then(|t| moved().map(|l| (l, t)));
+            #[cfg(unix)]
+            let res = moved().map(|l| {
+                let d = Arc::new(dest);
+                let t = directory::EntryToken::from_arc(&d);
+                (l, d, t)
+            });
+            match res {
+                #[cfg(unix)]
+                Ok((leaf, dest, expected)) => {
+                    return Ok((leaf, dest, expected, entry.into_workspace()));
+                }
+                #[cfg(not(unix))]
+                Ok((leaf, expected)) => {
                     #[cfg(windows)]
                     let dest = {
                         let reopened = dir.entry(&leaf)?;
-                        if expected_id.is_none() || directory::file_ino(&reopened) != expected_id {
+                        if !expected.matches(&reopened)? {
                             return Err(io::Error::new(
                                 io::ErrorKind::ResourceBusy,
                                 "attachment entry changed",
                             ));
                         }
-                        reopened
+                        Arc::new(reopened)
                     };
-                    return Ok((leaf, dest, entry.into_workspace()));
+                    #[cfg(not(windows))]
+                    let dest = Arc::new(dest);
+                    return Ok((leaf, dest, expected, entry.into_workspace()));
                 }
                 Err(error) => error,
             }
@@ -1103,14 +1147,20 @@ mod tests {
         let store = Attachments::new(&Paths::new(base.path()));
         let session = SessionId::new();
         for name in ["first", "second"] {
-            store.stage(session, name.into(), vec![1]).await.unwrap();
+            store
+                .stage_local(session, name.into(), vec![1])
+                .await
+                .unwrap();
         }
         let staged = store.session_dir(session).join(STAGED);
         store.staged_uploads(session, None).await.unwrap();
         assert!(staged.is_dir(), "discard removed the staging directory");
         assert_eq!(fs::read_dir(&staged).unwrap().count(), 0);
         store.staged_uploads(session, None).await.unwrap();
-        let fresh = store.stage(session, "fresh".into(), vec![2]).await.unwrap();
+        let fresh = store
+            .stage_local(session, "fresh".into(), vec![2])
+            .await
+            .unwrap();
         assert_eq!(fs::read(fresh.path).unwrap(), [2]);
     }
 
@@ -1137,7 +1187,10 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let store = Attachments::new(&Paths::new(base.path()));
         let session = SessionId::new();
-        let upload = store.stage(session, "note".into(), vec![1]).await.unwrap();
+        let upload = store
+            .stage_local(session, "note".into(), vec![1])
+            .await
+            .unwrap();
         let mut folder = store.cleanup_root().unwrap().folder(session).unwrap();
         let lock = folder.dir.try_lock_staged_exclusive().unwrap();
         folder.stop().unwrap();
@@ -1338,9 +1391,8 @@ mod tests {
         fs::write(&ext_file, b"external").unwrap();
         let dir = Directory::session(base.path(), session).unwrap();
         let src = File::open(&ext_file).unwrap();
-        let (leaf, copied, workspace) = copy_file(src, &dir, "ext.txt").unwrap();
+        let (leaf, copied, tok, workspace) = copy_file(src, &dir, "ext.txt").unwrap();
         assert_eq!(leaf, "ext.txt");
-        let tok = directory::EntryToken::from_file(&copied).unwrap();
         drop(copied);
         assert_eq!(fs::read(dir.path.join(&leaf)).unwrap(), b"external");
         Undo(vec![Step::Remove(
@@ -1355,7 +1407,7 @@ mod tests {
         drop(dir);
 
         let up = store
-            .stage(session, "up.txt".into(), b"staged".to_vec())
+            .stage_local(session, "up.txt".into(), b"staged".to_vec())
             .await
             .unwrap();
         match store
@@ -1413,18 +1465,19 @@ mod tests {
         }
 
         let rb_sess = SessionId::new();
-        let rb_ext = ext.path().join("rb.txt");
-        fs::write(&rb_ext, b"rb-ext").unwrap();
         let rb_up = store
-            .stage(rb_sess, "rb-up.txt".into(), b"rb-up".to_vec())
+            .stage_local(rb_sess, "rb-up.txt".into(), b"rb-up".to_vec())
             .await
             .unwrap();
+        let id_of = |p: &Path| directory::file_ino(&File::open(p).unwrap());
+        let orig_id = id_of(&rb_up.path).unwrap();
+        let ops = store.session_dir(rb_sess).join(".operations");
+        assert!(!ops.exists());
         let missing = ext.path().join("missing.txt");
         let err = store
             .resolve(
                 rb_sess,
                 TurnInput::text("r").with_attachments(vec![
-                    AttachmentRequest::new(&rb_ext),
                     AttachmentRequest::new(&rb_up.path),
                     AttachmentRequest::new(&missing),
                 ]),
@@ -1432,9 +1485,41 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, fleet_protocol::ErrorCode::InvalidRequest);
-        assert!(!store.session_dir(rb_sess).join("rb.txt").exists());
+        assert!(ops.is_dir() && fs::read_dir(&ops).unwrap().count() == 0);
         assert!(!store.session_dir(rb_sess).join("rb-up.txt").exists());
         assert_eq!(fs::read(&rb_up.path).unwrap(), b"rb-up");
+        assert_eq!(id_of(&rb_up.path), Some(orig_id));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_stage_request_returns_unsupported() {
+        let (base, session) = (tempfile::tempdir().unwrap(), SessionId::new());
+        let store = Attachments::new(&Paths::new(base.path()));
+        let err = store
+            .stage(session, "up.txt".into(), b"s".to_vec())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, fleet_protocol::ErrorCode::Unsupported);
+        assert!(!store.session_dir(session).exists());
+    }
+
+    #[tokio::test]
+    async fn discard_does_not_remove_replaced_staging_directory() {
+        let (base, session) = (tempfile::tempdir().unwrap(), SessionId::new());
+        let store = Attachments::new(&Paths::new(base.path()));
+        store
+            .stage_local(session, "old.txt".into(), b"old".to_vec())
+            .await
+            .unwrap();
+        let pinned = store.cleanup_root().unwrap().folder(session).unwrap();
+        store.discard_staged(session).await;
+        let fresh = store
+            .stage_local(session, "new.txt".into(), b"new".to_vec())
+            .await
+            .unwrap();
+        assert!(pinned.discard().is_err());
+        assert_eq!(fs::read(&fresh.path).unwrap(), b"new");
     }
 
     #[cfg(windows)]
@@ -1444,7 +1529,7 @@ mod tests {
         let store = Attachments::new(&Paths::new(base.path()));
         let session = SessionId::new();
         store
-            .stage(session, "up.txt".into(), b"staged".to_vec())
+            .stage_local(session, "up.txt".into(), b"staged".to_vec())
             .await
             .unwrap();
         let snap = store.sweep_snapshot().await;

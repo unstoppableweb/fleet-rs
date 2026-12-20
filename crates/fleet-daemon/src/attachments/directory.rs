@@ -60,6 +60,16 @@ impl EntryToken {
         Ok(Self(Arc::new(file.try_clone()?)))
     }
 
+    pub(super) fn from_arc(file: &Arc<File>) -> Self {
+        Self(Arc::clone(file))
+    }
+
+    pub(super) fn matches(&self, file: &File) -> io::Result<bool> {
+        let expected = rustix::fs::fstat(&*self.0)?;
+        let actual = rustix::fs::fstat(file)?;
+        Ok(actual.st_dev == expected.st_dev && actual.st_ino == expected.st_ino)
+    }
+
     fn as_file(&self) -> &File {
         &self.0
     }
@@ -81,6 +91,11 @@ impl EntryToken {
             is_dir: id.is_dir(),
         })
     }
+
+    pub(super) fn matches(&self, file: &File) -> io::Result<bool> {
+        let actual = w::file_identity(file)?;
+        Ok(actual.is_dir() == self.is_dir && actual.stable_id()? == self.id)
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -88,8 +103,16 @@ impl EntryToken {
 pub(super) struct EntryToken;
 
 #[cfg(not(any(unix, windows)))]
+#[expect(
+    clippy::unused_self,
+    reason = "matches the Unix signature while non-Unix attachment workspaces are unimplemented"
+)]
 impl EntryToken {
     pub(super) fn from_file(_file: &File) -> io::Result<Self> {
+        Err(unsupported())
+    }
+
+    pub(super) fn matches(&self, _file: &File) -> io::Result<bool> {
         Err(unsupported())
     }
 }
@@ -460,15 +483,29 @@ impl Directory {
         crate::win_fs::verify_private_handle(&self.fd, true, true)
     }
 
+    fn open_staged_lock_file(&self, acc: u32, share: u32) -> io::Result<Option<File>> {
+        let (n, d, k) = (
+            OsStr::new(STAGED_LOCK),
+            w::ChildDisposition::OpenExisting,
+            w::ChildKind::File,
+        );
+        match w::open_child_no_follow(&self.fd, n, acc, share, d, k) {
+            Ok(file) => Ok(Some(file)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) if err.raw_os_error() == Some(32) => Err(io::ErrorKind::WouldBlock.into()),
+            Err(err) => Err(err),
+        }
+    }
+
     fn open_staged_lock(&self) -> io::Result<File> {
         let name = OsStr::new(STAGED_LOCK);
-        for _ in 0..2 {
-            if let Some(file) = self.open_child_opt(name, LOCK_ACCESS, w::ChildKind::File)? {
+        for _ in 0..3 {
+            if let Some(file) = self.open_staged_lock_file(LOCK_ACCESS, w::SHARE_NO_DELETE)? {
                 crate::win_fs::verify_private_handle(&file, false, true)?;
                 return Ok(file);
             }
             match crate::win_fs::create_private_file_new_in(&self.fd, name) {
-                Ok(file) => return Ok(file),
+                Ok(created) => drop(created),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(err) => return Err(err),
             }
@@ -510,12 +547,7 @@ impl Directory {
     }
 
     pub(super) fn remove_staged_lock(&self) -> io::Result<()> {
-        let Some(file) = self.open_child_opt(
-            OsStr::new(STAGED_LOCK),
-            w::DELETE | LOCK_ACCESS,
-            w::ChildKind::File,
-        )?
-        else {
+        let Some(file) = self.open_staged_lock_file(w::DELETE | LOCK_ACCESS, 0)? else {
             return Ok(());
         };
         crate::win_fs::verify_private_handle(&file, false, true)?;
@@ -968,6 +1000,15 @@ mod win_tests {
             sess.remove_staged_lock().unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+        let os = |r: io::Result<()>| r.unwrap_err().raw_os_error();
+        let moved = sess.path.join("m");
+        assert_eq!(
+            (
+                os(std::fs::rename(&lock_path, &moved)),
+                os(std::fs::remove_file(&lock_path))
+            ),
+            (Some(32), Some(32))
+        );
         assert!(lock_path.exists());
 
         drop(sess.create("keep.txt").unwrap());
@@ -1014,6 +1055,7 @@ mod win_tests {
             sess.remove_staged_lock().unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+        assert_eq!(os(std::fs::rename(&lock_path, &moved)), Some(32));
         drop(exclusive);
 
         crate::win_fs::test_apply_sddl(&lock_path, "D:P(A;;FA;;;WD)", false);
