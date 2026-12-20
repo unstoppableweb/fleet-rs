@@ -10817,6 +10817,9 @@ impl Actor {
             at_open: false,
         })
         .await?;
+        // `save_choice_update` saved the confirmed model and effort to the live row.
+        // `edit` uses `check_settings` for the handoff edit.
+        shown.validated_settings = None;
         Ok(shown)
     }
 
