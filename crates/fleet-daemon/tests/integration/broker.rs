@@ -560,7 +560,10 @@ async fn rig_with(config: DaemonConfig) -> Rig {
 }
 
 async fn rig_with_drivers(config: DaemonConfig, drivers: DriverRegistry) -> Rig {
-    let tmp = TempDir::new().unwrap();
+    rig_in(config, drivers, TempDir::new().unwrap()).await
+}
+
+async fn rig_in(config: DaemonConfig, drivers: DriverRegistry, tmp: TempDir) -> Rig {
     let base = tmp.path().canonicalize().unwrap();
     let source = base.join("src");
     init_repo(&source);
@@ -1139,6 +1142,342 @@ async fn a_delegate_runs_reports_once_and_its_answer_is_pulled() {
     assert_eq!(out["answer"]["truncated"], false);
     // Reading changes nothing: still one notice, still notified.
     assert_eq!(events.notice_turns(root.id).len(), 1);
+}
+
+#[cfg(unix)]
+async fn attach_source(rig: &Rig) -> Worktree {
+    let trees = &rig.kernel.worktrees;
+    let ctx = RequestCtx::internal();
+    let entry = trees.attach(&ctx, rig.project, rig.source.clone(), None);
+    entry.await.unwrap().worktree
+}
+
+#[cfg(unix)]
+async fn file_caller(drivers: DriverRegistry) -> (Rig, Session) {
+    let base = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
+    let mut rig = rig_in(DaemonConfig::default(), drivers, base).await;
+    rig.worktree = attach_source(&rig).await.id;
+    let root = rig.root(FAST).await;
+    (rig, root)
+}
+
+#[cfg(unix)]
+async fn refuse_file(rig: &Rig, caller: SessionId, path: &Path) {
+    let args = json!({"prompt_file": path});
+    let (out, _) = rig.host_call(caller, "fleet_delegate", args).await;
+    assert_eq!(out["error"]["code"], "invalid_request");
+    assert_eq!(out["error"]["message"], "prompt_file_unreadable");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_title_is_private() {
+    let (rig, root) = file_caller(drivers()).await;
+    let events = Events::start(&rig.kernel);
+    let marker = "sample task text";
+    let path = root.cwd.join("task");
+    std::fs::write(&path, held_prompt(marker)).unwrap();
+    let args = json!({"prompt_file": path});
+    let (out, child) = rig.delegate_row(root.id, args).await;
+    let title = format!("prompt file {:.12}", out["prompt_sha256"].as_str().unwrap());
+    assert_eq!(out["title"], title);
+    assert!(!out.to_string().contains(marker));
+    assert_eq!(child.title.as_str(), title);
+    rig.held_question(child.id).await;
+    rig.kernel.sessions.stop(child.id).await.unwrap();
+    let done = rig.reported(root.id, child.id).await;
+    assert_eq!(done.description.as_str(), title);
+    events.wait_notices(root.id, 1).await;
+    rig.wait_idle(root.id).await;
+    let notice = rig.user_text(root.id).await;
+    assert!(notice.contains(&title) && !notice.contains(marker));
+    for body in events.all() {
+        if !matches!(&body, EventBody::Session { event, .. } if event.session == child.id) {
+            assert!(!json!(body).to_string().contains(marker));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_reference_is_literal() {
+    let (driver, frames) = super::handoff::reference_recorder(HarnessKind::Claude);
+    let (rig, root) = file_caller(drivers().with(driver)).await;
+    let path = root.cwd.join("task");
+    let text = "@./README\r\n";
+    std::fs::write(&path, text).unwrap();
+    let file = json!({"harness": "claude", "prompt_file": path});
+    let inline = json!({"harness": "claude", "prompt": text});
+    rig.delegate_row(root.id, file).await;
+    rig.delegate_row(root.id, inline).await;
+    let absolute = format!("@{}", root.cwd.join("README").display());
+    assert_eq!(frames()[1], TurnInput::text(absolute));
+    assert_eq!(frames()[0], TurnInput::text(text));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_refuses_external_hard_link() {
+    let (rig, root) = file_caller(drivers()).await;
+    let source = root.cwd.with_file_name("external");
+    let link = root.cwd.join("link");
+    std::fs::write(&source, "task").unwrap();
+    std::fs::hard_link(source, &link).unwrap();
+    refuse_file(&rig, root.id, &link).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_specials_have_deadline() {
+    use rustix::fs::{Mode, OFlags, open};
+    let (rig, root) = file_caller(drivers()).await;
+    let fifo = root.cwd.join("fifo");
+    let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(status.success());
+    let limit = Duration::from_secs(5);
+    for path in [Path::new("/dev/null"), fifo.as_path()] {
+        let call = refuse_file(&rig, root.id, path);
+        if tokio::time::timeout(limit, call).await.is_err() {
+            drop(open(&fifo, OFlags::RDWR | OFlags::NONBLOCK, Mode::empty()).unwrap());
+            panic!("prompt file timeout");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_without_checkout_only_temp() {
+    let rig = rig(limits()).await;
+    let outside = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
+    let mut request = create(FAST, rig.worktree);
+    request.worktree = None;
+    request.cwd = Some(outside.path().canonicalize().unwrap());
+    let ctx = RequestCtx::internal();
+    let root = rig.kernel.sessions.create(&ctx, request).await.unwrap();
+    assert_eq!((root.worktree_id, root.checkout), (None, None));
+    let path = root.cwd.join("task");
+    std::fs::write(&path, "task").unwrap();
+    refuse_file(&rig, root.id, &path).await;
+    let args = json!({"prompt_file": rig.source.join("README")});
+    rig.delegate_row(root.id, args).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_checkout_root_must_be_canonical() {
+    let (rig, root) = file_caller(drivers()).await;
+    let path = root.cwd.join("README");
+    let target = root.cwd.with_file_name("target");
+    let temp = std::env::temp_dir().canonicalize().unwrap();
+    assert_eq!(root.cwd.canonicalize().unwrap(), root.cwd);
+    assert!(!target.starts_with(temp));
+    let args = json!({"prompt_file": path});
+    let (_, child) = rig.delegate_row(root.id, args).await;
+    rig.reported(root.id, child.id).await;
+    assert_eq!(rig.user_texts(child.id).await, ["hello\n"]);
+
+    std::fs::rename(&root.cwd, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &root.cwd).unwrap();
+    assert_eq!(root.cwd.canonicalize().unwrap(), target);
+    refuse_file(&rig, root.id, &target.join("README")).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_refuses_other_checkouts() {
+    let rig = rig(limits()).await;
+    let root = rig.root(FAST).await;
+    let trees = &rig.kernel.worktrees;
+    let ctx = RequestCtx::internal();
+    let other = trees.create(&ctx, rig.project, None, None, None).await;
+    let attached = attach_source(&rig).await;
+    for tree in [other.unwrap().worktree, attached] {
+        let path = tree.path.join("README");
+        assert!(path.is_file());
+        refuse_file(&rig, root.id, &path).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_preserves_bytes() {
+    use sha2::{Digest, Sha256};
+
+    let base = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
+    let rig = rig_in(DaemonConfig::default(), drivers(), base).await;
+    let root = rig.root(FAST).await;
+    let path = root.cwd.join("task");
+    let text = "  first\r\nsecond λ\t\r\n";
+    std::fs::write(&path, text).unwrap();
+    let real = path.canonicalize().unwrap();
+    assert!(!real.starts_with(std::env::temp_dir().canonicalize().unwrap()));
+    let hash = data_encoding::HEXLOWER.encode(&Sha256::digest(text.as_bytes()));
+    let args = json!({"prompt_file": path, "expect_prompt_sha256": hash.to_ascii_uppercase()});
+    let (out, failed) = rig.host_call(root.id, "fleet_delegate", args).await;
+    assert!(!failed, "{out}");
+    assert_eq!(out["prompt_sha256"], hash);
+    assert_eq!(out["prompt_bytes"], text.len());
+    let child = id_of(&out, "delegate");
+    rig.reported(root.id, child).await;
+    assert_eq!(rig.user_texts(child).await, [text]);
+    let replies = rig.texts(child, Role::Assistant).await;
+    assert_eq!(replies, [format!("echo: {text}")]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrong_hash_starts_nothing() {
+    let rig = rig(limits()).await;
+    let root = rig.root(FAST).await;
+    let path = rig.source.join("task");
+    std::fs::write(&path, "task").unwrap();
+    for args in [
+        json!({"prompt": "task", "expect_prompt_sha256": "0".repeat(64)}),
+        json!({"prompt": "task", "expect_prompt_sha256": "bad"}),
+        #[cfg(unix)]
+        json!({"prompt_file": path, "expect_prompt_sha256": "0".repeat(64)}),
+    ] {
+        let (out, _) = rig.host_call(root.id, "fleet_delegate", args).await;
+        assert_eq!(out["error"]["code"], "invalid_request");
+        let message = out["error"]["message"].as_str().unwrap();
+        assert!(message.contains("prompt_sha256_mismatch"));
+    }
+    let filter = SessionFilter {
+        parent: Some(root.id),
+        ..SessionFilter::default()
+    };
+    let children = rig
+        .kernel
+        .sessions
+        .list(filter, PageRequest::first(1))
+        .await
+        .unwrap();
+    assert!(children.items.is_empty());
+    assert!(rig.delegations(root.id).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exclusive_prompt_source() {
+    let rig = rig(limits()).await;
+    let root = rig.root(FAST).await;
+    let both = json!({"prompt": "task", "prompt_file": "task"});
+    for args in [both, json!({})] {
+        let (out, _) = rig.host_call(root.id, "fleet_delegate", args).await;
+        assert_eq!(out["error"]["code"], "invalid_request");
+        let message = out["error"]["message"].as_str().unwrap();
+        assert!(message.contains("exactly one"));
+    }
+    assert!(rig.delegations(root.id).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn receipt_matches_prompt() {
+    let rig = rig(limits()).await;
+    let root = rig.root(FAST).await;
+    let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let args = json!({"message": "  abc\n", "expect_prompt_sha256": hash});
+    let (out, _) = rig.host_call(root.id, "fleet_delegate", args).await;
+    assert_eq!(out["prompt_sha256"], hash);
+    assert_eq!(out["prompt_bytes"], 3);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prompt_file_boundary() {
+    use std::os::unix::fs::symlink;
+
+    let rig = rig(limits()).await;
+    let root = rig.root(FAST).await;
+    rig.set_limits(&[("max_prompt_bytes", Some(1024))]).await;
+    let dir = &rig.source;
+    let protected = rig.home.join("task");
+    std::fs::write(&protected, "private text").unwrap();
+    std::fs::write(dir.join("task"), "task").unwrap();
+    std::fs::write(dir.join("large"), "x".repeat(1025)).unwrap();
+    std::fs::write(dir.join("blank"), " \r\n").unwrap();
+    std::fs::write(dir.join("binary"), [0xff]).unwrap();
+    symlink(dir, dir.join("link")).unwrap();
+    symlink(dir.join("task"), dir.join("leaf")).unwrap();
+    let fifo = dir.join("fifo");
+    let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(status.success());
+    for path in [
+        Path::new("/etc/hosts").canonicalize().unwrap(),
+        protected,
+        PathBuf::from("task"),
+        dir.join("../src/task"),
+        dir.join("link/task"),
+        dir.join("leaf"),
+        fifo,
+        dir.clone(),
+        dir.join("large"),
+        dir.join("blank"),
+        dir.join("binary"),
+    ] {
+        let args = json!({"prompt_file": path});
+        let (out, _) = rig.host_call(root.id, "fleet_delegate", args).await;
+        assert_eq!(
+            out["error"]["code"],
+            "invalid_request",
+            "{}",
+            path.display()
+        );
+        let message = out["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("prompt_file_unreadable"),
+            "{}",
+            path.display()
+        );
+        assert!(!message.contains("private text"));
+    }
+    assert!(rig.delegations(root.id).await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_prompt_refuses_settings_edit() {
+    let rig = rig(limits()).await;
+    rig.set_limits(&[("max_tree_concurrency", Some(1))]).await;
+    let root = rig.root(FAST).await;
+    let (_, busy) = delegate(&rig, root.id, &held_prompt("wait"), FAST).await;
+    let args = json!({"prompt_file": root.cwd.join("README"), "model": "fake-fast"});
+    let (out, _) = rig.host_call(root.id, "fleet_delegate", args).await;
+    assert_eq!(out["status"], "queued");
+    assert_eq!(out["model"], "fake-fast");
+    let child = id_of(&out, "delegate");
+    let edit = json!({"delegate": child, "message": "more", "model": "fake-deep"});
+    let (reply, _) = rig.host_call(root.id, "fleet_delegate_message", edit).await;
+    assert_eq!(reply["error"]["code"], "conflict");
+    let record = rig.delegation(root.id, child).await;
+    assert_eq!(record.status, DelegationStatus::Queued);
+    rig.release_turn(busy).await;
+    rig.reported(root.id, child).await;
+    assert_eq!(rig.session(child).await.model.as_deref(), Some("fake-fast"));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_merge_keeps_file_prompt() {
+    let rig = rig(Limits {
+        max_tree_concurrency: 1,
+        ..limits()
+    })
+    .await;
+    let root = rig.root(FAST).await;
+    let hold = json!({"prompt": held_prompt("hold"), "agent": FAST});
+    let (hog, _) = rig.host_call(root.id, "fleet_delegate", hold).await;
+    let path = rig.source.join("task");
+    std::fs::write(&path, "task\n").unwrap();
+    let args = json!({"prompt_file": path});
+    let (out, _) = rig.host_call(root.id, "fleet_delegate", args).await;
+    assert_eq!(out["status"], "queued");
+    assert_eq!(out["prompt_bytes"], 5);
+    let child = id_of(&out, "delegate");
+    let args = json!({"delegate": child, "message": "more"});
+    let (out, _) = rig.host_call(root.id, "fleet_delegate_message", args).await;
+    assert_eq!(out["error"]["code"], "conflict");
+    rig.release_turn(id_of(&hog, "delegate")).await;
+    rig.reported(root.id, child).await;
+    assert_eq!(rig.user_texts(child).await, ["task\n"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -7147,17 +7486,56 @@ async fn delegates_and_sessions_listings_are_scoped_and_paged() {
     }
     assert_eq!(seen, ["job 0", "job 1", "job 2", "job 3", "job 4"]);
 
-    // Sessions: the project sees everyone; the tree only itself and its delegates.
-    let (all, _) = rig
+    let lead = rig
+        .kernel
+        .sessions
+        .create(
+            &RequestCtx::internal(),
+            CreateSession {
+                worktree: None,
+                cwd: Some(peer.cwd),
+                ..create(FAST, rig.worktree)
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(lead.checkout, Some(rig.worktree));
+    let (spawn, failed) = rig
+        .host_call(lead.id, "fleet_delegate", json!({"prompt": "hello"}))
+        .await;
+    assert!(!failed, "{spawn}");
+    let child = id_of(&spawn, "delegate");
+    rig.reported(lead.id, child).await;
+    for args in [json!({}), json!({"scope": "project"})] {
+        let (out, failed) = rig.host_call(lead.id, "fleet_sessions", args).await;
+        assert!(failed, "{out}");
+        assert_eq!(out["error"]["code"], "invalid_request");
+        let message = out["error"]["message"].as_str().unwrap();
+        for hint in ["cwd", "worktree", "`tree`", "children", "fleet_delegates"] {
+            assert!(message.contains(hint), "{message}");
+        }
+    }
+    for (scope, count) in [("tree", 2), ("children", 1)] {
+        let (out, failed) = rig
+            .host_call(lead.id, "fleet_sessions", json!({"scope": scope}))
+            .await;
+        assert!(!failed, "{out}");
+        let rows = out["sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), count);
+        assert!(rows.iter().any(|row| row["session"] == json!(child)));
+    }
+
+    let (all, failed) = rig
         .host_call(root.id, "fleet_sessions", json!({"limit": 50}))
         .await;
-    assert_eq!(all["sessions"].as_array().unwrap().len(), 7);
-    let me: Vec<&Value> = all["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|s| s["you"] == true)
-        .collect();
+    assert!(!failed, "{all}");
+    let rows = all["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 7);
+    let listed = |id| rows.iter().any(|row| row["session"] == json!(id));
+    assert!(listed(peer.id));
+    assert!(!listed(lead.id));
+    assert!(!listed(child));
+    let me: Vec<&Value> = rows.iter().filter(|row| row["you"] == true).collect();
     assert_eq!(me.len(), 1);
     assert_eq!(me[0]["session"], json!(root.id));
     let (tree, _) = rig
@@ -7185,7 +7563,6 @@ async fn delegates_and_sessions_listings_are_scoped_and_paged() {
         )
         .await;
     assert_eq!(found["sessions"].as_array().unwrap().len(), 1);
-    let _ = peer;
 }
 
 // ---- fleet_send_message ------------------------------------------------------------
@@ -8945,9 +9322,12 @@ async fn a_tab_its_person_just_reopened_is_not_the_last_resort() {
         ..limits()
     })
     .await;
+    let events = Events::start(&rig.kernel);
     let (tab_a, second, tab_b) =
         two_tabs_hold_every_session(&rig, "fake:chunks=10,interval_ms=100", "hello").await;
     let (_, other) = delegate(&rig, tab_b.id, "y", FAST).await;
+    events.wait_notices(tab_a.id, 1).await;
+    rig.wait_idle(tab_a.id).await;
     // A is parked (its queued delegate takes the room), then its person
     // writes to it: the message reopens it, and it delegates again.
     rig.kernel.sessions.park(tab_a.id).await.unwrap();

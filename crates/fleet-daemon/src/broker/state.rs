@@ -32,7 +32,8 @@ use compact_str::CompactString;
 use fleet_core::model::{Delegation, DelegationStatus, DelegationWait, HarnessRef, PermissionMode};
 use fleet_core::{EndpointId, ProjectId, ReservationId, SessionId, Timestamp, TurnId, WorktreeId};
 use fleet_harness::LaunchCancellation;
-use fleet_store::broker_delivery::GenerationId;
+use fleet_store::broker_delivery::cutover::InputCommit;
+use fleet_store::broker_delivery::{EndEvidence, GenerationId};
 use fleet_store::slot_reservation::{ReservationIssuer, SlotReservation, SlotReservationProof};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -140,9 +141,21 @@ pub(crate) struct LaunchPlan {
     pub(crate) base_ref: Option<CompactString>,
     pub(crate) title: CompactString,
     pub(crate) prompt: String,
+    pub(crate) file_prompt: bool,
     /// The delegate works in another existing worktree, so its autonomy was
     /// lowered to `ask` (reported to the parent).
     pub(crate) permission_lowered: bool,
+}
+
+impl LaunchPlan {
+    pub(super) fn check_prompt_merge(&self) -> Result<(), ToolError> {
+        if self.file_prompt {
+            return Err(ToolError::conflict(
+                "cannot merge a follow-up into a queued file prompt",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// How far a launched spawn got, as told to the waiting tool call.
@@ -203,11 +216,40 @@ pub(crate) struct ResumeJob {
     pub(crate) authority: Option<QueuedAuthority>,
 }
 
+pub(super) type RetrySender = (SessionId, QueuedAuthority);
+
+#[derive(Clone)]
+pub(crate) struct CapacitySettings {
+    pub(super) harness: HarnessRef,
+    pub(super) endpoint: Option<EndpointId>,
+    pub(super) native_sign_in: Option<bool>,
+    pub(crate) route_digest: Option<u64>,
+    pub(crate) model: Option<CompactString>,
+    pub(crate) resolved: Option<CompactString>,
+    pub(super) mode: PermissionMode,
+    pub(super) effort: Option<CompactString>,
+    pub(super) speed: fleet_core::SessionSpeed,
+}
+
+impl CapacitySettings {
+    pub(crate) fn matches_mode(&self, requested: PermissionMode, applied: PermissionMode) -> bool {
+        requested == self.mode && applied == self.mode
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct RetryWait {
+    pub(super) capacity: Option<CapacitySettings>,
     pub(super) id: Uuid,
     pub(super) cancel: CancellationToken,
     pub(super) reopening: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Continuation<'a> {
+    Report,
+    Person,
+    Retry(&'a RetryWait),
 }
 
 /// Work waiting for a slot of its tree, in FIFO order.
@@ -327,7 +369,9 @@ pub(crate) struct Run {
     pub(super) reopen_revision: u64,
     pub(super) turn: Option<TurnStamp>,
     pub(super) retries: u8,
-    pub(super) pending_retry: Option<TurnStamp>,
+    pub(super) capacity_progress: Option<TurnStamp>,
+    pub(super) retry_sender: Option<RetrySender>,
+    pub(super) pending_retry: Option<(TurnStamp, Option<CapacitySettings>, Option<RetrySender>)>,
     pub(super) retry_wait: Option<RetryWait>,
     pub(super) submitting: Option<TurnStamp>,
     pub(super) wait_completion: Option<(TurnStamp, super::settle::Outcome)>,
@@ -443,6 +487,8 @@ impl Run {
             reopen_revision: 0,
             turn: None,
             retries: 0,
+            capacity_progress: None,
+            retry_sender: None,
             pending_retry: None,
             retry_wait: None,
             submitting: None,
@@ -464,8 +510,51 @@ impl Run {
         self.submitting.or(self.turn)
     }
 
+    pub(super) fn claim_capacity_progress(
+        &mut self,
+        stamp: TurnStamp,
+        number: u32,
+    ) -> Option<SessionId> {
+        self.retry_wait.as_ref()?.capacity.as_ref()?;
+        if self.rec.generation != stamp.generation
+            || self.observed_turn() != Some(stamp)
+            || u32::from(self.retries) != number
+            || self.capacity_progress == Some(stamp)
+        {
+            return None;
+        }
+        self.capacity_progress = Some(stamp);
+        Some(self.rec.parent)
+    }
+
+    pub(super) fn admits(&self, source: Option<Continuation<'_>>) -> bool {
+        if let Some((stamp, Some(_), _)) = &self.pending_retry
+            && self.observed_turn() == Some(*stamp)
+        {
+            return false;
+        }
+        let Some(wait) = &self.retry_wait else {
+            return !matches!(source, Some(Continuation::Retry(_)));
+        };
+        let published = self
+            .owned_wait
+            .is_some_and(|end| end.evidence == EndEvidence::Waiting(wait.id));
+        match source {
+            Some(Continuation::Retry(retry)) => {
+                published && wait.id == retry.id && !retry.cancel.is_cancelled()
+            }
+            Some(Continuation::Person) => published,
+            Some(Continuation::Report) => published && wait.capacity.is_none(),
+            None => !published && wait.capacity.is_none(),
+        }
+    }
+
     pub(super) fn cancel_retry(&mut self) -> Option<Uuid> {
-        self.pending_retry = None;
+        if let Some((_, Some(_), sender)) = &mut self.pending_retry {
+            *sender = None;
+        } else {
+            self.pending_retry = None;
+        }
         let retry = self.retry_wait.as_ref()?;
         retry.cancel.cancel();
         Some(retry.id)
@@ -561,6 +650,7 @@ impl Run {
         } else {
             self.wait_completion = None;
             self.owned_wait = None;
+            self.retry_sender = None;
         }
     }
 
@@ -1104,6 +1194,36 @@ struct MailClaim {
     token: Life,
     count: usize,
     idle_pending: bool,
+    actor: Option<crate::sessions::MailActor>,
+    attempt: Option<Uuid>,
+    phase: MailPhase,
+}
+
+enum MailPhase {
+    Held,
+    WriterAdmitted(Uuid),
+    InputCommitted,
+    Submitting {
+        attempt: Uuid,
+        outcome: Option<MailVerdict>,
+    },
+}
+
+/// The verdict records the adapter result for one submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MailVerdict {
+    Sent,
+    Refused,
+    Unknown,
+}
+
+pub(crate) enum MailEvidence {
+    Bind,
+    WriterAdmitted(Uuid),
+    WriterResult(Uuid, InputCommit),
+    Submit(Uuid),
+    Adapter(Uuid, MailVerdict),
+    Receipt(Uuid, Option<fleet_core::ItemId>),
 }
 
 pub(super) type MailWait = (ActorLife, tokio_util::sync::DropGuard);
@@ -1551,7 +1671,10 @@ impl State {
                     || matches!(j, Job::Resume(resume) if resume.retry.is_none()))
         }) {
             let target = match job {
-                Job::Spawn(j) => &mut j.plan.prompt,
+                Job::Spawn(spawn) => {
+                    spawn.plan.check_prompt_merge()?;
+                    &mut spawn.plan.prompt
+                }
                 Job::Resume(j) if j.restart.is_some() => {
                     return Err(ToolError::conflict(
                         "delegate is queued for restart recovery; retry the follow-up once it starts",
@@ -1640,6 +1763,9 @@ impl State {
             return;
         };
         if run.reservation.take().is_some() {
+            if run.wait_completion.is_none() || run.retry_wait.is_some() {
+                run.retry_sender = None;
+            }
             let root = run.rec.root;
             if let Some(tree) = self.trees.get_mut(&root) {
                 tree.running = tree.running.saturating_sub(1);
@@ -1700,15 +1826,11 @@ impl State {
             let run = self.runs.get_mut(&owner);
             if let Job::Resume(resume) = &job
                 && let Some(retry) = &resume.retry
-                && (retry.cancel.is_cancelled()
-                    || !run.as_ref().is_some_and(|run| {
-                        run.reservation.is_none()
-                            && !run.settling
-                            && run.owned_wait.is_some_and(|end| {
-                                end.evidence
-                                    == fleet_store::broker_delivery::EndEvidence::Waiting(retry.id)
-                            })
-                    }))
+                && !run.as_ref().is_some_and(|run| {
+                    run.reservation.is_none()
+                        && !run.settling
+                        && run.admits(Some(Continuation::Retry(retry)))
+                })
             {
                 continue;
             }
@@ -1727,12 +1849,17 @@ impl State {
                 }
                 continue;
             }
+            let wake = matches!(job, Job::Wake { .. });
             match run {
+                Some(run) if wake && !run.admits(Some(Continuation::Report)) => {
+                    run.wake_queued = false;
+                }
                 Some(run) if run.reservation.is_none() && !run.settlement_pending => {
                     let reservation = run.reserve_slot(issuer).proof();
                     match &job {
                         Job::Wake { .. } => run.wake_queued = false,
                         Job::Spawn(j) => {
+                            run.retry_sender = j.authority.clone().map(|auth| (j.parent, auth));
                             tree.spawning.insert(
                                 j.child,
                                 Spawning {
@@ -1959,11 +2086,20 @@ impl State {
 
     // ---- agent mail ----------------------------------------------------------------
 
+    pub(super) fn park_mail(&mut self, to: SessionId) {
+        if let Some(claim) = self.mail_claims.get_mut(&to)
+            && claim.attempt.is_none()
+        {
+            claim.actor = None;
+        }
+    }
+
     pub(super) fn claim_mail(
         &mut self,
         to: SessionId,
         limit: usize,
         on_idle: bool,
+        actor: Option<crate::sessions::MailActor>,
     ) -> Option<Life> {
         if let Some(claim) = self.mail_claims.get_mut(&to) {
             claim.idle_pending |= on_idle;
@@ -1981,9 +2117,99 @@ impl State {
                 token,
                 count,
                 idle_pending: false,
+                actor,
+                attempt: None,
+                phase: MailPhase::Held,
             },
         );
         Some(token)
+    }
+
+    pub(super) fn transition_mail(
+        &mut self,
+        session: SessionId,
+        token: Life,
+        actor: &crate::sessions::MailActor,
+        attempt: Uuid,
+        evidence: MailEvidence,
+    ) -> bool {
+        let Some(claim) = self.mail_claims.get_mut(&session) else {
+            return false;
+        };
+        if claim.token != token {
+            return false;
+        }
+        if matches!(evidence, MailEvidence::Bind) {
+            if !matches!(claim.phase, MailPhase::Held)
+                || claim.actor.as_ref().is_some_and(|bound| bound != actor)
+            {
+                return false;
+            }
+            claim.actor = Some(actor.clone());
+            claim.attempt = Some(attempt);
+            return true;
+        }
+        if claim.actor.as_ref() != Some(actor) || claim.attempt != Some(attempt) {
+            return false;
+        }
+        match (&mut claim.phase, evidence) {
+            (phase @ MailPhase::Held, MailEvidence::WriterAdmitted(operation)) => {
+                *phase = MailPhase::WriterAdmitted(operation);
+            }
+            (
+                phase @ MailPhase::WriterAdmitted(_),
+                MailEvidence::WriterResult(operation, verdict),
+            ) => {
+                if !matches!(*phase, MailPhase::WriterAdmitted(current) if current == operation) {
+                    return false;
+                }
+                *phase = match verdict {
+                    InputCommit::Committed => MailPhase::InputCommitted,
+                    InputCommit::Rejected | InputCommit::Refused(_) => MailPhase::Held,
+                    InputCommit::Unresolved => MailPhase::WriterAdmitted(operation),
+                };
+            }
+            (
+                phase @ (MailPhase::Held
+                | MailPhase::InputCommitted
+                | MailPhase::Submitting {
+                    outcome: Some(MailVerdict::Refused),
+                    ..
+                }),
+                MailEvidence::Submit(submission),
+            ) => {
+                *phase = MailPhase::Submitting {
+                    attempt: submission,
+                    outcome: None,
+                };
+            }
+            (
+                MailPhase::Submitting {
+                    attempt: current,
+                    outcome,
+                },
+                MailEvidence::Adapter(submission, verdict),
+            ) if *current == submission => {
+                if outcome.is_none() || *outcome == Some(MailVerdict::Unknown) {
+                    *outcome = Some(verdict);
+                }
+            }
+            (
+                MailPhase::Submitting {
+                    attempt: current,
+                    outcome,
+                },
+                MailEvidence::Receipt(submission, item),
+            ) if *current == submission => {
+                *outcome = Some(if item.is_some() {
+                    MailVerdict::Sent
+                } else {
+                    MailVerdict::Refused
+                });
+            }
+            _ => return false,
+        }
+        true
     }
 
     pub(super) fn mail_claim_is_current(&self, to: SessionId, token: Life) -> bool {
@@ -2133,6 +2359,27 @@ mod tests {
     use fleet_core::model::DelegationPhase;
 
     use super::*;
+
+    impl State {
+        pub(in crate::broker) fn mail_input_committed(&self, session: SessionId) -> bool {
+            match self.mail_claims[&session].phase {
+                MailPhase::Held => false,
+                MailPhase::InputCommitted => true,
+                _ => panic!("expected a held or committed mail claim"),
+            }
+        }
+
+        pub(in crate::broker) fn mail_submission(
+            &self,
+            session: SessionId,
+        ) -> Option<(Uuid, Uuid, Option<MailVerdict>)> {
+            let claim = self.mail_claims.get(&session)?;
+            let MailPhase::Submitting { attempt, outcome } = claim.phase else {
+                return None;
+            };
+            Some((claim.attempt?, attempt, outcome))
+        }
+    }
 
     fn reservation_issuer() -> ReservationIssuer {
         let directory = tempfile::tempdir().unwrap();
@@ -2303,6 +2550,7 @@ mod tests {
                 base_ref: None,
                 title: "t".into(),
                 prompt: prompt.to_owned(),
+                file_prompt: false,
                 permission_lowered: false,
             },
             reply: None,

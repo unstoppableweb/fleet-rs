@@ -92,7 +92,11 @@ pub mod response;
 pub mod routing;
 pub mod version;
 
-pub use auth::{Nonce, Proof, auth_proof, verify_proof};
+pub use auth::{
+    Nonce, Proof, auth_proof, server_remote_proof, server_session_proof, server_token_proof,
+    verify_proof, verify_server_remote_proof, verify_server_session_proof,
+    verify_server_token_proof,
+};
 pub use codec::{
     ClientCodec, CodecError, DecodeFailure, MessageCodec, Salvage, ServerCodec, encode_message_into,
 };

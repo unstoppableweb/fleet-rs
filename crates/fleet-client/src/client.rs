@@ -2,7 +2,15 @@
 
 use std::fmt;
 use std::future::Future;
-use std::sync::Arc;
+use std::io::{self, Result as IoRes};
+#[cfg(windows)]
+use std::os::windows::io::{AsHandle as _, AsRawHandle as _, OwnedHandle};
+use std::pin::Pin;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::task::{Context as Ctx, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -16,7 +24,7 @@ use fleet_protocol::{
     RequestMeta, ResponseBody, ServerMessage, SessionProof, SubscriptionFilter, Welcome,
 };
 use futures::{SinkExt as _, StreamExt as _};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf as IoBuf};
 #[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
@@ -26,6 +34,7 @@ use crate::conn::{Raw, Route, Shared, Slot, SubState, read_loop, write_loop};
 use crate::error::{ClientError, DisconnectReason, Result};
 use crate::options::{ConnectOptions, SpawnOptions};
 use crate::paths::Paths;
+use crate::spawn::AuthBudget;
 use crate::subscription::Subscription;
 use crate::view::OpenedSession;
 
@@ -43,6 +52,7 @@ pub struct Connector {
 struct ConnectorInner {
     paths: Paths,
     options: ConnectOptions,
+    blocking_reads: Arc<tokio::sync::Semaphore>,
 }
 
 impl Connector {
@@ -50,7 +60,11 @@ impl Connector {
     #[must_use]
     pub fn new(paths: Paths, options: ConnectOptions) -> Self {
         Self {
-            inner: Arc::new(ConnectorInner { paths, options }),
+            inner: Arc::new(ConnectorInner {
+                paths,
+                options,
+                blocking_reads: Arc::new(tokio::sync::Semaphore::new(1)),
+            }),
         }
     }
 
@@ -74,6 +88,31 @@ impl Connector {
 
     /// Connects to a running daemon. [`ClientError::NotRunning`] if there is
     /// none.
+    pub async fn connect(&self) -> Result<Client> {
+        self.connect_detailed(&mut AuthBudget::new(0)).await
+    }
+
+    pub(crate) async fn connect_detailed(&self, budget: &mut AuthBudget) -> Result<Client> {
+        let dl = tokio::time::Instant::now() + self.inner.options.handshake_timeout;
+        self.connect_until_detailed(dl, budget).await
+    }
+
+    pub(crate) async fn connect_until_detailed(
+        &self,
+        deadline: tokio::time::Instant,
+        budget: &mut AuthBudget,
+    ) -> Result<Client> {
+        match self.connect_once_detailed(deadline, budget).await {
+            Err(_) if budget.token_rotated && (budget.max == 0 || budget.retries < budget.max) => {
+                budget.retries += u8::from(budget.retries < budget.max);
+                let out = self.connect_once_detailed(deadline, budget).await;
+                budget.token_rotated = false;
+                out
+            }
+            other => other,
+        }
+    }
+
     #[cfg_attr(
         not(any(unix, windows)),
         expect(
@@ -82,22 +121,47 @@ impl Connector {
             reason = "matches the Unix async signature while non-Unix transport is unimplemented"
         )
     )]
-    pub async fn connect(&self) -> Result<Client> {
+    async fn connect_once_detailed(
+        &self,
+        #[cfg(any(unix, windows))] deadline: tokio::time::Instant,
+        #[cfg(not(any(unix, windows)))] _deadline: tokio::time::Instant,
+        budget: &mut AuthBudget,
+    ) -> Result<Client> {
+        (budget.rejected, budget.token_rotated) = (false, false);
         #[cfg(windows)]
         {
-            let deadline = tokio::time::Instant::now() + self.inner.options.handshake_timeout;
-            self.connect_until(deadline).await
+            self.connect_once_until(deadline, budget).await
         }
         #[cfg(not(windows))]
         {
-            let paths = &self.inner.paths;
-            let Some(discovery) = paths.read_discovery()? else {
-                return Err(ClientError::NotRunning(paths.socket.clone()));
+            #[cfg(unix)]
+            let after = self.inner.options.handshake_timeout;
+            #[cfg(unix)]
+            let (discovery, token) = {
+                let (tok_p, disc_p) = (self.inner.paths.clone(), self.inner.paths.clone());
+                let (disc, tok) = read_connect_inputs_until(
+                    (deadline, after),
+                    Some(&self.inner.blocking_reads),
+                    tok_p.socket.clone(),
+                    move || disc_p.read_discovery(),
+                    move || tok_p.read_token(),
+                )
+                .await?;
+                (disc, self.resolve_token(tok)?)
             };
-            let token = self.resolve_token(paths.read_token())?;
+            #[cfg(not(unix))]
+            let (discovery, token) = {
+                let paths = &self.inner.paths;
+                let Some(discovery) = paths.read_discovery()? else {
+                    return Err(ClientError::NotRunning(paths.socket.clone()));
+                };
+                (discovery, self.resolve_token(paths.read_token())?)
+            };
             #[cfg(unix)]
             {
-                let stream = match UnixStream::connect(&discovery.socket).await {
+                let conn =
+                    tokio::time::timeout_at(deadline, UnixStream::connect(&discovery.socket)).await;
+                let stream = match conn.map_err(|_| handshake_timeout(after))? {
                     Ok(stream) => stream,
                     Err(e) if is_absent(&e) => {
                         return Err(ClientError::NotRunning(discovery.socket));
@@ -109,17 +173,19 @@ impl Connector {
                         ));
                     }
                 };
-                Client::start(
+                Client::start_detailed(
                     stream,
                     token.as_deref(),
                     &self.inner.options,
                     Some(self.clone()),
+                    Some(deadline),
+                    budget,
                 )
                 .await
             }
             #[cfg(not(unix))]
             {
-                let _ = token;
+                let _ = (token, budget);
                 Err(ClientError::io(
                     format!("connect {}", discovery.socket.display()),
                     std::io::Error::new(
@@ -150,8 +216,20 @@ impl Connector {
         }
     }
 
+    /// Connects using one absolute deadline across discovery, pipe open, and handshake.
     #[cfg(windows)]
-    pub(crate) async fn connect_until(&self, deadline: tokio::time::Instant) -> Result<Client> {
+    pub async fn connect_until(&self, deadline: tokio::time::Instant) -> Result<Client> {
+        self.connect_until_detailed(deadline, &mut AuthBudget::new(0))
+            .await
+    }
+
+    #[cfg(windows)]
+    async fn connect_once_until(
+        &self,
+        deadline: tokio::time::Instant,
+        budget: &mut AuthBudget,
+    ) -> Result<Client> {
+        (budget.rejected, budget.token_rotated) = (false, false);
         let paths = &self.inner.paths;
         let Some(discovery) = paths.read_discovery_until(deadline).await? else {
             return Err(ClientError::NotRunning(paths.socket.clone()));
@@ -162,15 +240,17 @@ impl Connector {
             ));
         }
         let token = self.resolve_token(paths.read_token_until(deadline).await)?;
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let (stream, server_pid, server_handle) =
-            connect_named_pipe(&discovery.socket, remaining, Some(discovery.pid)).await?;
-        Client::start(
+            connect_named_pipe(&discovery.socket, deadline, Some(discovery.pid)).await?;
+        let pipe = stream.as_handle().try_clone_to_owned().ok();
+        Client::start_detailed(
             stream,
             token.as_deref(),
             &self.inner.options,
             Some(self.clone()),
-            Some((server_pid, server_handle)),
+            Some(deadline),
+            Some((server_pid, server_handle, pipe)),
+            budget,
         )
         .await
     }
@@ -237,11 +317,31 @@ type PipeConn = (
 
 /// Connects to a local Windows named pipe with identification `QoS` and server SID/PID verification.
 #[cfg(windows)]
-async fn connect_named_pipe(
+pub(crate) async fn connect_named_pipe(
     path: &std::path::Path,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
     expected: Option<u32>,
 ) -> Result<PipeConn> {
+    let mut opts = tokio::net::windows::named_pipe::ClientOptions::new();
+    opts.security_qos_flags(0x0011_0000); // SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION
+    connect_named_pipe_with(path, deadline, expected, |p| {
+        std::future::ready(opts.open(p))
+    })
+    .await
+}
+
+#[cfg(windows)]
+pub(crate) async fn connect_named_pipe_with<F>(
+    path: &std::path::Path,
+    deadline: tokio::time::Instant,
+    expected: Option<u32>,
+    mut open_fn: impl FnMut(&std::path::Path) -> F,
+) -> Result<PipeConn>
+where
+    F: std::future::Future<
+            Output = std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient>,
+        >,
+{
     use std::io::ErrorKind as K;
     use std::os::windows::io::AsHandle as _;
     let io_err = |op, err| ClientError::io(format!("{op} {}", path.display()), err);
@@ -253,14 +353,15 @@ async fn connect_named_pipe(
         ));
     }
     validate_local_pipe_path(path).map_err(|e| ClientError::io("connect local named pipe", e))?;
-    let (dl, mut delay) = (
-        tokio::time::Instant::now() + timeout,
-        Duration::from_millis(5),
-    );
-    let mut opts = tokio::net::windows::named_pipe::ClientOptions::new();
-    opts.security_qos_flags(0x0011_0000); // SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION
+    let mut delay = Duration::from_millis(5);
     loop {
-        match opts.open(path) {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ClientError::Timeout {
+                method: "connect",
+                after: Duration::ZERO,
+            });
+        }
+        match open_fn(path).await {
             Ok(cli) => {
                 let r = fleet_core::win_ipc_acl::verify_pipe_server_same_user(
                     cli.as_handle(),
@@ -276,11 +377,20 @@ async fn connect_named_pipe(
                 return Ok((cli, pid, h));
             }
             Err(e) if e.raw_os_error() == Some(231) => {
-                if tokio::time::Instant::now() >= dl {
+                if tokio::time::Instant::now() >= deadline {
                     return Err(io_err("connect", e));
                 }
-                tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(dl)).await;
+                tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(deadline)).await;
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(io_err("connect", e));
+                }
                 delay = (delay * 2).min(Duration::from_millis(25));
+            }
+            Err(e) if e.kind() == K::NotFound && tokio::time::Instant::now() >= deadline => {
+                return Err(ClientError::Timeout {
+                    method: "connect",
+                    after: Duration::ZERO,
+                });
             }
             Err(e) if e.kind() == K::NotFound => return Err(ClientError::NotRunning(path.into())),
             Err(e) if e.kind() == K::PermissionDenied => return Err(id_err(e)),
@@ -401,31 +511,72 @@ impl Client {
             Some(token),
             options,
             None,
+            None,
             #[cfg(windows)]
             None,
         )
         .await
     }
 
-    async fn start<T>(
+    pub(crate) async fn start<T>(
         io: T,
         token: Option<&[u8]>,
         options: &ConnectOptions,
         connector: Option<Connector>,
+        deadline: Option<tokio::time::Instant>,
         #[cfg(windows)] server: Option<(u32, std::os::windows::io::OwnedHandle)>,
     ) -> Result<Self>
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let limit = options.handshake_timeout;
-        let (framed, welcome) = tokio::time::timeout(limit, handshake(io, token, options))
-            .await
-            .map_err(|_| ClientError::Timeout {
-                method: "handshake",
-                after: limit,
-            })??;
+        Self::start_detailed(
+            io,
+            token,
+            options,
+            connector,
+            deadline,
+            #[cfg(windows)]
+            server.map(|(p, h)| (p, h, None)),
+            &mut AuthBudget::new(0),
+        )
+        .await
+    }
+
+    async fn start_detailed<T>(
+        io: T,
+        token: Option<&[u8]>,
+        options: &ConnectOptions,
+        connector: Option<Connector>,
+        deadline: Option<tokio::time::Instant>,
+        #[cfg(windows)] server: Option<(u32, OwnedHandle, Option<OwnedHandle>)>,
+        budget: &mut AuthBudget,
+    ) -> Result<Self>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         #[cfg(windows)]
-        if let Some((expected_pid, _)) = &server
+        let expected_pid = server.as_ref().map(|(pid, _, _)| *pid);
+        #[cfg(not(windows))]
+        let expected_pid = None;
+        let io = DeadlineIo(io, deadline, None);
+        let run = handshake(io, token, options, connector.as_ref(), expected_pid, budget);
+        let limit = options.handshake_timeout;
+        let (framed, welcome) = if let Some(dl) = deadline {
+            match tokio::time::timeout_at(dl, run).await {
+                Ok(Ok(out)) if tokio::time::Instant::now() < dl => out,
+                Ok(Err(e)) if !matches!(&e, ClientError::Io { source, .. } if source.kind() == io::ErrorKind::TimedOut && tokio::time::Instant::now() >= dl) =>
+                {
+                    return Err(e);
+                }
+                _ => return Err(handshake_timeout(limit)),
+            }
+        } else {
+            tokio::time::timeout(limit, run)
+                .await
+                .map_err(|_| handshake_timeout(limit))??
+        };
+        #[cfg(windows)]
+        if let Some((expected_pid, _, _)) = &server
             && welcome.daemon.pid != *expected_pid
         {
             return Err(ClientError::ServerIdentity(format!(
@@ -438,12 +589,17 @@ impl Client {
         // normally empty; carry it over anyway.
         let mut parts = framed.into_parts();
         parts.codec.frames_mut().set_max_frame_len(MAX_FRAME_LEN);
-        let (read_half, write_half) = tokio::io::split(parts.io);
+        let (read_half, write_half) = tokio::io::split(parts.io.0);
         let mut frames = FramedRead::new(read_half, parts.codec);
         *frames.read_buffer_mut() = parts.read_buf;
 
         let (out, queue) = mpsc::channel(options.outbound_queue.max(1));
         let shared = Shared::new(options.codec, out.downgrade());
+        #[cfg(windows)]
+        let server_process = server.map(|(_, h, p)| {
+            *shared.pipe.lock() = p;
+            h
+        });
         tokio::spawn(read_loop(frames, Arc::clone(&shared)));
         tokio::spawn(write_loop(
             write_half,
@@ -471,10 +627,36 @@ impl Client {
                 subscription_queue: options.subscription_queue.max(1),
                 connector,
                 #[cfg(windows)]
-                server_process: server.map(|(_, handle)| handle),
+                server_process,
             }),
             timeout: options.request_timeout,
         })
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn wait_if_pipe_closed(&self, deadline: tokio::time::Instant) -> bool {
+        type V = *mut std::ffi::c_void;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn PeekNamedPipe(h: V, b: V, n: u32, r: *mut u32, a: *mut u32, l: *mut u32) -> i32;
+        }
+        let peek = || {
+            let guard = self.core.shared.pipe.lock();
+            let (raw, np, mut avail) = (guard.as_ref()?.as_raw_handle(), std::ptr::null_mut(), 0);
+            // SAFETY: `guard` holds the duplicated `OwnedHandle` open for the call.
+            let ok = unsafe { PeekNamedPipe(raw, np, 0, np.cast(), &raw mut avail, np.cast()) };
+            let err = io::Error::last_os_error().raw_os_error();
+            let dead = ok == 0 && matches!(err, Some(109 | 233));
+            Some((dead, u32::from(ok != 0) * avail))
+        };
+        if let Some((dead, avail)) = self.is_connected().then(peek).flatten()
+            && (dead || avail > 0)
+        {
+            let lim = deadline.min(tokio::time::Instant::now() + Duration::from_millis(50));
+            let _ = tokio::time::timeout_at(if dead { deadline } else { lim }, self.closed()).await;
+            return dead || matches!(peek(), Some((true, _))) || !self.is_connected();
+        }
+        !self.is_connected()
     }
 
     #[cfg(windows)]
@@ -1116,13 +1298,162 @@ impl Drop for Forget<'_> {
     }
 }
 
+pub(crate) struct ChallengeCheck<'a> {
+    pub(crate) strict: bool,
+    pub(crate) client_nonce: &'a fleet_protocol::Nonce,
+    pub(crate) challenge: &'a fleet_protocol::Challenge,
+    pub(crate) expected_pid: Option<u32>,
+    pub(crate) token: Option<&'a [u8]>,
+    pub(crate) session_credential: Option<&'a fleet_core::session_credential::SessionCredential>,
+    pub(crate) is_session_home: bool,
+    pub(crate) remote: Option<&'a fleet_protocol::RemoteSecret>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ChallengeCheckOutcome {
+    Ok,
+    TokenProofMismatch,
+    IdentityMismatch(String),
+}
+
+pub(crate) fn verify_challenge_proofs(check: &ChallengeCheck<'_>) -> ChallengeCheckOutcome {
+    let ch = check.challenge;
+    let mismatch = |msg: &str| ChallengeCheckOutcome::IdentityMismatch(msg.into());
+    if ch.daemon_pid == Some(0) {
+        return mismatch("challenge reported daemon pid 0");
+    }
+    if let Some(expected) = check.expected_pid
+        && ch.daemon_pid != Some(expected)
+    {
+        return ChallengeCheckOutcome::IdentityMismatch(format!(
+            "challenge daemon pid {:?} does not match expected pid {expected}",
+            ch.daemon_pid
+        ));
+    }
+    if check.strict {
+        if ch.daemon_pid.is_none() {
+            return mismatch("challenge missing daemon pid");
+        }
+        if ch.instance_id.is_none() {
+            return mismatch("challenge missing instance id");
+        }
+        if check.token.is_none() && check.session_credential.is_none() && check.remote.is_none() {
+            return mismatch("no credential available to verify challenge proof");
+        }
+    }
+    if let Some(remote) = check.remote
+        && (check.strict || ch.remote_server_proof.is_some())
+    {
+        let (Some(pid), Some(proof)) = (ch.daemon_pid, ch.remote_server_proof.as_ref()) else {
+            return mismatch("challenge missing remote server proof or daemon pid");
+        };
+        if !remote.verify_server_proof(check.client_nonce, &ch.nonce, pid, proof) {
+            return mismatch("invalid challenge remote server proof");
+        }
+    }
+    if let Some(cred) = check.session_credential
+        && ((check.strict && (check.token.is_none() || check.is_session_home))
+            || ch.session_server_proof.is_some())
+    {
+        let (Some(pid), Some(proof)) = (ch.daemon_pid, ch.session_server_proof.as_ref()) else {
+            return mismatch("challenge missing session server proof or daemon pid");
+        };
+        if !fleet_protocol::verify_server_session_proof(
+            cred.secret(),
+            check.client_nonce,
+            &ch.nonce,
+            pid,
+            proof,
+        ) {
+            return mismatch("invalid challenge session server proof");
+        }
+    }
+    if let Some(token) = check.token
+        && (check.strict || ch.server_proof.is_some())
+    {
+        let (Some(pid), Some(inst), Some(proof)) = (
+            ch.daemon_pid,
+            ch.instance_id.as_ref(),
+            ch.server_proof.as_ref(),
+        ) else {
+            return mismatch("challenge missing server proof, daemon pid, or instance id");
+        };
+        if !fleet_protocol::verify_server_token_proof(
+            token,
+            check.client_nonce,
+            &ch.nonce,
+            pid,
+            inst,
+            proof,
+        ) {
+            return ChallengeCheckOutcome::TokenProofMismatch;
+        }
+    }
+    ChallengeCheckOutcome::Ok
+}
+
+fn handshake_timeout(after: Duration) -> ClientError {
+    ClientError::Timeout {
+        method: "handshake",
+        after,
+    }
+}
+
+struct DeadlineIo<T>(T, Option<tokio::time::Instant>, Option<Arc<AtomicBool>>);
+impl<T> DeadlineIo<T> {
+    fn check(&self) -> IoRes<()> {
+        if self.1.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    }
+}
+impl<T: AsyncRead + Unpin> AsyncRead for DeadlineIo<T> {
+    fn poll_read(mut self: Pin<&mut Self>, c: &mut Ctx<'_>, b: &mut IoBuf<'_>) -> Poll<IoRes<()>> {
+        self.check()?;
+        Pin::new(&mut self.0).poll_read(c, b)
+    }
+}
+impl<T: AsyncWrite + Unpin> AsyncWrite for DeadlineIo<T> {
+    fn poll_write(mut self: Pin<&mut Self>, c: &mut Ctx<'_>, b: &[u8]) -> Poll<IoRes<usize>> {
+        self.check()?;
+        let res = Pin::new(&mut self.0).poll_write(c, b);
+        if matches!(res, Poll::Ready(Ok(n)) if n > 0)
+            && let Some(flag) = &self.2
+        {
+            flag.store(true, Ordering::Release);
+        }
+        res
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, c: &mut Ctx<'_>) -> Poll<IoRes<()>> {
+        self.check()?;
+        Pin::new(&mut self.0).poll_flush(c)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, c: &mut Ctx<'_>) -> Poll<IoRes<()>> {
+        self.check()?;
+        Pin::new(&mut self.0).poll_shutdown(c)
+    }
+}
+
+struct AuthCharge<'a>(&'a mut AuthBudget, Arc<AtomicBool>);
+impl Drop for AuthCharge<'_> {
+    fn drop(&mut self) {
+        if self.1.load(Ordering::Acquire) && self.0.max > 0 && self.0.retries == self.0.max {
+            self.0.retries = self.0.max + 1;
+        }
+    }
+}
+
 /// `Hello` -> `Challenge` -> `Auth` -> `Welcome`, with the 64 KiB pre-auth
 /// frame cap. Any decode failure before `Welcome` is fatal.
 async fn handshake<T>(
-    io: T,
+    io: DeadlineIo<T>,
     token: Option<&[u8]>,
     options: &ConnectOptions,
-) -> Result<(Framed<T, ClientCodec>, Welcome)>
+    connector: Option<&Connector>,
+    expected_pid: Option<u32>,
+    budget: &mut AuthBudget,
+) -> Result<(Framed<DeadlineIo<T>, ClientCodec>, Welcome)>
 where
     T: AsyncRead + AsyncWrite + Unpin,
 {
@@ -1131,12 +1462,15 @@ where
     if options.remote.is_some() {
         client.kind = fleet_protocol::ClientKind::Remote;
     }
+    let client_nonce = fleet_protocol::Nonce::random();
     framed
         .send(ClientMessage::Hello(Hello {
             protocol: ProtocolRange::CURRENT,
             codec: options.codec,
             client,
             features: options.features.clone(),
+            client_nonce: Some(client_nonce),
+            session: options.session_credential.as_ref().map(|c| *c.session()),
         }))
         .await?;
 
@@ -1154,6 +1488,76 @@ where
         });
     }
 
+    let uses_token = token.is_some()
+        && options.remote.is_none()
+        && options.client.kind != fleet_protocol::ClientKind::Remote;
+    let after = options.handshake_timeout;
+    let hs_dl = framed
+        .get_ref()
+        .1
+        .unwrap_or_else(|| tokio::time::Instant::now() + after);
+    #[cfg(windows)]
+    let is_session_home = if options.session_credential.is_some()
+        && token.is_some()
+        && !options.session_homes_unknown
+        && let (Some(issuer), Some(conn)) = (options.session_homes.first(), connector)
+    {
+        let (issuer, home) = (issuer.clone(), conn.paths().home.clone());
+        let sem = Some(&conn.inner.blocking_reads);
+        run_handshake_blocking("fleet-hs-issuer", (hs_dl, after), sem, move |c| {
+            let stop = || c.load(Ordering::Acquire);
+            fleet_core::session_credential::same_dir_checked_with(
+                &issuer, &home, &stop, None, None, None,
+            )
+        })
+        .await?
+        .ok_or_else(|| handshake_timeout(after))?
+    } else {
+        false
+    };
+    #[cfg(not(windows))]
+    let is_session_home = false;
+    let check = ChallengeCheck {
+        strict: cfg!(windows),
+        client_nonce: &client_nonce,
+        challenge: &challenge,
+        expected_pid,
+        token,
+        session_credential: options.session_credential.as_ref(),
+        is_session_home,
+        remote: options.remote.as_ref().map(|r| r.secret.as_ref()),
+    };
+    match verify_challenge_proofs(&check) {
+        ChallengeCheckOutcome::Ok => {}
+        ChallengeCheckOutcome::IdentityMismatch(detail) => {
+            return Err(ClientError::ServerIdentity(detail));
+        }
+        ChallengeCheckOutcome::TokenProofMismatch => {
+            if let (Some(old_token), Some(conn)) = (token, connector) {
+                #[cfg(windows)]
+                let reread = conn.paths().read_token_until(hs_dl).await;
+                #[cfg(not(windows))]
+                let reread = {
+                    let (p, sem) = (conn.paths().clone(), Some(&conn.inner.blocking_reads));
+                    run_handshake_blocking("fleet-hs-token", (hs_dl, after), sem, move |_| {
+                        p.read_token()
+                    })
+                    .await
+                    .and_then(std::convert::identity)
+                };
+                if reread.is_ok() && tokio::time::Instant::now() >= hs_dl {
+                    return Err(handshake_timeout(after));
+                }
+                return Err(classify_token_reread(
+                    old_token, uses_token, after, budget, reread,
+                ));
+            }
+            return Err(ClientError::ServerIdentity(
+                "invalid challenge server proof".into(),
+            ));
+        }
+    }
+
     let session = options
         .session_credential
         .as_ref()
@@ -1161,6 +1565,11 @@ where
             session: *credential.session(),
             proof: Proof::compute(credential.secret(), &challenge.nonce),
         });
+    let charge = (uses_token && budget.max > 0 && budget.retries == budget.max).then(|| {
+        let sent = Arc::new(AtomicBool::new(false));
+        framed.get_mut().2 = Some(Arc::clone(&sent));
+        AuthCharge(budget, sent)
+    });
     framed
         .send(ClientMessage::Auth(Auth {
             proof: token.map_or(Proof::ZERO, |token| Proof::compute(token, &challenge.nonce)),
@@ -1171,6 +1580,8 @@ where
             }),
         }))
         .await?;
+    framed.get_mut().2 = None;
+    drop(charge);
     let welcome = match next_server_message(&mut framed).await {
         Err(ClientError::Rejected(GoodbyeReason::Unauthorized))
             if token.is_none() && options.session_credential.is_some() =>
@@ -1178,6 +1589,10 @@ where
             return Err(ClientError::SessionCredentialOnlyRejected(
                 GoodbyeReason::Unauthorized,
             ));
+        }
+        Err(error @ ClientError::Rejected(GoodbyeReason::Unauthorized)) if uses_token => {
+            budget.rejected = true;
+            return Err(error);
         }
         Err(error) => return Err(error),
         Ok(ServerMessage::Welcome(welcome)) => welcome,
@@ -1192,22 +1607,48 @@ where
             },
         });
     }
+    if let Some(challenge_pid) = challenge.daemon_pid
+        && welcome.daemon.pid != challenge_pid
+    {
+        return Err(ClientError::ServerIdentity(format!(
+            "welcome daemon pid {} does not match challenge pid {challenge_pid}",
+            welcome.daemon.pid
+        )));
+    }
     Ok((framed, welcome))
 }
 
 /// The next message of the handshake; a `Goodbye` becomes a rejection.
-async fn next_server_message<T>(framed: &mut Framed<T, ClientCodec>) -> Result<ServerMessage>
+async fn next_server_message<T>(
+    framed: &mut Framed<DeadlineIo<T>, ClientCodec>,
+) -> Result<ServerMessage>
 where
     T: AsyncRead + AsyncWrite + Unpin,
 {
+    let io = framed.get_ref();
+    io.check().map_err(|e| ClientError::io("handshake", e))?;
     match framed.next().await {
         None => Err(ClientError::Disconnected(DisconnectReason::Eof)),
         Some(Err(e)) => Err(e.into()),
-        Some(Ok(Err(failure))) => Err(ClientError::Protocol(format!(
-            "undecodable message during the handshake: {failure}"
-        ))),
-        Some(Ok(Ok(ServerMessage::Goodbye { reason }))) => Err(ClientError::Rejected(reason)),
-        Some(Ok(Ok(message))) => Ok(message),
+        Some(Ok(Err(failure))) => {
+            framed
+                .get_ref()
+                .check()
+                .map_err(|e| ClientError::io("handshake", e))?;
+            Err(ClientError::Protocol(format!(
+                "undecodable message during the handshake: {failure}"
+            )))
+        }
+        Some(Ok(Ok(message))) => {
+            framed
+                .get_ref()
+                .check()
+                .map_err(|e| ClientError::io("handshake", e))?;
+            match message {
+                ServerMessage::Goodbye { reason } => Err(ClientError::Rejected(reason)),
+                other => Ok(other),
+            }
+        }
     }
 }
 
@@ -1217,6 +1658,135 @@ fn unexpected_handshake(wanted: &str, got: &ServerMessage) -> ClientError {
     ClientError::Protocol(format!(
         "expected {wanted} during the handshake, got {kind}"
     ))
+}
+
+struct CancelOnDrop(
+    Arc<AtomicBool>,
+    #[cfg(windows)] Option<std::thread::JoinHandle<()>>,
+);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+        #[cfg(windows)]
+        if let Some(h) = self.1.take() {
+            use std::os::windows::io::AsRawHandle as _;
+            // SAFETY: `h` owns the live OS thread handle for this call.
+            unsafe {
+                windows_sys::Win32::System::IO::CancelSynchronousIo(h.as_raw_handle().cast())
+            };
+        }
+    }
+}
+
+pub(crate) fn run_if_unexpired<T>(
+    (h, dl): (&tokio::runtime::Handle, tokio::time::Instant),
+    flag: &AtomicBool,
+    work: impl FnOnce() -> T,
+) -> Option<T> {
+    (!flag.load(Ordering::Acquire)).then(|| {
+        let _e = h.enter();
+        (tokio::time::Instant::now() < dl).then(work)
+    })?
+}
+
+/// Runs blocking handshake work on a detached OS thread bounded by `deadline`.
+pub(crate) async fn run_handshake_blocking<T: Send + 'static>(
+    name: &'static str,
+    (deadline, after): (tokio::time::Instant, Duration),
+    permits: Option<&Arc<tokio::sync::Semaphore>>,
+    work: impl FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
+) -> Result<T> {
+    let to = || handshake_timeout(after);
+    if tokio::time::Instant::now() >= deadline {
+        return Err(to());
+    }
+    let permit = if let Some(s) = permits {
+        let acq = tokio::time::timeout_at(deadline, Arc::clone(s).acquire_owned()).await;
+        Some(acq.map_err(|_| to())?.map_err(|_| to())?)
+    } else {
+        None
+    };
+    let (cancel, (tx, rx)) = (
+        Arc::new(AtomicBool::new(false)),
+        tokio::sync::oneshot::channel(),
+    );
+    let (flag, handle) = (Arc::clone(&cancel), tokio::runtime::Handle::current());
+    let h = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let out = run_if_unexpired((&handle, deadline), &flag, || work(Arc::clone(&flag)));
+            drop(permit);
+            let _ = out.map(|v| tx.send(v));
+        })
+        .map_err(|e| ClientError::io(name, e))?;
+    #[cfg(windows)]
+    let mut guard = CancelOnDrop(cancel, Some(h));
+    #[cfg(not(windows))]
+    let (_guard, _) = (CancelOnDrop(cancel), h);
+    let res = tokio::time::timeout_at(deadline, rx)
+        .await
+        .map_err(|_| handshake_timeout(after))?;
+    #[cfg(windows)]
+    {
+        guard.1 = None;
+    }
+    (tokio::time::Instant::now() < deadline)
+        .then_some(())
+        .ok_or_else(to)?;
+    res.map_err(|_| ClientError::io(name, io::Error::other("handshake worker exited")))
+}
+
+/// Reads discovery and token inputs on detached blocking threads bounded by `dl`.
+#[cfg(any(unix, test))]
+pub(crate) async fn read_connect_inputs_until<D: Send + 'static>(
+    dl: (tokio::time::Instant, Duration),
+    permits: Option<&Arc<tokio::sync::Semaphore>>,
+    sock: std::path::PathBuf,
+    rd: impl FnOnce() -> Result<Option<D>> + Send + 'static,
+    rt: impl FnOnce() -> Result<Option<Vec<u8>>> + Send + 'static,
+) -> Result<(D, Result<Option<Vec<u8>>>)> {
+    let Some(d) = run_handshake_blocking("fleet-hs-disc", dl, permits, move |_| rd()).await??
+    else {
+        return Err(ClientError::NotRunning(sock));
+    };
+    let t = run_handshake_blocking("fleet-hs-token", dl, permits, move |_| rt()).await?;
+    Ok((d, t))
+}
+
+/// Classifies a token reread after a Challenge token-proof mismatch.
+pub(crate) fn classify_token_reread(
+    old: &[u8],
+    uses_token: bool,
+    after: Duration,
+    budget: &mut AuthBudget,
+    reread: Result<Option<Vec<u8>>>,
+) -> ClientError {
+    match reread {
+        Ok(Some(cur)) if cur.as_slice() != old => {
+            if uses_token {
+                (budget.rejected, budget.token_rotated) = (true, true);
+            }
+            ClientError::Rejected(GoodbyeReason::Unauthorized)
+        }
+        Ok(_) => ClientError::ServerIdentity("invalid challenge server proof".into()),
+        Err(ClientError::Io { ref source, .. }) if source.kind() == io::ErrorKind::TimedOut => {
+            handshake_timeout(after)
+        }
+        Err(err) => err,
+    }
+}
+
+/// Cancellable directory-identity check for Windows issuer verification.
+#[cfg(all(windows, test))]
+pub(crate) fn check_same_dir_cancellable(
+    issuer: &std::path::Path,
+    home: &std::path::Path,
+    cancel: &AtomicBool,
+    meta: impl Fn(&std::path::Path) -> io::Result<()>,
+) -> Option<bool> {
+    use fleet_core::session_credential::same_dir_checked_with as same;
+    let stop = || cancel.load(Ordering::Acquire);
+    same(issuer, home, &stop, Some(&meta), None, None)
 }
 
 /// Whether `home` is the data root of a daemon above this process (any home
@@ -1245,4 +1815,125 @@ pub fn detach_spawned_daemon(options: &ConnectOptions) -> bool {
     options.session_credential.is_none()
         && options.session_homes.is_empty()
         && !options.session_homes_unknown
+}
+
+#[cfg(test)]
+mod auth_write_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct GatedIo(Vec<u8>, usize, bool, Arc<AtomicUsize>, u8);
+    impl AsyncRead for GatedIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Ctx<'_>,
+            b: &mut IoBuf<'_>,
+        ) -> Poll<IoRes<()>> {
+            if self.2 && self.1 < self.0.len() {
+                let n = (self.0.len() - self.1).min(b.remaining());
+                b.put_slice(&self.0[self.1..self.1 + n]);
+                self.1 += n;
+                return Poll::Ready(Ok(()));
+            }
+            if self.4 == 3 && self.3.load(Ordering::SeqCst) > 0 {
+                return Poll::Ready(Ok(()));
+            }
+            Poll::Pending
+        }
+    }
+    impl AsyncWrite for GatedIo {
+        fn poll_write(self: Pin<&mut Self>, _: &mut Ctx<'_>, b: &[u8]) -> Poll<IoRes<usize>> {
+            use fleet_protocol::{Challenge, Nonce, ServerCodec};
+            use tokio_util::codec::{Decoder as _, Encoder as _};
+            let me = self.get_mut();
+            if !me.2 {
+                let mut rx = bytes::BytesMut::from(b);
+                let mut sc = ServerCodec::pre_auth(Codec::MessagePack);
+                let Ok(Some(Ok(ClientMessage::Hello(h)))) = sc.decode(&mut rx) else {
+                    panic!("hello");
+                };
+                let (nonce, inst, pid) = (Nonce::random(), Nonce::random(), 4242_u32);
+                let sp = fleet_protocol::server_token_proof(
+                    b"tok",
+                    &h.client_nonce.unwrap(),
+                    &nonce,
+                    pid,
+                    &inst,
+                );
+                let ch = ServerMessage::Challenge(Challenge {
+                    nonce,
+                    server_protocol: ProtocolRange::CURRENT,
+                    daemon_pid: Some(pid),
+                    instance_id: Some(inst),
+                    server_proof: Some(sp),
+                    session_server_proof: None,
+                    remote_server_proof: None,
+                });
+                let mut dst = bytes::BytesMut::new();
+                sc.encode(ch, &mut dst).unwrap();
+                me.0 = dst.to_vec();
+                me.2 = true;
+                return Poll::Ready(Ok(b.len()));
+            }
+            match me.4 {
+                1 if me.3.fetch_add(1, Ordering::SeqCst) == 0 => Poll::Ready(Ok(1.min(b.len()))),
+                0 | 1 => Poll::Pending,
+                _ => {
+                    me.3.fetch_add(b.len(), Ordering::SeqCst);
+                    Poll::Ready(Ok(b.len()))
+                }
+            }
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Ctx<'_>) -> Poll<IoRes<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Ctx<'_>) -> Poll<IoRes<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_retry_charges_only_after_transport_write() {
+        let opts = ConnectOptions::default();
+        let mut cx = Ctx::from_waker(std::task::Waker::noop());
+        for mode in 0u8..4 {
+            let wr = Arc::new(AtomicUsize::new(0));
+            let im = if mode == 2 { 0 } else { mode };
+            let io = GatedIo(Vec::new(), 0, false, Arc::clone(&wr), im);
+            let mut bd = AuthBudget::new(1);
+            bd.retries = 1;
+            if mode == 2 {
+                tokio::time::pause();
+            }
+            let dl = (mode == 2).then(|| tokio::time::Instant::now() + Duration::from_millis(50));
+            let run = handshake(
+                DeadlineIo(io, dl, None),
+                Some(b"tok"),
+                &opts,
+                None,
+                Some(4242),
+                &mut bd,
+            );
+            let mut ft = Box::pin(run);
+            match mode {
+                0 | 1 => {
+                    assert!(ft.as_mut().poll(&mut cx).is_pending());
+                    drop(ft);
+                    let got = (wr.load(Ordering::SeqCst) > 0, bd.retries);
+                    assert_eq!(got, (mode == 1, 1 + mode));
+                }
+                2 => {
+                    assert!(ft.as_mut().poll(&mut cx).is_pending());
+                    tokio::time::advance(Duration::from_millis(60)).await;
+                    let ok = matches!(ft.await, Err(ClientError::Io { source, .. }) if source.kind() == io::ErrorKind::TimedOut);
+                    assert!(ok && wr.load(Ordering::SeqCst) == 0 && bd.retries == 1);
+                    tokio::time::resume();
+                }
+                _ => {
+                    let ok = matches!(ft.await, Err(ClientError::Disconnected(_)));
+                    assert!(ok && wr.load(Ordering::SeqCst) > 0 && bd.retries == 2);
+                }
+            }
+        }
+    }
 }

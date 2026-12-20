@@ -386,9 +386,13 @@ async fn open_acp_lifecycle_kernel(
     let script = r#"
         model=fast; effort=low; other=large
         if [ -f "$2/select" ]; then scenario=$(cat "$2/select"); fi
-        case "$scenario" in notified) model=slow ;; cold|learned|guard) printf N >> "$2/order" ;; esac
+        case "$scenario" in notified) model=slow ;; cold|learned) printf N >> "$2/order" ;; esac
         options() {
             [ -n "$scenario" ] && [ ! -f "$2/resume-was-sent" ] || return 0
+            if [ "$scenario" = guard-missing ]; then
+                printf ',"configOptions":[{"id":"other","name":"Other","type":"select","category":"model","currentValue":"tiny","options":[{"value":"tiny","name":"Tiny"}]}]'
+                return
+            fi
             if [ "$effort" = high ] && [ "$scenario" = gone ]; then printf ',"configOptions":[]'; return; fi
             if [ "$scenario" = notified ]; then printf ',"modes":{"currentModeId":"plan","availableModes":[{"id":"plan","name":"Plan"},{"id":"ask","name":"Ask"}]}'; fi
             if [ "$scenario" = dup ] && [ "$effort" = high ]; then extra='{"id":"other","type":"select","name":"Copy","currentValue":"a","options":[{"value":"a","name":"A"}]},'; fi
@@ -469,6 +473,7 @@ async fn open_acp_lifecycle_kernel(
     let mut known = KnownAgentCaps::default();
     known.resume = !matches!(resume, AcpFixtureResume::Unsupported);
     let mut agent = AcpAgentConfig::new("lifecycle-fixture", "/bin/sh")
+        .permission_modes(vec![PermissionMode::Ask, PermissionMode::Plan])
         .args([
             "-c",
             script,
@@ -584,7 +589,8 @@ async fn acp_select_initial_prompt() {
 
 #[tokio::test]
 async fn acp_select_reply_mismatch() {
-    select_case(Guarded, "guard", "N", ROUTE_ERROR).await;
+    select_case(Guarded, "guard", "SBP", "").await;
+    select_case(Guarded, "guard-missing", "", SELECT_ERROR).await;
     select_case(Expire, "expire", "", "finish ACP provisional handoff").await;
     select_case(Resume, "mismatch", "S", SELECT_ERROR).await;
 }

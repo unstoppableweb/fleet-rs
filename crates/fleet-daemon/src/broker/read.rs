@@ -616,7 +616,9 @@ impl Inner {
             SessionsScope::Project => {
                 filter.project = Some(me.project_id.ok_or_else(|| {
                     ToolError::invalid(
-                        "your session is not in a project, so there is no project to list; use scope `tree` or `children`",
+                        "your session is not in a project; use scope `tree` or `children`, or \
+                         `fleet_delegates` for delegate status. For project scope, start a new \
+                         session with `worktree` instead of `cwd`, even inside a Fleet checkout",
                     )
                 })?);
             }

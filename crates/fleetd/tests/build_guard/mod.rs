@@ -88,6 +88,7 @@ const OWNER_VARIABLES: &[&str] = &[
     "FERRIC_PRUNE_SWEEP",
     "FERRIC_KACHE",
 ];
+const FALLBACKS: &str = "/opt/homebrew/bin:/usr/local/bin";
 const REAL_CARGO_SAMPLE: &str = "fleet-probe-fixture-value";
 const KACHE_SAMPLE: &str = "fleet-kache-fixture-value";
 
@@ -324,7 +325,10 @@ async fn ferric_exports_are_applied_and_old_config_keys_only_warn() {
     let bin = root.join("ferric's home/bin");
     let observed = fs::read_to_string(root.join("observed")).unwrap();
     let lines: Vec<_> = observed.lines().collect();
-    assert_eq!(lines[0], format!("{}:/usr/bin:/bin", bin.display()));
+    assert_eq!(
+        lines[0],
+        format!("{}:/usr/bin:/bin:{FALLBACKS}", bin.display())
+    );
     assert_eq!(lines[1], root.join("ferric's home").to_str().unwrap());
     assert_eq!(lines[2..4], ["6", "0"]);
     assert_eq!(lines[5..], [REAL_CARGO_SAMPLE, "owner", "0", KACHE_SAMPLE]);
@@ -337,7 +341,7 @@ async fn ferric_exports_are_applied_and_old_config_keys_only_warn() {
     let mut acp_lines = acp.lines();
     assert_eq!(
         acp_lines.next().unwrap(),
-        format!("{}:/custom:/usr/bin:/bin", bin.display())
+        format!("{}:/custom:/usr/bin:/bin:{FALLBACKS}", bin.display())
     );
     assert_eq!(acp_lines.next(), Some("agent"));
     assert!(
@@ -502,11 +506,11 @@ async fn agent_path_omits_retired_shims_with_or_without_ferric() {
         let observed = fs::read_to_string(rig.dir.path().join("observed")).unwrap();
         let expected = if enabled {
             format!(
-                "{}:/usr/bin:/bin",
+                "{}:/usr/bin:/bin:{FALLBACKS}",
                 rig.dir.path().join("ferric's home/bin").display()
             )
         } else {
-            "/usr/bin:/bin".to_owned()
+            format!("/usr/bin:/bin:{FALLBACKS}")
         };
         assert_eq!(observed.lines().next(), Some(expected.as_str()));
         if enabled {
@@ -539,7 +543,7 @@ async fn disabled_build_guard_opens_acp_and_retires_slot_settings() {
         assert!(!rig.dir.path().join("ferric's home/calls").exists());
         let env = fs::read_to_string(rig.dir.path().join("observed-acp")).unwrap();
         let lines: Vec<_> = env.lines().collect();
-        assert_eq!(lines[0], "/custom");
+        assert_eq!(lines[0], format!("/custom:{FALLBACKS}"));
         assert_eq!(&lines[2..6], ["unset"; 4]);
         assert_eq!(lines[11], "unset");
     }
@@ -574,7 +578,11 @@ fn source_claude_env(file: &Path, expected: &[&str]) {
         assert!(output.status.success());
         let text = String::from_utf8(output.stdout).unwrap();
         let lines: Vec<_> = text.lines().collect();
-        assert_eq!(&lines[..3], expected);
+        assert_eq!(
+            &lines[..3],
+            expected,
+            "Claude shell must restore the prepared PATH and Ferric values"
+        );
         assert_eq!(lines[3..], ["unset"; 6]);
     }
 }
@@ -594,7 +602,7 @@ async fn ferric_comments_and_omitted_jobs_are_supported() {
     rig.stop().await;
     opened.unwrap();
     let home = rig.dir.path().join("ferric's home");
-    let path = format!("{}:/usr/bin:/bin", home.join("bin").display());
+    let path = format!("{}:/usr/bin:/bin:{FALLBACKS}", home.join("bin").display());
     source_claude_env(
         &rig.dir.path().join("claude-env.sh"),
         &[&path, home.to_str().unwrap(), "unset"],
@@ -710,7 +718,7 @@ async fn model_discovery_uses_the_prepared_environment_and_refuses_changes() {
     assert_eq!(
         actual,
         format!(
-            "{}\n{}:/usr/bin:/bin\n6\n",
+            "{}\n{}:/usr/bin:/bin:{FALLBACKS}\n6\n",
             home.display(),
             home.join("bin").display()
         )
@@ -732,7 +740,10 @@ async fn codex_thread_start_uses_the_guarded_process_environment() {
     let root = rig.dir.path();
     let env = fs::read_to_string(root.join("observed-codex.thread-start")).unwrap();
     let mut lines = env.lines();
-    let path = format!("{}:/usr/bin:/bin", root.join("ferric's home/bin").display());
+    let path = format!(
+        "{}:/usr/bin:/bin:{FALLBACKS}",
+        root.join("ferric's home/bin").display()
+    );
     assert_eq!(lines.next(), Some(path.as_str()));
     assert_eq!(lines.next(), Some("0"));
     assert!(lines.eq(std::iter::repeat_n("unset", STALE_VARIABLES.len() + 1)));
@@ -839,7 +850,10 @@ exec /bin/cat
     let home = rig.dir.path().join("ferric's home");
     let observed = home.join("fake-child");
     let exports = home.join("env-output");
-    let initial = format!("6 {}:/usr/bin:/bin\n", home.join("bin").display());
+    let initial = format!(
+        "6 {}:/usr/bin:/bin:{FALLBACKS}\n",
+        home.join("bin").display()
+    );
     super::wait_until("initial Fake child env", || {
         fs::read_to_string(&observed).is_ok_and(|record| record == initial)
     })
@@ -855,7 +869,7 @@ exec /bin/cat
         .await
         .unwrap();
     let expected = format!(
-        "{initial}9 {}:/new:/usr/bin:/bin\n",
+        "{initial}9 {}:/new:/usr/bin:/bin:{FALLBACKS}\n",
         home.join("bin").display()
     );
     super::wait_until("resumed Fake child env", || {

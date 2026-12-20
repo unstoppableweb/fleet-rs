@@ -33,8 +33,8 @@
 //! (queued first-in-first-out when the tree is full).
 
 use std::fmt::Write as _;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use fleet_core::event::{ContentBlock, Notice, Provenance, Severity, TurnInput};
@@ -42,11 +42,14 @@ use fleet_core::handoff::InputOrigin;
 use fleet_core::model::{DelegationPhase, DelegationStatus, Session, SessionState};
 use fleet_core::source::{MessageSource, SentSource};
 use fleet_core::{ReservationId, SessionId, TurnId};
+use fleet_store::broker_delivery::cutover::InputCommit;
 use fleet_store::broker_delivery::{GenerationId, WakeReservation, owner_snapshot, steer};
 use fleet_store::slot_reservation::SlotReservationProof;
 
 use super::settle::{DAEMON_RESTARTED, Outcome};
-use super::state::{Away, GrantedJob, Job, Life, Mail, NoticeEntry, Notices, State, TurnStamp};
+use super::state::{
+    Away, Continuation, GrantedJob, Job, Life, Mail, NoticeEntry, Notices, State, TurnStamp,
+};
 use super::{Inner, ResumeAttempt};
 use crate::ctx::{OpenOrigin, RequestCtx};
 use crate::error::{ServiceError, UnsentCause};
@@ -688,6 +691,11 @@ impl Inner {
             if st.fresh_scans.contains_key(&parent) {
                 return Delivery::Later;
             }
+            if let Some(run) = st.runs.get(&parent)
+                && !run.admits(Some(Continuation::Report))
+            {
+                return Delivery::Later;
+            }
             let Some(batch) = st.notices_in(parent, life) else {
                 return Delivery::Held;
             };
@@ -758,7 +766,8 @@ impl Inner {
             let Some(attempt) = attempt else {
                 return Delivery::Held;
             };
-            match self.claim_continuation(attempt, None).await {
+            let source = Some(Continuation::Report);
+            match self.claim_continuation(attempt, source).await {
                 Ok(claim) => *continuation = claim.map(|(wake, ..)| wake),
                 Err(error) if error.not_sent => return Delivery::ReadRetry,
                 Err(error) => {
@@ -856,6 +865,7 @@ impl Inner {
                 reservation: wake_attempt,
                 mail: Vec::new(),
                 mail_life: None,
+                mail_attempt: None,
                 accepting: false,
                 sender_releases: true,
             });
@@ -1269,7 +1279,7 @@ impl Inner {
                 Err(Delivery::Later)
             };
         };
-        if run.settlement_pending {
+        if run.settlement_pending || !run.admits(Some(Continuation::Report)) {
             return Err(Delivery::Later);
         }
         let root = run.rec.root;
@@ -1404,7 +1414,12 @@ impl Inner {
             let mail_life = if self.closing() {
                 None
             } else {
-                st.claim_mail(session, usize::MAX, false)
+                st.claim_mail(
+                    session,
+                    usize::MAX,
+                    false,
+                    self.sessions.mail_actor(session),
+                )
             };
             let mut mail = match mail_life.and_then(|_| st.mail.get(&session)) {
                 Some(queue) => Vec::from(queue.clone()),
@@ -1504,6 +1519,7 @@ impl Inner {
                 reservation: None,
                 mail,
                 mail_life,
+                mail_attempt: None,
                 accepting: false,
                 sender_releases: false,
             })),
@@ -1551,10 +1567,8 @@ impl Inner {
             }
             st.mail_waits.remove(&session);
         }
-        if !self.sessions.accepts_idle_mail(session, on_idle) {
-            return None;
-        }
-        let token = st.claim_mail(session, 1, on_idle)?;
+        let actor = self.sessions.idle_mail_actor(session, on_idle)?;
+        let token = st.claim_mail(session, 1, on_idle, Some(actor))?;
         Some((st.mail.get(&session)?.front()?.clone(), token))
     }
 
@@ -1604,7 +1618,7 @@ impl Inner {
                         .get(&session)
                         .and_then(|queue| queue.front())
                         .cloned();
-                    let token = st.claim_mail(session, 1, true);
+                    let token = st.claim_mail(session, 1, true, Some(actor.clone()));
                     drop(st);
                     inner.launch_mail(session, mail.zip(token));
                     return;
@@ -1647,23 +1661,27 @@ impl Inner {
                 if let Some(check) = authority {
                     check().await?;
                 }
-                if !inner.state.lock().mail_claim_is_current(session, token) {
+                let state = inner.state.lock();
+                if !state.mail_claim_is_current(session, token) {
                     return Err(ServiceError::conflict("mail claim expired").not_sent());
                 }
-                Ok(())
+                state.check_followup(session)
             })
         });
         worker.may_send = true;
         let sent = self
             .sessions
-            .send_turn_with_dispatch_fence(
+            .send_queued_mail(
                 &notice_ctx(),
                 session,
                 mail_input(&mail.from, &mail.text),
                 Provenance::Agent { from: mail.from },
-                Some(guard),
-                None,
-                false,
+                guard,
+                MailClaimHandle {
+                    inner: Arc::clone(self),
+                    session,
+                    token,
+                },
             )
             .await;
         let retry = sent
@@ -1685,6 +1703,70 @@ impl Inner {
         {
             self.spawn_mail(session, idle);
         }
+    }
+}
+
+/// Identifies the queued prefix that belongs to a turn.
+#[derive(Clone)]
+pub struct MailClaimHandle {
+    inner: Arc<Inner>,
+    session: SessionId,
+    token: Life,
+}
+
+impl std::fmt::Debug for MailClaimHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MailClaimHandle")
+            .field("session", &self.session)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Connects actor and writer evidence to the mail claim.
+#[derive(Clone, Debug)]
+pub struct MailAttempt {
+    claim: MailClaimHandle,
+    actor: crate::sessions::MailActor,
+    id: uuid::Uuid,
+    writer: Arc<OnceLock<uuid::Uuid>>,
+}
+
+impl MailClaimHandle {
+    pub(crate) fn bind(self, actor: crate::sessions::MailActor) -> MailAttempt {
+        let attempt = MailAttempt {
+            claim: self,
+            actor,
+            id: uuid::Uuid::now_v7(),
+            writer: Arc::new(OnceLock::new()),
+        };
+        attempt.observe(super::MailEvidence::Bind);
+        attempt
+    }
+}
+
+impl MailAttempt {
+    pub(crate) fn observe(&self, evidence: super::MailEvidence) {
+        let claim = &self.claim;
+        let mut state = claim.inner.state.lock();
+        let mut transition =
+            |event| state.transition_mail(claim.session, claim.token, &self.actor, self.id, event);
+        if let super::MailEvidence::WriterResult(operation, verdict) = &evidence {
+            match self.writer.get() {
+                Some(winner) if winner == operation => {}
+                None if matches!(verdict, InputCommit::Unresolved) => {}
+                _ => return,
+            }
+            transition(super::MailEvidence::WriterAdmitted(*operation));
+        }
+        transition(evidence);
+    }
+
+    pub(crate) fn writer_admitted(
+        &self,
+        operation: uuid::Uuid,
+        fence: fleet_store::broker_delivery::cutover::InputWriterFence<'_>,
+    ) -> bool {
+        fence.claim() && self.writer.set(operation).is_ok()
     }
 }
 
@@ -1782,6 +1864,7 @@ struct Claim {
     reservation: Option<ResumeAttempt>,
     mail: Vec<(Mail, Arc<AtomicBool>)>,
     mail_life: Option<Life>,
+    mail_attempt: Option<MailAttempt>,
     accepting: bool,
     sender_releases: bool,
 }
@@ -1896,6 +1979,18 @@ impl Claim {
 }
 
 impl TurnClaim for Claim {
+    fn mail_claim(&self) -> Option<MailClaimHandle> {
+        self.mail_life.map(|token| MailClaimHandle {
+            inner: Arc::clone(&self.inner),
+            session: self.session,
+            token,
+        })
+    }
+
+    fn set_mail_attempt(&mut self, mail: Option<MailAttempt>) {
+        self.mail_attempt = mail;
+    }
+
     fn reservation(&self) -> Option<ResumeAttempt> {
         self.reservation
     }
@@ -1937,16 +2032,30 @@ impl TurnClaim for Claim {
             let operation = uuid::Uuid::now_v7();
             #[cfg(test)]
             inner.gates.report_acceptance_writing.pause(parent).await;
-            let verdict = cutover::commit_owned_input_until_shutdown(
+            let mail = self.mail_attempt.clone();
+            let verdict = cutover::commit_owned_input_with_fence(
                 &self.inner.deps.store,
                 operation,
                 acceptance,
                 owner,
                 conditions,
-                move || !cancel.is_cancelled() && !inner.closing(),
+                move |fence| {
+                    !cancel.is_cancelled()
+                        && !inner.closing()
+                        && match &mail {
+                            Some(mail) => mail.writer_admitted(operation, fence),
+                            None => fence.claim(),
+                        }
+                },
                 self.inner.deps.shutdown.cancelled(),
             )
             .await;
+            if let Some(mail) = &self.mail_attempt {
+                mail.observe(super::MailEvidence::WriterResult(
+                    operation,
+                    verdict.clone(),
+                ));
+            }
             match verdict {
                 cutover::InputCommit::Committed => {
                     #[cfg(test)]

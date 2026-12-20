@@ -2466,6 +2466,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "data-encoding",
+ "fleet-core",
  "fleet-test-tempdir",
  "regex",
  "rustix",

@@ -3196,6 +3196,7 @@ async fn session_send_during_model_confirmation_exits_without_started_turn_json(
 #[tokio::test]
 async fn session_send_held_json_and_wait() {
     use fleet_core::{SessionId, TurnId, event::TurnInput};
+    use fleet_protocol::SessionStateKind::{Idle, Parked};
     use fleet_protocol::response::HELD_TURN_MESSAGE;
     use fleet_protocol::{
         ClientMessage, Cursor, Epoch, ProtoError, RequestBody, Response, ResponseBody,
@@ -3208,8 +3209,11 @@ async fn session_send_held_json_and_wait() {
     let turn = TurnId::new();
     let text = "Continue.";
     let busy = "session is busy";
-    for wait in [false, true] {
+    for (wait, guarded) in [(false, false), (false, true), (true, false)] {
         let mut args = vec!["--json", "session", "send", &session_arg, text];
+        if guarded {
+            args.extend(["--if-state", "idle,parked"]);
+        }
         if wait {
             args.push("--wait");
         }
@@ -3244,8 +3248,9 @@ async fn session_send_held_json_and_wait() {
                     panic!("expected a send");
                 };
                 assert!(
-                    matches!(send.body, RequestBody::SendTurn { session: id, input, .. }
-                    if id == session && input == TurnInput::text(text))
+                    matches!(send.body, RequestBody::SendTurn { session: id, input, options, if_busy, .. }
+                    if id == session && input == TurnInput::text(text) && !options.steer
+                        && if_busy.is_queue() && options.if_state == guarded.then(|| vec![Idle, Parked]))
                 );
                 assert_eq!(send.meta.hold_if_busy, !wait);
                 let reply = if wait {
@@ -3657,6 +3662,11 @@ async fn run_with_scripted_daemon<T>(
         peer.send(ServerMessage::Challenge(Challenge {
             nonce,
             server_protocol: ProtocolRange::CURRENT,
+            daemon_pid: None,
+            instance_id: None,
+            server_proof: None,
+            session_server_proof: None,
+            remote_server_proof: None,
         }))
         .await
         .unwrap();

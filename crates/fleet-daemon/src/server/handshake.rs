@@ -6,19 +6,27 @@
 //! before `Welcome`).
 
 use std::io;
+#[cfg(windows)]
+use std::pin::Pin;
+#[cfg(windows)]
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use fleet_protocol::{
     Auth, Challenge, ClientMessage, Codec, CodecError, GoodbyeReason, Hello, Manifest, Nonce,
-    ProtocolRange, ServerCodec, ServerMessage, Welcome,
+    ProtocolRange, RemoteSecret, ServerCodec, ServerMessage, Welcome, server_token_proof,
 };
 use futures::StreamExt as _;
+#[cfg(windows)]
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
+#[cfg(windows)]
+use tokio::time::Instant;
 use tokio_util::codec::FramedRead;
 
 use super::peer::PeerClass;
 use super::writer::write_message;
 use super::{Shared, StreamReadHalf, StreamWriteHalf};
-use crate::credentials::{ProofCheck, Served};
+use crate::credentials::{Credentials, ProofCheck, Served};
 use crate::ctx::{Caller, Evidence, ProcessIdentity, RemoteCaller, SessionCaller};
 
 /// How long a rejection `Goodbye` may take to write.
@@ -73,12 +81,108 @@ impl HandshakeError {
     }
 }
 
+type HsRes<T = ()> = Result<T, HandshakeError>;
+#[cfg(unix)]
+use self::{Duration as HsLimit, StreamReadHalf as HsRead, StreamWriteHalf as HsWrite};
+#[cfg(windows)]
+use self::{GoodbyeReason as Gr, Instant as HsLimit, ServerMessage as Sm};
+use HandshakeError::Timeout;
+#[cfg(windows)]
+type HsRead = DeadlineIo<StreamReadHalf>;
+#[cfg(windows)]
+type HsWrite = DeadlineIo<StreamWriteHalf>;
+#[cfg(windows)]
+type IoPoll<T> = Poll<io::Result<T>>;
+#[cfg(windows)]
+pub(super) struct DeadlineIo<T>(pub(super) T, pub(super) Option<Instant>);
+#[cfg(windows)]
+impl<T: Unpin> DeadlineIo<T> {
+    fn poll_op<R>(&mut self, f: impl FnOnce(Pin<&mut T>) -> IoPoll<R>) -> IoPoll<R> {
+        if self.1.is_some_and(|d| Instant::now() >= d) {
+            let err = io::Error::new(io::ErrorKind::TimedOut, "handshake timed out");
+            return Poll::Ready(Err(err));
+        }
+        f(Pin::new(&mut self.0))
+    }
+}
+#[cfg(windows)]
+impl<T: AsyncRead + Unpin> AsyncRead for DeadlineIo<T> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, b: &mut ReadBuf<'_>) -> IoPoll<()> {
+        self.get_mut().poll_op(|i| i.poll_read(cx, b))
+    }
+}
+#[cfg(windows)]
+impl<T: AsyncWrite + Unpin> AsyncWrite for DeadlineIo<T> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> IoPoll<usize> {
+        self.get_mut().poll_op(|i| i.poll_write(cx, b))
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> IoPoll<()> {
+        self.get_mut().poll_op(|i| i.poll_flush(cx))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> IoPoll<()> {
+        self.get_mut().poll_op(|i| i.poll_shutdown(cx))
+    }
+}
+#[cfg(windows)]
+impl<W: AsyncWrite + Unpin> DeadlineIo<W> {
+    pub(super) async fn write_message_until(&mut self, c: Codec, m: &Sm, d: Instant) -> HsRes {
+        if Instant::now() >= d {
+            return Err(Timeout);
+        }
+        let mut buf = bytes::BytesMut::with_capacity(256);
+        fleet_protocol::encode_message_into(&mut buf, c, m, fleet_protocol::MAX_FRAME_LEN)
+            .map_err(|err| HandshakeError::Io(io::Error::other(err)))?;
+        match with_deadline(d, self.write_all(&buf)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) if e.kind() != io::ErrorKind::TimedOut => Err(HandshakeError::Io(e)),
+            _ => Err(Timeout),
+        }
+    }
+    pub(super) async fn say_goodbye_until(&mut self, c: Codec, r: Gr, d: Instant) -> bool {
+        let cap = d.min(Instant::now() + GOODBYE_WRITE);
+        let mut buf = bytes::BytesMut::with_capacity(256);
+        let m = Sm::Goodbye { reason: r };
+        let enc = fleet_protocol::encode_message_into;
+        if Instant::now() >= cap
+            || enc(&mut buf, c, &m, fleet_protocol::MAX_FRAME_LEN).is_err()
+            || Instant::now() >= cap
+        {
+            return false;
+        }
+        self.1 = Some(cap);
+        let slp = tokio::time::sleep_until(cap);
+        tokio::select! { biased; () = slp => false, res = self.write_all(&buf) => res.is_ok() }
+    }
+}
+#[cfg(windows)]
+pub(super) async fn with_deadline<F: std::future::Future>(d: Instant, f: F) -> HsRes<F::Output> {
+    if Instant::now() >= d {
+        return Err(Timeout);
+    }
+    let t = tokio::time::sleep_until(d);
+    let v = tokio::select! { biased; () = t => return Err(Timeout), v = f => v };
+    (Instant::now() < d).then_some(v).ok_or(Timeout)
+}
+#[cfg(unix)]
+async fn send_msg(w: &mut HsWrite, c: Codec, m: &ServerMessage, d: Duration) -> HsRes {
+    write_message(w, c, m, d).await.map_err(HandshakeError::Io)
+}
+#[cfg(windows)]
+async fn send_msg(w: &mut HsWrite, c: Codec, m: &ServerMessage, d: Instant) -> HsRes {
+    w.write_message_until(c, m, d).await
+}
+
 /// Reads the next client message, mapping every failure to a rejection.
-async fn next_message(
-    reader: &mut FramedRead<StreamReadHalf, ServerCodec>,
+pub(super) async fn next_message<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut FramedRead<R, ServerCodec>,
     codec: Codec,
+    deadline: HsLimit,
 ) -> Result<ClientMessage, HandshakeError> {
-    match reader.next().await {
+    #[cfg(unix)]
+    let (item, _) = (reader.next().await, deadline);
+    #[cfg(windows)]
+    let item = with_deadline(deadline, reader.next()).await?;
+    match item {
         None => Err(HandshakeError::Closed),
         Some(Ok(Ok(msg))) => Ok(msg),
         Some(Ok(Err(failure))) => Err(HandshakeError::rejected(
@@ -86,6 +190,8 @@ async fn next_message(
             "undecodable message before Welcome",
             failure.codec,
         )),
+        #[cfg(windows)]
+        Some(Err(CodecError::Io(e))) if e.kind() == io::ErrorKind::TimedOut => Err(Timeout),
         Some(Err(CodecError::Io(e))) => Err(HandshakeError::Io(e)),
         Some(Err(_)) => Err(HandshakeError::rejected(
             GoodbyeReason::ProtocolViolation,
@@ -97,29 +203,36 @@ async fn next_message(
 
 /// Runs the handshake under `timeout`. On success the caller must raise the
 /// reader's frame limit to the full maximum.
-pub(super) async fn run(
+#[cfg(windows)]
+pub(super) async fn run_until(
     shared: &Shared,
     peer: PeerClass,
-    reader: &mut FramedRead<StreamReadHalf, ServerCodec>,
-    writer: &mut StreamWriteHalf,
-    timeout: Duration,
+    reader: &mut FramedRead<HsRead, ServerCodec>,
+    writer: &mut HsWrite,
+    deadline: Instant,
 ) -> Result<Accepted, HandshakeError> {
-    tokio::time::timeout(timeout, exchange(shared, peer, reader, writer, timeout))
-        .await
-        .map_err(|_| HandshakeError::Timeout)?
+    with_deadline(deadline, exchange(shared, peer, reader, writer, deadline)).await?
+}
+#[cfg(unix)]
+pub(super) async fn run(
+    sh: &Shared,
+    pr: PeerClass,
+    rd: &mut FramedRead<HsRead, ServerCodec>,
+    wr: &mut HsWrite,
+    to: Duration,
+) -> HsRes<Accepted> {
+    let fut = exchange(sh, pr, rd, wr, to);
+    tokio::time::timeout(to, fut).await.map_err(|_| Timeout)?
 }
 
-async fn exchange(
-    shared: &Shared,
-    peer: PeerClass,
-    reader: &mut FramedRead<StreamReadHalf, ServerCodec>,
-    writer: &mut StreamWriteHalf,
-    write_timeout: Duration,
-) -> Result<Accepted, HandshakeError> {
+pub(super) async fn read_hello(
+    reader: &mut FramedRead<HsRead, ServerCodec>,
+    deadline: HsLimit,
+) -> HsRes<(Hello, u32)> {
     // Until the Hello names a codec, answer in the default.
     let mut codec = Codec::MessagePack;
 
-    let ClientMessage::Hello(hello) = next_message(reader, codec).await? else {
+    let ClientMessage::Hello(hello) = next_message(reader, codec, deadline).await? else {
         return Err(HandshakeError::rejected(
             GoodbyeReason::ProtocolViolation,
             "expected Hello",
@@ -135,19 +248,36 @@ async fn exchange(
             codec,
         ));
     };
+    Ok((hello, protocol))
+}
+
+async fn exchange(
+    shared: &Shared,
+    peer: PeerClass,
+    reader: &mut FramedRead<HsRead, ServerCodec>,
+    writer: &mut HsWrite,
+    deadline: HsLimit,
+) -> Result<Accepted, HandshakeError> {
+    let (hello, protocol) = read_hello(reader, deadline).await?;
+    let codec = hello.codec;
 
     let nonce = Nonce::random();
-    let challenge = ServerMessage::Challenge(Challenge {
+    let challenge = ServerMessage::Challenge(build_challenge(
+        &hello,
         nonce,
-        server_protocol: ProtocolRange::CURRENT,
-    });
-    write_message(writer, codec, &challenge, write_timeout).await?;
+        shared.kernel.info().pid,
+        shared.instance_id,
+        &shared.token,
+        &shared.kernel.deps.credentials,
+        &shared.kernel.deps.remote_secret,
+    ));
+    send_msg(writer, codec, &challenge, deadline).await?;
 
     let ClientMessage::Auth(Auth {
         proof,
         session,
         remote,
-    }) = next_message(reader, codec).await?
+    }) = next_message(reader, codec, deadline).await?
     else {
         return Err(HandshakeError::rejected(
             GoodbyeReason::ProtocolViolation,
@@ -210,7 +340,7 @@ async fn exchange(
         daemon: shared.kernel.info().clone(),
         manifest: Manifest::current(),
     });
-    write_message(writer, codec, &welcome, write_timeout).await?;
+    send_msg(writer, codec, &welcome, deadline).await?;
     Ok(Accepted {
         caller: policy_caller(&lifecycle_caller, hello.client.kind),
         hello,
@@ -256,6 +386,8 @@ pub(super) fn caller_of(
     match peer {
         PeerClass::InProcess => Caller::Person,
         PeerClass::Uncertain => UNVERIFIED_OTHER,
+        #[cfg(unix)]
+        PeerClass::FailedDescendant => UNVERIFIED_CONFLICT,
         // In the session a daemon only shares (one an agent started, or a
         // shell job): its creator, proving the credential it inherited, is
         // its person; anyone else there is unverifiable.
@@ -300,7 +432,48 @@ pub(super) fn caller_of(
     }
 }
 
+/// Builds the `Challenge` frame, binding server proofs when `Hello.client_nonce` is present.
+fn build_challenge(
+    hello: &Hello,
+    nonce: Nonce,
+    daemon_pid: u32,
+    instance_id: Nonce,
+    token: &[u8],
+    credentials: &Credentials,
+    remote_secret: &RemoteSecret,
+) -> Challenge {
+    let Some(client_nonce) = hello.client_nonce else {
+        return Challenge {
+            nonce,
+            server_protocol: ProtocolRange::CURRENT,
+            daemon_pid: None,
+            instance_id: None,
+            server_proof: None,
+            session_server_proof: None,
+            remote_server_proof: None,
+        };
+    };
+    Challenge {
+        nonce,
+        server_protocol: ProtocolRange::CURRENT,
+        daemon_pid: Some(daemon_pid),
+        instance_id: Some(instance_id),
+        server_proof: Some(server_token_proof(
+            token,
+            &client_nonce,
+            &nonce,
+            daemon_pid,
+            &instance_id,
+        )),
+        session_server_proof: hello
+            .session
+            .and_then(|s| credentials.prove_session(s, &client_nonce, &nonce, daemon_pid)),
+        remote_server_proof: Some(remote_secret.server_proof(&client_nonce, &nonce, daemon_pid)),
+    }
+}
+
 /// Best-effort rejection notice.
+#[cfg_attr(windows, allow(dead_code, reason = "called on unix"))]
 pub(super) async fn say_goodbye(writer: &mut StreamWriteHalf, codec: Codec, reason: GoodbyeReason) {
     let msg = ServerMessage::Goodbye { reason };
     if let Err(error) = write_message(writer, codec, &msg, GOODBYE_WRITE).await {
@@ -517,5 +690,80 @@ mod tests {
                 evidence: Evidence::Credential,
             })
         );
+    }
+
+    #[test]
+    fn build_challenge_populates_server_proofs_when_client_nonce_present() {
+        use super::build_challenge;
+        use crate::credentials::Credentials;
+        use fleet_core::session_credential::SessionCredential;
+        use fleet_protocol::{
+            ClientInfo, ClientKind, Codec, Hello, Nonce, ProtocolRange, RemoteSecret,
+            verify_server_session_proof, verify_server_token_proof,
+        };
+
+        let (tok, remote) = (b"daemon-test-token", RemoteSecret::generate());
+        let inherited = SessionCredential::new(
+            s(9),
+            [0x66; fleet_core::session_credential::SESSION_SECRET_LEN],
+        );
+        let creds = Credentials::with_inherited(
+            Some(inherited.clone()),
+            &[std::path::PathBuf::from("other-home")],
+            std::path::Path::new("this-home"),
+        );
+        let (issued, _guard) = creds.issue(s(1));
+        let (cn, sn, inst, pid) = (Nonce([0x12; 32]), Nonce([0x34; 32]), Nonce([0x56; 32]), 777);
+        let base = Hello {
+            protocol: ProtocolRange::CURRENT,
+            codec: Codec::MessagePack,
+            client: ClientInfo {
+                kind: ClientKind::Cli,
+                name: "test".into(),
+                version: "0".into(),
+            },
+            features: Vec::new(),
+            client_nonce: None,
+            session: None,
+        };
+        let without = build_challenge(&base, sn, pid, inst, tok, &creds, &remote);
+        assert_eq!((without.daemon_pid, without.server_proof), (None, None));
+
+        let ch = |session| {
+            let h = Hello {
+                client_nonce: Some(cn),
+                session,
+                ..base.clone()
+            };
+            build_challenge(&h, sn, pid, inst, tok, &creds, &remote)
+        };
+        let c1 = ch(Some(s(1)));
+        assert_eq!((c1.daemon_pid, c1.instance_id), (Some(pid), Some(inst)));
+        assert!(verify_server_token_proof(
+            tok,
+            &cn,
+            &sn,
+            pid,
+            &inst,
+            &c1.server_proof.unwrap()
+        ));
+        assert!(verify_server_session_proof(
+            issued.secret(),
+            &cn,
+            &sn,
+            pid,
+            &c1.session_server_proof.unwrap()
+        ));
+        assert!(remote.verify_server_proof(&cn, &sn, pid, &c1.remote_server_proof.unwrap()));
+
+        let c9 = ch(Some(s(9)));
+        assert!(verify_server_session_proof(
+            inherited.secret(),
+            &cn,
+            &sn,
+            pid,
+            &c9.session_server_proof.unwrap()
+        ));
+        assert_eq!(ch(Some(s(2))).session_server_proof, None);
     }
 }

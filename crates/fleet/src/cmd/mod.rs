@@ -54,6 +54,31 @@ pub(crate) async fn run(cli: Cli) -> Result<ExitCode> {
     let ctx = Ctx::new(&cli);
     match cli.command {
         Command::Status => daemon::status(&ctx, true).await,
+        Command::Bg { session, get, argv } => {
+            use fleet_protocol::request::BackgroundAction;
+
+            let session = crate::resolve::parse_id(&session, "session")?;
+            let action = match get {
+                Some(id) => BackgroundAction::Get { id },
+                None => BackgroundAction::Start { argv },
+            };
+            let job = ctx.client().await?.background_job(session, action).await?;
+            if ctx.json {
+                crate::out::json(&job)?;
+            } else {
+                crate::out::line(&format!("{} {:?}", job.id, job.status))?;
+                for (name, tail, cut) in [
+                    ("stdout", job.stdout, job.stdout_cut),
+                    ("stderr", job.stderr, job.stderr_cut),
+                ] {
+                    if cut || !tail.is_empty() {
+                        let suffix = if cut { " (truncated)" } else { "" };
+                        crate::out::line(&format!("{name}{suffix}: {tail:?}"))?;
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Daemon { command } => daemon::run(&ctx, command).await,
         Command::Project { command } => project::run(&ctx, command).await,
         Command::Worktree { command } => worktree::run(&ctx, command).await,

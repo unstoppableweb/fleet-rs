@@ -30,6 +30,38 @@ use crate::handshake::DaemonInfo;
 use crate::page::Page;
 use crate::routing::{AccountProxy, AccountProxyResult, EndpointInfo, EndpointTest, SessionRoute};
 
+/// Daemon job state. Exit code zero means success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    Running,
+    Exited(i32),
+    Signaled(i32),
+    Unknown,
+    TimedOut,
+    ReapUnconfirmed,
+}
+
+/// Owner-only result. Output tails are empty until completion.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundJob {
+    pub id: String,
+    pub status: JobStatus,
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_cut: bool,
+    pub stderr_cut: bool,
+}
+
+impl std::fmt::Debug for BackgroundJob {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("BackgroundJob")
+            .field("id", &self.id)
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Coarse readiness of a permitted managed MCP server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -89,7 +121,8 @@ pub enum CompactThreadStatus {
 pub struct SessionCreateReceipt {
     /// The session that was created, even if its prompt was refused.
     pub session: Session,
-    /// The exact accepted turn, or the refusal. Absent when there was no prompt.
+    /// The exact accepted turn or the submission error. Absent when there was
+    /// no prompt or the replayed receipt does not contain its outcome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_turn: Option<Result<TurnId, ProtoError>>,
 }
@@ -755,6 +788,8 @@ pub struct AcpFencePage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ResponseBody {
+    /// Answer to `background_job`.
+    BackgroundJob(BackgroundJob),
     /// Answer to `ping`.
     Pong,
     /// Generic success with no payload.
@@ -796,7 +831,7 @@ pub enum ResponseBody {
     Sessions(Page<Session>),
     /// Answer to `get_session` and `create_session`.
     Session(Session),
-    /// Answer to `create_session_with_turn`.
+    /// Answer to `create_session_with_turn` or `create_session` with `meta.include_initial_turn`.
     SessionCreated(SessionCreateReceipt),
     /// A create result and a live subscription registered before the session opened.
     SessionCreatedAndSubscribed {
@@ -948,6 +983,8 @@ pub enum ResponseBody {
     CanopyAccount(fleet_core::canopy::CanopyAccount),
     /// Answer to the Remote Control methods.
     RemoteControl(fleet_core::remote::RemoteControl),
+    /// Answer to `get_remote_messaging` and `set_remote_messaging`.
+    RemoteMessaging(fleet_core::remote::RemoteMessaging),
     /// The one-time answer to `open_remote_pairing`. `Debug` redacts the link.
     RemotePairingLink(fleet_core::remote::RemotePairingLink),
     /// Authorization URL and attempt deadline.

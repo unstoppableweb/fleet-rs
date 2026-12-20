@@ -2340,8 +2340,13 @@ async fn rpc_with_variants<R: serde::de::DeserializeOwned>(
                 .collect()
         })
         .unwrap_or_default();
-    let reply = serde_json::from_value(reply)
-        .map_err(|e| HarnessError::Protocol(format!("{method}: {e}")))?;
+    let reply = serde_json::from_value(reply).map_err(|error| {
+        let mut message = format!("{method}: {error}");
+        if let Some(publications) = &launch.conn.publications {
+            publications.redact(&mut message);
+        }
+        HarnessError::Protocol(message)
+    })?;
     if let Some(restore) = restore {
         restore.slot.confirm_restore();
         if let Some(settlement) = restore.settlement {
@@ -3199,9 +3204,18 @@ pub(crate) async fn open(
         if !choice.offered_by(&session.advertised().selects.unwrap_or_default()) {
             return Err(reject_open(select_error().not_dispatched()).await);
         }
-        let mut options = session.shared.options.lock();
-        options.select.clone_from(&spec.select);
-        options.select_offered = isolate(&mut options.values, choice);
+        let has_primary = {
+            let mut options = session.shared.options.lock();
+            options.select.clone_from(&spec.select);
+            options.select_offered = isolate(&mut options.values, choice);
+            if required {
+                isolate(&mut options.replied, choice);
+            }
+            current_of(&options.replied, Named::Model).is_some()
+        };
+        if required && !has_primary {
+            return Err(reject_open(select_error().not_dispatched()).await);
+        }
     }
     let deadline = ownership.open_deadline;
     let mut _early = None;
@@ -3296,7 +3310,8 @@ pub(crate) async fn open(
         if !matches!(tokio::time::timeout_at(deadline, apply).await, Ok(Some(()))) {
             return Err(reject_open(select_error().not_dispatched()).await);
         }
-    } else if creating && startup_effort_check == StartupEffortCheck::Open {
+    }
+    if creating && startup_effort_check == StartupEffortCheck::Open {
         let deadline = ownership.open_deadline.min(Instant::now() + CONFIRM_BUDGET);
         match session.confirm_startup_effort(deadline).await {
             Ok(Some(hold)) => model_report = Some(hold),
@@ -4537,9 +4552,9 @@ fn advertised_selects(
     options: &[SessionConfigOption],
     defaults_known: bool,
 ) -> Vec<fleet_core::capabilities::SelectOptionInfo> {
+    use crate::catalog::MAX_CHOICES;
     use fleet_core::capabilities::{SelectOptionInfo, SelectValueInfo};
     const MAX_OPTIONS: usize = 8;
-    const MAX_CHOICES: usize = 32;
     const MAX_TEXT_BYTES: usize = 256;
 
     options
@@ -4664,7 +4679,9 @@ fn model_request(
         let method = "session/set_config_option";
         let reply = if let Some(conn) = guarded_connection {
             sent.block_task().await.map_err(|e| {
-                if agent_client_protocol::is_incoming_transport_closed(&e) {
+                if agent_client_protocol::is_connection_terminated(&e)
+                    || agent_client_protocol::is_incoming_transport_closed(&e)
+                {
                     conn.settings_fence.transport_closed();
                 }
                 map_rpc_error(&e, method, &caps)
@@ -7171,69 +7188,56 @@ impl Actor {
     }
 
     fn on_update(&mut self, raw: &serde_json::Value, progress: &mut bool) {
-        match SessionUpdate::deserialize(raw) {
-            Ok(update) => {
-                match &update {
-                    SessionUpdate::AgentMessageChunk(_)
-                    | SessionUpdate::AgentThoughtChunk(_)
-                    | SessionUpdate::ToolCall(_)
-                    | SessionUpdate::ToolCallUpdate(_)
-                    | SessionUpdate::Plan(_) => *progress = true,
-                    SessionUpdate::AvailableCommandsUpdate(u) => {
-                        self.record_commands(u);
-                    }
-                    SessionUpdate::CurrentModeUpdate(u) => {
-                        let id = u.current_mode_id.to_string();
-                        let mut modes = self.shared.modes.lock();
-                        modes.current = Some(id.clone());
-                        modes.confirmed = Some(id.clone());
-                        drop(modes);
-                        self.note_mode_id(&id);
-                    }
-                    SessionUpdate::ConfigOptionUpdate(u) => {
-                        // The cache follows; a guarded prompt still asks.
-                        let mut options = self.shared.options.lock();
-                        options.values.clone_from(&u.config_options);
-                        let cache = &mut *options;
-                        if let Some(choice) = &cache.select {
-                            cache.select_offered = isolate(&mut cache.values, choice);
-                        }
-                        #[cfg(feature = "test-support")]
-                        if let Some(gate) = &self.shared.agent.config_values_gate {
-                            gate(self.shared.options.is_locked());
-                        }
-                        let surface = derive_mode_surface(None, Some(&u.config_options));
-                        if !matches!(surface.kind, ModeKind::None) {
-                            let current = surface.current.clone();
-                            *self.shared.modes.lock() = surface;
-                            drop(options);
-                            if let Some(id) = current {
-                                self.note_mode_id(&id);
-                            }
-                        }
-                    }
-                    SessionUpdate::UsageUpdate(u) => {
-                        self.last_context = Some(u.used);
-                        self.last_context_window = Some(u.size);
-                    }
-                    _ => {}
+        if let Ok(update) = SessionUpdate::deserialize(raw) {
+            match &update {
+                SessionUpdate::AgentMessageChunk(_)
+                | SessionUpdate::AgentThoughtChunk(_)
+                | SessionUpdate::ToolCall(_)
+                | SessionUpdate::ToolCallUpdate(_)
+                | SessionUpdate::Plan(_) => *progress = true,
+                SessionUpdate::AvailableCommandsUpdate(u) => {
+                    self.record_commands(u);
                 }
-                self.norm.update(update, &mut self.out);
+                SessionUpdate::CurrentModeUpdate(u) => {
+                    let id = u.current_mode_id.to_string();
+                    let mut modes = self.shared.modes.lock();
+                    modes.current = Some(id.clone());
+                    modes.confirmed = Some(id.clone());
+                    drop(modes);
+                    self.note_mode_id(&id);
+                }
+                SessionUpdate::ConfigOptionUpdate(u) => {
+                    // The cache follows; a guarded prompt still asks.
+                    let mut options = self.shared.options.lock();
+                    options.values.clone_from(&u.config_options);
+                    let cache = &mut *options;
+                    if let Some(choice) = &cache.select {
+                        cache.select_offered = isolate(&mut cache.values, choice);
+                    }
+                    #[cfg(feature = "test-support")]
+                    if let Some(gate) = &self.shared.agent.config_values_gate {
+                        gate(self.shared.options.is_locked());
+                    }
+                    let surface = derive_mode_surface(None, Some(&u.config_options));
+                    if !matches!(surface.kind, ModeKind::None) {
+                        let current = surface.current.clone();
+                        *self.shared.modes.lock() = surface;
+                        drop(options);
+                        if let Some(id) = current {
+                            self.note_mode_id(&id);
+                        }
+                    }
+                }
+                SessionUpdate::UsageUpdate(u) => {
+                    self.last_context = Some(u.used);
+                    self.last_context_window = Some(u.size);
+                }
+                _ => {}
             }
-            Err(error) => {
-                let kind = raw
-                    .get("sessionUpdate")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("?");
-                tracing::debug!(%error, kind, "undecodable session update");
-                unknown(
-                    &mut self.out,
-                    &format!(
-                        "undecodable session update `{}`",
-                        kind.chars().take(64).collect::<String>()
-                    ),
-                );
-            }
+            self.norm.update(update, &mut self.out);
+        } else {
+            tracing::debug!("undecodable session update");
+            unknown(&mut self.out, "undecodable session update");
         }
     }
 
@@ -8854,13 +8858,14 @@ impl Actor {
             .stall_timeout()
             .min(Duration::from_secs(10));
         let reply_limit = self.tuning.close_timeout.min(Duration::from_secs(5));
+        let end = started + STORE_TIMEOUT + local_limit + reply_limit;
         let mut attempt = None;
         let mut exit_settlement = None;
         if let Some(journal) = &self.shared.journal
             && !self.shared.unresolved_open.load(Ordering::Acquire)
         {
-            let bound = (started + STORE_TIMEOUT + local_limit + reply_limit + STORE_TIMEOUT)
-                .saturating_duration_since(Instant::now());
+            let due = end + STORE_TIMEOUT;
+            let bound = due.saturating_duration_since(Instant::now());
             let deadline = fleet_core::Timestamp(
                 fleet_core::Timestamp::now()
                     .0
@@ -8891,6 +8896,9 @@ impl Actor {
         let deadline = self.shared.conn.control_deadline(
             (Instant::now() + local_limit).min(started + STORE_TIMEOUT + local_limit),
         );
+        if timed_out {
+            self.shared.conn.limit_watchdog_drain(deadline);
+        }
         let (unstarted, drained) = self
             .drain_queue(rx, process, connection_lost, &mut waiters, deadline)
             .await;
@@ -8989,8 +8997,7 @@ impl Actor {
                 .await
                 .unwrap_or(false);
         }
-        let reply_deadline =
-            (Instant::now() + reply_limit).min(started + STORE_TIMEOUT + local_limit + reply_limit);
+        let reply_deadline = (Instant::now() + reply_limit).min(end);
         let mut settled = !native_close;
         let mut close_dispatched = false;
         let mut close_confirmed = false;
@@ -9070,6 +9077,13 @@ impl Actor {
         {
             journal.journal.remember_closed(key, *id);
         }
+        if timed_out && emit && !close_confirmed {
+            self.shared.release_wire();
+            let until = self.shared.conn.control_deadline(end);
+            let reap = self.shared.conn.prompts.wait_for_exit();
+            let _ = tokio::time::timeout_at(until, reap).await;
+        }
+        let commit_by = Instant::now().min(end) + STORE_TIMEOUT;
         let committed = attempt.map(|(key, attempt)| {
             let (committed, received) = oneshot::channel();
             let outcome = error.as_ref().map_or(Ok(()), |reason| {
@@ -9082,9 +9096,7 @@ impl Actor {
                 key: key.clone(),
                 attempt,
                 outcome,
-                commit_before: (Instant::now() + STORE_TIMEOUT)
-                    .min(started + STORE_TIMEOUT + local_limit + reply_limit + STORE_TIMEOUT)
-                    .into_std(),
+                commit_before: commit_by.into_std(),
                 committed,
             });
             (received, key, attempt)
@@ -9094,7 +9106,17 @@ impl Actor {
         }
         if emit {
             let event = self.shared.conn.prompts.exit_event(close_confirmed, error);
-            emit = if Instant::now() >= deadline {
+            emit = if timed_out && matches!(event, HarnessEvent::Exited { .. }) {
+                let conn = &self.shared.conn;
+                let mut sent = false;
+                let send = self.sink.send_durable_with(|| {
+                    let cutoff = conn.control_deadline(commit_by);
+                    sent = Instant::now() < cutoff;
+                    sent.then_some(event)
+                });
+                let _ = tokio::time::timeout_at(conn.control_deadline(commit_by), send).await;
+                sent
+            } else if Instant::now() >= deadline {
                 self.sink.try_send(event)
             } else {
                 matches!(
@@ -9104,9 +9126,14 @@ impl Actor {
             };
         }
         if let Some((committed, key, attempt)) = committed {
+            let ack_by = if timed_out {
+                commit_by
+            } else {
+                Instant::now() + STORE_TIMEOUT
+            };
             let confirmed = emit
                 && matches!(
-                    tokio::time::timeout(STORE_TIMEOUT, committed).await,
+                    tokio::time::timeout_at(ack_by, committed).await,
                     Ok(Ok(true))
                 );
             if let Some(journal) = &self.shared.journal {
@@ -9529,6 +9556,20 @@ mod tests {
         options[1] = select("chat_model", Model, "fast", &[("fast", "Fast")]);
         let choice = find_model(&options, "fast");
         assert!(choice.is_some_and(|model| model.config_id == "chat_model"));
+    }
+
+    #[test]
+    fn live_select_choice_limit() {
+        use SessionConfigOptionCategory::Model;
+
+        let ids: Vec<_> = (0..1025).map(|index| index.to_string()).collect();
+        let choices: Vec<_> = ids.iter().map(|id| (id.as_str(), "Choice")).collect();
+        let offers = |count: usize| {
+            let option = select("extra", Model, "0", &choices[..count]);
+            advertised_selects(&[option], true)
+        };
+        assert_eq!(offers(1024)[0].values.len(), 1024);
+        assert_eq!(offers(1025), Vec::new());
     }
 
     #[test]

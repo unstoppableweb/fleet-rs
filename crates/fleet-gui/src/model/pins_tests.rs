@@ -270,3 +270,51 @@ fn pinned_section_membership_selection_and_counts_per_node_kind() {
         assert!(m.selected_ix().is_some(), "selected row shown after {name}");
     }
 }
+
+#[test]
+fn selecting_another_filtered_result_clears_pinned_from() {
+    let (mut m, f) = fleet();
+    select_copy(&mut m, NodeKey::Session(f.b.id));
+    m.update_nav_filter(|fl| fl.projects = vec![f.p]);
+    m.flush();
+    let c_ix = m
+        .rows()
+        .iter()
+        .position(|r| r.key == NodeKey::Session(f.c))
+        .expect("filtered row for c");
+    m.select_ix(c_ix);
+    let b_ix = m
+        .rows()
+        .iter()
+        .position(|r| r.key == NodeKey::Session(f.b.id))
+        .expect("filtered row for b");
+    m.select_ix(b_ix);
+    m.update_nav_filter(|fl| fl.projects.clear());
+    m.flush();
+    assert_eq!(
+        m.selected_key(),
+        Some(NodeKey::Session(f.b.id)),
+        "clearing the filter must not resurrect stale pinned_from"
+    );
+    assert!(m.selected_ix().is_some());
+}
+
+#[test]
+fn pinning_last_unpinned_idle_child_while_filtering_selects_tree_group() {
+    let (mut m, f) = fleet();
+    select_copy(&mut m, NodeKey::IdleGroup(f.b.id));
+    m.update_nav_filter(|fl| fl.query = "zzqqxx".into());
+    m.flush();
+    let mut x = m.session(f.x).expect("x").clone();
+    x.pinned = true;
+    m.upsert_session(x);
+    m.flush();
+    m.update_nav_filter(|fl| fl.query.clear());
+    m.flush();
+    assert_eq!(
+        m.selected_key(),
+        Some(NodeKey::IdleGroup(f.b.id)),
+        "must land on surviving tree IdleGroup when pinned IdleGroup disappears"
+    );
+    assert!(m.selected_ix().is_some());
+}

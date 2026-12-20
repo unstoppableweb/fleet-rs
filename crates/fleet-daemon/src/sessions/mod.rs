@@ -77,6 +77,7 @@ mod implement_restart_tests;
 mod index;
 pub(crate) use index::Generation as ActorLife;
 mod interrupted;
+mod jobs;
 mod lifecycle;
 mod open;
 mod ops;
@@ -114,6 +115,7 @@ use fleet_protocol::page::{Page, PageRequest};
 use fleet_protocol::request::{CreateSession, SessionFilter, StopScope};
 use fleet_store::Store;
 
+use crate::credentials::{ToolBusy, ToolRetry};
 use crate::ctx::{Caller, OpenOrigin, RequestCtx};
 use crate::error::{ServiceError, ServiceResult, UnsentCause};
 use crate::kernel::{Deps, DriverRegistry};
@@ -128,6 +130,7 @@ pub use hooks::{
     OpenGrant, PreparedTurn, Reopen, ReopenId, SessionEnd, SessionHooks, SharedHooks, TurnClaim,
     TurnEnd, TurnEndSource, TurnFrom, TurnRider, UsageLimitHit,
 };
+pub(crate) use index::Generation as MailActor;
 use open::OpenRequest;
 pub use read::{OpenSnapshot, SessionDetail};
 use tabs::RowPatch;
@@ -136,6 +139,10 @@ pub use turn_signal::{
     EndedTurn, INGEST_CLAUDE_ACP_ID, INGEST_CODEX_ACP_ID, IngestProvider, IngestStatus, IngestTap,
     TurnSignalTap,
 };
+
+pub(crate) type ModelEffort = (Option<CompactString>, Option<CompactString>);
+type SettingsCapture = Arc<std::sync::OnceLock<ModelEffort>>;
+type RetryRoute = (Option<u64>, Option<CompactString>);
 
 #[cfg(test)]
 pub(crate) static FAIL_WAIT_EXPIRY_READ: std::sync::LazyLock<crate::test_gate::FailOnce> =
@@ -547,6 +554,11 @@ impl SessionManager {
         &self.env.barrier_gate
     }
 
+    #[cfg(test)]
+    pub(crate) fn before_settings_edit(&self) -> &crate::test_gate::Gate {
+        &self.env.before_settings_edit
+    }
+
     /// Drops every kept implement attempt outcome, as the pruning timer does
     /// once they are old.
     #[cfg(test)]
@@ -735,31 +747,57 @@ impl SessionManager {
         self.env.index.live(id).map(|live| live.fleet_tools)
     }
 
-    pub(crate) fn tool_caller(&self, caller: &Caller, generation: Option<u64>) -> Option<Session> {
-        self.with_tool_caller(caller, generation, Session::clone)
+    pub(crate) async fn tool_caller(
+        &self,
+        caller: &Caller,
+        generation: Option<u64>,
+    ) -> ServiceResult<Session> {
+        let mut retry = ToolRetry::default();
+        std::future::poll_fn(|cx| {
+            retry.poll(cx, ServiceError::run_tool_unauthorized, |retry, _| {
+                self.with_tool_caller(retry, caller, generation, Session::clone)
+            })
+        })
+        .await
     }
 
     // The callback runs under the live index, session row, and credential guards.
     pub(crate) fn with_tool_caller<T>(
         &self,
+        retry: &mut ToolRetry,
         caller: &Caller,
         generation: Option<u64>,
         use_caller: impl FnOnce(&Session) -> T,
-    ) -> Option<T> {
-        let id = *caller.session()?;
-        let generation = generation?;
+    ) -> Result<Option<T>, ToolBusy> {
+        let (Some(&id), Some(generation)) = (caller.session(), generation) else {
+            return Ok(None);
+        };
         let credentials = &self.env.deps.credentials;
-        self.env.index.with_live(id, |live| {
-            if !live.tool_grant || live.credential_generation != Some(generation) {
-                return None;
-            }
-            live.with_shown_row(|session| {
-                if !session.state.is_live() {
-                    return None;
+        credentials.with_tool_probe(retry, caller, generation, |probed| {
+            self.env.index.try_with_live(id, |live| {
+                if !live.tool_grant || live.credential_generation != Some(generation) {
+                    return Ok(None);
                 }
-                credentials.with_run_tool_authority(caller, generation, || use_caller(session))
+                live.try_with_shown_row(|session| {
+                    if !session.state.is_live() {
+                        return Ok(None);
+                    }
+                    probed.try_with_authority(None, || Some(use_caller(session)))
+                })
             })
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_tool_row_for_test(&self, id: SessionId, held: impl FnOnce()) {
+        let live = self.env.index.live(id).unwrap();
+        let _row = live.row.lock();
+        held();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_tool_locks_free(&self, id: SessionId) {
+        self.env.index.check_tool_locks_free(id);
     }
 
     #[cfg(test)]
@@ -933,6 +971,33 @@ impl SessionManager {
             .map(|(turn, _, life)| (turn, life))
     }
 
+    pub(crate) async fn send_queued_mail(
+        &self,
+        ctx: &RequestCtx,
+        id: SessionId,
+        input: TurnInput,
+        provenance: Provenance,
+        guard: crate::reach::SendGuard,
+        mail: crate::broker::MailClaimHandle,
+    ) -> ServiceResult<(TurnId, ActorLife)> {
+        let origin = OpenOrigin::from_turn(&ctx.caller, &provenance);
+        self.env
+            .send_turn_inner(
+                id,
+                input,
+                provenance,
+                OpenRequest::new(&create::wait_of(ctx), &ctx.cancel, origin),
+                None,
+                ops::TurnPlan {
+                    guard: Some(guard),
+                    mail: Some(mail),
+                    ..ops::TurnPlan::default()
+                },
+            )
+            .await
+            .map(|(turn, _, life)| (turn, life))
+    }
+
     pub async fn send_turn_with_options(
         &self,
         ctx: &RequestCtx,
@@ -1067,6 +1132,7 @@ impl SessionManager {
                     usage_stop,
                     riders: Vec::new(),
                     delivery: None,
+                    mail: None,
                     restart_continuation: None,
                     turn: Some(turn),
                     held_first,
@@ -1876,6 +1942,40 @@ impl SessionManager {
             .await
     }
 
+    pub(crate) async fn restore_followup_settings(
+        &self,
+        id: SessionId,
+        (model, effort): ModelEffort,
+        expected: ModelEffort,
+    ) -> ServiceResult<Session> {
+        let undo = |old, to| {
+            if &old == to {
+                Change::Keep
+            } else {
+                Change::of(old)
+            }
+        };
+        let mut retries = 3;
+        loop {
+            let edit = self.env.update_settings_from(
+                id,
+                undo(model.clone(), &expected.0),
+                undo(effort.clone(), &expected.1),
+                None,
+                None,
+                None,
+                (false, crate::ctx::OpenOrigin::Internal),
+                Some(Arc::new(expected.clone().into())),
+            );
+            match edit.await {
+                Err(error) if retries > 0 && error.code == fleet_protocol::ErrorCode::Conflict => {
+                    retries -= 1;
+                }
+                result => return result,
+            }
+        }
+    }
+
     /// [`SessionManager::update_settings`] from a request: `by_person` is the
     /// caller's class (`Caller::is_person`), never a flag the caller sets.
     /// Only the person's model choice ends a harness's model fault.
@@ -1919,6 +2019,7 @@ impl SessionManager {
                 speed,
                 None,
                 (caller.is_person(), caller.open_origin()),
+                None,
             )
             .await
     }
@@ -2009,11 +2110,25 @@ impl SessionManager {
         id: SessionId,
         model: Change<CompactString>,
         reasoning_effort: Change<CompactString>,
-        guard: crate::reach::SendGuard,
-    ) -> ServiceResult<Session> {
-        self.env
-            .update_settings_guarded(id, model, reasoning_effort, None, None, Some(guard), false)
-            .await
+        guard: Option<crate::reach::SendGuard>,
+    ) -> ServiceResult<(Session, Option<ModelEffort>)> {
+        let capture = SettingsCapture::default();
+        let origin = (false, crate::ctx::OpenOrigin::Internal);
+        let pair = Some(capture.clone());
+        let row = self
+            .env
+            .update_settings_from(id, model, reasoning_effort, None, None, guard, origin, pair)
+            .await?;
+        let old = capture
+            .get()
+            .filter(|(name, level)| name != &row.model || level != &row.reasoning_effort);
+        Ok((row, old.cloned()))
+    }
+
+    pub(crate) async fn retry_route(&self, row: &Session) -> Option<RetryRoute> {
+        let endpoints = &self.env.deps.endpoints;
+        let model = row.model.as_ref();
+        endpoints.retry_route(row.endpoint, model).await
     }
 
     #[cfg(feature = "test-support")]
@@ -2144,15 +2259,16 @@ impl SessionManager {
         })
     }
 
-    pub(crate) fn accepts_idle_mail(&self, id: SessionId, allow_pending: bool) -> bool {
-        self.env.index.live(id).is_some_and(|live| {
+    pub(crate) fn idle_mail_actor(&self, id: SessionId, allow_pending: bool) -> Option<MailActor> {
+        self.env.index.live(id).and_then(|live| {
             let row = live.row.lock();
             let phase = live.phase();
             // An idle row can precede actor readiness. Let wakes use the actor queue.
-            !row.hidden
+            (!row.hidden
                 && row.state == SessionState::Idle
                 && (phase == index::Phase::Idle
-                    || (allow_pending && phase != index::Phase::Closing))
+                    || (allow_pending && phase != index::Phase::Closing)))
+                .then(|| live.generation.clone())
         })
     }
 

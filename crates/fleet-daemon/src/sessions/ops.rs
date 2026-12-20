@@ -71,6 +71,7 @@ pub(super) struct FirstTurnSpec {
     pub(super) usage_stop: Option<UsageStopGuard>,
     pub(super) riders: Vec<super::TurnRider>,
     pub(super) delivery: Option<super::hooks::PendingTurnClaim>,
+    pub(super) mail: Option<crate::broker::MailClaimHandle>,
     /// A scheduled send (see [`TurnPlan::scheduled`]).
     pub(super) scheduled: bool,
     retry_busy: bool,
@@ -103,6 +104,7 @@ impl From<FirstTurn> for FirstTurnSpec {
             usage_stop: turn.usage_stop,
             riders: turn.riders,
             delivery: turn.delivery,
+            mail: turn.mail,
             scheduled: turn.scheduled,
             retry_busy: turn.retry_busy,
             interactive_person: turn.interactive_person,
@@ -360,6 +362,7 @@ pub(super) struct TurnPlan {
     /// Independently guarded blocks already merged into the input.
     pub(super) riders: Vec<super::TurnRider>,
     pub(super) delivery: Option<super::hooks::PendingTurnClaim>,
+    pub(super) mail: Option<crate::broker::MailClaimHandle>,
     /// The interruption generation a restart continuation continues (it
     /// folds held reports in while keeping `System` provenance).
     pub(super) restart_continuation: Option<Timestamp>,
@@ -488,6 +491,7 @@ impl Env {
                                         dispatch_fence: plan.dispatch_fence.clone(),
                                         riders: plan.riders.clone(),
                                         delivery: plan.delivery.clone(),
+                                        mail: plan.mail.clone(),
                                         cancel: request.caller.clone(),
                                         reply,
                                     }))
@@ -868,6 +872,7 @@ impl Env {
         let mut plan = plan;
         let pending = session.handoff.as_ref().and_then(|h| h.pending.as_ref());
         plan.hand_off = pending.is_some()
+            && !matches!(&plan.dispatch_fence, Some(fence) if fence.capacity.is_some())
             && super::handoff::may_hand_off(
                 &provenance,
                 options.is_some_and(|o| o.if_state.is_some()),
@@ -1088,7 +1093,11 @@ impl Env {
             .live(id)
             .map_or(session.permission_mode, |live| live.autonomy().ceiling);
         let preflight_input = Box::new(input.clone());
-        let prepared = if plan.held_first() {
+        let capacity_retry =
+            matches!(&plan.dispatch_fence, Some(fence) if fence.capacity.is_some());
+        let prepared = if capacity_retry {
+            PreparedTurn::unchanged(input)
+        } else if plan.held_first() {
             self.prepare_restart_turn(id, input, ceiling)
         } else {
             let receiver = (session.parent.is_none(), false);
@@ -1113,6 +1122,7 @@ impl Env {
             choice_authority: None,
             usage_stop: plan.usage_stop,
             riders: plan.riders,
+            mail: plan.mail,
             delivery: plan.delivery.or_else(|| {
                 prepared
                     .claim
@@ -1320,7 +1330,7 @@ impl Env {
                             floor,
                             Timestamp::now(),
                         );
-                        if notice.code == crate::scheduled::RETRY_EXHAUSTED_CODE {
+                        if crate::scheduled::retain_retry_notice(&notice) {
                             return emitter.retain_notice(self.store(), notice).await;
                         }
                         emitter.emit(EventKind::Notice { notice });
@@ -1466,6 +1476,7 @@ impl Env {
             let hold = self.source_uses.compact(id)?;
             match Box::pin(self.prepare_handoff(&session, &turn.input)).await {
                 Ok((target, mut open)) => {
+                    self.jobs.stop(id).await;
                     if let Some(notice) = self.handoff_transcript_notice(id).await {
                         open_notices.push(notice);
                     }
@@ -1718,6 +1729,7 @@ impl Env {
                 usage_stop: f.usage_stop,
                 riders: f.riders,
                 delivery: f.delivery,
+                mail: f.mail,
                 announce_failure: f.announce_failure,
                 confirm_startup_effort: f.confirm_startup_effort,
                 scheduled: f.scheduled,
@@ -2197,6 +2209,9 @@ impl Env {
         }
         // In progress until the write is done, as for any cold mode change.
         let lowering = self.cold_lowering(before, row.permission_mode)?;
+        if lowering.is_some() {
+            self.jobs.stop(id).await;
+        }
         self.store()
             .write(WriteCmd::UpsertSession(row.clone()))
             .await?;
@@ -2356,6 +2371,9 @@ impl Env {
         row.pending_plan = None;
         // In progress until the write is done, as for any cold mode change.
         let lowering = self.cold_lowering(before, row.permission_mode)?;
+        if lowering.is_some() {
+            self.jobs.stop(id).await;
+        }
         self.store()
             .write(WriteCmd::UpsertSession(row.clone()))
             .await?;

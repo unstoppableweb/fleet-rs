@@ -138,6 +138,8 @@ icons! {
     Focus => "lucide" / "focus",
     /// A message from a board (a labelled CLI sender).
     SquareKanban => "lucide" / "square-kanban",
+    /// The sidebar's filter menu.
+    ListFilter => "lucide" / "list-filter",
     /// Pause.
     Pause => "lucide" / "pause",
     /// A pinned worktree or session; Pin in a row menu.

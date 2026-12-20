@@ -12,6 +12,7 @@
 //!   disconnected instead of pinning a queue and a task forever.
 
 use std::sync::Arc;
+use std::task::{Context, ready};
 use std::time::Duration;
 use std::{future::poll_fn, io, pin::Pin};
 
@@ -25,6 +26,7 @@ use tokio::io::{AsyncWrite as _, AsyncWriteExt as _};
 use tokio::sync::{mpsc, watch};
 
 use super::StreamWriteHalf;
+use crate::credentials::ToolRetry;
 use crate::{ctx::Caller, error::ServiceError, sessions::SessionManager};
 
 /// Most messages encoded into the buffer before it is written out.
@@ -264,11 +266,12 @@ async fn flush(
         let mut count = 0;
         if let Some((reply, codec)) = check {
             let mut refused = false;
+            let mut retry = ToolRetry::default();
             let mut stop = reply.list.as_ref().map(|list| Box::pin(list.stopped()));
             // The socket may wait before it accepts the first byte.
             count = poll_fn(|cx| {
                 let wake = stop.as_mut().map(|wait| wait.as_mut().poll(cx));
-                let mut write = |bytes: &[u8]| {
+                let mut write = |cx: &mut Context<'_>, bytes: &[u8]| {
                     #[cfg(all(test, unix))]
                     std::task::ready!(
                         RUN_TOOL_POLL
@@ -280,15 +283,26 @@ async fn flush(
                 if !refused {
                     let result = match (&reply.list, wake) {
                         (_, Some(std::task::Poll::Ready(error))) => Err(error),
-                        (Some(list), _) => {
-                            list.release(&reply.sessions, &reply.caller, reply.generation, || {
-                                write(buf)
-                            })
-                        }
-                        (None, _) => reply
-                            .sessions
-                            .with_tool_caller(&reply.caller, reply.generation, |_| write(buf))
-                            .ok_or_else(ServiceError::run_tool_unauthorized),
+                        (Some(list), _) => ready!(list.release(
+                            cx,
+                            &mut retry,
+                            &reply.sessions,
+                            &reply.caller,
+                            reply.generation,
+                            |cx| write(cx, buf)
+                        )),
+                        (None, _) => ready!(retry.poll(
+                            cx,
+                            ServiceError::run_tool_unauthorized,
+                            |retry, cx| {
+                                reply.sessions.with_tool_caller(
+                                    retry,
+                                    &reply.caller,
+                                    reply.generation,
+                                    |_| write(cx, buf),
+                                )
+                            }
+                        )),
                     };
                     let error = match result {
                         Ok(result) => return result,
@@ -299,7 +313,7 @@ async fn flush(
                     buf.clear();
                     encode_or_substitute(buf, codec, &Outbound::response(error));
                 }
-                write(buf)
+                write(cx, buf)
             })
             .await?;
             if count == 0 {
@@ -668,6 +682,8 @@ mod tests {
                 version: "test".into(),
             },
             features: vec![fleet_protocol::handshake::feature::SESSION_ACCOUNTS.into()],
+            client_nonce: None,
+            session: None,
         };
         assert!(
             !account_labels_allowed(&hello, true),

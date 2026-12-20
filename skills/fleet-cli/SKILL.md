@@ -74,11 +74,14 @@ project   a repository fleet knows (it keeps its own bare mirror)
   run `fleet session resume`. A missing or unreadable program counts as no change.
 - The `fleet status` running count can be zero before an accepted turn starts.
   Use `fleet session send --wait` to wait for the turn that the send accepts.
-- **`idle+bg` (and `running+bg`)** in a STATE column: the agent has background work it
-  started still running (a shell job such as a polling loop or a gate script, or a
-  background subagent). `idle+bg` is *not* finished: the agent is between turns, waiting
-  on that work, and Claude Code starts a new turn when it ends. A bare `idle` means
-  the agent has no background tasks of its own; it can still have working delegates.
+- **`idle+bg` and `running+bg`** mean Fleet tracks background work.
+  `idle+bg` is not finished: the agent is between turns, and Claude Code
+  starts a new turn when the background work ends.
+  Bare `idle` means no harness-reported work on this seat. Delegates can
+  still be busy. `cmd &` and `nohup cmd &` alone do not prevent
+  parking or wake you. A park does not prove exit. Check before
+  restarting work. In Claude Code, use Bash with `run_in_background`
+  set to `true` or a non-ambient Monitor for tracked work.
   `fleet session tree` shows delegates separately. The GUI includes working delegates
   in its waiting state; CLI `+bg` and MCP `background` report only the agent's own tasks. `fleet session show <ses>` lists the tasks (kind, how long, a
   scrubbed one-line description, and the token a forced handoff names with `--stop`) and
@@ -86,6 +89,17 @@ project   a repository fleet knows (it keeps its own bare mirror)
   work keeps a session from being parked; if the agent exits with tasks still listed
   the list is cleared and the transcript gets a `background_work_ended` notice. Only
   Claude Code reports background work today; Codex and ACP sessions never show `+bg`.
+- **Daemon jobs** (Linux and macOS) are separate from `+bg`. Use
+  `fleet bg <ses> -- <program> [args...]` in a live `full_access` session.
+  Only the local person or that session's verified full-access agent can do this.
+  No sandbox or implicit shell: session cwd, null stdin, only `PATH=/usr/bin:/bin`.
+  Keep the returned ID. Idle parking does not stop the job. `fleet watch`
+  reports completion and Fleet tries to wake the session with a system turn.
+  If busy, check `fleet bg <ses> --get <id>` (`--json` for status, stdout,
+  stderr and truncation flags). Exit 0 means the RPC succeeded, not the job.
+  Limits: four running per owner, 64 total, 30 minutes; last 16 results for
+  15 minutes, 4 KiB per stream. Stop, handoff, permission withdrawal and
+  daemon shutdown cancel jobs and discard results.
 - **A bare `idle` does not mean the last turn worked.** A turn that fails (a provider
   error such as a 401, a crash) or is interrupted ends the session `idle` all the same.
   `fleet session show <ses>` has a `last turn` row (`failed: <message> (5m ago)`,
@@ -175,8 +189,10 @@ project   a repository fleet knows (it keeps its own bare mirror)
   Fleet can omit learned route rows or select options near the wire frame limit.
   Use `fleet session new --select ID=VALUE` for one extra ACP option.
   Use the exact option ID and value ID from the selected route, not the names.
-  If the list is empty, open a session on that route without `--select` first.
-  Agents with a model guard do not accept this choice.
+  For custom agents with `catalog_command`, the first read can start discovery.
+  If the route lists no choices, list again once.
+  If it is still empty, open a session on that route without `--select`.
+  An extra choice works with `require_model` but cannot replace the primary model.
   Fleet checks the value before the first prompt. After resume, Fleet cannot promise the value.
   To change or clear the choice, create a new session.
   **Native Antigravity terms.** Section 6 of Google's
@@ -232,6 +248,9 @@ project   a repository fleet knows (it keeps its own bare mirror)
   in the request or set `[acp].default_agent` to keep your previous default.
 - Modes (`--mode`): `ask` (default), `accept-edits`, `plan`, `full-access`. fleet
   never raises a session above the mode it was created with.
+  See `fleet harnesses --json` for each ACP agent's permission modes.
+  If the agent lists one mode, an explicit request for a different mode
+  returns `InvalidRequest` without launching the agent.
 
 ## Run a Fleet tool
 
@@ -289,7 +308,17 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   `fleet` wires the foreground launcher with scoped Ctrl+C handling and `u8`
   exit-code forwarding—codes `0`–`255` pass through and other non-zero exit
   codes map to `1`—while full `fleetd.exe` startup remains blocked until
-  Windows attachment-root and file-vault support land).
+  Windows attachment-root and file-vault support land). On Windows, IPC checks
+  match client and `fleetd` `TokenUser` SIDs under the same user account;
+  mixed-elevation setups are not guaranteed to work. On Windows, `fleetd`
+  stores a random 128-bit named pipe path (`\\.\pipe\fleetd-<32-hex>`) in
+  owner-only `$FLEET_HOME/run/pipe-name` and publishes it in `run/daemon.json`;
+  startup fails when a stored pipe name is already held. On Windows, an empty
+  user-owned `$FLEET_HOME` directory with no untrusted write or permission ACEs
+  is tightened to an owner-only protected DACL. Tightening uses exclusive
+  directory access briefly; close shells or windows open in that directory if
+  startup reports a sharing error. A non-empty directory
+  granting foreign access is refused.
   An unknown shared-session state makes every otherwise-outside caller
   unverified. Status gives the file paths. **If you are an agent:**
   report this state to the person and never stop fleetd or change
@@ -392,6 +421,9 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   stays in your session: it takes you for its person and its agents for
   agents. fleetd knows which session a command comes from (its process tree,
   plus the credential), whatever `--home` or the token file say.
+- Claude and Codex tool shells get `FLEET_SESSION_ID` as a hint for seat-bound
+  tools. Authentication uses the session credential. ACP provides the hint
+  only in dedicated adapters with a session credential.
 - **Person-only commands.** fleetd refuses these to an agent session, and to any caller
   it cannot verify, with `Unauthorized` ("…so only the person can do it…; ask the person"):
   - account binding: `fleet canopy login`, `logout`, `telemetry`, `ingest`;
@@ -466,11 +498,14 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   it. `canopy open` hands the caller a single-use link to the signed-in web account.
   One opt-in: when the person sets `[mcp_servers] agent_sign_in = true` in fleetd's
   `config.toml`, an agent session may run `fleet mcp-server login <name>` (start, wait,
-  finish with a pasted callback, cancel) when the person asks for it. The person still
-  approves the sign-in in the browser, and fleetd audits each call with your session and
-  the server. `fleet mcp-server logout`, every Canopy command and every other person-only
-  command stay refused, and so does any caller over Remote Control or one fleetd cannot
-  verify. Never turn the setting on yourself: it is the person's to set.
+  finish with a pasted callback, cancel) when the person asks for it.
+  fleetd must identify the local agent session by its session ID. It must also
+  verify the process tree from the caller to the session's harness root.
+  fleetd refuses sign-in if it has only a session credential or if the ancestry check fails.
+  The person still approves the sign-in in the browser. fleetd audits each call
+  with your session and the server. This exception does not include `fleet mcp-server
+  logout`, Canopy commands or other person-only commands. fleetd still refuses
+  Remote Control and unverified callers. Never enable the setting yourself.
 - There are no idempotency keys on the CLI (the MCP tools have them). Re-running
   `fleet project add` for the same path creates a second project, so list first.
 - Output on `--wait`: assistant text streams to stdout; tool calls, approval
@@ -543,7 +578,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 | Plugins and managed MCP selection | `fleet project plugins <p> --enable X --enable-mcp NAME`, `fleet session plugins <ses> --disable-mcp NAME`, `fleet session new --mcp-server NAME` |
 | List managed and plugin servers | `fleet mcp-server list [--json]` |
 | Show one server | `fleet mcp-server show <name> [--json]` |
-| Sign in to OAuth (only when the person asks; agents only with `[mcp_servers] agent_sign_in`) | `fleet mcp-server login <name> [--no-browser] [--json]` |
+| Sign in to OAuth when the person asks. Agents need `[mcp_servers] agent_sign_in` and a verified local session (see Ground rules). | `fleet mcp-server login <name> [--no-browser] [--json]` |
 | Sign out of OAuth | `fleet mcp-server logout <name> [--json]` |
 | Show auth state and readiness | `fleet mcp-server status [<name>] [--json]` |
 | Add stdio server | `fleet mcp-server add <name> --command CMD [--arg ARG]... [--env KEY[=<ref>]]... [--description TEXT] [--json]` |
@@ -563,8 +598,10 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 
 ## Conditional sends and steering
 
-`fleet session send <ses> <text|-> --if-state idle,parked` checks the state and
-acts atomically in the daemon. A mismatch copies no attachments, resumes nothing,
+`fleet session send <ses> <text|-> --if-state idle,parked` checks the state at
+delivery. On a running top-level Antigravity session, Fleet can hold this exact
+pair (either order) until idle. Use `--if-busy reject` for an immediate check.
+A mismatch copies no attachments, resumes nothing,
 and returns `state_mismatch` (exit 4) with `actual_state`. Use this instead of
 `session show` followed by an unconditional send when a stopped session must stay
 stopped. `--if-state` takes a comma-separated list: `starting`, `idle`, `parked`,
@@ -572,7 +609,7 @@ stopped. `--if-state` takes a comma-separated list: `starting`, `idle`, `parked`
 operation; it does not make a starting or failed session sendable. An empty list
 is invalid. A pending accepted turn counts as running even before its first event.
 
-Steering is opt-in. Plain send still refuses an active turn (`Conflict`, exit 1).
+Steering is opt-in. Unless it qualifies for holding, a plain send refuses an active turn (`Conflict`, exit 1).
 `fleet session steer <ses> <text|-> [--attach PATH] [--json]` injects guidance into
 that turn and reports `status: "steered"` when accepted. Claude and Codex support steering.
 For Antigravity ACP, a raw `/compact` prompt is refused with
@@ -992,6 +1029,9 @@ fleet session new --harness claude --worktree app/fix-x \
 ```
 
 - Target is `--worktree W` or `--cwd DIR` (exactly one). `--agent ID` picks an ACP agent.
+  Use `--worktree` to join the project. `--cwd` does not grant project scope, even at
+  the checkout root. Use the session tool `fleet_sessions` with `scope: "tree"` to list
+  your delegation tree without a project.
   A `--cwd` inside a fleet-owned checkout holds that checkout like `--worktree` does, so it
   is refused (`conflict`) while that worktree is recycled, being reused or removed, or not
   ready. A parked session started by `--cwd` refuses to resume once a later task reused or
@@ -1042,8 +1082,13 @@ A held receipt confirms only that Fleet accepted the message for a later send,
 and `fleet session transcript <ses>` shows a `delivery_unknown` notice if Fleet
 later records that outcome.
 
-A key, `--attach`, `--if-state`, `--if-busy reject`, non-text input, a deadline,
-an agent caller, or MCP prevents holding.
+A key, `--attach`, `--steer`, `--if-busy reject`, non-text input, a deadline,
+an agent caller, or MCP prevents holding. So does any `--if-state` other than
+exactly `idle,parked` (either order) on a running session. For example,
+`fleet --json session send <ses> - --if-state idle,parked` can return `held`
+for a board notice. Fleet starts held turns in order after normal completion,
+before taking another send, even with no idle gap. An interrupt cancels the
+held input; it does not expedite delivery.
 
 If you send to an idle delegate that is waiting and its tree has no free slot,
 Fleet queues the send instead of starting a turn. It prints `queued`, the turn
@@ -1460,6 +1505,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   refused at once, naming the accepted levels. Model ids are advisory: a model the
   catalog does not list is accepted and passed through (behind an endpoint, through its
   model map).
+  For a custom ACP agent, an update that names a model requires `model_select = true`
+  in its `[[acp.custom]]` entry. The setting defaults to false. `require_model`
+  still controls confirmation before each prompt.
 - `fleet session set <ses> --speed normal|fast|ultrafast` changes Codex inference
   speed independently of reasoning effort. It is stored with the session and applies
   **before the next turn**, including after park/resume; it never changes a running
@@ -1534,6 +1582,8 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   transcript shows one line per handoff. An unresolved source checkpoint can
   postpone the handoff. A send then uses the current harness and the session
   posts a notice, whether or not it had to reopen. The handoff stays pending.
+  A Codex capacity retry uses the current harness and leaves a queued handoff pending.
+  Fleet refuses the retry if the endpoint ID or native sign-in choice changes.
   After Fleet confirms the old process exited, a failed transcript write alone
   does not postpone the handoff. Fleet uses its stored transcript and posts a
   `handoff_transcript_gap` notice if some records may be missing. A checked
@@ -1624,9 +1674,14 @@ Every live session gets eleven tools injected by the daemon (`fleet_delegate`,
 `fleet_delegate_output`, `fleet_delegates`, `fleet_delegate_message`,
 `fleet_delegate_stop`, `fleet_send_message`, `fleet_sessions`, `fleet_get_base_branch`,
 `fleet_set_base_branch`, `fleet_session_usage`, `fleet_send_focused_response`; see the `fleet-mcp`
-skill). The CLI is how a human or supervising agent *observes* that:
+skill). The `fleet_delegate` tool takes `prompt` or `prompt_file`, not both.
+Use `expect_prompt_sha256` to check the prompt before launch. These arguments apply only to MCP.
+The CLI is how a human or supervising agent *observes* that:
 
-Automatic delegate retries are off by default. To enable them, set `[daemon].delegate_retries` to `true`. Fleet tracks the known limits of automatic delegate retries as follow-up work.
+Fleet retries a Codex delegate up to five times if the selected model is at capacity.
+The delegate stays `running` during each wait. The transcript shows `Capacity: retry n/5 in N s`.
+Set `[daemon].delegate_capacity_retries` to `false` to disable this default.
+HTTP retries use `[daemon].delegate_retries` separately. They are off by default.
 
 If a delegate enters a retry wait with an accepted follow-up still pending, Fleet records a `followup_requires_new_request` notice in the sender's transcript. The notice is available on the next transcript read or refresh. A daemon restart before admission produces a notice with the same code. The notice gives the follow-up ID and target. Match the tool reply's `followup_id` to the notice item's `id`. Send a new request if the work is still needed.
 
@@ -1817,6 +1872,8 @@ short version:
 - `fleet proxy set --url URL [--key-ref REF]|show|test|rm` connects fleet to one account proxy
   (CLIProxyAPI); its `cpa-claude`, `cpa-codex` and `cpa-chat` profiles appear in `fleet endpoint list`.
   `set` checks the proxy and saves only if it is ok; a rejected key is never retried.
+  `test` refreshes the displayed connection, configured defaults and matching
+  explicit-only ACP proxies. It reports the displayed connection's result.
   **Google account risk.** With `[antigravity] account_proxy` or
   `quota_account_proxy`, CLIProxyAPI can reuse a Google subscription sign-in
   outside Google's Antigravity client. With `quota_account_proxy`, the proxy
@@ -2057,6 +2114,19 @@ An agent must ask the person to run these commands in their own terminal.
 An agent must never run these commands or try to bypass a daemon refusal.
 Status and devices are reads that an agent can use.
 The daemon's refusal text passes through unchanged.
+
+Only the person can use `fleet remote messaging`, even to view settings. Ask them to run it in their own terminal.
+`fleet remote messaging` and `fleet remote messaging show` show the settings for the current Canopy origin.
+`fleet remote messaging master on|off` changes the master switch without changing channel settings.
+Master kill switch: ON by default, enables nothing by itself, stops every channel at once when OFF.
+Turning it ON again resumes channels whose own switch is ON and that have a worktree.
+`fleet remote messaging channel <slack|telegram|discord> [--enabled on|off] [--worktree ID | --clear-worktree] [--model MODEL | --clear-model]` changes one channel.
+Supply at least one option. Omitted options keep their values. Use the worktree ID from `fleet wt list`.
+`--clear-worktree` removes the worktree. `--clear-model` removes the model choice. Do not set and clear the same field together.
+Each channel starts off and needs both switches on and a worktree. The model is optional.
+Each command shows the master switch and the three supported channels. Use `--json` for the full record.
+The help lists starting limits only: text 4,000 characters, 3 sessions per channel, 1 message per 2 seconds per channel.
+Fleet does not store or enforce these limits. It does not deliver messages yet.
 
 The person runs `fleet remote pair` in their own terminal.
 Pair opens a ten-minute pairing window and prints the link and its expiry on stdout.

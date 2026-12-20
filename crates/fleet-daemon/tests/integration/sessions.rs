@@ -257,6 +257,106 @@ fn label(body: &EventBody) -> String {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn daemon_job_survives_idle_park_but_not_stop_or_revocation() {
+    use PermissionMode::{Ask, FullAccess};
+    use fleet_proc::{OrphanRegistry, SupervisorConfig};
+    use fleet_protocol::request::BackgroundAction;
+    use fleet_protocol::response::JobStatus;
+    use std::io::Write as _;
+
+    let home = TempDir::new().unwrap();
+    let supervisor = Supervisor::with_config(SupervisorConfig {
+        orphans: Some(OrphanRegistry::in_run_dir(home.path()).unwrap()),
+        ..SupervisorConfig::default()
+    });
+    let kernel = fleet_daemon::test_support::open(
+        Paths::new(home.path()),
+        DaemonConfig::default(),
+        fake(FakeConfig::default()),
+        supervisor.clone(),
+    )
+    .await
+    .unwrap();
+    let cwd = TempDir::new().unwrap();
+    let path = cwd.path().join("gate");
+    let mut fifo = tokio::process::Command::new("/usr/bin/mkfifo");
+    assert!(fifo.arg(&path).status().await.unwrap().success());
+    let mut options = std::fs::File::options();
+    let mut gate = options.read(true).write(true).open(path).unwrap();
+    let ctx = RequestCtx::internal();
+    let sessions = &kernel.sessions;
+    for end in ["sandbox", "stop", "revoke", "finish"] {
+        let mut req = create_req(cwd.path(), None, None);
+        req.permission_mode = Some(if end == "sandbox" { Ask } else { FullAccess });
+        let session = sessions.create(&ctx, req).await.unwrap().id;
+        let call = |action| kernel.handle(&ctx, RequestBody::BackgroundJob { session, action });
+        let argv = ["head", "-n", "1", "gate"].map(String::from).into();
+        let start = BackgroundAction::Start { argv };
+        if end == "sandbox" {
+            assert_eq!(call(start).await.unwrap_err().code, ErrorCode::Unauthorized);
+            sessions.stop(session).await.unwrap();
+            continue;
+        }
+        if end == "stop" {
+            use fleet_core::Change::Keep;
+            for mode in [Ask, FullAccess] {
+                sessions
+                    .update_settings(session, Keep, Keep, Some(mode), None)
+                    .await
+                    .unwrap();
+            }
+        }
+        let ResponseBody::BackgroundJob(job) = call(start).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(job.status, JobStatus::Running);
+        assert_eq!(sessions.run_idle_park().await, 1);
+        let state = sessions.get(session).await.unwrap().state;
+        assert_eq!(state, SessionState::Parked);
+        assert_eq!(supervisor.live_count(), 1);
+        let get = BackgroundAction::Get { id: job.id.clone() };
+        if end == "stop" {
+            sessions.stop(session).await.unwrap();
+        } else if end == "revoke" {
+            let mode = Some(Ask);
+            sessions
+                .update_settings(
+                    session,
+                    fleet_core::Change::Keep,
+                    fleet_core::Change::Keep,
+                    mode,
+                    None,
+                )
+                .await
+                .unwrap();
+        } else {
+            let filter = SubscriptionFilter {
+                sessions: vec![session],
+                include_jobs: true,
+                ..Default::default()
+            };
+            let mut sub = kernel.bus().subscribe(filter, None).unwrap();
+            writeln!(gate, "done").unwrap();
+            let events = collect_until(&mut sub, |label| label == "turn_started:System").await;
+            assert!(events.contains(&EventBody::BackgroundJobFinished {
+                session,
+                project: None,
+                id: job.id,
+                status: JobStatus::Exited(0),
+            }));
+            let ResponseBody::BackgroundJob(result) = call(get).await.unwrap() else {
+                panic!()
+            };
+            assert_eq!(result.stdout, "done\n");
+            break;
+        }
+        assert!(call(get).await.is_err());
+        assert_eq!(supervisor.live_count(), 0);
+    }
+}
+
 async fn next_body(sub: &mut Subscription) -> EventBody {
     let deadline = Instant::now() + WAIT;
     loop {
@@ -3914,6 +4014,7 @@ struct Probe {
     steer_gate: Option<Gate>,
     starts: AtomicU64,
     last_start: std::sync::Mutex<Option<TurnId>>,
+    start_observer: Option<tokio::sync::mpsc::UnboundedSender<(TurnId, TurnInput)>>,
     start_echo: std::sync::Mutex<Option<fleet_core::ItemId>>,
     /// How many events still waited unhandled when each turn was started.
     queued_at_start: std::sync::Mutex<Vec<usize>>,
@@ -4435,6 +4536,9 @@ impl HarnessSession for ProbeSession {
             ));
         }
         *self.probe.last_start.lock().unwrap() = Some(turn);
+        if let Some(observer) = &self.probe.start_observer {
+            observer.send((turn, input.clone())).unwrap();
+        }
         let starts = self.probe.starts.fetch_add(1, Ordering::Relaxed);
         *self.probe.start_echo.lock().unwrap() = input.meta.echo();
         let entry = self.probe.dispatch_entry.lock().unwrap().take();
@@ -4931,6 +5035,12 @@ async fn hold_rig_configured(
     delegation: bool,
     probe: Probe,
 ) -> (Rig, Arc<Probe>, SessionId, TurnId) {
+    let (rig, probe, session) = hold_session(delegation, probe).await;
+    let turn = rig.probe_turn(&probe, session).await;
+    (rig, probe, session, turn)
+}
+
+async fn hold_session(delegation: bool, probe: Probe) -> (Rig, Arc<Probe>, SessionId) {
     let probe = Arc::new(Probe {
         acp: true,
         antigravity_preset: true,
@@ -4959,8 +5069,7 @@ async fn hold_rig_configured(
         .create(&hold_person(), hold_create(&rig, "antigravity"))
         .await
         .unwrap();
-    let turn = rig.probe_turn(&probe, session.id).await;
-    (rig, probe, session.id, turn)
+    (rig, probe, session.id)
 }
 
 fn hold_create(rig: &Rig, agent: &str) -> CreateSession {
@@ -5545,6 +5654,100 @@ async fn held_queue_advances_without_reports() {
         hold_end(&probe, session, turn, TurnOutcome::Completed).await;
     }
     assert_eq!(held_refusals(&rig, session).await, Vec::<TurnId>::new());
+}
+
+#[tokio::test]
+async fn guarded_wakes_precede_a_send_at_the_turn_boundary() {
+    use SessionStateKind::{Idle, Parked, Running};
+    use fleet_protocol::request::SendTurnIfBusy;
+
+    let (observer, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let (rig, probe, session) = hold_session(
+        true,
+        Probe {
+            guarded_settings: true,
+            start_observer: Some(observer),
+            ..Probe::default()
+        },
+    )
+    .await;
+    let mut events = rig.subscribe();
+    let active = rig.send(session, "active").await.unwrap();
+    assert_eq!(starts.try_recv().unwrap().0, active);
+    let wake = |text: &str, states, if_busy| RequestBody::SendTurn {
+        session,
+        input: TurnInput::text(text),
+        options: SendOptions {
+            if_state: Some(states),
+            steer: false,
+        },
+        if_busy,
+        source_label: None,
+    };
+    let mut steer = wake("steer", vec![Idle, Parked, Running], SendTurnIfBusy::Queue);
+    if let RequestBody::SendTurn { options, .. } = &mut steer {
+        options.steer = true;
+    }
+    let (error, not_sent) = hold_send(&rig, hold_person(), steer, true)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unsupported);
+    assert_eq!(error.unsupported_feature.as_deref(), Some("steer_mid_turn"));
+    assert!(not_sent);
+    for (text, states, policy, consent) in [
+        ("legacy", vec![Idle, Parked], SendTurnIfBusy::Queue, false),
+        ("now", vec![Idle, Parked], SendTurnIfBusy::Reject, true),
+        ("idle", vec![Idle], SendTurnIfBusy::Queue, true),
+        ("parked", vec![Parked], SendTurnIfBusy::Queue, true),
+        ("/compact", vec![Idle, Parked], SendTurnIfBusy::Queue, true),
+    ] {
+        let request = wake(text, states, policy);
+        let (error, not_sent) = hold_send(&rig, hold_person(), request, consent)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::StateMismatch);
+        assert_eq!(error.actual_state, Some(Running));
+        assert!(not_sent);
+    }
+    let mut expected = Vec::new();
+    for (text, states) in [
+        ("ruling one", vec![Idle, Parked]),
+        ("ruling two", vec![Parked, Idle]),
+    ] {
+        let request = wake(text, states, SendTurnIfBusy::Queue);
+        let reply = hold_send(&rig, hold_person(), request, true).await;
+        let Ok(ResponseBody::TurnHeld { turn, .. }) = reply else {
+            panic!("expected guarded wake to be held: {reply:?}");
+        };
+        if expected.is_empty() {
+            hold_start_event(&probe, session, active).await;
+            assert!(matches!(
+                held_dispatch_event(&mut events, active).await,
+                EventKind::TurnStarted { .. }
+            ));
+        }
+        expected.push((turn, TurnInput::text(text)));
+    }
+    assert!(starts.try_recv().is_err());
+    let (idle, release) = rig.kernel.sessions.turn_idle_pause().arm(session);
+    hold_end(&probe, session, active, TurnOutcome::Completed).await;
+    tokio::time::timeout(WAIT, idle).await.unwrap().unwrap();
+    let mut competing = std::pin::pin!(rig.send(session, "racing send"));
+    assert!(futures::poll!(&mut competing).is_pending());
+    release.send(()).unwrap();
+    let error = competing.await.expect_err("send overtook the guarded wake");
+    assert_eq!(error.code, ErrorCode::Conflict);
+    for (turn, input) in expected {
+        let actual = tokio::time::timeout(WAIT, starts.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual, (turn, input), "guarded wake FIFO");
+        hold_start_event(&probe, session, turn).await;
+        hold_end(&probe, session, turn, TurnOutcome::Completed).await;
+    }
+    assert!(probe.steers.lock().unwrap().is_empty());
+    assert_eq!(probe.starts.load(Ordering::Relaxed), 3);
 }
 
 fn hold_compact() -> CompactRequest {
@@ -14515,6 +14718,14 @@ mod leases {
     }
 
     async fn wt_rig(limits: Limits, drivers: DriverRegistry) -> WtRig {
+        wt_rig_with_supervisor(limits, drivers, Supervisor::new()).await
+    }
+
+    async fn wt_rig_with_supervisor(
+        limits: Limits,
+        drivers: DriverRegistry,
+        supervisor: Supervisor,
+    ) -> WtRig {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let source = root.join("src");
@@ -14533,7 +14744,7 @@ mod leases {
             Paths::new(root.join("fleet")),
             config,
             drivers,
-            Supervisor::new(),
+            supervisor,
         )
         .await
         .expect("kernel opens");
@@ -14595,6 +14806,47 @@ mod leases {
 
         fn worktree_exists(&self) -> bool {
             self.path.exists()
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn worktree_removal_discards_parked_job_output() {
+        use fleet_proc::{OrphanRegistry, SupervisorConfig};
+        use fleet_protocol::request::BackgroundAction::{Get, Start};
+
+        for force in [true, false] {
+            let home = TempDir::new().unwrap();
+            let supervisor = Supervisor::with_config(SupervisorConfig {
+                orphans: Some(OrphanRegistry::in_run_dir(home.path()).unwrap()),
+                ..SupervisorConfig::default()
+            });
+            let drivers = fake(FakeConfig::default());
+            let rig = wt_rig_with_supervisor(limits(8, 4), drivers, supervisor).await;
+            let ctx = RequestCtx::internal();
+            let kernel = &rig.kernel;
+            let sessions = &kernel.sessions;
+            let mut req = rig.create_in_worktree(None);
+            req.permission_mode = Some(PermissionMode::FullAccess);
+            let session = sessions.create(&ctx, req).await.unwrap().id;
+            let call = |action| kernel.handle(&ctx, RequestBody::BackgroundJob { session, action });
+            let filter = SubscriptionFilter::default();
+            let mut sub = kernel.bus().subscribe(filter, None).unwrap();
+            let argv = ["echo", "done"].map(String::from).into();
+            let ResponseBody::BackgroundJob(job) = call(Start { argv }).await.unwrap() else {
+                panic!()
+            };
+            collect_until(&mut sub, |label| label == "turn_started:System").await;
+            collect_until(&mut sub, |label| label == "state:idle").await;
+            sessions.park(session).await.unwrap();
+            assert_eq!(rig.leases(), 0);
+            let get = Get { id: job.id };
+            let ResponseBody::BackgroundJob(result) = call(get.clone()).await.unwrap() else {
+                panic!()
+            };
+            assert_eq!(result.stdout, "done\n");
+            rig.remove(force).await.unwrap();
+            assert_eq!(call(get).await.unwrap_err().code, ErrorCode::NotFound);
         }
     }
 

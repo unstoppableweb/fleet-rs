@@ -197,6 +197,8 @@ fn hello_as(
             ..client_info()
         },
         features,
+        client_nonce: None,
+        session: None,
     })
 }
 
@@ -592,6 +594,8 @@ async fn version_mismatch_is_rejected() {
         codec: Codec::Json,
         client: client_info(),
         features: Vec::new(),
+        client_nonce: None,
+        session: None,
     }))
     .await
     .unwrap();
@@ -1258,6 +1262,8 @@ const PERSON_ONLY: &[(&str, fleet_daemon::policy::PersonOnly)] = {
         ("set_canopy_telemetry", AccountBinding),
         ("set_canopy_ingest", AccountBinding),
         ("set_remote_control", AccountBinding),
+        ("get_remote_messaging", AccountBinding),
+        ("set_remote_messaging", AccountBinding),
         ("decide_remote_pairing", AccountBinding),
         ("remove_remote_device", AccountBinding),
         ("disconnect_remote_session", AccountBinding),

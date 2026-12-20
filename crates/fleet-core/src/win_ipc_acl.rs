@@ -7,18 +7,20 @@ use std::fs::File;
 use std::mem::{offset_of, size_of};
 use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::io::{AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle};
-use std::{io, path::Path, ptr};
+use std::{io, path::Path, ptr, time::Instant};
 
 use crate::win_fs;
 
 type Raw = *mut c_void;
 type M = *mut Raw;
 type P16 = *const u16;
+const NOOP: Step<'static> = &|| Ok(());
 #[repr(C)]
 struct Ace(u8, u8, u16, u32, u32);
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentProcess() -> Raw;
+    fn GetFullPathNameW(path: P16, len: u32, buf: *mut u16, file_part: *mut *mut u16) -> u32;
     fn LocalFree(mem: Raw) -> Raw;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Raw;
     fn GetNamedPipeServerProcessId(pipe: Raw, pid: *mut u32) -> i32;
@@ -50,6 +52,10 @@ fn denied(msg: &'static str) -> io::Error {
 fn nz(ok: bool) -> io::Result<()> {
     ok.then_some(()).ok_or_else(io::Error::last_os_error)
 }
+fn step_nz(step: Step<'_>, op: impl FnOnce() -> i32) -> io::Result<bool> {
+    step()?;
+    Ok(op() != 0)
+}
 #[derive(Debug)]
 struct LocalMem(Raw);
 impl Drop for LocalMem {
@@ -80,13 +86,18 @@ unsafe fn decode_wide_nul(p: P16) -> String {
 }
 // Heap-boxing keeps `TOKEN_USER.User.Sid` valid across moves.
 fn token_user_sid(proc_h: Raw) -> io::Result<(Box<[usize; 32]>, Raw)> {
+    token_user_sid_checked(proc_h, &|| Ok(()))
+}
+fn token_user_sid_checked(proc_h: Raw, step: Step<'_>) -> io::Result<(Box<[usize; 32]>, Raw)> {
     let (mut raw, mut buf, mut got) = (ptr::null_mut(), Box::new([0usize; 32]), 0u32);
+    step()?;
     // SAFETY: `proc_h` is a valid process handle (`TOKEN_QUERY` = 0x0008).
     nz(unsafe { OpenProcessToken(proc_h, 0x0008, &raw mut raw) } != 0 && !raw.is_null())?;
     // SAFETY: `OpenProcessToken` succeeded and returned an owned handle.
     let tok = unsafe { OwnedHandle::from_raw_handle(raw) };
     let cap = u32::try_from(size_of::<[usize; 32]>()).unwrap_or(0);
     let (th, bp) = (tok.as_raw_handle(), buf.as_mut_ptr().cast());
+    step()?;
     // SAFETY: `buf` is heap-allocated and word-aligned for `TOKEN_USER` (class 1).
     nz(unsafe { GetTokenInformation(th, 1, bp, cap, &raw mut got) } != 0)?;
     // SAFETY: `buf` holds `TOKEN_USER` whose first word is `User.Sid`.
@@ -97,8 +108,12 @@ fn token_user_sid(proc_h: Raw) -> io::Result<(Box<[usize; 32]>, Raw)> {
         .ok_or_else(|| io::Error::other("bad TOKEN_USER"))
 }
 fn current_user_sid() -> io::Result<(Box<[usize; 32]>, Raw)> {
+    current_user_sid_checked(&|| Ok(()))
+}
+fn current_user_sid_checked(step: Step<'_>) -> io::Result<(Box<[usize; 32]>, Raw)> {
+    step()?;
     // SAFETY: `GetCurrentProcess` returns the pseudo-handle for this process.
-    token_user_sid(unsafe { GetCurrentProcess() })
+    token_user_sid_checked(unsafe { GetCurrentProcess() }, step)
 }
 /// Formats the current process's `TokenUser` SID as an SDDL string.
 pub fn current_user_sid_string() -> io::Result<String> {
@@ -276,8 +291,12 @@ const PRIVATE_APPEND_ACCESS: u32 =
     FILE_APPEND_DATA | win_fs::SYNCHRONIZE | win_fs::READ_CONTROL | win_fs::FILE_READ_ATTRIBUTES;
 
 fn query_owner_and_dacl(file: &File) -> io::Result<(Raw, Raw, Raw, LocalMem)> {
+    query_owner_dacl_chk(file, NOOP)
+}
+fn query_owner_dacl_chk(file: &File, step: Step<'_>) -> io::Result<(Raw, Raw, Raw, LocalMem)> {
     let (z, mp): (Raw, M) = (ptr::null_mut(), ptr::null_mut());
     let (mut ow, mut dc, mut sd) = (z, z, z);
+    step()?;
     // SAFETY: `SE_FILE_OBJECT` = 1, `OWNER | DACL` = 0x5; `sd` is freed by `LocalMem`.
     let st = unsafe {
         GetSecurityInfo(
@@ -297,15 +316,17 @@ fn query_owner_and_dacl(file: &File) -> io::Result<(Raw, Raw, Raw, LocalMem)> {
     Ok((sd, ow, dc, LocalMem(sd)))
 }
 
-fn acl_ace_count(dacl: Raw) -> io::Result<u32> {
+fn acl_ace_count(dacl: Raw, step: Step<'_>) -> io::Result<u32> {
     let mut info = [0u32; 3];
+    step()?;
     // SAFETY: `ACL_SIZE_INFORMATION` is 12 bytes (`[u32; 3]`, class 2); element 0 is `AceCount`.
     nz(unsafe { GetAclInformation(dacl, info.as_mut_ptr().cast(), 12, 2) } != 0)?;
     Ok(info[0])
 }
 
-fn read_allowed_ace(dacl: Raw, idx: u32) -> io::Result<(u8, u32, Raw)> {
+fn read_allowed_ace(dacl: Raw, idx: u32, step: Step<'_>) -> io::Result<(u8, u32, Raw)> {
     let mut ace: Raw = ptr::null_mut();
+    step()?;
     // SAFETY: `idx < AceCount` and `dacl` points inside a valid security descriptor.
     if unsafe { GetAce(dacl, idx, &raw mut ace) } == 0 || ace.is_null() {
         return Err(denied("bad ACE"));
@@ -326,7 +347,8 @@ fn read_allowed_ace(dacl: Raw, idx: u32) -> io::Result<(u8, u32, Raw)> {
             let (mask, sid, sid_ok) = unsafe {
                 let aa = &*ace.cast::<Ace>();
                 let sp: Raw = (&raw const aa.4).cast_mut().cast();
-                let valid = IsValidSid(sp) != 0 && {
+                let valid = step_nz(step, || IsValidSid(sp))? && {
+                    step()?;
                     let len = usize::try_from(GetLengthSid(sp)).unwrap_or(usize::MAX);
                     off.checked_add(len).is_some_and(|end| end <= sz)
                 };
@@ -356,6 +378,11 @@ fn is_system_or_admin_sid(sid: Raw) -> bool {
             || IsWellKnownSid(sid, WIN_BUILTIN_ADMINISTRATORS_SID) != 0
     }
 }
+fn is_sys_or_admin_chk(sid: Raw, step: Step<'_>) -> io::Result<bool> {
+    // SAFETY: `sid` was validated by `IsValidSid` inside `read_allowed_ace`.
+    let wk = |k| step_nz(step, || unsafe { IsWellKnownSid(sid, k) });
+    Ok(wk(WIN_LOCAL_SYSTEM_SID)? || wk(WIN_BUILTIN_ADMINISTRATORS_SID)?)
+}
 
 fn expand_file_access(mask: u32) -> u32 {
     let mut out = mask & FILE_ALL_ACCESS;
@@ -374,14 +401,15 @@ fn expand_file_access(mask: u32) -> u32 {
     out
 }
 
-fn verify_no_untrusted_write(dacl: Raw, usid: Raw) -> io::Result<()> {
+fn verify_no_untrusted_write(dacl: Raw, usid: Raw, step: Step<'_>) -> io::Result<()> {
     if dacl.is_null() {
         return Err(denied("null DACL grants untrusted access"));
     }
-    for idx in 0..acl_ace_count(dacl)? {
-        let (_, mask, sid) = read_allowed_ace(dacl, idx)?;
+    for idx in 0..acl_ace_count(dacl, step)? {
+        let (_, mask, sid) = read_allowed_ace(dacl, idx, step)?;
         // SAFETY: `sid` is validated within ACE bounds and `usid` is valid.
-        let trusted = unsafe { EqualSid(sid, usid) != 0 } || is_system_or_admin_sid(sid);
+        let trusted =
+            step_nz(step, || unsafe { EqualSid(sid, usid) })? || is_sys_or_admin_chk(sid, step)?;
         if !trusted && (mask & UNTRUSTED_WRITE_MASK) != 0 {
             return Err(denied(
                 "existing directory grants untrusted write or permission rights",
@@ -396,8 +424,8 @@ fn verify_safe_to_tighten(dacl: Raw, usid: Raw) -> io::Result<()> {
         return Err(denied("null DACL grants untrusted access"));
     }
     let (mut dir_mask, mut oi_mask, mut ci_mask) = (0u32, 0u32, 0u32);
-    for idx in 0..acl_ace_count(dacl)? {
-        let (flags, mask, sid) = read_allowed_ace(dacl, idx)?;
+    for idx in 0..acl_ace_count(dacl, NOOP)? {
+        let (flags, mask, sid) = read_allowed_ace(dacl, idx, NOOP)?;
         // SAFETY: `sid` is validated within ACE bounds and `usid` is valid.
         if unsafe { EqualSid(sid, usid) != 0 } {
             let eff = expand_file_access(mask);
@@ -434,32 +462,38 @@ fn apply_protected_dacl(file: &File, sd: Raw) -> io::Result<()> {
     )
 }
 
+type Step<'a> = &'a dyn Fn() -> io::Result<()>;
 /// Strictly verifies `file` is a non-reparse file/dir owned by the current user with a protected
 /// owner-only full-control DACL.
 pub fn verify_private_handle(file: &File, expect_dir: bool) -> io::Result<()> {
+    verify_private_handle_step(file, expect_dir, &|| Ok(()))
+}
+fn verify_private_handle_step(file: &File, expect_dir: bool, step: Step<'_>) -> io::Result<()> {
     let chk = |ok: bool, msg| ok.then_some(()).ok_or_else(|| denied(msg));
-    let id = win_fs::file_identity(file)?;
+    let id = win_fs::file_identity_checked(file, step)?;
     let t_ok = !id.is_reparse_point() && id.is_dir() == expect_dir;
     chk(
         t_ok && (expect_dir || id.links == 1),
         "bad type or hard link",
     )?;
     let _ = id.stable_id()?;
-    let (_ub, usid) = current_user_sid()?;
-    let (sd, ow, dc, _guard) = query_owner_and_dacl(file)?;
+    let (_ub, usid) = current_user_sid_checked(step)?;
+    let (sd, ow, dc, _guard) = query_owner_dacl_chk(file, step)?;
     let (mut ctrl, mut rev) = (0u16, 0u32);
+    let (cp, rp) = (&raw mut ctrl, &raw mut rev);
     // SAFETY: `ow`, `usid`, and `sd` are valid inside `_guard` (`SE_DACL_PROTECTED` = 0x1000).
     let ok = !ow.is_null()
         && !dc.is_null()
-        && unsafe { EqualSid(ow, usid) != 0 }
-        && unsafe { GetSecurityDescriptorControl(sd, &raw mut ctrl, &raw mut rev) != 0 }
+        && step_nz(step, || unsafe { EqualSid(ow, usid) })?
+        && step_nz(step, || unsafe { GetSecurityDescriptorControl(sd, cp, rp) })?
         && (ctrl & 0x1000) != 0;
     chk(ok, "non-owner, unprotected, or null DACL")?;
     let mut has_owner = false;
-    for idx in 0..acl_ace_count(dc)? {
-        let (flags, mask, sid) = read_allowed_ace(dc, idx)?;
+    for idx in 0..acl_ace_count(dc, step)? {
+        let (flags, mask, sid) = read_allowed_ace(dc, idx, step)?;
         // SAFETY: `sid` and `usid` are valid SIDs.
-        chk(unsafe { EqualSid(sid, usid) != 0 }, "foreign ACE SID")?;
+        let eq = step_nz(step, || unsafe { EqualSid(sid, usid) })?;
+        chk(eq, "foreign ACE SID")?;
         let full = (mask & 0x001F_01FF) == 0x001F_01FF || (mask & GENERIC_ALL) != 0;
         let dir_ok = !expect_dir || ((flags & 0x03) == 0x03 && (flags & 0x04) == 0);
         has_owner |= full && (flags & 0x08) == 0 && dir_ok;
@@ -480,11 +514,34 @@ fn is_verbatim_or_device(path: &Path) -> bool {
     )
 }
 
+fn full_path_cap(path: &Path, mut cap: usize, step: Step<'_>) -> io::Result<std::path::PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt as _, path::PathBuf};
+    let wide = (!path.as_os_str().is_empty())
+        .then(|| encode_wide_nul(path.as_os_str()))
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))??;
+    for _ in 0..4 {
+        let mut buf = vec![0u16; cap.max(1)];
+        let c = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        step()?;
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `buf` holds `c` writable `u16`s.
+        let len = unsafe { GetFullPathNameW(wide.as_ptr(), c, buf.as_mut_ptr(), ptr::null_mut()) };
+        match usize::try_from(len).unwrap_or(usize::MAX) {
+            0 => return Err(io::Error::last_os_error()),
+            n if n < buf.len() => return Ok(PathBuf::from(OsString::from_wide(&buf[..n]))),
+            n => cap = n.saturating_add(16),
+        }
+    }
+    Err(io::Error::other("full path grew"))
+}
+
 fn resolve_walk_path(path: &Path) -> io::Result<Cow<'_, Path>> {
+    resolve_walk_path_checked(path, NOOP)
+}
+fn resolve_walk_path_checked<'a>(path: &'a Path, step: Step<'_>) -> io::Result<Cow<'a, Path>> {
     if is_verbatim_or_device(path) {
         Ok(Cow::Borrowed(path))
     } else {
-        Ok(Cow::Owned(std::path::absolute(path)?))
+        Ok(Cow::Owned(full_path_cap(path, 260, step)?))
     }
 }
 
@@ -526,20 +583,24 @@ fn retry_sharing_until<T>(
 }
 
 fn verify_trusted_parent_dir(parent_dir: &File) -> io::Result<()> {
-    let expected = win_fs::file_identity(parent_dir)?.stable_id()?;
-    let dir = win_fs::reopen_dir_handle_no_follow(
-        parent_dir,
-        win_fs::FILE_READ_ATTRIBUTES | win_fs::READ_CONTROL | win_fs::SYNCHRONIZE,
-        win_fs::SHARE_ALL,
-    )?;
-    let id = win_fs::file_identity(&dir)?;
+    verify_trusted_parent_step(parent_dir, &|| Ok(()))
+}
+fn verify_trusted_parent_step(parent_dir: &File, step: Step<'_>) -> io::Result<()> {
+    let expected = win_fs::file_identity_checked(parent_dir, step)?.stable_id()?;
+    let acc = win_fs::FILE_READ_ATTRIBUTES | win_fs::READ_CONTROL | win_fs::SYNCHRONIZE;
+    let sp = (acc, win_fs::SHARE_ALL, win_fs::ChildKind::Directory, false);
+    let dir = win_fs::open_rel_checked(parent_dir, None, sp, step)?;
+    let id = win_fs::file_identity_checked(&dir, step)?;
     if id.is_reparse_point() || !id.is_dir() || id.stable_id()? != expected {
         return Err(denied("parent is not a regular directory"));
     }
-    let (_ub, usid) = current_user_sid()?;
-    let (_, owner, dacl, _guard) = query_owner_and_dacl(&dir)?;
-    verify_strict_owner(owner, usid)?;
-    verify_no_untrusted_write(dacl, usid)
+    let (_ub, usid) = current_user_sid_checked(step)?;
+    let (_, owner, dacl, _guard) = query_owner_dacl_chk(&dir, step)?;
+    // SAFETY: `owner` and `usid` are valid SID pointers when non-null.
+    if owner.is_null() || !step_nz(step, || unsafe { EqualSid(owner, usid) })? {
+        return Err(denied("owned by another principal"));
+    }
+    verify_no_untrusted_write(dacl, usid, step)
 }
 
 #[cfg(test)]
@@ -697,28 +758,29 @@ fn map_dir_as_denied(err: io::Error) -> io::Error {
     }
 }
 
-fn open_private_existing_until(
+fn open_private_existing_checked(
     path: &Path,
     access: u32,
     share: u32,
     deadline: std::time::Instant,
+    active: Option<&dyn Fn() -> bool>,
 ) -> io::Result<File> {
-    let abs = resolve_walk_path(path)?;
-    let (parent, leaf) =
-        retry_sharing_until(deadline, || win_fs::open_parent_and_leaf_no_follow(&abs))?;
-    verify_trusted_parent_dir(parent.dir())?;
+    let chk = || match active {
+        Some(f) if !f() => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "runtime file read timed out",
+        )),
+        _ => Ok(()),
+    };
+    let abs = resolve_walk_path_checked(path, &chk)?;
+    let (parent, leaf) = retry_sharing_until(deadline, || win_fs::open_parent_chk(&abs, &chk))?;
+    verify_trusted_parent_step(parent.dir(), &chk)?;
+    let sp = (access, share, win_fs::ChildKind::Any, true);
     let file = retry_sharing_until(deadline, || {
-        win_fs::open_child_no_follow(
-            parent.dir(),
-            &leaf,
-            access,
-            share,
-            win_fs::ChildDisposition::OpenExisting,
-            win_fs::ChildKind::Any,
-        )
+        win_fs::open_rel_checked(parent.dir(), Some(&leaf), sp, &chk)
     })
     .map_err(map_dir_as_denied)?;
-    verify_private_handle(&file, false)?;
+    verify_private_handle_step(&file, false, &chk)?;
     drop(parent);
     Ok(file)
 }
@@ -768,14 +830,23 @@ pub fn open_private_file_until(
     let abs = resolve_walk_path(path)?;
     let (parent, leaf) =
         retry_sharing_until(deadline, || win_fs::open_parent_and_leaf_no_follow(&abs))?;
-    verify_trusted_parent_dir(parent.dir())?;
+    open_in_dir(parent.dir(), &leaf, create, deadline)
+}
+
+/// Opens or creates a private file relative to an open directory handle.
+pub fn open_private_file_in_dir(parent: &File, leaf: &OsStr, create: bool) -> io::Result<File> {
+    open_in_dir(parent, leaf, create, Instant::now() + SHARING_RETRY_BUDGET)
+}
+
+fn open_in_dir(dir: &File, leaf: &OsStr, create: bool, deadline: Instant) -> io::Result<File> {
+    verify_trusted_parent_dir(dir)?;
     if create {
         let sd = OwnerOnlySd::for_user_ace("A;;FA")?;
         // SAFETY: `sd.raw_descriptor()` is a valid self-relative SD alive for the call.
         match unsafe {
             win_fs::open_child_no_follow_sd(
-                parent.dir(),
-                &leaf,
+                dir,
+                leaf,
                 PRIVATE_RW_ACCESS | win_fs::DELETE,
                 0,
                 win_fs::ChildDisposition::CreateNew,
@@ -818,8 +889,8 @@ pub fn open_private_file_until(
                 drop(created);
                 let file = retry_sharing_until(deadline, || {
                     win_fs::open_child_no_follow(
-                        parent.dir(),
-                        &leaf,
+                        dir,
+                        leaf,
                         PRIVATE_RW_ACCESS,
                         win_fs::SHARE_NO_DELETE,
                         win_fs::ChildDisposition::OpenExisting,
@@ -832,7 +903,6 @@ pub fn open_private_file_until(
                 }
                 verify_private_handle(&file, false)?;
                 drop(meta);
-                drop(parent);
                 return Ok(file);
             }
             Err(err)
@@ -845,8 +915,8 @@ pub fn open_private_file_until(
     }
     let file = retry_sharing_until(deadline, || {
         win_fs::open_child_no_follow(
-            parent.dir(),
-            &leaf,
+            dir,
+            leaf,
             PRIVATE_RW_ACCESS,
             win_fs::SHARE_NO_DELETE,
             win_fs::ChildDisposition::OpenExisting,
@@ -855,30 +925,37 @@ pub fn open_private_file_until(
     })
     .map_err(map_dir_as_denied)?;
     verify_private_handle(&file, false)?;
-    drop(parent);
     Ok(file)
 }
 
 /// Opens an existing non-reparse owner-only file for reading without following ancestor reparse
 /// points.
 pub fn open_private_read(path: &Path) -> io::Result<File> {
-    open_private_existing_until(
+    let acc = win_fs::FILE_GENERIC_READ | win_fs::READ_CONTROL;
+    open_private_existing_checked(
         path,
-        win_fs::FILE_GENERIC_READ | win_fs::READ_CONTROL,
+        acc,
         win_fs::SHARE_ALL,
-        std::time::Instant::now() + SHARING_RETRY_BUDGET,
+        Instant::now() + SHARING_RETRY_BUDGET,
+        None,
     )
 }
 
 /// Opens an existing non-reparse owner-only file for reading with a single attempt and zero
 /// sharing retries.
 pub fn open_private_read_no_retry(path: &Path) -> io::Result<File> {
-    open_private_existing_until(
-        path,
-        win_fs::FILE_GENERIC_READ | win_fs::READ_CONTROL,
-        win_fs::SHARE_ALL,
-        std::time::Instant::now(),
-    )
+    let acc = win_fs::FILE_GENERIC_READ | win_fs::READ_CONTROL;
+    open_private_existing_checked(path, acc, win_fs::SHARE_ALL, Instant::now(), None)
+}
+
+/// Opens an existing non-reparse owner-only file for reading with zero sharing retries,
+/// checking `active` before each Win32 step.
+pub fn open_private_read_no_retry_checked(
+    path: &Path,
+    active: &dyn Fn() -> bool,
+) -> io::Result<File> {
+    let acc = win_fs::FILE_GENERIC_READ | win_fs::READ_CONTROL;
+    open_private_existing_checked(path, acc, win_fs::SHARE_ALL, Instant::now(), Some(active))
 }
 
 /// Opens an existing non-reparse owner-only file for append-only writes without following
@@ -889,11 +966,12 @@ pub fn open_private_append(path: &Path) -> io::Result<File> {
 
 /// Like [`open_private_append`], sharing `deadline` across all internal sharing retries.
 pub fn open_private_append_until(path: &Path, deadline: std::time::Instant) -> io::Result<File> {
-    open_private_existing_until(
+    open_private_existing_checked(
         path,
         PRIVATE_APPEND_ACCESS,
         win_fs::SHARE_NO_DELETE,
         deadline,
+        None,
     )
 }
 
@@ -1413,6 +1491,7 @@ mod tests {
 
     #[test]
     fn retry_sharing_until_respects_deadline_and_no_retry_read_fails_immediately() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         use std::time::{Duration, Instant};
 
         // Expired deadline runs one attempt and zero retries.
@@ -1453,10 +1532,69 @@ mod tests {
         let run_dir = base_dir.path().join("run");
         ensure_private_dir(&run_dir).unwrap();
         let excl_path = run_dir.join("excl.stderr");
-        let _excl = create_private_file_new(&excl_path).unwrap();
+        let excl = create_private_file_new(&excl_path).unwrap();
         let start = Instant::now();
         let err = open_private_read_no_retry(&excl_path).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(32));
         assert!(start.elapsed() < Duration::from_millis(100));
+        drop(excl);
+        let (n, d) = (AtomicUsize::new(0), run_dir.ancestors().count() - 1);
+        let run = |f: &dyn Fn() -> bool| open_private_read_no_retry_checked(&excl_path, f);
+        drop(run(&|| n.fetch_add(1, Relaxed) < usize::MAX).unwrap());
+        assert_eq!(n.load(Relaxed), 37 + 5 * d);
+        for stop in 0..n.load(Relaxed) {
+            let c = AtomicUsize::new(0);
+            let k = run(&|| c.fetch_add(1, Relaxed) < stop).unwrap_err().kind();
+            assert!(k == io::ErrorKind::TimedOut && c.load(Relaxed) == stop + 1);
+        }
+        let check_at = |stop, f: &dyn Fn(Step<'_>) -> io::Result<()>| {
+            let c = AtomicUsize::new(0);
+            let r = f(&|| {
+                (c.fetch_add(1, Relaxed) < stop)
+                    .then_some(())
+                    .ok_or_else(|| io::Error::from(K::TimedOut))
+            });
+            (r, c.load(Relaxed))
+        };
+        let sid_f = |s: Step<'_>| current_user_sid_checked(s).map(|_| ());
+        for stop in 0..3 {
+            let (r, cnt) = check_at(stop, &sid_f);
+            assert!(r.unwrap_err().kind() == K::TimedOut && cnt == stop + 1);
+        }
+        assert!(check_at(3, &sid_f).0.is_ok() && check_at(3, &sid_f).1 == 3);
+        for bad in [Path::new(""), Path::new("a\0b")] {
+            let (r, _) = check_at(2, &|s| full_path_cap(bad, 4, s).map(|_| ()));
+            assert_eq!(r.unwrap_err().kind(), K::InvalidInput);
+        }
+        let excl_fp = |s: Step<'_>| full_path_cap(&excl_path, 4, s).map(|_| ());
+        for stop in 0..2 {
+            let (r, cnt) = check_at(stop, &excl_fp);
+            assert!(r.unwrap_err().kind() == K::TimedOut && cnt == stop + 1);
+        }
+        assert!(check_at(2, &excl_fp).0.is_ok() && check_at(2, &excl_fp).1 == 2);
+        let sid = current_user_sid_string().unwrap();
+        let ba_dir = base_dir.path().join("ba_parent");
+        let sddl = format!("O:{sid}D:P(A;OICI;FA;;;{sid})(A;;FR;;;BA)");
+        drop(create_dir_with_sddl(&ba_dir, &sddl));
+        let ba_file = ba_dir.join("leaf.dat");
+        drop(create_private_file_new(&ba_file).unwrap());
+        let (bn, ba_run) = (AtomicUsize::new(0), |f: &dyn Fn() -> bool| {
+            open_private_read_no_retry_checked(&ba_file, f)
+        });
+        drop(ba_run(&|| bn.fetch_add(1, Relaxed) < usize::MAX).unwrap());
+        assert_eq!(bn.load(Relaxed), 43 + 5 * d);
+        for stop in (bn.load(Relaxed) - 18)..bn.load(Relaxed) {
+            let c = AtomicUsize::new(0);
+            let k = ba_run(&|| c.fetch_add(1, Relaxed) < stop)
+                .unwrap_err()
+                .kind();
+            assert!(k == K::TimedOut && c.load(Relaxed) == stop + 1);
+        }
+        let _ = (
+            std::fs::remove_file(&ba_file).unwrap(),
+            std::fs::remove_dir(&ba_dir).unwrap(),
+            std::fs::remove_file(&excl_path).unwrap(),
+            std::fs::remove_dir(&run_dir).unwrap(),
+        );
     }
 }

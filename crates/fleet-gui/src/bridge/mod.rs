@@ -156,6 +156,21 @@ pub struct DaemonSummary {
 /// A daemon process: its pid and when it started (a restart is another one).
 pub type DaemonId = (u32, fleet_core::Timestamp);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectSource {
+    pub daemon: DaemonId,
+    pub connection: u64,
+}
+
+impl DaemonSummary {
+    pub(crate) fn select_source(&self) -> SelectSource {
+        SelectSource {
+            daemon: (self.pid, self.started_at),
+            connection: self.connection,
+        }
+    }
+}
+
 /// Connection state shown in the status bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnState {
@@ -248,7 +263,8 @@ pub enum Update {
         selection: PluginSelection,
     },
     /// The harnesses the daemon can run, with their models and efforts.
-    Harnesses(Box<crate::model::HarnessCatalog>),
+    Harnesses(u64, Box<crate::model::HarnessCatalog>),
+    HarnessesFailed(u64),
     /// Claude's setting sources as the daemon last said them
     /// ([`Command::LoadSettingSources`]): `Ok(None)` from a daemon that
     /// cannot store a choice.
@@ -563,6 +579,7 @@ pub struct NewSession {
     pub harness: HarnessRef,
     /// The route selected by the picker, if the catalog is route-specific.
     pub route: NewSessionRoute,
+    pub select: Option<Box<(SelectSource, fleet_core::capabilities::SelectChoice)>>,
     /// Model id; `None` is the harness default.
     pub model: Option<CompactString>,
     /// Reasoning effort; `None` is the model's default.
@@ -891,7 +908,7 @@ pub enum Command {
     /// Fetch a project's default plugin selection.
     LoadProjectPlugins(ProjectId),
     /// List the harnesses with their models and efforts.
-    ListHarnesses,
+    ListHarnesses(u64),
     /// Read Claude's setting sources (the answer is
     /// [`Update::SettingSources`]).
     LoadSettingSources,
@@ -1139,13 +1156,24 @@ pub enum Command {
     },
 }
 
+pub(crate) fn next_harness_read() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl Command {
+    pub(crate) fn list_harnesses() -> Self {
+        Self::ListHarnesses(next_harness_read())
+    }
+
     /// The copy the headless harness keeps: a save's typed values are
     /// redacted, so no secret outlives its request.
     #[cfg(any(test, feature = "headless"))]
     #[must_use]
     pub fn recorded(&self) -> Self {
         match self {
+            Self::ListHarnesses(_) => Self::ListHarnesses(0),
             Self::SaveMcpServer { id, save } => Self::SaveMcpServer {
                 id: *id,
                 save: Box::new(save.redacted()),
@@ -1427,6 +1455,19 @@ impl Bridge {
         Arc::clone(&self.mailbox)
     }
 
+    #[cfg(feature = "headless")]
+    pub(crate) fn single_slot() -> (Self, mpsc::Receiver<Command>) {
+        let (commands, receiver) = mpsc::channel(1);
+        let bridge = Self {
+            commands,
+            mailbox: Mailbox::new(4),
+            wanted: watch::channel(None).0,
+            refresh: Arc::default(),
+            _task: Task::ready(Ok(())),
+        };
+        (bridge, receiver)
+    }
+
     /// Queues `command`; the UI never blocks on the bridge. A full queue
     /// rejects it: a mutation is reported to the user as failed (never lost
     /// silently), anything else is dropped with a warning (the UI asks again).
@@ -1437,6 +1478,7 @@ impl Bridge {
             let (mpsc::error::TrySendError::Full(command)
             | mpsc::error::TrySendError::Closed(command)) = error;
             match command {
+                Command::ListHarnesses(seq) => self.mailbox.push(Update::HarnessesFailed(seq)),
                 Command::UpdateSessionEndpoint { session, .. } => {
                     self.mailbox.push(Update::SessionEndpointSettled {
                         session,
@@ -1512,6 +1554,7 @@ impl Bridge {
             worktree,
             harness,
             route: NewSessionRoute::Default,
+            select: None,
             model: None,
             reasoning_effort: None,
             permission_mode: None,
@@ -1531,6 +1574,41 @@ mod tests {
     use fleet_core::event::Decision;
 
     use super::*;
+
+    #[test]
+    fn a_queued_select_rejects_client_swaps_and_outer_reconnects() {
+        let daemon = demo_daemon_summary();
+        let mut replacement = daemon.clone();
+        replacement.connection = live::generation(daemon.connection, 1);
+        let mut outer = daemon.clone();
+        outer.connection = live::next_generation(daemon.connection, 1);
+        let choice = fleet_core::capabilities::SelectChoice {
+            id: "review".into(),
+            value: "deep".into(),
+        };
+        let start = |catalog: &DaemonSummary| NewSession {
+            worktree: WorktreeId::new(),
+            harness: HarnessRef::new(fleet_core::model::HarnessKind::Acp),
+            route: NewSessionRoute::Default,
+            select: Some(Box::new((catalog.select_source(), choice.clone()))),
+            model: None,
+            reasoning_effort: None,
+            permission_mode: None,
+        };
+        let send = |new: NewSession, active: &DaemonSummary| {
+            new.send_to(
+                active.select_source(),
+                &fleet_protocol::Manifest::current(),
+                |request| fleet_protocol::CreateSession::from(request).select,
+            )
+        };
+        for (old, active) in [(&daemon, &replacement), (&replacement, &outer)] {
+            let stale = send(start(old), active);
+            assert!(stale.is_none(), "sent on a replacement connection");
+            let fresh = send(start(active), active);
+            assert_eq!(fresh, Some(Some(Box::new(choice.clone()))));
+        }
+    }
 
     #[test]
     fn a_recorded_save_keeps_its_slots_and_none_of_its_values() {
@@ -1595,6 +1673,7 @@ mod tests {
             worktree,
             harness: HarnessRef::new(fleet_core::model::HarnessKind::Fake),
             route: NewSessionRoute::Default,
+            select: None,
             model: None,
             reasoning_effort: None,
             permission_mode: None,

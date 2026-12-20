@@ -8,7 +8,7 @@
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::File;
 use std::io::{self, ErrorKind};
-use std::mem::{MaybeUninit, offset_of, size_of};
+use std::mem::{MaybeUninit, align_of, offset_of, size_of};
 use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::windows::fs::FileExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
@@ -100,6 +100,21 @@ struct FileRenameInfoHead {
     file_name: [u16; 1],
 }
 #[repr(C)]
+struct FileFullDirInfo {
+    next_entry_offset: u32,
+    file_index: u32,
+    creation_time: i64,
+    last_access_time: i64,
+    last_write_time: i64,
+    change_time: i64,
+    end_of_file: i64,
+    allocation_size: i64,
+    file_attributes: u32,
+    file_name_length: u32,
+    ea_size: u32,
+    file_name: [u16; 1],
+}
+#[repr(C)]
 struct FileFsDeviceInfo {
     device_type: u32,
     characteristics: u32,
@@ -145,12 +160,6 @@ unsafe extern "system" {
     fn NtQueryVolumeInformationFile(h: H, io: *mut Iosb, info: H, len: u32, cls: u32) -> i32;
     fn NtSetInformationFile(h: H, io: *mut Iosb, info: H, len: u32, cls: u32) -> i32;
     fn RtlNtStatusToDosError(status: i32) -> u32;
-}
-#[link(name = "bcrypt")]
-unsafe extern "system" {
-    fn BCryptOpenAlgorithmProvider(a: *mut H, id: *const u16, i: *const u16, f: u32) -> i32;
-    fn BCryptHash(a: H, s: *mut u8, sl: u32, i: *const u8, il: u32, o: *mut u8, ol: u32) -> i32;
-    fn BCryptCloseAlgorithmProvider(a: H, f: u32) -> i32;
 }
 
 fn err_k(kind: ErrorKind, msg: &'static str) -> io::Error {
@@ -243,11 +252,15 @@ impl FileIdentity {
 /// # Errors
 /// Fails closed if `GetFileInformationByHandleEx(FileIdInfo)` or basic info query fails.
 pub fn file_identity(file: &File) -> io::Result<FileIdentity> {
+    file_identity_checked(file, &|| Ok(()))
+}
+pub(crate) fn file_identity_checked(file: &File, chk: Step<'_>) -> io::Result<FileIdentity> {
     let h = file.as_raw_handle();
     let mut id_info = MaybeUninit::<FileIdInfo>::zeroed();
     let mut b = [0u32; 13];
     let id_len = u32::try_from(size_of::<FileIdInfo>()).unwrap_or(0);
     let ip = id_info.as_mut_ptr().cast();
+    chk()?;
     // SAFETY: `file` owns a valid handle and `id_info` is aligned writable storage.
     if unsafe { GetFileInformationByHandleEx(h, 18, ip, id_len) } == 0 {
         let err = io::Error::last_os_error();
@@ -257,6 +270,7 @@ pub fn file_identity(file: &File) -> io::Result<FileIdentity> {
         }
         return Err(err);
     }
+    chk()?;
     // SAFETY: `file` owns a valid handle and `b` matches `BY_HANDLE_FILE_INFORMATION` (13 `u32`s).
     if unsafe { GetFileInformationByHandle(h, &raw mut b) } == 0 {
         return Err(io::Error::last_os_error());
@@ -307,8 +321,8 @@ fn validate_component(name: &OsStr) -> io::Result<Vec<u16>> {
     if w.iter().any(|&u| matches!(u, 0 | 0x2F | 0x3A | 0x5C)) {
         return Err(inv("invalid component char"));
     }
-    if is_reserved_device_name(&name.to_string_lossy()) {
-        return Err(inv("reserved device name"));
+    if crate::file_uri::is_invalid_windows_component(&name.to_string_lossy()) {
+        return Err(inv("invalid component"));
     }
     Ok(w)
 }
@@ -397,6 +411,7 @@ unsafe fn open_rel_raw_checked(
     (access, share, disp, kind, obj_attrs): (u32, u32, ChildDisposition, ChildKind, u32),
     sd: *mut c_void,
     sync: bool,
+    chk: Step<'_>,
     validate: impl FnOnce(&File) -> io::Result<()>,
 ) -> io::Result<File> {
     if (share & !SHARE_ALL) != 0 || (disp == ChildDisposition::CreateNew && kind == ChildKind::Any)
@@ -436,6 +451,7 @@ unsafe fn open_rel_raw_checked(
     let is_dir = kind == ChildKind::Directory;
     let a = if is_dir { 0x10 } else { 0x80 };
     let (hp, oap, ip, dp) = (&raw mut h, &raw mut oa, &raw mut iosb, disp as u32);
+    chk()?;
     // SAFETY: `dir`, `oa`, `us`, and caller-supplied `sd` remain valid across the call.
     let st = unsafe { NtCreateFile(hp, acc, oap, ip, null_mut(), a, share, dp, opt, n0, 0) };
     if st < 0 {
@@ -453,6 +469,24 @@ unsafe fn open_rel_raw_checked(
     }
 }
 
+type Step<'a> = &'a dyn Fn() -> io::Result<()>;
+const NOOP: Step<'static> = &|| Ok(());
+pub(crate) fn open_rel_checked(
+    dir: &File,
+    name: Option<&OsStr>,
+    (acc, share, kind, ci): (u32, u32, ChildKind, bool),
+    chk: Step<'_>,
+) -> io::Result<File> {
+    let oa = u32::from(ci) * OBJ_CASE_INSENSITIVE;
+    let sp = (acc, share, ChildDisposition::OpenExisting, kind, oa);
+    // SAFETY: Null security descriptor is always valid for `open_rel_raw_checked`.
+    unsafe {
+        open_rel_raw_checked(dir, name, sp, null_mut(), true, chk, |f| {
+            validate_opened_identity(file_identity_checked(f, chk)?, kind).map(|_| ())
+        })
+    }
+}
+
 unsafe fn open_rel_raw(
     dir: &File,
     name: Option<&OsStr>,
@@ -461,7 +495,7 @@ unsafe fn open_rel_raw(
 ) -> io::Result<File> {
     let check = |f: &File| file_identity(f).and_then(|id| validate_opened_identity(id, spec.3));
     // SAFETY: Caller guarantees `sd` is null or points to a valid security descriptor.
-    unsafe { open_rel_raw_checked(dir, name, spec, sd, true, |f| check(f).map(|_| ())) }
+    unsafe { open_rel_raw_checked(dir, name, spec, sd, true, NOOP, |f| check(f).map(|_| ())) }
 }
 
 unsafe fn open_child_raw(
@@ -533,7 +567,7 @@ pub fn open_child_no_follow_raw(
 ) -> io::Result<File> {
     let sp = (a, s, d, k, OBJ_CASE_INSENSITIVE);
     // SAFETY: Null security descriptor is valid for `open_rel_raw_checked`.
-    unsafe { open_rel_raw_checked(dir, Some(name), sp, null_mut(), true, |_| Ok(())) }
+    unsafe { open_rel_raw_checked(dir, Some(name), sp, null_mut(), true, NOOP, |_| Ok(())) }
 }
 
 /// Opens or creates a child for overlapped I/O without following reparse points or identity checks.
@@ -548,7 +582,7 @@ pub unsafe fn open_child_no_follow_sd_async(
 ) -> io::Result<File> {
     let sp = (a, s, d, k, OBJ_CASE_INSENSITIVE);
     // SAFETY: Caller guarantees `sd` is null or points to a valid security descriptor.
-    unsafe { open_rel_raw_checked(dir, Some(name), sp, sd, false, |_| Ok(())) }
+    unsafe { open_rel_raw_checked(dir, Some(name), sp, sd, false, NOOP, |_| Ok(())) }
 }
 
 /// Opens a child for metadata and security queries without following reparse points.
@@ -640,8 +674,9 @@ fn parse_unc_walk(rest: &[u16]) -> io::Result<(Vec<u16>, &[u16])> {
     Ok((r, tail))
 }
 
-fn open_root_no_follow(root_w: &[u16], acc: u32, share: u32) -> io::Result<File> {
+fn open_root_no_follow(root_w: &[u16], acc: u32, share: u32, chk: Step<'_>) -> io::Result<File> {
     let (p, fl) = (root_w.as_ptr(), 0x0220_0000); // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+    chk()?;
     // SAFETY: `root_w` is NUL-terminated UTF-16.
     let raw = unsafe { CreateFileW(p, acc, share, ptr::null(), 3, fl, null_mut()) };
     if raw == INVALID_H {
@@ -649,7 +684,7 @@ fn open_root_no_follow(root_w: &[u16], acc: u32, share: u32) -> io::Result<File>
     }
     // SAFETY: `CreateFileW` succeeded and returned an owned handle.
     let file = unsafe { File::from_raw_handle(raw) };
-    let _ = validate_opened_identity(file_identity(&file)?, ChildKind::Directory)?;
+    let _ = validate_opened_identity(file_identity_checked(&file, chk)?, ChildKind::Directory)?;
     Ok(file)
 }
 
@@ -673,12 +708,42 @@ impl AsRef<File> for PinnedParent {
     }
 }
 
-fn walk_dirs_pinned(
+fn check_component_long_name(file: &File, req: &OsStr, ci: bool) -> io::Result<()> {
+    check_component_long_name_checked(file, req, ci, &|| Ok(()))
+}
+fn check_component_long_name_checked(
+    file: &File,
+    req: &OsStr,
+    ci: bool,
+    chk: Step<'_>,
+) -> io::Result<()> {
+    let fp = handle_final_path_checked(file, chk)?;
+    let leaf = fp
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing final leaf"))?;
+    let ok = if ci {
+        let (na, nb) = (
+            norm_sep_wide(Path::new(req)),
+            norm_sep_wide(Path::new(leaf)),
+        );
+        eq_wide_ci_checked(trim_norm_wide(&na), trim_norm_wide(&nb), chk)?
+    } else {
+        req == leaf
+    };
+    ok.then_some(())
+        .ok_or_else(|| err_k(ErrorKind::InvalidInput, "short filename alias"))
+}
+
+fn walk_dirs_pinned(rw: &[u16], ds: &[OsString], a: u32, s: u32, oa: u32) -> io::Result<Vec<File>> {
+    walk_dirs_chk(rw, ds, a, s, oa, &|| Ok(()))
+}
+fn walk_dirs_chk(
     root_w: &[u16],
     dirs: &[OsString],
     leaf_acc: u32,
     leaf_share: u32,
     oa: u32,
+    chk: Step<'_>,
 ) -> io::Result<Vec<File>> {
     let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let (ra, rs) = if dirs.is_empty() {
@@ -687,12 +752,9 @@ fn walk_dirs_pinned(
         (mid, SHARE_NO_DELETE)
     };
     let mut pinned = Vec::with_capacity(dirs.len() + 1);
-    pinned.push(open_root_no_follow(root_w, ra, rs)?);
-    let (last, oe, dk) = (
-        dirs.len().saturating_sub(1),
-        ChildDisposition::OpenExisting,
-        ChildKind::Directory,
-    );
+    pinned.push(open_root_no_follow(root_w, ra, rs, chk)?);
+    let (last, dk) = (dirs.len().saturating_sub(1), ChildKind::Directory);
+    let ci = (oa & OBJ_CASE_INSENSITIVE) != 0;
     for (i, comp) in dirs.iter().enumerate() {
         let (acc, share) = if i == last {
             (leaf_acc, leaf_share)
@@ -700,8 +762,9 @@ fn walk_dirs_pinned(
             (mid, SHARE_NO_DELETE)
         };
         let cur = pinned.last().ok_or_else(|| io::Error::other("no root"))?;
-        // SAFETY: Null security descriptor is always valid for `open_child_raw`.
-        pinned.push(unsafe { open_child_raw(cur, comp, (acc, share, oe, dk, oa), null_mut()) }?);
+        let next = open_rel_checked(cur, Some(comp), (acc, share, dk, ci), chk)?;
+        check_component_long_name_checked(&next, comp, ci, chk)?;
+        pinned.push(next);
     }
     Ok(pinned)
 }
@@ -711,9 +774,13 @@ fn walk_dirs_pinned(
 /// # Errors
 /// Fails on invalid/relative/device paths, any reparse point, non-directories, or OS errors.
 pub fn open_dir_walk_no_follow(path: &Path) -> io::Result<File> {
+    open_dir_walk_no_follow_checked(path, &|| Ok(()))
+}
+
+pub(crate) fn open_dir_walk_no_follow_checked(path: &Path, chk: Step<'_>) -> io::Result<File> {
     let (root_w, parts) = parse_walk_path(path)?;
     let (a, s, oa) = (DIR_READ_ACCESS, SHARE_ALL, OBJ_CASE_INSENSITIVE);
-    walk_dirs_pinned(&root_w, &parts, a, s, oa)?
+    walk_dirs_chk(&root_w, &parts, a, s, oa, chk)?
         .pop()
         .ok_or_else(|| io::Error::other("no root"))
 }
@@ -732,6 +799,9 @@ pub fn open_dir_walk_pinned_no_follow(path: &Path) -> io::Result<PinnedParent> {
 /// # Errors
 /// Fails on root-only/relative/device paths, trailing separators, intermediate reparse points, or OS errors.
 pub fn open_parent_and_leaf_no_follow(path: &Path) -> io::Result<(PinnedParent, OsString)> {
+    open_parent_chk(path, &|| Ok(()))
+}
+pub(crate) fn open_parent_chk(path: &Path, chk: Step<'_>) -> io::Result<(PinnedParent, OsString)> {
     if path.as_os_str().encode_wide().last().is_some_and(is_sep) {
         return Err(err_k(
             ErrorKind::InvalidInput,
@@ -743,7 +813,8 @@ pub fn open_parent_and_leaf_no_follow(path: &Path) -> io::Result<(PinnedParent, 
         .pop()
         .ok_or_else(|| err_k(ErrorKind::InvalidInput, "path has no leaf"))?;
     let trav = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-    let ancestors = walk_dirs_pinned(&root_w, &parts, trav, SHARE_NO_DELETE, OBJ_CASE_INSENSITIVE)?;
+    let (s, oa) = (SHARE_NO_DELETE, OBJ_CASE_INSENSITIVE);
+    let ancestors = walk_dirs_chk(&root_w, &parts, trav, s, oa, chk)?;
     Ok((PinnedParent { ancestors }, leaf))
 }
 
@@ -765,6 +836,30 @@ pub fn retry_sharing_with<T>(
         }
     }
     op()
+}
+
+/// Retries an operation on Windows `ERROR_SHARING_VIOLATION` (32) until `deadline`.
+pub fn retry_sharing_until<T>(
+    deadline: std::time::Instant,
+    mut op: impl FnMut() -> io::Result<T>,
+    mut on_retry: impl FnMut(usize),
+) -> io::Result<T> {
+    let mut step = 0usize;
+    loop {
+        match op() {
+            Err(e) if e.raw_os_error() == Some(32) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(e);
+                }
+                step += 1;
+                on_retry(step);
+                let d = std::time::Duration::from_millis((1u64 << step.min(4)).min(16));
+                std::thread::sleep(d.min(deadline - now));
+            }
+            res => return res,
+        }
+    }
 }
 
 /// Walks existing parent components from root without following reparse points, pinning every
@@ -808,7 +903,8 @@ fn walk_existing_prefix_pinned_inner(
         return Err(err_k(ErrorKind::InvalidInput, "path has no leaf"));
     }
     let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-    let mut pinned = vec![open_root_no_follow(&root_w, mid, SHARE_NO_DELETE)?];
+    let sh = SHARE_NO_DELETE;
+    let mut pinned = vec![open_root_no_follow(&root_w, mid, sh, &|| Ok(()))?];
     let (parent_count, oe, dk) = (
         parts.len() - 1,
         ChildDisposition::OpenExisting,
@@ -825,7 +921,10 @@ fn walk_existing_prefix_pinned_inner(
             open()
         };
         match res {
-            Ok(next) => pinned.push(next),
+            Ok(next) => {
+                check_component_long_name(&next, &parts[i], true)?;
+                pinned.push(next);
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 let tail = parts.split_off(i);
                 return Ok((pinned, tail));
@@ -857,10 +956,29 @@ pub fn open_file_walk_no_follow(path: &Path, access: u32, share: u32) -> io::Res
 /// # Errors
 /// Returns an OS error if `GetFinalPathNameByHandleW` fails or the path keeps growing.
 pub fn handle_final_path(file: &File) -> io::Result<PathBuf> {
-    let (h, mut cap) = (file.as_raw_handle(), 260usize);
+    handle_final_path_cap(file, 260, &|| Ok(()))
+}
+pub(crate) fn handle_final_path_checked(file: &File, chk: Step<'_>) -> io::Result<PathBuf> {
+    handle_final_path_cap(file, 260, chk)
+}
+pub(crate) fn open_existing_follow_checked(path: &Path, chk: Step<'_>) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    chk()?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(SHARE_ALL)
+        .custom_flags(0x0200_0000);
+    opts.open(path)
+}
+pub(crate) fn canonicalize_checked(path: &Path, chk: Step<'_>) -> io::Result<PathBuf> {
+    handle_final_path_checked(&open_existing_follow_checked(path, chk)?, chk)
+}
+fn handle_final_path_cap(file: &File, mut cap: usize, chk: Step<'_>) -> io::Result<PathBuf> {
+    let h = file.as_raw_handle();
     for _ in 0..4 {
         let mut buf = vec![0u16; cap];
         let c = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        chk()?;
         // SAFETY: `buf` holds `c` UTF-16 code units (`FILE_NAME_NORMALIZED | VOLUME_NAME_DOS`).
         let len = unsafe { GetFinalPathNameByHandleW(h, buf.as_mut_ptr(), c, 0) };
         if len == 0 {
@@ -1067,20 +1185,23 @@ pub fn rename_handle_to(f: &File, dir: &File, name: &OsStr, replace: bool) -> io
     if st >= 0 {
         return Ok(());
     }
+    let rename_err = |c: i32| {
+        if c.cast_unsigned() == 0xC000_0022 {
+            io::Error::from_raw_os_error(5)
+        } else {
+            ntstatus_to_io_error(c)
+        }
+    };
     let u = st.cast_unsigned();
     if !matches!(u, 0xC000_0002 | 0xC000_0003 | 0xC000_000D | 0xC000_00BB) {
-        return Err(ntstatus_to_io_error(st));
+        return Err(rename_err(st));
     }
     // SAFETY: `head` stays valid; set leading `BOOLEAN ReplaceIfExists` for legacy rename.
     let fb = unsafe {
         (*head).flags = u32::from(replace);
         NtSetInformationFile(h, &raw mut iosb, head.cast(), tot_u32, 10)
     };
-    if fb >= 0 {
-        Ok(())
-    } else {
-        Err(ntstatus_to_io_error(fb))
-    }
+    if fb >= 0 { Ok(()) } else { Err(rename_err(fb)) }
 }
 
 /// Unlinks an open handle (`DELETE`) via `FileDispositionInfoEx` with `FileDispositionInfo` fallback.
@@ -1134,6 +1255,12 @@ fn eq_wide_ci(a: &[u16], b: &[u16]) -> bool {
     };
     // SAFETY: `a` and `b` both hold `n` valid UTF-16 code units; `CSTR_EQUAL` is `2`.
     unsafe { CompareStringOrdinal(a.as_ptr(), n, b.as_ptr(), n, 1) == 2 }
+}
+fn eq_wide_ci_checked(a: &[u16], b: &[u16], chk: Step<'_>) -> io::Result<bool> {
+    if a.len() == b.len() && !a.is_empty() && i32::try_from(a.len()).is_ok() {
+        chk()?;
+    }
+    Ok(eq_wide_ci(a, b))
 }
 
 fn norm_sep_wide(path: &Path) -> Vec<u16> {
@@ -1341,40 +1468,87 @@ pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
     abs
 }
 
-/// Normalizes a home path for deterministic Windows named-pipe derivation.
-#[must_use]
-pub fn normalize_pipe_home(home: &Path) -> String {
-    let resolved = canonicalize_best_effort(home);
-    strip_verbatim(&resolved.to_string_lossy()).to_ascii_lowercase()
-}
-
-/// Computes the deterministic daemon named-pipe path for `home` under the current user SID.
-#[must_use]
-pub fn home_pipe_path(home: &Path) -> Option<PathBuf> {
-    let sid = crate::win_ipc_acl::current_user_sid_string().ok()?;
-    let norm = normalize_pipe_home(home);
-    let data = [sid.as_bytes(), &[0], norm.as_bytes()].concat();
-    let (mut alg, sha, mut out) = (null_mut(), [83u16, 72, 65, 50, 53, 54, 0], [0u8; 32]);
-    // SAFETY: `sha` is NUL-terminated `"SHA256"`; `BCryptOpen/Hash/Close` use valid buffers.
-    let st = unsafe {
-        if BCryptOpenAlgorithmProvider(&raw mut alg, sha.as_ptr(), null_mut(), 0) != 0 {
-            return None;
+/// Visits direct child entries of open directory handle `dir` (excluding `.` and `..`),
+/// yielding `(name, file_attributes)` until `visit` returns `false`.
+///
+/// # Errors
+/// Fails if querying directory entries on `dir` via `FileFullDirectoryRestartInfo` fails.
+pub fn visit_dir_entries(
+    dir: &File,
+    mut visit: impl FnMut(OsString, u32) -> bool,
+) -> io::Result<()> {
+    let (head, entry_min, align) = (
+        offset_of!(FileFullDirInfo, file_name),
+        size_of::<FileFullDirInfo>(),
+        align_of::<FileFullDirInfo>().max(8),
+    );
+    let (h, mut buf, mut class) = (dir.as_raw_handle(), vec![0u64; 512], 15i32);
+    loop {
+        let bytes = buf.len() * size_of::<u64>();
+        let cap = u32::try_from(bytes).unwrap_or(u32::MAX);
+        // SAFETY: `dir` is valid; `buf` is 8-byte aligned and writable for `cap` bytes.
+        if unsafe { GetFileInformationByHandleEx(h, class, buf.as_mut_ptr().cast(), cap) } == 0 {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error().map(i32::cast_unsigned) {
+                Some(2 | 18) => return Ok(()),
+                Some(122 | 234) if buf.len() < 65_536 => {
+                    buf.resize(buf.len().saturating_mul(2), 0);
+                    continue;
+                }
+                _ => return Err(err),
+            }
         }
-        let op = out.as_mut_ptr();
-        let r = u32::try_from(data.len()).map_or(-1, |l| {
-            BCryptHash(alg, null_mut(), 0, data.as_ptr(), l, op, 32)
-        });
-        BCryptCloseAlgorithmProvider(alg, 0);
-        r
-    };
-    let p: [u8; 8] = out[..8].try_into().ok()?;
-    (st == 0).then(|| PathBuf::from(format!(r"\\.\pipe\fleetd-{:016x}", u64::from_be_bytes(p))))
+        class = 14;
+        let mut off = 0usize;
+        loop {
+            if off.saturating_add(entry_min) > bytes || !off.is_multiple_of(align) {
+                return Err(io::Error::other("invalid directory entry alignment"));
+            }
+            // SAFETY: `off` is 8-byte aligned and `off + size_of::<FileFullDirInfo>() <= bytes`.
+            let (next, attrs, nlen) = unsafe {
+                let e = &*buf.as_ptr().add(off / 8).cast::<FileFullDirInfo>();
+                (
+                    usize::try_from(e.next_entry_offset).unwrap_or(usize::MAX),
+                    e.file_attributes,
+                    usize::try_from(e.file_name_length).unwrap_or(usize::MAX),
+                )
+            };
+            let start = off.saturating_add(head);
+            if nlen == 0 || ((nlen | start) & 1) != 0 || start.saturating_add(nlen) > bytes {
+                return Err(io::Error::other("invalid directory entry name"));
+            }
+            // SAFETY: `start` is 2-byte aligned and `start + nlen <= bytes`.
+            let wide = unsafe {
+                std::slice::from_raw_parts(buf.as_ptr().cast::<u16>().add(start / 2), nlen / 2)
+            };
+            if wide != [u16::from(b'.')]
+                && wide != [u16::from(b'.'), u16::from(b'.')]
+                && !visit(OsString::from_wide(wide), attrs)
+            {
+                return Ok(());
+            }
+            if next == 0 {
+                break;
+            }
+            off = off
+                .checked_add(next)
+                .filter(|&n| n > off && n < bytes)
+                .ok_or_else(|| io::Error::other("invalid directory entry offset"))?;
+        }
+    }
 }
 
-/// Probes the server PID of the deterministic daemon named pipe for `home`.
-#[must_use]
-pub fn home_pipe_server_pid(home: &Path) -> Option<u32> {
-    home_pipe_path(home).and_then(|pipe| named_pipe_server_pid(&pipe))
+/// Reports whether open directory handle `dir` contains zero child entries (excluding `.` and `..`).
+///
+/// # Errors
+/// Fails if querying directory entries on `dir` via `FileFullDirectoryRestartInfo` fails.
+pub fn dir_is_empty(dir: &File) -> io::Result<bool> {
+    let mut empty = true;
+    visit_dir_entries(dir, |_, _| {
+        empty = false;
+        false
+    })?;
+    Ok(empty)
 }
 
 #[cfg(test)]
@@ -1544,19 +1718,14 @@ pub(crate) mod tests {
             ]
         );
         assert!(!dir.path().join("a").exists());
-        if junction_follow_blocked_by_redirection_trust(&junc) {
-            let via_junc = home_pipe_path(&junc.join("missing-leaf"));
-            assert!(via_junc.is_some());
-            assert_ne!(
-                via_junc,
-                home_pipe_path(&outside.path().join("missing-leaf"))
-            );
-        } else {
-            assert_eq!(
-                home_pipe_path(&junc.join("missing-leaf")),
-                home_pipe_path(&outside.path().join("missing-leaf"))
-            );
-        }
+        assert!(!dir_is_empty(&dir_h).unwrap());
+        let empty_dir = dir.path().join("empty-check");
+        std::fs::create_dir(&empty_dir).unwrap();
+        let empty_h = open_dir_walk_no_follow(&empty_dir).unwrap();
+        assert!(dir_is_empty(&empty_h).unwrap());
+        std::fs::write(empty_dir.join("child"), b"x").unwrap();
+        assert!(!dir_is_empty(&empty_h).unwrap());
+        drop(empty_h);
         std::fs::remove_dir(&junc).unwrap();
         assert!(secret.exists());
     }
@@ -2222,6 +2391,7 @@ pub(crate) mod tests {
                     (acc, s, d, fk, 0),
                     null_mut(),
                     true,
+                    &|| Ok(()),
                     fail,
                 )
             }
@@ -2328,6 +2498,92 @@ pub(crate) mod tests {
         );
         let f = File::open(&file_path).unwrap();
         ensure_handle_on_local_disk(&f).unwrap();
+    }
+
+    #[test]
+    fn identity_and_final_path_check_cancellation_per_call() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        fn step(stop: usize, c: &AtomicUsize) -> impl Fn() -> io::Result<()> + '_ {
+            move || {
+                (c.fetch_add(1, Relaxed) < stop)
+                    .then_some(())
+                    .ok_or_else(|| io::Error::from(ErrorKind::TimedOut))
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let file_path = root.path().join("check.txt");
+        std::fs::write(&file_path, b"ok").unwrap();
+        let f = File::open(&file_path).unwrap();
+        for stop in 0..2 {
+            let c = AtomicUsize::new(0);
+            let k = file_identity_checked(&f, &step(stop, &c))
+                .unwrap_err()
+                .kind();
+            assert!(k == ErrorKind::TimedOut && c.load(Relaxed) == stop + 1);
+            let c = AtomicUsize::new(0);
+            let k = handle_final_path_cap(&f, 4, &step(stop, &c))
+                .unwrap_err()
+                .kind();
+            assert!(k == ErrorKind::TimedOut && c.load(Relaxed) == stop + 1);
+        }
+        let (c1, c2) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let _ = file_identity_checked(&f, &step(2, &c1)).unwrap();
+        let _ = handle_final_path_cap(&f, 4, &step(2, &c2)).unwrap();
+        assert_eq!((c1.load(Relaxed), c2.load(Relaxed)), (2, 2));
+        let dh = open_dir_walk_no_follow(root.path()).unwrap();
+        let sp = (FILE_GENERIC_READ, SHARE_ALL, ChildKind::File, true);
+        let c = AtomicUsize::new(0);
+        let bad = open_rel_checked(&dh, Some(OsStr::new(r"a\b")), sp, &step(0, &c));
+        assert!(bad.unwrap_err().kind() == ErrorKind::InvalidInput && c.load(Relaxed) == 0);
+        for stop in 0..3 {
+            let c = AtomicUsize::new(0);
+            let e = open_rel_checked(&dh, Some(OsStr::new("check.txt")), sp, &step(stop, &c));
+            assert!(e.unwrap_err().kind() == ErrorKind::TimedOut && c.load(Relaxed) == stop + 1);
+        }
+        let c = AtomicUsize::new(0);
+        let e = check_component_long_name_checked(&f, OsStr::new("check.txt"), true, &step(1, &c));
+        assert!(e.unwrap_err().kind() == ErrorKind::TimedOut && c.load(Relaxed) == 2);
+        let c = AtomicUsize::new(0);
+        check_component_long_name_checked(&f, OsStr::new("check.txt"), true, &step(2, &c)).unwrap();
+        assert_eq!(c.load(Relaxed), 2);
+    }
+
+    #[test]
+    fn visit_dir_entries_uses_opened_handle_and_supports_early_stop() {
+        let root = tempfile::tempdir().unwrap();
+        let orig = root.path().join("orig");
+        let moved = root.path().join("moved");
+        std::fs::create_dir(&orig).unwrap();
+        std::fs::write(orig.join("alpha.txt"), b"a").unwrap();
+        std::fs::create_dir(orig.join("sub")).unwrap();
+
+        let dir_h = open_dir_walk_no_follow(&orig).unwrap();
+        std::fs::rename(&orig, &moved).unwrap();
+        std::fs::create_dir(&orig).unwrap();
+        std::fs::write(orig.join("replacement.txt"), b"b").unwrap();
+
+        let mut seen = Vec::new();
+        visit_dir_entries(&dir_h, |name, attrs| {
+            seen.push((
+                name.to_string_lossy().into_owned(),
+                (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0,
+            ));
+            true
+        })
+        .unwrap();
+        seen.sort();
+        assert_eq!(
+            seen,
+            vec![("alpha.txt".to_owned(), false), ("sub".to_owned(), true)]
+        );
+
+        let mut stopped = 0usize;
+        visit_dir_entries(&dir_h, |_, _| {
+            stopped += 1;
+            false
+        })
+        .unwrap();
+        assert_eq!(stopped, 1);
     }
 
     #[test]

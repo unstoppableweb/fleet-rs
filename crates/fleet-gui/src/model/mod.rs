@@ -124,6 +124,7 @@ mod interrupted;
 pub mod limits;
 mod mcp_form;
 mod mcp_servers;
+pub mod nav_filter;
 mod origin;
 #[cfg(test)]
 mod origin_tests;
@@ -208,6 +209,7 @@ pub use mcp_servers::{
     PluginServer, Removal as McpRemoval, SignIn, SignInPhase, SignInUpdate, badge as mcp_badge,
     is_oauth, plugin_servers, sign_in_failure, toggles as mcp_toggles,
 };
+pub use nav_filter::NavFilter;
 pub use plugin_manager::{
     EnableOffer, Finished, ManagerModel, Outcome, PluginDone, PluginRequest, Review, Running,
     SourceError, SourceForm, SourceKind, UpdateChange, describe_update, effect_label, layout_label,
@@ -509,6 +511,8 @@ pub struct Model {
     defaults: ExpandDefaults,
     /// Per-node overrides of [`Self::defaults`]: `true` = expanded.
     expansion: IdMap<NodeKey, bool>,
+    /// The sidebar's search and filter (see `nav_filter.rs`).
+    nav: nav_filter::NavState,
 
     rows: Vec<Row>,
     rows_dirty: bool,
@@ -705,6 +709,29 @@ impl Model {
             .filter_map(|(key, open)| Some((remap(key)?, open)))
             .collect();
         let selection = old.selection.and_then(remap);
+        // The query and the filters stay; the results are rebuilt from this
+        // listing (a closed directory result is remapped by path).
+        let closed = mem::take(&mut old.nav.closed)
+            .into_iter()
+            .filter_map(remap)
+            .collect();
+        self.nav.filter = mem::take(&mut old.nav.filter);
+        self.nav.closed = closed;
+        self.nav.epoch = old.nav.epoch;
+        // The kept selection and the selected copy follow it by path.
+        self.nav.hold = old
+            .nav
+            .hold
+            .and_then(remap)
+            .filter(|&h| selection == Some(h));
+        self.nav.pinned_from = old
+            .nav
+            .pinned_from
+            .and_then(|c| match remap(NodeKey::Pinned(c))? {
+                NodeKey::Pinned(c) => Some(c),
+                _ => None,
+            })
+            .filter(|c| selection == Some(c.node()));
         self.expansion = expansion;
         self.selection = selection;
         self.selected_ix = old.selected_ix;
@@ -741,7 +768,7 @@ impl Model {
             .filter(|&id| {
                 let key = NodeKey::Session(id);
                 !self.expansion.contains_key(&key)
-                    && self.is_expanded(key)
+                    && self.tree_expanded(key)
                     && self.child_count(key) > 0
                     && self.busy_below_of(id) == 0
                     && !self.selection_is_delegate_of(id)
@@ -1068,6 +1095,14 @@ impl Model {
     /// Whether `key` is currently expanded.
     #[must_use]
     pub fn is_expanded(&self, key: NodeKey) -> bool {
+        if self.nav.walk_all || self.filtering() {
+            return self.nav_expanded(key);
+        }
+        self.tree_expanded(key)
+    }
+
+    /// Whether `key` is expanded in the ordinary tree (whatever the filter).
+    fn tree_expanded(&self, key: NodeKey) -> bool {
         self.expansion.get(&key).copied().unwrap_or(match key {
             NodeKey::Project(_) | NodeKey::Unassigned => self.defaults.projects,
             NodeKey::Worktree(_) | NodeKey::Session(_) | NodeKey::Directory(_) => {
@@ -1189,12 +1224,14 @@ impl Model {
             | EventBody::SessionCommands(_)
             | EventBody::CatalogChanged(_)
             | EventBody::ScheduledSendUpserted(_)
+            | EventBody::BackgroundJobFinished { .. }
             | EventBody::SnapshotRequired { .. } => Applied::Ignored,
             EventBody::WorktreeGroupUpserted(g) => self.upsert_group(g),
             EventBody::WorktreeGroupRemoved { id, .. } => self.remove_group(id),
         };
         if applied != Applied::Ignored {
             self.generation += 1;
+            self.nav_touched();
         }
         applied
     }
@@ -1227,6 +1264,7 @@ impl Model {
         let applied = self.upsert_session(row);
         if applied != Applied::Ignored {
             self.generation += 1;
+            self.nav_touched();
         }
         applied
     }
@@ -1623,7 +1661,7 @@ impl Model {
             || row.is_busy()
             || self.busy_below_of(root) > 0
             || self.child_count(key) == 0
-            || !self.is_expanded(key)
+            || !self.tree_expanded(key)
             || self.selection_is_delegate_of(root)
         {
             return false;
@@ -2055,11 +2093,113 @@ impl Model {
 
     /// Re-flattens if anything structural changed. Returns whether it did.
     pub fn flush(&mut self) -> bool {
-        if !self.rows_dirty {
+        if !self.rows_dirty && !self.selection_lost() {
             return false;
         }
         self.flatten();
         true
+    }
+
+    // Nav selection: the state model.
+    //
+    // State: `filtering` (a query or filter is on); `selection` (a node, or
+    // while filtering the node of a pinned copy, whose copy is kept in
+    // `nav.pinned_from`); `expansion` (the tree's; while filtering only the
+    // idle auto-collapse and Expand/Collapse All write it, never a reveal, a
+    // chevron or a key); `nav.closed` (results the person
+    // closed, written only by `set_expanded` while filtering, cleared by a
+    // query or filter change); `nav.hold` (a live selection with no row).
+    //
+    // Transitions: filter on/change keeps the selection (no row if hidden);
+    // filter off selects the pinned copy again, else holds a live selection
+    // the tree hides; a chevron or Left/Right changes `nav.closed` while
+    // filtering, else `expansion`; a reveal (a tab chosen, the keyboard)
+    // opens `expansion` only when not filtering and never `nav.closed`; a
+    // relist carries all of it for the same selection, directory ids
+    // remapped by path; a close or removal moves the selection once the node
+    // is no longer live (`node_live`: a row of the tree or the pinned section
+    // with every row open).
+
+    /// Whether the selection has no row and its node is no longer live: a
+    /// change that moves no row still has to move the selection. O(depth).
+    fn selection_lost(&self) -> bool {
+        self.selected_ix.is_none() && self.selection_closed()
+    }
+
+    /// Whether the selected row is no longer live, judged as the pinned copy
+    /// it stands for while filtering (`nav.pinned_from`).
+    fn selection_closed(&self) -> bool {
+        let key = match (self.selection, self.nav.pinned_from) {
+            (Some(node), Some(copy)) if node == copy.node() => Some(NodeKey::Pinned(copy)),
+            (key, _) => key,
+        };
+        key.is_some_and(|key| !self.node_live(key))
+    }
+
+    /// Whether `key` is a row of the unfiltered tree, or of the pinned
+    /// section, with every container open: its node exists (a closed session
+    /// does not) and so does every visual ancestor; an "Idle Agents" row also
+    /// needs idle delegates and no outer group around its session (groups
+    /// never nest). O(depth).
+    fn node_live(&self, key: NodeKey) -> bool {
+        match key {
+            NodeKey::PinnedOthers(place) => return self.pinned_others_live(place),
+            NodeKey::Pinned(PinnedKey::IdleGroup(s)) if self.pinned_idle_live(s) => return true,
+            _ => {}
+        }
+        let mut cur = key.unpinned();
+        for _ in 0..=MAX_ROW_DEPTH {
+            let own = match cur {
+                NodeKey::Session(id) => self.sessions.get(&id).is_some_and(|s| !s.hidden),
+                NodeKey::Worktree(w) => self.worktrees.contains_key(&w),
+                NodeKey::Project(p) => return self.projects.contains_key(&p),
+                NodeKey::Group(g) => self.group(g).is_some(),
+                NodeKey::GroupEmpty(g) => {
+                    self.group(g).is_some() && self.group_members(g).is_empty()
+                }
+                NodeKey::IdleGroup(s) => {
+                    self.session_children
+                        .get(&s)
+                        .is_some_and(|k| !k.idle.is_empty())
+                        && !self.in_idle_group(s, false)
+                }
+                NodeKey::Queued(c) => self.queued.contains_key(&c),
+                NodeKey::Directory(d) => return self.dirs.listed_at(d).is_ok(),
+                NodeKey::Unassigned => return !self.dirs.listed().is_empty(),
+                NodeKey::Pinned(_) | NodeKey::PinnedOthers(_) | NodeKey::PinDivider => {
+                    return false;
+                }
+            };
+            match self.visual_parent(cur) {
+                Some(parent) if own => cur = parent,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Whether session `s`, or a session above it, is a member of its
+    /// parent's "Idle Agents" row. In the pinned section (`pinned`) the chain
+    /// starts again at a pinned session. O(depth log delegates).
+    fn in_idle_group(&self, s: SessionId, pinned: bool) -> bool {
+        let mut cur = s;
+        for _ in 0..=MAX_DEPTH {
+            if pinned && self.pinned_session(cur) {
+                return false;
+            }
+            let Some(parent) = self.nested_parent(cur) else {
+                return false;
+            };
+            let member = self
+                .sessions
+                .get(&cur)
+                .zip(self.session_children.get(&parent));
+            if member.is_some_and(|(row, kids)| kids.idle.binary_search(&row.order_key()).is_ok()) {
+                return true;
+            }
+            cur = parent;
+        }
+        false
     }
 
     fn bump_structure(&mut self) {
@@ -2069,9 +2209,30 @@ impl Model {
 
     /// Rebuilds [`Self::rows`] from the maps in O(visible rows).
     fn flatten(&mut self) {
+        let filtering = self.filtering();
+        // While filtering, the pinned section is not listed: a selected copy
+        // stands for its node in the tree.
+        // It is selected again when the filter clears, if still the node.
+        if filtering {
+            if let Some(NodeKey::Pinned(copy)) = self.selection {
+                self.nav.pinned_from = Some(copy);
+                self.selection = Some(copy.node());
+            } else if self
+                .nav
+                .pinned_from
+                .is_some_and(|c| self.selection != Some(c.node()))
+            {
+                self.nav.pinned_from = None;
+            }
+        } else if let Some(copy) = self.nav.pinned_from.take()
+            && self.selection == Some(copy.node())
+        {
+            self.selection = Some(NodeKey::Pinned(copy));
+        }
         self.reveal_selection();
         let pinned = self.pin_items();
         self.note_pins(&pinned);
+        self.nav.walk_all = filtering;
         let mut flat = Flat {
             rows: mem::take(&mut self.rows),
             want: self.selection,
@@ -2080,7 +2241,9 @@ impl Model {
             pinned: false,
         };
         flat.rows.clear();
-        self.flatten_pins(&mut flat, &pinned);
+        if !filtering {
+            self.flatten_pins(&mut flat, &pinned);
+        }
 
         for &(_, p) in &self.project_order {
             let pkey = NodeKey::Project(p);
@@ -2110,7 +2273,17 @@ impl Model {
                 }
             }
         }
-        let Flat { rows, found, .. } = flat;
+        self.nav.walk_all = false;
+        let Flat {
+            mut rows,
+            mut found,
+            ..
+        } = flat;
+        if filtering {
+            (rows, found) = self.filter_rows(&rows);
+        } else {
+            self.clear_nav_results();
+        }
         // The selection rule of the pinned section: a selected copy that is
         // hidden stays selected while its node is in the section (its pinned
         // rows open); a copy whose node left the section (an unpin, a
@@ -2120,9 +2293,17 @@ impl Model {
             && let Some(NodeKey::Pinned(copy)) = self.selection
         {
             let node = copy.node();
-            let again = if self.pin_shows(node) {
+            let in_pinned = match copy {
+                PinnedKey::IdleGroup(s) => self.pinned_idle_live(s),
+                _ => self.pin_shows(node),
+            };
+            let tree_live = match copy {
+                PinnedKey::IdleGroup(_) => self.node_live(node),
+                _ => self.listed_in_tree(node),
+            };
+            let again = if in_pinned {
                 self.open_pinned_ancestors(node)
-            } else if self.listed_in_tree(node) && self.open_ancestors(node) {
+            } else if tree_live && self.open_ancestors(node) {
                 self.selection = Some(node);
                 true
             } else {
@@ -2140,7 +2321,25 @@ impl Model {
         self.rows_dirty = false;
         self.structure_generation += 1;
         self.selected_ix = found;
-        if self.selection.is_some() && found.is_none() {
+        self.index_parents();
+        // A filter hides the selected row without choosing another: the
+        // page stays, and the row is found again when the filter clears.
+        // A session selected while filtering that the restored tree hides
+        // stays selected too, with no row, until it is gone or closed.
+        if mem::replace(&mut self.nav.last_filtered, filtering) && !filtering && found.is_none() {
+            self.nav.hold = self.selection;
+        }
+        let held = self.nav.hold == self.selection && !self.selection_closed();
+        // The kept selection ends once its row shows again or it is gone.
+        if found.is_some() || !held {
+            self.nav.hold = None;
+        }
+        // A filter keeps a hidden selection, but not a closed or removed one.
+        if self.selection.is_some()
+            && found.is_none()
+            && (!filtering || self.selection_closed())
+            && !held
+        {
             // The selected node vanished or got hidden: stay near where it was.
             match previous_ix.map(|ix| ix.min(self.rows.len().saturating_sub(1))) {
                 Some(ix) if !self.rows.is_empty() => {
@@ -2317,7 +2516,9 @@ impl Model {
         if let Some(parent) = outermost {
             let group = NodeKey::IdleGroup(parent);
             let group = if pinned { group.pinned_copy() } else { group };
-            self.expansion.insert(group, true);
+            if !self.filtering() {
+                self.expansion.insert(group, true);
+            }
         }
     }
 
@@ -2359,6 +2560,10 @@ impl Model {
         let row = *self.rows.get(ix)?;
         self.selection = Some(row.key);
         self.selected_ix = Some(ix);
+        self.nav.pinned_from = self
+            .nav
+            .pinned_from
+            .filter(|c| self.selection == Some(c.node()));
         self.selection_epoch += 1;
         Some(ix)
     }
@@ -2436,8 +2641,14 @@ impl Model {
         {
             self.selection = Some(key);
         }
-        self.expansion.insert(key, expanded);
-        self.groups.collapsed_changed |= matches!(key, NodeKey::Group(_));
+        if self.filtering() {
+            // The results open and close on their own; the tree keeps its
+            // state for when the filter is cleared.
+            self.nav_set_expanded(key, expanded);
+        } else {
+            self.expansion.insert(key, expanded);
+            self.groups.collapsed_changed |= matches!(key, NodeKey::Group(_));
+        }
         self.bump_structure();
         self.flush();
         self.selected_ix
@@ -2677,6 +2888,10 @@ impl Model {
             return None;
         };
         self.selection = Some(key);
+        self.nav.pinned_from = self
+            .nav
+            .pinned_from
+            .filter(|c| self.selection == Some(c.node()));
         self.selection_epoch += 1;
         self.bump_structure();
         self.flush();
@@ -2695,7 +2910,9 @@ impl Model {
                     None => return false,
                 },
             };
-            if self.expansion.insert(parent, true) == Some(false) {
+            // While filtering a reveal opens nothing: the results keep what
+            // the person closed, and the selection stays with no row.
+            if !self.filtering() && self.expansion.insert(parent, true) == Some(false) {
                 self.groups.collapsed_changed |= matches!(parent, NodeKey::Group(_));
             }
             cur = parent;
@@ -2727,14 +2944,9 @@ impl Model {
         // default: it outlives a bulk expand or collapse.
         self.expansion
             .retain(|key, _| matches!(key, NodeKey::Group(_)));
-        // The pinned section's rows open by their own defaults: close them.
-        let pinned: Vec<NodeKey> = self
-            .rows
-            .iter()
-            .map(|r| r.key)
-            .filter(|k| k.in_pinned_section() && k.is_container())
-            .collect();
-        for key in pinned {
+        // The pinned section's places open by their own defaults: close them,
+        // also while a filter hides the section.
+        for key in self.pinned_places() {
             self.expansion.insert(key, false);
         }
         self.bump_structure();

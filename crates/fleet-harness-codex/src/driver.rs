@@ -25,7 +25,7 @@ use fleet_core::capabilities::{ModelInfo, UsageReporting};
 use fleet_core::commands::CommandSyntax;
 use fleet_core::event::{EventKind, Notice, Severity};
 use fleet_core::model::{HarnessKind, PermissionMode};
-use fleet_core::session_credential::SESSION_CREDENTIAL_ENV;
+use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_ID_ENV};
 use fleet_harness::agent_build::OLD_SLOT_PREFIX;
 use fleet_harness::endpoint::{
     CODEX_KEY_ENV, CODEX_PROVIDER_ID, GatewayEnvNames, affinity_headers, codex_config,
@@ -54,6 +54,8 @@ use crate::protocol::requests::{
 };
 use crate::session::{CodexSession, SessionConfig, SessionParts};
 use crate::transition::{self, RolloutLookup, Seed};
+
+const SHELL_PATH_KEY: &str = "shell_environment_policy.set.PATH";
 
 /// A process of an earlier daemon run, named by its pid and start time
 /// (together they name one process, also after its pid is reused).
@@ -193,6 +195,7 @@ impl CodexConfig {
         scope: EnvScope,
     ) -> SpawnProfile {
         clear_old_slots(&mut env, &self.extra_env);
+        env.push((SESSION_ID_ENV.into(), None));
         SpawnProfile::new(
             self.binary.as_os_str(),
             mode,
@@ -488,9 +491,9 @@ impl HarnessDriver for CodexDriver {
         let native_provider = spec.endpoint.is_none()
             && matches!(plan.kind, OpenKind::Resume { .. } | OpenKind::Fork { .. })
             && !config.0.contains_key("model_provider");
-        if self.cfg.disable_ambient_mcp || native_provider {
-            check_admission(plan.build_check.as_ref())?;
-            self.prepare_thread_config(&conn, &plan.cwd, &mut config, native_provider)
+        // Transitions prepare config after checking that history can be carried over.
+        if !matches!(plan.kind, OpenKind::Transition { .. }) {
+            self.prepare_thread_config(&conn, &plan, &mut config, native_provider)
                 .await?;
         }
         // Does the thread load plugins? (Unset means the server's default.)
@@ -586,30 +589,60 @@ impl CodexDriver {
         .await
     }
 
-    /// Resolves native auth on resume and disables ambient MCP when requested.
+    /// Resolves native auth and shell policy, and disables ambient MCP when requested.
     /// A provider lookup must succeed: falling back can reuse a proxy the
     /// person explicitly switched away from.
     async fn prepare_thread_config(
         &self,
         conn: &Connection,
-        cwd: &str,
+        plan: &OpenPlan,
         config: &mut ThreadConfig,
         native_provider: bool,
     ) -> Result<(), HarnessError> {
+        if !(self.cfg.disable_ambient_mcp || native_provider || plan.inherited_shell_path) {
+            return Ok(());
+        }
+        check_admission(plan.build_check.as_ref())?;
         let params = ConfigReadParams {
-            cwd: Some(cwd.to_owned()),
+            cwd: Some(plan.cwd.clone()),
         };
-        let response: ConfigReadResponse = match conn
-            .request(client::CONFIG_READ, &params, self.cfg.request_timeout)
-            .await
-        {
+        let method = client::CONFIG_READ;
+        let timeout = self.cfg.request_timeout;
+        let started = tokio::time::Instant::now();
+        let response = match conn.reserve_for(method, timeout).await {
+            Ok(slot) => {
+                // The build guard can change while the writer queue is full.
+                check_admission(plan.build_check.as_ref())?;
+                match conn.submit(slot, method, &params) {
+                    Ok(request) => {
+                        request
+                            .response(timeout.saturating_sub(started.elapsed()))
+                            .await
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        };
+        let response: ConfigReadResponse = match response {
             Ok(response) => response,
             Err(err) if native_provider => return Err(err.into()),
             Err(err) => {
-                warn!(%err, "config/read failed; ambient MCP servers stay enabled for this thread");
+                if plan.inherited_shell_path {
+                    config.0.remove(SHELL_PATH_KEY);
+                }
+                warn!(%err, "config/read failed; using available thread configuration");
                 return Ok(());
             }
         };
+        if plan.inherited_shell_path
+            && let Some(policy) = &response.config.shell_environment_policy
+        {
+            config.0.remove(SHELL_PATH_KEY);
+            if let Some(path) = policy.pointer("/set/PATH").and_then(Value::as_str) {
+                config.set(SHELL_PATH_KEY, shell_path_with_fallbacks(path));
+            }
+        }
         if native_provider {
             config.set(
                 "model_provider",
@@ -830,7 +863,7 @@ impl CodexDriver {
         &self,
         conn: &Connection,
         plan: &OpenPlan,
-        config: ThreadConfig,
+        mut config: ThreadConfig,
         source: &str,
         release_source: bool,
         sink: &EventSink,
@@ -839,6 +872,8 @@ impl CodexDriver {
         #[cfg(test)]
         let budget = budget.min(self.rollout_entry_budget);
         let seed = Self::load_seed(conn, source, budget).await?;
+        self.prepare_thread_config(conn, plan, &mut config, false)
+            .await?;
         let (response, inbox) = self
             .start_thread(
                 conn,
@@ -1022,6 +1057,7 @@ pub(crate) struct OpenPlan {
     pub policy: ModePolicy,
     pub developer_instructions: Option<String>,
     pub config: ThreadConfig,
+    inherited_shell_path: bool,
     pub dynamic_tools: Option<Vec<DynamicToolSpec>>,
     pub host: Option<Arc<dyn ToolHost>>,
     pub fleet_tool_names: Vec<CompactString>,
@@ -1267,6 +1303,10 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
     if !matches!(kind, OpenKind::Resume { .. }) {
         native_extra = transition::extra_with_dynamic_tools(native_extra, &declared);
     }
+    config.set(
+        format!("shell_environment_policy.set.{SESSION_ID_ENV}"),
+        spec.session.to_string(),
+    );
     if let Some(credential) = &spec.credential {
         config.set(
             format!("shell_environment_policy.set.{SESSION_CREDENTIAL_ENV}"),
@@ -1299,16 +1339,42 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
     #[cfg(unix)]
     let configured = profile.clone();
     #[cfg(unix)]
-    let profile = {
+    let (profile, inherited_shell_path) = {
         use fleet_proc::harness_path;
         use std::ffi::{OsStr, OsString};
         use std::{env, fs::Metadata, os::unix::fs::MetadataExt as _, path::Path};
         let mut profile = profile;
+        let path = profile.env().iter().find(|(name, _)| name == "PATH");
+        let path = path.map_or_else(
+            || env::var_os("PATH").map(|path| harness_path(&path).unwrap_or(path)),
+            |(_, path)| path.as_ref().map(OsString::from),
+        );
+        let shell_path = config
+            .0
+            .get(SHELL_PATH_KEY)
+            .or_else(|| config.0.get("shell_environment_policy.set")?.get("PATH"))
+            .or_else(|| {
+                config
+                    .0
+                    .get("shell_environment_policy")?
+                    .pointer("/set/PATH")
+            })
+            .and_then(Value::as_str);
+        // An explicit policy can deliberately omit PATH.
+        let custom_policy = |key: &str| {
+            key == "shell_environment_policy" || key.starts_with("shell_environment_policy.")
+        };
+        let explicit_path = shell_path.is_some();
+        let inherit = !cfg
+            .extra_thread_config
+            .iter()
+            .any(|(key, _)| custom_policy(key))
+            && !profile
+                .config_overrides()
+                .iter()
+                .any(|(key, _)| custom_policy(key));
+        let mut shell_path = shell_path.map(OsString::from);
         if let Some(dir) = &cfg.patch_bin {
-            const PATH_KEY: &str = "shell_environment_policy.set.PATH";
-            let path = profile.env().iter().find(|(name, _)| name == "PATH");
-            let inherited = || env::var_os("PATH").map(|path| harness_path(&path).unwrap_or(path));
-            let path = path.map_or_else(inherited, |(_, path)| path.as_ref().map(Into::into));
             let search_path = path.as_deref().unwrap_or(OsStr::new("/usr/bin:/bin"));
             let name = Path::new(profile.binary());
             let bare = name.file_name() == Some(name.as_os_str());
@@ -1323,29 +1389,39 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
             let binary = std::path::absolute(file).map_err(|_| missing())?;
             let target = binary.to_str().ok_or_else(missing)?;
             let shim = publish_patch_shim(dir, target)?;
-            let policy = config.0.get("shell_environment_policy");
-            let shell_path = config
-                .0
-                .get(PATH_KEY)
-                .or_else(|| config.0.get("shell_environment_policy.set")?.get("PATH"))
-                .or_else(|| policy?.pointer("/set/PATH"))
-                .and_then(Value::as_str)
-                .map(OsStr::new);
-            if let Some(base) = shell_path.or(path.as_deref()) {
-                let entries = std::iter::once(shim).chain(env::split_paths(base));
-                let Ok(Ok(joined)) = env::join_paths(entries).map(OsString::into_string) else {
+            if let Some(base) = shell_path.as_deref().or(path.as_deref())
+                && !base.is_empty()
+            {
+                let Ok(Ok(joined)) =
+                    env::join_paths(std::iter::once(shim).chain(env::split_paths(base)))
+                        .map(OsString::into_string)
+                else {
                     return Err(HarnessError::Unavailable("invalid Codex PATH".into()));
                 };
-                if shell_path.is_some() {
-                    config.set(PATH_KEY, joined);
-                } else {
-                    profile = profile.with_session_env(vec![("PATH".into(), Some(joined))]);
+                if !explicit_path {
+                    profile = profile.with_session_env(vec![(
+                        "PATH".into(),
+                        Some(shell_path_with_fallbacks(&joined)),
+                    )]);
                 }
+                shell_path = Some(joined.into());
             }
             profile.binary = binary.into_os_string();
         }
-        profile
+        let shell_path = shell_path
+            .or(path)
+            .filter(|path| !path.is_empty())
+            .and_then(|path| path.into_string().ok());
+        let inherited_shell_path = inherit && !explicit_path && shell_path.is_some();
+        if (explicit_path || inherited_shell_path)
+            && let Some(path) = shell_path
+        {
+            config.set(SHELL_PATH_KEY, shell_path_with_fallbacks(&path));
+        }
+        (profile, inherited_shell_path)
     };
+    #[cfg(not(unix))]
+    let inherited_shell_path = false;
     Ok(OpenPlan {
         profile,
         #[cfg(unix)]
@@ -1357,6 +1433,7 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
         policy: cfg.mode_policies.get(spec.permission_mode),
         developer_instructions: spec.system_prompt_append.clone(),
         config,
+        inherited_shell_path,
         dynamic_tools,
         host,
         fleet_tool_names,
@@ -1367,13 +1444,71 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
     })
 }
 
+fn shell_path_with_fallbacks(path: &str) -> String {
+    fleet_proc::harness_path(path.as_ref())
+        .and_then(|path| path.into_string().ok())
+        .unwrap_or_else(|| path.to_owned())
+}
+
 #[cfg(unix)]
 fn publish_patch_shim(root: &std::path::Path, target: &str) -> Result<PathBuf, HarnessError> {
     use sha2::{Digest as _, Sha256};
     use std::{fs, io::Write as _, os::unix::fs::PermissionsExt as _};
     use std::{fs::DirBuilder, os::unix::fs::DirBuilderExt as _};
     let quoted = target.replace('\'', "'\\''");
-    let script = format!("#!/bin/sh\nexec '{quoted}' --codex-run-as-apply-patch \"$@\"\n");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$#" -gt 1 ]; then
+    echo 'Error: apply_patch accepts exactly one argument.' >&2
+    exit 2
+fi
+if [ "$#" -eq 0 ]; then
+    if [ -t 0 ]; then
+        echo "Usage: apply_patch 'PATCH'
+       echo 'PATCH' | apply_patch" >&2
+        exit 2
+    fi
+    exec /bin/bash -p -c '
+unset TMOUT
+patch=
+if ! {{ exec 3<&0; }} 2>/dev/null; then
+    echo "Error: Failed to read PATCH from stdin." >&2
+    exit 1
+fi
+exec 3<&-
+if [ -d /dev/fd/0 ]; then
+    echo "Error: Failed to read PATCH from stdin." >&2
+    exit 1
+fi
+rc=0
+LC_ALL=C IFS= read -r -d "" -n 131072 patch || rc=$?
+if [ "$rc" -eq 0 ]; then
+    echo "Error: PATCH exceeds 131071 bytes or contains NUL." >&2
+    exit 1
+fi
+if [ "$rc" -ne 1 ]; then
+    echo "Error: Failed to read PATCH from stdin." >&2
+    exit 1
+fi
+if [ -z "$patch" ]; then
+    echo "Usage: apply_patch '\''PATCH'\''
+       echo '\''PATCH'\'' | apply_patch" >&2
+    exit 2
+fi
+if ! (LC_ALL=C; case "$patch" in *$'\''\xf4'\''[$'\''\x90'\''-$'\''\xbf'\'']* | *[$'\''\xf5'\''-$'\''\xff'\'']*) exit 1 ;; esac); then
+    echo "Error: Failed to read PATCH from stdin." >&2
+    exit 1
+fi
+if ! printf "%s" "$patch" | /usr/bin/iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1; then
+    echo "Error: Failed to read PATCH from stdin." >&2
+    exit 1
+fi
+exec "$1" --codex-run-as-apply-patch "$patch"
+' _ '{quoted}'
+fi
+exec '{quoted}' --codex-run-as-apply-patch "$1"
+"#
+    );
     let dir = root.join(data_encoding::HEXLOWER.encode(&Sha256::digest(script.as_bytes())));
     let destination = dir.join("apply_patch");
     for path in [root, &dir] {

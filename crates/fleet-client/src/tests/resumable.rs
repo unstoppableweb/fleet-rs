@@ -2,15 +2,13 @@
 //! Windows named pipe (the client reconnects by itself, so it needs a
 //! discoverable daemon).
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::Duration;
 #[cfg(windows)]
-use std::{
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-    },
-};
+use std::{path::PathBuf, sync::atomic::AtomicU64};
 
 use fleet_core::Timestamp;
 use fleet_protocol::{
@@ -54,11 +52,18 @@ fn mk_disc(pid: u32, socket: std::path::PathBuf) -> Vec<u8> {
     serde_json::to_vec(&d).unwrap()
 }
 
+fn write_test_file(path: &std::path::Path, bytes: &[u8]) {
+    #[cfg(windows)]
+    super::write_private_test_file(path, bytes);
+    #[cfg(not(windows))]
+    std::fs::write(path, bytes).unwrap();
+}
+
 fn write_discovery_atomic(path: &std::path::Path, pid: u32, socket: std::path::PathBuf) {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("json.{}.{n}.tmp", std::process::id()));
-    std::fs::write(&tmp, mk_disc(pid, socket)).unwrap();
+    write_test_file(&tmp, &mk_disc(pid, socket));
     for attempt in 0..20 {
         match std::fs::rename(&tmp, path) {
             Ok(()) => return,
@@ -90,11 +95,8 @@ impl FakeDaemon {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(dir.path());
         std::fs::create_dir_all(&paths.run_dir).unwrap();
-        std::fs::write(
-            &paths.token,
-            format!("{}\n", String::from_utf8_lossy(TOKEN)),
-        )
-        .unwrap();
+        let tok = format!("{}\n", String::from_utf8_lossy(TOKEN));
+        write_test_file(&paths.token, tok.as_bytes());
         #[cfg(unix)]
         let (listener, socket_path) = {
             let listener = UnixListener::bind(&paths.socket).unwrap();
@@ -126,11 +128,8 @@ impl FakeDaemon {
         let paths = Paths::new(dir.path().join("home"));
         fleet_core::win_ipc_acl::ensure_private_dir(&paths.home).unwrap();
         fleet_core::win_ipc_acl::ensure_private_dir(&paths.run_dir).unwrap();
-        std::fs::write(
-            &paths.token,
-            format!("{}\n", String::from_utf8_lossy(TOKEN)),
-        )
-        .unwrap();
+        let tok = format!("{}\n", String::from_utf8_lossy(TOKEN));
+        write_test_file(&paths.token, tok.as_bytes());
         let (pid, n) = (
             std::process::id(),
             PRIVATE_COUNTER.fetch_add(1, Ordering::Relaxed),
@@ -157,6 +156,12 @@ impl FakeDaemon {
     }
 
     async fn accept_with(&self, script: &Script) -> Fake<Stream> {
+        Fake::accept(self.accept_stream().await, script)
+            .await
+            .expect("handshake")
+    }
+
+    async fn accept_stream(&self) -> Stream {
         let wait = Duration::from_secs(5);
         #[cfg(unix)]
         let stream = tokio::time::timeout(wait, self.listener.accept())
@@ -175,7 +180,7 @@ impl FakeDaemon {
             *g = Some(mk_pipe(&self.pipe.0, false));
             server
         };
-        Fake::accept(stream, script).await.expect("handshake")
+        stream
     }
 
     fn connector(&self) -> Connector {
@@ -381,13 +386,15 @@ async fn gives_up_after_max_attempts_and_says_why() {
 async fn connect_or_spawn_fails_immediately_on_unauthorized_and_marks_server_identity_fatal() {
     use fleet_protocol::GoodbyeReason::Unauthorized;
     let ab = std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "aborted");
-    #[cfg(windows)]
     assert!(crate::resumable::is_fatal(&ClientError::ServerIdentity(
         "x".into()
     )));
+    assert!(crate::resumable::is_fatal(
+        &ClientError::SessionCredentialOnlyRejected(Unauthorized)
+    ));
     assert!(!crate::resumable::is_fatal(&ClientError::io("v", ab)));
     let daemon = FakeDaemon::start();
-    std::fs::write(&daemon.paths.token, "wrong-token\n").unwrap();
+    write_test_file(&daemon.paths.token, b"wrong-token\n");
     let opts = crate::SpawnOptions {
         timeout: Duration::from_secs(10),
         ..Default::default()
@@ -404,7 +411,14 @@ async fn connect_or_spawn_fails_immediately_on_unauthorized_and_marks_server_ide
                 s.connect().await.unwrap();
                 s
             };
-            Fake::accept(s, &Script::default()).await
+            let script = Script {
+                token: b"wrong-token".to_vec(),
+                reject_auth: true,
+                #[cfg(windows)]
+                daemon_pid: Some(std::process::id()),
+                ..Script::default()
+            };
+            Fake::accept(s, &script).await
         }
     );
     assert!(acc.is_err());
@@ -488,6 +502,7 @@ async fn connector_rejects_remote_unc_pipe_paths() {
     // Welcome PID mismatch fails with ServerIdentity.
     let bad = Script {
         daemon_pid: Some(real_pid.wrapping_add(8)),
+        challenge_pid: Some(real_pid),
         ..Script::default()
     };
     let (res, _fake) = tokio::join!(conn.connect(), daemon.accept_with(&bad));
@@ -577,6 +592,7 @@ async fn resumable_reconnect_stops_after_one_attempt_on_welcome_pid_mismatch() {
 
     let bad = Script {
         daemon_pid: Some(std::process::id().wrapping_add(8)),
+        challenge_pid: Some(std::process::id()),
         ..Script::default()
     };
     let reconnect_attempts = Arc::new(AtomicUsize::new(0));
@@ -617,7 +633,7 @@ async fn connect_or_spawn_wait_loop_fails_fast_on_persistent_unauthorized() {
     use fleet_protocol::GoodbyeReason::Unauthorized;
 
     let daemon = FakeDaemon::start_private();
-    std::fs::write(&daemon.paths.token, "wrong-token\n").unwrap();
+    write_test_file(&daemon.paths.token, b"wrong-token\n");
     // Remove discovery; the initial connect returns NotRunning and acquires spawn.lock.
     std::fs::remove_file(&daemon.paths.discovery).unwrap();
 
@@ -656,7 +672,13 @@ async fn connect_or_spawn_wait_loop_fails_fast_on_persistent_unauthorized() {
             }
             counter.fetch_add(1, Ordering::SeqCst);
             let next = mk_pipe(&pipe_path, false);
-            let _ = Fake::accept(srv, &Script::default()).await;
+            let script = Script {
+                token: b"wrong-token".to_vec(),
+                reject_auth: true,
+                daemon_pid: Some(std::process::id()),
+                ..Script::default()
+            };
+            let _ = Fake::accept(srv, &script).await;
             srv = next;
         }
     });
@@ -782,4 +804,610 @@ async fn connector_omits_rejected_pipe_path_from_connection_diagnostic() {
         !rendered.chars().any(char::is_control),
         "control characters in diagnostic: {rendered:?}"
     );
+}
+
+fn spawn_timeout_err(after: Duration) -> ClientError {
+    let log = String::new();
+    ClientError::Spawn(crate::SpawnError::Timeout { after, log })
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn token_rotation_retries_once_without_sending_auth_and_unchanged_fails_identity() {
+    use fleet_protocol::{
+        Challenge, ClientMessage, Codec, Nonce, ProtocolRange, ServerCodec, ServerMessage,
+    };
+    use futures::{SinkExt as _, StreamExt as _};
+    use tokio_util::codec::Framed;
+
+    let (daemon, pid, new_tok, t3) = (
+        FakeDaemon::start_private(),
+        std::process::id(),
+        b"token-after-rotation",
+        Duration::from_secs(3),
+    );
+    let lp = daemon.paths.run_dir.join("fleetd.lock");
+    let lock = fleet_core::win_ipc_acl::open_private_file(&lp, true).unwrap();
+    lock.try_lock().unwrap();
+
+    // Case 1: token rotates on disk before Challenge during startup wait; attempt 1
+    // sends zero Auth, marks Unauthorized, and wait_for_daemon succeeds on attempt 2.
+    let (pipe_path, tok_path) = (daemon.pipe.0.clone(), daemon.paths.token.clone());
+    let next1 = daemon.pipe.1.lock().await.take().unwrap();
+    let (auth1_tx, auth1_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        next1.connect().await.unwrap();
+        let next2 = mk_pipe(&pipe_path, false);
+        let mut io = Framed::new(next1, ServerCodec::pre_auth(Codec::MessagePack));
+        let Some(Ok(Ok(ClientMessage::Hello(hello)))) = io.next().await else {
+            panic!("expected Hello");
+        };
+        io.codec_mut().set_codec(hello.codec);
+        let cn = hello.client_nonce.expect("client sends client_nonce");
+        std::fs::write(&tok_path, "token-after-rotation\n").unwrap();
+        let (nonce, inst) = (Nonce::random(), Nonce::random());
+        io.send(ServerMessage::Challenge(Challenge {
+            nonce,
+            server_protocol: ProtocolRange::CURRENT,
+            daemon_pid: Some(pid),
+            instance_id: Some(inst),
+            server_proof: Some(fleet_protocol::server_token_proof(
+                new_tok, &cn, &nonce, pid, &inst,
+            )),
+            session_server_proof: None,
+            remote_server_proof: None,
+        }))
+        .await
+        .unwrap();
+        let _ = auth1_tx.send(io.next().await.is_some());
+        drop(io);
+
+        next2.connect().await.unwrap();
+        let script = Script {
+            token: new_tok.to_vec(),
+            daemon_pid: Some(pid),
+            ..Script::default()
+        };
+        Fake::accept(next2, &script).await.expect("retry handshake")
+    });
+
+    let (cn, sp) = (daemon.connector(), crate::SpawnOptions::default());
+    let res = tokio::time::timeout(t3, cn.connect_or_spawn(&sp))
+        .await
+        .expect("rotated token retry timed out");
+    assert!(res.is_ok(), "rotated token retry failed: {res:?}");
+    assert!(!auth1_rx.await.unwrap(), "attempt 1 must send zero Auth");
+    let _fake2 = server.await.unwrap();
+    drop(lock);
+
+    // Case 2: unchanged token on disk fails ServerIdentity with zero Auth and zero retries.
+    let daemon2 = FakeDaemon::start_private();
+    let (mut sub2, first2) = start(&daemon2, 10).await;
+    let pipe_path2 = daemon2.pipe.0.clone();
+    let next2 = daemon2.pipe.1.lock().await.take().unwrap();
+    let attempts2 = Arc::new(AtomicUsize::new(0));
+    let attempts2_c = Arc::clone(&attempts2);
+    let (auth2_tx, auth2_rx) = tokio::sync::oneshot::channel();
+    let server2 = tokio::spawn(async move {
+        next2.connect().await.unwrap();
+        attempts2_c.fetch_add(1, Ordering::SeqCst);
+        let _spare = mk_pipe(&pipe_path2, false);
+        let mut io = Framed::new(next2, ServerCodec::pre_auth(Codec::MessagePack));
+        let Some(Ok(Ok(ClientMessage::Hello(hello)))) = io.next().await else {
+            panic!("expected Hello");
+        };
+        io.codec_mut().set_codec(hello.codec);
+        let cn = hello.client_nonce.expect("client sends client_nonce");
+        let (nonce, inst) = (Nonce::random(), Nonce::random());
+        io.send(ServerMessage::Challenge(Challenge {
+            nonce,
+            server_protocol: ProtocolRange::CURRENT,
+            daemon_pid: Some(pid),
+            instance_id: Some(inst),
+            server_proof: Some(fleet_protocol::server_token_proof(
+                b"other-token",
+                &cn,
+                &nonce,
+                pid,
+                &inst,
+            )),
+            session_server_proof: None,
+            remote_server_proof: None,
+        }))
+        .await
+        .unwrap();
+        let _ = auth2_tx.send(io.next().await.is_some());
+    });
+
+    drop(first2);
+    let item2 = tokio::time::timeout(t3, sub2.next())
+        .await
+        .expect("unchanged token must stop immediately");
+    server2.await.unwrap();
+    assert!(item2.is_none());
+    assert!(matches!(sub2.error(), Some(ClientError::ServerIdentity(_))));
+    assert!(!auth2_rx.await.unwrap(), "must send zero Auth");
+    assert_eq!(attempts2.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn nested_agent_ancestor_uses_token_proof_while_issuer_requires_session_proof() {
+    let ancestor = FakeDaemon::start_private();
+    let issuer = FakeDaemon::start_private();
+    let cred =
+        fleet_core::session_credential::SessionCredential::generate(fleet_core::SessionId::new());
+    let mut opts = ancestor.connector().options().clone();
+    opts.session_credential = Some(cred);
+    opts.session_homes = vec![issuer.paths.home.clone(), ancestor.paths.home.clone()];
+    assert!(crate::targets_session_home(&opts, &ancestor.paths.home));
+    assert!(crate::targets_session_home(&opts, &issuer.paths.home));
+
+    let pid_script = Script {
+        daemon_pid: Some(std::process::id()),
+        ..Script::default()
+    };
+    let anc_cn = Connector::new(ancestor.paths.clone(), opts.clone());
+    let (anc_res, anc_acc) = tokio::join!(anc_cn.connect(), async {
+        Fake::accept(ancestor.accept_stream().await, &pid_script).await
+    });
+    assert!(anc_res.is_ok() && anc_acc.is_ok(), "ancestor: {anc_res:?}");
+
+    let iss_cn = Connector::new(issuer.paths.clone(), opts);
+    let (iss_res, iss_acc) = tokio::join!(iss_cn.connect(), async {
+        Fake::accept(issuer.accept_stream().await, &pid_script).await
+    });
+    assert!(matches!(iss_res, Err(ClientError::ServerIdentity(_))));
+    assert!(iss_acc.is_err());
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread")]
+async fn token_reread_sharing_violation_stays_retryable_instead_of_server_identity() {
+    use fleet_protocol::{
+        Challenge, ClientMessage, Codec, Nonce, ProtocolRange, ServerCodec, ServerMessage,
+    };
+    use futures::{SinkExt as _, StreamExt as _};
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use tokio_util::codec::Framed;
+
+    let (daemon, pid) = (FakeDaemon::start_private(), std::process::id());
+    let tok_path = daemon.paths.token.clone();
+    let pipe = daemon.pipe.1.lock().await.take().unwrap();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        pipe.connect().await.unwrap();
+        let mut io = Framed::new(pipe, ServerCodec::pre_auth(Codec::MessagePack));
+        let Some(Ok(Ok(ClientMessage::Hello(hello)))) = io.next().await else {
+            panic!("expected Hello");
+        };
+        io.codec_mut().set_codec(hello.codec);
+        let cn = hello.client_nonce.expect("client_nonce");
+        let _held = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&tok_path)
+            .unwrap();
+        let (nonce, inst) = (Nonce::random(), Nonce::random());
+        io.send(ServerMessage::Challenge(Challenge {
+            nonce,
+            server_protocol: ProtocolRange::CURRENT,
+            daemon_pid: Some(pid),
+            instance_id: Some(inst),
+            server_proof: Some(fleet_protocol::server_token_proof(
+                b"other-token",
+                &cn,
+                &nonce,
+                pid,
+                &inst,
+            )),
+            session_server_proof: None,
+            remote_server_proof: None,
+        }))
+        .await
+        .unwrap();
+        let saw_auth = io.next().await.is_some();
+        let _ = done_rx.await;
+        saw_auth
+    });
+
+    let cn = daemon.connector();
+    let dl = tokio::time::Instant::now() + Duration::from_millis(250);
+    let err = cn.connect_until(dl).await.unwrap_err();
+    let _ = done_tx.send(());
+    assert!(!server.await.unwrap(), "must send zero Auth");
+    assert!(
+        matches!(&err, ClientError::Io { source, .. } if source.raw_os_error() == Some(32)),
+        "expected raw sharing violation (32), got {err:?}"
+    );
+    assert!(err.is_retryable_connect(), "{err:?}");
+    assert!(!crate::resumable::is_fatal(&err), "{err:?}");
+    let exp = cn.connect_until(tokio::time::Instant::now()).await;
+    assert!(matches!(exp, Err(ClientError::Timeout { .. })));
+}
+
+#[tokio::test]
+async fn connect_or_spawn_does_not_retry_pre_challenge_unauthorized() {
+    use fleet_protocol::{
+        ClientMessage, Codec, GoodbyeReason::Unauthorized, ServerCodec, ServerMessage,
+    };
+    use futures::{SinkExt as _, StreamExt as _};
+    let dm = Arc::new(FakeDaemon::start());
+    let ac = Arc::new(AtomicUsize::new(0));
+    let (sd, sa) = (Arc::clone(&dm), Arc::clone(&ac));
+    let srv = tokio::spawn(async move {
+        for _ in 0..3 {
+            let cd = ServerCodec::pre_auth(Codec::MessagePack);
+            let mut io = tokio_util::codec::Framed::new(sd.accept_stream().await, cd);
+            sa.fetch_add(1, Ordering::SeqCst);
+            let Some(Ok(Ok(ClientMessage::Hello(hl)))) = io.next().await else {
+                panic!("Hello")
+            };
+            io.codec_mut().set_codec(hl.codec);
+            let msg = ServerMessage::Goodbye {
+                reason: Unauthorized,
+            };
+            io.send(msg).await.unwrap();
+        }
+    });
+    let (cn, sp, t2) = (
+        dm.connector(),
+        crate::SpawnOptions::default(),
+        Duration::from_secs(2),
+    );
+    let (mut ch, mut bd) = (None, crate::spawn::AuthBudget::new(1));
+    let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+    let fut =
+        crate::spawn::wait_for_daemon(&cn, &mut ch, &sp, dl, &mut bd, || spawn_timeout_err(t2));
+    let res = tokio::time::timeout(t2, fut).await.unwrap();
+    srv.abort();
+    let ok = matches!(res, Err(ClientError::Rejected(Unauthorized)));
+    assert!(ok && ac.load(Ordering::SeqCst) == 1);
+}
+
+#[tokio::test]
+async fn resumable_unauthorized_is_fatal() {
+    use fleet_core::session_credential::SessionCredential;
+    use fleet_protocol::{ClientKind, GoodbyeReason::Unauthorized};
+    use tokio::time::timeout;
+    fn assert_traits<T: Send + Sync + Unpin + std::fmt::Debug>() {}
+    assert_traits::<ResumableSubscription>();
+
+    let (rd, t2) = (FakeDaemon::start(), Duration::from_secs(2));
+    let mut ro = ConnectOptions::new(ClientKind::Remote, "remote-test");
+    (ro.session_credential, ro.session_homes_unknown) = (None, false);
+    ro.session_homes.clear();
+    let rc = Connector::new(rd.paths.clone(), ro);
+    let mut bd = crate::spawn::AuthBudget::new(1);
+    let reject_script = Script {
+        reject_auth: true,
+        #[cfg(windows)]
+        daemon_pid: Some(std::process::id()),
+        ..Script::default()
+    };
+    let (res, acc) = tokio::join!(rc.connect_detailed(&mut bd), async {
+        Fake::accept(rd.accept_stream().await, &reject_script).await
+    });
+    let rej = matches!(res, Err(ClientError::Rejected(Unauthorized)));
+    assert!(acc.is_err() && rej && !bd.rejected);
+
+    let tok = format!("{}\n", String::from_utf8_lossy(TOKEN));
+    for (sess, has_spawn) in [(true, false), (false, false), (false, true)] {
+        #[cfg(windows)]
+        let dm = Arc::new(FakeDaemon::start_private());
+        #[cfg(not(windows))]
+        let dm = Arc::new(FakeDaemon::start());
+        let mut co = dm.connector().options().clone();
+        let sess_cred = sess.then(|| SessionCredential::generate(fleet_core::SessionId::new()));
+        co.session_credential = sess_cred.clone();
+        let (cn, mut opts) = (Connector::new(dm.paths.clone(), co), quick());
+        opts.spawn = has_spawn.then(Default::default);
+        let init_s = Script {
+            session: sess_cred.as_ref().map(|c| (*c.session(), *c.secret())),
+            #[cfg(windows)]
+            daemon_pid: Some(std::process::id()),
+            ..Script::default()
+        };
+        let (sub, first) = tokio::join!(
+            ResumableSubscription::connect(&cn, SubscriptionFilter::default(), None, opts),
+            async {
+                let mut fk = dm.accept_with(&init_s).await;
+                fk.accept_subscribe(1, 10).await;
+                fk
+            }
+        );
+        let (mut sub, ac, sd) = (sub.unwrap(), Arc::new(AtomicUsize::new(0)), Arc::clone(&dm));
+        if sess {
+            std::fs::remove_file(&dm.paths.token).unwrap();
+        }
+        let disc = std::fs::read(&dm.paths.discovery).unwrap();
+        let _lk = has_spawn.then(|| {
+            std::fs::remove_file(&dm.paths.discovery).unwrap();
+            let lp = dm.paths.run_dir.join("fleetd.lock");
+            #[cfg(windows)]
+            let f = fleet_core::win_ipc_acl::open_private_file(&lp, true).unwrap();
+            #[cfg(not(windows))]
+            let f = std::fs::File::create(&lp).unwrap();
+            f.try_lock().unwrap();
+            f
+        });
+        let rej_s = Script {
+            reject_auth: true,
+            session: sess_cred.as_ref().map(|c| (*c.session(), *c.secret())),
+            #[cfg(windows)]
+            daemon_pid: Some(std::process::id()),
+            ..Script::default()
+        };
+        let sn = Arc::clone(&ac);
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (s, _) = (sd.accept_stream().await, sn.fetch_add(1, Ordering::SeqCst));
+                let _ = Fake::accept(s, &rej_s).await;
+            }
+        });
+        drop(first);
+        let hk = Arc::new(crate::spawn::WaitHook::default());
+        let nxt = crate::spawn::WAIT_HOOK.scope(Arc::clone(&hk), sub.next());
+        let run = async {
+            let r = nxt.await;
+            hk.0[3].notify_one();
+            r
+        };
+        let pub_d = async {
+            if has_spawn {
+                tokio::select! { () = hk.0[0].notified() => {}, () = hk.0[3].notified() => panic!("no wait") }
+                let tmp = dm.paths.discovery.with_extension("tmp");
+                write_test_file(&tmp, &disc);
+                std::fs::rename(&tmp, &dm.paths.discovery).unwrap();
+            }
+        };
+        let j = futures::future::join(run, pub_d);
+        let (item, ()) = timeout(t2, j).await.unwrap();
+        assert!(item.is_none());
+        let se = matches!(
+            sub.error(),
+            Some(ClientError::SessionCredentialOnlyRejected(Unauthorized))
+        );
+        let te = matches!(sub.error(), Some(ClientError::Rejected(Unauthorized)));
+        assert!(se == sess && te != sess && ac.load(Ordering::SeqCst) == 1);
+        write_test_file(&dm.paths.token, tok.as_bytes());
+        assert!(timeout(t2, sub.next()).await.unwrap().is_none() && ac.load(Ordering::SeqCst) == 1);
+        srv.abort();
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn wait_for_daemon_reuses_client_across_child_exit_and_stops_on_drop() {
+    use std::os::windows::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+    use tokio::{sync::oneshot::channel, time::timeout};
+    let t2 = Duration::from_secs(2);
+    let dm0 = FakeDaemon::start_private();
+    let (cn0, dl0) = (dm0.connector(), tokio::time::Instant::now() + t2);
+    let (c0, mut f0) = tokio::join!(cn0.connect(), dm0.accept());
+    let c0 = c0.unwrap();
+    assert!(!c0.wait_if_pipe_closed(dl0).await && c0.is_connected());
+    c0.close();
+    timeout(t2, f0.closed()).await.unwrap();
+    let (c1, f1) = tokio::join!(cn0.connect(), dm0.accept());
+    let c1 = c1.unwrap();
+    f1.io.into_inner().disconnect().unwrap();
+    assert!(c1.is_connected() && c1.wait_if_pipe_closed(dl0).await && !c1.is_connected());
+    drop(c0);
+    let bad = Script {
+        reject_auth: true,
+        daemon_pid: Some(std::process::id()),
+        ..Script::default()
+    };
+    for mode in 0u8..4 {
+        let drop_live = mode > 0;
+        let dm = Arc::new(FakeDaemon::start_private());
+        let lp = dm.paths.run_dir.join("fleetd.lock");
+        let lock = fleet_core::win_ipc_acl::open_private_file(&lp, true).unwrap();
+        lock.try_lock().unwrap();
+        let mut lock = Some(lock);
+        let mut cmd = Command::new("sort.exe");
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut ch = Some(cmd.creation_flags(0x0800_0000).spawn().unwrap());
+        let stdin = ch.as_mut().unwrap().stdin.take();
+        let (ac, sd, bs) = (Arc::new(AtomicUsize::new(0)), Arc::clone(&dm), bad.clone());
+        let ((atx, arx), (rtx, rrx), sa) = (channel(), channel(), Arc::clone(&ac));
+        let srv = tokio::spawn(async move {
+            if mode != 3 {
+                let (s1, _) = (sd.accept_stream().await, sa.fetch_add(1, Ordering::SeqCst));
+                let _ = Fake::accept(s1, &bs).await;
+            }
+            let (f2, _) = (sd.accept().await, sa.fetch_add(1, Ordering::SeqCst));
+            let _hold = if drop_live {
+                let _ = rrx.await;
+                drop(f2);
+                let _ = atx.send(());
+                None
+            } else {
+                Some(f2)
+            };
+            let (s3, _) = (sd.accept_stream().await, sa.fetch_add(1, Ordering::SeqCst));
+            let _ = Fake::accept(s3, &bs).await;
+        });
+        let (cn, sp, mut bd) = (
+            dm.connector(),
+            crate::SpawnOptions::default(),
+            crate::spawn::AuthBudget::new(u8::from(mode != 3)),
+        );
+        let dl = tokio::time::Instant::now() + Duration::from_secs(10);
+        let hk = Arc::new(crate::spawn::WaitHook::default());
+        let fut =
+            crate::spawn::wait_for_daemon(&cn, &mut ch, &sp, dl, &mut bd, || spawn_timeout_err(t2));
+        let mut wf = Box::pin(crate::spawn::WAIT_HOOK.scope(Arc::clone(&hk), fut));
+        tokio::select! { _ = &mut wf => panic!("early {mode}"), () = hk.0[1].notified() => {} }
+        hk.1.store(mode >= 2, Ordering::Release);
+        tokio::select! { _ = &mut wf => panic!("wait {mode}"), () = hk.0[1 + usize::from(mode >= 2)].notified() => {} }
+        if drop_live {
+            let _ = rtx.send(());
+            timeout(t2, arx).await.unwrap().unwrap();
+            if mode >= 2 {
+                drop(lock.take());
+                hk.0[3].notify_one();
+            }
+            let res = timeout(t2, &mut wf).await.unwrap();
+            let ok = matches!(
+                (mode, &res),
+                (3, Err(ClientError::Rejected(_))) | (1 | 2, Err(ClientError::Disconnected(_)))
+            );
+            assert!(ok && ac.load(Ordering::SeqCst) == 2);
+        } else {
+            drop(stdin);
+            assert!(timeout(t2, &mut wf).await.unwrap().is_ok() && ac.load(Ordering::SeqCst) == 2);
+        }
+        drop(wf);
+        if let Some(mut c) = ch {
+            let _ = (c.kill(), c.wait());
+        }
+        drop(lock);
+        srv.abort();
+    }
+}
+
+#[tokio::test]
+async fn connect_reconnects_once_on_confirmed_token_rotation() {
+    use fleet_protocol::{Challenge, ClientMessage::Hello, Codec, Nonce, ServerCodec};
+    use futures::{SinkExt as _, StreamExt as _};
+    #[cfg(windows)]
+    let daemon = Arc::new(FakeDaemon::start_private());
+    #[cfg(not(windows))]
+    let daemon = Arc::new(FakeDaemon::start());
+    let (pid, nt, sd) = (std::process::id(), b"rotated-token", Arc::clone(&daemon));
+    let srv = tokio::spawn(async move {
+        let cd = ServerCodec::pre_auth(Codec::MessagePack);
+        let mut io = tokio_util::codec::Framed::new(sd.accept_stream().await, cd);
+        let Ok(Ok(Hello(h))) = io.next().await.unwrap() else {
+            unreachable!()
+        };
+        io.codec_mut().set_codec(h.codec);
+        std::fs::write(&sd.paths.token, "rotated-token\n").unwrap();
+        let (cn, nonce, inst) = (h.client_nonce.unwrap(), Nonce::random(), Nonce::random());
+        let sp = fleet_protocol::server_token_proof(nt, &cn, &nonce, pid, &inst);
+        let msg = fleet_protocol::ServerMessage::Challenge(Challenge {
+            nonce,
+            server_protocol: ProtocolRange::CURRENT,
+            daemon_pid: Some(pid),
+            instance_id: Some(inst),
+            server_proof: Some(sp),
+            session_server_proof: None,
+            remote_server_proof: None,
+        });
+        io.send(msg).await.unwrap();
+        assert!(io.next().await.is_none());
+        drop(io);
+        let sc = Script {
+            token: nt.to_vec(),
+            #[cfg(windows)]
+            daemon_pid: Some(pid),
+            ..Script::default()
+        };
+        Fake::accept(sd.accept_stream().await, &sc).await.unwrap()
+    });
+    let r = tokio::time::timeout(Duration::from_secs(3), daemon.connector().connect()).await;
+    assert!(r.unwrap().is_ok());
+    srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn connect_inputs_recheck_deadline_before_and_between_reads() {
+    use crate::client::read_connect_inputs_until as read_in;
+    use crate::client::{run_handshake_blocking as run_blk, run_if_unexpired};
+    use std::sync::{atomic::AtomicBool, mpsc};
+    struct W(AtomicBool);
+    impl std::task::Wake for W {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    tokio::time::pause();
+    let want = Duration::from_millis(75);
+    let is_want = |r: &ClientError| matches!(r, ClientError::Timeout { method: "handshake", after } if *after == want);
+    let ran = Arc::new(AtomicBool::new(false));
+    let wk = Arc::new(W(AtomicBool::new(false)));
+    let waker = std::task::Waker::from(Arc::clone(&wk));
+    let mut cx = std::task::Context::from_waker(&waker);
+    for mode in [0_u8, 1, 2, 3] {
+        let ((tx, rx), (gx, gr)) = (mpsc::channel(), mpsc::channel::<()>());
+        let (dg, tg) = match mode {
+            1 | 3 => (Some((tx, gr)), None),
+            2 => (None, Some((tx, gr))),
+            _ => (None, None),
+        };
+        let mk = |g: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>, mark: bool, miss: bool| {
+            let r = Arc::clone(&ran);
+            move || {
+                g.map(|(a, b)| (a.send(()), b.recv()));
+                mark.then(|| r.store(true, Ordering::Release));
+                Ok((!miss).then(Vec::new))
+            }
+        };
+        let dl = tokio::time::Instant::now() + Duration::from_secs(u64::from(mode != 0));
+        let (rd, rt) = (mk(dg, mode == 0, mode == 3), mk(tg, mode != 2, false));
+        let mut fut = Box::pin(read_in((dl, want), None, "".into(), rd, rt));
+        if mode != 0 {
+            while rx.try_recv().is_err() {
+                assert!(fut.as_mut().poll(&mut cx).is_pending());
+                tokio::task::yield_now().await;
+            }
+            wk.0.store(false, Ordering::Release);
+            gx.send(()).unwrap();
+            while !wk.0.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            tokio::time::advance(Duration::from_secs(2)).await;
+        }
+        assert!(is_want(&fut.await.unwrap_err()) && !ran.load(Ordering::Acquire));
+    }
+    let rt = tokio::runtime::Handle::current();
+    let now = tokio::time::Instant::now();
+    let (rw, cr, fl) = (Arc::clone(&ran), Arc::clone(&ran), AtomicBool::new(false));
+    let th = std::thread::spawn(move || {
+        run_if_unexpired((&rt, now), &fl, || rw.store(true, Ordering::Release))
+    });
+    assert!(th.join().unwrap().is_none() && !ran.load(Ordering::Acquire));
+    let sem = Arc::new(tokio::sync::Semaphore::new(1));
+    let (dl, sp) = ((now + Duration::from_secs(1), want), Some(&sem));
+    let ((tx, rx), (gx, gr)) = (mpsc::channel(), mpsc::channel::<()>());
+    let mut rfut = Box::pin(run_blk("t", dl, sp, move |_| (tx.send(()), gr.recv())));
+    assert!(rfut.as_mut().poll(&mut cx).is_pending() && rx.recv_timeout(want * 20).is_ok());
+    let mut cap = Box::pin(run_blk("t", dl, sp, move |_| {
+        cr.swap(true, Ordering::Release)
+    }));
+    assert!(cap.as_mut().poll(&mut cx).is_pending() && !ran.load(Ordering::Acquire));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(is_want(&cap.await.unwrap_err()) && !ran.load(Ordering::Acquire));
+    assert!(is_want(&rfut.await.unwrap_err()));
+    let _ = gx.send(());
+    tokio::time::resume();
+    let d2 = (tokio::time::Instant::now() + Duration::from_secs(5), want);
+    let ok = read_in(d2, sp, "".into(), || Ok(Some(())), || Ok(None)).await;
+    let pm = Arc::clone(&sem).try_acquire_owned().unwrap();
+    let mut qf = Box::pin(run_blk("t", d2, sp, |_| ()));
+    wk.0.store(false, Ordering::Release);
+    assert!(ok.is_ok() && qf.as_mut().poll(&mut cx).is_pending());
+    drop(pm);
+    assert!(wk.0.load(Ordering::Acquire));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_connect_retains_nonzero_handshake_timeout_on_silent_peer() {
+    let (d, want) = (FakeDaemon::start(), Duration::from_millis(40));
+    let opts = ConnectOptions::default().handshake_timeout(want);
+    let cn = Connector::new(d.paths.clone(), opts);
+    let acc = tokio::spawn(async move {
+        let _s = d.accept_stream().await;
+        futures::future::pending::<()>().await;
+    });
+    let err = cn.connect().await.unwrap_err();
+    acc.abort();
+    assert!(matches!(err, ClientError::Timeout { method: "handshake", after } if after == want));
 }

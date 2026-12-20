@@ -201,7 +201,7 @@ impl HarnessDriver for ClaudeDriver {
 
         let mut retried = false;
         let mut child = loop {
-            let mut policy = launch::env_policy(&spec.env_inherit).with_harness_path();
+            let mut policy = launch::env_policy(&spec.env_inherit);
             for (key, value) in &launch.env {
                 policy = match value {
                     Some(value) => policy.set(key, value),
@@ -211,7 +211,7 @@ impl HarnessDriver for ClaudeDriver {
             let mut process = SpawnSpec::new(&cfg.binary)
                 .args(&launch.args)
                 .cwd(&spec.cwd)
-                .env(policy)
+                .env(policy.with_harness_path())
                 .label(format!("claude:{}", spec.session));
             if spec.system_prompt_append.is_some() {
                 process = process.stderr(fleet_proc::StdioMode::Null);

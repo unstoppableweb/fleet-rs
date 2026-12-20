@@ -34,6 +34,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::actor::{CallError, Command};
 use super::compact::CompactionMarker;
+use crate::credentials::ToolBusy;
 use crate::error::ServiceResult;
 
 /// Process identities served by one live session and its current autonomy
@@ -103,7 +104,7 @@ impl ProcessBindings {
         let floor = state.current_floor;
         let guard = self
             .credentials
-            .bind_process(pid, start_time, self.session, floor);
+            .register_process(identity, self.session, floor);
         state.identities.insert(identity, guard);
     }
 
@@ -182,7 +183,14 @@ impl ProcessBindings {
     fn revoke(&self) {
         let mut state = self.state.lock();
         state.active = false;
-        state.identities.clear();
+        let mut sweep = false;
+        for (_, mut guard) in state.identities.drain() {
+            sweep |= guard.unregister().is_some();
+        }
+        drop(state);
+        if sweep {
+            self.credentials.sweep_exited();
+        }
     }
 
     pub(super) fn admission_guard(self: &Arc<Self>) -> ProcessBindingsAdmission {
@@ -270,6 +278,7 @@ pub(super) struct Live {
     /// Live background tasks or a delegate awaiting their native follow-up:
     /// never evicted or idle-parked while set. The row keeps only actual tasks.
     pub(super) background: AtomicBool,
+    pub(super) jobs_revoked: AtomicBool,
     /// The last background report dropped tasks past the cap: a forced
     /// handoff is refused while set (it would stop work nobody was shown).
     /// Only the actor writes it.
@@ -317,6 +326,7 @@ pub(super) struct Live {
     /// profile renames nothing. A model switched in place goes through it
     /// like the one the session opened with.
     pub(super) endpoint_models: Option<Arc<BTreeMap<CompactString, CompactString>>>,
+    pub(super) route_digest: Option<u64>,
     /// The skills and commands the harness last reported (before the
     /// plugin selection is laid over them, see `commands.rs`).
     pub(super) commands: Mutex<Option<Arc<CommandReport>>>,
@@ -422,13 +432,25 @@ impl Live {
         self.process_bindings.identities()
     }
 
-    pub(super) fn dedicated_root(&self, root: crate::ctx::ProcessIdentity) -> bool {
-        let state = self.process_bindings.state.lock();
-        state.active
+    /// Sample the three modes separately without waiting under the live index.
+    pub(super) fn try_autonomy(&self) -> Result<super::settings::Autonomy, ToolBusy> {
+        let row = self.row.try_lock().ok_or(ToolBusy)?.permission_mode;
+        let applied = self.settings.try_lock().ok_or(ToolBusy)?.mode;
+        let turn = *self.turn_mode.try_lock().ok_or(ToolBusy)?;
+        Ok(super::settings::Autonomy::of(row, applied, turn))
+    }
+
+    /// Check for one dedicated process without waiting for a binding update.
+    pub(super) fn try_dedicated_root(
+        &self,
+        root: crate::ctx::ProcessIdentity,
+    ) -> Result<bool, ToolBusy> {
+        let state = self.process_bindings.state.try_lock().ok_or(ToolBusy)?;
+        Ok(state.active
             && !state.pooled
             && !state.unresolved
             && state.identities.len() == 1
-            && state.identities.contains_key(&root)
+            && state.identities.contains_key(&root))
     }
 
     pub(super) fn bound_harness_process(&self, pid: u32) -> Option<crate::ctx::ProcessIdentity> {
@@ -508,6 +530,7 @@ impl Live {
             evicting: AtomicBool::new(false),
             mode_edits: Arc::default(),
             background: AtomicBool::new(false),
+            jobs_revoked: AtomicBool::new(false),
             background_truncated: AtomicBool::new(false),
             native_wait: AtomicBool::new(false),
             delegates: AtomicU32::new(delegates),
@@ -519,6 +542,7 @@ impl Live {
             settings: Mutex::new(settings),
             turn_mode: Mutex::new(None),
             endpoint_models,
+            route_digest: None,
             commands: Mutex::new(None),
         }
     }
@@ -536,6 +560,20 @@ impl Live {
     /// committed yet, else the live one.
     pub(super) fn shown_row(&self) -> Session {
         self.with_shown_row(Session::clone)
+    }
+
+    /// Pin the visible row without waiting for a handoff or a row edit.
+    pub(super) fn try_with_shown_row<T>(
+        &self,
+        use_row: impl FnOnce(&Session) -> Result<Option<T>, ToolBusy>,
+    ) -> Result<Option<T>, ToolBusy> {
+        let provisional = self.provisional.try_lock().ok_or(ToolBusy)?;
+        if let Some(row) = provisional.as_deref() {
+            use_row(row)
+        } else {
+            let row = self.row.try_lock().ok_or(ToolBusy)?;
+            use_row(&row)
+        }
     }
 
     pub(super) fn with_shown_row<T>(&self, use_row: impl FnOnce(&Session) -> T) -> T {
@@ -760,14 +798,25 @@ impl Index {
         }
     }
 
-    pub(super) fn with_live<T>(
+    #[cfg(test)]
+    pub(super) fn check_tool_locks_free(&self, id: SessionId) {
+        let map = self.map.try_write().expect("the live index must be free");
+        let Some(Slot::Live(live)) = map.get(&id) else {
+            panic!("expected a live session");
+        };
+        assert!(live.provisional.try_lock().is_some());
+        assert!(live.row.try_lock().is_some());
+    }
+
+    /// Pin the live slot for a synchronous check or return busy during a map write.
+    pub(super) fn try_with_live<T>(
         &self,
         id: SessionId,
-        use_live: impl FnOnce(&Live) -> Option<T>,
-    ) -> Option<T> {
-        match self.map.read().get(&id) {
+        use_live: impl FnOnce(&Live) -> Result<Option<T>, ToolBusy>,
+    ) -> Result<Option<T>, ToolBusy> {
+        match self.map.try_read().ok_or(ToolBusy)?.get(&id) {
             Some(Slot::Live(live)) => use_live(live),
-            _ => None,
+            _ => Ok(None),
         }
     }
 
@@ -1156,6 +1205,41 @@ mod tests {
         async fn close(&self, _: CloseMode) -> Result<NativeRef, HarnessError> {
             Ok(NativeRef::default())
         }
+    }
+
+    #[test]
+    fn process_probes_leave_binding_state_available_on_bind_and_revoke() {
+        use crate::credentials::{Credentials, DURING_LIVENESS, Liveness};
+
+        let credentials = Credentials::new();
+        let pid = std::process::id();
+        let old = fleet_proc::process_start_time(pid).unwrap().wrapping_add(1);
+        let guard = credentials.bind_process(pid, old, SessionId::new(), PermissionMode::Ask);
+        DURING_LIVENESS.sync_scope(Box::new(|| Liveness::Unknown), || drop(guard));
+        let bindings =
+            ProcessBindings::new(credentials, SessionId::new(), PermissionMode::Ask, true);
+        let (send, receive) = std::sync::mpsc::sync_channel(2);
+        let make_probe = || {
+            let observer = Arc::clone(&bindings);
+            let send = send.clone();
+            Box::new(move || {
+                let state = observer.state.try_lock().expect("probe held binding state");
+                send.try_send((state.active, state.identities.len()))
+                    .unwrap();
+                Liveness::Current
+            })
+        };
+        // Binding does not sweep exited history (reclaimed at issue/revoke).
+        DURING_LIVENESS.sync_scope(make_probe(), || {
+            bindings.bind(pid);
+        });
+        assert!(receive.try_recv().is_err());
+
+        // Revoking sweeps with the binding state lock released.
+        DURING_LIVENESS.sync_scope(make_probe(), || {
+            bindings.revoke();
+        });
+        assert_eq!(receive.try_recv().unwrap(), (false, 0));
     }
 
     #[test]

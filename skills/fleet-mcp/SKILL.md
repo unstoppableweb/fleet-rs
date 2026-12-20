@@ -160,9 +160,12 @@ person's alone: fleetd refuses them to an agent session and to the HTTP endpoint
 `Unauthorized` and words that say to ask the person. Do not work around it.
 Managed MCP server sign-in is one opt-in exception, and it has no MCP tool: when the
 person sets `[mcp_servers] agent_sign_in = true` in fleetd's `config.toml`, an agent
-session may run `fleet mcp-server login <name>` from its shell when the person asks. The
-person still approves in the browser; fleetd audits each call with the session and the
-server. Sign-out and every other person-only action stay the person's, and the HTTP
+session may run `fleet mcp-server login <name>` from its shell when the person asks.
+fleetd must identify the local agent session by its session ID. It must also
+verify the process tree from the caller to the session's harness root.
+fleetd refuses sign-in if it has only a session credential or if the ancestry check fails.
+The person still approves in the browser. fleetd audits each call with the session
+and the server. Sign-out and every other person-only action stay the person's, and the HTTP
 endpoint and Remote Control are still refused. Never turn the setting on yourself.
 Claude loads updated managed stdio MCP configuration at its next open. Until then, it keeps the running servers after catalog removal, credential clearing, or a per-session disable.
 Claude skips managed HTTP MCP servers at every open, including after an OAuth token refresh.
@@ -187,6 +190,10 @@ daemon is down, the server fails to connect, saying the person must start
 fleet: ask them, and do not start it yourself. The daemon knows which session
 a stdio server runs for from its process tree and the credential, whatever its
 `--home` or the token file say. The HTTP endpoint's callers are unverified.
+
+Claude and Codex tool shells get `FLEET_SESSION_ID` as a hint for seat-bound
+tools. Authentication uses the session credential. ACP provides the hint only
+in dedicated adapters with a session credential.
 
 HTTP (loopback only, bearer token). Either the daemon serves it permanently
 (`[daemon.mcp_http] enabled = true` in `$FLEET_HOME/config.toml`; URL in `fleet status`,
@@ -220,8 +227,10 @@ Read-only (safe to call freely):
   For one extra ACP option, pass `select: {id, value}` to `fleet_session_create`.
   MCP does not take select together with an initial prompt.
   Use the exact option ID and value ID from the selected route, not the names.
-  If the list is empty, create a session on that route without `select` first.
-  Agents with a model guard do not accept this choice.
+  For custom agents with `catalog_command`, the first read can start discovery.
+  If the route lists no choices, list again once.
+  If it is still empty, open a session on that route without `select`.
+  An extra choice works with `require_model` but cannot replace the primary model.
   Fleet checks the value before the first prompt. After resume, Fleet cannot promise the value.
   To change or clear the choice, create a new session.
   The built-in Antigravity preset reports `reasoning_effort: true` before Fleet learns
@@ -314,6 +323,9 @@ Create and change things:
   mark). Refused while sessions are live or changes are uncommitted, unless `force`, which stops
   the sessions. Recycling resets nothing. Requires the `worktree.reuse` daemon feature.
 - `fleet_session_create` - start a session (optionally with a first `prompt`).
+  Use `worktree` for project membership. A session started with `cwd` has no project
+  even inside a registered checkout. Its session tool `fleet_sessions` needs
+  `scope: "tree"` or `scope: "children"` instead of the default `project`.
   For `harness: "acp", agent: "antigravity"`, a standalone create accepts `effort`
   before Fleet learns the model levels. If Antigravity does not offer the level,
   the tool returns an error before any prompt.
@@ -326,6 +338,10 @@ Create and change things:
   `permission_modes = ["full_access"]` support only
   `permission_mode: "full_access"`. Fleet uses that mode when the field is
   omitted, subject to the caller's permission floor.
+  Use `fleet harnesses --json` where CLI access is available to inspect
+  each ACP agent's permission modes.
+  If the agent lists one mode, an explicit request for a different mode
+  returns `InvalidRequest` without launching the agent.
 
   To enable the ri preset, set `[ri].binary` to the absolute path of the ri
   executable and restart `fleetd`. Fleet launches the preset from that path and
@@ -572,8 +588,10 @@ is absent when the newest visible outcome is completed or none has ended. A loca
 stop or crash is in the transcript and does not replace this field. A refusal does
 not change the native fork point. `fleet_session_wait` on such a
 session answers with that outcome and reason. Read it before sending the same prompt again,
-and do not conclude the agent is ignoring you: a failure with `retryable: false` will fail
-again until its cause (a login, a setting) is fixed. In the transcript, items of `type`
+and check the cause before you retry. Even with `retryable: false`, Fleet can retry a Codex delegate
+after a model capacity refusal. `[daemon].delegate_capacity_retries` defaults to `true`.
+Fleet defers child reports and refuses parent follow-ups while the capacity retry is pending.
+HTTP delegate retries are off by default. See [delegate waits](references/delegation.md). In the transcript, items of `type`
 `turn_end` (`status` is the outcome, `text` the reason) and `notice` (`status` the severity,
 `code`, `text`) mark where a turn stopped and where the harness reported an error.
 For eligible Codex stream disconnects, session output shows `retryable: true` and wait output marks the failure retryable; Fleet does not resend the turn.
@@ -742,11 +760,20 @@ after upgrading"), since an older daemon could stop work nobody was shown.
 stored at once and takes effect **before the next turn**; a running turn is never touched.
 A harness that cannot switch in place restarts its agent process (still resumable). Pick
 values from `fleet_harnesses`: an unknown value may be accepted now and only fail later.
+For a custom ACP agent, an update that names a model requires `model_select = true`
+in its `[[acp.custom]]` entry. The setting defaults to false. `require_model`
+still controls confirmation before each prompt.
 `fleet_session_create` takes `model` and `effort` too. The delegation tools take them as
 well: `fleet_delegate {model?, reasoning_effort?}` (alias `effort`) and
 `fleet_delegate_message {model?, reasoning_effort?}` to change a delegate for its next run
 (see [references/delegation.md](references/delegation.md)). A level the agent or model
 refuses is rejected up front with the accepted ones named.
+
+For `fleet_delegate`, supply exactly one of `prompt` or `prompt_file`.
+Use an absolute file path in your checkout or the system temp folder. Without a
+checkout, use only the temp folder. Fleet passes file bytes to the adapter without
+reference expansion and trims inline text. Use `expect_prompt_sha256`
+to check either source. The receipt includes `prompt_sha256` and `prompt_bytes`.
 
 `fleet_session_set {session, speed: "normal" | "fast" | "ultrafast"}` sets Codex
 inference speed independently of reasoning effort. It is persisted and applies before

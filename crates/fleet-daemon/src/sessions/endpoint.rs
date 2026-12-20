@@ -343,13 +343,10 @@ pub(super) async fn prepare(
     let endpoints = &env.deps.endpoints;
     let driver = env.driver_for(harness.kind)?;
     let required = driver.required_account_proxy(harness.agent.as_deref());
-    let id = match (requested, opt_out, required) {
-        (None, false, Some((_, Some(name)))) => endpoints
-            .find_by_name(name)
-            .await?
-            .map(|info| info.profile.id),
-        (None, false, None) => endpoints.default_for(harness).await?,
-        _ => requested,
+    let id = if requested.is_none() && !opt_out {
+        endpoints.default_for_create(harness, required).await?
+    } else {
+        requested
     };
     match id {
         Some(id) => endpoints

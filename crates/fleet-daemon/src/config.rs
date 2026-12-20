@@ -19,7 +19,11 @@ pub struct Paths {
     /// Runtime dir (0700): socket, discovery file, token, child registry.
     pub run_dir: PathBuf,
     /// Unix socket the daemon listens on.
+    #[cfg(not(windows))]
     pub socket: PathBuf,
+    /// Persisted Windows named-pipe path file (`run/pipe-name`).
+    #[cfg(windows)]
+    pub pipe_name: PathBuf,
     /// Discovery descriptor (`daemon.json`).
     pub discovery: PathBuf,
     /// Auth token file (0600).
@@ -54,11 +58,14 @@ impl Paths {
         let home = home.into();
         let run_dir = home.join("run");
         #[cfg(windows)]
-        let socket = crate::server::win_pipe::pipe_path_for_home(&home);
+        let pipe_name = run_dir.join(crate::server::win_pipe::PIPE_NAME_FILE);
         #[cfg(not(windows))]
         let socket = run_dir.join("fleetd.sock");
         Self {
+            #[cfg(not(windows))]
             socket,
+            #[cfg(windows)]
+            pipe_name,
             discovery: run_dir.join("daemon.json"),
             token: run_dir.join("token"),
             mcp_token: run_dir.join("mcp.token"),
@@ -477,8 +484,10 @@ pub struct DaemonConfig {
     /// into sessions whose harness can serve in-band tools. Off: agents get
     /// no fleet tools and the broker records nothing.
     pub delegation: bool,
-    /// Allow automatic retries for delegate turns with a provider retry hint.
+    /// Allow automatic retries for delegate turns with an HTTP retry hint.
     pub delegate_retries: bool,
+    /// Retry Codex delegate turns when the provider reports model capacity.
+    pub delegate_capacity_retries: bool,
     /// Whether an agent may launch Antigravity.
     #[serde(skip)]
     pub antigravity_delegates: bool,
@@ -709,6 +718,7 @@ impl Default for DaemonConfig {
             fetch_interval: Duration::from_mins(10),
             delegation: true,
             delegate_retries: false,
+            delegate_capacity_retries: true,
             antigravity_delegates: true,
             antigravity_auto_resume: true,
             agent_grants: crate::policy::AgentGrants::default(),

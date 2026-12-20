@@ -275,7 +275,11 @@ async fn json_codec_can_be_selected() {
 #[tokio::test]
 async fn wrong_token_is_rejected_as_unauthorized() {
     let (a, b) = tokio::io::duplex(64 * 1024);
-    let script = Script::default();
+    let script = Script {
+        token: b"not-the-token".to_vec(),
+        reject_auth: true,
+        ..Script::default()
+    };
     let server = tokio::spawn(async move { Fake::accept(b, &script).await.err() });
     let error = Client::handshake_over(a, b"not-the-token", &ConnectOptions::default())
         .await
@@ -2506,4 +2510,811 @@ async fn pins_and_pinned_listings_require_the_pins_feature() {
     )
     .await;
     call.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn challenge_proof_failure_returns_server_identity_without_sending_auth() {
+    use fleet_core::session_credential::SessionCredential;
+    use fleet_protocol::{
+        Challenge, ClientMessage, Codec, Nonce, Proof, ProtocolRange, ServerCodec,
+    };
+    use futures::{SinkExt as _, StreamExt as _};
+    use tokio_util::codec::Framed;
+
+    let cred = SessionCredential::new(
+        SessionId::new(),
+        [0x5a; fleet_core::session_credential::SESSION_SECRET_LEN],
+    );
+    let remote = std::sync::Arc::new(fleet_protocol::RemoteSecret::generate());
+    let inst = Nonce([0x77; 32]);
+    let pid = 4242_u32;
+
+    for case in ["missing_token", "bad_token", "bad_session", "bad_remote"] {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let mut opts = ConnectOptions::default();
+        if case == "bad_session" {
+            opts.session_credential = Some(cred.clone());
+        } else if case == "bad_remote" {
+            opts = opts.remote(std::sync::Arc::clone(&remote), None);
+        }
+        let sid = *cred.session();
+        let server = tokio::spawn(async move {
+            let mut io = Framed::new(b, ServerCodec::pre_auth(Codec::MessagePack));
+            let Some(Ok(Ok(ClientMessage::Hello(hello)))) = io.next().await else {
+                panic!("expected Hello ({case})");
+            };
+            io.codec_mut().set_codec(hello.codec);
+            let cn = hello.client_nonce.expect("client sends client_nonce");
+            if case == "bad_session" {
+                assert_eq!(hello.session, Some(sid));
+            }
+            let nonce = Nonce::random();
+            let ok_tok = fleet_protocol::server_token_proof(TOKEN, &cn, &nonce, pid, &inst);
+            let empty = Challenge {
+                nonce,
+                server_protocol: ProtocolRange::CURRENT,
+                daemon_pid: None,
+                instance_id: None,
+                server_proof: None,
+                session_server_proof: None,
+                remote_server_proof: None,
+            };
+            let base = Challenge {
+                daemon_pid: Some(pid),
+                instance_id: Some(inst),
+                server_proof: Some(ok_tok),
+                ..empty.clone()
+            };
+            let ch = match case {
+                "missing_token" if cfg!(windows) => Challenge {
+                    server_proof: None,
+                    ..base
+                },
+                "missing_token" => empty,
+                "bad_token" => Challenge {
+                    server_proof: Some(Proof([0xff; 32])),
+                    ..base
+                },
+                "bad_session" => Challenge {
+                    session_server_proof: Some(Proof([0xee; 32])),
+                    ..base
+                },
+                _ => Challenge {
+                    remote_server_proof: Some(Proof([0xdd; 32])),
+                    ..base
+                },
+            };
+            io.send(ServerMessage::Challenge(ch)).await.unwrap();
+            if !cfg!(windows) && case == "missing_token" {
+                let Some(Ok(Ok(ClientMessage::Auth(auth)))) = io.next().await else {
+                    panic!("expected Auth on Unix pre-proof Challenge");
+                };
+                assert!(auth.proof.verify(TOKEN, &nonce));
+                io.send(ServerMessage::Welcome(fleet_protocol::Welcome {
+                    protocol: 1,
+                    epoch: fleet_protocol::Epoch(1),
+                    daemon: fleet_protocol::DaemonInfo {
+                        pid,
+                        version: "pre-proof".into(),
+                        started_at: fleet_core::Timestamp(0),
+                        build: None,
+                    },
+                    manifest: fleet_protocol::Manifest::current(),
+                }))
+                .await
+                .unwrap();
+                return None;
+            }
+            io.next().await
+        });
+
+        let res = Client::handshake_over(a, TOKEN, &opts).await;
+        if cfg!(windows) || case != "missing_token" {
+            let err = res.expect_err(case);
+            assert!(
+                matches!(err, ClientError::ServerIdentity(_)),
+                "{case}: {err:?}"
+            );
+            assert!(
+                server.await.unwrap().is_none(),
+                "{case}: server must observe EOF and zero Auth"
+            );
+        } else {
+            assert!(res.is_ok(), "{case}: {res:?}");
+            assert!(server.await.unwrap().is_none());
+        }
+    }
+}
+
+#[test]
+fn verify_challenge_proofs_enforces_strict_and_rollout_modes() {
+    use crate::client::{ChallengeCheck, ChallengeCheckOutcome, verify_challenge_proofs};
+    use fleet_core::session_credential::SessionCredential;
+    use fleet_protocol::{Challenge, Nonce, Proof, ProtocolRange, RemoteSecret};
+
+    let (cn, sn, inst, pid) = (
+        Nonce([0x11; 32]),
+        Nonce([0x22; 32]),
+        Nonce([0x33; 32]),
+        4242,
+    );
+    let cred = SessionCredential::new(
+        SessionId::new(),
+        [0x44; fleet_core::session_credential::SESSION_SECRET_LEN],
+    );
+    let remote = RemoteSecret::generate();
+    let empty = Challenge {
+        nonce: sn,
+        server_protocol: ProtocolRange::CURRENT,
+        daemon_pid: None,
+        instance_id: None,
+        server_proof: None,
+        session_server_proof: None,
+        remote_server_proof: None,
+    };
+    let full = Challenge {
+        daemon_pid: Some(pid),
+        instance_id: Some(inst),
+        server_proof: Some(fleet_protocol::server_token_proof(
+            TOKEN, &cn, &sn, pid, &inst,
+        )),
+        session_server_proof: Some(fleet_protocol::server_session_proof(
+            cred.secret(),
+            &cn,
+            &sn,
+            pid,
+        )),
+        remote_server_proof: Some(remote.server_proof(&cn, &sn, pid)),
+        ..empty.clone()
+    };
+    let base = ChallengeCheck {
+        strict: true,
+        client_nonce: &cn,
+        challenge: &empty,
+        expected_pid: Some(pid),
+        token: Some(TOKEN),
+        session_credential: None,
+        is_session_home: false,
+        remote: None,
+    };
+    assert!(matches!(
+        verify_challenge_proofs(&base),
+        ChallengeCheckOutcome::IdentityMismatch(_)
+    ));
+    assert_eq!(
+        verify_challenge_proofs(&ChallengeCheck {
+            challenge: &full,
+            session_credential: Some(&cred),
+            is_session_home: true,
+            remote: Some(&remote),
+            ..base
+        }),
+        ChallengeCheckOutcome::Ok
+    );
+    assert_eq!(
+        verify_challenge_proofs(&ChallengeCheck {
+            challenge: &Challenge {
+                server_proof: Some(Proof([0xaa; 32])),
+                ..full.clone()
+            },
+            ..base
+        }),
+        ChallengeCheckOutcome::TokenProofMismatch
+    );
+    let no_sess = Challenge {
+        session_server_proof: None,
+        ..full.clone()
+    };
+    assert!(matches!(
+        verify_challenge_proofs(&ChallengeCheck {
+            challenge: &no_sess,
+            session_credential: Some(&cred),
+            is_session_home: true,
+            ..base
+        }),
+        ChallengeCheckOutcome::IdentityMismatch(_)
+    ));
+    assert!(matches!(
+        verify_challenge_proofs(&ChallengeCheck {
+            challenge: &no_sess,
+            token: None,
+            session_credential: Some(&cred),
+            ..base
+        }),
+        ChallengeCheckOutcome::IdentityMismatch(_)
+    ));
+    assert_eq!(
+        verify_challenge_proofs(&ChallengeCheck {
+            challenge: &no_sess,
+            session_credential: Some(&cred),
+            is_session_home: false,
+            ..base
+        }),
+        ChallengeCheckOutcome::Ok
+    );
+    let rollout = ChallengeCheck {
+        strict: false,
+        expected_pid: None,
+        ..base
+    };
+    assert_eq!(verify_challenge_proofs(&rollout), ChallengeCheckOutcome::Ok);
+    assert_eq!(
+        verify_challenge_proofs(&ChallengeCheck {
+            challenge: &no_sess,
+            token: None,
+            session_credential: Some(&cred),
+            ..rollout
+        }),
+        ChallengeCheckOutcome::Ok
+    );
+    assert_eq!(
+        verify_challenge_proofs(&ChallengeCheck {
+            challenge: &Challenge {
+                server_proof: Some(Proof([0xbb; 32])),
+                ..full.clone()
+            },
+            ..rollout
+        }),
+        ChallengeCheckOutcome::TokenProofMismatch
+    );
+    assert!(matches!(
+        verify_challenge_proofs(&ChallengeCheck {
+            challenge: &Challenge {
+                session_server_proof: Some(Proof([0xcc; 32])),
+                ..full
+            },
+            session_credential: Some(&cred),
+            ..rollout
+        }),
+        ChallengeCheckOutcome::IdentityMismatch(_)
+    ));
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread")]
+async fn windows_connect_until_cancels_on_sharing_violation() {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let home = tempfile::tempdir().unwrap();
+    let paths = crate::Paths::new(home.path());
+    std::fs::create_dir_all(&paths.run_dir).unwrap();
+    let pipe = format!(
+        r"\\.\pipe\fleet-absent-connect-until-{}",
+        std::process::id()
+    );
+    let discovery = crate::Discovery {
+        pid: std::process::id(),
+        started_at: fleet_core::Timestamp::now(),
+        version: "0.1.0".into(),
+        protocol: fleet_protocol::ProtocolRange::CURRENT,
+        socket: std::path::PathBuf::from(&pipe),
+        mcp_http: None,
+    };
+    super::write_private_test_file(&paths.discovery, &serde_json::to_vec(&discovery).unwrap());
+    super::write_private_test_file(&paths.token, b"tok-connect-until\n");
+    let connector = crate::Connector::new(paths.clone(), ConnectOptions::default());
+    let mut open = OpenOptions::new();
+    let held = open.read(true).share_mode(0).open(&paths.discovery);
+    let held = held.unwrap();
+    let started = tokio::time::Instant::now();
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(45),
+        connector.connect_until(started + Duration::from_secs(5)),
+    )
+    .await;
+    let cancel_elapsed = started.elapsed();
+    drop(held);
+    assert!(timed_out.is_err());
+    assert!(
+        cancel_elapsed < Duration::from_millis(200),
+        "cancellation stalled: {cancel_elapsed:?}"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread")]
+async fn windows_connect_until_bounds_handshake_by_deadline() {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    let home = tempfile::tempdir().unwrap();
+    let paths = crate::Paths::new(home.path());
+    std::fs::create_dir_all(&paths.run_dir).unwrap();
+    let pipe = format!(r"\\.\pipe\fleetd-{:016x}", std::process::id());
+    let srv = ServerOptions::new().create(&pipe).unwrap();
+    let disc = serde_json::json!({
+        "pid": std::process::id(), "started_at": fleet_core::Timestamp(0),
+        "version": "0.1.0", "protocol": fleet_protocol::ProtocolRange::CURRENT, "socket": pipe
+    });
+    super::write_private_test_file(&paths.discovery, disc.to_string().as_bytes());
+    super::write_private_test_file(&paths.token, b"tok\n");
+    let (acc_tx, acc_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        srv.connect().await.unwrap();
+        let _ = acc_tx.send(());
+        std::future::pending::<()>().await;
+    });
+    let conn = crate::Connector::new(paths, ConnectOptions::default());
+    let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut fut = Box::pin(conn.connect_until(dl));
+    tokio::select! { res = &mut fut => panic!("early: {res:?}"), _ = acc_rx => {} }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    let err = fut.await.unwrap_err();
+    server.abort();
+    assert!(matches!(err, ClientError::Timeout { method, .. } if method == "handshake"));
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn windows_expired_deadline_stops_before_discovery_and_pipe_open() {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use tokio::net::windows::named_pipe::ServerOptions;
+    let home = tempfile::tempdir().unwrap();
+    let paths = crate::Paths::new(home.path());
+    std::fs::create_dir_all(&paths.run_dir).unwrap();
+    let pid = std::process::id();
+    let pipe = format!(r"\\.\pipe\fleetd-{:016x}", pid ^ 0x5a5a);
+    let _srv = ServerOptions::new().create(&pipe).unwrap();
+    let disc = serde_json::json!({
+        "pid": pid, "started_at": fleet_core::Timestamp(0),
+        "version": "0.1.0", "protocol": fleet_protocol::ProtocolRange::CURRENT, "socket": pipe
+    });
+    super::write_private_test_file(&paths.discovery, disc.to_string().as_bytes());
+    super::write_private_test_file(&paths.token, b"tok\n");
+    let now = tokio::time::Instant::now();
+    let conn = crate::Connector::new(paths.clone(), ConnectOptions::default());
+    let is_to = |e| {
+        matches!(
+            e,
+            ClientError::Timeout {
+                method: "connect",
+                ..
+            }
+        )
+    };
+    assert!(is_to(paths.read_discovery_until(now).await.unwrap_err()));
+    let pipe_err = crate::client::connect_named_pipe(pipe.as_ref(), now, Some(pid)).await;
+    assert!(is_to(pipe_err.unwrap_err()) && is_to(conn.connect_until(now).await.unwrap_err()));
+    let mut open = OpenOptions::new();
+    let held = open.read(true).share_mode(0).open(&paths.discovery);
+    let held = held.unwrap();
+    tokio::time::resume();
+    let dl = tokio::time::Instant::now() + Duration::from_millis(15);
+    let err = conn.connect_until(dl).await;
+    drop(held);
+    let err = err.unwrap_err();
+    assert!(
+        matches!(err, ClientError::Io { ref source, .. } if source.raw_os_error() == Some(32)),
+        "{err:?}"
+    );
+}
+
+#[cfg(windows)]
+type WinPipe = tokio::net::windows::named_pipe::NamedPipeServer;
+
+#[cfg(windows)]
+fn win_pipe_fixture(tag: u32) -> (tempfile::TempDir, crate::Paths, WinPipe) {
+    let (home, pid) = (tempfile::tempdir().unwrap(), std::process::id());
+    let pipe = format!(r"\\.\pipe\fleetd-{:016x}", pid ^ tag);
+    let paths = crate::Paths::new(home.path());
+    std::fs::create_dir_all(&paths.run_dir).unwrap();
+    let srv = tokio::net::windows::named_pipe::ServerOptions::new()
+        .create(&pipe)
+        .unwrap();
+    let disc = serde_json::json!({"pid": pid, "started_at": fleet_core::Timestamp(0), "version": "0.1.0", "protocol": fleet_protocol::ProtocolRange::CURRENT, "socket": pipe});
+    super::write_private_test_file(&paths.discovery, disc.to_string().as_bytes());
+    super::write_private_test_file(&paths.token, TOKEN);
+    (home, paths, srv)
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread")]
+async fn windows_read_runtime_file_cancels_before_open_and_keeps_sharing_error() {
+    use crate::paths::{read_file_checked, read_runtime_file_with as read_with};
+    use std::io::{Error, ErrorKind};
+    use std::sync::{Arc, Mutex, atomic::AtomicUsize, atomic::Ordering::Relaxed, mpsc};
+    use tokio::time::{Instant, advance, pause, resume};
+    struct Wake(tokio::sync::Notify);
+    impl std::task::Wake for Wake {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (p, real) = (dir.path().join("no"), dir.path().join("f"));
+    let s5 = Duration::from_secs(5);
+    let e0 = read_with(&p, Instant::now(), |_, _| panic!("opened")).await;
+    assert_eq!(e0.unwrap_err().kind(), ErrorKind::TimedOut);
+    super::write_private_test_file(&real, b"x");
+    let n = AtomicUsize::new(0);
+    let er = read_file_checked(&real, &|| n.fetch_add(1, Relaxed) == 0);
+    assert_eq!(er.unwrap_err().kind(), ErrorKind::TimedOut);
+    let wake = Arc::new(Wake(tokio::sync::Notify::new()));
+    let (tx, rx) = mpsc::channel();
+    let rx = Arc::new(Mutex::new(rx));
+    let mk = || {
+        let (r, dl) = (Arc::clone(&rx), Instant::now() + s5);
+        Box::pin(read_with(&p, dl, move |_, _| {
+            r.lock().unwrap().recv().unwrap()
+        }))
+    };
+    let waker = std::task::Waker::from(Arc::clone(&wake));
+    let mut cx = std::task::Context::from_waker(&waker);
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let r0 = Arc::clone(&rx);
+    let mut f0 = Box::pin(read_with(&p, Instant::now() + s5, move |path, active| {
+        ev_tx.send(None).unwrap();
+        let _ = r0.lock().unwrap().recv();
+        let r = read_file_checked(path, active);
+        let _ = ev_tx.send(r.as_ref().err().map(Error::kind));
+        r
+    }));
+    let mut ncx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(f0.as_mut().poll(&mut ncx).is_pending() && ev_rx.recv().unwrap().is_none());
+    pause();
+    advance(Duration::from_secs(10)).await;
+    assert_eq!(f0.await.unwrap_err().kind(), ErrorKind::TimedOut);
+    resume();
+    tx.send(Ok(Vec::new())).unwrap();
+    assert_eq!(ev_rx.recv().unwrap(), Some(ErrorKind::TimedOut));
+    let mut fut = mk();
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    tx.send(Err(Error::from_raw_os_error(32))).unwrap();
+    wake.0.notified().await;
+    pause();
+    advance(Duration::from_secs(10)).await;
+    assert_eq!(fut.await.unwrap_err().raw_os_error(), Some(32));
+    resume();
+    let mut fut = mk();
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    tx.send(Err(Error::from_raw_os_error(32))).unwrap();
+    wake.0.notified().await;
+    pause();
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    advance(Duration::from_millis(3)).await;
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    resume();
+    tx.send(Err(Error::from(ErrorKind::NotFound))).unwrap();
+    wake.0.notified().await;
+    pause();
+    advance(Duration::from_secs(10)).await;
+    assert_eq!(fut.await.unwrap_err().raw_os_error(), Some(32));
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread")]
+async fn windows_connect_until_rejects_ready_handshake_frames_after_deadline() {
+    use futures::SinkExt as _;
+    use std::sync::Arc;
+    use tokio::time::{Instant, advance, pause};
+    let (_home, paths, srv) = win_pipe_fixture(0x1357);
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let go = Arc::new(tokio::sync::Notify::new());
+    let (r_s, g_s) = (Arc::clone(&ready), Arc::clone(&go));
+    let server = tokio::spawn(async move {
+        srv.connect().await.unwrap();
+        let codec = fleet_protocol::ServerCodec::pre_auth(Codec::MessagePack);
+        let mut io = tokio_util::codec::Framed::new(srv, codec);
+        let Some(Ok(Ok(ClientMessage::Hello(h)))) = io.next().await else {
+            panic!("hello")
+        };
+        io.codec_mut().set_codec(h.codec);
+        r_s.notify_one();
+        g_s.notified().await;
+        let reason = GoodbyeReason::Unauthorized;
+        io.send(ServerMessage::Goodbye { reason }).await.unwrap();
+        r_s.notify_one();
+        std::future::pending::<()>().await;
+    });
+    let conn = crate::Connector::new(paths, ConnectOptions::default());
+    let mut fut = Box::pin(conn.connect_until(Instant::now() + Duration::from_secs(5)));
+    tokio::select! { res = &mut fut => panic!("early: {res:?}"), () = ready.notified() => {} }
+    go.notify_one();
+    ready.notified().await;
+    pause();
+    advance(Duration::from_secs(10)).await;
+    let err = fut.await.unwrap_err();
+    server.abort();
+    assert!(matches!(err, ClientError::Timeout { method, .. } if method == "handshake"));
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread")]
+async fn windows_connect_or_spawn_retries_first_probe_timeout_within_startup_deadline() {
+    use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering::Relaxed};
+    use tokio::net::windows::named_pipe::ServerOptions;
+    let (_home, paths, s1) = win_pipe_fixture(0x2468);
+    let pipe = paths.read_discovery().unwrap().unwrap().socket;
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let acc = Arc::clone(&accepted);
+    let srv = tokio::spawn(async move {
+        s1.connect().await.unwrap();
+        acc.fetch_add(1, Relaxed);
+        let s2 = ServerOptions::new().create(&pipe).unwrap();
+        s2.connect().await.unwrap();
+        acc.fetch_add(1, Relaxed);
+        let script = Script {
+            daemon_pid: Some(std::process::id()),
+            ..Script::default()
+        };
+        let _fake = Fake::accept(s2, &script).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    let (mut opts, mut spawn) = (ConnectOptions::default(), crate::SpawnOptions::default());
+    opts.handshake_timeout = Duration::from_millis(150);
+    spawn.timeout = Duration::from_secs(5);
+    let conn = crate::Connector::new(paths, opts);
+    let _client = conn.connect_or_spawn(&spawn).await.unwrap();
+    srv.abort();
+    assert_eq!(accepted.load(Relaxed), 2);
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn windows_handshake_write_stops_after_deadline() {
+    use std::io::ErrorKind::BrokenPipe;
+    use std::pin::Pin;
+    use std::sync::{Arc, atomic::AtomicBool, atomic::AtomicUsize, atomic::Ordering};
+    use std::task::{Context as C, Poll, Waker};
+    use tokio::io::ReadBuf as R;
+    type P<T> = Poll<std::io::Result<T>>;
+    type Flag = Option<Arc<AtomicBool>>;
+    struct GatedWriteIo(Arc<AtomicUsize>, Option<tokio::time::Instant>, Flag);
+    impl tokio::io::AsyncRead for GatedWriteIo {
+        fn poll_read(self: Pin<&mut Self>, cx: &mut C<'_>, b: &mut R<'_>) -> P<()> {
+            if let Some(dl) = self.1 {
+                let d = dl.saturating_duration_since(tokio::time::Instant::now());
+                let _ = std::pin::pin!(tokio::time::advance(d + Duration::from_millis(1))).poll(cx);
+                assert!(tokio::time::Instant::now() >= dl);
+                if let Some(ran) = &self.2 {
+                    b.put_slice(&[0, 0, 0, 2, Codec::MessagePack.tag(), 0xc1]);
+                    ran.store(true, Ordering::Release);
+                    return Poll::Ready(Ok(()));
+                }
+                return Poll::Ready(Err(BrokenPipe.into()));
+            }
+            Poll::Pending
+        }
+    }
+    impl tokio::io::AsyncWrite for GatedWriteIo {
+        fn poll_write(self: Pin<&mut Self>, _: &mut C<'_>, b: &[u8]) -> P<usize> {
+            if self.0.load(Ordering::Acquire) == 0 {
+                return Poll::Pending;
+            }
+            self.0.fetch_add(b.len(), Ordering::Relaxed);
+            Poll::Ready(Ok(b.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut C<'_>) -> P<()> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut C<'_>) -> P<()> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    let (state, opts) = (Arc::new(AtomicUsize::new(0)), ConnectOptions::default());
+    let dl = Some(tokio::time::Instant::now() + Duration::from_millis(50));
+    let io = GatedWriteIo(Arc::clone(&state), None, None);
+    let mut fut = Box::pin(Client::start(io, Some(TOKEN), &opts, None, dl, None));
+    let mut cx = C::from_waker(Waker::noop());
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    tokio::time::advance(Duration::from_millis(60)).await;
+    state.store(1, Ordering::Release);
+    assert!(matches!(fut.await, Err(ClientError::Timeout { method, .. }) if method == "handshake"));
+    assert_eq!(state.load(Ordering::Relaxed), 1);
+    let one = || Arc::new(AtomicUsize::new(1));
+    let dl2 = tokio::time::Instant::now() + Duration::from_millis(50);
+    let io2 = GatedWriteIo(one(), Some(dl2), None);
+    let e2 = Client::start(io2, Some(TOKEN), &opts, None, Some(dl2), None).await;
+    assert!(matches!(e2, Err(ClientError::Io { source, .. }) if source.kind() == BrokenPipe));
+    let read_ran = Arc::new(AtomicBool::new(false));
+    let dl3 = tokio::time::Instant::now() + Duration::from_millis(50);
+    let io3 = GatedWriteIo(one(), Some(dl3), Some(Arc::clone(&read_ran)));
+    let e3 = Client::start(io3, Some(TOKEN), &opts, None, Some(dl3), None).await;
+    assert!(read_ran.load(Ordering::Acquire));
+    assert!(matches!(e3, Err(ClientError::Timeout { method, .. }) if method == "handshake"));
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn windows_runtime_file_guards_and_inflight_pipe_not_found() {
+    use crate::paths::{read_bounded as rb, read_file_checked as read_chk};
+    use std::io::ErrorKind as K;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    struct CountRd(usize, usize);
+    impl std::io::Read for CountRd {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            let n = b.len().min(self.1);
+            (self.0, self.1) = (self.0 + 1, self.1 - n);
+            Ok(n)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (plain, priv_dir) = (dir.path().join("plain"), dir.path().join("priv"));
+    std::fs::write(&plain, b"x").unwrap();
+    let rd = |p| read_chk(p, &|| true).unwrap_err().kind();
+    let (hl_src, big, ch) = (priv_dir.join("s"), priv_dir.join("b"), priv_dir.join("c"));
+    super::write_private_test_file(&hl_src, b"x");
+    std::fs::hard_link(&hl_src, priv_dir.join("hl")).unwrap();
+    super::write_private_test_file(&big, &vec![b'a'; 65_537]);
+    super::write_private_test_file(&ch, &vec![b'b'; 16_384]);
+    assert_eq!(rd(&plain), K::PermissionDenied);
+    assert_eq!(rd(&hl_src), K::PermissionDenied);
+    assert_eq!(rd(&priv_dir), K::PermissionDenied);
+    assert_eq!(rd(&big), K::InvalidData);
+    let (mut r0, mut r1, k) = (CountRd(0, 65_537), CountRd(0, 65_537), AtomicUsize::new(0));
+    assert!(rb(65_537, &mut r0, &|| true).unwrap_err().kind() == K::InvalidData && r0.0 == 0);
+    assert!(rb(16, &mut r1, &|| true).unwrap_err().kind() == K::InvalidData && r1.0 == 9);
+    let open = fleet_core::win_ipc_acl::open_private_read_no_retry_checked;
+    drop(open(&ch, &|| k.fetch_add(1, Relaxed) < usize::MAX).unwrap());
+    let (n, c) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let pre = read_chk(&big, &|| n.fetch_add(1, Relaxed) != k.load(Relaxed)).unwrap_err();
+    assert_eq!(pre.kind(), K::TimedOut);
+    assert_eq!(pre.to_string(), "runtime file read timed out");
+    let mid = read_chk(&ch, &|| c.fetch_add(1, Relaxed) != k.load(Relaxed) + 2).unwrap_err();
+    assert_eq!(mid.kind(), K::TimedOut);
+
+    let pipe = format!(r"\\.\pipe\fleetd-{:016x}", std::process::id() ^ 0x7777);
+    let dl = tokio::time::Instant::now() + Duration::from_secs(1);
+    let nf = crate::client::connect_named_pipe_with(pipe.as_ref(), dl, Some(1), |_| async {
+        tokio::time::advance(Duration::from_secs(2)).await;
+        Err(std::io::Error::from(K::NotFound))
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(nf, ClientError::Timeout { method, .. } if method == "connect"));
+}
+
+#[test]
+fn token_reread_classification_keeps_retryable_errors_and_marks_unchanged_identity() {
+    use crate::client::classify_token_reread;
+    use crate::spawn::AuthBudget;
+    use std::io::{Error, ErrorKind};
+
+    let (mut bd, want) = (AuthBudget::new(1), Duration::from_secs(7));
+    let to = classify_token_reread(
+        TOKEN,
+        true,
+        want,
+        &mut bd,
+        Err(ClientError::Timeout {
+            method: "connect",
+            after: Duration::ZERO,
+        }),
+    );
+    assert!(to.is_retryable_connect() && !crate::resumable::is_fatal(&to));
+
+    let io_to = classify_token_reread(
+        TOKEN,
+        true,
+        want,
+        &mut bd,
+        Err(ClientError::io("reread", Error::from(ErrorKind::TimedOut))),
+    );
+    assert!(matches!(io_to, ClientError::Timeout { method: "handshake", after } if after == want));
+    assert!(io_to.is_retryable_connect() && !crate::resumable::is_fatal(&io_to));
+
+    #[cfg(windows)]
+    {
+        let sharing = classify_token_reread(
+            TOKEN,
+            true,
+            want,
+            &mut bd,
+            Err(ClientError::io("reread", Error::from_raw_os_error(32))),
+        );
+        assert!(
+            matches!(sharing, ClientError::Io { ref source, .. } if source.raw_os_error() == Some(32))
+        );
+        assert!(sharing.is_retryable_connect() && !crate::resumable::is_fatal(&sharing));
+    }
+
+    for confirmed in [Ok(Some(TOKEN.to_vec())), Ok(None)] {
+        let id = classify_token_reread(TOKEN, true, want, &mut bd, confirmed);
+        assert!(matches!(id, ClientError::ServerIdentity(_)));
+        assert!(!id.is_retryable_connect() && crate::resumable::is_fatal(&id));
+    }
+
+    let rotated = classify_token_reread(TOKEN, true, want, &mut bd, Ok(Some(b"rotated".to_vec())));
+    assert!(matches!(
+        rotated,
+        ClientError::Rejected(GoodbyeReason::Unauthorized)
+    ));
+    assert!(bd.rejected && bd.token_rotated);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_issuer_lookup_timeout_does_not_stall_runtime_drop_and_stops_on_cancel() {
+    use crate::client::{check_same_dir_cancellable, run_handshake_blocking};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel();
+    let step2_called = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let step2_c = Arc::clone(&step2_called);
+    let calls_c = Arc::clone(&calls);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let err = rt.block_on(async move {
+        let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut fut = Box::pin(run_handshake_blocking(
+            "fleet-hs-issuer",
+            (dl, Duration::from_secs(5)),
+            None,
+            move |cancel| {
+                let out = check_same_dir_cancellable(
+                    std::path::Path::new(r"C:\issuer"),
+                    std::path::Path::new(r"C:\home"),
+                    &cancel,
+                    move |_| {
+                        if calls_c.fetch_add(1, Ordering::AcqRel) == 0 {
+                            let _ = started_tx.send(());
+                            let _ = release_rx.recv();
+                        } else {
+                            step2_c.store(true, Ordering::Release);
+                        }
+                        Ok(())
+                    },
+                );
+                let _ = done_tx.send(out);
+                out
+            },
+        ));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(6)).await;
+        fut.await.unwrap_err()
+    });
+    assert!(matches!(
+        err,
+        ClientError::Timeout {
+            method: "handshake",
+            ..
+        }
+    ));
+
+    let (drop_tx, drop_rx) = mpsc::channel();
+    let dropper = std::thread::spawn(move || {
+        drop(rt);
+        let _ = drop_tx.send(());
+    });
+    drop_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("runtime drop must not wait on stalled issuer worker");
+    dropper.join().unwrap();
+
+    release_tx.send(()).unwrap();
+    let worker_out = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(worker_out, None);
+    assert!(!step2_called.load(Ordering::Acquire));
+    // Cancel after `same_dir` starts id/fallback steps stops all subsequent filesystem calls.
+    let (flag, ids) = (AtomicBool::new(false), AtomicUsize::new(0));
+    let id = |_: &std::path::Path| {
+        ids.fetch_add(1, Ordering::AcqRel);
+        flag.store(true, Ordering::Release);
+        Some(None)
+    };
+    let ca = |_: &std::path::Path| {
+        step2_called.store(true, Ordering::Release);
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    };
+    let (p, stop) = (std::path::Path::new, || flag.load(Ordering::Acquire));
+    let f = fleet_core::session_credential::same_dir_checked_with;
+    let ok = |_: &std::path::Path| Ok(());
+    let out = f(p("a"), p("b"), &stop, Some(&ok), Some(&id), Some(&ca));
+    assert!(out.is_none() && ids.load(Ordering::Acquire) == 1);
+    assert!(!step2_called.load(Ordering::Acquire));
 }

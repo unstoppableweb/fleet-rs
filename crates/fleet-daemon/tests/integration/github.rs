@@ -944,6 +944,8 @@ mod wire_compatibility {
                     version: "0".into(),
                 },
                 features,
+                client_nonce: None,
+                session: None,
             }))
             .await
             .expect("send Hello");

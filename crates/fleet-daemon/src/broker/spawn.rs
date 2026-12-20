@@ -1,6 +1,8 @@
 //! `fleet_delegate`: accepting a delegation, admission, and launching the
 //! child session.
 
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -21,6 +23,7 @@ use fleet_store::broker_delivery::{
 use fleet_store::slot_reservation::SlotReservationProof;
 use fleet_store::{StoreError, WriteCmd};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -162,7 +165,65 @@ fn first_line(text: &str, max: usize) -> CompactString {
         .unwrap_or_default()
 }
 
+fn prompt_under_temp(path: &Path, real: &Path) -> bool {
+    let root = std::env::temp_dir();
+    let Ok(canonical) = root.canonicalize() else {
+        return false;
+    };
+    real.starts_with(&canonical)
+        && (path == real
+            || path
+                .strip_prefix(root)
+                .is_ok_and(|suffix| canonical.join(suffix) == real))
+}
+
 impl Inner {
+    async fn read_prompt_file(
+        &self,
+        parent: &Session,
+        path: &str,
+        max: usize,
+    ) -> Result<String, ToolError> {
+        use fleet_core::attachment::paths::{SourceLocation, open_regular};
+
+        let unreadable = || ToolError::invalid("prompt_file_unreadable");
+        let path = PathBuf::from(path);
+        if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+            return Err(unreadable());
+        }
+        let home = self.deps.paths.home.clone();
+        let cwd = parent.cwd.clone();
+        let owner = parent.worktree_id.or(parent.checkout);
+        let index = Arc::clone(&self.worktrees);
+        index
+            .wait_for_reference_index()
+            .await
+            .map_err(|_| unreadable())?;
+        tokio::task::spawn_blocking(move || {
+            let location = SourceLocation::resolve(&path).ok()?;
+            let checkout = index.reference_checkout(&cwd, owner, &cwd).ok()?;
+            let real = location.path();
+            let in_checkout = checkout.as_deref().is_some_and(|root| {
+                path == real
+                    && real.starts_with(root)
+                    && root.canonicalize().is_ok_and(|canonical| canonical == root)
+            });
+            if !in_checkout && !prompt_under_temp(&path, real) {
+                return None;
+            }
+            let allowed = index.reference_checkout(real, owner, &cwd).ok()?;
+            let real = location.reference(&home, allowed.as_deref()).ok()??;
+            let file = open_regular(&real).ok()?;
+            let mut text = String::new();
+            file.take(max as u64 + 1).read_to_string(&mut text).ok()?;
+            (text.len() <= max && !text.trim().is_empty()).then_some(text)
+        })
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(unreadable)
+    }
+
     // ---- the tool --------------------------------------------------------------
 
     pub(super) async fn tool_delegate(
@@ -209,7 +270,20 @@ impl Inner {
         }
         let if_busy = args.if_busy.unwrap_or_default();
         let caps = Caps::of(&limits);
-        let plan = self.plan(&parent, &processes, &args, caps.prompt).await?;
+        let prompt = match (&args.prompt, &args.prompt_file) {
+            (Some(text), None) => prompt_text(text, "prompt", caps.prompt)?,
+            (None, Some(path)) => self.read_prompt_file(&parent, path, caps.prompt).await?,
+            _ => return Err(ToolError::invalid("supply exactly one prompt source")),
+        };
+        let prompt_sha256 = data_encoding::HEXLOWER.encode(&Sha256::digest(prompt.as_bytes()));
+        if let Some(expected) = &args.expect_prompt_sha256
+            && !expected.eq_ignore_ascii_case(&prompt_sha256)
+        {
+            return Err(ToolError::invalid("prompt_sha256_mismatch"));
+        }
+        let plan = self
+            .plan(&parent, &processes, &args, prompt, &prompt_sha256)
+            .await?;
         // Kept with the job: its launch checks the planned mode against the
         // parent's authority again (the spawn may wait in its tree's queue).
         let authority = crate::reach::QueuedAuthority {
@@ -336,6 +410,8 @@ impl Inner {
             "ok": true,
             "delegate": child,
             "title": plan.title,
+            "prompt_sha256": prompt_sha256,
+            "prompt_bytes": plan.prompt.len(),
             "generation": 1,
             "depth": depth,
             "harness": harness_label(plan.harness.kind),
@@ -461,10 +537,9 @@ impl Inner {
         parent: &Session,
         processes: &crate::reach::HarnessProcesses,
         args: &DelegateArgs,
-        max_prompt: usize,
+        prompt: String,
+        prompt_sha256: &str,
     ) -> Result<LaunchPlan, ToolError> {
-        let prompt = prompt_text(&args.prompt, "prompt", max_prompt)?;
-
         // Agent family, agent, model: inherit the parent's within a family.
         let kind: HarnessKind = args.harness.map_or(parent.harness.kind, Into::into);
         let Some(driver) = self.drivers.get(kind) else {
@@ -744,7 +819,13 @@ impl Inner {
             .as_deref()
             .map(|d| first_line(d, MAX_TITLE_CHARS))
             .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| first_line(&prompt, MAX_TITLE_CHARS));
+            .unwrap_or_else(|| {
+                if args.prompt_file.is_some() {
+                    compact_str::format_compact!("prompt file {prompt_sha256:.12}")
+                } else {
+                    first_line(&prompt, MAX_TITLE_CHARS)
+                }
+            });
         Ok(LaunchPlan {
             settings_revision: 0,
             harness,
@@ -772,6 +853,7 @@ impl Inner {
                 .map(CompactString::from),
             title,
             prompt,
+            file_prompt: args.prompt_file.is_some(),
             permission_lowered,
         })
     }
@@ -1432,6 +1514,11 @@ impl Inner {
                 (Some(reused.worktree.id), None)
             }
         };
+        let mut input = TurnInput::text(plan.prompt.clone())
+            .from_origin(fleet_core::handoff::InputOrigin::Requester);
+        if plan.file_prompt {
+            input.meta.prepend_file_prompt();
+        }
         let req = CreateSession {
             labels: fleet_core::session_labels::SessionLabels::default(),
             select: None,
@@ -1450,10 +1537,7 @@ impl Inner {
             disabled_skills: Vec::new(),
             // The delegate's task: its requester's words (a handoff replays
             // them as `Requester:`).
-            initial_prompt: Some(
-                TurnInput::text(plan.prompt.clone())
-                    .from_origin(fleet_core::handoff::InputOrigin::Requester),
-            ),
+            initial_prompt: Some(input),
         };
         self.sessions
             .create_child_with_guard(
@@ -1506,6 +1590,7 @@ impl Inner {
                 return;
             };
             let first = run.rec.status == DelegationStatus::Queued;
+            run.retry_sender = authority.clone().map(|auth| (from, auth));
             run.rec.status = DelegationStatus::Running;
             run.rec.phase = DelegationPhase::Starting;
             self.publish_run_update(&mut st, child);
@@ -1552,7 +1637,12 @@ impl Inner {
             let guard =
                 self.reserved_start_guard(child, reservation.clone(), authority_guard, false);
             let owner = Arc::downgrade(&self);
+            let capacity = retry
+                .as_ref()
+                .and_then(|wait| wait.capacity.clone())
+                .map(Arc::new);
             let dispatch_fence = Some(Arc::new(FollowupDispatch {
+                capacity: capacity.clone(),
                 retry_cancel: retry.as_ref().map(|retry| retry.cancel.clone()),
                 owner: owner.clone(),
                 attempt,
@@ -1564,6 +1654,7 @@ impl Inner {
             let guard: SendGuard = Arc::new(move || {
                 let owner = owner.clone();
                 let guard = guard.clone();
+                let capacity = capacity.clone();
                 Box::pin(async move {
                     let inner = owner.upgrade().ok_or_else(|| {
                         ServiceError::unavailable("the delegation broker is closing")
@@ -1572,10 +1663,31 @@ impl Inner {
                     if let Some(guard) = guard {
                         guard().await?;
                     }
+                    if let Some(expected) = capacity {
+                        let row = inner.sessions.get(child).await?;
+                        let Some((digest, resolved)) = inner.sessions.retry_route(&row).await
+                        else {
+                            return Err(ServiceError::conflict("capacity retry route unknown"));
+                        };
+                        let modes = inner.sessions.autonomy(child, row.permission_mode);
+                        if row.harness != expected.harness
+                            || row.endpoint != expected.endpoint
+                            || !expected.matches_mode(modes.floor, modes.ceiling)
+                            || digest != expected.route_digest
+                            || resolved != expected.resolved
+                            || row.native_sign_in != expected.native_sign_in
+                            || row.model != expected.model
+                            || row.reasoning_effort != expected.effort
+                            || row.speed != expected.speed
+                        {
+                            return Err(ServiceError::conflict("capacity retry settings changed"));
+                        }
+                    }
                     inner.check_resume_owner(attempt)
                 })
             });
-            let continuation = match self.claim_continuation(attempt, retry.as_ref()).await {
+            let source = retry.as_ref().map(super::state::Continuation::Retry);
+            let continuation = match self.claim_continuation(attempt, source).await {
                 Ok(claim) => claim.map(|(wake, ..)| wake),
                 Err(error) if error.not_sent => {
                     if let Some(retry) = &retry {
@@ -1711,6 +1823,9 @@ impl Inner {
                     // meanwhile: send it all.
                     if let Some(held) = again {
                         (from, text, authority) = *held;
+                        self.update_scoped_run(child, Some(attempt), |run| {
+                            run.retry_sender = authority.clone().map(|auth| (from, auth));
+                        });
                     }
                     conflicts += 1;
                     if !self.pause_resume_retry(deadline, RESUME_RETRY_PAUSE).await {

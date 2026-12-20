@@ -195,6 +195,9 @@ impl Reads {
         let mut slots = self.slots.lock();
         let slot = &mut slots[list.index()];
         slot.delivered = slot.started;
+        if list == List::Harnesses {
+            slot.waiting = None;
+        }
     }
 
     /// Declares the reads of `list` so far stale (as [`Self::supersede`])

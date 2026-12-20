@@ -66,6 +66,12 @@ pub struct Hello {
     /// lists none encodes as before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<CompactString>,
+    /// Random per-connection nonce chosen by the client for challenge proof binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_nonce: Option<Nonce>,
+    /// Session id for a session-credential caller, selecting the matching server proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
 }
 
 impl Hello {
@@ -93,6 +99,21 @@ pub struct Challenge {
     pub nonce: Nonce,
     /// Protocol versions the daemon supports.
     pub server_protocol: ProtocolRange,
+    /// Daemon process id bound into the challenge server proofs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_pid: Option<u32>,
+    /// Per-instance identifier bound into `server_proof`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<Nonce>,
+    /// Server-side token proof bound to `client_nonce`, `nonce`, `daemon_pid`, and `instance_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_proof: Option<Proof>,
+    /// Server-side session proof when `Hello.session` names a known session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_server_proof: Option<Proof>,
+    /// Server-side remote proof when the daemon holds a remote credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_server_proof: Option<Proof>,
 }
 
 /// The client's answer to a [`Challenge`].
@@ -160,6 +181,35 @@ impl RemoteSecret {
     #[must_use]
     pub fn verify(&self, nonce: &Nonce, proof: &Proof) -> bool {
         proof.verify(&self.0[..], nonce)
+    }
+
+    /// Computes the server-side challenge proof bound to both nonces and `daemon_pid`.
+    #[must_use]
+    pub fn server_proof(
+        &self,
+        client_nonce: &Nonce,
+        server_nonce: &Nonce,
+        daemon_pid: u32,
+    ) -> Proof {
+        crate::auth::server_remote_proof(&self.0[..], client_nonce, server_nonce, daemon_pid)
+    }
+
+    /// Checks a server-side remote challenge proof in constant time.
+    #[must_use]
+    pub fn verify_server_proof(
+        &self,
+        client_nonce: &Nonce,
+        server_nonce: &Nonce,
+        daemon_pid: u32,
+        proof: &Proof,
+    ) -> bool {
+        crate::auth::verify_server_remote_proof(
+            &self.0[..],
+            client_nonce,
+            server_nonce,
+            daemon_pid,
+            proof,
+        )
     }
 }
 
@@ -291,6 +341,7 @@ pub mod feature {
     /// Session rows, creation and settings honour inference speed.
     pub const SESSION_SPEED: &str = "session.speed";
     pub const SESSION_SELECT: &str = "session.select";
+    pub const SESSION_ROUTED_SELECT: &str = "session.routed_select";
 
     /// `update_session_settings` honours `permission_mode`.
     pub const SESSION_SETTINGS_PERMISSION_MODE: &str = "update_session_settings.permission_mode";
@@ -515,6 +566,7 @@ pub mod feature {
         SESSION_SETTINGS_PERMISSION_MODE,
         SESSION_SPEED,
         SESSION_SELECT,
+        SESSION_ROUTED_SELECT,
         CLAUDE_SETTING_SOURCES,
         DAEMON_LIMITS,
         ACCOUNT_PROXY_CONNECTION,

@@ -1,6 +1,7 @@
 //! Background stderr drain: bounded ring + rate-limited debug logging.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -17,15 +18,24 @@ const BURST: u32 = 50;
 const WINDOW: Duration = Duration::from_secs(1);
 
 /// Shared view of a child's captured stderr.
-#[derive(Debug)]
 pub(crate) struct StderrBuf {
     ring: Mutex<Ring>,
+    truncated: AtomicBool,
+    pub(crate) private: bool,
+}
+
+impl std::fmt::Debug for StderrBuf {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("StderrBuf").finish_non_exhaustive()
+    }
 }
 
 impl StderrBuf {
-    pub(crate) fn new(capacity: usize) -> Arc<Self> {
+    pub(crate) fn new(capacity: usize, private: bool) -> Arc<Self> {
         Arc::new(Self {
             ring: Mutex::new(Ring::new(capacity)),
+            truncated: false.into(),
+            private,
         })
     }
 
@@ -34,11 +44,19 @@ impl StderrBuf {
     }
 
     pub(crate) fn tail(&self) -> String {
-        self.ring.lock().to_tail_string()
+        self.ring.lock().to_tail_string(!self.private)
     }
 
     pub(crate) fn dropped(&self) -> u64 {
         self.ring.lock().dropped()
+    }
+
+    pub(crate) fn mark_truncated(&self) {
+        self.truncated.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn truncated(&self) -> bool {
+        self.truncated.load(Ordering::Relaxed) || self.dropped() > 0
     }
 }
 

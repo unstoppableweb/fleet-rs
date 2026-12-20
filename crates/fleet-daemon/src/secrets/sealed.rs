@@ -903,7 +903,7 @@ fn legacy_id(id: &str) -> Option<String> {
 /// The namespaces a daemon before sealing kept as plaintext JSON: the only
 /// ones a plaintext record is sealed in place in. Anywhere else (`mcp-value/`,
 /// `canopy/`, later families) plaintext is an unknown format, refused.
-fn plaintext_before_sealing(id: &str) -> bool {
+pub(super) fn plaintext_before_sealing(id: &str) -> bool {
     id.starts_with("mcp-oauth/") || id.starts_with("mcp-oauth-registration/")
 }
 
@@ -941,13 +941,34 @@ fn seal(key: &LessSafeKey, aad: &[u8], plaintext: &[u8]) -> Result<String, Secre
     Ok(BASE64URL_NOPAD.encode(&sealed))
 }
 
+/// Decodes a base64url sealed payload for `1..=max_plaintext` plaintext bytes.
+pub(super) fn decode_sealed_payload(body: &str, max_plaintext: usize) -> Option<Vec<u8>> {
+    let raw = BASE64URL_NOPAD.decode(body.as_bytes()).ok()?;
+    let oh = NONCE_LEN + AES_256_GCM.tag_len();
+    (oh + 1..=oh.saturating_add(max_plaintext))
+        .contains(&raw.len())
+        .then_some(raw)
+}
+
+/// Validates a non-header vault record's structure without the OS keychain.
+#[cfg(windows)]
+pub(super) fn parse_record_structure(text: &str, max_plaintext: usize, allow_json: bool) -> bool {
+    if let Some(body) = text
+        .strip_prefix(SEALED_PREFIX)
+        .or_else(|| text.strip_prefix(SEALED_V1_PREFIX))
+    {
+        return decode_sealed_payload(body, max_plaintext).is_some();
+    }
+    allow_json
+        && text.starts_with('{')
+        && text.len() <= max_plaintext
+        && serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v.is_object())
+}
+
 /// Opens [`seal`]'s form, into a buffer wiped when dropped; `None` when it
 /// fails authentication.
 fn open(key: &LessSafeKey, aad: &[u8], body: &str) -> Option<Zeroizing<Vec<u8>>> {
-    let mut bytes = BASE64URL_NOPAD.decode(body.as_bytes()).ok()?;
-    if bytes.len() < NONCE_LEN {
-        return None;
-    }
+    let mut bytes = decode_sealed_payload(body, usize::MAX)?;
     let mut sealed = Zeroizing::new(bytes.split_off(NONCE_LEN));
     let nonce = Nonce::try_assume_unique_for_key(&bytes).ok()?;
     let len = key
@@ -977,12 +998,20 @@ fn new_header(kek: &LessSafeKey) -> Result<(String, hkdf::Prk), SecretError> {
     Ok((format!("{HEADER_PREFIX}{vault_id}:{wrapped}"), keys))
 }
 
+/// Validates a vault header's prefix, vault id, and wrapped-key length without a KEK.
+pub(super) fn parse_header_structure(text: &str) -> Option<(&str, &str)> {
+    let (vault_id, wrapped) = text.strip_prefix(HEADER_PREFIX)?.split_once(':')?;
+    if !is_vault_id(vault_id) {
+        return None;
+    }
+    let raw = BASE64URL_NOPAD.decode(wrapped.as_bytes()).ok()?;
+    (raw.len() == NONCE_LEN + KEY_LEN + AES_256_GCM.tag_len()).then_some((vault_id, wrapped))
+}
+
 /// The vault id a header names, and the record-key material from its data
 /// key, unwrapped with the KEK. The data key itself never leaves here.
 fn open_header<'a>(kek: &LessSafeKey, text: &'a str) -> Result<(&'a str, hkdf::Prk), SecretError> {
-    text.strip_prefix(HEADER_PREFIX)
-        .and_then(|rest| rest.split_once(':'))
-        .filter(|(vault_id, _)| is_vault_id(vault_id))
+    parse_header_structure(text)
         .and_then(|(vault_id, wrapped)| {
             let data_key = open(kek, vault_id.as_bytes(), wrapped)?;
             (data_key.len() == KEY_LEN).then(|| (vault_id, header_keys(vault_id, &data_key)))

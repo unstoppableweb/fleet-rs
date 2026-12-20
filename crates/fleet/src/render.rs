@@ -689,6 +689,14 @@ pub(crate) fn event(envelope: &EventEnvelope) -> String {
             }
         ),
         EventBody::CatalogChanged(catalog) => catalog_changed(cursor, *catalog),
+        EventBody::BackgroundJobFinished {
+            session,
+            id,
+            status,
+            ..
+        } => {
+            format!("#{cursor} background job {id} of {session}: {status:?}")
+        }
         EventBody::ScheduledSendUpserted(send) => format!(
             "#{cursor} scheduled send {} to {} {} (due {})",
             send.id,

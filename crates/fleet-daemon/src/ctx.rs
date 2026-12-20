@@ -93,10 +93,15 @@ impl RequestCtx {
         options: &fleet_protocol::request::SendOptions,
         if_busy: fleet_protocol::request::SendTurnIfBusy,
     ) -> bool {
+        use fleet_protocol::SessionStateKind::{Idle, Parked};
+
         self.allows_hold()
             && self.meta.deadline_ms.is_none()
             && if_busy.is_queue()
-            && options.if_state.is_none()
+            && matches!(
+                options.if_state.as_deref(),
+                None | Some([Idle, Parked] | [Parked, Idle])
+            )
             && !options.steer
             && input.attachments.is_empty()
             && !input.content.is_empty()

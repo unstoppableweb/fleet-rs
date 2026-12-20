@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use fleet_daemon::Kernel;
-use fleet_daemon::server::{new_token, write_private_file};
+use fleet_daemon::server::{InstanceLock, new_token};
 use fleet_mcp::{McpOptions, SESSION_ROUTE_PATH, bind_http, bind_session_route};
 use fleet_protocol::McpHttpInfo;
 use tokio::task::JoinHandle;
@@ -61,7 +61,10 @@ fn spawn_serving(listeners: &mut Listeners, server: fleet_mcp::HttpServer, what:
 /// Binds the external MCP endpoint, then publishes its token: the file only
 /// ever names a token that a listening server accepts, and a bind failure
 /// leaves no token behind.
-async fn start_external(kernel: &Kernel) -> anyhow::Result<(fleet_mcp::HttpServer, String)> {
+async fn start_external(
+    kernel: &Kernel,
+    lock: &InstanceLock,
+) -> anyhow::Result<(fleet_mcp::HttpServer, String)> {
     let paths = &kernel.deps.paths;
     let token = new_token();
     let mut options = McpOptions::http(fleet_client::Paths::new(&paths.home)).without_spawn();
@@ -70,7 +73,8 @@ async fn start_external(kernel: &Kernel) -> anyhow::Result<(fleet_mcp::HttpServe
         .await
         .context("bind the HTTP MCP endpoint")?;
     let addr = server.local_addr().context("HTTP MCP address")?;
-    write_private_file(&paths.mcp_token, token.as_bytes()).context("write the HTTP MCP token")?;
+    lock.write_mcp_token(&paths.mcp_token, token.as_bytes())
+        .context("write the HTTP MCP token")?;
     Ok((server, format!("http://{addr}/mcp")))
 }
 
@@ -78,7 +82,7 @@ async fn start_external(kernel: &Kernel) -> anyhow::Result<(fleet_mcp::HttpServe
 /// where they are (`Kernel::set_mcp_http`, the broker's token route). Call
 /// before the client-facing server binds, so the discovery file includes the
 /// endpoint.
-pub(crate) async fn start(kernel: &Kernel) -> anyhow::Result<Listeners> {
+pub(crate) async fn start(kernel: &Kernel, lock: &InstanceLock) -> anyhow::Result<Listeners> {
     let config = &kernel.deps.config;
     let mut listeners = Listeners::default();
 
@@ -97,7 +101,7 @@ pub(crate) async fn start(kernel: &Kernel) -> anyhow::Result<Listeners> {
     }
 
     if config.mcp_http.enabled {
-        match start_external(kernel).await {
+        match start_external(kernel, lock).await {
             Ok((server, url)) => {
                 tracing::info!(%url, token_file = %kernel.deps.paths.mcp_token.display(), "HTTP MCP endpoint listening");
                 kernel.set_mcp_http(McpHttpInfo { url, error: None });

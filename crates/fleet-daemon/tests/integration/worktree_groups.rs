@@ -2053,6 +2053,8 @@ mod socket_support {
                     version: "0".into(),
                 },
                 features,
+                client_nonce: None,
+                session: None,
             }))
             .await?;
             let challenge = match read_raw(&mut io).await? {

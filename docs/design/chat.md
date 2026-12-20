@@ -583,7 +583,8 @@ and actions at the right.
   Full access on a session not started in it restarts the agent before the
   next message (the option's tooltip says so). It has no Default row, and it
   is disabled when fleetd lacks the `update_session_settings.permission_mode`
-  feature.
+  feature. The chip is hidden for ACP agents that advertise exactly one
+  permission mode. Session Details shows the current mode.
 - Drafts are kept per session (32 at most) while the user looks at others,
   each with its caret and selection: coming back restores them, and the
   composer takes the keyboard when the user chose the session (see

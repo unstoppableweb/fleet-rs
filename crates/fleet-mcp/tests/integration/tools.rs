@@ -56,6 +56,136 @@ async fn fake_session(mcp: &Mcp, worktree: &str, agent: Option<&str>) -> String 
     created["id"].as_str().unwrap().to_owned()
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_reports_refusal_and_replays_receipt_from_plain_create() {
+    use fleet_protocol::{RequestBody, RequestMeta, ResponseBody, TurnInput};
+
+    let env = Env::new();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut options = env.options();
+    let spawn = options.spawn.take().unwrap();
+    let daemon = Client::connect_or_spawn_with(&options.paths, &options.connect, &spawn)
+        .await
+        .unwrap();
+    let mcp = Mcp::connect(options.client(daemon.clone())).await;
+    let agent = "fake:preflight_compact=1";
+    let mut args = json!({"harness":"fake", "agent":agent, "cwd":cwd.path(), "prompt":"/compact"});
+    let refused = mcp.call("fleet_session_create", args.clone()).await.ok();
+    assert_eq!(refused["initial_turn_status"], "error");
+    assert_eq!(refused["initial_turn_error"]["code"], "unsupported");
+    assert!(refused.get("next").is_none());
+
+    let key = "plain-create";
+    let params = serde_json::from_value(json!({
+        "harness":{"kind":"fake", "agent":agent}, "cwd":cwd.path(),
+        "initial_prompt":TurnInput::text("/compact"),
+    }))
+    .unwrap();
+    // Use the old request metadata and response shape to write the ledger entry.
+    let ResponseBody::Session(original) = daemon
+        .request_with(
+            RequestMeta::idempotent(key),
+            RequestBody::CreateSession(params),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("plain create must return a session row");
+    };
+    args["idempotency_key"] = json!(key);
+    let replay = mcp.call("fleet_session_create", args).await.ok();
+    assert_eq!(replay["id"], original.id.to_string());
+    assert_eq!(replay["initial_turn_status"], "error");
+    assert_eq!(replay["initial_turn_error"], refused["initial_turn_error"]);
+    assert!(replay.get("next").is_none());
+}
+
+#[tokio::test]
+async fn create_reports_unknown_with_a_legacy_daemon_reply() {
+    use fleet_core::SessionId;
+    use fleet_protocol::{
+        Challenge, ClientMessage, Codec, DaemonInfo, Epoch, Nonce, ProtocolRange, RequestBody,
+        Response, ResponseBody, ServerCodec, ServerMessage, Welcome,
+    };
+    use futures::{SinkExt as _, StreamExt as _};
+    use tokio_util::codec::Framed;
+
+    let env = Env::new();
+    let (client_io, server_io) = tokio::io::duplex(1 << 16);
+    let server = tokio::spawn(async move {
+        let mut wire = Framed::new(server_io, ServerCodec::pre_auth(Codec::MessagePack));
+        wire.next().await.unwrap().unwrap().unwrap();
+        wire.send(ServerMessage::Challenge(Challenge {
+            nonce: Nonce::random(),
+            server_protocol: ProtocolRange::CURRENT,
+            daemon_pid: None,
+            instance_id: None,
+            server_proof: None,
+            session_server_proof: None,
+            remote_server_proof: None,
+        }))
+        .await
+        .unwrap();
+        wire.next().await.unwrap().unwrap().unwrap();
+        wire.send(ServerMessage::Welcome(Welcome {
+            protocol: ProtocolRange::CURRENT.max,
+            epoch: Epoch(1),
+            daemon: DaemonInfo {
+                pid: std::process::id(),
+                version: "legacy".into(),
+                started_at: fleet_core::Timestamp(0),
+                build: None,
+            },
+            manifest: fleet_protocol::Manifest {
+                methods: vec!["create_session".into()],
+                ..fleet_protocol::Manifest::default()
+            },
+        }))
+        .await
+        .unwrap();
+        let id = SessionId::new();
+        let session = serde_json::from_value::<fleet_core::model::Session>(json!({
+            "id":id, "root":id, "depth":0, "cwd":"/", "harness":{"kind":"fake"},
+            "permission_mode":"ask", "title":"legacy", "state":{"state":"idle"},
+            "native":{}, "speed":"normal", "tab_order":0, "created_at":0, "last_active_at":0,
+        }))
+        .unwrap();
+        for has_prompt in [true, false] {
+            let request = loop {
+                match wire.next().await.unwrap().unwrap().unwrap() {
+                    ClientMessage::LeaseRenew => {}
+                    ClientMessage::Request(request) => break request,
+                    other => panic!("expected a create request, got {other:?}"),
+                }
+            };
+            let RequestBody::CreateSession(params) = request.body else {
+                panic!("expected the original create method");
+            };
+            assert_eq!(params.initial_prompt.is_some(), has_prompt);
+            assert_eq!(request.meta.include_initial_turn, has_prompt);
+            wire.send(ServerMessage::Response(Response::ok(
+                request.id,
+                ResponseBody::Session(session.clone()),
+            )))
+            .await
+            .unwrap();
+        }
+    });
+    let options = fleet_mcp::McpOptions::stdio(env.paths.clone()).without_spawn();
+    let daemon = Client::handshake_over(client_io, b"test-token", &options.connect)
+        .await
+        .unwrap();
+    let mcp = Mcp::connect(options.client(daemon)).await;
+    for (prompt, status) in [(Some("hello"), Some(json!("unknown"))), (None, None)] {
+        let args = json!({"harness":"fake", "cwd":"/", "prompt":prompt});
+        let created = mcp.call("fleet_session_create", args).await.ok();
+        assert_eq!(created.get("initial_turn_status"), status.as_ref());
+        assert!(created.get("initial_turn_error").is_none());
+        assert!(created.get("next").is_none());
+    }
+    server.await.unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_checks_claude_text_before_the_first_provider_message() {

@@ -27,7 +27,7 @@ use fleet_core::plugins::{
     MarketplacePreview, PluginEntry, PluginPatch, PluginSelection, PluginSource, PluginUpdate,
     PluginUsage, SessionPluginsInfo, SkillRef,
 };
-use fleet_core::remote::{RemoteControl, RemotePairingLink};
+use fleet_core::remote::{MessagingChange, RemoteControl, RemoteMessaging, RemotePairingLink};
 use fleet_core::setting_sources::SettingSources;
 use fleet_core::{
     Change, EndpointId, OperationId, ProjectId, RequestId, SessionId, Slug, TurnId,
@@ -1191,6 +1191,16 @@ impl Client {
         )
     }
 
+    pub async fn get_remote_messaging(&self) -> Result<RemoteMessaging> {
+        expect!(self, RequestBody::GetRemoteMessaging, ResponseBody::RemoteMessaging(settings) => settings)
+    }
+
+    /// For channel worktree and model, `Change::Keep` leaves the value in place,
+    /// `Change::Reset` clears it and `Change::Set` supplies a value.
+    pub async fn set_remote_messaging(&self, change: MessagingChange) -> Result<RemoteMessaging> {
+        expect!(self, RequestBody::SetRemoteMessaging(change), ResponseBody::RemoteMessaging(settings) => settings)
+    }
+
     /// Reads Remote Control state from memory.
     pub async fn get_remote_control(&self) -> Result<RemoteControl> {
         expect!(
@@ -1689,6 +1699,15 @@ impl Client {
             decision,
         })
         .await
+    }
+
+    /// Start a daemon-owned job or read its private result.
+    pub async fn background_job(
+        &self,
+        session: SessionId,
+        action: fleet_protocol::request::BackgroundAction,
+    ) -> Result<fleet_protocol::response::BackgroundJob> {
+        expect!(self, RequestBody::BackgroundJob { session, action }, ResponseBody::BackgroundJob(job) => job)
     }
 
     /// Releases the session's harness process, keeping it resumable.
