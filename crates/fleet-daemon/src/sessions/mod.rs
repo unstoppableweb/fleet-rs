@@ -114,6 +114,7 @@ use fleet_protocol::page::{Page, PageRequest};
 use fleet_protocol::request::{CreateSession, SessionFilter, StopScope};
 use fleet_store::Store;
 
+use crate::credentials::{ToolBusy, ToolRetry};
 use crate::ctx::{Caller, OpenOrigin, RequestCtx};
 use crate::error::{ServiceError, ServiceResult, UnsentCause};
 use crate::kernel::{Deps, DriverRegistry};
@@ -736,22 +737,33 @@ impl SessionManager {
         self.env.index.live(id).map(|live| live.fleet_tools)
     }
 
-    pub(crate) fn tool_caller(&self, caller: &Caller, generation: Option<u64>) -> Option<Session> {
-        self.with_tool_caller(caller, generation, Session::clone)
+    pub(crate) async fn tool_caller(
+        &self,
+        caller: &Caller,
+        generation: Option<u64>,
+    ) -> ServiceResult<Session> {
+        let mut retry = ToolRetry::default();
+        std::future::poll_fn(|cx| {
+            retry.poll(cx, ServiceError::run_tool_unauthorized, |retry, _| {
+                self.with_tool_caller(retry, caller, generation, Session::clone)
+            })
+        })
+        .await
     }
 
     // The callback runs under the live index, session row, and credential guards.
     pub(crate) fn with_tool_caller<T>(
         &self,
+        retry: &mut ToolRetry,
         caller: &Caller,
         generation: Option<u64>,
         use_caller: impl FnOnce(&Session) -> T,
-    ) -> Option<T> {
-        let id = *caller.session()?;
-        let generation = generation?;
+    ) -> Result<Option<T>, ToolBusy> {
+        let (Some(&id), Some(generation)) = (caller.session(), generation) else {
+            return Ok(None);
+        };
         let credentials = &self.env.deps.credentials;
-        let mut use_caller = Some(use_caller);
-        credentials.with_tool_probe(caller, generation, |probed| {
+        credentials.with_tool_probe(retry, caller, generation, |probed| {
             self.env.index.try_with_live(id, |live| {
                 if !live.tool_grant || live.credential_generation != Some(generation) {
                     return Ok(None);
@@ -760,8 +772,7 @@ impl SessionManager {
                     if !session.state.is_live() {
                         return Ok(None);
                     }
-                    probed
-                        .try_with_authority(None, || use_caller.take().map(|apply| apply(session)))
+                    probed.try_with_authority(None, || Some(use_caller(session)))
                 })
             })
         })

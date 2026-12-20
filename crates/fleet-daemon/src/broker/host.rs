@@ -55,7 +55,7 @@ impl super::Broker {
         ctx: &RequestCtx,
         name: &str,
         args: Value,
-    ) -> Option<ToolOutput> {
+    ) -> crate::error::ServiceResult<ToolOutput> {
         use catalog::{DELEGATE_OUTPUT, DELEGATES, GET_BASE_BRANCH, SESSION_USAGE, SESSIONS};
         #[cfg(test)]
         if let Some(&caller) = ctx.caller.session() {
@@ -63,13 +63,13 @@ impl super::Broker {
         }
         let sessions = &self.inner.sessions;
         let generation = ctx.tool_credential_generation;
-        let caller = sessions.tool_caller(&ctx.caller, generation)?;
+        let caller = sessions.tool_caller(&ctx.caller, generation).await?;
         let name = catalog::normalize_name(name);
         if !matches!(
             name,
             SESSIONS | DELEGATES | DELEGATE_OUTPUT | SESSION_USAGE | GET_BASE_BRANCH
         ) {
-            return Some(
+            return Ok(
                 ToolError::invalid("this tool is not available through run tool yet").into_output(),
             );
         }
@@ -79,8 +79,8 @@ impl super::Broker {
             .await;
         #[cfg(test)]
         self.inner.gates.run_tool_response.pause(caller.id).await;
-        sessions.tool_caller(&ctx.caller, generation)?;
-        Some(tool_output(result))
+        sessions.tool_caller(&ctx.caller, generation).await?;
+        Ok(tool_output(result))
     }
 }
 
