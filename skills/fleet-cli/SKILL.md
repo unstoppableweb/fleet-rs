@@ -1680,6 +1680,11 @@ Every live session gets eleven tools injected by the daemon (`fleet_delegate`,
 `fleet_set_base_branch`, `fleet_session_usage`, `fleet_send_focused_response`; see the `fleet-mcp`
 skill). The `fleet_delegate` tool takes `prompt` or `prompt_file`, not both.
 Use `expect_prompt_sha256` to check the prompt before launch. These arguments apply only to MCP.
+Naming your own worktree id acts like `inherit`. Any other id must name a Fleet-created
+worktree in your project. It may hold another task's work, so even an explicit mode is
+capped at `ask`. Check the receipt's `permission_mode` and any `permission_note`.
+Use `new` or `reuse` for a fresh branch without that extra cap.
+
 The CLI is how a human or supervising agent *observes* that:
 
 Fleet retries a Codex delegate up to five times if the selected model is at capacity.

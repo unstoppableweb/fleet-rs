@@ -31,8 +31,8 @@ Session rows include the `labels` map. The map is `{}` when the session has no l
 1. `fleet_delegate {prompt?, prompt_file?, expect_prompt_sha256?, description?,
    harness?, model?, reasoning_effort?, worktree?,
    permission_mode?, if_busy?}` returns at once with `{ok, delegate, title, generation, depth,
-   prompt_sha256, prompt_bytes, harness, model?, reasoning_effort?, permission_mode, status, phase,
-   settings_provisional?, note}`. Save `delegate`.
+   prompt_sha256, prompt_bytes, harness, model?, reasoning_effort?, permission_mode,
+   permission_note?, status, phase, settings_provisional?, note}`. Save `delegate`.
    When it cannot start yet, `status` is `queued` with `waiting_on` (`max_tree_concurrency`
    or `max_live_sessions`), `queue_position` and `limit`: it starts by itself, in order.
    When `phase` is `queued` or `starting`, `settings_provisional: true` marks the
@@ -141,12 +141,16 @@ errors                 -> {"ok":false,"error":{"code":"invalid_request","message
 - `worktree`: `inherit` (default; shares your checkout, so concurrent edits can collide),
   `new` (a fresh worktree of your project on its own branch; use it for edits that could
   collide), `none` (your working directory, not bound to a worktree; a cwd inside a
-  fleet-owned checkout still holds it, so it is not recycled under you), or the id of another
-  worktree of your project that **fleet created**. `base_ref` applies to `new` and `reuse`.
+  fleet-owned checkout still holds it, so it is not recycled under you), or a worktree id.
+  Your own worktree id acts like `inherit`. Any other id must name a worktree in your project
+  that **Fleet created**, never an attached checkout. `base_ref` applies to `new` and `reuse`.
   `reuse` takes over a finished, recycled worktree of your project with its build output, on a
   fresh branch; it falls back to `new` when none is recyclable. See "Reusing a finished worktree".
-  The `worktree` argument is one of `inherit`, `new`, `reuse`, `none` or an id.
-- `permission_mode`: `plan`, `ask`, `accept_edits`, `full_access`. Defaults to yours.
+- `permission_mode`: `plan`, `ask`, `accept_edits`, `full_access`. Defaults to the highest
+  supported mode within yours. Naming another existing worktree caps both explicit and
+  inherited modes at `ask`; `plan` stays `plan`. Check the returned `permission_mode`.
+  A `permission_note` explains a reduction. If the agent supports neither `ask` nor `plan`,
+  the call fails with `capability_unavailable`.
 - `if_busy`: `queue` (default) or `reject`.
 
 `fleet_delegate_output`: `delegate`* (aliases `delegate_id`, `id`), `generation` (default the
@@ -344,9 +348,8 @@ is no tool to change them. Errors name the limit in force.
 
 - It has the same eleven tools, so it can delegate further (within depth and budget).
 - Its `permission_mode` can never exceed yours. Nothing a delegate does widens it.
-- A delegate in a checkout other than yours is limited to `ask` (a `new` worktree is not
-  "other": nobody else uses it). It cannot be placed in a checkout the user attached from
-  their own repository.
+- Another existing worktree may hold someone else's work even if Fleet created it.
+  For auto-approved edits on a fresh branch, use `new` or `reuse` instead of naming its id.
 - `fleet_send_message` is refused for another project, for yourself, for a stopped or
   failed session, and for a recipient running with more autonomy than you (a message
   makes the recipient act on its own authority).

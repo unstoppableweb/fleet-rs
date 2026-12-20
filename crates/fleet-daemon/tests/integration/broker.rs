@@ -10636,7 +10636,7 @@ async fn agent_messages_are_rate_limited_per_sender() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delegates_only_use_the_parents_or_fleet_owned_worktrees_and_get_ask_elsewhere() {
     let rig = rig(limits()).await;
-    let mut req = create(FAST, rig.worktree);
+    let mut req = create("fake:chunks=1,plan=1", rig.worktree);
     req.permission_mode = Some(PermissionMode::FullAccess);
     let boss = rig
         .kernel
@@ -10686,24 +10686,32 @@ async fn delegates_only_use_the_parents_or_fleet_owned_worktrees_and_get_ask_els
     assert!(out.get("permission_note").is_none());
 
     // Another fleet-owned worktree: allowed, but at `ask`, said so.
+    for args in [
+        json!({"prompt": "x", "worktree": owned}),
+        json!({"prompt": "x", "worktree": owned, "permission_mode": "accept_edits"}),
+        json!({"prompt": "x", "worktree": owned, "permission_mode": "full_access"}),
+    ] {
+        let (out, failed) = rig.host_call(boss.id, "fleet_delegate", args).await;
+        assert!(!failed, "{out}");
+        assert_eq!(out["permission_mode"], "ask", "{out}");
+        let note = out["permission_note"].as_str().unwrap();
+        assert!(note.contains("different checkout"), "{note}");
+        assert!(note.contains("`new`") && note.contains("`reuse`"), "{note}");
+        let elsewhere = rig.session(id_of(&out, "delegate")).await;
+        assert_eq!(elsewhere.permission_mode, PermissionMode::Ask);
+        assert_eq!(elsewhere.worktree_id, Some(owned));
+    }
+
     let (out, failed) = rig
         .host_call(
             boss.id,
             "fleet_delegate",
-            json!({"prompt": "x", "worktree": owned.to_string(), "permission_mode": "full_access"}),
+            json!({"prompt": "x", "worktree": owned, "permission_mode": "plan"}),
         )
         .await;
     assert!(!failed, "{out}");
-    assert_eq!(out["permission_mode"], "ask", "{out}");
-    assert!(
-        out["permission_note"]
-            .as_str()
-            .unwrap()
-            .contains("different checkout")
-    );
-    let elsewhere = rig.session(id_of(&out, "delegate")).await;
-    assert_eq!(elsewhere.permission_mode, PermissionMode::Ask);
-    assert_eq!(elsewhere.worktree_id, Some(owned));
+    assert_eq!(out["permission_mode"], "plan", "{out}");
+    assert!(out.get("permission_note").is_none());
 
     // A checkout the user attached from their own repository: refused.
     let (out, failed) = rig

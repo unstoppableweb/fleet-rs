@@ -189,10 +189,10 @@ can never exceed yours. By default it shares your checkout (`worktree: inherit`)
 when it will edit files that could collide with your work or another delegate's. Use `worktree: reuse` \
 to take over a finished (recycled) worktree of your project with its warm build output, on a fresh branch \
 from the base; it falls back to a new worktree when none is recyclable. `base_ref` selects the base for either \
-`new` or `reuse`. Naming another existing worktree of your project is allowed only for one fleet created \
-(never a checkout the user attached from their own repository), and a delegate working in an explicitly \
-named worktree other than yours is limited to `permission_mode: ask`. Delegates in `new` or `reuse` \
-retain their selected permission mode.
+`new` or `reuse`. Your own worktree id acts like `inherit`. Any other id must name a Fleet-created \
+worktree in your project, never an attached checkout. It may contain someone else's work, so even \
+an explicit `permission_mode` is capped at `ask`. The reply gives the effective `permission_mode` \
+and a `permission_note` if lowered. Use `new` or `reuse` to keep the selected mode on a fresh branch.
 
 If the tree already runs its maximum number of delegates, the task is queued first-in-first-out \
 (`status: queued`, `waiting_on: max_tree_concurrency`, with `queue_position`) and starts automatically; \

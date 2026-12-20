@@ -9164,7 +9164,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
 
 | Tool | Purpose |
 |---|---|
-| `fleet_delegate` | start a child session on **any** harness/model (inherit worktree, new worktree, or none) with a prompt; returns delegate id |
+| `fleet_delegate` | start a child session on **any** harness/model (`inherit`, `new`, `reuse`, `none` or a worktree id) with a prompt; returns delegate id |
 | `fleet_delegate_output` | paged result/transcript of a delegate (page size ≤ 64 KiB) |
 | `fleet_delegates` | list my delegates + status |
 | `fleet_delegate_message` | follow-up / steer a delegate |
@@ -9431,11 +9431,17 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   sender may send a burst of `send_message_burst` (10) messages and then one per
   `send_message_interval` (3 s; see "Limits"). There is no per-recipient wake
   rate: each wake by `fleet_send_message` is a cold start, bounded by the
-  per-sender rate limit and by live-session admission. A named worktree for a
-  delegate must be the parent's own or one fleet created (never a checkout the
-  user attached from their own repository) and caps the delegate at `ask` when
-  it differs from the parent's (`new` is a fresh checkout nobody else uses, so
-  it does not).
+  per-sender rate limit and by live-session admission.
+- **Delegate worktrees.** Naming the parent's own worktree id is equivalent to
+  `inherit`. Any other id must name a Fleet-created worktree in the same project;
+  another attached checkout or a different project is `policy_blocked`. Fleet
+  ownership does not imply exclusive use: auto-approved edits could change
+  another task's work. After checking the parent's authority and harness support,
+  the broker caps both explicit and inherited modes there at `ask` (`plan` stays
+  `plan`). If it lowers the mode, the receipt includes `permission_note` alongside
+  the effective `permission_mode`. If the harness supports neither `ask` nor
+  `plan`, launch fails with `capability_unavailable`. `new` and `reuse` provide
+  a fresh task branch (§6), so only the normal authority and harness checks apply.
 - **Deep nesting** (Canopy parity and beyond): any delegate may itself
   delegate, on any harness, to a configurable depth (default 10, hard
   ceiling 32; Canopy: 1–10). Guardrails that keep deep trees bounded:
