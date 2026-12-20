@@ -9284,9 +9284,12 @@ async fn a_tab_its_person_just_reopened_is_not_the_last_resort() {
         ..limits()
     })
     .await;
+    let events = Events::start(&rig.kernel);
     let (tab_a, second, tab_b) =
         two_tabs_hold_every_session(&rig, "fake:chunks=10,interval_ms=100", "hello").await;
     let (_, other) = delegate(&rig, tab_b.id, "y", FAST).await;
+    events.wait_notices(tab_a.id, 1).await;
+    rig.wait_idle(tab_a.id).await;
     // A is parked (its queued delegate takes the room), then its person
     // writes to it: the message reopens it, and it delegates again.
     rig.kernel.sessions.park(tab_a.id).await.unwrap();
