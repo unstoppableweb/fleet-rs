@@ -129,6 +129,7 @@ const INSTALL_STALE: &str = "This session still uses the previous Codex install.
 pub(super) const MODEL_CHOICE_REQUIRED: &str =
     "Choose a model or reasoning effort again before sending a prompt.";
 use super::{EndedTurn, IngestProvider, IngestStatus, TurnSignalTap, clip_model};
+use crate::broker::{MailEvidence, MailVerdict};
 use crate::bus::EventBus;
 use crate::ctx::OpenOrigin;
 use crate::endpoints::RouteEvent;
@@ -1447,6 +1448,7 @@ pub(super) struct Actor {
     report_steer: Option<Box<PendingReportSteer>>,
     unresolved_report_turn: Option<TurnId>,
     acp_mail_receipt: Option<Box<AcpMailReceipt>>,
+    acp_mail_retired: bool,
     /// Fleet's records of inputs sent and not yet proven taken (tentative),
     /// with when each was sent and the event seq then: one is stored when
     /// the harness proves it took the input (naming its user item for it),
@@ -1724,6 +1726,7 @@ impl Actor {
             report_steer: None,
             unresolved_report_turn: None,
             acp_mail_receipt: None,
+            acp_mail_retired: false,
             echoes_owed: Vec::new(),
             recent_sources: std::collections::VecDeque::new(),
             unsourced: std::collections::VecDeque::new(),
@@ -1902,7 +1905,7 @@ impl Actor {
     }
 
     async fn finish_teardown(&mut self) {
-        self.acp_mail_receipt.take();
+        self.finish_acp_mail(true);
         Box::pin(self.finish_held_input(false, None)).await;
         // Dropping the receiver stops the naming task before its next write
         // (a write it already started may still commit).
@@ -4750,11 +4753,10 @@ impl Actor {
                         mail.observe(crate::broker::MailEvidence::Submit(submission));
                         if acp {
                             self.acp_mail_receipt = Some(Box::new(AcpMailReceipt {
-                                session: self.id,
                                 echo,
                                 mail: mail.clone(),
                                 submission,
-                                accepted: None,
+                                verdict: None,
                                 claim: parking_lot::Mutex::new(None),
                             }));
                         } else if let Some(owed) = self.echoes_owed.last_mut()
@@ -4820,19 +4822,8 @@ impl Actor {
             };
             let error = match result {
                 Ok(()) => {
-                    if let Some(mut receipt) =
-                        self.acp_mail_receipt.take_if(|r| Some(r.echo) == echo)
-                    {
-                        *receipt.claim.get_mut() = if worker_mail {
-                            receipt.mail.transfer_worker()
-                        } else {
-                            legacy_claim.take()
-                        };
-                        receipt.settle();
-                        if receipt.claim.get_mut().is_some() && !self.finished {
-                            self.acp_mail_receipt = Some(receipt);
-                        }
-                    } else if !acp && let Some((mail, submission)) = mail_submission {
+                    self.own_acp_mail(echo, worker_mail, &mut legacy_claim, self.finished);
+                    if !acp && let Some((mail, submission)) = mail_submission {
                         mail.observe(crate::broker::MailEvidence::Adapter(
                             submission,
                             crate::broker::MailVerdict::Sent,
@@ -4864,7 +4855,6 @@ impl Actor {
                     return Ok(());
                 }
                 Err(error) => {
-                    self.acp_mail_receipt.take_if(|r| Some(r.echo) == echo);
                     if let Some(echo) = echo {
                         self.forget_echo(echo);
                     }
@@ -4891,6 +4881,12 @@ impl Actor {
                 | HarnessError::AuthorityChanged => StartOutcome::Refused,
                 _ if held && !held_acp => StartOutcome::Refused,
                 _ => StartOutcome::Ambiguous,
+            };
+            let mail_unknown = if outcome == StartOutcome::Ambiguous {
+                self.own_acp_mail(echo, worker_mail, &mut legacy_claim, true)
+            } else {
+                self.acp_mail_receipt.take_if(|r| Some(r.echo) == echo);
+                false
             };
             if let Some((mail, submission)) = mail_submission {
                 let verdict = if outcome == StartOutcome::Refused {
@@ -4926,15 +4922,17 @@ impl Actor {
             }
             self.record_owned_dispatch(turn, verdict).await?;
             if uncharged_unknown || held_unknown {
-                self.emitter.emit(EventKind::Notice {
-                    notice: Notice {
-                        severity: Severity::Warning,
-                        code: "delivery_unknown".into(),
-                        message: "The previous turn's delivery is unknown. It will not be sent again automatically.".into(),
-                        limit: None,
-                        compaction: None,
-                    },
-                });
+                if !mail_unknown {
+                    self.emitter.emit(EventKind::Notice {
+                        notice: Notice {
+                            severity: Severity::Warning,
+                            code: "delivery_unknown".into(),
+                            message: "The previous turn's delivery is unknown. It will not be sent again automatically.".into(),
+                            limit: None,
+                            compaction: None,
+                        },
+                    });
+                }
                 if uncharged_unknown {
                     self.restore_failed_start();
                 }
@@ -4958,16 +4956,18 @@ impl Actor {
                         )
                         && self.charged_input_unknown()
                     {
-                        let message = self.busy_send().message;
-                        self.emitter.emit(EventKind::Notice {
-                            notice: Notice {
-                                severity: Severity::Warning,
-                                code: "delivery_unknown".into(),
-                                message,
-                                limit: None,
-                                compaction: None,
-                            },
-                        });
+                        if !mail_unknown {
+                            let message = self.busy_send().message;
+                            self.emitter.emit(EventKind::Notice {
+                                notice: Notice {
+                                    severity: Severity::Warning,
+                                    code: "delivery_unknown".into(),
+                                    message,
+                                    limit: None,
+                                    compaction: None,
+                                },
+                            });
+                        }
                         return Ok(());
                     }
                     return Err(StartFailed {
@@ -5662,6 +5662,74 @@ impl Actor {
         });
     }
 
+    fn own_acp_mail(
+        &mut self,
+        echo: Option<ItemId>,
+        worker: bool,
+        carrier: &mut Option<Box<dyn super::hooks::TurnClaim>>,
+        ending: bool,
+    ) -> bool {
+        let Some(receipt) = self
+            .acp_mail_receipt
+            .as_mut()
+            .filter(|r| Some(r.echo) == echo)
+        else {
+            return false;
+        };
+        *receipt.claim.get_mut() = if worker {
+            receipt.mail.transfer_worker()
+        } else {
+            carrier.take()
+        };
+        self.finish_acp_mail(ending)
+    }
+
+    fn on_acp_mail_receipt(&mut self, echo: ItemId, verdict: MailVerdict) {
+        if let Some(receipt) = self.acp_mail_receipt.as_mut()
+            && receipt.echo == echo
+            && receipt.verdict.is_none()
+        {
+            receipt.verdict = Some(verdict);
+            receipt
+                .mail
+                .observe(MailEvidence::Receipt(receipt.submission, verdict));
+            self.finish_acp_mail(false);
+        }
+    }
+
+    fn finish_acp_mail(&mut self, ending: bool) -> bool {
+        let Some(mut receipt) = self.acp_mail_receipt.take_if(|receipt| {
+            (ending || receipt.verdict.is_some()) && receipt.claim.get_mut().is_some()
+        }) else {
+            return false;
+        };
+        let Some(claim) = receipt.claim.get_mut().take() else {
+            return false;
+        };
+        let verdict = receipt.verdict.unwrap_or(MailVerdict::Unknown);
+        self.acp_mail_retired = verdict == MailVerdict::Unknown;
+        match verdict {
+            MailVerdict::Sent => claim.commit(),
+            MailVerdict::Refused => claim.provider_refused(),
+            MailVerdict::Unknown => {
+                claim.retire_unknown_mail();
+                self.emitter.emit(EventKind::Notice {
+                    notice: Notice {
+                        severity: Severity::Warning,
+                        code: "delivery_unknown".into(),
+                        message:
+                            "Queued mail delivery is unknown. The mail will not be sent again."
+                                .into(),
+                        limit: None,
+                        compaction: None,
+                    },
+                });
+                return true;
+            }
+        }
+        false
+    }
+
     /// The harness settled the input sent with `echo`: with `item` (its own
     /// user item for it) it took it, and fleet's record is stored, naming
     /// that item; without, it did not, and nothing is recorded. Returns the
@@ -5692,7 +5760,12 @@ impl Actor {
                 ..
             } = self.echoes_owed.remove(at);
             if let Some((mail, submission)) = mail {
-                mail.observe(crate::broker::MailEvidence::Receipt(submission, item));
+                let verdict = if item.is_some() {
+                    MailVerdict::Sent
+                } else {
+                    MailVerdict::Refused
+                };
+                mail.observe(MailEvidence::Receipt(submission, verdict));
             }
             if let Some(item) = item {
                 input.echo = item;
@@ -7852,18 +7925,12 @@ impl Actor {
                 }
             }
             HarnessEvent::InputSettled { echo, item } => {
-                if let Some(receipt) = self.acp_mail_receipt.as_mut().filter(|r| r.echo == echo) {
-                    receipt.mail.observe(crate::broker::MailEvidence::Receipt(
-                        receipt.submission,
-                        item,
-                    ));
-                    receipt.accepted = Some(item.is_some());
-                    let enqueued = receipt.claim.get_mut().is_some();
-                    receipt.settle();
-                    if enqueued {
-                        self.acp_mail_receipt.take();
-                    }
-                }
+                let verdict = if item.is_some() {
+                    MailVerdict::Sent
+                } else {
+                    MailVerdict::Refused
+                };
+                self.on_acp_mail_receipt(echo, verdict);
                 let late_echo = Box::pin(self.on_input_settled(echo, item)).await;
                 if let Some(id) = item {
                     let unsourced = self.unsourced.iter().position(|i| *i == id);
@@ -7876,6 +7943,12 @@ impl Actor {
                     {
                         Box::pin(self.correct_item(id, late_echo)).await;
                     }
+                }
+            }
+            HarnessEvent::InputDeliveryUnknown { echo, cancelled } => {
+                self.on_acp_mail_receipt(echo, MailVerdict::Unknown);
+                if cancelled {
+                    Box::pin(self.on_input_settled(echo, None)).await;
                 }
             }
             HarnessEvent::LocalTurnEnd {
@@ -11146,8 +11219,8 @@ impl Actor {
         if self.finished {
             return;
         }
-        self.acp_mail_receipt
-            .take_if(|receipt| receipt.claim.get_mut().is_some());
+        self.finish_acp_mail(true);
+        let preserve_mail = self.acp_mail_receipt.is_some() || self.acp_mail_retired;
         if confirmed && let Some(turn) = self.provider_turn {
             Box::pin(self.write_provider_fence(turn, true)).await;
         }
@@ -11463,6 +11536,7 @@ impl Actor {
                 state: terminal.clone(),
                 ancestor: self.closing_ancestor,
                 turn_cut: open_turn.is_some() || self.cut_turn || owned.is_some(),
+                preserve_mail,
                 owned,
                 unused,
                 writer_life: self.live.writer_life,
@@ -12381,34 +12455,16 @@ enum EchoKind {
 
 /// An exact ACP prompt receipt, tracked independently of transcript echo expiry.
 struct AcpMailReceipt {
-    session: SessionId,
     echo: ItemId,
     mail: crate::broker::MailAttempt,
     submission: uuid::Uuid,
-    accepted: Option<bool>,
+    verdict: Option<MailVerdict>,
     claim: parking_lot::Mutex<Option<Box<dyn super::hooks::TurnClaim>>>,
 }
 
-impl AcpMailReceipt {
-    fn settle(&mut self) {
-        if let Some(accepted) = self.accepted
-            && let Some(claim) = self.claim.get_mut().take()
-        {
-            if accepted {
-                claim.commit();
-            } else {
-                claim.undo();
-            }
-        }
-    }
-}
-
-impl Drop for AcpMailReceipt {
+impl Drop for Actor {
     fn drop(&mut self) {
-        if let Some(claim) = self.claim.get_mut().take() {
-            tracing::warn!(session = %self.session, code = "delivery_unknown", "queued mail delivery is unknown");
-            claim.restore_after_unknown_dispatch();
-        }
+        self.finish_acp_mail(true);
     }
 }
 

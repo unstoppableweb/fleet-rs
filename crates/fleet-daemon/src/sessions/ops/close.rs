@@ -252,6 +252,7 @@ impl Env {
                 state: target,
                 ancestor,
                 turn_cut: false,
+                preserve_mail: false,
                 owned: None,
                 unused: None,
                 writer_life: None,

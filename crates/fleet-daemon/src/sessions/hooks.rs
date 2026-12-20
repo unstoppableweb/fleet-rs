@@ -110,6 +110,8 @@ pub struct SessionEnd {
     pub ancestor: bool,
     /// A turn was cut short by the end (it never reported `turn_ended`).
     pub turn_cut: bool,
+    /// Queued mail remains eligible because the uncertain prefix was retired separately.
+    pub(crate) preserve_mail: bool,
     pub(crate) owned: Option<OwnedEnd>,
     pub(crate) unused: Option<Box<fleet_store::broker_delivery::InputOwner>>,
     pub(crate) writer_life: Option<(i64, i64)>,
@@ -154,6 +156,10 @@ pub trait TurnClaim: Send {
     fn commit(self: Box<Self>);
     /// The turn did not start: hand the held input back.
     fn undo(self: Box<Self>);
+    /// The provider refused this prompt. Hold restored mail for a new send.
+    fn provider_refused(self: Box<Self>);
+    /// Retire the mail prefix when the provider may have received it.
+    fn retire_unknown_mail(self: Box<Self>);
     /// The dispatch result is unknown: hand input back without replaying the mail wake.
     fn restore_after_unknown_dispatch(self: Box<Self>) {
         self.undo();

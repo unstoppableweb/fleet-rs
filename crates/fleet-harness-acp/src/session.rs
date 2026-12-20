@@ -8387,9 +8387,7 @@ impl Actor {
         sequence: u64,
         result: PromptResult,
     ) -> Flow {
-        // The agent's response to that very prompt: it consumed the input
-        // sent as `sequence`. An error, or a response that says the prompt
-        // was cancelled, is not consumption. Transport loss has no receipt.
+        // Only the response to this sequence can settle this input.
         let lost = prompt_transport_lost(&result);
         if let Some(at) = self
             .awaiting_response
@@ -8397,15 +8395,17 @@ impl Actor {
             .position(|(waiting, _)| *waiting == sequence)
         {
             let (_, echo) = self.awaiting_response.remove(at);
-            let consumed = matches!(
-                &result,
-                Ok(response) if response.stop_reason != acp::StopReason::Cancelled
-            );
-            let settled = HarnessEvent::InputSettled {
-                echo,
-                item: consumed.then_some(echo),
+            let cancelled =
+                matches!(&result, Ok(reply) if reply.stop_reason == acp::StopReason::Cancelled);
+            let receipt = if lost || cancelled {
+                HarnessEvent::InputDeliveryUnknown { echo, cancelled }
+            } else {
+                HarnessEvent::InputSettled {
+                    echo,
+                    item: result.is_ok().then_some(echo),
+                }
             };
-            if !lost && self.sink.send(settled).await.is_err() {
+            if self.sink.send(receipt).await.is_err() {
                 return Flow::SinkGone;
             }
         }
@@ -8438,6 +8438,7 @@ impl Actor {
         };
         // Let the loss notification report the exit status, stderr tail or
         // clean shutdown instead of replacing it with a prompt error.
+        let lost = prompt_transport_lost(&result);
         if lost {
             return Flow::Continue;
         }
@@ -9198,6 +9199,137 @@ mod permission_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn scripted_prompt_replies(
+        replies: Vec<(u64, PromptResult)>,
+    ) -> (ItemId, Vec<HarnessEvent>) {
+        use agent_client_protocol::{Channel, Client};
+
+        let (client, _peer) = Channel::duplex();
+        let test = Client.v1().connect_with(client, async move |cx| {
+            let conn = Connection::in_memory(Duration::from_secs(1));
+            let (session, mut events) = teardown_tests::attach_in_mode(cx, conn, false, PermissionMode::Ask);
+            let (turn, first_sequence) = {
+                let mut turns = session.shared.turns.lock();
+                let first_sequence = turns.begin(false);
+                let active = turns.active.as_mut().unwrap();
+                active.outstanding = u64::try_from(replies.len()).unwrap();
+                (active.id, first_sequence)
+            };
+            let echo = ItemId::new();
+            session.tx.send(Inbound::Cmd(Cmd::StartTurn {
+                turn, content: (Some(echo), Vec::new()), echo: String::new(),
+                attribution: (None, None), model_notice: None,
+            })).await.unwrap();
+            for (offset, result) in replies {
+                session.tx.send(Inbound::PromptDone {
+                    origin_route: session.shared.route_token.load(Ordering::Acquire),
+                    first_sequence, sequence: first_sequence + offset, result, settlement: None,
+                }).await.unwrap();
+            }
+            session.tx.send(Inbound::ReplayTruncated(1)).await.unwrap();
+            let mut observed = Vec::new();
+            while let Some(event) = events.recv().await {
+                if matches!(&event, HarnessEvent::Event(EventKind::ItemUpserted { item })
+                    if matches!(&item.body, ItemBody::Notice(notice) if notice.code == "acp_replay_truncated"))
+                {
+                    return Ok((echo, observed));
+                }
+                observed.push(event);
+            }
+            panic!("the actor did not reach the replay marker");
+        });
+        tokio::time::timeout(Duration::from_secs(5), test)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancelled_prompt_reports_uncertain_input_and_ends_interrupted() {
+        let (echo, events) = scripted_prompt_replies(vec![(
+            0,
+            Ok(acp::PromptResponse::new(acp::StopReason::Cancelled)),
+        )])
+        .await;
+        let receipt = events.iter().position(|event| {
+            matches!(event, HarnessEvent::InputDeliveryUnknown { echo: actual, cancelled: true } if *actual == echo)
+        }).unwrap();
+        let end = events
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    HarnessEvent::Event(EventKind::TurnEnded {
+                        outcome: TurnOutcome::Interrupted,
+                        ..
+                    })
+                )
+            })
+            .unwrap();
+        assert!(receipt < end);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, HarnessEvent::InputSettled { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn out_of_order_prompt_replies_use_the_latest_sequence_for_transport_loss() {
+        use agent_client_protocol::{Channel, Client};
+        use futures::StreamExt as _;
+
+        let (client, mut peer) = Channel::duplex();
+        let expect_loss = Client.v1().connect_with(client, async move |cx| {
+            let prompt =
+                cx.send_request(PromptRequest::new(acp::SessionId::new("loss"), Vec::new()));
+            let (result, ()) = tokio::join!(prompt.block_task(), async move {
+                peer.rx.next().await.unwrap();
+                drop(peer);
+            });
+            Ok(result.unwrap_err())
+        });
+        let lost = Err(tokio::time::timeout(Duration::from_secs(5), expect_loss)
+            .await
+            .unwrap()
+            .unwrap());
+        assert!(prompt_transport_lost(&lost));
+
+        for latest_lost in [false, true] {
+            let success = Ok(acp::PromptResponse::new(acp::StopReason::EndTurn));
+            let (latest, earlier) = if latest_lost {
+                (lost.clone(), success)
+            } else {
+                (success, lost.clone())
+            };
+            let (echo, events) = scripted_prompt_replies(vec![(1, latest), (0, earlier)]).await;
+            let receipts: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    HarnessEvent::InputSettled { echo: actual, item } if *actual == echo => {
+                        Some(*item)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(receipts, latest_lost.then_some(Some(echo)).as_slice());
+            assert_eq!(events.iter().filter(|event| {
+                matches!(event, HarnessEvent::InputDeliveryUnknown { echo: actual, cancelled: false } if *actual == echo)
+            }).count(), usize::from(!latest_lost));
+            let ends: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    HarnessEvent::Event(EventKind::TurnEnded { outcome, .. }) => Some(outcome),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                ends,
+                (!latest_lost).then_some(&TurnOutcome::Completed).as_slice()
+            );
+        }
+    }
 
     #[tokio::test]
     async fn gate230_closed_command_queue_proves_no_turn_submitted() {

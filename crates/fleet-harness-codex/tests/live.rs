@@ -159,7 +159,8 @@ async fn collect_turn(events: &mut EventStream, turn: Option<TurnId>) -> Vec<Eve
             | HarnessEvent::CapacityHint { .. }
             | HarnessEvent::SteerEcho { .. }
             | HarnessEvent::HistoryTurnClosed(_)
-            | HarnessEvent::InputSettled { .. } => {}
+            | HarnessEvent::InputSettled { .. }
+            | HarnessEvent::InputDeliveryUnknown { .. } => {}
         }
     }
 }

@@ -9578,8 +9578,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     checks a store snapshot before claiming the next head. ACP keeps the mail
     prefix claimed after local enqueue, including mail riding another turn.
     The matching provider receipt consumes the prefix on acceptance or releases
-    it in queue order on refusal. Exit without a receipt logs `delivery_unknown`
-    and releases the claim without triggering a replay.
+    it in queue order on refusal. A refusal holds the queue through automatic
+    idle wakes until new mail arrives or a person starts a turn. Transport loss,
+    exit without a receipt, and a cancelled prompt retire the uncertain prefix
+    and preserve any unsent tail. A live `delivery_unknown` warning is emitted
+    once when the actor settles that prefix, which cannot replay on reopen.
+    Durable delivery notices are tracked separately.
     When the durable write that accepts a report-carrying carrier or worker
     returns `Unresolved`, no `delivery_unknown` notice is sent for its mail.
   - *Notices* are batched `Limits.notice_quiet` (750 ms) after the latest,

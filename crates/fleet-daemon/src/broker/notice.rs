@@ -1415,6 +1415,9 @@ impl Inner {
             let mail_life = if self.closing() {
                 None
             } else {
+                if matches!(from, TurnFrom::Person | TurnFrom::HeldPerson) {
+                    st.mail_refused.remove(&session);
+                }
                 st.claim_mail(
                     session,
                     usize::MAX,
@@ -1827,14 +1830,25 @@ impl TurnClaim for MailWorker {
         }
     }
 
-    fn undo(mut self: Box<Self>) {
-        if self.finish(true, None) == Some(true) {
-            self.inner.spawn_mail(self.session, true);
+    fn undo(self: Box<Self>) {
+        self.provider_refused();
+    }
+
+    fn provider_refused(mut self: Box<Self>) {
+        if let Some(token) = self.token.take() {
+            let mut state = self.inner.state.lock();
+            if state.finish_mail(self.session, token, true).is_some() {
+                state.mail_refused.insert(self.session);
+            }
         }
     }
 
-    fn restore_after_unknown_dispatch(mut self: Box<Self>) {
-        let _ = self.finish(true, None);
+    fn retire_unknown_mail(mut self: Box<Self>) {
+        let _ = self.finish(false, None);
+    }
+
+    fn restore_after_unknown_dispatch(self: Box<Self>) {
+        self.retire_unknown_mail();
     }
 }
 
@@ -1918,6 +1932,8 @@ struct Claim {
 enum ClaimDisposition {
     Restore,
     RestoreWithoutWake,
+    ProviderRefused,
+    RetireUnknownMail,
     Consumed,
     Committed,
 }
@@ -2003,8 +2019,15 @@ impl Claim {
                 }
             }
             let mail_idle = mail_life.and_then(|token| st.finish_mail(self.session, token, false));
-            if !delivered && mail_idle.is_some() {
+            if !delivered
+                && !matches!(disposition, ClaimDisposition::RetireUnknownMail)
+                && mail_idle.is_some()
+                && !mail.is_empty()
+            {
                 st.restore_mail(self.session, mail);
+                if matches!(disposition, ClaimDisposition::ProviderRefused) {
+                    st.mail_refused.insert(self.session);
+                }
             }
             inner.interest_changed(&st, self.session);
             if current && !self.sender_releases {
@@ -2012,7 +2035,14 @@ impl Claim {
             }
             mail_idle
         };
-        if mail_idle == Some(true) && !matches!(disposition, ClaimDisposition::RestoreWithoutWake) {
+        if mail_idle == Some(true)
+            && matches!(
+                disposition,
+                ClaimDisposition::Restore
+                    | ClaimDisposition::Consumed
+                    | ClaimDisposition::Committed
+            )
+        {
             inner.spawn_mail(self.session, true);
         }
         if !entries.is_empty() {
@@ -2147,6 +2177,14 @@ impl TurnClaim for Claim {
 
     fn undo(mut self: Box<Self>) {
         self.release(ClaimDisposition::Restore);
+    }
+
+    fn provider_refused(mut self: Box<Self>) {
+        self.release(ClaimDisposition::ProviderRefused);
+    }
+
+    fn retire_unknown_mail(mut self: Box<Self>) {
+        self.release(ClaimDisposition::RetireUnknownMail);
     }
 
     fn restore_after_unknown_dispatch(mut self: Box<Self>) {
