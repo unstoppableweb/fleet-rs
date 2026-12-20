@@ -1525,6 +1525,8 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   for an explicitly selected model. A resumed thread can retain a different model
   than the catalog default, so choose `--model` before using ultrafast (or give
   `--model` and `--speed ultrafast` together). Normal and fast work with Default.
+  If the harness or model changes during a speed-only edit, Fleet returns
+  `conflict`. Check the new settings before you retry.
   Missing metadata does not enable ultrafast;
   custom endpoints and account proxies cannot use a native account's entitlement.
   The daemon refuses unavailable choices rather than silently downgrading them.

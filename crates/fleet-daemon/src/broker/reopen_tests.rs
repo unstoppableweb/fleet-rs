@@ -18137,6 +18137,113 @@ async fn model_reports_limit_restore_retries_and_only_block_dependent_edits() {
     rig.kernel.shutdown().await;
 }
 
+async fn stored_session(rig: &Rig, id: SessionId) -> fleet_core::model::Session {
+    rig.kernel
+        .deps
+        .store
+        .read(move |conn| fleet_store::sessions::get(conn, id))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn fast_edit_refuses_a_handoff_or_model_change_after_validation() {
+    use fleet_core::Change::{Keep, Set};
+    use fleet_core::SessionSpeed::{Fast, Normal};
+
+    let rig = Rig::new().await;
+    let sessions = &rig.kernel.sessions;
+    for target in [Some(HarnessKind::Claude), Some(HarnessKind::Codex), None] {
+        *rig.probe.advertise_speed.lock() = true;
+        let id = rig
+            .root_with_harness(HarnessKind::Codex, "fake:chunks=1")
+            .await;
+        let (ready, resume) = sessions.before_settings_edit().arm(id);
+        let edit = sessions.update_settings(id, Keep, Keep, None, Some(Fast));
+        tokio::pin!(edit);
+        tokio::select! {
+            result = &mut edit => panic!("edit ended before validation: {result:?}"),
+            result = ready => result.unwrap(),
+        }
+        if let Some(kind) = target {
+            sessions.park(id).await.unwrap();
+            *rig.probe.advertise_speed.lock() = false;
+            queue_handoff(&rig, id, kind).await;
+            rig.person_writes(id, "switch").await;
+            rig.actor_idle(id).await;
+            let row = sessions.get(id).await.unwrap();
+            assert_eq!(row.harness, HarnessRef::new(kind));
+            assert_eq!(row.model, None);
+        } else {
+            sessions
+                .update_settings(id, Set("fake-deep".into()), Keep, None, None)
+                .await
+                .unwrap();
+        }
+        resume.send(()).unwrap();
+        let error = edit.await.unwrap_err();
+        assert_eq!(error.code, fleet_protocol::ErrorCode::Conflict);
+        assert!(error.stale_settings);
+        assert_eq!(sessions.get(id).await.unwrap().speed, Normal);
+        assert_eq!(stored_session(&rig, id).await.speed, Normal);
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn expired_restore_cannot_change_a_live_or_cold_row() {
+    let rig = Rig::new().await;
+    let sessions = &rig.kernel.sessions;
+    for case in ["cold", "live", "blocked", "stored"] {
+        let id = rig.root().await;
+        if case == "cold" {
+            sessions.park(id).await.unwrap();
+        }
+        let (ready, resume) = if case == "stored" {
+            crate::sessions::BEFORE_EDIT_REPLY.arm(id)
+        } else {
+            crate::sessions::BEFORE_RESTORE_APPLY.arm(id)
+        };
+        let old = (Some("fake-deep".into()), None);
+        let restore = sessions.restore_followup_settings(id, old, (None, None));
+        tokio::pin!(restore);
+        tokio::select! {
+            result = &mut restore => panic!("{case}: restore missed the gate: {result:?}"),
+            result = ready => result.unwrap(),
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        let result = if matches!(case, "blocked" | "stored") {
+            let result = tokio::time::timeout(Duration::from_secs(1), &mut restore).await;
+            tokio::time::resume();
+            resume.send(()).unwrap();
+            if case == "stored" {
+                assert!(result.is_err(), "the caller abandoned a submitted write");
+                let row = restore.await.unwrap();
+                assert_eq!(row.model.as_deref(), Some("fake-deep"));
+                continue;
+            }
+            rig.actor_idle(id).await;
+            result.expect("the caller waited for the blocked actor")
+        } else {
+            tokio::time::resume();
+            resume.send(()).unwrap();
+            if case == "live" {
+                rig.actor_idle(id).await;
+            }
+            restore.await
+        };
+        assert_eq!(
+            result.unwrap_err().code,
+            fleet_protocol::ErrorCode::Conflict
+        );
+        assert_eq!(sessions.get(id).await.unwrap().model, None);
+        assert_eq!(stored_session(&rig, id).await.model, None);
+    }
+    rig.kernel.shutdown().await;
+}
+
 #[tokio::test]
 async fn capacity_wait_restores_settings_of_refused_followup() {
     for (edit, park) in [(false, false), (true, false), (true, true)] {

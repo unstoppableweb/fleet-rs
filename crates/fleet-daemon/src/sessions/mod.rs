@@ -147,6 +147,14 @@ type SettingsCapture = Arc<std::sync::OnceLock<ModelEffort>>;
 type RetryRoute = (Option<u64>, Option<CompactString>);
 
 #[cfg(test)]
+pub(crate) static BEFORE_RESTORE_APPLY: std::sync::LazyLock<crate::test_gate::Gate> =
+    std::sync::LazyLock::new(crate::test_gate::Gate::default);
+
+#[cfg(test)]
+pub(crate) static BEFORE_EDIT_REPLY: std::sync::LazyLock<crate::test_gate::Gate> =
+    std::sync::LazyLock::new(crate::test_gate::Gate::default);
+
+#[cfg(test)]
 pub(crate) static FAIL_WAIT_EXPIRY_READ: std::sync::LazyLock<crate::test_gate::FailOnce> =
     std::sync::LazyLock::new(crate::test_gate::FailOnce::default);
 

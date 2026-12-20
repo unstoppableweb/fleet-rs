@@ -5699,8 +5699,9 @@ dispatched and rolls back its attachment copies. Other initial prompt
 refusals are announced on the session and do not make the session create fail.
 
 Model/speed admission is checked against a snapshot, then compared again under
-the actor or cold-row claim before saving. A concurrent model, speed or endpoint
-change returns a retryable conflict rather than storing an unvalidated pair.
+the actor or cold-row claim before saving. Fleet returns a retryable conflict
+if the harness (including its agent), endpoint or a setting used for validation
+changes. A speed-only edit requires the same model, even for normal or fast.
 The session row is updated durably through its actor. The speed reaches
 `SessionSpec` on every open and `HarnessSession::set_speed` before the next turn;
 a running turn is untouched. Every Codex `turn/start` carries explicit
@@ -9543,6 +9544,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     With `model` unset, Fleet retries on the harness default and cannot detect upstream default model changes.
     Fleet defers child reports and refuses parent follow-ups while the capacity retry is pending.
     On `delegate_retry_wait`, Fleet restores only the model and effort fields that the refused follow-up changed and that still have the applied value. Fleet does this only if the resulting pair passes validation. Other fields do not change.
+    Validation, retries and the wait for the actor share a 30-second deadline.
+    Fleet starts no restore after that deadline. It waits for the result of a write that already started.
     It waits 60, 120, 300, 600 and 600 s, plus less than 30 s each time.
     Each retry adds a child notice. Fleet attempts the best-effort parent notice once per failed turn stamp
     and drops it on transcript write error: `Delegate <id> generation <n>: Capacity: retry <k>/5 in <seconds> s`.

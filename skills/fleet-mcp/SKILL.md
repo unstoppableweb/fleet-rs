@@ -808,6 +808,8 @@ Claude speed support is deferred. Ultrafast requires native auth and an affirmat
 metadata, a custom endpoint or an account proxy does not establish availability.
 Choose an explicit model for ultrafast; a resumed thread can retain a different
 model than the catalog default. Normal and fast also work with Default.
+If the harness or model changes during a speed-only edit, Fleet returns
+`conflict`. Check the new settings before you retry.
 Unavailable choices are refused without downgrading; when switching from ultrafast
 to a model without it, set `model` and `speed: "normal"` in the same request.
 Permission-only and effort-only edits can still be saved when the retained speed

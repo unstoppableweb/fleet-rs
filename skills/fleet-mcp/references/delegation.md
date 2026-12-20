@@ -231,6 +231,8 @@ The separate HTTP switch, `[daemon].delegate_retries`, defaults to `false`.
 
 While a delegate waits to retry, Fleet refuses new parent follow-ups with the retryable error `delegate_retry_wait`. Fleet leaves the follow-up unsent. You can send it again after the wait ends.
 On `delegate_retry_wait`, Fleet restores only the model and effort fields that the refused follow-up changed and that still have the applied value. Fleet does this only if the resulting pair passes validation. Other fields do not change.
+Fleet has 30 seconds to start the restore write, including validation and retries.
+It waits for the result of a write that already started.
 During the wait, Fleet reports plain peer messages as accepted and queued.
 These messages and all previously queued peer mail stay queued after the wait ends.
 Fleet delivers them at the next event that wakes the session, not at the end of the wait. Fleet gives no delivery time.

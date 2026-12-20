@@ -73,6 +73,8 @@ Fleet attempts a best-effort parent transcript notice once per failed turn stamp
 without waking the parent. Completion or exhaustion produces one final result.
 On `delegate_retry_wait`, Fleet restores each model or effort field that still holds the value
 the refused follow-up applied, only if the resulting pair passes validation.
+Fleet has 30 seconds to start the restore write, including validation and retries.
+It waits for the result of a write that already started.
 After confirmed exit, a failed transcript write does not postpone the handoff.
 The session posts `handoff_transcript_gap` if the stored transcript may be incomplete.
 

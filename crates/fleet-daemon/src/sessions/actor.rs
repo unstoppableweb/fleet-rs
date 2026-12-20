@@ -2604,6 +2604,8 @@ impl Actor {
                     },
                     Err(e) => Err(CallError::Rejected(e)),
                 };
+                #[cfg(test)]
+                super::BEFORE_EDIT_REPLY.pause(self.id).await;
                 let _ = reply.send(result);
             }
             Command::Endpoint(c) => self.change_endpoint(c).await,
@@ -3114,6 +3116,8 @@ impl Actor {
         if automatic_waits {
             self.full_access_restart = true;
         }
+        #[cfg(test)]
+        super::BEFORE_RESTORE_APPLY.pause(self.id).await;
         let (snapshot, changes_model_settings, previous_handoff) = {
             let mut guard = self.live.row.lock();
             let truncated = self.live.background_truncated.load(Ordering::Acquire);
@@ -3132,6 +3136,7 @@ impl Actor {
                         && patch.reasoning_effort.value() != guard.reasoning_effort.as_ref()));
             let previous_pair = changes_model_settings
                 .then(|| (guard.model.clone(), guard.reasoning_effort.clone()));
+            patch.begin_restore()?;
             if !patch.apply(&mut guard) {
                 self.approval_mode = None;
                 let row = guard.clone();
