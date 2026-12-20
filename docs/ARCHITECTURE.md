@@ -8063,24 +8063,27 @@ A process-free daemon config test checks that omitting `telemetry` adds
   refuses the entire request if it includes `select` and the daemon does not
   advertise `session.select`. The daemon requires an exact match in the agent
   and endpoint catalog. An unknown or empty catalog does not permit a choice.
-  Fleet refuses the choice if the agent requires a model guard.
+  `require_model` still guards the primary model before every prompt. The
+  extra option cannot supply that model, even if it is listed first.
   The new-session picker lists extra choices from the selected route in
   `list_harnesses` only if the daemon advertises both `session.select` and
   `session.routed_select`. The latter means the catalog uses the create
-  route and omits choices that the model guard rejects.
+  route.
   Default sends no choice. A route with no choices has no extra dropdown.
   On Unix a custom ACP agent may configure an absolute `catalog_command`
   and optional `catalog_args`. `list_harnesses` requests a background warm
-  for unguarded agents and reads memory only for discovery. The ACP driver
+  regardless of the model guard and reads memory only for discovery. The ACP driver
   owns single-flight, retry and expiry. It appends `--fleet-catalog-v1`
   and the agent ID, runs in a private scratch home without session credentials,
   and accepts a version 1 `configOptions` document (3 seconds, 256 KiB).
   Discovery never opens a session or initiates a proxy check.
   Listing and create use the same resolver. An exact-route observation,
   even an empty list, replaces all templates. Until then, `options` supplies
-  static values; `optionsSource: "route_models"` uses up to 32 model IDs
-  from the cached check for that profile's proxy, never another route's
-  list. A required proxy must match the endpoint and API. The daemon includes
+  static values; `optionsSource: "route_models"` uses the profile's cached
+  proxy check, in order, skipping duplicates and known incompatible providers
+  (missing or unfamiliar `owned_by` is accepted). Static, proxy and live
+  choices are bounded at 1,024 per option. A required proxy must match the
+  endpoint and API. The daemon includes
   the create default in `routed_catalogs.routes` if it has cold choices,
   even before the driver has observed that route. For agents requiring an
   explicit proxy with no default, it includes compatible proxy profiles with
@@ -8092,7 +8095,7 @@ A process-free daemon config test checks that omitting `telemetry` adds
   select choice. A handoff clears it.
   A select open admits peer work before Fleet sets the permission mode.
   At creation, Fleet checks the offer again after it sets the permission
-  mode, primary model and effort. Then it sets the extra option.
+  mode and any unguarded model and effort. Then it sets the extra option.
   The set reply must show that ID once, as a select with the requested
   current value. Otherwise the open fails. Fleet does not set the option
   on resume or load. After resume, Fleet cannot promise the value.
@@ -8590,8 +8593,10 @@ one connection. It comes from one of two places:
   key; 15 s timeout; body capped at 256 KiB; redirects not followed. No error
   quotes the body or the key. A manual check of config connections checks the
   displayed connection and any other connection used by a harness default,
-  including a custom ACP agent's proxy default.
-  It returns the result for the displayed connection.
+  including a custom ACP agent's proxy default. For an ACP agent requiring
+  an API without a default, it also checks every connection providing that API.
+  Probes run without locks. A superseded check returns `Conflict` rather than
+  overwriting newer state. Otherwise the result is for the displayed connection.
 - *Ok* is a 2xx with an OpenAI-style list (`{"data":[{"id","owned_by"}]}`).
   `X-CPA-VERSION` is recorded when sent but never required (it is unproven on
   `/v1/*`).

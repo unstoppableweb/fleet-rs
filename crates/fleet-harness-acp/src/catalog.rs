@@ -23,6 +23,7 @@ use crate::{AcpAgentConfig, checked_fleet_home, private_level};
 type Key = (CompactString, [u8; 32]);
 const WORKERS: usize = 2;
 const QUEUE: usize = 32;
+pub(crate) const MAX_CHOICES: usize = 1024;
 const HELPERS: usize = 8;
 const LADDER: ShutdownLadder = ShutdownLadder {
     grace_stdin: Duration::ZERO,
@@ -32,7 +33,7 @@ const LADDER: ShutdownLadder = ShutdownLadder {
 
 fn key(agent: &AcpAgentConfig) -> Option<Key> {
     let command = agent.catalog_command.as_ref()?;
-    if agent.require_model || !command.is_absolute() {
+    if !command.is_absolute() {
         return None;
     }
     let mut hash = Sha256::new();
@@ -423,7 +424,7 @@ fn parse(bytes: &[u8]) -> Option<Vec<SelectTemplate>> {
         }
         let source = match (option.options_source.as_deref(), option.options) {
             (Some("route_models"), None) => SelectTemplateSource::RouteModels,
-            (None, Some(choices)) if (1..=32).contains(&choices.len()) => {
+            (None, Some(choices)) if (1..=MAX_CHOICES).contains(&choices.len()) => {
                 let mut seen = HashSet::new();
                 let mut values = Vec::new();
                 for Choice { value, name } in choices {
@@ -452,6 +453,22 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use tokio::time::advance;
+
+    #[test]
+    fn static_select_choice_limit() {
+        let choices: Vec<_> = (0..1025)
+            .map(|index| serde_json::json!({"value": index.to_string(), "name": "Choice"}))
+            .collect();
+        let offers = |count: usize| {
+            let doc = serde_json::json!({"version": 1, "configOptions": [{
+                "id": "extra", "name": "Extra", "type": "select", "category": "model",
+                "options": &choices[..count]
+            }]});
+            parse(doc.to_string().as_bytes())
+        };
+        assert!(offers(1024).is_some());
+        assert!(offers(1025).is_none());
+    }
 
     #[derive(Debug)]
     pub(super) struct Gate {

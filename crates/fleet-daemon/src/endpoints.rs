@@ -76,7 +76,7 @@
 //! `X-CPA-TRACE-ID`. The route lives exactly as long as the session's harness
 //! (see [`RouteGuard`]).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -799,6 +799,7 @@ pub struct EndpointService {
     defaults: EndpointDefaults,
     antigravity_default: Option<EndpointId>,
     acp_proxy_defaults: BTreeSet<EndpointId>,
+    acp_explicit_apis: HashSet<EndpointApi>,
     gateway: OnceCell<Arc<Gateway>>,
     /// Settings the gateway is bound with (first routed session).
     gateway_config: GatewayConfig,
@@ -1122,6 +1123,7 @@ impl EndpointService {
             defaults,
             antigravity_default,
             acp_proxy_defaults: BTreeSet::new(),
+            acp_explicit_apis: HashSet::new(),
             gateway: OnceCell::new(),
             gateway_config,
             table: Arc::new(RouteTable::new(
@@ -1148,8 +1150,14 @@ impl EndpointService {
     pub(crate) fn with_acp_defaults(mut self, driver: Option<&dyn HarnessDriver>) -> Self {
         if let Some(driver) = driver {
             for agent in driver.agents() {
-                if let Some((_, Some(name))) = driver.required_account_proxy(Some(&agent.id)) {
-                    self.acp_proxy_defaults.insert(config_profile_id(name));
+                match driver.required_account_proxy(Some(&agent.id)) {
+                    Some((_, Some(name))) => {
+                        self.acp_proxy_defaults.insert(config_profile_id(name));
+                    }
+                    Some((api, None)) => {
+                        self.acp_explicit_apis.insert(api);
+                    }
+                    None => {}
                 }
             }
         }
@@ -1770,9 +1778,6 @@ impl EndpointService {
         agent: Option<&str>,
         endpoint: Option<EndpointId>,
     ) -> Vec<SelectOptionInfo> {
-        if driver.confirms_settings(agent) {
-            return Vec::new();
-        }
         if let Some(observed) = driver.observed_select_options(agent, endpoint) {
             return observed;
         }

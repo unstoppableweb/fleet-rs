@@ -796,6 +796,42 @@ fn check_new_session_entry_points(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn check_explicit_acp_routes_do_not_become_defaults() -> Result<()> {
+    let mut app = HeadlessApp::demo(4, ThemeMode::Dark)?;
+    app.select_worktree();
+    let endpoint = fleet_core::EndpointId::new();
+    let list = serde_json::from_value(serde_json::json!([{
+        "kind": "acp", "capabilities": {}, "agents": [{
+            "id": "custom", "display_name": "Custom",
+            "capabilities": {"model_select": true, "permission_modes": ["full_access"]},
+            "routed_catalogs": {"shared_models": true, "routes": [{
+                "endpoint": endpoint, "reasoning_effort": false,
+                "select_options": [{"id": "review", "name": "Review model",
+                    "values": [{"id": "deep", "name": "Thorough"}]}]
+            }]}
+        }]
+    }]))?;
+    let daemon = crate::bridge::demo_daemon_summary();
+    let catalog = crate::model::HarnessCatalog::from_list(list, true)
+        .with_routed_select(daemon.select_source(), &Manifest::current());
+    let harness = HarnessRef {
+        kind: HarnessKind::Acp,
+        agent: Some("custom".into()),
+    };
+    assert_eq!(catalog.default_endpoint(&harness), None);
+    let route = catalog.entry_for_session(&harness, Some(endpoint));
+    let route = route.context("explicit route")?;
+    assert_eq!(route.select_options[0].values[0].id, "deep");
+    let update = Update::Harnesses(next_harness_read(), Box::new(catalog));
+    app.push(&mut vec![update]);
+    app.settle();
+    let selected = app.with_state(|state, _| state.model.selected_worktree());
+    app.open_overlay(OverlayRequest::NewSession(selected.context("worktree")?));
+    app.click_at(1200., 176.);
+    app.press("escape")?;
+    expect(!app.has_overlay(), "explicit route became the default")
+}
+
 fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<()> {
     let mut app = HeadlessApp::demo(4, ThemeMode::Dark)?;
     app.select_worktree();
@@ -1147,6 +1183,7 @@ fn check_daemon_notice_and_projects_menu(dir: &Path) -> Result<()> {
 ///
 /// See [`HeadlessApp::new`] and [`HeadlessApp::screenshot`].
 pub fn render_control_shots(dir: &Path) -> Result<Vec<PathBuf>> {
+    check_explicit_acp_routes_do_not_become_defaults()?;
     check_second_model_dropdown_sends_only_the_selected_route_choice()?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let mut app = HeadlessApp::demo(80, ThemeMode::Dark)?;

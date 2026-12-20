@@ -230,7 +230,7 @@ Read-only (safe to call freely):
   For custom agents with `catalog_command`, the first read can start discovery.
   If the route lists no choices, list again once.
   If it is still empty, open a session on that route without `select`.
-  Agents with a model guard do not accept this choice.
+  An extra choice works with `require_model` but cannot replace the primary model.
   Fleet checks the value before the first prompt. After resume, Fleet cannot promise the value.
   To change or clear the choice, create a new session.
   The built-in Antigravity preset reports `reasoning_effort: true` before Fleet learns

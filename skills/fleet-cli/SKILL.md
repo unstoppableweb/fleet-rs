@@ -181,7 +181,7 @@ project   a repository fleet knows (it keeps its own bare mirror)
   For custom agents with `catalog_command`, the first read can start discovery.
   If the route lists no choices, list again once.
   If it is still empty, open a session on that route without `--select`.
-  Agents with a model guard do not accept this choice.
+  An extra choice works with `require_model` but cannot replace the primary model.
   Fleet checks the value before the first prompt. After resume, Fleet cannot promise the value.
   To change or clear the choice, create a new session.
   **Native Antigravity terms.** Section 6 of Google's
@@ -1855,6 +1855,8 @@ short version:
 - `fleet proxy set --url URL [--key-ref REF]|show|test|rm` connects fleet to one account proxy
   (CLIProxyAPI); its `cpa-claude`, `cpa-codex` and `cpa-chat` profiles appear in `fleet endpoint list`.
   `set` checks the proxy and saves only if it is ok; a rejected key is never retried.
+  `test` refreshes the displayed connection, configured defaults and matching
+  explicit-only ACP proxies. It reports the displayed connection's result.
   **Google account risk.** With `[antigravity] account_proxy` or
   `quota_account_proxy`, CLIProxyAPI can reuse a Google subscription sign-in
   outside Google's Antigravity client. With `quota_account_proxy`, the proxy
