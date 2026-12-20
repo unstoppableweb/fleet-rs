@@ -1927,18 +1927,25 @@ impl SessionManager {
                 Change::of(old)
             }
         };
-        self.env
-            .update_settings_from(
+        let mut retries = 3;
+        loop {
+            let edit = self.env.update_settings_from(
                 id,
-                undo(model, &expected.0),
-                undo(effort, &expected.1),
+                undo(model.clone(), &expected.0),
+                undo(effort.clone(), &expected.1),
                 None,
                 None,
                 None,
                 (false, crate::ctx::OpenOrigin::Internal),
-                Some(Arc::new(expected.into())),
-            )
-            .await
+                Some(Arc::new(expected.clone().into())),
+            );
+            match edit.await {
+                Err(error) if retries > 0 && error.code == fleet_protocol::ErrorCode::Conflict => {
+                    retries -= 1;
+                }
+                result => return result,
+            }
+        }
     }
 
     /// [`SessionManager::update_settings`] from a request: `by_person` is the

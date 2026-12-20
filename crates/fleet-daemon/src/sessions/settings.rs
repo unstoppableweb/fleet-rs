@@ -545,6 +545,17 @@ impl Env {
             check_setting("reasoning effort", e)?;
         }
         let row = self.get_session(id).await?;
+        let mut patch = RowPatch {
+            model,
+            reasoning_effort,
+            expected_pair,
+            ..RowPatch::default()
+        };
+        if patch.narrow_restore(&row) {
+            return Ok(row);
+        }
+        let model = patch.model;
+        let reasoning_effort = patch.reasoning_effort;
         let caps = self
             .driver_for(row.harness.kind)?
             .capabilities_for_route(row.harness.agent.as_deref(), row.endpoint);
@@ -571,7 +582,10 @@ impl Env {
                 return Err(ServiceError::invalid(problem));
             }
         }
-        if let Some(effort) = reasoning_effort.value() {
+        let edits_model_or_reasoning_effort = !model.is_keep() || !reasoning_effort.is_keep();
+        let mut effort_after = row.reasoning_effort.clone();
+        reasoning_effort.apply_to(&mut effort_after);
+        if edits_model_or_reasoning_effort && let Some(effort) = effort_after.as_deref() {
             // Against the model the session will run: the new one, else the
             // one it has; none = the harness default.
             let model_after = match &model {
@@ -604,7 +618,7 @@ impl Env {
             )
             .await?;
         }
-        let validated_settings = (caps.speed && (!model.is_keep() || speed.is_some()))
+        let validated_settings = (edits_model_or_reasoning_effort || speed.is_some())
             .then(|| ValidatedSettings::from_row(&row));
         // A cheap first check here; the binding one runs where the row is
         // changed (`edit_row_guarded`), after any wait for the actor or slot.
@@ -621,9 +635,8 @@ impl Env {
                 permission_mode,
                 speed,
                 validated_settings,
-                expected_pair,
                 by_person,
-                ..RowPatch::default()
+                ..patch
             },
             guard,
             Some(origin),

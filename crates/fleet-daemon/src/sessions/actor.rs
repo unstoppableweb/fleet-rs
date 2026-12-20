@@ -2551,7 +2551,7 @@ impl Actor {
             }
             Command::Edit(c) => {
                 let EditCmd {
-                    mut patch,
+                    patch,
                     guard,
                     mode_edit,
                     reply,
@@ -2563,11 +2563,11 @@ impl Actor {
                         // right before the patch is applied.
                         Some(guard) => {
                             match self.env.deps.credentials.settled_check(|| guard()).await {
-                                Ok(_) => self.edit(&mut patch, mode_edit).await,
+                                Ok(_) => self.edit(&patch, mode_edit).await,
                                 Err(e) => Err(CallError::Rejected(e)),
                             }
                         }
-                        None => self.edit(&mut patch, mode_edit).await,
+                        None => self.edit(&patch, mode_edit).await,
                     },
                     Err(e) => Err(CallError::Rejected(e)),
                 };
@@ -2970,14 +2970,11 @@ impl Actor {
     /// `settle_settings` asks for before the next turn.
     async fn edit(
         &mut self,
-        patch: &mut RowPatch,
+        patch: &RowPatch,
         mode_edit: Option<super::index::ModeEditPending>,
     ) -> Result<Session, CallError> {
         {
             let row = self.live.row.lock();
-            if patch.retain_expected(&row) {
-                return Ok(row.clone());
-            }
             patch.check_settings(&row, self.live.background_truncated.load(Ordering::Acquire))?;
         }
         let model_edit = !(patch.model.is_keep() && patch.reasoning_effort.is_keep());
@@ -3009,7 +3006,7 @@ impl Actor {
             }
         }
         let unadjusted = adjusted.is_none();
-        let patch = adjusted.as_mut().unwrap_or(patch);
+        let patch = adjusted.as_ref().unwrap_or(patch);
         let recorded = recorded_attempt(&self.live.row.lock());
         self.approval_mode = patch.permission_mode;
         if patch
@@ -3059,9 +3056,8 @@ impl Actor {
         }
         let (snapshot, changes_model_settings, previous_handoff) = {
             let mut guard = self.live.row.lock();
-            if patch.retain_expected(&guard) {
-                return Ok(guard.clone());
-            }
+            let truncated = self.live.background_truncated.load(Ordering::Acquire);
+            patch.check_settings(&guard, truncated)?;
             patch.check_live_focus(
                 &guard,
                 self.env.deps.config.delegation,

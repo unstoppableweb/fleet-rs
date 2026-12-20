@@ -94,6 +94,7 @@ pub(super) struct RowPatch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ValidatedSettings {
     model: Option<CompactString>,
+    reasoning_effort: Option<CompactString>,
     speed: fleet_core::SessionSpeed,
     endpoint: Option<fleet_core::EndpointId>,
 }
@@ -102,6 +103,7 @@ impl ValidatedSettings {
     pub(super) fn from_row(row: &Session) -> Self {
         Self {
             model: row.model.clone(),
+            reasoning_effort: row.reasoning_effort.clone(),
             speed: row.speed,
             endpoint: row.endpoint,
         }
@@ -109,17 +111,17 @@ impl ValidatedSettings {
 }
 
 impl RowPatch {
-    pub(super) fn retain_expected(&mut self, row: &Session) -> bool {
+    pub(super) fn narrow_restore(&mut self, row: &Session) -> bool {
         let Some((model, effort)) = self.expected_pair.as_ref().and_then(|pair| pair.get()) else {
             return false;
         };
         if !self.model.is_keep() && model != &row.model {
             self.model = Change::Keep;
-            self.validated_settings = None;
         }
         if !self.reasoning_effort.is_keep() && effort != &row.reasoning_effort {
             self.reasoning_effort = Change::Keep;
         }
+        self.expected_pair = None;
         self.model.is_keep() && self.reasoning_effort.is_keep()
     }
 
@@ -577,10 +579,6 @@ impl Env {
     ) -> ServiceResult<Session> {
         patch.refuse_at_shutdown(self.is_closing())?;
         let mut row = self.load(id).await?;
-        let mut patch = patch.clone();
-        if patch.retain_expected(&row) {
-            return Ok(row);
-        }
         patch.check_settings(&row, false)?;
         // After the load's await, until no floor was lowered while the check
         // ran, and with none before the write.

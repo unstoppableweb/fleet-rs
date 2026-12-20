@@ -3174,6 +3174,9 @@ impl HarnessDriver for ControlledKind {
     fn capabilities(&self, agent: Option<&str>) -> fleet_core::Capabilities {
         self.0.capabilities(agent)
     }
+    async fn models(&self, agent: Option<&str>) -> Vec<fleet_core::capabilities::ModelInfo> {
+        self.0.models(agent).await
+    }
 
     async fn open(
         &self,
@@ -17821,6 +17824,9 @@ async fn capacity_wait_restores_settings_of_refused_followup() {
         check_refused_settings(edit, park, Some("fake-deep"), "delegate_retry_wait").await;
     }
     check_refused_settings(true, false, None, "delegate_retry_wait").await;
+    for park in [false, true] {
+        check_refused_settings(true, park, Some("other"), "delegate_retry_wait").await;
+    }
 }
 
 #[tokio::test]
@@ -17830,12 +17836,14 @@ async fn capacity_wait_restores_settings_despite_cleanup_failure() {
 
 async fn check_refused_settings(edit: bool, park: bool, initial: Option<&str>, code: &str) {
     let (rig, mut attempts) = retry_rig_with_option(1, false).await;
+    *rig.probe.advertise_speed.lock() = true;
+    let swap = initial == Some("other");
     let parent = rig.root_with_harness(HarnessKind::Codex, "fake:").await;
     let args = json!({
         "agent": "fake:chunks=1,steer=1,dispatch_gate=1",
         "prompt": format!("!wait\n!fail-retry {CAPACITY}"),
         "model": initial,
-        "reasoning_effort": "low",
+        "reasoning_effort": if swap && !park { "max" } else { "low" },
     });
     let (_, (child, turn)) = tokio::join!(rig.tool(parent, "fleet_delegate", args), async {
         start_capacity_turn(&rig, retry_dispatch(&mut attempts).await).await
@@ -17844,7 +17852,7 @@ async fn check_refused_settings(edit: bool, park: bool, initial: Option<&str>, c
     let host = rig.kernel.broker.tool_host(parent);
     let args = json!({
         "delegate": child, "message": "continue", "model": "fake-fast",
-        "reasoning_effort": (!edit || park || initial.is_none()).then_some("high")
+        "reasoning_effort": (swap || !edit || park || initial.is_none()).then_some("high")
     });
     if code == "conflict" {
         super::control::FAIL_DISCARD_HELD.arm(child);
@@ -17873,8 +17881,10 @@ async fn check_refused_settings(edit: bool, park: bool, initial: Option<&str>, c
         if park {
             sessions.park(child).await.unwrap();
         }
+        let model = if swap { Set("fake-deep".into()) } else { Keep };
+        let effort = if swap { Keep } else { Set("medium".into()) };
         sessions
-            .update_settings(child, Keep, Set("medium".into()), None, None)
+            .update_settings(child, model, effort, None, None)
             .await
             .unwrap();
         resume.send(()).unwrap();
@@ -17892,8 +17902,11 @@ async fn check_refused_settings(edit: bool, park: bool, initial: Option<&str>, c
         .unwrap()
         .unwrap();
     if edit {
-        assert_eq!(row.reasoning_effort.as_deref(), Some("medium"));
-        assert_eq!(row.model.as_deref(), initial);
+        let restored = if park { "low" } else { "high" };
+        let expected = if swap { restored } else { "medium" };
+        assert_eq!(row.reasoning_effort.as_deref(), Some(expected));
+        let expected_model = if swap { Some("fake-deep") } else { initial };
+        assert_eq!(row.model.as_deref(), expected_model);
         return rig.kernel.shutdown().await;
     }
     assert_eq!(row.model.as_deref(), Some("fake-deep"));
