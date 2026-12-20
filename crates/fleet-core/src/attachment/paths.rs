@@ -555,11 +555,28 @@ fn distinct_case_sensitive_entries(cand_prefix: &Path, root_prefix: &Path) -> bo
     let Ok((cf, cand_final, _, csid)) = open_id(cand_prefix) else {
         return false;
     };
-    match open_id(root_prefix) {
-        Ok((rf, _, rid, rsid)) => {
-            csid != rsid
-                && (!rid.is_dir()
-                    || matches!(crate::win_fs::is_within_dir_handle(&cf, &rf), Ok(false)))
+    let distinct = |rf: &fs::File, rid: crate::win_fs::FileIdentity, rsid| {
+        csid != rsid
+            && (!rid.is_dir() || matches!(crate::win_fs::is_within_dir_handle(&cf, rf), Ok(false)))
+    };
+    match open_entry_no_follow(root_prefix) {
+        Ok(rf) => {
+            let Ok(rid) = crate::win_fs::file_identity(&rf) else {
+                return false;
+            };
+            let Ok(rsid) = rid.stable_id() else {
+                return false;
+            };
+            if !rid.is_reparse_point() {
+                return distinct(&rf, rid, rsid);
+            }
+            if csid == rsid {
+                return false;
+            }
+            let Ok(dest) = fs::canonicalize(root_prefix) else {
+                return false;
+            };
+            open_id(&dest).is_ok_and(|(df, _, did, dsid)| distinct(&df, did, dsid))
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             if cand_final.file_name() != cand_prefix.file_name() {
@@ -640,14 +657,19 @@ fn check_link_count_path(real: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn open_source_no_follow(path: &Path) -> io::Result<(fs::File, PathBuf)> {
+fn open_entry_no_follow(path: &Path) -> io::Result<fs::File> {
     use std::os::windows::fs::OpenOptionsExt as _;
     let leaf: PathBuf = path.components().collect();
-    let file = fs::OpenOptions::new()
+    fs::OpenOptions::new()
         .access_mode(crate::win_fs::FILE_READ_ATTRIBUTES)
         .share_mode(crate::win_fs::SHARE_ALL)
         .custom_flags(0x0220_0000)
-        .open(&leaf)?;
+        .open(&leaf)
+}
+
+#[cfg(windows)]
+fn open_source_no_follow(path: &Path) -> io::Result<(fs::File, PathBuf)> {
+    let file = open_entry_no_follow(path)?;
     check_handle_identity(&file, false)?;
     let real = crate::win_fs::handle_final_path(&file)?;
     Ok((file, real))
@@ -2009,6 +2031,91 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             denied
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_protected_junction_allows_distinct_case_sensitive_sibling() -> io::Result<()> {
+        let mk_junc = crate::win_fs::tests::create_ntfs_junction;
+        let assert_denied = |p: &Path, f: &Path, h: &Path| {
+            assert_eq!(
+                check_in_home(p, f, h, None).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        };
+        let (dir, target_dir, anc_dir, ci_dir) = (
+            tempfile::tempdir()?,
+            tempfile::tempdir()?,
+            tempfile::tempdir()?,
+            tempfile::tempdir()?,
+        );
+        let (home, target) = (
+            dir.path().canonicalize()?,
+            target_dir.path().canonicalize()?,
+        );
+        crate::win_fs::tests::enable_case_sensitive_dir(&home)?;
+        let (fleet, hi_ssh, hi_gnupg, hi_aws) = (
+            home.join("fleet"),
+            home.join(".SSH"),
+            home.join(".GNUPG"),
+            home.join(".AWS"),
+        );
+        for d in [&fleet, &hi_ssh, &hi_gnupg, &hi_aws] {
+            fs::create_dir(d)?;
+        }
+        let absent_target = target_dir.path().join("absent");
+        fs::create_dir(&absent_target)?;
+        mk_junc(&home.join(".ssh"), &target)?;
+        mk_junc(&home.join(".gnupg"), &hi_gnupg)?;
+        mk_junc(&home.join(".aws"), &absent_target)?;
+        fs::remove_dir(&absent_target)?;
+
+        let (public, secret, direct, alias_secret, dangling_sib) = (
+            hi_ssh.join("note.txt"),
+            home.join(".ssh").join("id_ed25519"),
+            target.join("id_ed25519"),
+            hi_gnupg.join("sec.key"),
+            hi_aws.join("config"),
+        );
+        for p in [&public, &direct, &alias_secret, &dangling_sib] {
+            fs::write(p, b"data")?;
+        }
+        let lower_home = PathBuf::from(
+            crate::win_fs::strip_verbatim(&home.to_string_lossy()).to_ascii_lowercase(),
+        );
+        for candidate_home in [&home, &lower_home] {
+            assert_eq!(
+                check_in_home(&public, &fleet, candidate_home, None)?,
+                public
+            );
+            for refused in [&secret, &direct, &alias_secret, &dangling_sib] {
+                assert_denied(refused, &fleet, candidate_home);
+            }
+        }
+        let anc_home = anc_dir.path().canonicalize()?;
+        crate::win_fs::tests::enable_case_sensitive_dir(&anc_home)?;
+        let (anc_fleet, anc_sib) = (anc_home.join("fleet"), anc_home.join(".SSH"));
+        for d in [&anc_fleet, &anc_sib] {
+            fs::create_dir(d)?;
+        }
+        mk_junc(&anc_home.join(".ssh"), &anc_home)?;
+        let anc_file = anc_sib.join("note.txt");
+        fs::write(&anc_file, b"data")?;
+        assert!(!distinct_case_sensitive_entries(
+            &anc_sib,
+            &anc_home.join(".ssh")
+        ));
+        assert_denied(&anc_file, &anc_fleet, &anc_home);
+        let ci_home = ci_dir.path().canonicalize()?;
+        let ci_fleet = ci_home.join("fleet");
+        fs::create_dir(&ci_fleet)?;
+        mk_junc(&ci_home.join(".ssh"), &target)?;
+        assert_denied(
+            &ci_home.join(".SSH").join("id_ed25519"),
+            &ci_fleet,
+            &ci_home,
         );
         Ok(())
     }
