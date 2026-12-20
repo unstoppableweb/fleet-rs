@@ -36,12 +36,9 @@ impl Root {
     fn pin_folder(self: &Arc<Self>, id: SessionId, for_discard: bool) -> io::Result<Folder> {
         let name = id.to_string();
         let dir = self.dir.existing(name.as_ref())?;
-        let lock = if for_discard {
-            dir.fd.try_lock()?;
-            Some(FileLock::adopt(Arc::clone(&dir.fd)))
-        } else {
-            None
-        };
+        let lock = for_discard
+            .then(|| dir.try_lock_staged_exclusive())
+            .transpose()?;
         let staged = match optional_directory(&dir, STAGED) {
             Err(error)
                 if for_discard
@@ -100,88 +97,124 @@ impl Folder {
             self.dir.verify_child(STAGED.as_ref(), staged)
         };
         bound()?;
-        self.files(staged, eligible, bound)
+        clean_files(staged, &self.root.dir, eligible, bound)
     }
 
-    pub(super) fn stop(&self) -> io::Result<()> {
+    pub(super) fn stop(&mut self) -> io::Result<()> {
         self.verify()?;
-        self.clear_staged(|| self.verify())
+        let staged = self.staged.take();
+        clear_staged_dir(&self.dir, &self.root.dir, staged, || self.verify())
     }
 
-    fn clear_staged(&self, bound: impl Fn() -> io::Result<()>) -> io::Result<()> {
-        let Some(staged) = &self.staged else {
-            return Ok(());
-        };
-        self.dir.verify_child(STAGED.as_ref(), staged)?;
-        self.dir.claim_in(
-            STAGED.as_ref(),
-            &staged.fd,
-            self.root.dir.clone(),
-            |claim| {
-                bound()?;
-                self.files(staged, |_| Ok(true), &bound)?;
-                bound()?;
-                claim.dispose(&staged.fd)
-            },
-        )
-    }
-
-    pub(super) fn discard(&self) -> io::Result<()> {
+    pub(super) fn discard(mut self) -> io::Result<()> {
         self.verify()?;
-        self.root.dir.claim_in(
-            self.name.as_ref(),
-            &self.dir.fd,
-            self.root.dir.clone(),
-            |claim| {
-                let bound = || self.root.verify();
+        let expected = super::directory::EntryToken::from_file(&self.dir.fd)?;
+        let had_staged = self.staged.take().is_some();
+        let Self {
+            root,
+            name,
+            dir,
+            staged: _,
+            #[cfg(windows)]
+                _lock: lock,
+            #[cfg(not(windows))]
+            _lock,
+        } = self;
+        drop(dir);
+        #[cfg(windows)]
+        drop(lock);
+        root.dir
+            .claim_in(name.as_ref(), &expected, root.dir.clone(), |claim| {
+                let bound = || root.verify();
                 bound()?;
-                self.clear_staged(bound).or_else(keep_nonempty)?;
-                if let Some(operations) = optional_directory(&self.dir, ".operations")? {
-                    self.dir.verify_child(".operations".as_ref(), &operations)?;
-                    self.dir
-                        .claim_in(
-                            ".operations".as_ref(),
-                            &operations.fd,
-                            self.root.dir.clone(),
-                            |empty| {
-                                bound()?;
-                                empty.dispose(&operations.fd)
-                            },
-                        )
-                        .or_else(keep_nonempty)?;
-                }
-                self.files(&self.dir, |_| Ok(true), bound)?;
+                let claimed = claim.open_dir()?;
+                let inner = (|| -> io::Result<()> {
+                    if had_staged {
+                        let staged = optional_directory(&claimed, STAGED)?;
+                        clear_staged_dir(&claimed, &root.dir, staged, bound)
+                            .or_else(keep_nonempty)?;
+                    }
+                    if let Some(operations) = optional_directory(&claimed, ".operations")? {
+                        claimed.verify_child(".operations".as_ref(), &operations)?;
+                        let ops_expected = super::directory::EntryToken::from_file(&operations.fd)?;
+                        drop(operations);
+                        claimed
+                            .claim_in(
+                                ".operations".as_ref(),
+                                &ops_expected,
+                                root.dir.clone(),
+                                |empty| {
+                                    bound()?;
+                                    empty.dispose(&ops_expected)
+                                },
+                            )
+                            .or_else(keep_nonempty)?;
+                    }
+                    clean_files(&claimed, &root.dir, |_| Ok(true), bound)?;
+                    #[cfg(windows)]
+                    claimed.remove_staged_lock()?;
+                    Ok(())
+                })();
+                drop(claimed);
+                inner?;
                 bound()?;
-                claim.dispose(&self.dir.fd)
-            },
-        )
+                claim.dispose(&expected)
+            })
     }
+}
 
-    fn files(
-        &self,
-        dir: &Directory,
-        eligible: impl Fn(&File) -> io::Result<bool>,
-        bound: impl Fn() -> io::Result<()>,
-    ) -> io::Result<()> {
-        for (name, ino) in dir.entries()? {
-            if !name.to_str().is_some_and(stored_name) {
-                continue;
-            }
-            let Ok(file) = dir.entry(&name) else { continue };
-            if super::directory::file_ino(&file.metadata()?) != Some(ino) || !eligible(&file)? {
-                continue;
-            }
-            bound()?;
-            dir.claim_in(&name, &file, self.root.dir.clone(), |claim| {
-                bound()?;
-                if !eligible(&file)? {
-                    return Err(io::Error::other("attachment changed"));
-                }
-                claim.dispose(&file)
-            })?;
+fn clear_staged_dir(
+    parent: &Directory,
+    root_dir: &Directory,
+    staged: Option<Directory>,
+    bound: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    let Some(staged) = staged else {
+        return Ok(());
+    };
+    parent.verify_child(STAGED.as_ref(), &staged)?;
+    let expected = super::directory::EntryToken::from_file(&staged.fd)?;
+    drop(staged);
+    parent.claim_in(STAGED.as_ref(), &expected, root_dir.clone(), |claim| {
+        bound()?;
+        let claimed = claim.open_dir()?;
+        let inner = clean_files(&claimed, root_dir, |_| Ok(true), &bound);
+        drop(claimed);
+        inner?;
+        bound()?;
+        claim.dispose(&expected)
+    })
+}
+
+fn clean_files(
+    dir: &Directory,
+    root_dir: &Directory,
+    eligible: impl Fn(&File) -> io::Result<bool>,
+    bound: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    for (name, ino) in dir.entries()? {
+        if !name.to_str().is_some_and(stored_name) {
+            continue;
         }
-        Ok(())
+        let Ok(file) = dir.entry(&name) else { continue };
+        if super::directory::file_ino(&file) != Some(ino) || !eligible(&file)? {
+            continue;
+        }
+        bound()?;
+        let expected = super::directory::EntryToken::from_file(&file)?;
+        drop(file);
+        dir.claim_in(&name, &expected, root_dir.clone(), |claim| {
+            bound()?;
+            let opened = claim.open_file()?;
+            let ok = eligible(&opened)?;
+            drop(opened);
+            if !ok {
+                return Err(io::Error::other("attachment changed"));
+            }
+            claim.dispose(&expected)
+        })?;
     }
+    Ok(())
 }
 
 fn keep_nonempty(error: io::Error) -> io::Result<()> {

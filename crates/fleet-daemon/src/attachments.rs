@@ -166,14 +166,14 @@ impl Drop for InitialCopies {
 #[derive(Debug)]
 enum Step {
     /// A copy made for the message.
-    Remove(Directory, OsString, Arc<File>, Directory),
+    Remove(Directory, OsString, directory::EntryToken, Directory),
     /// An upload moved out of `staged/`: put it back.
     Restore {
         dir: Directory,
         now: OsString,
         staged: Directory,
         was: OsString,
-        expected: Arc<File>,
+        expected: directory::EntryToken,
     },
 }
 
@@ -393,6 +393,7 @@ impl Attachments {
             ) {
                 Ok(blocks) => Ok((input, blocks, undo)),
                 Err(e) => {
+                    drop(input);
                     undo.apply()?;
                     Err(e)
                 }
@@ -532,9 +533,16 @@ impl Attachments {
                     staged.claim_hook = *self.claim_hook.read();
                     staged
                 };
+                let expected = directory::EntryToken::from_file(&source).map_err(read_failure)?;
+                #[cfg(windows)]
+                let expected_id = directory::file_ino(&source)
+                    .ok_or_else(|| read_failure(io::Error::other("missing attachment file id")))?;
+                #[cfg(windows)]
+                drop(source);
+                #[cfg(not(windows))]
                 let source = Arc::new(source);
                 let (to, ()) = staged
-                    .with_claim(was, &source, &dir, |entry| {
+                    .with_claim(was, &expected, &dir, |entry| {
                         with_free_name(&file_name, |name| entry.move_to(&dir, name.as_ref()))
                     })
                     .map_err(|error| match error.kind() {
@@ -546,8 +554,19 @@ impl Attachments {
                     now: to.clone(),
                     staged,
                     was: was.into(),
-                    expected: Arc::clone(&source),
+                    expected,
                 });
+                #[cfg(windows)]
+                let source = {
+                    let reopened = dir.entry(&to).map_err(read_failure)?;
+                    if directory::file_ino(&reopened) != Some(expected_id) {
+                        return Err(read_failure(io::Error::new(
+                            io::ErrorKind::ResourceBusy,
+                            "attachment entry changed",
+                        )));
+                    }
+                    Arc::new(reopened)
+                };
                 (dir.path.join(to), source)
             } else if real.parent() == Some(dir.path.as_path()) {
                 // Already this session's (sent before): attach it again.
@@ -556,12 +575,9 @@ impl Attachments {
                 let (to, file, workspace) =
                     copy_file(source, &dir, &file_name).map_err(read_failure)?;
                 let file = Arc::new(file);
-                undo.0.push(Step::Remove(
-                    dir.clone(),
-                    to.clone(),
-                    Arc::clone(&file),
-                    workspace,
-                ));
+                let expected = directory::EntryToken::from_file(&file).map_err(read_failure)?;
+                undo.0
+                    .push(Step::Remove(dir.clone(), to.clone(), expected, workspace));
                 (dir.path.join(to), file)
             };
             let name = match &request.name {
@@ -620,11 +636,13 @@ impl Attachments {
         let home = self.home.clone();
         tokio::task::spawn_blocking(move || {
             let parent = Directory::session(&home, session).map_err(|e| internal("create the uploads folder", &e))?;
-            parent.fd.try_lock_shared().map_err(|error| match error {
-                fs::TryLockError::WouldBlock => ServiceError::conflict("staged uploads are in use"),
-                fs::TryLockError::Error(error) => internal("lock the uploads folder", &error),
+            let _shared = parent.try_lock_staged_shared().map_err(|error| {
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    ServiceError::conflict("staged uploads are in use")
+                } else {
+                    internal("lock the uploads folder", &error)
+                }
             })?;
-            let _shared = FileLock::adopt(Arc::clone(&parent.fd));
             let dir = parent.child(STAGED).map_err(|e| internal("create the uploads folder", &e))?;
             let waiting = dir.count().map_err(|e| internal("list the uploads folder", &e))?;
             if waiting >= MAX_STAGED_PER_SESSION {
@@ -635,7 +653,10 @@ impl Attachments {
             let (leaf, mut file) = with_free_name(&name, |name| dir.create(name))
                 .map_err(|e| internal("store an upload", &e))?;
             if let Err(e) = file.write_all(&data).and_then(|()| file.sync_all()) {
-                dir.with_claim(&leaf, &file, &parent, directory::Claim::discard)
+                let expected =
+                    directory::EntryToken::from_file(&file).map_err(|_| rollback_conflict())?;
+                drop(file);
+                dir.with_claim(&leaf, &expected, &parent, directory::Claim::discard)
                     .map_err(|_| rollback_conflict())?;
                 return Err(internal("store an upload", &e));
             }
@@ -705,8 +726,7 @@ impl Attachments {
                 if uploads.is_empty() {
                     return Ok(None);
                 }
-                dir.fd.try_lock_shared()?;
-                let lock = FileLock::adopt(dir.fd);
+                let lock = dir.try_lock_staged_shared()?;
                 if uploads.into_iter().any(|(path, resolved)| {
                     resolved.is_none() || path.canonicalize().ok() != resolved
                 }) {
@@ -764,7 +784,7 @@ impl Attachments {
                     }
                     let reservation = creates.try_lock(key)?;
                     let folder = root.folder(id).ok()?;
-                    (directory::file_ino(&folder.dir.fd.metadata().ok()?) == Some(ino))
+                    (directory::file_ino(&folder.dir.fd) == Some(ino))
                         .then_some((id, (reservation, folder)))
                 })
                 .collect()
@@ -1039,10 +1059,27 @@ fn copy_file(
     let (entry, mut dest) = directory::Claim::create(dir)?;
     let copied = io::copy(&mut (&mut source).take(MAX_FILE_BYTES + 1), &mut dest)
         .and_then(|n| dest.sync_all().map(|()| n));
+    #[cfg(windows)]
+    let expected_id = directory::file_ino(&dest);
+    #[cfg(windows)]
+    drop(dest);
     let error = match copied {
         Ok(n) if n <= MAX_FILE_BYTES => {
             match with_free_name(name, |name| entry.move_to(dir, name.as_ref())) {
-                Ok((leaf, ())) => return Ok((leaf, dest, entry.into_workspace())),
+                Ok((leaf, ())) => {
+                    #[cfg(windows)]
+                    let dest = {
+                        let reopened = dir.entry(&leaf)?;
+                        if expected_id.is_none() || directory::file_ino(&reopened) != expected_id {
+                            return Err(io::Error::new(
+                                io::ErrorKind::ResourceBusy,
+                                "attachment entry changed",
+                            ));
+                        }
+                        reopened
+                    };
+                    return Ok((leaf, dest, entry.into_workspace()));
+                }
                 Err(error) => error,
             }
         }
@@ -1084,7 +1121,8 @@ mod tests {
         let session = SessionId::new();
         let dir = Directory::session(base.path(), session).unwrap();
         let sent = dir.path.join(STAGED);
-        fs::write(&sent, b"sent file").unwrap();
+        dir.create(STAGED).unwrap().write_all(b"sent file").unwrap();
+        drop(dir);
         store
             .staged_uploads(session, None)
             .await
@@ -1100,13 +1138,13 @@ mod tests {
         let store = Attachments::new(&Paths::new(base.path()));
         let session = SessionId::new();
         let upload = store.stage(session, "note".into(), vec![1]).await.unwrap();
-        let folder = store.cleanup_root().unwrap().folder(session).unwrap();
-        folder.dir.fd.try_lock().unwrap();
+        let mut folder = store.cleanup_root().unwrap().folder(session).unwrap();
+        let lock = folder.dir.try_lock_staged_exclusive().unwrap();
         folder.stop().unwrap();
         let files = || Some(vec![AttachmentRequest::new(&upload.path)]);
         let busy = store.staged_uploads(session, files()).await.unwrap_err();
         assert_eq!(busy.code, ErrorCode::Conflict);
-        drop(folder);
+        drop((lock, folder));
         let missing = store.staged_uploads(session, files()).await.unwrap_err();
         assert_eq!(missing.code, ErrorCode::InvalidRequest);
         assert!(missing.not_sent);
@@ -1257,9 +1295,10 @@ mod tests {
         let session = SessionId::new();
         let writing = store.hold_create(session).await;
         let folder = store.session_dir(session);
-        Directory::session(base.path(), session).unwrap();
+        let dir = Directory::session(base.path(), session).unwrap();
+        dir.create("note").unwrap().write_all(b"fixture").unwrap();
+        drop(dir);
         let copy = folder.join("note");
-        fs::write(&copy, b"fixture").unwrap();
         let snapshot = store.sweep_snapshot().await;
         assert_eq!(store.sweep(snapshot, |_| false).await, 0);
         assert!(copy.exists());
@@ -1285,5 +1324,131 @@ mod tests {
         assert!(display_name("").is_err());
         assert!(display_name("a\nb").is_err());
         assert!(display_name(&"x".repeat(300)).is_err());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_resolve_staged_external_and_rollback() {
+        let base = tempfile::tempdir().unwrap();
+        let ext = tempfile::tempdir().unwrap();
+        let store = Attachments::new(&Paths::new(base.path()));
+        let session = SessionId::new();
+
+        let ext_file = ext.path().join("ext.txt");
+        fs::write(&ext_file, b"external").unwrap();
+        let dir = Directory::session(base.path(), session).unwrap();
+        let src = File::open(&ext_file).unwrap();
+        let (leaf, copied, workspace) = copy_file(src, &dir, "ext.txt").unwrap();
+        assert_eq!(leaf, "ext.txt");
+        let tok = directory::EntryToken::from_file(&copied).unwrap();
+        drop(copied);
+        assert_eq!(fs::read(dir.path.join(&leaf)).unwrap(), b"external");
+        Undo(vec![Step::Remove(
+            dir.clone(),
+            leaf.clone(),
+            tok,
+            workspace,
+        )])
+        .apply()
+        .unwrap();
+        assert!(!dir.path.join(&leaf).exists());
+        drop(dir);
+
+        let up = store
+            .stage(session, "up.txt".into(), b"staged".to_vec())
+            .await
+            .unwrap();
+        match store
+            .resolve(
+                session,
+                TurnInput::text("s").with_attachments(vec![AttachmentRequest::new(&up.path)]),
+            )
+            .await
+        {
+            Ok(res) => {
+                assert!(!up.path.exists());
+                assert_eq!(
+                    fs::read(store.session_dir(session).join("up.txt")).unwrap(),
+                    b"staged"
+                );
+                let (input, undo) = res.into_parts();
+                drop(input);
+                store.undo(undo).await.unwrap();
+                assert_eq!(fs::read(&up.path).unwrap(), b"staged");
+            }
+            Err(err) => {
+                assert_eq!(err.code, fleet_protocol::ErrorCode::InvalidRequest);
+                assert!(err.message.contains("unsupported"), "{}", err.message);
+                assert_eq!(fs::read(&up.path).unwrap(), b"staged");
+                assert!(!store.session_dir(session).join("up.txt").exists());
+            }
+        }
+
+        match store
+            .resolve(
+                session,
+                TurnInput::text("e").with_attachments(vec![AttachmentRequest::new(&ext_file)]),
+            )
+            .await
+        {
+            Ok(res) => {
+                assert_eq!(
+                    fs::read(store.session_dir(session).join("ext.txt")).unwrap(),
+                    b"external"
+                );
+                let (input, undo) = res.into_parts();
+                drop(input);
+                store.undo(undo).await.unwrap();
+                assert!(!store.session_dir(session).join("ext.txt").exists());
+            }
+            Err(err) => {
+                assert_eq!(err.code, fleet_protocol::ErrorCode::InvalidRequest);
+                assert!(
+                    err.message.contains("unsupported") || err.message.contains("unavailable"),
+                    "{}",
+                    err.message
+                );
+                assert!(!store.session_dir(session).join("ext.txt").exists());
+            }
+        }
+
+        let rb_sess = SessionId::new();
+        let rb_ext = ext.path().join("rb.txt");
+        fs::write(&rb_ext, b"rb-ext").unwrap();
+        let rb_up = store
+            .stage(rb_sess, "rb-up.txt".into(), b"rb-up".to_vec())
+            .await
+            .unwrap();
+        let missing = ext.path().join("missing.txt");
+        let err = store
+            .resolve(
+                rb_sess,
+                TurnInput::text("r").with_attachments(vec![
+                    AttachmentRequest::new(&rb_ext),
+                    AttachmentRequest::new(&rb_up.path),
+                    AttachmentRequest::new(&missing),
+                ]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, fleet_protocol::ErrorCode::InvalidRequest);
+        assert!(!store.session_dir(rb_sess).join("rb.txt").exists());
+        assert!(!store.session_dir(rb_sess).join("rb-up.txt").exists());
+        assert_eq!(fs::read(&rb_up.path).unwrap(), b"rb-up");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_sweep_removes_session_with_staged_upload() {
+        let base = tempfile::tempdir().unwrap();
+        let store = Attachments::new(&Paths::new(base.path()));
+        let session = SessionId::new();
+        store
+            .stage(session, "up.txt".into(), b"staged".to_vec())
+            .await
+            .unwrap();
+        let snap = store.sweep_snapshot().await;
+        assert_eq!(store.sweep(snap, |_| false).await, 1);
+        assert!(!store.session_dir(session).exists());
     }
 }
