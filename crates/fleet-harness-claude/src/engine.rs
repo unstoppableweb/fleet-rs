@@ -444,6 +444,7 @@ where
         cost_baseline: fresh.then_some(0.0),
         limit_rejected: false,
         interrupt_deadline: None,
+        plan_finish_deadline: None,
         compact_turn: None,
         compact_deadline: None,
         compact_failed: None,
@@ -599,6 +600,7 @@ struct Actor<R> {
     /// 100 percent), so its failed `result` adds no second one.
     limit_rejected: bool,
     interrupt_deadline: Option<Instant>,
+    plan_finish_deadline: Option<Instant>,
     /// The running turn is a requested compaction.
     compact_turn: Option<TurnId>,
     /// The CLI reported the compaction's result (`status`) but no `result`
@@ -811,6 +813,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         };
         let native = matches!(by, EndBy::Native(_));
         self.interrupt_deadline = None;
+        self.plan_finish_deadline = None;
         let compaction = self.compact_turn.take() == Some(turn);
         let unreported = compaction && !self.compact_seen;
         if compaction {
@@ -918,6 +921,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             .values()
             .map(|p| p.deadline)
             .chain(self.interrupt_deadline)
+            .chain(self.plan_finish_deadline)
             .chain(self.compact_deadline)
             .chain(self.closing)
             .min()
@@ -972,13 +976,13 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 }
             }
         }
+        if self.plan_finish_deadline.is_some_and(|due| due <= now) {
+            return Some(EndReason::Protocol(
+                "claude did not end the delegate's plan turn in time".to_owned(),
+            ));
+        }
         if self.interrupt_deadline.is_some_and(|d| d <= now) {
             self.interrupt_deadline = None;
-            if self.finishing_plan.is_some() {
-                return Some(EndReason::Protocol(
-                    "claude did not end the delegate's plan turn in time".to_owned(),
-                ));
-            }
             if self.turn_now().is_some() {
                 // The CLI never produced the aborted turn's result. End the
                 // turn ourselves and drop the rest of that turn if it shows
@@ -1400,6 +1404,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         if self.interrupt_deadline.is_some() {
             return;
         }
+        self.plan_finish_deadline = None;
         self.interrupt_deadline = Some(Instant::now() + self.limits.interrupt_timeout);
         let timeout = self.limits.control_timeout;
         // Messages still queued in the CLI would start a turn of their own
@@ -2423,6 +2428,8 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         {
             self.cli_active = true;
             self.finishing_plan = Some(std::mem::take(plan));
+            tracing::debug!(session = %self.shared.session, request = %cli_id, tool = %req.tool_name,
+                "captured delegate plan; waiting for Claude to end the turn");
             self.record_denial(req.tool_use_id.as_deref());
             let result = PermissionResult::Deny {
                 message: "Returning the plan to the delegating session.".to_owned(),
@@ -2431,7 +2438,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             self.write(success_line(&cli_id, serde_json::to_value(&result).ok()))
                 .await;
             self.cancel_approvals(true).await;
-            self.interrupt_deadline = Some(Instant::now() + self.limits.interrupt_timeout);
+            self.plan_finish_deadline = Some(Instant::now() + self.limits.interrupt_timeout);
             return;
         }
         // Bypass still asks for some shell checks and explicit ask rules.
