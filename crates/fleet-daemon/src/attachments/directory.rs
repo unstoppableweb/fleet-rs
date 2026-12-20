@@ -332,7 +332,7 @@ impl Directory {
         }
     }
 
-    fn require_private(&self) -> io::Result<()> {
+    pub(super) fn require_private(&self) -> io::Result<()> {
         let info = rustix::fs::fstat(&*self.fd)?;
         if info.st_mode & 0o077 != 0
             || info.st_uid != rustix::process::geteuid().as_raw()
@@ -351,6 +351,17 @@ impl Directory {
     pub(super) fn try_lock_staged_exclusive(&self) -> io::Result<FileLock<Arc<File>>> {
         self.fd.try_lock()?;
         Ok(FileLock::adopt(Arc::clone(&self.fd)))
+    }
+
+    pub(super) fn lock_staged_exclusive(&self) -> io::Result<FileLock<Arc<File>>> {
+        self.fd.lock()?;
+        Ok(FileLock::adopt(Arc::clone(&self.fd)))
+    }
+
+    pub(super) fn lock_staged_exclusive_if_present(
+        &self,
+    ) -> io::Result<Option<FileLock<Arc<File>>>> {
+        self.lock_staged_exclusive().map(Some)
     }
 }
 
@@ -468,6 +479,10 @@ impl Directory {
         if name.eq_ignore_ascii_case(STAGED_LOCK) {
             return Err(io::Error::from(io::ErrorKind::NotFound));
         }
+        self.open_verified_entry(name)
+    }
+
+    fn open_verified_entry(&self, name: &OsStr) -> io::Result<File> {
         let acc = w::FILE_GENERIC_READ | w::READ_CONTROL | w::SYNCHRONIZE;
         let file = self.open_child(name, acc, w::ChildKind::File)?;
         if crate::win_fs::long_leaf_name_from_handle(&file)?.eq_ignore_ascii_case(STAGED_LOCK) {
@@ -548,25 +563,55 @@ impl Directory {
             .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))
     }
 
-    fn lock_staged(&self, exclusive: bool) -> io::Result<FileLock<Arc<File>>> {
-        let file = self.open_staged_lock()?;
-        let locked_id = w::file_identity(&file)?.stable_id()?;
-        if exclusive {
-            file.try_lock()?;
-        } else {
-            file.try_lock_shared()?;
+    fn lock_staged(&self, exclusive: bool, blocking: bool) -> io::Result<FileLock<Arc<File>>> {
+        for _ in 0..3 {
+            let file = self.open_staged_lock()?;
+            let locked_id = w::file_identity(&file)?.stable_id()?;
+            match (exclusive, blocking) {
+                (true, true) => file.lock()?,
+                (true, false) => file.try_lock()?,
+                (false, _) => file.try_lock_shared()?,
+            }
+            let lock = FileLock::adopt(Arc::new(file));
+            match self.recheck_staged_lock_id(locked_id) {
+                Ok(()) => return Ok(lock),
+                Err(err) if blocking && err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(err) => return Err(err),
+            }
         }
-        let lock = FileLock::adopt(Arc::new(file));
-        self.recheck_staged_lock_id(locked_id)?;
-        Ok(lock)
+        Err(io::Error::from(io::ErrorKind::WouldBlock))
     }
 
     pub(super) fn try_lock_staged_shared(&self) -> io::Result<FileLock<Arc<File>>> {
-        self.lock_staged(false)
+        self.lock_staged(false, false)
     }
 
     pub(super) fn try_lock_staged_exclusive(&self) -> io::Result<FileLock<Arc<File>>> {
-        self.lock_staged(true)
+        self.lock_staged(true, false)
+    }
+
+    pub(super) fn lock_staged_exclusive(&self) -> io::Result<FileLock<Arc<File>>> {
+        self.lock_staged(true, true)
+    }
+
+    pub(super) fn lock_staged_exclusive_if_present(
+        &self,
+    ) -> io::Result<Option<FileLock<Arc<File>>>> {
+        for _ in 0..3 {
+            let Some(file) = self.open_staged_lock_file(LOCK_ACCESS, w::SHARE_NO_DELETE)? else {
+                return Ok(None);
+            };
+            crate::win_fs::verify_private_handle(&file, false, true)?;
+            let locked_id = w::file_identity(&file)?.stable_id()?;
+            file.lock()?;
+            let lock = FileLock::adopt(Arc::new(file));
+            match self.recheck_staged_lock_id(locked_id) {
+                Ok(()) => return Ok(Some(lock)),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::from(io::ErrorKind::WouldBlock))
     }
 
     pub(super) fn remove_staged_lock(&self) -> io::Result<()> {
@@ -656,6 +701,16 @@ impl Directory {
     }
 
     pub(super) fn try_lock_staged_exclusive(&self) -> io::Result<FileLock<Arc<File>>> {
+        Err(unsupported())
+    }
+
+    pub(super) fn lock_staged_exclusive(&self) -> io::Result<FileLock<Arc<File>>> {
+        Err(unsupported())
+    }
+
+    pub(super) fn lock_staged_exclusive_if_present(
+        &self,
+    ) -> io::Result<Option<FileLock<Arc<File>>>> {
         Err(unsupported())
     }
 }
@@ -1240,15 +1295,31 @@ mod win_tests {
                 io::ErrorKind::NotFound
             );
         }
+        // Exercise the post-open long-leaf check directly so it is verified
+        // even on NTFS volumes where 8.3 short names are disabled.
+        assert_eq!(
+            sess.open_verified_entry(OsStr::new(STAGED_LOCK))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
         let acc = w::FILE_READ_ATTRIBUTES | w::SYNCHRONIZE;
         let raw_lock = sess
             .open_child(OsStr::new(STAGED_LOCK), acc, w::ChildKind::File)
             .unwrap();
-        assert!(
-            crate::win_fs::long_leaf_name_from_handle(&raw_lock)
-                .unwrap()
-                .eq_ignore_ascii_case(STAGED_LOCK)
-        );
+        let raw_id = w::file_identity(&raw_lock).unwrap().stable_id().unwrap();
+        if let Ok(short_file) = sess.open_child(OsStr::new("STAGED~1.LOC"), acc, w::ChildKind::File)
+        {
+            assert_eq!(
+                w::file_identity(&short_file).unwrap().stable_id().unwrap(),
+                raw_id
+            );
+            drop(short_file);
+            assert_eq!(
+                sess.entry(OsStr::new("STAGED~1.LOC")).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        }
         drop((raw_lock, lock));
     }
 }

@@ -116,11 +116,36 @@ impl Folder {
 
     pub(super) fn stop(&mut self) -> io::Result<()> {
         if self.staged.is_none() {
-            return Ok(());
+            if self.lock.is_none() {
+                let Some(lock) = self.dir.lock_staged_exclusive_if_present()? else {
+                    return Ok(());
+                };
+                self.lock = Some(lock);
+            }
+            self.verify()?;
+            let Some(staged) = optional_staged_directory(&self.dir)? else {
+                return Ok(());
+            };
+            #[cfg(unix)]
+            staged.require_private()?;
+            return clear_staged_dir(&self.dir, &self.root.dir, Some(staged), || self.verify());
         }
-        self.acquire_exclusive()?;
-        let staged = self.staged.take();
-        clear_staged_dir(&self.dir, &self.root.dir, staged, || self.verify())
+        if self.lock.is_none() {
+            self.lock = Some(self.dir.lock_staged_exclusive()?);
+        }
+        self.verify()?;
+        let Some(staged) = self.staged.take() else {
+            return Ok(());
+        };
+        match self.dir.verify_child(STAGED.as_ref(), &staged) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                self.staged = Some(staged);
+                return Err(err);
+            }
+        }
+        clear_staged_dir(&self.dir, &self.root.dir, Some(staged), || self.verify())
     }
 
     pub(super) fn discard(mut self) -> io::Result<()> {
@@ -416,11 +441,6 @@ mod tests {
         drop(f_exp);
         assert_eq!(std::fs::read(&note_path).unwrap(), b"upload");
 
-        let mut f_stop = root.folder(sid).unwrap();
-        assert_eq!(f_stop.stop().unwrap_err().kind(), io::ErrorKind::WouldBlock);
-        drop(f_stop);
-        assert_eq!(std::fs::read(&note_path).unwrap(), b"upload");
-
         let f_disc = root.folder(sid).unwrap();
         assert_eq!(
             f_disc.discard().unwrap_err().kind(),
@@ -434,5 +454,86 @@ mod tests {
         assert!(!note_path.exists());
         root.folder(sid).unwrap().discard().unwrap();
         assert!(!sess_path.exists());
+    }
+
+    #[test]
+    fn stop_waits_for_shared_staging_lock_and_rechecks_staged_identity() {
+        use std::sync::mpsc;
+
+        // 1. Contended staged directory: stop waits for the shared lock and clears all files.
+        let base = tempfile::tempdir().unwrap();
+        let sid = SessionId::new();
+        let sess = Directory::session(base.path(), sid).unwrap();
+        let staged = sess.child(STAGED).unwrap();
+        let mut f = staged.create("first.txt").unwrap();
+        std::io::Write::write_all(&mut f, b"first").unwrap();
+        let first_path = staged.path.join("first.txt");
+        let second_path = staged.path.join("second.txt");
+        let staged_path = staged.path.clone();
+        drop(f);
+
+        let shared = sess.try_lock_staged_shared().unwrap();
+        let root = Arc::new(Root::open(base.path()).unwrap());
+        let mut folder = root.folder(sid).unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            folder.stop()
+        });
+        ready_rx.recv().unwrap();
+        let mut f2 = staged.create("second.txt").unwrap();
+        std::io::Write::write_all(&mut f2, b"second").unwrap();
+        drop((f2, staged, shared, sess));
+        worker.join().unwrap().unwrap();
+        assert!(!first_path.exists());
+        assert!(!second_path.exists());
+        assert!(!staged_path.exists());
+
+        // 2. Swapped staged directory while stop waits: identity recheck refuses removal.
+        let sid_swap = SessionId::new();
+        let sess_swap = Directory::session(base.path(), sid_swap).unwrap();
+        let orig_staged = sess_swap.child(STAGED).unwrap();
+        let orig_path = orig_staged.path.clone();
+        let aside_path = sess_swap.path.join("aside-staged");
+        drop(orig_staged);
+
+        let shared_swap = sess_swap.try_lock_staged_shared().unwrap();
+        let mut folder_swap = root.folder(sid_swap).unwrap();
+        let (swap_ready_tx, swap_ready_rx) = mpsc::channel();
+        let swap_worker = std::thread::spawn(move || {
+            swap_ready_tx.send(()).unwrap();
+            folder_swap.stop()
+        });
+        swap_ready_rx.recv().unwrap();
+        std::fs::rename(&orig_path, &aside_path).unwrap();
+        let replacement = sess_swap.child(STAGED).unwrap();
+        let mut keep = replacement.create("keep.txt").unwrap();
+        std::io::Write::write_all(&mut keep, b"swapped").unwrap();
+        let keep_path = replacement.path.join("keep.txt");
+        drop((keep, replacement, shared_swap, sess_swap));
+        assert!(swap_worker.join().unwrap().is_err());
+        assert_eq!(std::fs::read(&keep_path).unwrap(), b"swapped");
+
+        // 3. Staged directory created while stop waits on a held shared lock is cleared.
+        let sid_late = SessionId::new();
+        let sess_late = Directory::session(base.path(), sid_late).unwrap();
+        let shared_late = sess_late.try_lock_staged_shared().unwrap();
+        let mut folder_late = root.folder(sid_late).unwrap();
+        assert!(folder_late.staged.is_none());
+        let (late_ready_tx, late_ready_rx) = mpsc::channel();
+        let late_worker = std::thread::spawn(move || {
+            late_ready_tx.send(()).unwrap();
+            folder_late.stop()
+        });
+        late_ready_rx.recv().unwrap();
+        let late_staged = sess_late.child(STAGED).unwrap();
+        let late_path = late_staged.path.join("late.txt");
+        let late_dir = late_staged.path.clone();
+        let mut late_file = late_staged.create("late.txt").unwrap();
+        std::io::Write::write_all(&mut late_file, b"late").unwrap();
+        drop((late_file, late_staged, shared_late, sess_late));
+        late_worker.join().unwrap().unwrap();
+        assert!(!late_path.exists());
+        assert!(!late_dir.exists());
     }
 }
