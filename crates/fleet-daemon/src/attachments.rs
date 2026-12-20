@@ -89,6 +89,13 @@ impl ReferenceScope {
 #[cfg(feature = "test-support")]
 type ClaimHook = fn(&Path, bool);
 
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct AccessProbes {
+    session_dir: std::sync::atomic::AtomicUsize,
+    caller_path: std::sync::atomic::AtomicUsize,
+}
+
 /// The attachments store: one folder per session under the data root.
 #[derive(Debug, Clone)]
 pub struct Attachments {
@@ -99,6 +106,8 @@ pub struct Attachments {
     creates: std::sync::Arc<KeyedLocks>,
     #[cfg(feature = "test-support")]
     claim_hook: Arc<parking_lot::RwLock<Option<ClaimHook>>>,
+    #[cfg(test)]
+    access_probes: Arc<AccessProbes>,
 }
 
 type SweepSnapshot = Vec<(SessionId, (KeyGuard, cleanup::Folder))>;
@@ -197,7 +206,35 @@ impl Attachments {
             creates: std::sync::Arc::default(),
             #[cfg(feature = "test-support")]
             claim_hook: Arc::default(),
+            #[cfg(test)]
+            access_probes: Arc::default(),
         }
+    }
+
+    #[cfg(test)]
+    fn note_session_dir_access(&self) {
+        self.access_probes
+            .session_dir
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn note_caller_path_probe(&self) {
+        self.access_probes
+            .caller_path
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn access_counts(&self) -> (usize, usize) {
+        (
+            self.access_probes
+                .session_dir
+                .load(std::sync::atomic::Ordering::SeqCst),
+            self.access_probes
+                .caller_path
+                .load(std::sync::atomic::Ordering::SeqCst),
+        )
     }
 
     #[cfg(feature = "test-support")]
@@ -264,6 +301,8 @@ impl Attachments {
             index.wait_for_reference_index().await?;
         }
         let home = self.home.clone();
+        #[cfg(test)]
+        let this = self.clone();
         tokio::task::spawn_blocking(move || {
             let bind = |target: PathBuf| -> ServiceResult<Option<PathBuf>> {
                 let target = if target.is_absolute() {
@@ -275,6 +314,8 @@ impl Attachments {
                         .ok_or_else(refused_reference)?;
                     scope.cwd.join(target)
                 };
+                #[cfg(test)]
+                this.note_caller_path_probe();
                 check_target(&target, &home, |real| match &receiver {
                     Some((index, scope)) => index.reference_checkout(real, scope.owner, &scope.cwd),
                     None => Ok(None),
@@ -380,10 +421,39 @@ impl Attachments {
     async fn resolve_local(
         &self,
         session: SessionId,
-        mut input: TurnInput,
+        input: TurnInput,
         hide_diagnostics: bool,
         receiver: Option<ReferenceReceiver>,
     ) -> ServiceResult<Resolved> {
+        self.resolve_local_with(
+            session,
+            input,
+            hide_diagnostics,
+            receiver,
+            bind_prepared_copy,
+        )
+        .await
+    }
+
+    async fn resolve_local_with<B>(
+        &self,
+        session: SessionId,
+        mut input: TurnInput,
+        hide_diagnostics: bool,
+        receiver: Option<ReferenceReceiver>,
+        mut bind: B,
+    ) -> ServiceResult<Resolved>
+    where
+        B: FnMut(
+                &Path,
+                SessionId,
+                &Path,
+                Arc<File>,
+                &mut fleet_core::handoff::InputMeta,
+            ) -> io::Result<(u64, Vec<u8>)>
+            + Send
+            + 'static,
+    {
         if input.attachments.len() > MAX_PER_MESSAGE {
             return Err(ServiceError::invalid(format!(
                 "{} files attached; a message can carry at most {MAX_PER_MESSAGE}",
@@ -402,13 +472,14 @@ impl Attachments {
             if requests.is_empty() {
                 return Ok((input, Vec::new(), undo));
             }
-            match this.copy_in(
+            match this.copy_in_with(
                 session,
                 &requests,
                 &mut input.meta,
                 &mut undo,
                 hide_diagnostics,
                 receiver.as_ref(),
+                &mut bind,
             ) {
                 Ok(blocks) => Ok((input, blocks, undo)),
                 Err(e) => {
@@ -444,7 +515,11 @@ impl Attachments {
             .map_err(|_| ServiceError::internal("could not finish attachment rollback"))?
     }
 
-    fn copy_in(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal copy helper threads bind seam through batch loop"
+    )]
+    fn copy_in_with<B>(
         &self,
         session: SessionId,
         requests: &[AttachmentRequest],
@@ -452,7 +527,17 @@ impl Attachments {
         undo: &mut Undo,
         hide_diagnostics: bool,
         receiver: Option<&ReferenceReceiver>,
-    ) -> ServiceResult<Vec<ContentBlock>> {
+        bind: &mut B,
+    ) -> ServiceResult<Vec<ContentBlock>>
+    where
+        B: FnMut(
+            &Path,
+            SessionId,
+            &Path,
+            Arc<File>,
+            &mut fleet_core::handoff::InputMeta,
+        ) -> io::Result<(u64, Vec<u8>)>,
+    {
         let io_failure = |action, error: &std::io::Error| {
             if let Some(reason) = filesystem_refusal(error) {
                 reason
@@ -462,6 +547,8 @@ impl Attachments {
                 internal(action, error)
             }
         };
+        #[cfg(test)]
+        self.note_session_dir_access();
         let dir = Directory::session(&self.home, session)
             .map_err(|e| io_failure("open the attachments folder", &e))?;
         if dir.path.to_str().is_none_or(|d| d.contains(['\n', '\r'])) {
@@ -498,6 +585,8 @@ impl Attachments {
                     "cannot attach {shown}: the path must be absolute"
                 )));
             }
+            #[cfg(test)]
+            self.note_caller_path_probe();
             let location = SourceLocation::resolve(&request.path)
                 .map_err(|_| read_failure(io::ErrorKind::PermissionDenied.into()))?;
             if let Some((index, scope)) = receiver {
@@ -608,12 +697,8 @@ impl Attachments {
                 Some(name) => display_name(name)?,
                 None => CompactString::from(file_name),
             };
-            let copy = fleet_core::attachment::paths::PreparedAttachment::bind(
-                &home, session, &stored, file,
-            )
-            .map_err(read_failure)?;
-            let (size, head) = copy.prefix(SNIFF_BYTES).map_err(read_failure)?;
-            delivery.add_copy(copy);
+            let (size, head) =
+                bind(&home, session, &stored, file, delivery).map_err(read_failure)?;
             let (kind, mime) = classify(&name, &head);
             let path = stored
                 .to_str()
@@ -684,7 +769,11 @@ impl Attachments {
             )));
         }
         let home = self.home.clone();
+        #[cfg(test)]
+        let this = self.clone();
         tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            this.note_session_dir_access();
             let parent = Directory::session(&home, session).map_err(|e| internal("create the uploads folder", &e))?;
             let _shared = parent.try_lock_staged_shared().map_err(|error| {
                 if error.kind() == io::ErrorKind::WouldBlock {
@@ -762,6 +851,8 @@ impl Attachments {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
             if let Some(files) = send {
+                #[cfg(test)]
+                store.note_session_dir_access();
                 let dir = match store
                     .cleanup_root()
                     .and_then(|root| root.dir.existing(session.to_string().as_ref()))
@@ -772,6 +863,8 @@ impl Attachments {
                 let staged = dir.path.join(STAGED);
                 let mut uploads = Vec::new();
                 for file in files {
+                    #[cfg(test)]
+                    store.note_caller_path_probe();
                     match file.path.canonicalize() {
                         Ok(path) if path.parent() == Some(staged.as_path()) => {
                             uploads.push((file.path, Some(path)));
@@ -797,6 +890,8 @@ impl Attachments {
                 }
                 return Ok(Some(lock));
             }
+            #[cfg(test)]
+            store.note_session_dir_access();
             let folder = match store
                 .cleanup_root()
                 .and_then(|root| root.folder_for_discard(session))
@@ -1111,6 +1206,20 @@ fn with_free_name<T>(
     ))
 }
 
+fn bind_prepared_copy(
+    home: &Path,
+    session: SessionId,
+    stored: &Path,
+    file: Arc<File>,
+    delivery: &mut fleet_core::handoff::InputMeta,
+) -> io::Result<(u64, Vec<u8>)> {
+    let copy =
+        fleet_core::attachment::paths::PreparedAttachment::bind(home, session, stored, file)?;
+    let prefix = copy.prefix(SNIFF_BYTES)?;
+    delivery.add_copy(copy);
+    Ok(prefix)
+}
+
 /// Copies the open source (already checked to be a regular file within the limit)
 /// into `dir` under a safe free name. At most [`MAX_FILE_BYTES`] are copied:
 /// a file that grew past it meanwhile is refused.
@@ -1243,6 +1352,8 @@ mod tests {
             .unwrap_err();
         assert_eq!(missing.code, ErrorCode::InvalidRequest);
         assert!(missing.not_sent);
+        let (session_hits, path_hits) = store.access_counts();
+        assert!(session_hits > 0 && path_hits > 0);
     }
 
     #[cfg(unix)]
@@ -1520,8 +1631,10 @@ mod tests {
         let ops = store.session_dir(rb_sess).join(".operations");
         assert!(!ops.exists());
         let missing = ext.path().join("missing.txt");
+        let bound = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let bound_ref = Arc::clone(&bound);
         let err = store
-            .resolve_local(
+            .resolve_local_with(
                 rb_sess,
                 TurnInput::text("r").with_attachments(vec![
                     AttachmentRequest::new(&rb_up.path),
@@ -1529,10 +1642,26 @@ mod tests {
                 ]),
                 false,
                 None,
+                move |_, _, stored, file, _| {
+                    let size = file.metadata()?.len();
+                    let mut head = Vec::new();
+                    (&*file).take(SNIFF_BYTES as u64).read_to_end(&mut head)?;
+                    bound_ref.lock().push(stored.to_path_buf());
+                    Ok((size, head))
+                },
             )
             .await
             .unwrap_err();
         assert_eq!(err.code, fleet_protocol::ErrorCode::InvalidRequest);
+        assert!(!err.message.contains("unsupported"), "{}", err.message);
+        assert_eq!(
+            *bound.lock(),
+            vec![
+                fs::canonicalize(store.session_dir(rb_sess))
+                    .unwrap()
+                    .join("rb-up.txt")
+            ]
+        );
         assert!(ops.is_dir() && fs::read_dir(&ops).unwrap().count() == 0);
         assert!(!store.session_dir(rb_sess).join("rb-up.txt").exists());
         assert_eq!(fs::read(&rb_up.path).unwrap(), b"rb-up");
@@ -1644,20 +1773,44 @@ mod tests {
         let (base, session) = (tempfile::tempdir().unwrap(), SessionId::new());
         let store = Attachments::new(&Paths::new(base.path()));
         let unc = AttachmentRequest::new(r"\\192.0.2.1\share\file.txt");
-        let input = TurnInput::text("u").with_attachments(vec![unc.clone()]);
-        assert_eq!(
-            store.resolve(session, input).await.unwrap_err().code,
-            fleet_protocol::ErrorCode::Unsupported
-        );
-        assert_eq!(
-            store
-                .staged_uploads(session, Some(vec![unc]))
-                .await
-                .unwrap_err()
-                .code,
-            fleet_protocol::ErrorCode::Unsupported
-        );
-        assert!(!store.session_dir(session).exists());
+        let input = || TurnInput::text("u").with_attachments(vec![unc.clone()]);
+        for attempt in 0..2 {
+            if attempt == 1 {
+                drop(Directory::session(base.path(), session).unwrap());
+            }
+            assert_eq!(
+                store
+                    .stage(session, "up.txt".into(), b"s".to_vec())
+                    .await
+                    .unwrap_err()
+                    .code,
+                fleet_protocol::ErrorCode::Unsupported
+            );
+            assert_eq!(
+                store.resolve(session, input()).await.unwrap_err().code,
+                fleet_protocol::ErrorCode::Unsupported
+            );
+            assert_eq!(
+                store
+                    .resolve_with_privacy(session, input(), true, None)
+                    .await
+                    .unwrap_err()
+                    .code,
+                fleet_protocol::ErrorCode::Unsupported
+            );
+            assert_eq!(
+                store
+                    .staged_uploads(session, Some(vec![unc.clone()]))
+                    .await
+                    .unwrap_err()
+                    .code,
+                fleet_protocol::ErrorCode::Unsupported
+            );
+            assert_eq!(store.access_counts(), (0, 0));
+            if attempt == 0 {
+                assert!(!store.session_dir(session).exists());
+            }
+        }
         assert!(
             store
                 .resolve(session, TurnInput::text("plain"))
@@ -1671,5 +1824,16 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        assert_eq!(store.access_counts(), (0, 0));
+        let local_probe = base.path().join("probe.txt");
+        assert!(
+            store
+                .staged_uploads_local(session, Some(vec![AttachmentRequest::new(&local_probe)]))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (session_hits, path_hits) = store.access_counts();
+        assert!(session_hits > 0 && path_hits > 0);
     }
 }
