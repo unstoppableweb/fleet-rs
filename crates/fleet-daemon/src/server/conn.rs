@@ -1456,14 +1456,17 @@ assert os.environ['FIXTURE_SLOT'] == 'configured'
 assert 'PATH' not in os.environ
 def reply(result):
     print(json.dumps(dict(jsonrpc='2.0', id=request['id'], result=result)), flush=True)
+def pause():
+    open('ready', 'w').close()
+    while not os.path.exists('resume'): time.sleep(0.005)
 request = json.loads(input())
+if os.path.exists('hold-init'): pause()
 reply(dict(protocolVersion='2025-11-25', capabilities={'tools':{}}, serverInfo=dict(name='docs', version='1')))
 assert json.loads(input())['method'] == 'notifications/initialized'
 request = json.loads(input())
 assert request['method'] == 'tools/call' and request['params']['name'] == 'search'
-if request['params']['arguments']['wait']:
-    open('ready', 'w').close()
-    time.sleep(30)
+open('called', 'w').close()
+if request['params']['arguments']['wait']: pause()
 reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignored'))
 ";
 
@@ -1874,6 +1877,84 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
             ErrorCode::Unauthorized
         );
         assert_eq!(kernel.deps.supervisor.spawned_total(), before + 2);
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn call_rechecks_after_initialize() {
+        for change in ["selection", "caller", "other"] {
+            check_call_change(true, change).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn call_rechecks_before_delivery() {
+        for change in ["caller", "other"] {
+            check_call_change(false, change).await;
+        }
+    }
+
+    async fn check_call_change(initialize: bool, change: &str) {
+        let rig = Fixture::for_calls().await;
+        let dir = rig.dir.path();
+        std::os::unix::fs::symlink("/usr/bin/python3", dir.join("python3")).unwrap();
+        if initialize {
+            std::fs::write(dir.join("hold-init"), []).unwrap();
+        }
+        let kernel = &rig.kernel;
+        let supervisor = &kernel.deps.supervisor;
+        let credentials = &kernel.deps.credentials;
+        let reply = queued_reply(
+            Arc::clone(kernel),
+            rig.ctx.clone(),
+            call("docs", "search", !initialize),
+            false,
+            false,
+            None::<std::future::Ready<ServiceResult<()>>>,
+        );
+        let update = async {
+            while !dir.join("ready").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            match change {
+                "selection" => rig.select(&[]).await.unwrap(),
+                "caller" => credentials.lower_floor(rig.root, PermissionMode::Ask),
+                "other" => {
+                    let pid = supervisor.children()[0].pid;
+                    let other = ProcessIdentity {
+                        pid,
+                        start_time: fleet_proc::process_start_time(pid).unwrap(),
+                    };
+                    let _binding = credentials.register_process(
+                        other,
+                        SessionId::new(),
+                        PermissionMode::FullAccess,
+                    );
+                    let epoch = credentials.authority_generation();
+                    credentials.lower_floor(other, PermissionMode::Ask);
+                    assert!(!credentials.authority_settled(epoch));
+                }
+                _ => unreachable!(),
+            }
+            std::fs::write(dir.join("resume"), []).unwrap();
+        };
+        let (reply, ()) = tokio::time::timeout(
+            Duration::from_secs(30),
+            futures::future::join(Box::pin(reply), Box::pin(update)),
+        )
+        .await
+        .unwrap();
+        let result = reply.unwrap().result;
+        assert_eq!(supervisor.live_count(), 0);
+        assert_eq!(
+            dir.join("called").exists(),
+            !initialize || change == "other"
+        );
+        if change == "other" {
+            assert!(matches!(result, Ok(ResponseBody::SessionMcpToolResult(_))));
+        } else {
+            assert_eq!(result.unwrap_err().code, ErrorCode::Unauthorized);
+        }
         kernel.shutdown().await;
     }
 

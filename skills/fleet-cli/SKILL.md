@@ -278,7 +278,9 @@ The CLI prints JSON on stdout, with or without `--json`: `content`, optional `st
 Treat the result as sensitive. Do not copy it to logs or public messages.
 Success returns exit `0`. `isError: true` returns exit `1` with the JSON result.
 Daemon and input errors use stderr and exit `1`. Missing the tool after a server name returns exit `2`.
-The call has 60 seconds. Cleanup can add about seven seconds.
+Fleet checks permission again after initialization, before it sends the tool request.
+The 60-second deadline includes up to one second for the server to exit after stdin closes.
+Cleanup can add about seven seconds.
 Fleet can report `unavailable` if the caller check stays busy, even after the tool runs.
 After a timeout or `unavailable`, check the outcome before you retry.
 

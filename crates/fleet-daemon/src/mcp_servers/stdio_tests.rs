@@ -73,6 +73,10 @@ def wait_for_stop(*_):
     while not os.path.exists('stopped'): time.sleep(0.005)
     sys.exit()
 if case == 'reap': signal.signal(signal.SIGTERM, wait_for_stop)
+def terminated(*_):
+    open('term', 'w').close()
+    if case != 'ignore-eof': sys.exit()
+if case in ('eof', 'ignore-eof'): signal.signal(signal.SIGTERM, terminated)
 if case == 'exit': sys.exit()
 if case == 'wrong': reply['id'] = init['id']
 if case == 'invalid': reply['jsonrpc'] = marker
@@ -80,6 +84,12 @@ if case == 'both': reply['error'] = dict(code=-1, message=marker)
 if case == 'error': reply = dict(jsonrpc='2.0', id=call['id'], error=dict(code=-1, message=marker))
 if case == 'huge': reply['result']['text'] = marker * 80000
 print(marker if case == 'garbage' else json.dumps(reply), flush=True)
+if case not in ('reap', 'ignore-eof'):
+    assert sys.stdin.read() == ''
+    if case == 'eof':
+        time.sleep(0.05)
+        open('clean', 'w').close()
+    sys.exit()
 time.sleep(30)
 ";
 
@@ -109,7 +119,13 @@ time.sleep(30)
             server_stop: CancellationToken::new(),
         };
         let excluded = ["PATH".into(), "MARKER".into()];
-        let mut result = std::pin::pin!(call_stdio(&supervisor, dir.path(), &excluded, call));
+        let mut result = std::pin::pin!(call_stdio(
+            &supervisor,
+            dir.path(),
+            &excluded,
+            call,
+            async { Ok(()) }
+        ));
         if let Some(stop) = stop {
             tokio::select! {
                 biased;
@@ -138,6 +154,12 @@ time.sleep(30)
         let result = timeout(Duration::from_secs(10), result).await.unwrap();
         assert_eq!(supervisor.spawned_total(), 1, "{case}");
         assert_eq!(supervisor.live_count(), 0, "{case}");
+        if case == "eof" {
+            assert!(!dir.path().join("term").exists());
+            assert!(dir.path().join("clean").exists());
+        } else if case == "ignore-eof" {
+            assert!(dir.path().join("term").exists());
+        }
         let lock = std::fs::File::open(dir.path().join("group")).unwrap();
         timeout(Duration::from_secs(3), async {
             while lock.try_lock().is_err() {
@@ -150,6 +172,13 @@ time.sleep(30)
             assert!(!format!("{error} {error:?}").contains(marker));
         }
         result
+    }
+
+    #[tokio::test]
+    async fn graceful_eof_and_escalation() {
+        for case in ["eof", "ignore-eof"] {
+            assert_eq!(run(case, None).await.unwrap(), json!({"content":[]}));
+        }
     }
 
     #[tokio::test]
@@ -248,7 +277,7 @@ async fn managed_stdio_deadline_and_cancellation_keep_the_pipe_open() {
         let (sender, requests) = mpsc::channel(LIMIT + 1);
         tokio::spawn(async move {
             let mut relay = Framed::new(relay, LinesCodec::new());
-            run_stdio(&mut relay, requests, |_| {}, false).await;
+            run_stdio(&mut relay, requests, |_| {}, None).await.unwrap();
         });
         let issue = |message| {
             let (reply, result) = oneshot::channel();

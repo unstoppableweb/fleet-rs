@@ -643,29 +643,32 @@ impl Kernel {
         })
     }
 
+    async fn mcp_authority(&self, caller: &Caller) -> ServiceResult<u64> {
+        let id = *caller.session().ok_or_else(McpListGuard::refused)?;
+        self.reach
+            .settled_check(|| async {
+                let authority = self.reach.authority(caller).await;
+                if authority.tree != [id]
+                    || authority.floor != Some(fleet_core::model::PermissionMode::FullAccess)
+                {
+                    return Err(McpListGuard::refused());
+                }
+                Ok(())
+            })
+            .await
+    }
+
     async fn admit_session_mcp(
         &self,
         ctx: &RequestCtx,
         guard: &mut McpListGuard,
     ) -> ServiceResult<(SessionId, Vec<(compact_str::CompactString, u64)>)> {
-        use fleet_core::model::PermissionMode;
-
         guard.check_time()?;
         let caller = &ctx.caller;
         let id = *caller.session().ok_or_else(McpListGuard::refused)?;
         let generation = ctx.tool_credential_generation;
         let read = async {
-            let epoch = self
-                .reach
-                .settled_check(|| async {
-                    let authority = self.reach.authority(caller).await;
-                    if authority.tree != [id] || authority.floor != Some(PermissionMode::FullAccess)
-                    {
-                        return Err(McpListGuard::refused());
-                    }
-                    Ok(())
-                })
-                .await?;
+            let epoch = self.mcp_authority(caller).await?;
             let lock = self.deps.plugins.selection_lock();
             let mut retry = ToolRetry::default();
             let (selection, opened) = loop {
@@ -712,10 +715,22 @@ impl Kernel {
     async fn recheck_session_mcp(
         &self,
         ctx: &RequestCtx,
-        guard: &McpListGuard,
+        guard: &mut McpListGuard,
     ) -> ServiceResult<()> {
         let caller = &ctx.caller;
         let generation = ctx.tool_credential_generation;
+        if guard.call
+            && let Some((epoch, selection)) = guard.epochs
+            && !self.deps.credentials.authority_settled(epoch)
+        {
+            let current = tokio::select! {
+                biased;
+                error = guard.stopped() => return Err(error),
+                current = self.mcp_authority(caller) => current,
+            };
+            guard.check_time()?;
+            guard.epochs = Some((current?, selection));
+        }
         let mut retry = ToolRetry::default();
         poll_fn(|cx| guard.release(cx, &mut retry, &self.sessions, caller, generation, |_| ()))
             .await
@@ -765,7 +780,14 @@ impl Kernel {
             shutdown: guard.shutdown.clone(),
             server_stop: guard.server_stop.clone(),
         };
-        let result = call_stdio(&self.deps.supervisor, &cwd, &excluded, call).await?;
+        let result = call_stdio(
+            &self.deps.supervisor,
+            &cwd,
+            &excluded,
+            call,
+            self.recheck_session_mcp(ctx, guard),
+        )
+        .await?;
         let result = serde_json::from_value(result)
             .map_err(|_| ServiceError::unavailable("invalid managed MCP result"))?;
         self.recheck_session_mcp(ctx, guard).await?;

@@ -50,6 +50,7 @@ pub(crate) async fn call_stdio(
     cwd: &Path,
     excluded: &[String],
     call: StdioCall,
+    authorize: impl Future<Output = ServiceResult<()>> + Send,
 ) -> ServiceResult<Value> {
     let deadline = call.deadline.min(Instant::now() + DEADLINE);
     let check = || {
@@ -75,13 +76,31 @@ pub(crate) async fn call_stdio(
             let mut pipe = framed(&mut child).ok_or_else(call_failed)?;
             let (sender, requests) = mpsc::channel(1);
             let mut exchange = std::pin::pin!(exchange(sender, call.tool, call.arguments));
+            let dispatch = async {
+                authorize.await?;
+                check()
+            };
             tokio::select! {
                 result = &mut exchange => result,
-                () = run_stdio(&mut pipe, requests, |_| {}, true) => exchange.await,
+                relay = run_stdio(&mut pipe, requests, |_| {}, Some(Box::pin(dispatch))) => {
+                    relay?;
+                    exchange.await
+                },
             }
         } => result,
     };
-    let reaped = child.shutdown(ShutdownLadder::default()).await;
+    let ladder = ShutdownLadder::default();
+    if result.is_ok() && check().is_ok() {
+        tokio::select! {
+            biased;
+            () = call.shutdown.cancelled() => {},
+            () = call.server_stop.cancelled() => {},
+            () = call.cancel.cancelled() => {},
+            () = sleep_until(deadline) => {},
+            _ = timeout(ladder.grace_stdin, child.wait()) => {},
+        }
+    }
+    let reaped = child.shutdown(ladder).await;
     finish_call(check(), reaped, result)
 }
 
@@ -317,9 +336,9 @@ pub(crate) fn admit_stdio(
             let failed = tokio::select! {
                 biased;
                 () = cancel.cancelled() => false,
-                () = run_stdio(&mut pipe, receiver, |message| {
+                _ = run_stdio(&mut pipe, receiver, |message| {
                     let _ = reverse.try_send((name.clone(), message));
-                }, false) => true,
+                }, None) => true,
             };
             drop(pipe);
             let announce = async {
@@ -355,8 +374,9 @@ async fn run_stdio<P: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     pipe: &mut Framed<P, LinesCodec>,
     mut requests: mpsc::Receiver<ManagedMcpRequest>,
     mut notify: impl FnMut(Value),
-    one_shot: bool,
-) {
+    mut authorize: Option<futures::future::BoxFuture<'_, ServiceResult<()>>>,
+) -> ServiceResult<()> {
+    let one_shot = authorize.is_some();
     let mut pending = HashMap::new();
     let mut watches = JoinSet::new();
     let mut sequence = 0u64;
@@ -369,13 +389,13 @@ async fn run_stdio<P: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 (line, None)
             }
             incoming = pipe.next() => {
-                let Some(Ok(line)) = incoming else { return };
-                let Ok(mut message): Result<Value, _> = serde_json::from_str(&line) else { return };
-                if message["jsonrpc"] != "2.0" { return }
+                let Some(Ok(line)) = incoming else { break };
+                let Ok(mut message): Result<Value, _> = serde_json::from_str(&line) else { break };
+                if message["jsonrpc"] != "2.0" { break }
                 let method = message.get("method").and_then(Value::as_str);
                 if one_shot && message.get("method").is_some() && (method.is_none()
                     || message.get("result").is_some() || message.get("error").is_some()) {
-                    return;
+                    break;
                 }
                 let outgoing = match (method, message.get("id")) {
                     (None, Some(id)) => {
@@ -384,19 +404,19 @@ async fn run_stdio<P: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                             message["id"] = active.id;
                             let _ = active.reply.send(message);
                         } else if one_shot {
-                            return;
+                            break;
                         }
                         continue;
                     }
                     (Some(_), None) => { notify(message); continue; }
                     (Some("ping"), Some(id)) => json!({"jsonrpc":"2.0","id":id,"result":{}}),
                     (Some(_), Some(id)) => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}}),
-                    (None, None) => return,
+                    (None, None) => break,
                 };
                 (outgoing.to_string(), None)
             }
             request = requests.recv() => {
-                let Some(ManagedMcpRequest { mut message, reply, cancel }) = request else { return };
+                let Some(ManagedMcpRequest { mut message, reply, cancel }) = request else { break };
                 if cancel.is_cancelled() { continue }
                 let id = message.get("id").cloned();
                 if message["jsonrpc"] != "2.0" || !message["method"].is_string()
@@ -423,6 +443,9 @@ async fn run_stdio<P: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                         let _ = reply.send(unavailable(id.as_ref().unwrap_or(&Value::Null)));
                         continue;
                     }
+                    if one_shot && message["method"] == "tools/call" {
+                        authorize.take().ok_or_else(call_failed)?.await?;
+                    }
                     let ack = if let Some(id) = id {
                         sequence += 1;
                         let watch = watches.spawn(async move {
@@ -441,10 +464,11 @@ async fn run_stdio<P: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         if line.len() > MAX_MANAGED_MCP_LINE
             || !matches!(timeout(DEADLINE, pipe.send(line)).await, Ok(Ok(())))
         {
-            return;
+            break;
         }
         if let Some(reply) = ack {
             let _ = reply.send(notification_ack.clone());
         }
     }
+    Ok(())
 }
