@@ -796,6 +796,42 @@ fn check_new_session_entry_points(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn check_explicit_acp_routes_do_not_become_defaults() -> Result<()> {
+    let mut app = HeadlessApp::demo(4, ThemeMode::Dark)?;
+    app.select_worktree();
+    let endpoint = fleet_core::EndpointId::new();
+    let list = serde_json::from_value(serde_json::json!([{
+        "kind": "acp", "capabilities": {}, "agents": [{
+            "id": "custom", "display_name": "Custom",
+            "capabilities": {"model_select": true, "permission_modes": ["full_access"]},
+            "routed_catalogs": {"shared_models": true, "routes": [{
+                "endpoint": endpoint, "reasoning_effort": false,
+                "select_options": [{"id": "review", "name": "Review model",
+                    "values": [{"id": "deep", "name": "Thorough"}]}]
+            }]}
+        }]
+    }]))?;
+    let daemon = crate::bridge::demo_daemon_summary();
+    let catalog = crate::model::HarnessCatalog::from_list(list, true)
+        .with_routed_select(daemon.select_source(), &Manifest::current());
+    let harness = HarnessRef {
+        kind: HarnessKind::Acp,
+        agent: Some("custom".into()),
+    };
+    assert_eq!(catalog.default_endpoint(&harness), None);
+    let route = catalog.entry_for_session(&harness, Some(endpoint));
+    let route = route.context("explicit route")?;
+    assert_eq!(route.select_options[0].values[0].id, "deep");
+    let update = Update::Harnesses(next_harness_read(), Box::new(catalog));
+    app.push(&mut vec![update]);
+    app.settle();
+    let selected = app.with_state(|state, _| state.model.selected_worktree());
+    app.open_overlay(OverlayRequest::NewSession(selected.context("worktree")?));
+    app.click_at(1200., 176.);
+    app.press("escape")?;
+    expect(!app.has_overlay(), "explicit route became the default")
+}
+
 fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<()> {
     let mut app = HeadlessApp::demo(4, ThemeMode::Dark)?;
     app.select_worktree();
@@ -841,6 +877,59 @@ fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<
     let catalog = |route, values, daemon: &DaemonSummary| {
         reply(next_harness_read(), route, values, &current, daemon)
     };
+    let pending = serde_json::from_value(serde_json::json!([{
+        "kind": "acp", "capabilities": {}, "agents": [{
+            "id": "ri", "display_name": "Ri",
+            "capabilities": {"model_select": true, "permission_modes": ["full_access"]},
+            "routed_catalogs": {"shared_models": true, "default_endpoint": endpoint}
+        }]
+    }]))?;
+    let pending = crate::model::HarnessCatalog::from_list(pending, true)
+        .with_routed_select(daemon.select_source(), &current);
+    app.push(&mut vec![Update::Harnesses(
+        next_harness_read(),
+        Box::new(pending),
+    )]);
+    app.settle();
+    app.open_overlay(OverlayRequest::NewSession(worktree));
+    let stale = catalog(endpoint, [&alternate, &quick], &daemon)?;
+    let revision = app.with_state(|state, _| {
+        state.commands.clear();
+        state.harnesses_rev
+    });
+    app.push(&mut vec![Update::Event(EventBody::CatalogChanged(
+        fleet_protocol::Catalog::Harnesses,
+    ))]);
+    app.settle();
+    app.with_state(|state, _| assert_eq!(state.commands, [Command::ListHarnesses(0)]));
+    app.push(&mut vec![stale]);
+    app.settle();
+    assert_eq!(
+        app.with_state(|state, _| state.harnesses_rev),
+        revision,
+        "pre-invalidation reply reached the cold picker"
+    );
+    app.push(&mut vec![catalog(endpoint, [&quick, &deep], &daemon)?]);
+    app.settle();
+    app.click_at(1200., 176.);
+    app.press("down down enter")?;
+    app.click_at(1286., 306.);
+    let sent = app.with_state(|state, _| std::mem::take(&mut state.sent));
+    let [Action::CreateSession(choice)] = sent.as_slice() else {
+        panic!("cold picker did not create exactly one session");
+    };
+    let request = choice
+        .clone()
+        .send_to(daemon.select_source(), &current, CreateSession::from)
+        .context("cold picker lost the connection")?;
+    assert_eq!(request.endpoint, Some(endpoint));
+    let choice = request
+        .select
+        .context("cold dropdown did not send its choice")?;
+    assert_eq!(
+        (choice.id.as_str(), choice.value.as_str()),
+        ("review", "deep")
+    );
     app.push(&mut vec![catalog(endpoint, [&quick, &deep], &daemon)?]);
     app.settle();
     app.open_overlay(OverlayRequest::NewSession(worktree));
@@ -945,6 +1034,21 @@ fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<
             expected.map(|value| ("review".to_owned(), value.to_owned()))
         );
     }
+    let stale = catalog(endpoint, [&alternate, &quick], &daemon)?;
+    let revision = app.with_state(|state, _| state.harnesses_rev);
+    app.push(&mut vec![
+        Update::Model(Box::default()),
+        Update::Event(EventBody::CatalogChanged(
+            fleet_protocol::Catalog::Harnesses,
+        )),
+        stale,
+    ]);
+    app.settle();
+    assert_eq!(
+        app.with_state(|state, _| state.harnesses_rev),
+        revision,
+        "model refresh masked harness invalidation"
+    );
     Ok(())
 }
 
@@ -1079,6 +1183,7 @@ fn check_daemon_notice_and_projects_menu(dir: &Path) -> Result<()> {
 ///
 /// See [`HeadlessApp::new`] and [`HeadlessApp::screenshot`].
 pub fn render_control_shots(dir: &Path) -> Result<Vec<PathBuf>> {
+    check_explicit_acp_routes_do_not_become_defaults()?;
     check_second_model_dropdown_sends_only_the_selected_route_choice()?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let mut app = HeadlessApp::demo(80, ThemeMode::Dark)?;

@@ -70,6 +70,9 @@ pub struct RequestMeta {
     /// Use this key only on the delegate send path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delegate_fallback_key: Option<CompactString>,
+    /// Return a `SessionCreated` receipt from `create_session`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub include_initial_turn: bool,
 }
 
 impl RequestMeta {
@@ -81,6 +84,7 @@ impl RequestMeta {
             && self.trace_id.is_none()
             && !self.hold_if_busy
             && self.delegate_fallback_key.is_none()
+            && !self.include_initial_turn
     }
 
     /// Metadata carrying only an idempotency key.
@@ -151,6 +155,7 @@ impl Request {
                 trace_id: None,
                 hold_if_busy: false,
                 delegate_fallback_key: None,
+                include_initial_turn: false,
             },
         }
     }
@@ -345,10 +350,23 @@ fn optional_valid_slug<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Slug>, 
     .transpose()
 }
 
+/// A daemon job belongs to one session, not its harness process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BackgroundAction {
+    Start { argv: Vec<String> },
+    Get { id: String },
+}
+
 /// Every method a client can call.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
 pub enum RequestBody {
+    /// Answered with `BackgroundJob`.
+    BackgroundJob {
+        session: SessionId,
+        action: BackgroundAction,
+    },
     // -- daemon ------------------------------------------------------------
     /// Liveness probe. Answered with `Pong`.
     Ping,
@@ -646,7 +664,7 @@ pub enum RequestBody {
         /// Session to fetch.
         id: SessionId,
     },
-    /// Answered with `Session`.
+    /// Answered with `Session`, or `SessionCreated` with `meta.include_initial_turn`.
     CreateSession(CreateSession),
     /// Creates a session and returns the result of submitting its initial prompt.
     CreateSessionWithTurn(CreateSession),
@@ -1942,6 +1960,7 @@ impl RequestBody {
         "list_session_mcp_servers",
         "get_remote_messaging",
         "set_remote_messaging",
+        "background_job",
     ];
 
     /// Whether `method` names a request this build knows.
@@ -2091,6 +2110,7 @@ impl RequestBody {
             Self::GetRemoteControl => "get_remote_control",
             Self::GetRemoteMessaging => "get_remote_messaging",
             Self::SetRemoteMessaging(_) => "set_remote_messaging",
+            Self::BackgroundJob { .. } => "background_job",
             Self::SetRemoteControl { .. } => "set_remote_control",
             Self::DecideRemotePairing { .. } => "decide_remote_pairing",
             Self::RemoveRemoteDevice { .. } => "remove_remote_device",

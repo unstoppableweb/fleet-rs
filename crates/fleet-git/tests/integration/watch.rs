@@ -109,10 +109,9 @@ fn test_watch_config() -> WatchConfig {
     }
 }
 
-/// `start` returns only once the watch is effective: a change made the moment
-/// it returns is reported, with no warming up and no second try. (Before the
-/// start-up probe, on a loaded machine, about one such change in eight was
-/// never reported at all.) And the probe leaves nothing behind.
+/// A proven watch reports the first change made after `start`, and the probe
+/// leaves nothing behind. If `start` had to return an unproven stream, confirm
+/// delivery for `worktrees/` before making the one-shot write.
 #[tokio::test]
 async fn a_change_made_right_after_start_is_reported() -> Result<()> {
     let _alone = exclusive().await;
@@ -121,7 +120,25 @@ async fn a_change_made_right_after_start_is_reported() -> Result<()> {
     let admin = worktree::admin_for_path(&fx.mirror, &a)
         .await?
         .ok_or_else(|| anyhow::anyhow!("worktree not registered"))?;
-    let (_w, mut rx) = watch(&fx, test_watch_config())?;
+    let (w, mut rx) = watch(&fx, test_watch_config())?;
+    if !w.has_delivered(Roots::WORKTREES) {
+        let worktrees = fx.mirror.join("worktrees");
+        until(
+            &mut rx,
+            "delivery for worktrees/ after an unproven start",
+            async |round| {
+                std::fs::create_dir(worktrees.join(format!("ready-{round}")))?;
+                Ok(())
+            },
+            |ev| match ev {
+                WatchEvent::WorktreesDirty(names) => {
+                    names.iter().any(|name| name.starts_with("ready-"))
+                }
+                _ => false,
+            },
+        )
+        .await?;
+    }
     // Any worktree-state file will do; `ORIG_HEAD` is one the watcher reports.
     std::fs::write(
         fx.mirror

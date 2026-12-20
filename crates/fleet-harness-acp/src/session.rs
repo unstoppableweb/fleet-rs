@@ -3204,9 +3204,18 @@ pub(crate) async fn open(
         if !choice.offered_by(&session.advertised().selects.unwrap_or_default()) {
             return Err(reject_open(select_error().not_dispatched()).await);
         }
-        let mut options = session.shared.options.lock();
-        options.select.clone_from(&spec.select);
-        options.select_offered = isolate(&mut options.values, choice);
+        let has_primary = {
+            let mut options = session.shared.options.lock();
+            options.select.clone_from(&spec.select);
+            options.select_offered = isolate(&mut options.values, choice);
+            if required {
+                isolate(&mut options.replied, choice);
+            }
+            current_of(&options.replied, Named::Model).is_some()
+        };
+        if required && !has_primary {
+            return Err(reject_open(select_error().not_dispatched()).await);
+        }
     }
     let deadline = ownership.open_deadline;
     let mut _early = None;
@@ -3301,7 +3310,8 @@ pub(crate) async fn open(
         if !matches!(tokio::time::timeout_at(deadline, apply).await, Ok(Some(()))) {
             return Err(reject_open(select_error().not_dispatched()).await);
         }
-    } else if creating && startup_effort_check == StartupEffortCheck::Open {
+    }
+    if creating && startup_effort_check == StartupEffortCheck::Open {
         let deadline = ownership.open_deadline.min(Instant::now() + CONFIRM_BUDGET);
         match session.confirm_startup_effort(deadline).await {
             Ok(Some(hold)) => model_report = Some(hold),
@@ -4542,9 +4552,9 @@ fn advertised_selects(
     options: &[SessionConfigOption],
     defaults_known: bool,
 ) -> Vec<fleet_core::capabilities::SelectOptionInfo> {
+    use crate::catalog::MAX_CHOICES;
     use fleet_core::capabilities::{SelectOptionInfo, SelectValueInfo};
     const MAX_OPTIONS: usize = 8;
-    const MAX_CHOICES: usize = 32;
     const MAX_TEXT_BYTES: usize = 256;
 
     options
@@ -9546,6 +9556,20 @@ mod tests {
         options[1] = select("chat_model", Model, "fast", &[("fast", "Fast")]);
         let choice = find_model(&options, "fast");
         assert!(choice.is_some_and(|model| model.config_id == "chat_model"));
+    }
+
+    #[test]
+    fn live_select_choice_limit() {
+        use SessionConfigOptionCategory::Model;
+
+        let ids: Vec<_> = (0..1025).map(|index| index.to_string()).collect();
+        let choices: Vec<_> = ids.iter().map(|id| (id.as_str(), "Choice")).collect();
+        let offers = |count: usize| {
+            let option = select("extra", Model, "0", &choices[..count]);
+            advertised_selects(&[option], true)
+        };
+        assert_eq!(offers(1024)[0].values.len(), 1024);
+        assert_eq!(offers(1025), Vec::new());
     }
 
     #[test]

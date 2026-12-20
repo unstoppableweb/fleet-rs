@@ -242,6 +242,30 @@ async fn launches_with_the_researched_argv_env_and_cwd() {
 }
 
 #[tokio::test]
+async fn claude_child_shell_gets_own_session_id() {
+    let script = format!(
+        r#"/bin/sh -c 'printf "%s\n" "${{FLEET_SESSION_ID-}}"' > "$FAKE_DIR/shell-session-id.txt"
+{ECHO_LOOP}"#
+    );
+    let (fx, driver) = Fixture::from_script(&script, |_| {});
+    let mut spec = fx.spec();
+    let parent = SessionId::new();
+    spec.parent = Some(parent);
+    spec.env
+        .push(("FLEET_SESSION_ID".into(), Some(parent.to_string())));
+    let child = spec.session;
+    let (sink, mut stream) = channel(64);
+    let session = driver.open(spec, sink).await.unwrap();
+    session.close(CloseMode::Stop).await.unwrap();
+    until(&mut stream, is_exit).await;
+
+    assert_eq!(
+        fx.read("shell-session-id.txt").trim_end(),
+        child.to_string()
+    );
+}
+
+#[tokio::test]
 async fn resume_and_fork_use_the_right_flags_and_ids() {
     let (fx, driver) = Fixture::new(ECHO_LOOP);
     let mut spec = fx.spec();

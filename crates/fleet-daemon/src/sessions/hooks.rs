@@ -415,6 +415,18 @@ pub trait SessionHooks: Send + Sync + 'static {
     /// A turn ended.
     fn turn_ended(&self, event: TurnEnd);
 
+    fn capacity_turn_ended(
+        &self,
+        event: TurnEnd,
+        _harness: fleet_core::model::HarnessRef,
+        _models: super::ModelEffort,
+        _effort: Option<compact_str::CompactString>,
+        _settings: (fleet_core::model::PermissionMode, fleet_core::SessionSpeed),
+        _route: (Option<bool>, Option<u64>),
+    ) {
+        self.turn_ended(event);
+    }
+
     fn cancel_delegate_retry(&self, _session: SessionId, _turn: TurnId) {}
 
     fn session_hidden(&self, _session: SessionId) {}

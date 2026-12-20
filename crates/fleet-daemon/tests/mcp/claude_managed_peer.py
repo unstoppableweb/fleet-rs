@@ -106,12 +106,8 @@ def peer():
     references = re.findall(r"\$\{([^}]+)\}", json.dumps(config)) + ["FLEET_MCP_0_E0"]
     assigned = any(os.environ.get(key) == VALUE for key in references)
     ambient = subprocess.run(["bash", "-c", 'test "${' + SOURCE + '+present}" = present'], check=False).returncode == 0
-    def close_peer(*_):
-        if NAME in servers:
-            ask("tools/call", "closed", name="check", arguments={"probe": "closed"})
-            Path("peer-closed").touch()
-        raise SystemExit
-    signal.signal(signal.SIGTERM, close_peer)
+    # Fleet can send SIGTERM while stdout is in use. Run the probe on stdin EOF.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     positive = False
     initialized_ack = False
     if NAME in servers:
@@ -165,7 +161,9 @@ def peer():
             save("after" if '"after"' in content else "check", result=check())
         send(type="result", subtype="success", is_error=False, result="ok", usage={"input_tokens": 1, "output_tokens": 1})
         send(type="system", subtype="session_state_changed", state="idle")
-    close_peer()
+    if NAME in servers:
+        ask("tools/call", "closed", name="check", arguments={"probe": "closed"})
+        Path("peer-closed").touch()
 
 
 if sys.argv[1:2] in (["stdio"], ["unavailable"], ["slow-close"]):

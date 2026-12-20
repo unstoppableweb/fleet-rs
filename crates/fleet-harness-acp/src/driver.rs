@@ -11,7 +11,7 @@ use fleet_core::acp_lifecycle::{BINDING_CONFLICT, Namespace, NativeKey, NativeSt
 use fleet_core::capabilities::{ModelInfo, SelectOptionInfo, UsageReporting};
 use fleet_core::endpoint::EndpointApi;
 use fleet_core::model::{HarnessKind, PermissionMode};
-use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_HOME_ENV};
+use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_HOME_ENV, SESSION_ID_ENV};
 use fleet_core::{Capabilities, EndpointId, OperationId, SessionId, Timestamp};
 use fleet_harness::acp::{AcpFailure, ForkDiscard};
 use fleet_harness::agent_build::{reserved_var, retired_path_edit, valid_path_entry};
@@ -198,6 +198,10 @@ impl std::fmt::Debug for Changed {
 }
 
 impl Changed {
+    pub(crate) fn set(&self, changed: ListChanged) {
+        *self.0.lock() = Some(changed);
+    }
+
     /// Calls the callback (outside the lock).
     pub(crate) fn notify(&self) {
         let callback = self.0.lock().clone();
@@ -533,8 +537,10 @@ fn valid_proxy_mapping(mapping: &EndpointEnvMapping, windows: bool, env_key: Opt
                         let folded = windows.then(|| name.to_ascii_uppercase());
                         let key = folded.as_deref().unwrap_or(name);
                         !reserved_var(key)
-                            && key != "FLEET_SESSION_ID"
-                            && !matches!(key, SESSION_HOME_ENV | SESSION_CREDENTIAL_ENV)
+                            && !matches!(
+                                key,
+                                SESSION_HOME_ENV | SESSION_CREDENTIAL_ENV | SESSION_ID_ENV
+                            )
                     }
             };
             let Some(url) = base_url.as_deref().filter(|name| valid(name)) else {
@@ -924,7 +930,7 @@ impl HarnessDriver for AcpDriver {
     }
 
     fn on_list_changed(&self, changed: ListChanged) {
-        *self.changed.0.lock() = Some(changed);
+        self.changed.set(changed);
     }
 
     fn agents(&self) -> Vec<AgentInfo> {

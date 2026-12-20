@@ -7,7 +7,7 @@
 use std::ffi::OsString;
 
 use fleet_core::model::PermissionMode;
-use fleet_core::session_credential::SESSION_CREDENTIAL_ENV;
+use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_ID_ENV};
 use fleet_harness::endpoint::claude_env;
 use fleet_harness::tools::FLEET_MCP_SERVER_NAME;
 use fleet_harness::{
@@ -386,6 +386,7 @@ fn env_edits(
     // Before `spec.env`, so a caller can still override.
     env.extend(mcp_env.into_iter().map(|(k, v)| (k, Some(v))));
     env.extend(spec.env.iter().cloned());
+    env.push((SESSION_ID_ENV.into(), Some(spec.session.to_string())));
     if let Some(credential) = &spec.credential {
         env.push((
             SESSION_CREDENTIAL_ENV.into(),

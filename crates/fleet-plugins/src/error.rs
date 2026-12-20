@@ -60,6 +60,22 @@ pub enum FileMapError {
         /// Configured cap.
         limit: usize,
     },
+    /// The plugin directory tree has too many entries.
+    #[error("plugin tree has {count} entries, over the {limit}-entry cap")]
+    TooManyEntries {
+        /// Observed count.
+        count: usize,
+        /// Configured cap.
+        limit: usize,
+    },
+    /// The plugin directory tree exceeds the maximum nesting depth.
+    #[error("plugin tree reaches depth {depth}, over the {limit}-level cap")]
+    MaxDepthExceeded {
+        /// Observed depth.
+        depth: usize,
+        /// Configured cap.
+        limit: usize,
+    },
     /// Two paths differ only in ASCII case and would collide on a
     /// case-insensitive filesystem, making the published tree differ from its hash.
     #[error("paths {0:?} and {1:?} differ only in case")]

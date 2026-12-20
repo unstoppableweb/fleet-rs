@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 
 use compact_str::CompactString;
 use fleet_core::Timestamp;
+#[cfg(any(unix, windows))]
+use fleet_core::file_lock::FileLock;
 use fleet_protocol::ProtocolRange;
 use serde::{Deserialize, Serialize};
 
@@ -88,7 +90,10 @@ impl Paths {
                 Err(error) => return Err(ClientError::io("open daemon lock", error)),
             };
             match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => Ok(false), // released by dropping this descriptor
+                Ok(()) => {
+                    drop(FileLock::adopt(file));
+                    Ok(false)
+                }
                 Err(rustix::io::Errno::WOULDBLOCK) => Ok(true),
                 Err(error) => Err(ClientError::io("probe daemon lock", error.into())),
             }
@@ -120,7 +125,10 @@ impl Paths {
             Err(error) => return Err(ClientError::io("open daemon lock", error)),
         };
         match file.try_lock() {
-            Ok(()) => Ok(false), // released by dropping this handle
+            Ok(()) => {
+                drop(FileLock::adopt(file));
+                Ok(false)
+            }
             Err(std::fs::TryLockError::WouldBlock) => Ok(true),
             Err(std::fs::TryLockError::Error(error)) => {
                 Err(ClientError::io("probe daemon lock", error))

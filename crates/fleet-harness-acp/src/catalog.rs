@@ -23,6 +23,7 @@ use crate::{AcpAgentConfig, checked_fleet_home, private_level};
 type Key = (CompactString, [u8; 32]);
 const WORKERS: usize = 2;
 const QUEUE: usize = 32;
+pub(crate) const MAX_CHOICES: usize = 1024;
 const HELPERS: usize = 8;
 const LADDER: ShutdownLadder = ShutdownLadder {
     grace_stdin: Duration::ZERO,
@@ -32,7 +33,7 @@ const LADDER: ShutdownLadder = ShutdownLadder {
 
 fn key(agent: &AcpAgentConfig) -> Option<Key> {
     let command = agent.catalog_command.as_ref()?;
-    if agent.require_model || !command.is_absolute() {
+    if !command.is_absolute() {
         return None;
     }
     let mut hash = Sha256::new();
@@ -183,8 +184,9 @@ impl Catalog {
                 delay
             };
             entry.retry = Some(Instant::now() + Duration::from_secs(delay));
-            let templates = reply.unwrap_or_default();
-            if entry.templates != templates {
+            if let Some(templates) = reply
+                && entry.templates != templates
+            {
                 entry.templates = templates;
                 drop(entries);
                 changed.notify();
@@ -291,12 +293,12 @@ async fn probe(
     let run = move || {
         let _helper = lease;
         let _entered = handle.enter();
+        let mut quarantine = reservation;
         let home = Scratch::create(
             agent.catalog_home.as_deref()?,
             #[cfg(all(test, unix))]
-            &reservation.cleanup,
+            &quarantine.cleanup,
         )?;
-        let mut quarantine = reservation;
         let spec = SpawnSpec::new(agent.catalog_command.as_ref()?)
             .args(&agent.catalog_args)
             .arg("--fleet-catalog-v1")
@@ -316,10 +318,20 @@ async fn probe(
         let child = spawn(spec)?;
         quarantine.unreaped = true;
         let reaped = child.reap_notification();
-        let _ = ready.send(child);
-        quarantine.unreaped = futures::executor::block_on(reaped).is_none();
-        drop(quarantine);
-        drop(home);
+        quarantine.unreaped = if let Err(child) = ready.send(child) {
+            // Child drop requests a gated kill. Bound the wait even if the
+            // runtime stopped driving the supervisor's reap task.
+            drop(child);
+            let (done, status) = std::sync::mpsc::sync_channel(1);
+            let waiter = tokio::spawn(async move {
+                let _ = done.send(reaped.await);
+            });
+            let confirmed = matches!(status.recv_timeout(LADDER.grace_kill), Ok(Some(_)));
+            waiter.abort();
+            !confirmed
+        } else {
+            futures::executor::block_on(reaped).is_none()
+        };
         Some(())
     };
     let thread = std::thread::Builder::new().name("acp-catalog".into());
@@ -423,7 +435,7 @@ fn parse(bytes: &[u8]) -> Option<Vec<SelectTemplate>> {
         }
         let source = match (option.options_source.as_deref(), option.options) {
             (Some("route_models"), None) => SelectTemplateSource::RouteModels,
-            (None, Some(choices)) if (1..=32).contains(&choices.len()) => {
+            (None, Some(choices)) if (1..=MAX_CHOICES).contains(&choices.len()) => {
                 let mut seen = HashSet::new();
                 let mut values = Vec::new();
                 for Choice { value, name } in choices {
@@ -452,6 +464,22 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use tokio::time::advance;
+
+    #[test]
+    fn static_select_choice_limit() {
+        let choices: Vec<_> = (0..1025)
+            .map(|index| serde_json::json!({"value": index.to_string(), "name": "Choice"}))
+            .collect();
+        let offers = |count: usize| {
+            let doc = serde_json::json!({"version": 1, "configOptions": [{
+                "id": "extra", "name": "Extra", "type": "select", "category": "model",
+                "options": &choices[..count]
+            }]});
+            parse(doc.to_string().as_bytes())
+        };
+        assert!(offers(1024).is_some());
+        assert!(offers(1025).is_none());
+    }
 
     #[derive(Debug)]
     pub(super) struct Gate {
@@ -492,15 +520,21 @@ mod tests {
     }
 
     #[test]
-    fn setup_outlives_runtime() {
+    fn late_spawn_outlives_runtime() {
         let (home, agent, catalog) = fixture();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         let (started, release) = Gate::arm(&catalog.cleanup.before_spawn);
+        let gate = catalog.cleanup.before_spawn.lock().take().unwrap();
+        let supervisor = catalog.supervisor.clone();
         runtime.block_on(async {
-            catalog.warm(&agent, Arc::default());
+            catalog.warm_with(&agent, Arc::default(), move |_| {
+                let child = supervisor.spawn(SpawnSpec::new("/bin/cat")).unwrap();
+                gate.pause();
+                Some(child)
+            });
             until(|| !started.is_empty(), "setup not reached").await;
         });
         let (done, stopped) = mpsc::channel();
@@ -517,11 +551,9 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "helper did not drain");
             std::thread::yield_now();
         }
-        assert_eq!(
-            catalog.supervisor.spawned_total(),
-            0,
-            "abandoned setup spawned"
-        );
+        assert_eq!(catalog.supervisor.spawned_total(), 1);
+        assert_eq!(catalog.supervisor.live_count(), 0);
+        assert!(catalog.cleanup.agents.lock().contains(&agent.id));
         assert_eq!(
             std::fs::read_dir(home.path().join("acp/catalog"))
                 .unwrap()
@@ -548,15 +580,19 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn slow_removal() {
+    async fn slow_removal_preserves_cached_templates_on_failed_retry() {
         let (_home, agent, catalog) = fixture();
+        let changed = Arc::new(Changed::default());
+        let (notify, changes) = mpsc::channel();
+        changed.set(Arc::new(move || notify.send(()).unwrap()));
         let (started, release) = Gate::arm(&catalog.cleanup.before_remove);
         let supervisor = catalog.supervisor.clone();
-        catalog.warm_with(&agent, Arc::default(), move |_| {
+        catalog.warm_with(&agent, changed.clone(), move |_| {
             let reply = r#"{"version":1,"configOptions":[{"id":"aux","name":"A","type":"select","category":"model","optionsSource":"route_models"}]}"#;
             supervisor.spawn(SpawnSpec::new("/bin/echo").arg(reply).env(EnvPolicy::clean())).ok()
         });
         until(|| !started.is_empty(), "removal not reached").await;
+        assert!(catalog.cleanup.agents.lock().contains(&agent.id));
         until(|| catalog.tasks.is_empty(), "removal held a worker").await;
         assert_eq!(catalog.slots.available_permits(), WORKERS);
         assert_ne!(started.await.unwrap().id(), std::thread::current().id());
@@ -564,6 +600,18 @@ mod tests {
         assert_eq!(catalog.get(&agent).unwrap().len(), 1, "timely reply lost");
         release.send(()).unwrap();
         until(|| catalog.task_count() == 0, "removal did not drain").await;
+        let cached = catalog.get(&agent).unwrap();
+        changes.try_recv().expect("successful probe notification");
+
+        advance(Duration::from_secs(300)).await;
+        catalog.warm_with(&agent, changed.clone(), |_| None);
+        until(|| catalog.task_count() == 0, "failed probe did not drain").await;
+        assert_eq!(catalog.get(&agent).unwrap(), cached);
+        let entries = catalog.entries.lock();
+        let entry = &entries[&key(&agent).unwrap()];
+        assert_eq!(entry.failures, 1);
+        assert_eq!(entry.retry, Some(Instant::now() + Duration::from_secs(60)));
+        assert_eq!(changes.try_recv(), Err(mpsc::TryRecvError::Empty));
     }
 
     #[tokio::test(start_paused = true)]

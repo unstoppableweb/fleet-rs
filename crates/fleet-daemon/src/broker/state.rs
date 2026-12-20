@@ -32,8 +32,8 @@ use compact_str::CompactString;
 use fleet_core::model::{Delegation, DelegationStatus, DelegationWait, HarnessRef, PermissionMode};
 use fleet_core::{EndpointId, ProjectId, ReservationId, SessionId, Timestamp, TurnId, WorktreeId};
 use fleet_harness::LaunchCancellation;
-use fleet_store::broker_delivery::GenerationId;
 use fleet_store::broker_delivery::cutover::InputCommit;
+use fleet_store::broker_delivery::{EndEvidence, GenerationId};
 use fleet_store::slot_reservation::{ReservationIssuer, SlotReservation, SlotReservationProof};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -216,11 +216,40 @@ pub(crate) struct ResumeJob {
     pub(crate) authority: Option<QueuedAuthority>,
 }
 
+pub(super) type RetrySender = (SessionId, QueuedAuthority);
+
+#[derive(Clone)]
+pub(crate) struct CapacitySettings {
+    pub(super) harness: HarnessRef,
+    pub(super) endpoint: Option<EndpointId>,
+    pub(super) native_sign_in: Option<bool>,
+    pub(crate) route_digest: Option<u64>,
+    pub(crate) model: Option<CompactString>,
+    pub(crate) resolved: Option<CompactString>,
+    pub(super) mode: PermissionMode,
+    pub(super) effort: Option<CompactString>,
+    pub(super) speed: fleet_core::SessionSpeed,
+}
+
+impl CapacitySettings {
+    pub(crate) fn matches_mode(&self, requested: PermissionMode, applied: PermissionMode) -> bool {
+        requested == self.mode && applied == self.mode
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct RetryWait {
+    pub(super) capacity: Option<CapacitySettings>,
     pub(super) id: Uuid,
     pub(super) cancel: CancellationToken,
     pub(super) reopening: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Continuation<'a> {
+    Report,
+    Person,
+    Retry(&'a RetryWait),
 }
 
 /// Work waiting for a slot of its tree, in FIFO order.
@@ -340,7 +369,9 @@ pub(crate) struct Run {
     pub(super) reopen_revision: u64,
     pub(super) turn: Option<TurnStamp>,
     pub(super) retries: u8,
-    pub(super) pending_retry: Option<TurnStamp>,
+    pub(super) capacity_progress: Option<TurnStamp>,
+    pub(super) retry_sender: Option<RetrySender>,
+    pub(super) pending_retry: Option<(TurnStamp, Option<CapacitySettings>, Option<RetrySender>)>,
     pub(super) retry_wait: Option<RetryWait>,
     pub(super) submitting: Option<TurnStamp>,
     pub(super) wait_completion: Option<(TurnStamp, super::settle::Outcome)>,
@@ -456,6 +487,8 @@ impl Run {
             reopen_revision: 0,
             turn: None,
             retries: 0,
+            capacity_progress: None,
+            retry_sender: None,
             pending_retry: None,
             retry_wait: None,
             submitting: None,
@@ -477,8 +510,51 @@ impl Run {
         self.submitting.or(self.turn)
     }
 
+    pub(super) fn claim_capacity_progress(
+        &mut self,
+        stamp: TurnStamp,
+        number: u32,
+    ) -> Option<SessionId> {
+        self.retry_wait.as_ref()?.capacity.as_ref()?;
+        if self.rec.generation != stamp.generation
+            || self.observed_turn() != Some(stamp)
+            || u32::from(self.retries) != number
+            || self.capacity_progress == Some(stamp)
+        {
+            return None;
+        }
+        self.capacity_progress = Some(stamp);
+        Some(self.rec.parent)
+    }
+
+    pub(super) fn admits(&self, source: Option<Continuation<'_>>) -> bool {
+        if let Some((stamp, Some(_), _)) = &self.pending_retry
+            && self.observed_turn() == Some(*stamp)
+        {
+            return false;
+        }
+        let Some(wait) = &self.retry_wait else {
+            return !matches!(source, Some(Continuation::Retry(_)));
+        };
+        let published = self
+            .owned_wait
+            .is_some_and(|end| end.evidence == EndEvidence::Waiting(wait.id));
+        match source {
+            Some(Continuation::Retry(retry)) => {
+                published && wait.id == retry.id && !retry.cancel.is_cancelled()
+            }
+            Some(Continuation::Person) => published,
+            Some(Continuation::Report) => published && wait.capacity.is_none(),
+            None => !published && wait.capacity.is_none(),
+        }
+    }
+
     pub(super) fn cancel_retry(&mut self) -> Option<Uuid> {
-        self.pending_retry = None;
+        if let Some((_, Some(_), sender)) = &mut self.pending_retry {
+            *sender = None;
+        } else {
+            self.pending_retry = None;
+        }
         let retry = self.retry_wait.as_ref()?;
         retry.cancel.cancel();
         Some(retry.id)
@@ -574,6 +650,7 @@ impl Run {
         } else {
             self.wait_completion = None;
             self.owned_wait = None;
+            self.retry_sender = None;
         }
     }
 
@@ -1686,6 +1763,9 @@ impl State {
             return;
         };
         if run.reservation.take().is_some() {
+            if run.wait_completion.is_none() || run.retry_wait.is_some() {
+                run.retry_sender = None;
+            }
             let root = run.rec.root;
             if let Some(tree) = self.trees.get_mut(&root) {
                 tree.running = tree.running.saturating_sub(1);
@@ -1746,15 +1826,11 @@ impl State {
             let run = self.runs.get_mut(&owner);
             if let Job::Resume(resume) = &job
                 && let Some(retry) = &resume.retry
-                && (retry.cancel.is_cancelled()
-                    || !run.as_ref().is_some_and(|run| {
-                        run.reservation.is_none()
-                            && !run.settling
-                            && run.owned_wait.is_some_and(|end| {
-                                end.evidence
-                                    == fleet_store::broker_delivery::EndEvidence::Waiting(retry.id)
-                            })
-                    }))
+                && !run.as_ref().is_some_and(|run| {
+                    run.reservation.is_none()
+                        && !run.settling
+                        && run.admits(Some(Continuation::Retry(retry)))
+                })
             {
                 continue;
             }
@@ -1773,12 +1849,17 @@ impl State {
                 }
                 continue;
             }
+            let wake = matches!(job, Job::Wake { .. });
             match run {
+                Some(run) if wake && !run.admits(Some(Continuation::Report)) => {
+                    run.wake_queued = false;
+                }
                 Some(run) if run.reservation.is_none() && !run.settlement_pending => {
                     let reservation = run.reserve_slot(issuer).proof();
                     match &job {
                         Job::Wake { .. } => run.wake_queued = false,
                         Job::Spawn(j) => {
+                            run.retry_sender = j.authority.clone().map(|auth| (j.parent, auth));
                             tree.spawning.insert(
                                 j.child,
                                 Spawning {

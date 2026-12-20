@@ -321,8 +321,8 @@ fn validate_component(name: &OsStr) -> io::Result<Vec<u16>> {
     if w.iter().any(|&u| matches!(u, 0 | 0x2F | 0x3A | 0x5C)) {
         return Err(inv("invalid component char"));
     }
-    if is_reserved_device_name(&name.to_string_lossy()) {
-        return Err(inv("reserved device name"));
+    if crate::file_uri::is_invalid_windows_component(&name.to_string_lossy()) {
+        return Err(inv("invalid component"));
     }
     Ok(w)
 }
@@ -1468,11 +1468,15 @@ pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
     abs
 }
 
-/// Reports whether open directory handle `dir` contains zero child entries (excluding `.` and `..`).
+/// Visits direct child entries of open directory handle `dir` (excluding `.` and `..`),
+/// yielding `(name, file_attributes)` until `visit` returns `false`.
 ///
 /// # Errors
 /// Fails if querying directory entries on `dir` via `FileFullDirectoryRestartInfo` fails.
-pub fn dir_is_empty(dir: &File) -> io::Result<bool> {
+pub fn visit_dir_entries(
+    dir: &File,
+    mut visit: impl FnMut(OsString, u32) -> bool,
+) -> io::Result<()> {
     let (head, entry_min, align) = (
         offset_of!(FileFullDirInfo, file_name),
         size_of::<FileFullDirInfo>(),
@@ -1486,7 +1490,7 @@ pub fn dir_is_empty(dir: &File) -> io::Result<bool> {
         if unsafe { GetFileInformationByHandleEx(h, class, buf.as_mut_ptr().cast(), cap) } == 0 {
             let err = io::Error::last_os_error();
             match err.raw_os_error().map(i32::cast_unsigned) {
-                Some(2 | 18) => return Ok(true),
+                Some(2 | 18) => return Ok(()),
                 Some(122 | 234) if buf.len() < 65_536 => {
                     buf.resize(buf.len().saturating_mul(2), 0);
                     continue;
@@ -1501,10 +1505,11 @@ pub fn dir_is_empty(dir: &File) -> io::Result<bool> {
                 return Err(io::Error::other("invalid directory entry alignment"));
             }
             // SAFETY: `off` is 8-byte aligned and `off + size_of::<FileFullDirInfo>() <= bytes`.
-            let (next, nlen) = unsafe {
+            let (next, attrs, nlen) = unsafe {
                 let e = &*buf.as_ptr().add(off / 8).cast::<FileFullDirInfo>();
                 (
                     usize::try_from(e.next_entry_offset).unwrap_or(usize::MAX),
+                    e.file_attributes,
                     usize::try_from(e.file_name_length).unwrap_or(usize::MAX),
                 )
             };
@@ -1516,8 +1521,11 @@ pub fn dir_is_empty(dir: &File) -> io::Result<bool> {
             let wide = unsafe {
                 std::slice::from_raw_parts(buf.as_ptr().cast::<u16>().add(start / 2), nlen / 2)
             };
-            if wide != [u16::from(b'.')] && wide != [u16::from(b'.'), u16::from(b'.')] {
-                return Ok(false);
+            if wide != [u16::from(b'.')]
+                && wide != [u16::from(b'.'), u16::from(b'.')]
+                && !visit(OsString::from_wide(wide), attrs)
+            {
+                return Ok(());
             }
             if next == 0 {
                 break;
@@ -1528,6 +1536,19 @@ pub fn dir_is_empty(dir: &File) -> io::Result<bool> {
                 .ok_or_else(|| io::Error::other("invalid directory entry offset"))?;
         }
     }
+}
+
+/// Reports whether open directory handle `dir` contains zero child entries (excluding `.` and `..`).
+///
+/// # Errors
+/// Fails if querying directory entries on `dir` via `FileFullDirectoryRestartInfo` fails.
+pub fn dir_is_empty(dir: &File) -> io::Result<bool> {
+    let mut empty = true;
+    visit_dir_entries(dir, |_, _| {
+        empty = false;
+        false
+    })?;
+    Ok(empty)
 }
 
 #[cfg(test)]
@@ -2499,5 +2520,43 @@ pub(crate) mod tests {
         let c = AtomicUsize::new(0);
         check_component_long_name_checked(&f, OsStr::new("check.txt"), true, &step(2, &c)).unwrap();
         assert_eq!(c.load(Relaxed), 2);
+    }
+
+    #[test]
+    fn visit_dir_entries_uses_opened_handle_and_supports_early_stop() {
+        let root = tempfile::tempdir().unwrap();
+        let orig = root.path().join("orig");
+        let moved = root.path().join("moved");
+        std::fs::create_dir(&orig).unwrap();
+        std::fs::write(orig.join("alpha.txt"), b"a").unwrap();
+        std::fs::create_dir(orig.join("sub")).unwrap();
+
+        let dir_h = open_dir_walk_no_follow(&orig).unwrap();
+        std::fs::rename(&orig, &moved).unwrap();
+        std::fs::create_dir(&orig).unwrap();
+        std::fs::write(orig.join("replacement.txt"), b"b").unwrap();
+
+        let mut seen = Vec::new();
+        visit_dir_entries(&dir_h, |name, attrs| {
+            seen.push((
+                name.to_string_lossy().into_owned(),
+                (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0,
+            ));
+            true
+        })
+        .unwrap();
+        seen.sort();
+        assert_eq!(
+            seen,
+            vec![("alpha.txt".to_owned(), false), ("sub".to_owned(), true)]
+        );
+
+        let mut stopped = 0usize;
+        visit_dir_entries(&dir_h, |_, _| {
+            stopped += 1;
+            false
+        })
+        .unwrap();
+        assert_eq!(stopped, 1);
     }
 }
