@@ -409,10 +409,8 @@ impl Inner {
             let path = parent.join(slug.as_str());
             if tokio::fs::symlink_metadata(&path).await.is_ok() {
                 if explicit {
-                    return Err(ServiceError::conflict(format!(
-                        "path already exists: {}",
-                        path.display()
-                    )));
+                    let message = format!("path already exists: {}", path.display());
+                    return Err(self.slug_conflict(project, slug, message).await);
                 }
                 continue;
             }
@@ -462,10 +460,11 @@ impl Inner {
                     // looked it up) looks the same as a slug collision.
                     self.project(project.id).await?;
                     if explicit {
-                        return Err(ServiceError::conflict(format!(
+                        let message = format!(
                             "worktree {} already exists in project {}",
                             row.slug, project.slug
-                        )));
+                        );
+                        return Err(self.slug_conflict(project, row.slug, message).await);
                     }
                 }
                 Err(e) => return Err(e.into()),
@@ -474,6 +473,25 @@ impl Inner {
         Err(ServiceError::conflict(
             "could not find a free worktree slug; retry",
         ))
+    }
+
+    async fn slug_conflict(&self, project: &Project, slug: Slug, fallback: String) -> ServiceError {
+        let project_id = project.id;
+        if let Ok(Some(row)) = self
+            .deps
+            .store
+            .read(move |conn| fleet_store::worktrees::get_by_slug(conn, project_id, slug.as_str()))
+            .await
+            && matches!(row.state, WorktreeState::Failed { .. })
+            && !row.origin.is_attached()
+        {
+            return ServiceError::conflict(format!(
+                "retained failed worktree {}/{} reserves this slug; retry with another slug \
+                 or remove it with `fleet wt rm {}`",
+                project.slug, row.slug, row.id
+            ));
+        }
+        ServiceError::conflict(fallback)
     }
 
     /// Phase 2 succeeded: `Ready`, durable, announced, status requested.

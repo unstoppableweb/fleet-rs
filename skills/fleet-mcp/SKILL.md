@@ -308,7 +308,9 @@ Create and change things:
   registration, and only a newly created, unchanged, unused branch. Retrying a
   missing path or its existing `branch` recovers initialization debris; omit
   `base_ref` when reattaching a retained branch. Existing paths and deliberate
-  locks are refused; cleanup failures are reported.
+  locks are refused; cleanup failures are reported. If a failed worktree reserves
+  the requested `slug`, retry with another slug or use `fleet_worktree_remove`
+  with the ID from the conflict to remove the failed worktree first.
 - `fleet_worktree_attach` - track existing worktrees of the user's repository (`paths` and/or `all`).
 - `fleet_worktree_label` - set a worktree's `label` (a name for people, shown instead of its
   branch) or `clear` it. Fleet metadata only: the branch and the checkout are never touched.

@@ -2405,7 +2405,8 @@ async fn a_local_commit_costs_one_status_and_no_tracking_scan() -> TestResult {
 #[tokio::test]
 async fn removing_a_failed_worktree_clears_its_directory_and_frees_the_slug() -> TestResult {
     let env = Env::new().await?;
-    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let source = env.source("repo", 2)?;
+    let project = env.add_project(&source).await?;
     let keep = env.create_wt(project.id).await?.worktree;
     let dir = keep.path.parent().expect("parent").to_owned();
     let failed = fleet_core::model::Worktree {
@@ -2418,41 +2419,61 @@ async fn removing_a_failed_worktree_clears_its_directory_and_frees_the_slug() ->
         },
         ..keep.clone()
     };
-    std::fs::create_dir_all(failed.path.join("sub"))?;
-    std::fs::write(failed.path.join("sub/leftover.txt"), "x")?;
     env.kernel
         .deps
         .store
         .write(fleet_store::WriteCmd::UpsertWorktree(failed.clone()))
         .await?;
     let (kernel, paths, _tmp) = restart(env).await?;
+    let ctx = Env::ctx(None);
+    let create = |slug| {
+        kernel
+            .worktrees
+            .create(&ctx, project.id, Some(slug), None, None)
+    };
 
-    // The slug is blocked by the leftovers ...
-    let blocked = kernel
+    // The row alone reserves the slug, even after checkout cleanup.
+    let blocked = create(failed.slug.clone()).await.expect_err("retained row");
+    assert_eq!(blocked.code, ErrorCode::Conflict);
+    assert!(blocked.message.contains("failed worktree"));
+    assert!(blocked.message.contains(failed.slug.as_str()));
+    assert!(blocked.message.contains("retry with another slug"));
+    let remove = format!("fleet wt rm {}", failed.id);
+    assert!(blocked.message.contains(&remove));
+    assert_eq!(kernel.worktrees.get(failed.id).await?, failed);
+
+    let occupied = create(keep.slug).await.expect_err("healthy checkout");
+    assert_eq!(occupied.code, ErrorCode::Conflict);
+    assert_eq!(
+        occupied.message,
+        format!("path already exists: {}", keep.path.display())
+    );
+
+    // A healthy attached row also reserves a slug without occupying its owned path.
+    let attached = kernel
         .worktrees
-        .create(
-            &Env::ctx(None),
-            project.id,
-            Slug::parse("broken"),
-            None,
-            None,
+        .attach(&ctx, project.id, source, Slug::parse("healthy"))
+        .await?
+        .worktree;
+    let healthy = create(attached.slug).await.expect_err("healthy row");
+    assert_eq!(healthy.code, ErrorCode::Conflict);
+    assert_eq!(
+        healthy.message,
+        format!(
+            "worktree healthy already exists in project {}",
+            project.slug
         )
-        .await;
-    assert_eq!(code(blocked), ErrorCode::Conflict);
-    // ... until the failed row is removed.
+    );
+
+    std::fs::create_dir_all(failed.path.join("sub"))?;
+    std::fs::write(failed.path.join("sub/leftover.txt"), "x")?;
+    let leftovers = create(failed.slug.clone()).await.expect_err("leftovers");
+    assert_eq!(leftovers, blocked);
+    assert!(failed.path.join("sub/leftover.txt").exists());
     kernel.worktrees.remove(failed.id, false).await?;
     assert!(!failed.path.exists(), "leftovers moved to the trash");
     eventually("trash reaped", || async { dir_is_empty(&paths.trash) }).await?;
-    let again = kernel
-        .worktrees
-        .create(
-            &Env::ctx(None),
-            project.id,
-            Slug::parse("broken"),
-            None,
-            None,
-        )
-        .await?;
+    let again = create(failed.slug).await?;
     assert_eq!(again.worktree.path, failed.path);
     assert!(again.worktree.path.join("README").exists());
     Ok(())
