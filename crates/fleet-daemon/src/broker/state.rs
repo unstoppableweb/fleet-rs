@@ -1214,6 +1214,7 @@ enum MailPhase {
 pub(crate) enum MailVerdict {
     Sent,
     Refused,
+    Cancelled,
     Unknown,
 }
 
@@ -2381,6 +2382,12 @@ mod tests {
                 MailPhase::InputCommitted => true,
                 _ => panic!("expected a held or committed mail claim"),
             }
+        }
+
+        pub(in crate::broker) fn mail_idle_pending(&self, session: SessionId) -> bool {
+            self.mail_claims
+                .get(&session)
+                .is_some_and(|claim| claim.idle_pending)
         }
 
         pub(in crate::broker) fn mail_submission(

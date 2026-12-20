@@ -1224,6 +1224,92 @@ async fn acp_cancelled_mail_retires_once_and_leaves_the_tail() {
 }
 
 #[tokio::test]
+async fn acp_late_worker_cancellation_wakes_the_unsent_tail() {
+    Box::pin(acp_late_mail_cancellation(false)).await;
+}
+
+#[tokio::test]
+async fn acp_late_report_carrier_cancellation_wakes_the_unsent_tail() {
+    Box::pin(acp_late_mail_cancellation(true)).await;
+}
+
+async fn acp_late_mail_cancellation(carrier: bool) {
+    use fleet_core::event::{EventKind, Provenance, TurnOutcome};
+
+    let (rig, root, mut attempts) = Box::pin(acp_mail_fixture(false)).await;
+    queue_peer_mail(&rig, root, "head");
+    let (turn, echo) = if carrier {
+        rig.report(root, SessionId::new());
+        let (turn, echo) = tokio::join!(Box::pin(rig.send(root, "read the report")), async {
+            let attempt = retry_dispatch(&mut attempts).await;
+            assert_eq!(attempt.input.content.len(), 3);
+            assert!(
+                matches!(&attempt.input.content[1], ContentBlock::Text { text } if text.contains("head"))
+            );
+            queue_peer_mail(&rig, root, "tail");
+            attempt.reply.send(Ok(())).unwrap();
+            attempt.input.echo_id()
+        });
+        acp_mail_event(
+            &rig,
+            root,
+            HarnessEvent::Event(EventKind::TurnStarted {
+                turn,
+                provenance: Provenance::Human,
+            }),
+        )
+        .await;
+        (turn, echo)
+    } else {
+        rig.inner().after_idle(root);
+        let attempt = retry_dispatch(&mut attempts).await;
+        assert_acp_mail(&attempt, "head");
+        let echo = attempt.input.echo_id();
+        queue_peer_mail(&rig, root, "tail");
+        (enqueue_acp_worker(&rig, root, attempt).await, echo)
+    };
+    Box::pin(rig.kernel.sessions.interrupt(root)).await.unwrap();
+    assert_eq!(
+        acp_mail_event(
+            &rig,
+            root,
+            HarnessEvent::LocalTurnEnd {
+                turn,
+                outcome: TurnOutcome::Interrupted,
+                usage: None,
+            },
+        )
+        .await,
+        0
+    );
+    mail_step(
+        "the idle wake reaches the claim",
+        drain_broker_events(rig.inner()),
+    )
+    .await;
+    assert!(rig.inner().state.lock().mail_idle_pending(root));
+    assert_eq!(mail_queue(&rig, root), ["head", "tail"]);
+    assert!(attempts.try_recv().is_err());
+    let cancelled = || HarnessEvent::InputDeliveryUnknown {
+        echo,
+        cancelled: true,
+    };
+    assert_eq!(acp_mail_event(&rig, root, cancelled()).await, 1);
+    assert_eq!(acp_mail_event(&rig, root, cancelled()).await, 0);
+    let tail = retry_dispatch(&mut attempts).await;
+    assert_acp_mail(&tail, "tail");
+    let tail_echo = tail.input.echo_id();
+    enqueue_acp_worker(&rig, root, tail).await;
+    assert_eq!(
+        acp_mail_event(&rig, root, mail_receipt(tail_echo, true)).await,
+        0
+    );
+    assert_eq!(mail_queue(&rig, root), Vec::<String>::new());
+    assert!(attempts.try_recv().is_err());
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
 async fn acp_stop_after_cancelled_mail_invalidates_the_next_worker() {
     for scope in [StopScope::Session, StopScope::Tree] {
         Box::pin(acp_end_after_mail_cancellation(Some(scope))).await;
@@ -1351,6 +1437,68 @@ async fn acp_actor_drop_retires_pending_mail_and_preserves_the_tail() {
     assert!(rig.inner().state.lock().mail_submission(root).is_none());
     assert_eq!(mail_queue(&rig, root), ["tail"]);
     Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
+async fn acp_person_send_reopens_after_preflight_or_dispatch_close() {
+    Box::pin(acp_send_across_close(false)).await;
+}
+
+#[tokio::test]
+async fn acp_scheduled_send_reopens_after_preflight_or_dispatch_close() {
+    Box::pin(acp_send_across_close(true)).await;
+}
+
+async fn acp_send_across_close(scheduled: bool) {
+    for preflight in [true, false] {
+        let agent = if preflight {
+            "fake:dispatch_gate=1,close_at_preflight=1"
+        } else {
+            "fake:dispatch_gate=1"
+        };
+        let (rig, root, mut attempts) = Box::pin(acp_mail_fixture_with_agent(false, agent)).await;
+        let sessions = &rig.kernel.sessions;
+        let previous = sessions.mail_actor(root).unwrap();
+        let send = async {
+            if !scheduled {
+                return Box::pin(rig.send(root, "person input")).await;
+            }
+            let reserved = TurnId::new();
+            let sent = Box::pin(sessions.send_turn_scheduled(
+                &RequestCtx::internal(),
+                root,
+                TurnInput::text("person input"),
+                &fleet_protocol::request::SendOptions::default(),
+                fleet_core::event::Provenance::Human,
+                reserved,
+                None,
+            ))
+            .await
+            .unwrap();
+            assert_eq!(sent, reserved);
+            sent
+        };
+        let (turn, reopened) = tokio::join!(send, async {
+            if !preflight {
+                let first = retry_dispatch(&mut attempts).await;
+                first
+                    .reply
+                    .send(Err(HarnessError::Closed.not_dispatched()))
+                    .unwrap();
+                let sink = rig.probe.sink(root);
+                assert!(sink.try_send(HarnessEvent::Exited { error: None }));
+            }
+            let retry = retry_dispatch(&mut attempts).await;
+            assert_ne!(sessions.mail_actor(root).unwrap(), previous);
+            assert_acp_mail(&retry, "person input");
+            retry.reply.send(Ok(())).unwrap();
+            retry.turn
+        });
+        assert_eq!(turn, reopened);
+        rig.turn_ended(root, turn).await;
+        assert!(attempts.try_recv().is_err());
+        Box::pin(rig.kernel.shutdown()).await;
+    }
 }
 
 #[tokio::test]
@@ -3727,6 +3875,12 @@ impl HarnessDriver for ControlledFake {
             .agent
             .as_deref()
             .is_some_and(|agent| agent.contains("local_ack=1"));
+        let preflight_exit = spec
+            .harness
+            .agent
+            .as_deref()
+            .filter(|agent| spec.resume.is_none() && agent.contains("close_at_preflight=1"))
+            .map(|_| sink.clone());
         let report_steer = spec
             .harness
             .agent
@@ -3782,6 +3936,7 @@ impl HarnessDriver for ControlledFake {
                 stage_timeout: Arc::clone(&self.stage_timeout),
                 dispatch,
                 local_ack,
+                preflight_exit,
                 report_steer,
                 interrupt: Arc::clone(&self.interrupt),
                 retry_failures: AtomicUsize::new(retry_failures),
@@ -3825,6 +3980,7 @@ struct GatedHarness {
     stage_timeout: Arc<Mutex<Option<SessionId>>>,
     dispatch: Option<tokio::sync::mpsc::UnboundedSender<DispatchAttempt>>,
     local_ack: bool,
+    preflight_exit: Option<EventSink>,
     report_steer: Option<tokio::sync::mpsc::UnboundedSender<ReportSteerAttempt>>,
     interrupt: InterruptProbe,
     retry_failures: AtomicUsize,
@@ -3865,6 +4021,10 @@ impl HarnessSession for GatedHarness {
     }
 
     fn preflight_turn(&self, input: &TurnInput) -> Result<(), HarnessError> {
+        if let Some(sink) = &self.preflight_exit {
+            assert!(sink.try_send(HarnessEvent::Exited { error: None }));
+            return Err(HarnessError::Closed.not_dispatched());
+        }
         self.handle.preflight_turn(input)
     }
 

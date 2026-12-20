@@ -216,19 +216,25 @@ impl From<ServiceError> for CallError {
 }
 
 impl From<HarnessError> for CallError {
-    fn from(e: HarnessError) -> Self {
-        match e {
-            HarnessError::Closed => Self::Gone,
-            HarnessError::Busy => Self::Busy(ServiceError::from(HarnessError::Busy)),
-            HarnessError::NotDispatched(ref cause) if matches!(**cause, HarnessError::Busy) => {
-                Self::Busy(e.into())
-            }
-            other => Self::Rejected(other.into()),
-        }
+    fn from(error: HarnessError) -> Self {
+        Self::from_harness(error, false)
     }
 }
 
 impl CallError {
+    fn from_harness(error: HarnessError, worker_mail: bool) -> Self {
+        match error {
+            HarnessError::Closed => Self::Gone,
+            HarnessError::Busy => Self::Busy(error.into()),
+            HarnessError::NotDispatched(ref cause) => match **cause {
+                HarnessError::Closed if !worker_mail => Self::Gone,
+                HarnessError::Busy => Self::Busy(error.into()),
+                _ => Self::Rejected(error.into()),
+            },
+            _ => Self::Rejected(error.into()),
+        }
+    }
+
     /// The error to surface to a client when retrying is not possible.
     pub(super) fn into_service(self, session: SessionId) -> ServiceError {
         match self {
@@ -3210,6 +3216,19 @@ impl Actor {
         Ok(())
     }
 
+    fn scheduled_close_before_dispatch(&self) -> CallError {
+        if self.env.is_closing() {
+            return ServiceError::shutting_down().into();
+        }
+        let error = ServiceError::from(HarnessError::Closed).not_sent();
+        let row = self.live.row.lock();
+        if row.harness.kind == HarnessKind::Acp && self.caps.resume && row.native.id.is_some() {
+            error.unsent(UnsentCause::ParkBeforeDispatch).into()
+        } else {
+            error.into()
+        }
+    }
+
     /// Select delivery and check its predicate while no other command can run.
     async fn send_turn(
         &mut self,
@@ -3406,10 +3425,13 @@ impl Actor {
                     .into())
             }
         } else if let Err(error) = self.live.handle.preflight_turn(&input) {
-            Err(if continuation || scheduled {
+            let closed = matches!(&error, HarnessError::NotDispatched(cause) if matches!(**cause, HarnessError::Closed));
+            Err(if scheduled && closed {
+                self.scheduled_close_before_dispatch()
+            } else if continuation || scheduled {
                 ServiceError::from(error).not_sent().into()
             } else {
-                match CallError::from(error) {
+                match CallError::from_harness(error, additions.mail.is_some()) {
                     CallError::Rejected(error) if additions.dispatch_fence.is_some() => {
                         error.not_sent().into()
                     }
@@ -3458,7 +3480,13 @@ impl Actor {
                 .map_err(|failed| {
                     ended_unsent = failed.outcome == StartOutcome::EndedUnsent;
                     known_unsent = failed.outcome != StartOutcome::Ambiguous;
-                    if scheduled && !matches!(failed.error, CallError::Busy(_) | CallError::Reopen)
+                    if scheduled
+                        && (ended_unsent || failed.outcome == StartOutcome::Refused)
+                        && matches!(failed.error, CallError::Gone)
+                    {
+                        self.scheduled_close_before_dispatch()
+                    } else if scheduled
+                        && !matches!(failed.error, CallError::Busy(_) | CallError::Reopen)
                     {
                         failed.delivery_error(self.id).into()
                     } else if continuation
@@ -3736,12 +3764,14 @@ impl Actor {
         self.live
             .handle
             .preflight_turn(&first.preflight_input)
-            .map_err(|error| match CallError::from(error) {
-                CallError::Rejected(error) if first.dispatch_fence.is_some() => {
-                    CallError::Rejected(error.not_sent())
-                }
-                other => other,
-            })?;
+            .map_err(
+                |error| match CallError::from_harness(error, first.mail.is_some()) {
+                    CallError::Rejected(error) if first.dispatch_fence.is_some() => {
+                        CallError::Rejected(error.not_sent())
+                    }
+                    other => other,
+                },
+            )?;
         #[cfg(feature = "test-support")]
         if self.env.force_reopen.swap(false, Ordering::SeqCst) {
             return Err(CallError::Reopen.into());
@@ -5006,7 +5036,7 @@ impl Actor {
                         hooks.uncharged_turn_released(self.id, turn, true);
                     }
                     return Err(StartFailed {
-                        error: error.into(),
+                        error: CallError::from_harness(error, worker_mail),
                         outcome: StartOutcome::EndedUnsent,
                     });
                 }
@@ -5050,7 +5080,7 @@ impl Actor {
                 error: if matches!(error, HarnessError::AuthorityChanged) {
                     CallError::Rejected(authority_unsettled().not_sent())
                 } else {
-                    error.into()
+                    CallError::from_harness(error, worker_mail)
                 },
                 outcome,
             });
@@ -5708,8 +5738,13 @@ impl Actor {
         match verdict {
             MailVerdict::Sent => claim.commit(),
             MailVerdict::Refused => claim.provider_refused(),
-            MailVerdict::Unknown => {
-                claim.retire_unknown_mail();
+            MailVerdict::Cancelled | MailVerdict::Unknown => {
+                let wake_tail = verdict == MailVerdict::Cancelled
+                    && !ending
+                    && !self.finished
+                    && self.closing.is_none()
+                    && !self.env.is_closing();
+                claim.retire_unknown_mail(wake_tail);
                 self.emitter.emit(EventKind::Notice {
                     notice: Notice {
                         severity: Severity::Warning,
@@ -7943,9 +7978,11 @@ impl Actor {
                 }
             }
             HarnessEvent::InputDeliveryUnknown { echo, cancelled } => {
-                self.on_acp_mail_receipt(echo, MailVerdict::Unknown);
                 if cancelled {
+                    self.on_acp_mail_receipt(echo, MailVerdict::Cancelled);
                     Box::pin(self.on_input_settled(echo, None)).await;
+                } else {
+                    self.on_acp_mail_receipt(echo, MailVerdict::Unknown);
                 }
             }
             HarnessEvent::LocalTurnEnd {
