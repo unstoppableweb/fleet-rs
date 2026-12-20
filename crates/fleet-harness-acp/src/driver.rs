@@ -198,6 +198,10 @@ impl std::fmt::Debug for Changed {
 }
 
 impl Changed {
+    pub(crate) fn set(&self, changed: ListChanged) {
+        *self.0.lock() = Some(changed);
+    }
+
     /// Calls the callback (outside the lock).
     pub(crate) fn notify(&self) {
         let callback = self.0.lock().clone();
@@ -926,7 +930,7 @@ impl HarnessDriver for AcpDriver {
     }
 
     fn on_list_changed(&self, changed: ListChanged) {
-        *self.changed.0.lock() = Some(changed);
+        self.changed.set(changed);
     }
 
     fn agents(&self) -> Vec<AgentInfo> {
