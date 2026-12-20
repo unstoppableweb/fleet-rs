@@ -592,7 +592,10 @@ impl Attachments {
             if let Some((index, scope)) = receiver {
                 index.reference_checkout(location.path(), scope.owner, &scope.cwd)?;
             }
-            let real = location.attachment(&home, session).map_err(read_failure)?;
+            let admitted = location
+                .admit_attachment(&home, session)
+                .map_err(read_failure)?;
+            let real = admitted.path().to_path_buf();
             let leaf = real.file_name();
             let staging = (real.parent() == Some(staged.as_path()))
                 .then(|| dir.child(STAGED))
@@ -602,8 +605,15 @@ impl Attachments {
                 .as_ref()
                 .or_else(|| (real.parent() == Some(&dir.path)).then_some(&dir));
             let source = match owned {
-                Some(parent) => parent.entry(leaf.ok_or_else(refused_reference)?),
-                None => fleet_core::attachment::paths::open_regular(&real),
+                Some(parent) => {
+                    parent
+                        .entry(leaf.ok_or_else(refused_reference)?)
+                        .and_then(|file| {
+                            admitted.verify_file(&file)?;
+                            Ok(file)
+                        })
+                }
+                None => admitted.open_regular(),
             }
             .map_err(|error| {
                 if error.kind() == io::ErrorKind::IsADirectory {
@@ -614,6 +624,7 @@ impl Attachments {
                     read_failure(error)
                 }
             })?;
+            drop(admitted);
             let meta = source.metadata().map_err(read_failure)?;
             if meta.len() > MAX_FILE_BYTES {
                 return Err(ServiceError::invalid(format!(

@@ -184,7 +184,7 @@ impl Inner {
         path: &str,
         max: usize,
     ) -> Result<String, ToolError> {
-        use fleet_core::attachment::paths::{SourceLocation, open_regular};
+        use fleet_core::attachment::paths::SourceLocation;
 
         let unreadable = || ToolError::invalid("prompt_file_unreadable");
         let path = PathBuf::from(path);
@@ -212,8 +212,11 @@ impl Inner {
                 return None;
             }
             let allowed = index.reference_checkout(real, owner, &cwd).ok()?;
-            let real = location.reference(&home, allowed.as_deref()).ok()??;
-            let file = open_regular(&real).ok()?;
+            let file = location
+                .admit_reference(&home, allowed.as_deref())
+                .ok()??
+                .open_regular()
+                .ok()?;
             let mut text = String::new();
             file.take(max as u64 + 1).read_to_string(&mut text).ok()?;
             (text.len() <= max && !text.trim().is_empty()).then_some(text)
