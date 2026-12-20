@@ -270,10 +270,17 @@ impl Connector {
                     LiveLockHolder::Unlocked => {
                         return Err(ClientError::NotRunning(paths.socket.clone()));
                     }
-                    LiveLockHolder::Unbound => {
-                        return Err(ClientError::ServerIdentity(
-                            "daemon instance lock is unbound".into(),
+                    LiveLockHolder::Starting => {
+                        return Err(ClientError::io(
+                            "daemon instance lock is updating",
+                            acl::outdated_pipe_server_publishing(),
                         ));
+                    }
+                    LiveLockHolder::Unbound => {
+                        return Err(crate::paths::unbound_lock_identity_error());
+                    }
+                    LiveLockHolder::UnsupportedFormat => {
+                        return Err(crate::paths::unsupported_lock_format_error());
                     }
                     LiveLockHolder::Bound(h) => h,
                 }
@@ -303,14 +310,22 @@ impl Connector {
             ));
         };
         if pipe_name != std::path::Path::new(&holder.pipe) {
-            return Err(ClientError::ServerIdentity(
-                "persisted named pipe path does not match daemon lock".into(),
-            ));
+            return Err(pipe_mismatch_error(
+                paths,
+                deadline,
+                &holder,
+                "persisted named pipe path does not match daemon lock",
+            )
+            .await);
         }
         if discovery.socket != pipe_name {
-            return Err(ClientError::ServerIdentity(
-                "discovery pipe path does not match run/pipe-name".into(),
-            ));
+            return Err(pipe_mismatch_error(
+                paths,
+                deadline,
+                &holder,
+                "discovery pipe path does not match run/pipe-name",
+            )
+            .await);
         }
         let token = self.resolve_token(paths.read_token_until(deadline).await)?;
         let (stream, server_pid, server_handle) =
@@ -342,6 +357,43 @@ impl Connector {
     /// [`SpawnOptions`] and the crate docs for the spawn protocol.
     pub async fn connect_or_spawn(&self, spawn: &SpawnOptions) -> Result<Client> {
         crate::spawn::connect_or_spawn(self, spawn).await
+    }
+}
+
+#[cfg(windows)]
+async fn pipe_mismatch_error(
+    paths: &Paths,
+    deadline: tokio::time::Instant,
+    holder: &fleet_core::win_ipc_acl::LockHolder,
+    stable_msg: &str,
+) -> ClientError {
+    use crate::paths::{
+        LiveLockHolder, unbound_lock_identity_error, unsupported_lock_format_error,
+    };
+    use fleet_core::win_ipc_acl as acl;
+    match paths.read_live_lock_holder_until(deadline).await {
+        Ok(LiveLockHolder::Unlocked) => ClientError::NotRunning(paths.socket.clone()),
+        Ok(LiveLockHolder::Starting) => ClientError::io(
+            "daemon instance lock is updating",
+            acl::outdated_pipe_server_publishing(),
+        ),
+        Ok(LiveLockHolder::Unbound) => unbound_lock_identity_error(),
+        Ok(LiveLockHolder::UnsupportedFormat) => unsupported_lock_format_error(),
+        Ok(LiveLockHolder::Bound(fresh)) if fresh != *holder => {
+            if fresh.pid == holder.pid {
+                ClientError::io(
+                    "daemon rotated pipe",
+                    acl::outdated_pipe_server_publishing(),
+                )
+            } else {
+                ClientError::io(
+                    "verify lock holder pid",
+                    acl::outdated_pipe_server_pid(holder.pid, fresh.pid),
+                )
+            }
+        }
+        Ok(LiveLockHolder::Bound(_)) => ClientError::ServerIdentity(stable_msg.into()),
+        Err(err) => err,
     }
 }
 

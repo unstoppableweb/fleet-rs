@@ -100,26 +100,24 @@ fn already_running_socket(dir_h: &File, lock_path: &Path) -> PathBuf {
         .unwrap_or_else(|| lock_path.to_owned())
 }
 
-/// Opens `run/fleetd.lock` with `FILE_SHARE_READ` only, retrying sharing
-/// violations within `budget` and returning the remaining retry budget.
+/// Opens `run/fleetd.lock` with `FILE_SHARE_READ` only and takes the exclusive
+/// instance-ownership byte-range lock (`INSTANCE_MARKER_OFFSET`) within `budget`.
 #[cfg(windows)]
-pub(super) async fn open_lock_file_exclusive(
+pub(super) async fn acquire_instance_lock_file(
     dir_h: &File,
     dir: &Path,
     budget: Duration,
-) -> Result<(File, Duration), ServerError> {
+) -> Result<File, ServerError> {
+    use fleet_core::win_ipc_acl::{
+        INSTANCE_MARKER_LEN, INSTANCE_MARKER_OFFSET, open_exclusive_lock_file_in_dir,
+        try_lock_range,
+    };
     let path = dir.join(LOCK_FILE);
     let deadline = tokio::time::Instant::now() + budget;
-    loop {
-        match fleet_core::win_ipc_acl::open_exclusive_lock_file_in_dir(
-            dir_h,
-            LOCK_FILE.as_ref(),
-            std::time::Instant::now(),
-        ) {
-            Ok(file) => {
-                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-                return Ok((file, rem));
-            }
+    let file = loop {
+        match open_exclusive_lock_file_in_dir(dir_h, LOCK_FILE.as_ref(), std::time::Instant::now())
+        {
+            Ok(file) => break file,
             Err(e) if e.raw_os_error() == Some(32) => {
                 if tokio::time::Instant::now() >= deadline {
                     return Err(ServerError::AlreadyRunning {
@@ -133,25 +131,57 @@ pub(super) async fn open_lock_file_exclusive(
             }
             Err(e) => return Err(ServerError::io("open lock file", &path, e)),
         }
+    };
+    loop {
+        match try_lock_range(&file, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, true) {
+            Ok(true) => return Ok(file),
+            Ok(false) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(ServerError::AlreadyRunning {
+                        socket: already_running_socket(dir_h, &path),
+                    });
+                }
+                tokio::time::sleep_until(
+                    (tokio::time::Instant::now() + Duration::from_millis(10)).min(deadline),
+                )
+                .await;
+            }
+            Err(e) => return Err(ServerError::io("lock run dir", &path, e)),
+        }
     }
 }
 
-/// Acquires the exclusive byte-range marker lock on `run/fleetd.lock`,
-/// retrying lock violations within `budget`.
+/// Releases a byte-range lock on `run/fleetd.lock` when dropped.
 #[cfg(windows)]
-pub(super) fn lock_marker_exclusive_blocking(
+pub(super) struct RangeUnlockGuard<'a>(&'a File, u64, u64);
+
+#[cfg(windows)]
+impl Drop for RangeUnlockGuard<'_> {
+    fn drop(&mut self) {
+        let _ = fleet_core::win_ipc_acl::unlock_range(self.0, self.1, self.2);
+    }
+}
+
+/// Acquires an exclusive byte-range lock on `run/fleetd.lock`, retrying lock
+/// violations within `budget` and returning the remaining budget.
+#[cfg(windows)]
+pub(super) fn lock_range_exclusive_blocking(
     dir_h: &File,
     dir: &Path,
     file: &File,
+    offset: u64,
+    len: u64,
     budget: Duration,
-) -> Result<(), ServerError> {
-    use fleet_core::win_ipc_acl::{LOCK_MARKER_LEN, LOCK_MARKER_OFFSET, try_lock_range};
+) -> Result<Duration, ServerError> {
+    use fleet_core::win_ipc_acl::try_lock_range;
     let path = dir.join(LOCK_FILE);
     let deadline = std::time::Instant::now() + budget;
     let mut delay_ms = 0u64;
     loop {
-        match try_lock_range(file, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, true) {
-            Ok(true) => return Ok(()),
+        match try_lock_range(file, offset, len, true) {
+            Ok(true) => {
+                return Ok(deadline.saturating_duration_since(std::time::Instant::now()));
+            }
             Ok(false) => {
                 let now = std::time::Instant::now();
                 let Some(rem) = deadline.checked_duration_since(now) else {
@@ -175,6 +205,50 @@ pub(super) fn lock_marker_exclusive_blocking(
             Err(e) => return Err(ServerError::io("lock run dir", &path, e)),
         }
     }
+}
+
+/// Acquires the exclusive `[0, 4096)` payload write lock on `run/fleetd.lock`.
+#[cfg(windows)]
+pub(super) fn lock_holder_write_guard<'a>(
+    dir_h: &File,
+    dir: &Path,
+    file: &'a File,
+    budget: Duration,
+) -> Result<(RangeUnlockGuard<'a>, Duration), ServerError> {
+    use fleet_core::win_ipc_acl::{LOCK_HOLDER_LEN, LOCK_HOLDER_OFFSET};
+    let rem = lock_range_exclusive_blocking(
+        dir_h,
+        dir,
+        file,
+        LOCK_HOLDER_OFFSET,
+        LOCK_HOLDER_LEN,
+        budget,
+    )?;
+    Ok((
+        RangeUnlockGuard(file, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN),
+        rem,
+    ))
+}
+
+/// Acquires the exclusive byte-range holder-readiness marker lock on `run/fleetd.lock`,
+/// retrying lock violations within `budget`.
+#[cfg(windows)]
+pub(super) fn lock_marker_exclusive_blocking(
+    dir_h: &File,
+    dir: &Path,
+    file: &File,
+    budget: Duration,
+) -> Result<(), ServerError> {
+    use fleet_core::win_ipc_acl::{LOCK_MARKER_LEN, LOCK_MARKER_OFFSET};
+    lock_range_exclusive_blocking(
+        dir_h,
+        dir,
+        file,
+        LOCK_MARKER_OFFSET,
+        LOCK_MARKER_LEN,
+        budget,
+    )
+    .map(|_| ())
 }
 
 /// Whether something is accepting connections on the Unix socket at `path`.
@@ -727,8 +801,10 @@ mod tests {
     #[tokio::test]
     async fn concurrent_client_shared_probes_do_not_cause_false_already_running() {
         use fleet_core::win_ipc_acl::{
-            LOCK_MARKER_LEN, LOCK_MARKER_OFFSET, LockHolder, SHARING_RETRY_BUDGET,
-            open_private_read_until, read_lock_holder_bytes, try_lock_range, unlock_range,
+            FULL_LOCK_PROBE_LEN, FULL_LOCK_PROBE_OFFSET, INSTANCE_MARKER_LEN,
+            INSTANCE_MARKER_OFFSET, LOCK_HOLDER_LEN, LOCK_HOLDER_OFFSET, LOCK_MARKER_LEN,
+            LOCK_MARKER_OFFSET, LockHolder, SHARING_RETRY_BUDGET, open_private_read_until,
+            read_lock_holder_bytes, try_lock_range, unlock_range,
         };
         use std::sync::{
             Arc,
@@ -747,9 +823,26 @@ mod tests {
             while !st.load(Ordering::Acquire) {
                 let dl = std::time::Instant::now() + SHARING_RETRY_BUDGET;
                 if let Ok(f) = open_private_read_until(&p_lp, dl) {
-                    if let Ok(true) = try_lock_range(&f, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, false)
+                    if let Ok(true) = try_lock_range(&f, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, false)
                     {
-                        let _ = unlock_range(&f, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN);
+                        if let Ok(true) =
+                            try_lock_range(&f, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, false)
+                        {
+                            let _ = unlock_range(&f, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN);
+                        } else {
+                            let _ = read_lock_holder_bytes(&f);
+                            if let Ok(true) =
+                                try_lock_range(&f, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, false)
+                            {
+                                let _ = unlock_range(&f, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN);
+                            }
+                        }
+                        if let Ok(true) =
+                            try_lock_range(&f, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, false)
+                        {
+                            let _ = unlock_range(&f, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN);
+                        }
+                        let _ = unlock_range(&f, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN);
                     }
                     cnt.fetch_add(1, Ordering::Release);
                 }
@@ -777,7 +870,14 @@ mod tests {
             );
             let rd = open_private_read_until(&lp, std::time::Instant::now() + SHARING_RETRY_BUDGET)
                 .unwrap();
+            assert!(
+                !try_lock_range(&rd, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, false).unwrap()
+            );
             assert!(!try_lock_range(&rd, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, false).unwrap());
+            assert!(
+                try_lock_range(&rd, FULL_LOCK_PROBE_OFFSET, FULL_LOCK_PROBE_LEN, false).unwrap()
+            );
+            unlock_range(&rd, FULL_LOCK_PROBE_OFFSET, FULL_LOCK_PROBE_LEN).unwrap();
             let raw = read_lock_holder_bytes(&rd).unwrap().unwrap();
             let holder = LockHolder::parse(&raw).expect("valid lock holder");
             assert_eq!(holder.pid, std::process::id());

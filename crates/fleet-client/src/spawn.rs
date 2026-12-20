@@ -584,6 +584,19 @@ fn should_retry_connect(error: &ClientError, budget: &mut AuthBudget) -> bool {
 }
 
 #[cfg(windows)]
+fn live_lock_is_held(holder: &crate::paths::LiveLockHolder) -> Result<bool> {
+    use crate::paths::{
+        LiveLockHolder, unbound_lock_identity_error, unsupported_lock_format_error,
+    };
+    match holder {
+        LiveLockHolder::Bound(_) | LiveLockHolder::Starting => Ok(true),
+        LiveLockHolder::Unlocked => Ok(false),
+        LiveLockHolder::Unbound => Err(unbound_lock_identity_error()),
+        LiveLockHolder::UnsupportedFormat => Err(unsupported_lock_format_error()),
+    }
+}
+
+#[cfg(windows)]
 async fn poll_child_exit(
     paths: &Paths,
     child: &mut Child,
@@ -592,22 +605,13 @@ async fn poll_child_exit(
     deadline: Instant,
     timeout_error: &impl Fn() -> ClientError,
 ) -> Result<()> {
-    use crate::paths::LiveLockHolder;
     if exited.is_none()
         && let Ok(Some(status)) = child.try_wait()
     {
         // After AlreadyRunning, wait while another daemon holds the lock,
         // including during a long pre-migration backup.
         let holder = read_live_lock_holder_until(paths, deadline, timeout_error).await?;
-        let locked = match holder {
-            LiveLockHolder::Bound(_) => true,
-            LiveLockHolder::Unlocked => false,
-            LiveLockHolder::Unbound => {
-                return Err(ClientError::ServerIdentity(
-                    "daemon instance lock is unbound".into(),
-                ));
-            }
-        };
+        let locked = live_lock_is_held(&holder)?;
         *other_daemon_holds_lock = locked
             || read_tail_bounded(stderr_path(paths))
                 .await
@@ -637,7 +641,16 @@ fn poll_child_exit(
 }
 
 #[cfg(test)]
-pub(crate) type WaitHook = ([tokio::sync::Notify; 4], std::sync::atomic::AtomicBool);
+#[derive(Default)]
+pub(crate) struct WaitHook {
+    pub(crate) n: [tokio::sync::Notify; 4],
+    #[cfg(windows)]
+    pub(crate) pause: std::sync::atomic::AtomicBool,
+    #[cfg(windows)]
+    pub(crate) outdated_seen: std::sync::atomic::AtomicUsize,
+    #[cfg(windows)]
+    pub(crate) budget_retries_after_outdated: std::sync::atomic::AtomicU8,
+}
 #[cfg(test)]
 tokio::task_local! { pub(crate) static WAIT_HOOK: std::sync::Arc<WaitHook>; }
 
@@ -809,7 +822,7 @@ pub(crate) async fn wait_for_daemon(
     timeout_error: impl Fn() -> ClientError,
 ) -> Result<Client> {
     #[cfg(test)]
-    let _ = WAIT_HOOK.try_with(|h| h.0[0].notify_one());
+    let _ = WAIT_HOOK.try_with(|h| h.n[0].notify_one());
     let mut delay = POLL_START;
     let mut exited: Option<(ExitStatus, Instant)> = None;
     let mut other_daemon_holds_lock = false;
@@ -858,10 +871,15 @@ pub(crate) async fn wait_for_daemon(
                             }
                             None
                         }
+                        LiveLockHolder::Starting => {
+                            other_daemon_holds_lock = true;
+                            None
+                        }
                         LiveLockHolder::Unbound => {
-                            return Err(ClientError::ServerIdentity(
-                                "daemon instance lock is unbound".into(),
-                            ));
+                            return Err(crate::paths::unbound_lock_identity_error());
+                        }
+                        LiveLockHolder::UnsupportedFormat => {
+                            return Err(crate::paths::unsupported_lock_format_error());
                         }
                         LiveLockHolder::Bound(holder) => {
                             other_daemon_holds_lock = true;
@@ -886,10 +904,10 @@ pub(crate) async fn wait_for_daemon(
                         if let Some(holder) = handoff_holder {
                             #[cfg(test)]
                             if let Ok(h) = WAIT_HOOK.try_with(std::sync::Arc::clone)
-                                && h.1.swap(false, std::sync::atomic::Ordering::AcqRel)
+                                && h.pause.swap(false, std::sync::atomic::Ordering::AcqRel)
                             {
-                                h.0[2].notify_one();
-                                h.0[3].notified().await;
+                                h.n[2].notify_one();
+                                h.n[3].notified().await;
                             }
                             let alive = client
                                 .server_process()
@@ -908,14 +926,23 @@ pub(crate) async fn wait_for_daemon(
                                 }
                             } else {
                                 drop(client);
-                                if fresh == LiveLockHolder::Unlocked {
-                                    return Err(ClientError::NotRunning(
+                                return match fresh {
+                                    LiveLockHolder::Unlocked => Err(ClientError::NotRunning(
                                         connector.paths().socket.clone(),
-                                    ));
-                                }
-                                return Err(ClientError::ServerIdentity(
-                                    "daemon lock holder changed during startup handoff".into(),
-                                ));
+                                    )),
+                                    LiveLockHolder::Unbound => {
+                                        Err(crate::paths::unbound_lock_identity_error())
+                                    }
+                                    LiveLockHolder::UnsupportedFormat => {
+                                        Err(crate::paths::unsupported_lock_format_error())
+                                    }
+                                    LiveLockHolder::Starting | LiveLockHolder::Bound(_) => {
+                                        Err(ClientError::ServerIdentity(
+                                            "daemon lock holder changed during startup handoff"
+                                                .into(),
+                                        ))
+                                    }
+                                };
                             }
                         } else if client.is_connected() {
                             return Ok(client);
@@ -923,7 +950,18 @@ pub(crate) async fn wait_for_daemon(
                             return Err(disc(Some(&client)));
                         }
                     }
-                    Ok(Err(error)) if should_retry_connect(&error, budget) => {}
+                    Ok(Err(error)) if should_retry_connect(&error, budget) => {
+                        #[cfg(test)]
+                        if error.is_outdated_discovery() {
+                            let _ = WAIT_HOOK.try_with(|h| {
+                                h.outdated_seen
+                                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                h.budget_retries_after_outdated
+                                    .store(budget.retries, std::sync::atomic::Ordering::Release);
+                                h.n[1].notify_one();
+                            });
+                        }
+                    }
                     Ok(Err(error)) => return Err(error),
                 }
             }
@@ -943,18 +981,9 @@ pub(crate) async fn wait_for_daemon(
         // retaining Some even after exit prevents any second launch.
         if child.is_none() {
             #[cfg(windows)]
-            let locked =
-                match read_live_lock_holder_until(connector.paths(), deadline, &timeout_error)
-                    .await?
-                {
-                    crate::paths::LiveLockHolder::Bound(_) => true,
-                    crate::paths::LiveLockHolder::Unlocked => false,
-                    crate::paths::LiveLockHolder::Unbound => {
-                        return Err(ClientError::ServerIdentity(
-                            "daemon instance lock is unbound".into(),
-                        ));
-                    }
-                };
+            let locked = live_lock_is_held(
+                &read_live_lock_holder_until(connector.paths(), deadline, &timeout_error).await?,
+            )?;
             #[cfg(not(windows))]
             let locked = connector.paths().daemon_is_locked()?;
             if !locked {
@@ -1000,18 +1029,9 @@ pub(crate) async fn wait_for_daemon(
         }
         if other_daemon_holds_lock {
             #[cfg(windows)]
-            let locked =
-                match read_live_lock_holder_until(connector.paths(), deadline, &timeout_error)
-                    .await?
-                {
-                    crate::paths::LiveLockHolder::Bound(_) => true,
-                    crate::paths::LiveLockHolder::Unlocked => false,
-                    crate::paths::LiveLockHolder::Unbound => {
-                        return Err(ClientError::ServerIdentity(
-                            "daemon instance lock is unbound".into(),
-                        ));
-                    }
-                };
+            let locked = live_lock_is_held(
+                &read_live_lock_holder_until(connector.paths(), deadline, &timeout_error).await?,
+            )?;
             #[cfg(not(windows))]
             let locked = connector.paths().daemon_is_locked()?;
             if !locked {

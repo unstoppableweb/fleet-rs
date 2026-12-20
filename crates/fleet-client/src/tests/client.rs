@@ -2907,6 +2907,15 @@ fn win_pipe_fixture(
     let dl = std::time::Instant::now() + acl::SHARING_RETRY_BUDGET;
     let lk = acl::open_exclusive_lock_file_in_dir(&dir_h, "fleetd.lock".as_ref(), dl).unwrap();
     let ct = acl::current_process_creation_time().unwrap();
+    assert!(
+        acl::try_lock_range(
+            &lk,
+            acl::INSTANCE_MARKER_OFFSET,
+            acl::INSTANCE_MARKER_LEN,
+            true
+        )
+        .unwrap()
+    );
     acl::LockHolder::new(pid, ct, pipe.clone(), inst.as_bytes())
         .write_to_file(&lk)
         .unwrap();

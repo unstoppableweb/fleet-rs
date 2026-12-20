@@ -101,8 +101,9 @@ fn lock_fake_daemon(
     instance_id: &fleet_protocol::Nonce,
 ) -> std::fs::File {
     use fleet_core::win_ipc_acl::{
-        LOCK_MARKER_LEN, LOCK_MARKER_OFFSET, LockHolder, SHARING_RETRY_BUDGET,
-        current_process_creation_time, open_exclusive_lock_file_in_dir, try_lock_range,
+        INSTANCE_MARKER_LEN, INSTANCE_MARKER_OFFSET, LOCK_MARKER_LEN, LOCK_MARKER_OFFSET,
+        LockHolder, SHARING_RETRY_BUDGET, current_process_creation_time,
+        open_exclusive_lock_file_in_dir, try_lock_range,
     };
     write_test_file(
         &run_dir.join("pipe-name"),
@@ -115,6 +116,7 @@ fn lock_fake_daemon(
         std::time::Instant::now() + SHARING_RETRY_BUDGET,
     )
     .unwrap();
+    assert!(try_lock_range(&file, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, true).unwrap());
     let ct = current_process_creation_time().unwrap();
     let holder = LockHolder::new(
         std::process::id(),
@@ -1232,12 +1234,12 @@ async fn resumable_unauthorized_is_fatal() {
         let nxt = crate::spawn::WAIT_HOOK.scope(Arc::clone(&hk), sub.next());
         let run = async {
             let r = nxt.await;
-            hk.0[3].notify_one();
+            hk.n[3].notify_one();
             r
         };
         let pub_d = async {
             if has_spawn {
-                tokio::select! { () = hk.0[0].notified() => {}, () = hk.0[3].notified() => panic!("no wait") }
+                tokio::select! { () = hk.n[0].notified() => {}, () = hk.n[3].notified() => panic!("no wait") }
                 let tmp = dm.paths.discovery.with_extension("tmp");
                 write_test_file(&tmp, &disc);
                 std::fs::rename(&tmp, &dm.paths.discovery).unwrap();
@@ -1329,9 +1331,14 @@ async fn windows_discovery_pid_mismatch_retries_without_spending_unauthorized_bu
     let hk = Arc::new(crate::spawn::WaitHook::default());
     let hk_srv = Arc::clone(&hk);
     let srv = tokio::spawn(async move {
-        hk_srv.0[0].notified().await;
-        // Let wait_for_daemon observe outdated discovery first, then publish real PID.
-        tokio::task::yield_now().await;
+        // Wait until wait_for_daemon processes the mismatched-PID retry and confirms
+        // the unauthorized retry budget stayed at zero, then publish the live PID.
+        hk_srv.n[1].notified().await;
+        assert!(hk_srv.outdated_seen.load(Ordering::Acquire) >= 1);
+        assert_eq!(
+            hk_srv.budget_retries_after_outdated.load(Ordering::Acquire),
+            0
+        );
         write_discovery_atomic(&sd.paths.discovery, real_pid, sd.pipe.0.clone());
         let _ = Fake::accept(sd.accept_stream().await, &reject).await;
         sa.fetch_add(1, Ordering::SeqCst);
@@ -1458,7 +1465,10 @@ async fn windows_spawned_child_exit_rejects_unbound_and_mismatched_lock_holder()
 #[cfg(windows)]
 #[tokio::test]
 async fn windows_lock_holder_handoff_and_post_handshake_lock_drop() {
-    use fleet_core::win_ipc_acl::{LockHolder, current_process_creation_time};
+    use fleet_core::win_ipc_acl::{
+        LockHolder, current_process_creation_time, is_process_handle_alive,
+    };
+    use std::os::windows::io::AsHandle as _;
     use std::os::windows::process::CommandExt as _;
     use std::process::{Command, Stdio};
 
@@ -1482,6 +1492,12 @@ async fn windows_lock_holder_handoff_and_post_handshake_lock_drop() {
     });
     let mut ch = Some(spawn_live());
     let stdin = ch.as_mut().unwrap().stdin.take();
+    let child_proc = ch
+        .as_ref()
+        .unwrap()
+        .as_handle()
+        .try_clone_to_owned()
+        .unwrap();
     let (cn, sp, mut bd) = (
         dm.connector(),
         crate::SpawnOptions::default(),
@@ -1492,8 +1508,10 @@ async fn windows_lock_holder_handoff_and_post_handshake_lock_drop() {
     let fut =
         crate::spawn::wait_for_daemon(&cn, &mut ch, &sp, dl, &mut bd, || spawn_timeout_err(t3));
     let mut wf = Box::pin(crate::spawn::WAIT_HOOK.scope(Arc::clone(&hk), fut));
-    tokio::select! { _ = &mut wf => panic!("early exit"), () = hk.0[0].notified() => {} }
-    tokio::task::yield_now().await;
+    // Drive wait_for_daemon through a confirmed ExpectedPid mismatch retry while child stays alive.
+    tokio::select! { _ = &mut wf => panic!("early exit"), () = hk.n[1].notified() => {} }
+    assert!(hk.outdated_seen.load(Ordering::Acquire) >= 1);
+    assert!(is_process_handle_alive(child_proc.as_handle()));
     assert_eq!(ac.load(Ordering::SeqCst), 0);
     drop(stdin);
     let client = tokio::time::timeout(t3, wf)
@@ -1522,11 +1540,11 @@ async fn windows_lock_holder_handoff_and_post_handshake_lock_drop() {
         );
         let dl = tokio::time::Instant::now() + Duration::from_secs(5);
         let hk = Arc::new(crate::spawn::WaitHook::default());
-        hk.1.store(true, Ordering::Release);
+        hk.pause.store(true, Ordering::Release);
         let fut =
             crate::spawn::wait_for_daemon(&cn, &mut ch, &sp, dl, &mut bd, || spawn_timeout_err(t3));
         let mut wf = Box::pin(crate::spawn::WAIT_HOOK.scope(Arc::clone(&hk), fut));
-        tokio::select! { _ = &mut wf => panic!("early {swap_holder}"), () = hk.0[2].notified() => {} }
+        tokio::select! { _ = &mut wf => panic!("early {swap_holder}"), () = hk.n[2].notified() => {} }
         if swap_holder {
             let other = LockHolder::new(
                 std::process::id(),
@@ -1538,7 +1556,7 @@ async fn windows_lock_holder_handoff_and_post_handshake_lock_drop() {
         } else {
             dm.drop_lock();
         }
-        hk.0[3].notify_one();
+        hk.n[3].notify_one();
         let err = tokio::time::timeout(t3, wf).await.unwrap().unwrap_err();
         if swap_holder {
             assert!(matches!(err, ClientError::ServerIdentity(_)), "{err:?}");
@@ -1693,4 +1711,271 @@ async fn unix_connect_retains_nonzero_handshake_timeout_on_silent_peer() {
     let err = cn.connect().await.unwrap_err();
     acc.abort();
     assert!(matches!(err, ClientError::Timeout { method: "handshake", after } if after == want));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_lock_holder_read_protocol_rejects_cross_owner_pairing_and_classifies_states() {
+    use crate::paths::{LiveLockHolder as H, read_live_lock_holder_with_hook as read_h};
+    use fleet_core::win_ipc_acl::{
+        INSTANCE_MARKER_LEN as IL, INSTANCE_MARKER_OFFSET as IO, LOCK_HOLDER_LEN as HL,
+        LOCK_HOLDER_OFFSET as HO, LOCK_MARKER_LEN as ML, LOCK_MARKER_OFFSET as MO, LockHolder,
+        SHARING_RETRY_BUDGET, current_process_creation_time, ensure_private_dir,
+        open_exclusive_lock_file_in_dir, open_private_file, try_lock_range as lock_r,
+        unlock_range as unlock_r,
+    };
+
+    let base = tempfile::tempdir().unwrap();
+    let paths = Paths::new(base.path().join("home"));
+    ensure_private_dir(&paths.home).unwrap();
+    ensure_private_dir(&paths.run_dir).unwrap();
+    let dir_h = fleet_core::win_fs::open_dir_walk_no_follow(&paths.run_dir).unwrap();
+    let lp = paths.run_dir.join("fleetd.lock");
+    let open_excl = || {
+        let dl = std::time::Instant::now() + SHARING_RETRY_BUDGET;
+        open_exclusive_lock_file_in_dir(&dir_h, std::ffi::OsStr::new("fleetd.lock"), dl).unwrap()
+    };
+    let (pid, ct) = (std::process::id(), current_process_creation_time().unwrap());
+    let mk = |hex: char| {
+        let pipe = format!(r"\\.\pipe\fleetd-{}", hex.to_string().repeat(32));
+        LockHolder::new(pid, ct, pipe, fleet_protocol::Nonce::random().as_bytes())
+    };
+    let (holder_a, holder_b) = (mk('a'), mk('b'));
+    let state = || read_h(&lp, &|| true, || {}).unwrap();
+
+    // Owner A drops mid-read while shared [0, 4096) is held; successor B takes 4097
+    // but cannot lock [0, 4096) or publish 4096 until the reader releases [0, 4096).
+    let mut owner_a = Some(open_excl());
+    {
+        let a = owner_a.as_ref().unwrap();
+        assert!(lock_r(a, IO, IL, true).unwrap() && lock_r(a, HO, HL, true).unwrap());
+        holder_a.write_to_file(a).unwrap();
+        assert!(lock_r(a, MO, ML, true).unwrap());
+        unlock_r(a, HO, HL).unwrap();
+    }
+    let mut owner_b: Option<std::fs::File> = None;
+    let res = read_h(&lp, &|| true, || {
+        drop(owner_a.take());
+        let b = open_excl();
+        assert!(lock_r(&b, IO, IL, true).unwrap() && !lock_r(&b, HO, HL, true).unwrap());
+        owner_b = Some(b);
+    })
+    .unwrap();
+    assert_eq!(res, H::Starting);
+
+    // After the reader drops shared [0, 4096), successor B publishes its record.
+    let b = owner_b.take().unwrap();
+    assert!(paths.daemon_is_locked().unwrap() && state() == H::Starting);
+    assert!(lock_r(&b, HO, HL, true).unwrap());
+    assert!(paths.daemon_is_locked().unwrap() && state() == H::Starting);
+    holder_b.write_to_file(&b).unwrap();
+    assert!(lock_r(&b, MO, ML, true).unwrap());
+    unlock_r(&b, HO, HL).unwrap();
+    assert_eq!(state(), H::Bound(holder_b));
+
+    // Owner dropping mid-read without a successor yields Unlocked.
+    let mut owner_b_opt = Some(b);
+    assert_eq!(
+        read_h(&lp, &|| true, || drop(owner_b_opt.take())).unwrap(),
+        H::Unlocked
+    );
+
+    // Whole-file lock and byte-0-only lock both report UnsupportedFormat; marker-only is Unbound.
+    let whole = open_private_file(&lp, true).unwrap();
+    whole.try_lock().unwrap();
+    assert!(paths.daemon_is_locked().unwrap() && state() == H::UnsupportedFormat);
+    drop(whole);
+
+    let byte0 = open_private_file(&lp, true).unwrap();
+    assert!(lock_r(&byte0, HO, 1, true).unwrap());
+    assert!(paths.daemon_is_locked().unwrap() && state() == H::UnsupportedFormat);
+    drop(byte0);
+
+    let unbound = open_private_file(&lp, true).unwrap();
+    unbound.set_len(0).unwrap();
+    assert!(lock_r(&unbound, MO, ML, true).unwrap());
+    assert!(paths.daemon_is_locked().unwrap() && state() == H::Unbound);
+    drop(unbound);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_startup_lock_waiting_unsupported_format_diagnostic_and_pipe_rotation_handoff() {
+    use crate::client::ConnectTarget;
+    use fleet_core::win_ipc_acl::{
+        LOCK_HOLDER_LEN as HL, LOCK_HOLDER_OFFSET as HO, LOCK_MARKER_LEN as ML,
+        LOCK_MARKER_OFFSET as MO, LockHolder, current_process_creation_time, open_private_file,
+        try_lock_range as lock_r, unlock_range as unlock_r,
+    };
+    use std::os::windows::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+
+    async fn dial_old(cn: &Connector, h: &LockHolder, t3: Duration) -> ClientError {
+        let t = ConnectTarget::ExpectedHolder(h.clone());
+        let mut bd = crate::spawn::AuthBudget::new(1);
+        cn.connect_with_target_until_detailed(tokio::time::Instant::now() + t3, &mut bd, &t)
+            .await
+            .unwrap_err()
+    }
+
+    let t3 = Duration::from_secs(3);
+
+    // Case 1: Daemon holds byte 4097 before publishing byte 4096; wait_for_daemon
+    // skips duplicate launch and connects once the holder record is published.
+    let dm1 = Arc::new(FakeDaemon::start_private());
+    unlock_r(dm1.lock.lock().unwrap().as_ref().unwrap(), MO, ML).unwrap();
+    let err_start = dm1.connector().connect().await.unwrap_err();
+    assert!(err_start.is_outdated_discovery() && err_start.is_retryable_connect());
+
+    let hk = Arc::new(crate::spawn::WaitHook::default());
+    let (hk_srv, sd1) = (Arc::clone(&hk), Arc::clone(&dm1));
+    let srv1 = tokio::spawn(async move {
+        hk_srv.n[1].notified().await;
+        assert!(hk_srv.outdated_seen.load(Ordering::Acquire) >= 1);
+        assert_eq!(
+            hk_srv.budget_retries_after_outdated.load(Ordering::Acquire),
+            0
+        );
+        assert!(lock_r(sd1.lock.lock().unwrap().as_ref().unwrap(), MO, ML, true).unwrap());
+        sd1.accept().await
+    });
+    let (cn1, sp1, mut ch1, mut bd1) = (
+        dm1.connector(),
+        crate::SpawnOptions::with_bin(dm1.paths.home.join("missing-fleetd")),
+        None,
+        crate::spawn::AuthBudget::new(1),
+    );
+    let fut1 = crate::spawn::wait_for_daemon(
+        &cn1,
+        &mut ch1,
+        &sp1,
+        tokio::time::Instant::now() + t3,
+        &mut bd1,
+        || spawn_timeout_err(t3),
+    );
+    let c1 = tokio::time::timeout(t3, crate::spawn::WAIT_HOOK.scope(hk, fut1))
+        .await
+        .unwrap()
+        .expect("startup lock holder must complete without duplicate launch");
+    assert!(ch1.is_none());
+    drop(c1);
+    let _ = srv1.await.unwrap();
+
+    // Case 2: Bind-time pipe rotation during ExpectedHolder handoff retries cleanly,
+    // while a persistent mismatch with unchanged lock holder returns ServerIdentity.
+    let (dm2, pid, ct) = (
+        FakeDaemon::start_private(),
+        std::process::id(),
+        current_process_creation_time().unwrap(),
+    );
+    let old_holder = LockHolder::new(
+        pid,
+        ct,
+        dm2.pipe.0.to_string_lossy().into_owned(),
+        dm2.instance_id.as_bytes(),
+    );
+    let rotated_pipe = PathBuf::from(format!(r"\\.\pipe\fleetd-{pid:08x}98765432"));
+    let rotated_srv = mk_pipe(&rotated_pipe, true);
+    let cn2 = dm2.connector();
+
+    write_discovery_atomic(&dm2.paths.discovery, pid, rotated_pipe.clone());
+    assert!(matches!(
+        dial_old(&cn2, &old_holder, t3).await,
+        ClientError::ServerIdentity(_)
+    ));
+
+    // Mid-rotation (4097 + [0, 4096) held, 4096 unlocked) returns retryable outdated error.
+    {
+        let g = dm2.lock.lock().unwrap();
+        let f = g.as_ref().unwrap();
+        assert!(lock_r(f, HO, HL, true).unwrap());
+        unlock_r(f, MO, ML).unwrap();
+    }
+    write_test_file(
+        &dm2.paths.run_dir.join("pipe-name"),
+        rotated_pipe.to_string_lossy().as_bytes(),
+    );
+    let mid_err = dial_old(&cn2, &old_holder, t3).await;
+    assert!(mid_err.is_outdated_discovery() && mid_err.is_retryable_connect());
+
+    // Complete rotation: same pid/creation_time/instance_id with new pipe path.
+    let new_holder = LockHolder::new(
+        pid,
+        ct,
+        rotated_pipe.to_string_lossy().into_owned(),
+        dm2.instance_id.as_bytes(),
+    );
+    {
+        let g = dm2.lock.lock().unwrap();
+        let f = g.as_ref().unwrap();
+        new_holder.write_to_file(f).unwrap();
+        assert!(lock_r(f, MO, ML, true).unwrap());
+        unlock_r(f, HO, HL).unwrap();
+    }
+    let rot_err = dial_old(&cn2, &old_holder, t3).await;
+    assert!(rot_err.is_outdated_discovery() && rot_err.is_retryable_connect());
+
+    let inst2 = dm2.instance_id;
+    let srv2 = tokio::spawn(async move {
+        rotated_srv.connect().await.unwrap();
+        let sc = Script {
+            daemon_pid: Some(pid),
+            instance_id: Some(inst2),
+            ..Script::default()
+        };
+        Fake::accept(rotated_srv, &sc).await.unwrap()
+    });
+    let mut exited = Command::new(std::env::current_exe().unwrap())
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .unwrap();
+    let _ = exited.wait();
+    let (sp2, mut ch2, mut bd2) = (
+        crate::SpawnOptions::default(),
+        Some(exited),
+        crate::spawn::AuthBudget::new(1),
+    );
+    let c2 = crate::spawn::wait_for_daemon(
+        &cn2,
+        &mut ch2,
+        &sp2,
+        tokio::time::Instant::now() + t3,
+        &mut bd2,
+        || spawn_timeout_err(t3),
+    )
+    .await
+    .expect("handoff after pipe rotation must connect on rotated pipe");
+    drop(c2);
+    let _ = srv2.await.unwrap();
+
+    // Case 3: Whole-file lock returns ServerIdentity with explicit recovery instructions.
+    let is_unsup = |e: &ClientError| matches!(e, ClientError::ServerIdentity(m) if m.contains("unsupported lock format") && m.contains("stop"));
+    let dm3 = FakeDaemon::start_private();
+    dm3.drop_lock();
+    let whole = open_private_file(&dm3.paths.run_dir.join("fleetd.lock"), true).unwrap();
+    whole.try_lock().unwrap();
+    assert!(is_unsup(&dm3.connector().connect().await.unwrap_err()));
+    std::fs::remove_file(&dm3.paths.discovery).unwrap();
+    let (cn3, sp3, mut ch3, mut bd3) = (
+        dm3.connector(),
+        crate::SpawnOptions::with_bin(dm3.paths.home.join("missing-fleetd")),
+        None,
+        crate::spawn::AuthBudget::new(1),
+    );
+    let err_wait = crate::spawn::wait_for_daemon(
+        &cn3,
+        &mut ch3,
+        &sp3,
+        tokio::time::Instant::now() + t3,
+        &mut bd3,
+        || spawn_timeout_err(t3),
+    )
+    .await
+    .unwrap_err();
+    assert!(is_unsup(&err_wait) && ch3.is_none());
+    drop(whole);
 }

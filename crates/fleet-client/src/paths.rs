@@ -119,8 +119,8 @@ impl Paths {
     #[cfg(windows)]
     pub(crate) fn daemon_is_locked_until(&self, deadline: std::time::Instant) -> Result<bool> {
         use fleet_core::win_ipc_acl::{
-            LOCK_MARKER_LEN, LOCK_MARKER_OFFSET, open_private_read_until, try_lock_range,
-            unlock_range,
+            INSTANCE_MARKER_LEN, INSTANCE_MARKER_OFFSET, LOCK_HOLDER_OFFSET, LOCK_MARKER_LEN,
+            LOCK_MARKER_OFFSET, open_private_read_until, try_lock_range, unlock_range,
         };
         let path = self.run_dir.join("fleetd.lock");
         let file = match open_private_read_until(&path, deadline) {
@@ -128,14 +128,20 @@ impl Paths {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(ClientError::io("open daemon lock", error)),
         };
-        match try_lock_range(&file, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, false) {
-            Ok(true) => {
-                let _ = unlock_range(&file, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN);
-                Ok(false)
+        for (offset, len) in [
+            (INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN),
+            (LOCK_MARKER_OFFSET, LOCK_MARKER_LEN),
+            (LOCK_HOLDER_OFFSET, 1),
+        ] {
+            match try_lock_range(&file, offset, len, false) {
+                Ok(true) => {
+                    let _ = unlock_range(&file, offset, len);
+                }
+                Ok(false) => return Ok(true),
+                Err(error) => return Err(ClientError::io("probe daemon lock", error)),
             }
-            Ok(false) => Ok(true),
-            Err(error) => Err(ClientError::io("probe daemon lock", error)),
         }
+        Ok(false)
     }
 
     /// Best-effort PID of a daemon in startup, including backup/migration.
@@ -343,8 +349,41 @@ impl Paths {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LiveLockHolder {
     Unlocked,
+    Starting,
     Bound(fleet_core::win_ipc_acl::LockHolder),
     Unbound,
+    UnsupportedFormat,
+}
+
+#[cfg(windows)]
+pub(crate) fn unbound_lock_identity_error() -> ClientError {
+    ClientError::ServerIdentity("daemon instance lock is unbound".into())
+}
+
+#[cfg(windows)]
+pub(crate) fn unsupported_lock_format_error() -> ClientError {
+    ClientError::ServerIdentity(
+        "running fleetd uses an unsupported lock format without holder identity; \
+         stop it with that fleet binary or end the running fleetd process before starting again"
+            .into(),
+    )
+}
+
+#[cfg(windows)]
+fn probe_range_locked(
+    file: &std::fs::File,
+    offset: u64,
+    len: u64,
+    active: &dyn Fn() -> bool,
+) -> io::Result<bool> {
+    use fleet_core::win_ipc_acl::{try_lock_range, unlock_range};
+    active().then_some(()).ok_or_else(runtime_read_timeout)?;
+    if try_lock_range(file, offset, len, false)? {
+        let _ = unlock_range(file, offset, len);
+        Ok(false)
+    } else {
+        Ok(true)
+    }
 }
 
 #[cfg(windows)]
@@ -352,29 +391,75 @@ fn read_live_lock_holder_checked(
     p: &Path,
     active: &dyn Fn() -> bool,
 ) -> io::Result<LiveLockHolder> {
+    read_live_lock_holder_with_hook(p, active, || {})
+}
+
+#[cfg(windows)]
+pub(crate) fn read_live_lock_holder_with_hook(
+    p: &Path,
+    active: &dyn Fn() -> bool,
+    after_read: impl FnOnce(),
+) -> io::Result<LiveLockHolder> {
     use fleet_core::win_ipc_acl::{
-        LOCK_MARKER_LEN, LOCK_MARKER_OFFSET, LockHolder, open_private_read_no_retry_checked,
-        read_lock_holder_bytes_checked, try_lock_range, unlock_range,
+        FULL_LOCK_PROBE_LEN, FULL_LOCK_PROBE_OFFSET, INSTANCE_MARKER_LEN, INSTANCE_MARKER_OFFSET,
+        LOCK_HOLDER_LEN, LOCK_HOLDER_OFFSET, LOCK_MARKER_LEN, LOCK_MARKER_OFFSET, LockHolder,
+        open_private_read_no_retry_checked, read_lock_holder_bytes_checked, try_lock_range,
+        unlock_range,
     };
+    struct SharedLockGuard<'a>(&'a std::fs::File, u64, u64);
+    impl Drop for SharedLockGuard<'_> {
+        fn drop(&mut self) {
+            let _ = unlock_range(self.0, self.1, self.2);
+        }
+    }
+
     let file = match open_private_read_no_retry_checked(p, active) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(LiveLockHolder::Unlocked),
         Err(e) => return Err(e),
     };
     active().then_some(()).ok_or_else(runtime_read_timeout)?;
-    if try_lock_range(&file, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, false)? {
-        let _ = unlock_range(&file, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN);
-        return Ok(LiveLockHolder::Unlocked);
+    let _shared = if try_lock_range(&file, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, false)? {
+        SharedLockGuard(&file, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN)
+    } else {
+        if probe_range_locked(&file, FULL_LOCK_PROBE_OFFSET, FULL_LOCK_PROBE_LEN, active)? {
+            return Ok(LiveLockHolder::UnsupportedFormat);
+        }
+        if probe_range_locked(&file, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, active)? {
+            return Ok(LiveLockHolder::Starting);
+        }
+        active().then_some(()).ok_or_else(runtime_read_timeout)?;
+        if try_lock_range(&file, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, false)? {
+            SharedLockGuard(&file, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN)
+        } else if probe_range_locked(&file, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, active)? {
+            return Ok(LiveLockHolder::Starting);
+        } else {
+            return Ok(LiveLockHolder::UnsupportedFormat);
+        }
+    };
+    if !probe_range_locked(&file, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, active)? {
+        return Ok(
+            if probe_range_locked(&file, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, active)? {
+                LiveLockHolder::Starting
+            } else {
+                LiveLockHolder::Unlocked
+            },
+        );
     }
     let parsed = match read_lock_holder_bytes_checked(&file, active) {
         Ok(bytes) => bytes.as_deref().and_then(LockHolder::parse),
         Err(e) if e.raw_os_error() == Some(33) => None,
         Err(e) => return Err(e),
     };
-    active().then_some(()).ok_or_else(runtime_read_timeout)?;
-    if try_lock_range(&file, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, false)? {
-        let _ = unlock_range(&file, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN);
-        return Ok(LiveLockHolder::Unlocked);
+    after_read();
+    if !probe_range_locked(&file, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, active)? {
+        return Ok(
+            if probe_range_locked(&file, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, active)? {
+                LiveLockHolder::Starting
+            } else {
+                LiveLockHolder::Unlocked
+            },
+        );
     }
     Ok(parsed.map_or(LiveLockHolder::Unbound, LiveLockHolder::Bound))
 }

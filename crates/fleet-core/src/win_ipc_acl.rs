@@ -158,6 +158,7 @@ impl std::error::Error for SidMismatch {}
 enum OutdatedPipeServer {
     ServerExited,
     PidChanged { expected: u32, actual: u32 },
+    LockPublishing,
 }
 
 impl std::fmt::Display for OutdatedPipeServer {
@@ -170,13 +171,15 @@ impl std::fmt::Display for OutdatedPipeServer {
                     "named pipe server pid changed (expected {expected}, got {actual})"
                 )
             }
+            Self::LockPublishing => f.write_str("daemon instance lock is updating"),
         }
     }
 }
 
 impl std::error::Error for OutdatedPipeServer {}
 
-/// Reports whether `err` indicates that a named pipe server exited or changed PID.
+/// Reports whether `err` indicates that a named pipe server exited, changed PID,
+/// or is updating its lock record.
 #[must_use]
 pub fn is_outdated_pipe_server(err: &io::Error) -> bool {
     matches!(err.get_ref(), Some(inner) if inner.is::<OutdatedPipeServer>())
@@ -191,10 +194,31 @@ pub fn outdated_pipe_server_pid(expected: u32, actual: u32) -> io::Error {
     )
 }
 
-/// Byte offset of the 1-byte Windows `fleetd.lock` liveness marker lock.
+/// Builds a typed `ConnectionAborted` error while a live daemon updates its lock record.
+#[must_use]
+pub fn outdated_pipe_server_publishing() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        OutdatedPipeServer::LockPublishing,
+    )
+}
+
+/// Byte offset of the Windows `fleetd.lock` [`LockHolder`] payload range.
+pub const LOCK_HOLDER_OFFSET: u64 = 0;
+/// Byte length of the Windows `fleetd.lock` [`LockHolder`] payload range.
+pub const LOCK_HOLDER_LEN: u64 = 4096;
+/// Byte offset of the 1-byte Windows `fleetd.lock` holder-readiness marker lock.
 pub const LOCK_MARKER_OFFSET: u64 = 4096;
-/// Byte length of the Windows `fleetd.lock` liveness marker lock.
+/// Byte length of the Windows `fleetd.lock` holder-readiness marker lock.
 pub const LOCK_MARKER_LEN: u64 = 1;
+/// Byte offset of the 1-byte Windows `fleetd.lock` instance-ownership marker lock.
+pub const INSTANCE_MARKER_OFFSET: u64 = 4097;
+/// Byte length of the Windows `fleetd.lock` instance-ownership marker lock.
+pub const INSTANCE_MARKER_LEN: u64 = 1;
+/// Byte offset probed to detect whole-file locks on `fleetd.lock`.
+pub const FULL_LOCK_PROBE_OFFSET: u64 = 4098;
+/// Byte length probed to detect whole-file locks on `fleetd.lock`.
+pub const FULL_LOCK_PROBE_LEN: u64 = 1;
 /// Maximum byte length of the serialized [`LockHolder`] record at offset `0`.
 pub const MAX_LOCK_HOLDER_BYTES: usize = 4096;
 const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
@@ -1884,19 +1908,30 @@ mod tests {
             pipe: r"\\.\pipe\fleetd-0123456789abcdef0123456789abcdef".into(),
             instance_id: "ab".repeat(32),
         };
+        assert!(try_lock_range(&lk, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, true).unwrap());
+        assert!(try_lock_range(&lk, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, true).unwrap());
         h1.write_to_file(&lk).unwrap();
         assert!(try_lock_range(&lk, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, true).unwrap());
+        unlock_range(&lk, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN).unwrap();
 
         let rd = open_private_read_until(&lp, Instant::now() + SHARING_RETRY_BUDGET).unwrap();
+        assert!(!try_lock_range(&rd, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, false).unwrap());
         assert!(!try_lock_range(&rd, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, false).unwrap());
+        assert!(try_lock_range(&rd, FULL_LOCK_PROBE_OFFSET, FULL_LOCK_PROBE_LEN, false).unwrap());
+        unlock_range(&rd, FULL_LOCK_PROBE_OFFSET, FULL_LOCK_PROBE_LEN).unwrap();
+        assert!(try_lock_range(&rd, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, false).unwrap());
+        assert!(!try_lock_range(&lk, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, true).unwrap());
         let raw = read_lock_holder_bytes(&rd).unwrap().unwrap();
         assert_eq!(LockHolder::parse(&raw), Some(h1.clone()));
+        unlock_range(&rd, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN).unwrap();
 
         let h2 = LockHolder {
             pipe: r"\\.\pipe\fleetd-fedcba9876543210fedcba9876543210".into(),
             ..h1
         };
+        assert!(try_lock_range(&lk, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, true).unwrap());
         h2.write_to_file(&lk).unwrap();
+        unlock_range(&lk, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN).unwrap();
         let raw2 = read_lock_holder_bytes(&rd).unwrap().unwrap();
         assert_eq!(LockHolder::parse(&raw2), Some(h2));
         assert_eq!(
@@ -1907,8 +1942,11 @@ mod tests {
         );
 
         unlock_range(&lk, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN).unwrap();
+        unlock_range(&lk, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN).unwrap();
         assert!(try_lock_range(&rd, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, false).unwrap());
         unlock_range(&rd, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN).unwrap();
+        assert!(try_lock_range(&rd, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, false).unwrap());
+        unlock_range(&rd, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN).unwrap();
         assert!(LockHolder::parse(b"").is_none());
         assert!(
             LockHolder::parse(br#"{"pid":0,"creation_time":1,"pipe":"p","instance_id":"00"}"#)
@@ -1917,5 +1955,8 @@ mod tests {
         let out = outdated_pipe_server_pid(1, 2);
         assert_eq!(out.kind(), K::ConnectionAborted);
         assert!(is_outdated_pipe_server(&out));
+        let pub_err = outdated_pipe_server_publishing();
+        assert_eq!(pub_err.kind(), K::ConnectionAborted);
+        assert!(is_outdated_pipe_server(&pub_err));
     }
 }
