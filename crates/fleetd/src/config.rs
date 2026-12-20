@@ -76,6 +76,7 @@
 //! command = "/usr/local/bin/my-agent"
 //! args = ["--acp"]
 //! env = { MY_FLAG = "1" }
+//! # model_select = true        # allow explicit model changes after creation
 //!
 //! # Native Antigravity terms: section 6 (https://antigravity.google/terms)
 //! # permits running unmodified agy through ACP. agy signs in directly; Fleet
@@ -424,6 +425,8 @@ pub(crate) struct CustomAgent {
     permission_modes: Option<Vec<PermissionMode>>,
     #[serde(default)]
     require_model: bool,
+    #[serde(default)]
+    model_select: bool,
     required_account_proxy: Option<RequiredAccountProxy>,
 }
 
@@ -869,6 +872,7 @@ fn build_acp(
             agent.permission_modes.clone_from(modes);
         }
         agent.require_model = custom.require_model;
+        agent.known.model_select = custom.model_select;
         if let Some(proxy) = &custom.required_account_proxy {
             agent.required_account_proxy = Some((proxy.api, proxy.default_profile.clone()));
             agent = agent.endpoint_mapping(proxy.mapping());
@@ -1135,6 +1139,116 @@ mod tests {
                 "{setting}"
             );
         }
+    }
+
+    #[test]
+    fn custom_agent_advertises_model_selection_only_when_enabled() {
+        let home = tempfile::tempdir().unwrap();
+        let custom = "[acp]\nagents = []\n[[acp.custom]]\nid = 'custom'\ncommand = 'bridge'\n";
+        for (setting, can_select) in [
+            ("model_select = true", true),
+            ("model_select = false", false),
+            ("", false),
+        ] {
+            let cfg = parse(&format!("{custom}{setting}")).expect("custom model selection parses");
+            let driver = build_acp(&cfg, home.path(), &Supervisor::new())
+                .unwrap()
+                .unwrap();
+            assert_eq!(driver.capabilities(Some("custom")).model_select, can_select);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn custom_guarded_agent_model_update_requires_model_selection() -> anyhow::Result<()> {
+        use fleet_core::{Change, event::TurnInput};
+        use fleet_daemon::{Kernel, Paths, ctx::RequestCtx};
+        use fleet_protocol::{error::ErrorCode, request::RequestBody, response::ResponseBody};
+
+        let probe = r"import json, pathlib, sys
+model = {'id': 'model', 'name': 'Model', 'category': 'model', 'type': 'select',
+         'currentValue': 'initial',
+         'options': [{'value': m, 'name': m} for m in ('initial', 'next')]}
+for line in sys.stdin:
+    request = json.loads(line)
+    if 'id' not in request:
+        continue
+    method = request['method']
+    if method == 'initialize':
+        result = {'protocolVersion': 1}
+    elif method == 'session/new':
+        result = {'sessionId': 'probe', 'configOptions': [model]}
+    elif method == 'session/set_config_option':
+        assert request['params']['configId'] == 'model'
+        model['currentValue'] = request['params']['value']
+        pathlib.Path(__file__).with_name('confirmed-model').write_text(model['currentValue'])
+        result = {'configOptions': [model]}
+    elif method == 'session/prompt':
+        result = {'stopReason': 'end_turn'}
+    else:
+        raise AssertionError(method)
+    print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)
+";
+        for model_select in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let home = dir.path();
+            let script = home.join("probe.py");
+            std::fs::write(&script, probe)?;
+            let cfg = parse(&format!(
+                "[acp]\nagents = []\n[[acp.custom]]\nid = 'custom'\ncommand = 'python3'\n\
+                 args = [{script:?}]\nrequire_model = true\nmodel_select = {model_select}"
+            ))?;
+            let sup = Supervisor::new();
+            let driver = build_acp(&cfg, home, &sup)?.unwrap();
+            let drivers = DriverRegistry::new().with(Arc::new(driver));
+            let app = Kernel::open_with(
+                Paths::new(home),
+                cfg.daemon_config(),
+                drivers,
+                sup,
+                cfg.routing(),
+            )
+            .await?;
+            let ctx = RequestCtx::internal();
+            let req = serde_json::from_value(serde_json::json!({
+                "harness": {"kind": "acp", "agent": "custom"}, "cwd": home, "model": "initial"
+            }))?;
+            let session = app.sessions.create(&ctx, req).await?;
+            let update = app
+                .handle(
+                    &ctx,
+                    RequestBody::UpdateSessionSettings {
+                        id: session.id,
+                        model: Change::Set("next".into()),
+                        reasoning_effort: Change::Keep,
+                        permission_mode: None,
+                        speed: None,
+                        handoff: None,
+                    },
+                )
+                .await;
+            let row = app.sessions.get(session.id).await;
+            let turn = app
+                .sessions
+                .send_turn(&ctx, session.id, TurnInput::text("hello"))
+                .await;
+            let confirmed = std::fs::read_to_string(home.join("confirmed-model"));
+            app.shutdown().await;
+            let expected = if model_select {
+                let ResponseBody::Session(updated) = update? else {
+                    panic!("expected the updated session")
+                };
+                assert_eq!(updated.model.as_deref(), Some("next"));
+                "next"
+            } else {
+                assert_eq!(update.unwrap_err().code, ErrorCode::Unsupported);
+                "initial"
+            };
+            assert_eq!(row?.model.as_deref(), Some(expected));
+            turn?;
+            assert_eq!(confirmed?, expected);
+        }
+        Ok(())
     }
 
     const CUSTOM: &str = "[[account_proxy]]\nname='cpa'\nurl='http://127.0.0.1:1'\n\
