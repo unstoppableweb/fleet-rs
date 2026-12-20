@@ -274,6 +274,7 @@ fn tags(events: &[HarnessEvent]) -> Vec<String> {
 }
 
 struct RigOptions {
+    delegate: bool,
     tools: Option<Arc<dyn ToolHost>>,
     managed: Option<Arc<ManagedMcp>>,
     limits: Limits,
@@ -313,6 +314,7 @@ impl ProcessControl for UnreapedProcess {
 impl Default for RigOptions {
     fn default() -> Self {
         Self {
+            delegate: false,
             tools: None,
             managed: None,
             limits: Limits {
@@ -365,6 +367,7 @@ fn rig(opts: RigOptions) -> Rig {
         ew,
         Params {
             build_check: None,
+            delegate: opts.delegate,
             shared: Arc::clone(&shared),
             sink,
             tools: opts.tools,
@@ -4074,6 +4077,54 @@ async fn restricted_modes_still_prompt_for_heredocs_and_plan_exit() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn delegate_plan_exit_is_turn_local_and_a_real_interrupt_wins() {
+    let mut rig = rig(RigOptions {
+        delegate: true,
+        mode: PermissionMode::Plan,
+        ..RigOptions::default()
+    });
+    let exit = json!({"type":"control_request", "request_id":"exit", "request":{
+        "subtype":"can_use_tool", "tool_name":"ExitPlanMode", "input":{"plan":"Proposed text"}
+    }});
+    for stop in [false, true] {
+        rig.start("plan").await;
+        let pending = ask(&mut rig, "other", &json!([])).await;
+        rig.cli.send(&exit.to_string()).await;
+        let reply = rig.cli.recv().await;
+        assert_eq!(reply["response"]["request_id"], "exit");
+        assert_eq!(reply["response"]["response"]["behavior"], "deny");
+        assert_eq!(reply["response"]["response"]["interrupt"], true);
+        assert_eq!(rig.cli.recv().await["response"]["request_id"], "other");
+        assert!(rig.shared.approvals.lock().is_empty());
+        if stop {
+            rig.session.interrupt().await.unwrap();
+        }
+        rig.cli.send(IDLE).await;
+        let events = rig.events.until_turn_end().await;
+        assert!(kinds(&events).iter().any(|event| matches!(event,
+            EventKind::ApprovalResolved { request, decision: Decision::Cancelled } if *request == pending.id
+        )));
+        let tags = tags(&events);
+        assert!(!tags.iter().any(|tag| tag == "approval_requested"));
+        assert_eq!(tags.iter().any(|tag| tag == "item:plan"), !stop);
+        if stop {
+            assert_eq!(turn_ends(&events), [&TurnOutcome::Interrupted]);
+        } else {
+            assert_eq!(turn_ends(&events), [&TurnOutcome::Completed]);
+        }
+    }
+
+    rig.start("follow up").await;
+    let mut empty = exit;
+    empty["request"]["input"]["plan"] = json!(" \n");
+    rig.cli.send(&empty.to_string()).await;
+    let (_, request) = rig.events.until_approval().await;
+    assert!(
+        matches!(request.subject, ApprovalSubject::Tool { name, .. } if name == "ExitPlanMode")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

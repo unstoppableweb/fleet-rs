@@ -283,6 +283,7 @@ impl HarnessDriver for ClaudeDriver {
             stdout,
             stdin,
             Params {
+                delegate: spec.parent.is_some(),
                 shared,
                 sink,
                 tools: sdk_tools.clone(),

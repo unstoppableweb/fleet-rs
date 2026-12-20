@@ -10914,6 +10914,97 @@ async fn a_delegate_in_plan_mode_reports_its_plan_and_keeps_no_approval() {
     .await;
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claude_exit_plan_reports_for_a_delegate_but_asks_the_owner() {
+    use fleet_core::event::Decision;
+    use fleet_harness_claude::{ClaudeConfig, ClaudeDriver};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = TempDir::new().unwrap();
+    let binary = tmp.path().join("mock-claude");
+    std::fs::write(
+        &binary,
+        r"#!/usr/bin/env python3
+import json, sys
+def send(**frame):
+    print(json.dumps(frame), flush=True)
+for line in sys.stdin:
+    frame = json.loads(line)
+    if frame['type'] == 'control_request':
+        send(type='control_response', response=dict(subtype='success', request_id=frame['request_id'], response={}))
+    elif frame['type'] == 'user':
+        send(type='control_request', request_id='exit', request=dict(subtype='can_use_tool',
+             tool_name='ExitPlanMode', input=dict(plan='# Proposal\n\n1. Review the changes.')))
+    elif frame['type'] == 'control_response':
+        reply = frame['response']['response']
+        assert reply['behavior'] == 'deny' and reply['interrupt']
+        send(type='result', subtype='error_during_execution', is_error=True, terminal_reason='aborted_tools')
+",
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let driver = ClaudeDriver::new(ClaudeConfig::with_binary(binary), Supervisor::new());
+    let rig = rig_in(
+        DaemonConfig::default(),
+        drivers().with(Arc::new(driver)),
+        tmp,
+    )
+    .await;
+    let root = rig.root(FAST).await;
+    let (receipt, failed) = rig
+        .host_call(
+            root.id,
+            "fleet_delegate",
+            json!({"harness":"claude", "permission_mode":"plan", "prompt":"plan the review"}),
+        )
+        .await;
+    assert!(!failed, "{receipt}");
+    let child = id_of(&receipt, "delegate");
+    let done = rig.reported(root.id, child).await;
+    assert_eq!(done.status, DelegationStatus::Completed, "{done:?}");
+    let plan = "# Proposal\n\n1. Review the changes.";
+    assert_eq!(done.results[0].excerpt, plan);
+    let (output, failed) = rig
+        .host_call(root.id, "fleet_delegate_output", json!({"delegate":child}))
+        .await;
+    assert!(!failed, "{output}");
+    assert_eq!(output["answer"]["text"], plan);
+    rig.wait_idle(child).await;
+    let detail = rig.kernel.sessions.detail(child).await.unwrap();
+    assert_eq!(detail.session.permission_mode, PermissionMode::Plan);
+    assert!(detail.pending_approvals.is_empty());
+    assert!(detail.session.pending_plan.is_none());
+
+    let sessions = &rig.kernel.sessions;
+    let mut request = create(FAST, rig.worktree);
+    request.harness = HarnessRef::new(HarnessKind::Claude);
+    request.permission_mode = Some(PermissionMode::Plan);
+    let owner = sessions
+        .create(&RequestCtx::internal(), request)
+        .await
+        .unwrap();
+    let turn = rig.send(owner.id, "plan the review").await;
+    let detail = wait_for("owner approval", || async {
+        let detail = sessions.detail(owner.id).await.ok()?;
+        (detail.session.state == SessionState::AwaitingApproval { turn }).then_some(detail)
+    })
+    .await;
+    let [approval] = &detail.pending_approvals[..] else {
+        panic!("expected one owner approval");
+    };
+    assert!(
+        matches!(&approval.subject, ApprovalSubject::Tool { name, input, .. }
+            if name == "ExitPlanMode" && input["plan"] == plan)
+    );
+    sessions
+        .respond(owner.id, approval.id, Decision::Cancelled)
+        .await
+        .unwrap();
+    wait::turn_ended(&rig.kernel, owner.id, turn).await;
+    rig.kernel.shutdown().await;
+}
+
 /// A delegate that asks to leave plan mode the way Claude does (a blocking
 /// `ExitPlanMode` tool permission) is told no and to finish with its answer:
 /// no person watches a delegate, so the request would wait forever.

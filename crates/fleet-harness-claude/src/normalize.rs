@@ -781,6 +781,19 @@ fn assistant_text(text: String) -> ItemBody {
     }
 }
 
+pub(crate) fn proposed_plan(turn: TurnId, markdown: String) -> EventKind {
+    upsert(
+        ItemId::new(),
+        Some(turn),
+        None,
+        ItemBody::Plan {
+            entries: Vec::new(),
+            markdown: Some(markdown),
+            explanation: None,
+        },
+    )
+}
+
 fn upsert(
     id: ItemId,
     turn: Option<TurnId>,
