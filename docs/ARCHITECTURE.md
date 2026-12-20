@@ -10678,10 +10678,13 @@ change. `GetSessionDetail.plugins` and `session_plugins` events carry it plus
 `pending` (a live harness still runs an older generation). Old-shape
 `SetSessionPlugins` and `SetProjectPlugins` writes leave managed MCP choices
 unchanged; an explicitly present `mcp_servers` list replaces them.
-Management MCP's `fleet_session_create` passes `plugins` through to
-`CreateSession`: omission inherits project plugins and disabled skills, while
-an explicit list replaces the plugins and clears inherited disabled skills.
-An empty list selects no plugins, just like `fleet session new --no-plugins`.
+Management MCP's `fleet_session_create.plugins` matches `fleet session new
+--plugin` (exact list) and `--no-plugins` (`[]`) for one session. Omission
+inherits project plugins and disabled skills. Either override clears inherited
+disabled skills and leaves managed MCP server choices and project defaults
+unchanged. Only names already installed in the catalog are valid, not paths
+or URLs. The tool does not install or fetch plugins. Plugin hooks remain inert
+in Fleet, and Fleet strips plugin MCP server declarations from effective roots.
 
 **Effective roots.** What a harness loads is derived per plugin, per selection
 (`fleet_plugins::build_effective`): read the stored root in the layout nearest
@@ -10819,8 +10822,9 @@ content**: nothing refers to the other tool's files afterwards.
 * A name already in the catalog that the importer did not create is a
   **conflict**: the item is skipped with a reason and the plugin is never
   replaced. "Already imported" needs the ledger and the catalog entry.
-* Enabling is the user's call (`fleet project plugins`, `fleet session new
-  --plugin`); an import adds to the catalog only.
+* Import adds to the catalog only. Only the owner can change project defaults
+  (`fleet project plugins`). Callers set `fleet_session_create.plugins` only
+  when the user, task or brief requests a per-session override.
 
 **MCP servers are managed records (§10a).** Each Canopy configuration becomes
 one server with a bounded, deduplicated fleet slug, a description, transport and
