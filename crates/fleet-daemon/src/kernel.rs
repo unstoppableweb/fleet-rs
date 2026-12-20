@@ -615,15 +615,56 @@ impl McpListGuard {
         generation: Option<u64>,
         mut write: impl FnMut(&mut Context<'_>) -> Poll<T>,
     ) -> ServiceResult<T> {
+        self.retry_guarded(caller, |guard, cx, retry| {
+            ready!(guard.release(cx, retry, sessions, caller, generation, &mut write))?.map(Ok)
+        })
+        .await
+    }
+
+    pub(crate) async fn spawn(
+        &mut self,
+        sessions: &SessionManager,
+        ctx: &RequestCtx,
+        supervisor: &Supervisor,
+        spec: &fleet_proc::SpawnSpec,
+    ) -> ServiceResult<fleet_proc::Child> {
+        self.retry_guarded(&ctx.caller, |guard, cx, retry| {
+            let mut status = Poll::Ready(Ok(()));
+            let child = supervisor.spawn_guarded(spec, |start| {
+                #[cfg(all(test, unix))]
+                crate::mcp_servers::stdio::START_ATTEMPT
+                    .try_with(|probe| probe())
+                    .unwrap_or(Ok(()))?;
+                status = guard.release(
+                    cx,
+                    retry,
+                    sessions,
+                    &ctx.caller,
+                    ctx.tool_credential_generation,
+                    |_| start(),
+                );
+                Ok(())
+            });
+            ready!(status)?;
+            Poll::Ready(child.map_err(|_| {
+                ServiceError::unavailable(fleet_harness::managed_mcp::MANAGED_STDIO_UNAVAILABLE)
+            }))
+        })
+        .await
+    }
+
+    async fn retry_guarded<T>(
+        &mut self,
+        caller: &Caller,
+        mut attempt: impl FnMut(&Self, &mut Context<'_>, &mut ToolRetry) -> Poll<ServiceResult<T>>,
+    ) -> ServiceResult<T> {
         let mut refreshes = 0;
         let mut retry = ToolRetry::default();
         loop {
             let result: ServiceResult<T> = tokio::select! {
                 biased;
                 error = self.stopped() => return Err(error),
-                result = poll_fn(|cx| {
-                    ready!(self.release(cx, &mut retry, sessions, caller, generation, &mut write))?.map(Ok)
-                }) => result,
+                result = poll_fn(|cx| attempt(self, cx, &mut retry)) => result,
             };
             if let Err(error) = &result
                 && error.code == fleet_protocol::ErrorCode::Unauthorized
@@ -808,7 +849,6 @@ impl Kernel {
             error = guard.stopped() => return Err(error),
             result = service.prepare_call(id, &opened, grants, &call) => result?,
         };
-        self.recheck_session_mcp(ctx, guard).await?;
         let call = StdioCall {
             transport,
             tool: call.tool,

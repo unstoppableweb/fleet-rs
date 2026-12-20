@@ -11,11 +11,11 @@ use fleet_harness::{EventSink, McpServerSpec, McpTransport};
 use fleet_proc::{EnvPolicy, ShutdownLadder, SpawnSpec, StdioMode, Supervisor};
 use futures::{SinkExt as _, StreamExt as _};
 use serde_json::{Value, json};
-use tokio::io::{AsyncWrite, AsyncWriteExt as _, join};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep_until, timeout};
-use tokio_util::codec::{Framed, LinesCodec};
+use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
 use tokio_util::sync::CancellationToken;
 
 use super::{ServiceError, ServiceResult};
@@ -30,6 +30,7 @@ const DEADLINE: Duration = Duration::from_secs(60);
 #[cfg(all(test, unix))]
 tokio::task_local! {
     pub(crate) static STDIN_POLL: std::cell::RefCell<futures::future::BoxFuture<'static, ()>>;
+    pub(crate) static START_ATTEMPT: Box<dyn Fn() -> std::io::Result<()> + Send + Sync>;
 }
 
 #[cfg(all(test, unix))]
@@ -60,6 +61,20 @@ pub(crate) enum Dispatch<'a> {
 }
 
 impl Dispatch<'_> {
+    async fn spawn(
+        &mut self,
+        supervisor: &Supervisor,
+        spec: SpawnSpec,
+    ) -> ServiceResult<fleet_proc::Child> {
+        match self {
+            Self::Guarded(guard, sessions, ctx) => {
+                guard.spawn(sessions, ctx, supervisor, &spec).await
+            }
+            #[cfg(test)]
+            Self::Fixture => supervisor.spawn(spec).map_err(|_| call_failed()),
+        }
+    }
+
     async fn send(self, stdin: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> ServiceResult<()> {
         let write = |cx: &mut std::task::Context<'_>| {
             #[cfg(all(test, unix))]
@@ -100,7 +115,7 @@ pub(crate) async fn call_stdio(
     cwd: &Path,
     excluded: &[String],
     call: StdioCall,
-    dispatch: Dispatch<'_>,
+    mut dispatch: Dispatch<'_>,
 ) -> ServiceResult<Value> {
     let deadline = call.deadline.min(Instant::now() + DEADLINE);
     let check = || {
@@ -115,8 +130,8 @@ pub(crate) async fn call_stdio(
     let spec = launch(call.transport, cwd, excluded)
         .filter(|spec| Path::new(spec.program()).is_absolute())
         .ok_or_else(call_failed)?;
-    let mut child = supervisor.spawn(spec).map_err(|_| call_failed())?;
-    let mut pipe = framed(&mut child);
+    let mut child = dispatch.spawn(supervisor, spec).await?;
+    let mut pipe = pipes(&mut child);
     let result = tokio::select! {
         biased;
         () = call.shutdown.cancelled() => Err(call_failed()),
@@ -137,7 +152,7 @@ pub(crate) async fn call_stdio(
         } => result,
     };
     let ladder = ShutdownLadder::default();
-    if let Some(mut stdout) = pipe.map(|pipe| pipe.into_inner().into_inner().0)
+    if let Some(mut stdout) = pipe.map(|pipe| pipe.0)
         && result.is_ok()
         && check().is_ok()
     {
@@ -288,13 +303,10 @@ fn launch(transport: McpTransport, cwd: &Path, excluded: &[String]) -> Option<Sp
     )
 }
 
-type Pipe = tokio::io::Join<tokio::process::ChildStdout, tokio::process::ChildStdin>;
-
-fn framed(child: &mut fleet_proc::Child) -> Option<Framed<Pipe, LinesCodec>> {
-    Some(Framed::new(
-        join(child.take_stdout()?, child.take_stdin()?),
-        LinesCodec::new_with_max_length(MAX_MANAGED_MCP_LINE),
-    ))
+fn pipes(
+    child: &mut fleet_proc::Child,
+) -> Option<(tokio::process::ChildStdout, tokio::process::ChildStdin)> {
+    Some((child.take_stdout()?, child.take_stdin()?))
 }
 
 struct Pending {
@@ -372,7 +384,7 @@ pub(crate) fn admit_stdio(
             ));
             continue;
         };
-        let Some(mut pipe) = framed(&mut child) else {
+        let Some(mut pipe) = pipes(&mut child) else {
             notices.push(super::managed_skipped_notice(
                 MANAGED_STDIO_UNAVAILABLE.into(),
             ));
@@ -425,12 +437,74 @@ pub(crate) fn admit_stdio(
     (handle, admission)
 }
 
-async fn run_stdio<P: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
-    pipe: &mut Framed<P, LinesCodec>,
+fn decode(line: &str, one_shot: bool) -> Option<Value> {
+    let message: Value = serde_json::from_str(line).ok()?;
+    if message["jsonrpc"] != "2.0"
+        || one_shot
+            && message.get("method").is_some()
+            && (!message["method"].is_string()
+                || message.get("result").is_some()
+                || message.get("error").is_some())
+    {
+        return None;
+    }
+    Some(message)
+}
+
+fn server_reply(method: &str, id: &Value) -> String {
+    if method == "ping" {
+        json!({"jsonrpc":"2.0","id":id,"result":{}})
+    } else {
+        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}})
+    }
+    .to_string()
+}
+
+async fn send_call(
+    dispatch: Dispatch<'_>,
+    stdout: &mut FramedRead<impl AsyncRead + Unpin, LinesCodec>,
+    stdin: &mut FramedWrite<impl AsyncWrite + Unpin, LinesCodec>,
+    line: &str,
+) -> ServiceResult<()> {
+    let mut replies = Vec::new();
+    {
+        let mut write = std::pin::pin!(dispatch.send(stdin.get_mut(), line.as_bytes()));
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut write => { result?; break; }
+                incoming = stdout.next() => {
+                    let Some(Ok(line)) = incoming else { return Err(call_failed()) };
+                    let message = decode(&line, true).ok_or_else(call_failed)?;
+                    let method = message["method"].as_str().ok_or_else(call_failed)?;
+                    if let Some(id) = message.get("id") {
+                        let reply = server_reply(method, id);
+                        if replies.len() == LIMIT || reply.len() > MAX_MANAGED_MCP_LINE {
+                            return Err(call_failed());
+                        }
+                        replies.push(reply);
+                    }
+                }
+            }
+        }
+    }
+    for reply in replies {
+        stdin.send(reply).await.map_err(|_| call_failed())?;
+    }
+    Ok(())
+}
+
+async fn run_stdio(
+    pipe: &mut (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
     mut requests: mpsc::Receiver<ManagedMcpRequest>,
     mut notify: impl FnMut(Value),
     mut dispatch: Option<Dispatch<'_>>,
 ) -> ServiceResult<()> {
+    let mut stdout = FramedRead::new(
+        &mut pipe.0,
+        LinesCodec::new_with_max_length(MAX_MANAGED_MCP_LINE),
+    );
+    let mut stdin = FramedWrite::new(&mut pipe.1, LinesCodec::new());
     let one_shot = dispatch.is_some();
     let mut pending = HashMap::new();
     let mut watches = JoinSet::new();
@@ -443,15 +517,10 @@ async fn run_stdio<P: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 let Some(line) = cancel_call(&mut pending, wire) else { continue };
                 (line, None)
             }
-            incoming = pipe.next() => {
+            incoming = stdout.next() => {
                 let Some(Ok(line)) = incoming else { break };
-                let Ok(mut message): Result<Value, _> = serde_json::from_str(&line) else { break };
-                if message["jsonrpc"] != "2.0" { break }
+                let Some(mut message) = decode(&line, one_shot) else { break };
                 let method = message.get("method").and_then(Value::as_str);
-                if one_shot && message.get("method").is_some() && (method.is_none()
-                    || message.get("result").is_some() || message.get("error").is_some()) {
-                    break;
-                }
                 let outgoing = match (method, message.get("id")) {
                     (None, Some(id)) => {
                         if let Some(active) = id.as_u64().and_then(|wire| pending.remove(&wire)) {
@@ -464,11 +533,10 @@ async fn run_stdio<P: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                         continue;
                     }
                     (Some(_), None) => { notify(message); continue; }
-                    (Some("ping"), Some(id)) => json!({"jsonrpc":"2.0","id":id,"result":{}}),
-                    (Some(_), Some(id)) => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}}),
+                    (Some(method), Some(id)) => server_reply(method, id),
                     (None, None) => break,
                 };
-                (outgoing.to_string(), None)
+                (outgoing, None)
             }
             request = requests.recv() => {
                 let Some(ManagedMcpRequest { mut message, reply, cancel }) = request else { break };
@@ -511,7 +579,8 @@ async fn run_stdio<P: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                     };
                     if one_shot && message["method"] == "tools/call" {
                         line.push('\n');
-                        dispatch.take().ok_or_else(call_failed)?.send(pipe.get_mut(), line.as_bytes()).await?;
+                        let dispatch = dispatch.take().ok_or_else(call_failed)?;
+                        send_call(dispatch, &mut stdout, &mut stdin, &line).await?;
                         continue;
                     }
                     (line, ack)
@@ -519,7 +588,7 @@ async fn run_stdio<P: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             }
         };
         if line.len() > MAX_MANAGED_MCP_LINE
-            || !matches!(timeout(DEADLINE, pipe.send(line)).await, Ok(Ok(())))
+            || !matches!(timeout(DEADLINE, stdin.send(line)).await, Ok(Ok(())))
         {
             break;
         }

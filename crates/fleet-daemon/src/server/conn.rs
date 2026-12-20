@@ -1907,6 +1907,41 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
     }
 
     #[tokio::test]
+    async fn call_start_policy() {
+        use crate::mcp_servers::stdio::START_ATTEMPT;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for busy in [false, true] {
+            let rig = Fixture::for_calls().await;
+            std::os::unix::fs::symlink("/usr/bin/python3", rig.dir.path().join("python3")).unwrap();
+            let kernel = Arc::clone(&rig.kernel);
+            let before = kernel.deps.supervisor.spawned_total();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&attempts);
+            let probe = move || {
+                if count.fetch_add(1, Ordering::Relaxed) == 0 && busy {
+                    return Err(std::io::ErrorKind::ExecutableFileBusy.into());
+                }
+                if busy {
+                    kernel.sessions.invalidate_mcp_list(rig.id);
+                } else {
+                    kernel
+                        .deps
+                        .credentials
+                        .lower_floor(rig.root, PermissionMode::Ask);
+                }
+                Ok(())
+            };
+            let request = rig.kernel.handle(&rig.ctx, call("docs", "search", false));
+            let result = START_ATTEMPT.scope(Box::new(probe), request).await;
+            assert_eq!(rig.kernel.deps.supervisor.spawned_total(), before);
+            assert_eq!(attempts.load(Ordering::Relaxed), 1 + usize::from(busy));
+            assert_eq!(result.unwrap_err().code, ErrorCode::Unauthorized);
+            rig.kernel.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
     async fn call_pending_stdin() {
         use crate::mcp_servers::stdio::STDIN_POLL;
         use tokio::sync::oneshot;

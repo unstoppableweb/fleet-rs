@@ -55,6 +55,17 @@ fn retry_busy<T>(
     spawn()
 }
 
+fn guarded_start<T>(
+    guard: &mut impl FnMut(&mut dyn FnMut()) -> io::Result<()>,
+    mut start: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let mut result = None;
+    let check = guard(&mut || {
+        result.get_or_insert_with(&mut start);
+    });
+    result.unwrap_or_else(|| check.and(Err(io::ErrorKind::PermissionDenied.into())))
+}
+
 #[cfg(any(not(windows), test))]
 fn start_with_retry<T, U>(
     cmd: &mut Command,
@@ -98,12 +109,15 @@ fn start_windows_with_retry(
     removals: Option<&RwLock<BTreeSet<String>>>,
     protected_env: &[&str],
     outer_job: Option<std::os::windows::io::BorrowedHandle<'_>>,
+    mut guard: impl FnMut(&mut dyn FnMut()) -> io::Result<()>,
     backoff: impl FnMut(Duration),
 ) -> Result<(reaper::Spawned, usize)> {
     retry_busy(
         || {
             let names = removals.map(RwLock::read);
-            let child = crate::win_job::start(spec, names.as_deref(), protected_env, outer_job)?;
+            let child = guarded_start(&mut guard, || {
+                crate::win_job::start(spec, names.as_deref(), protected_env, outer_job)
+            })?;
             let generation = names.as_ref().map_or(0, |names| names.len());
             drop(names);
             Ok(crate::win_job::register(child).map(|registered| (registered, generation)))
@@ -326,6 +340,27 @@ impl Supervisor {
         removals: Option<&RwLock<BTreeSet<String>>>,
         protected_env: &[&str],
     ) -> Result<Child> {
+        self.spawn_inner(&spec, removals, protected_env, |start| {
+            start();
+            Ok(())
+        })
+    }
+
+    pub fn spawn_guarded(
+        &self,
+        spec: &SpawnSpec,
+        guard: impl FnMut(&mut dyn FnMut()) -> io::Result<()>,
+    ) -> Result<Child> {
+        self.spawn_inner(spec, None, &[], guard)
+    }
+
+    fn spawn_inner(
+        &self,
+        spec: &SpawnSpec,
+        removals: Option<&RwLock<BTreeSet<String>>>,
+        protected_env: &[&str],
+        guard: impl FnMut(&mut dyn FnMut()) -> io::Result<()>,
+    ) -> Result<Child> {
         if self.inner.closing.load(Ordering::Acquire) {
             return Err(ProcError::ShuttingDown);
         }
@@ -392,11 +427,12 @@ impl Supervisor {
             #[cfg(unix)]
             configure_unix_spawn(&mut cmd);
 
+            let mut guard = guard;
             break 'start start_with_retry(
                 &mut cmd,
                 removals,
                 protected_env,
-                reaper::start,
+                |cmd| guarded_start(&mut guard, || reaper::start(cmd)),
                 |child| reaper::register(child, self.inner.config.reaper),
                 std::thread::sleep,
             )?;
@@ -416,10 +452,11 @@ impl Supervisor {
             use std::os::windows::io::AsHandle;
             let outer_job = self.inner.outer_job.as_deref().map(AsHandle::as_handle);
             start_windows_with_retry(
-                &spec,
+                spec,
                 removals,
                 protected_env,
                 outer_job,
+                guard,
                 std::thread::sleep,
             )?
         };

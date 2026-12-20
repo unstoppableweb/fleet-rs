@@ -1,5 +1,6 @@
 use super::*;
 use tokio::io::{DuplexStream, duplex};
+use tokio_util::codec::Framed;
 
 #[test]
 fn stops_override_cleanup_failure_which_overrides_success() {
@@ -276,13 +277,57 @@ async fn read(peer: &mut Framed<DuplexStream, LinesCodec>) -> Value {
 }
 
 #[tokio::test(start_paused = true)]
+async fn call_with_server_notifications() {
+    use tokio::io::AsyncReadExt as _;
+
+    let (relay, peer) = duplex(512);
+    let mut pipe = tokio::io::split(relay);
+    let mut peer = Framed::new(peer, LinesCodec::new());
+    let (sender, requests) = mpsc::channel(1);
+    let child = async {
+        let init = read(&mut peer).await;
+        let response = json!({"jsonrpc":"2.0","id":init["id"],"result":{
+            "protocolVersion":"2025-11-25", "capabilities":{"tools":{}},
+            "serverInfo":{"name":"fixture","version":"1"}
+        }});
+        peer.send(response.to_string()).await.unwrap();
+        assert_eq!(read(&mut peer).await["method"], "notifications/initialized");
+        if peer.read_buffer().is_empty() {
+            let first = peer.get_mut().read_u8().await.unwrap();
+            peer.read_buffer_mut().extend_from_slice(&[first]);
+        }
+        let ping = json!({"jsonrpc":"2.0","id":7,"method":"ping"});
+        peer.send(ping.to_string()).await.unwrap();
+        let notice = json!({"jsonrpc":"2.0","method":"notifications/message",
+            "params":{"level":"info","data":"a".repeat(65_536)}});
+        peer.send(notice.to_string()).await.unwrap();
+        let call = read(&mut peer).await;
+        assert_eq!(call["method"], "tools/call");
+        assert_eq!(read(&mut peer).await["id"], 7);
+        let result = json!({"jsonrpc":"2.0","id":call["id"],"result":{"content":[]}});
+        peer.send(result.to_string()).await.unwrap();
+    };
+    let arguments = serde_json::Map::from_iter([("text".into(), json!("b".repeat(65_536)))]);
+    let session = async {
+        let (result, relay, ()) = tokio::join!(
+            exchange(sender, "read".into(), arguments),
+            run_stdio(&mut pipe, requests, |_| {}, Some(Dispatch::Fixture)),
+            child,
+        );
+        relay.unwrap();
+        assert_eq!(result.unwrap(), json!({"content":[]}));
+    };
+    timeout(Duration::from_secs(2), session).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn managed_stdio_deadline_and_cancellation_keep_the_pipe_open() {
     for case in ["deadline", "cancel", "full"] {
         let (relay, peer) = duplex(4096);
         let mut peer = Framed::new(peer, LinesCodec::new());
         let (sender, requests) = mpsc::channel(LIMIT + 1);
         tokio::spawn(async move {
-            let mut relay = Framed::new(relay, LinesCodec::new());
+            let mut relay = tokio::io::split(relay);
             run_stdio(&mut relay, requests, |_| {}, None).await.unwrap();
         });
         let issue = |message| {
