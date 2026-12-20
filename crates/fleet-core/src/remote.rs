@@ -12,6 +12,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Change, Timestamp};
 
+#[derive(Clone, Copy, Debug)]
+pub enum SlackRead<'a> {
+    Status(&'a str),
+    Page(crate::WorktreeId, Option<u64>),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessagingChannel {

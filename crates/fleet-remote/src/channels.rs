@@ -59,7 +59,7 @@ pub(crate) struct Transcript {
 }
 
 impl Transcript {
-    fn parse(args: Option<&Value>) -> Result<Self, RemoteError> {
+    pub(crate) fn parse(args: Option<&Value>) -> Result<Self, RemoteError> {
         let Some(Value::Array(args)) = args else {
             return Err(unavailable());
         };

@@ -476,12 +476,19 @@ impl<E: HostEnv> HostHandler<E> {
     }
 
     fn authorized_for_write(&self) -> bool {
-        self.input.can_reply()
-            && self
+        self.owner().is_some()
+    }
+
+    fn owner(&self) -> Option<&str> {
+        if self.input.can_reply() {
+            return self
                 .lease
                 .as_ref()
-                .is_some_and(|link| link.pin_current() && link.end().is_none())
-            && self.expires_at_ms.is_none_or(|expiry| now_ms() < expiry)
+                .filter(|link| link.pin_current() && link.end().is_none())
+                .filter(|_| self.expires_at_ms.is_none_or(|expiry| now_ms() < expiry))
+                .map(|link| link.id());
+        }
+        None
     }
 
     // An ended lease gives its own reason; an expired delegation disconnects;
@@ -707,9 +714,7 @@ async fn first_party_reply(
     method: &str,
     params: &Value,
 ) -> Result<Reply, RemoteError> {
-    if method != "ipc.invoke"
-        || params.get("channel").and_then(Value::as_str) != Some("chat:command")
-    {
+    if method != "ipc.invoke" {
         return Err(channel_unavailable());
     }
     let Some(Value::Array(args)) = params.get("args") else {
@@ -718,6 +723,46 @@ async fn first_party_reply(
     let [request] = args.as_slice() else {
         return Err(channel_unavailable());
     };
+    let channel = params.get("channel").and_then(Value::as_str);
+    if channel != Some("chat:command") {
+        use fleet_core::remote::SlackRead::{Page, Status};
+        if client != FirstPartyClient::Slack {
+            return Err(channel_unavailable());
+        }
+        let field = |key| request.get(key).and_then(Value::as_str);
+        let id = |key| {
+            field(key)
+                .filter(|text| (1..=256).contains(&text.encode_utf16().take(257).count()))
+                .ok_or_else(channel_unavailable)
+        };
+        let chat = id("chatId")?;
+        let query = match channel {
+            Some("app-advisor:slack-turn-status" | "app-advisor:messaging-turn-status") if matches!(request, Value::Object(fields) if fields.len() == 2) => {
+                Status(id("userMessageId")?)
+            }
+            Some("chat:get-transcript-page") if field("projectId") == Some("app-advisor") => {
+                let page = channels::Transcript::parse(params.get("args"))?;
+                let channels::Filter::Only(tree) = page.scope.worktree else {
+                    return Err(channel_unavailable());
+                };
+                Page(tree, page.before)
+            }
+            _ => return Err(channel_unavailable()),
+        };
+        let owner = host.owner().ok_or_else(channel_unavailable)?;
+        let open = || {
+            !*lock(&host.input.closed)
+                && host.input.can_reply()
+                && host.session.with_open_input(|| {})
+                && host.expires_at_ms.is_some_and(|expiry| now_ms() < expiry)
+        };
+        return host
+            .env
+            .read_slack(owner, chat, query, open)
+            .await
+            .map(Reply::Value)
+            .map_err(|reason| RemoteError::new(codes::CHANNEL_UNAVAILABLE, reason));
+    }
     let Some(command_id @ Value::String(id)) = request.get("commandId") else {
         return Err(channel_unavailable());
     };
@@ -758,7 +803,7 @@ async fn first_party_reply(
     };
     let reason = if enabled && client == FirstPartyClient::Slack {
         let command = request.get("command").ok_or_else(channel_unavailable)?;
-        let owner = host.lease.as_ref().ok_or_else(channel_unavailable)?.id();
+        let owner = host.owner().ok_or_else(channel_unavailable)?;
         let session = host.session.clone();
         let input = host.input.clone();
         let expiry = host.expires_at_ms;

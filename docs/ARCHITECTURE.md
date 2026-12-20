@@ -11619,6 +11619,14 @@ three active sessions, 4,000 characters per message and one attempt per two seco
 Retries of accepted commands do not consume another attempt. Replies carry
 `commandId` and `revision: 0`. `applied` adds `entityId`, `messageId`, `worktreeId` and `delivery: accepted`.
 `already_applied` omits delivery. `rejected` gives a reason instead of IDs.
+Signed Slack sessions can also call `app-advisor:slack-turn-status`,
+`app-advisor:messaging-turn-status` and `chat:get-transcript-page`.
+Each read uses the thread in the active account and current Slack worktree.
+Pages require `app-advisor` and that worktree. An unknown thread gives
+`not_found` for status and no page. `remote.slack-turns/<origin key>` keeps
+the last 256 accepted account, session, turn and message tuples across starts.
+Only these turns supply text. The prompt ID is the Slack message ID.
+The host checks access and the checkout again after I/O.
 All other calls, including `pair.revoke`, and all calls from webhook-workflow,
 linear and bot-triggers get `remote_channel_unavailable`. First-party sessions
 cannot read hosted data, activate the mirror or receive stale pushes.
