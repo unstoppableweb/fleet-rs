@@ -288,6 +288,13 @@ rows include `interrupted: {at, cause, mid_turn, resume_error?, limit?}`; `cause
 `limit` appears on a usage-limit stop: `kind` is `account`, `rate` or `unknown`, and `resets_at`
 is Unix seconds, absent when the reset is unknown. Hidden (closed) sessions are not listed.
 
+If `project` returns `invalid_request` because you have no project, use
+`fleet_sessions {scope: "tree"}` for the whole delegation tree, `scope: "children"` for
+direct child sessions, or `fleet_delegates` for delegate status (including queued work).
+A top-level session started with `cwd` does not join a project just by running in its checkout.
+For project peers, start a new session with `worktree` instead. Delegates inherit their
+parent's project even with `worktree: "none"`.
+
 ## Reusing a finished worktree
 
 `worktree: "reuse"` takes the most recently recycled checkout of your project: the same path

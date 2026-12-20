@@ -1029,6 +1029,9 @@ fleet session new --harness claude --worktree app/fix-x \
 ```
 
 - Target is `--worktree W` or `--cwd DIR` (exactly one). `--agent ID` picks an ACP agent.
+  Use `--worktree` to join the project. `--cwd` does not grant project scope, even at
+  the checkout root. Use the session tool `fleet_sessions` with `scope: "tree"` to list
+  your delegation tree without a project.
   A `--cwd` inside a fleet-owned checkout holds that checkout like `--worktree` does, so it
   is refused (`conflict`) while that worktree is recycled, being reused or removed, or not
   ready. A parked session started by `--cwd` refuses to resume once a later task reused or
