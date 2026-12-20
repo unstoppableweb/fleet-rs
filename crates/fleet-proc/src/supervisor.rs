@@ -437,6 +437,7 @@ impl Supervisor {
         let buf = StderrBuf::new(
             spec.stderr_tail_bytes
                 .unwrap_or(self.inner.config.stderr_tail_bytes),
+            spec.private_stderr,
         );
         let (tx, rx) = watch::channel(None);
         let shared = Arc::new(ChildShared {
@@ -488,7 +489,7 @@ impl Supervisor {
                 orphans.record_tracked(record)
             })
         });
-        let lines = spec.log_stderr.then(|| LineLogger::new(label));
+        let lines = (spec.log_stderr && !spec.private_stderr).then(|| LineLogger::new(label));
         runtime.spawn(run_child(leader, stderr, buf, tx, deregister, lines));
         tracing::debug!(label = %shared.label, pid, "spawned child");
         Ok(Child {
@@ -645,7 +646,11 @@ async fn run_child(
                 }
             }, if stderr.is_some() => {
                 match read {
-                    Ok(0) | Err(_) => stderr = None,
+                    Ok(0) => stderr = None,
+                    Err(_) => {
+                        buf.mark_truncated();
+                        stderr = None;
+                    }
                     Ok(n) => {
                         buf.push(&chunk[..n]);
                         if let Some(lines) = &mut lines {
@@ -659,7 +664,10 @@ async fn run_child(
                     Some(d) => tokio::time::sleep_until(d).await,
                     None => std::future::pending().await,
                 }
-            }, if drain_deadline.is_some() => break,
+            }, if drain_deadline.is_some() => {
+                buf.mark_truncated();
+                break;
+            }
         }
     }
     if let Some(mut lines) = lines {

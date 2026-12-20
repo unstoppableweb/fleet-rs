@@ -5982,6 +5982,33 @@ listed, the set is cleared before the terminal state is published and a
 `background_work_ended` notice says which. Fleet cannot know more than the CLI does:
 a top-level session that is idle with tasks for a long time stays that way.
 A delegate's logical run instead has the bounded background wait described in §9.
+Shell syntax alone does not register work. Neither `cmd &` nor
+`nohup cmd &` by itself blocks idle parking or wakes the seat.
+A park does not prove exit. Check before restarting the command.
+
+**Internal job runner (not connected to sessions).** No client can
+start a job through this runner. It does not change park or wake
+behavior. A pool admits 64 jobs, at most four per open. Authorization
+must honor cancellation. After five seconds the worker reports an
+authorization timeout; on close it stops without reporting a result.
+In either case a detached waiter holds both the pool and open slots
+until authorization returns, and a late success cannot spawn a child.
+Revocation racing the final pre-spawn check can still launch a child,
+which the worker then shuts down.
+Shutdown starts on close or after 30 minutes. If the ladder fails,
+the worker waits up to 250 ms more for reap. If reap remains unconfirmed
+or the initial child wait errors, the worker reports `ReapUnconfirmed`
+(unless closing) and hands the child and both slots to a detached waiter.
+Confirmed reap releases both slots. If the detached wait itself errors,
+both slots are permanently forfeited because the child may still live.
+Close does not join either detached waiter.
+Each open retains up to 16 results for 15 minutes, with up to 4 KiB
+per output stream. Results do not survive restart. The supervisor
+records the group in the orphan registry. After a crash, the sweep
+reports survivors but does not stop them. A descendant that leaves
+the group, for example via `setsid` during a double fork, can escape
+group cleanup.
+
 *Not wired (deferred):* `stop_task` (a control request that stops one task) and
 `get_task_output` (the last 8 KiB of a shell task's output) would give the drawer a
 per-row Stop and an output view.

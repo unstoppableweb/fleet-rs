@@ -74,11 +74,14 @@ project   a repository fleet knows (it keeps its own bare mirror)
   run `fleet session resume`. A missing or unreadable program counts as no change.
 - The `fleet status` running count can be zero before an accepted turn starts.
   Use `fleet session send --wait` to wait for the turn that the send accepts.
-- **`idle+bg` (and `running+bg`)** in a STATE column: the agent has background work it
-  started still running (a shell job such as a polling loop or a gate script, or a
-  background subagent). `idle+bg` is *not* finished: the agent is between turns, waiting
-  on that work, and Claude Code starts a new turn when it ends. A bare `idle` means
-  the agent has no background tasks of its own; it can still have working delegates.
+- **`idle+bg` and `running+bg`** mean Fleet tracks background work.
+  `idle+bg` is not finished: the agent is between turns, and Claude Code
+  starts a new turn when the background work ends.
+  Bare `idle` means no tracked work on this seat. Delegates can
+  still be busy. `cmd &` and `nohup cmd &` alone do not prevent
+  parking or wake you. A park does not prove exit. Check before
+  restarting work. In Claude Code, use Bash with `run_in_background`
+  set to `true` or a non-ambient Monitor for tracked work.
   `fleet session tree` shows delegates separately. The GUI includes working delegates
   in its waiting state; CLI `+bg` and MCP `background` report only the agent's own tasks. `fleet session show <ses>` lists the tasks (kind, how long, a
   scrubbed one-line description, and the token a forced handoff names with `--stop`) and
