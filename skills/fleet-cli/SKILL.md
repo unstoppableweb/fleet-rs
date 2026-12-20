@@ -697,6 +697,7 @@ A send whose session is deleted fails `not_found`, unless its outcome is already
 Deletion removes the stored record but does not change a `sent` or `outcome_unknown` outcome.
 When a send that an agent made ends `failed`, Fleet posts one `scheduled_send_failed` notice with the send ID and
 the reason to the session that made it, if known. Consecutive recurring failures post one notice.
+Deleting the target ends the series and reports the terminal failure separately.
 A send that fleetd's shutdown cut off before anything reached the session goes back to
 `pending` and is sent once at the next start. One that was being sent when fleetd stopped
 (it may have reached the session) is marked `outcome_unknown` rather than sent twice.

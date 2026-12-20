@@ -2626,7 +2626,12 @@ impl ScheduledSendService {
                     self.announce(next.as_ref().unwrap_or(&send));
                     drop(open);
                     self.wake.notify_one();
-                    if send.state == ScheduledState::Failed {
+                    if send.state == ScheduledState::Failed
+                        && send
+                            .last_occurrence
+                            .as_ref()
+                            .is_none_or(|last| last.state != ScheduledState::Failed)
+                    {
                         self.notify_creator(&send);
                     }
                     return;
@@ -3347,8 +3352,12 @@ impl ScheduledSendService {
             *floor = editor_floor;
         }
         self.persist(&mut send, now).await?;
+        let wait_for_idle = open.wait_for_idle.contains(&id);
         open.remove(id);
         open.insert(send.clone());
+        if wait_for_idle {
+            open.wait_for_idle.insert(id);
+        }
         self.announce(&send);
         if let Err(error) = self.rebalance_usage_retry(&mut open, id, now).await {
             tracing::warn!(%error, %id, "could not rebalance the usage probe after update");
@@ -3648,13 +3657,6 @@ impl ScheduledSendService {
         else {
             return;
         };
-        if send
-            .last_occurrence
-            .as_ref()
-            .is_some_and(|last| last.state == ScheduledState::Failed)
-        {
-            return;
-        }
         let reason = send
             .error
             .as_ref()

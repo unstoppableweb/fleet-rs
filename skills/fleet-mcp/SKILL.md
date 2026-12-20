@@ -968,6 +968,7 @@ With `steer`, the send joins the running turn if the harness supports it, or wai
 to start a new turn. Fleet checks `if_state` at delivery.
 A send whose session is deleted fails `not_found`, unless its outcome is already known.
 Deletion removes the stored record but does not change a `sent` or `outcome_unknown` outcome.
+Deleting the target ends the series and reports the terminal failure separately.
 When a send that an agent made ends `failed`, the session that made it gets one `scheduled_send_failed` notice
 with the reason, if Fleet knows that session. Consecutive recurring failures post one notice. A send that
 shutdown cut off before anything reached the session goes back to `pending`; one cut off

@@ -3279,6 +3279,12 @@ impl Actor {
                 .map_err(ServiceError::not_sent)?;
             return Err(CallError::Busy(self.busy_send()));
         }
+        let continuation = options.is_some() && additions.dispatch_fence.is_some();
+        let steering = !continuation && self.is_busy() && options.is_some_and(|o| o.steer);
+        // A scheduled steer that cannot run waits before checking its predicate.
+        if scheduled && steering && !self.caps.steer_mid_turn {
+            return Err(self.busy_send().unsent(UnsentCause::Busy).into());
+        }
         super::ops::check_state(self.id, actual, options).map_err(ServiceError::not_sent)?;
         if hidden {
             return Err(super::tabs::hidden_conflict(self.id).not_sent().into());
@@ -3286,8 +3292,6 @@ impl Actor {
         if self.charged_input_unknown() {
             return Err(CallError::Busy(self.busy_send()));
         }
-        let continuation = options.is_some() && additions.dispatch_fence.is_some();
-        let steering = !continuation && self.is_busy() && options.is_some_and(|o| o.steer);
         if self.is_busy() && !steering {
             return Err(CallError::Busy(self.busy_send()));
         }
@@ -3302,9 +3306,6 @@ impl Actor {
         } else {
             Ok(())
         };
-        if scheduled && steering && !self.caps.steer_mid_turn {
-            return Err(self.busy_send().unsent(UnsentCause::Busy).into());
-        }
         if compact_preflight.is_ok() && steering && !self.caps.steer_mid_turn {
             return Err(
                 ServiceError::unsupported("harness cannot steer a running turn")

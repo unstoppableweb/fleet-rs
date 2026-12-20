@@ -403,13 +403,33 @@ async fn recurring_busy_coalesces_and_keeps_cadence() {
 
 #[tokio::test]
 async fn unsupported_scheduled_steer_waits_for_idle() {
+    scheduled_steer_waits_for_idle(
+        true,
+        &[SessionStateKind::Running, SessionStateKind::Idle],
+        ScheduledState::Sent,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn scheduled_steer_without_harness_capability_checks_the_idle_state() {
+    use SessionStateKind::{Idle, Running};
+    scheduled_steer_waits_for_idle(false, &[Idle], ScheduledState::Sent).await;
+    scheduled_steer_waits_for_idle(false, &[Running], ScheduledState::Failed).await;
+}
+
+async fn scheduled_steer_waits_for_idle(
+    advertises_steering: bool,
+    states: &[SessionStateKind],
+    expected: ScheduledState,
+) {
     let home = TempDir::new().unwrap();
     let clock = ManualClock::new(T0);
     let deliveries = Arc::new(ScheduledDeliveries::default());
-    // Advertise steering, but use the handle's default Unsupported reply.
+    // The handle always uses the default Unsupported reply when steering is tried.
     let drivers = DriverRegistry::new().with(Arc::new(RecordingScheduledDriver {
         inner: FakeDriver::new(FakeConfig {
-            steer: true,
+            steer: advertises_steering,
             ..FakeConfig::default()
         }),
         target: None,
@@ -423,7 +443,7 @@ async fn unsupported_scheduled_steer_waits_for_idle() {
         .await
         .unwrap();
     let options = SendOptions {
-        if_state: Some(vec![SessionStateKind::Running, SessionStateKind::Idle]),
+        if_state: Some(states.to_vec()),
         steer: true,
     };
     let send = schedule(
@@ -444,6 +464,44 @@ async fn unsupported_scheduled_steer_waits_for_idle() {
     })
     .await;
     assert_eq!(queued, ScheduledState::Pending);
+
+    let edited = "edited while busy";
+    if advertises_steering {
+        kernel
+            .scheduled
+            .update(
+                send.id,
+                ScheduledUpdate {
+                    text: Some(edited.into()),
+                    ..ScheduledUpdate::default()
+                },
+            )
+            .await
+            .unwrap();
+        // The timer checks the older busy record before this later due send.
+        let other = session(&kernel, home.path()).await;
+        let barrier = schedule(
+            &kernel,
+            other,
+            "scheduler barrier",
+            SendOptions::default(),
+            Timestamp(clock.now().0 + 6_000),
+        )
+        .await;
+        clock.advance(Duration::from_secs(6));
+        event_value(&mut sub, |body| {
+            if let EventBody::ScheduledSendUpserted(row) = body {
+                if row.id == send.id {
+                    assert_eq!(row.state, ScheduledState::Pending, "{row:?}");
+                }
+                return (row.id == barrier.id && row.state == ScheduledState::Sending)
+                    .then_some(());
+            }
+            None
+        })
+        .await;
+    }
+
     kernel.sessions.interrupt(target).await.unwrap();
     event_value(&mut sub, |body| {
         matches!(body, EventBody::SessionUpserted(row)
@@ -453,13 +511,23 @@ async fn unsupported_scheduled_steer_waits_for_idle() {
     .await;
     clock.advance(Duration::from_secs(5));
     let (states, _) = states_until_final(&mut sub, send.id).await;
-    assert_eq!(states, [ScheduledState::Sending, ScheduledState::Sent]);
-    let turn = kernel.scheduled.get(send.id).await.unwrap().turn.unwrap();
-    assert_ne!(turn, active);
-    assert_eq!(
-        deliveries.lock().unwrap()[1..],
-        [(turn, send.input.content)]
-    );
+    assert_eq!(states, [ScheduledState::Sending, expected]);
+    let record = kernel.scheduled.get(send.id).await.unwrap();
+    if expected == ScheduledState::Failed {
+        let error = record.error.unwrap();
+        assert_eq!(error.code, "state_mismatch");
+        assert!(error.message.contains("actual state is Idle"), "{error:?}");
+    } else {
+        let turn = record.turn.unwrap();
+        assert_ne!(turn, active);
+        let text = if advertises_steering {
+            edited
+        } else {
+            "after busy"
+        };
+        let content = TurnInput::text(text).content;
+        assert!(deliveries.lock().unwrap().contains(&(turn, content)));
+    }
     kernel.shutdown().await;
 }
 
@@ -717,11 +785,11 @@ async fn states_until_final(
     (out, chosen)
 }
 
-async fn event_value<T>(sub: &mut Subscription, find: impl Fn(&EventBody) -> Option<T>) -> T {
+async fn event_value<T>(sub: &mut Subscription, mut get: impl FnMut(&EventBody) -> Option<T>) -> T {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Delivery::Event(entry) = sub.next().await.unwrap()
-                && let Some(value) = find(&entry.body)
+                && let Some(value) = get(&entry.body)
             {
                 return value;
             }
@@ -6859,9 +6927,8 @@ async fn a_turn_started_before_delivery_puts_the_send_back_to_pending() {
     kernel.shutdown().await;
 }
 
-// A recurring failure keeps its cadence but does not repeat its notice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_recurring_failure_notifies_only_its_creator_once() {
+async fn recurring_failure_notices_reset_on_success_and_report_deletion() {
     use futures::FutureExt as _;
 
     let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
@@ -6889,17 +6956,16 @@ async fn a_recurring_failure_notifies_only_its_creator_once() {
         &session_ctx(creator_session, process),
         target,
         "from one of two sessions",
-        SendOptions::default(),
+        SendOptions {
+            if_state: Some(vec![SessionStateKind::Parked]),
+            steer: false,
+        },
         60,
     )
     .await
     .unwrap() else {
         panic!("expected a scheduled send");
     };
-    kernel
-        .deps
-        .credentials
-        .lower_floor(process, PermissionMode::Plan);
     let notice = |body: &EventBody| {
         if let EventBody::Session { event, .. } = body
             && let EventKind::Notice { notice } = &event.kind
@@ -6910,33 +6976,75 @@ async fn a_recurring_failure_notifies_only_its_creator_once() {
             None
         }
     };
-    clock.advance(MINUTE);
-    let (receiver, message) = event_value(&mut sub, notice).await;
-    let first = kernel.scheduled.get(send.id).await.unwrap();
-    let reason = first.last_occurrence.unwrap().error.unwrap().message;
-    assert!(reason.contains("more autonomy"), "{reason}");
-    assert_eq!(receiver, creator_session);
-    assert_eq!(
-        message,
-        format!("scheduled send {} failed: {reason}", send.id)
-    );
-
-    // A parked creator remains reachable while shutdown drains deliveries.
     kernel.sessions.park(creator_session).await.unwrap();
-    clock.advance(MINUTE);
-    let state = event_value(&mut sub, |body| match body {
-        EventBody::ScheduledSendUpserted(row) if row.id == send.id && row.due_at > first.due_at => {
-            row.last_occurrence.as_ref().map(|last| last.state)
+    let mut notices = Vec::new();
+    let mut expected = Vec::new();
+    let mut due = send.due_at;
+    let reasons = [
+        Some("actual state is Idle"),
+        Some("actual state is Idle"),
+        None,
+        Some("actual state is Stopped"),
+        Some("was deleted"),
+    ];
+    for (index, reason) in reasons.into_iter().enumerate() {
+        match index {
+            2 => kernel.sessions.park(target).await.unwrap(),
+            3 => kernel.sessions.stop(target).await.unwrap(),
+            4 => {
+                let delete = WriteCmd::DeleteSession(target);
+                kernel.deps.store.write(delete).await.unwrap();
+            }
+            _ => {}
         }
-        _ => None,
-    })
-    .await;
-    assert_eq!(state, ScheduledState::Failed);
+        clock.advance(MINUTE);
+        let row = event_value(&mut sub, |body| {
+            notices.extend(notice(body));
+            match body {
+                EventBody::ScheduledSendUpserted(row)
+                    if row.id == send.id && (row.due_at > due || row.state.is_terminal()) =>
+                {
+                    Some((**row).clone())
+                }
+                _ => None,
+            }
+        })
+        .await;
+        due = row.due_at;
+        let (state, error) = if index == 4 {
+            assert_eq!(row.error.as_ref().unwrap().code, "not_found");
+            (row.state, row.error)
+        } else {
+            assert_eq!(row.state, ScheduledState::Pending);
+            let last = row.last_occurrence.unwrap();
+            (last.state, last.error)
+        };
+        if let Some(reason) = reason {
+            assert_eq!(state, ScheduledState::Failed);
+            let message = error.unwrap().message;
+            assert!(message.contains(reason), "{message}");
+            if index != 1 {
+                let text = format!("scheduled send {} failed: {message}", send.id);
+                expected.push((creator_session, text));
+            }
+        } else {
+            assert_eq!(state, ScheduledState::Sent);
+        }
+    }
+
+    while !expected.iter().all(|item| notices.contains(item)) {
+        notices.push(event_value(&mut sub, notice).await);
+    }
     kernel.shutdown().await;
     while let Some(Some(delivery)) = sub.next().now_or_never() {
         assert!(!matches!(delivery, Delivery::Lagged));
-        assert!(!matches!(delivery, Delivery::Event(e) if notice(&e.body).is_some()));
+        if let Delivery::Event(entry) = delivery {
+            notices.extend(notice(&entry.body));
+        }
     }
+    notices.sort();
+    expected.sort();
+    assert_eq!(notices, expected);
 }
 
 // The session of a pending send is deleted: the scheduler drops that send
