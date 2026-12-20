@@ -182,7 +182,7 @@ enum HookEvent {
     BackgroundReclaimed {
         child: SessionId,
         parent: SessionId,
-        processes: crate::reach::HarnessProcesses,
+        processes: crate::reach::Grant,
     },
     BackgroundExpired {
         child: SessionId,
@@ -808,14 +808,14 @@ impl SessionHooks for Hooks {
         }
     }
 
-    fn background_reclaimed(&self, child: SessionId, parent: SessionId) {
+    fn background_reclaimed(&self, child: SessionId, parent: SessionId, cap: crate::reach::Grant) {
         if let Some(inner) = self.0.upgrade()
             && !inner.closing()
         {
             let _ = inner.events.send(HookEvent::BackgroundReclaimed {
                 child,
                 parent,
-                processes: inner.sessions.harness_identities(child),
+                processes: cap,
             });
         }
     }

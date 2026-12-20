@@ -431,7 +431,7 @@ pub trait SessionHooks: Send + Sync + 'static {
 
     fn session_hidden(&self, _session: SessionId) {}
 
-    fn background_reclaimed(&self, child: SessionId, parent: SessionId) {
+    fn background_reclaimed(&self, child: SessionId, parent: SessionId, _: crate::reach::Grant) {
         let _ = (child, parent);
     }
 

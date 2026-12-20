@@ -1304,6 +1304,7 @@ impl Inner {
         if !ended {
             return scope;
         }
+        st.terminal_epoch = st.terminal_epoch.wrapping_add(1);
         if delivery {
             st.senders.remove(&ev.session);
             st.cancel_waiting_person_sends(ev.session);

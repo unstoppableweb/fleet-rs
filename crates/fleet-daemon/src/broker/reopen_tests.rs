@@ -2970,6 +2970,7 @@ type InterruptProbe = Arc<Mutex<Option<tokio::sync::oneshot::Sender<InterruptAtt
 #[derive(Debug, Default)]
 struct ControlledFake {
     driver: FakeDriver,
+    next_pid: Mutex<Option<u32>>,
     sinks: Mutex<HashMap<SessionId, EventSink>>,
     probe_env: Mutex<Vec<String>>,
     fail_open: Mutex<Option<SessionId>>,
@@ -3122,6 +3123,9 @@ impl HarnessDriver for ControlledFake {
             .is_some_and(|agent| agent.contains("panic_on_park=1"));
         let session = spec.session;
         let close_refusal = self.close_refusal.get().cloned();
+        if let Some(pid) = self.next_pid.lock().take() {
+            spec.on_process.as_ref().unwrap()(pid);
+        }
         let fail_peer_steer = (*self.fail_peer_steer.lock() == Some(session))
             .then(|| Arc::clone(&self.fail_peer_steer));
         let handle = self.driver.open(spec, sink).await?;
@@ -3328,6 +3332,7 @@ impl HarnessSession for GatedHarness {
             gate.pause(*session).await;
             return Ok(self.handle.native_ref());
         }
+        self.close_pause.pause(self.session).await;
         self.handle.close(mode).await
     }
 }
@@ -20038,11 +20043,39 @@ async fn reclaim_checks_stop_cause_authority_and_retries() {
     }
 }
 
+#[tokio::test]
+async fn reclaim_keeps_process_authority_after_exit() {
+    Box::pin(check_reclaim("narrow")).await;
+    Box::pin(check_reclaim("pid")).await;
+}
+
+#[tokio::test]
+async fn reclaim_rechecks_stopped_parents() {
+    Box::pin(check_reclaim("live_stop")).await;
+    Box::pin(check_reclaim("cold_stop")).await;
+}
+
+#[tokio::test]
+async fn reclaim_respects_capacity_and_shutdown() {
+    Box::pin(check_reclaim("full")).await;
+    Box::pin(check_reclaim("closing")).await;
+}
+
 async fn check_reclaim(case: &str) {
     let (rig, root, mut attempts) = Box::pin(mail_timer_rig()).await;
     let sessions = &rig.kernel.sessions;
     let inner = rig.inner();
     let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
+    let process = matches!(case, "pid" | "narrow").then(|| {
+        let child = tokio::process::Command::new("git")
+            .args(["hash-object", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        *rig.probe.next_pid.lock() = child.id();
+        child
+    });
     let mode = (case == "denied").then_some("plan");
     let args = json!({"agent":"fake:chunks=1,plan=1", "prompt":"!background shell build", "permission_mode":mode});
     let out = rig.tool(root, "fleet_delegate", args).await;
@@ -20066,7 +20099,7 @@ async fn check_reclaim(case: &str) {
     let mut busy = None;
     match case {
         "busy" => busy = Some(native_start(&rig, root).await),
-        "parked" => sessions.park(root).await.unwrap(),
+        "parked" | "cold_stop" => sessions.park(root).await.unwrap(),
         "gone" => sessions.stop(root).await.unwrap(),
         _ => (),
     }
@@ -20089,13 +20122,53 @@ async fn check_reclaim(case: &str) {
             assert_eq!(mail_queue(&rig, root).len(), 0);
         }
         let (ended, _) = inner.gates.ended.arm(child);
+        let credentials = &rig.kernel.deps.credentials;
+        let count = inner.limits().max_queued_messages as usize;
+        if case == "full" {
+            for _ in 0..count {
+                queue_peer_mail(&rig, root, "x");
+            }
+        }
+        let stop = matches!(case, "live_stop" | "cold_stop");
+        let push = stop.then(|| inner.gates.peer_sending.arm(root));
+        let pause = (process.is_some() || case == "closing")
+            .then(|| rig.probe.close_without_exit.arm(child));
+        if case == "narrow" {
+            let identity = sessions.harness_identities(child).identities[0];
+            credentials.lower_floor(identity, PermissionMode::Plan);
+        }
         advance_retry_time(Duration::from_secs(1)).await;
+        if let Some((closing, resume)) = pause {
+            mail_step("close started", closing).await.unwrap();
+            if let Some(mut process) = process {
+                let identity = sessions.harness_identities(child).identities[0];
+                assert_eq!(process.id(), Some(identity.pid));
+                assert!(credentials.process_authority(identity).is_some());
+                assert!(process.wait().await.unwrap().success());
+                assert!(credentials.process_authority(identity).is_none());
+            } else {
+                rig.kernel.deps.shutdown.cancel();
+            }
+            resume.send(()).unwrap();
+        }
+        if let Some((ready, resume)) = push {
+            mail_step("parent read", ready).await.unwrap();
+            assert_eq!(inner.state.lock().kids_of(root), 0);
+            sessions.stop(root).await.unwrap();
+            assert_eq!(rig.state(root).await, SessionState::Stopped);
+            resume.send(()).unwrap();
+        }
         mail_step("confirmed stop", ended).await.unwrap();
+        if case == "full" {
+            assert_eq!(mail_queue(&rig, root), vec!["x"; count]);
+            assert_eq!(inner.state.lock().queued_bytes, count);
+            sessions.stop(root).await.unwrap();
+        }
         assert_eq!(rig.state(child).await, SessionState::Stopped);
         check_timeout(&rig, root, child).await;
     }
     drain_broker_events(inner).await;
-    if matches!(case, "idle" | "busy" | "parked" | "close" | "conflict") {
+    if case == "pid" || matches!(case, "idle" | "busy" | "parked" | "close" | "conflict") {
         let text = format!(
             "Fleet stopped delegate {child} because background tasks remained five minutes after wait expiry."
         );
