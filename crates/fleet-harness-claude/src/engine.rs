@@ -285,6 +285,7 @@ impl ProcessControl for NoProcess {
 /// Everything [`spawn`] needs besides the I/O halves.
 pub(crate) struct Params {
     pub(crate) build_check: Option<OpenCheck>,
+    pub(crate) delegate: bool,
     pub(crate) shared: Arc<Shared>,
     pub(crate) sink: EventSink,
     pub(crate) tools: Option<Arc<dyn ToolHost>>,
@@ -384,6 +385,7 @@ where
 {
     let Params {
         build_check,
+        delegate,
         shared,
         sink,
         tools,
@@ -415,6 +417,8 @@ where
         .map(|managed| managed.cancel.clone().drop_guard());
     let actor = Actor {
         build_check,
+        delegate,
+        finishing_plan: None,
         reader: LineReader::new(reader, limits.max_line_bytes),
         shared: Arc::clone(&shared),
         sink,
@@ -440,6 +444,7 @@ where
         cost_baseline: fresh.then_some(0.0),
         limit_rejected: false,
         interrupt_deadline: None,
+        plan_finish_deadline: None,
         compact_turn: None,
         compact_deadline: None,
         compact_failed: None,
@@ -562,6 +567,8 @@ struct TaskCtx {
 
 struct Actor<R> {
     build_check: Option<OpenCheck>,
+    delegate: bool,
+    finishing_plan: Option<String>,
     reader: LineReader<R>,
     shared: Arc<Shared>,
     sink: EventSink,
@@ -593,6 +600,7 @@ struct Actor<R> {
     /// 100 percent), so its failed `result` adds no second one.
     limit_rejected: bool,
     interrupt_deadline: Option<Instant>,
+    plan_finish_deadline: Option<Instant>,
     /// The running turn is a requested compaction.
     compact_turn: Option<TurnId>,
     /// The CLI reported the compaction's result (`status`) but no `result`
@@ -796,16 +804,16 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         outcome: TurnOutcome,
         usage: Option<fleet_core::event::Usage>,
     ) {
-        let turn = {
+        let (turn, interrupted) = {
             let mut t = self.shared.turn.lock();
-            t.interrupting = false;
-            t.current.take()
+            (t.current.take(), std::mem::take(&mut t.interrupting))
         };
         let Some(turn) = turn else {
             return;
         };
         let native = matches!(by, EndBy::Native(_));
         self.interrupt_deadline = None;
+        self.plan_finish_deadline = None;
         let compaction = self.compact_turn.take() == Some(turn);
         let unreported = compaction && !self.compact_seen;
         if compaction {
@@ -850,6 +858,20 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         // also stops the CLI) and resolved before the turn is announced over.
         self.cancel_approvals(true).await;
         self.shared.denied.lock().clear();
+        let outcome = match (self.finishing_plan.take(), outcome) {
+            (Some(_), _) if native && interrupted => TurnOutcome::Interrupted,
+            (Some(plan), TurnOutcome::Completed | TurnOutcome::Interrupted) if native => {
+                self.emit(normalize::proposed_plan(turn, plan)).await;
+                self.emit(notice(
+                    Severity::Info,
+                    "plan_reported",
+                    "The plan is the delegate's answer to its parent",
+                ))
+                .await;
+                TurnOutcome::Completed
+            }
+            (_, outcome) => outcome,
+        };
         let fork_point = self.fork_point.take().filter(|(ended, _)| *ended == turn);
         if native {
             *self.shared.history_fork_point.lock() = fork_point;
@@ -899,6 +921,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             .values()
             .map(|p| p.deadline)
             .chain(self.interrupt_deadline)
+            .chain(self.plan_finish_deadline)
             .chain(self.compact_deadline)
             .chain(self.closing)
             .min()
@@ -952,6 +975,11 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                     PendingKind::ManagedMcpAck => {}
                 }
             }
+        }
+        if self.plan_finish_deadline.is_some_and(|due| due <= now) {
+            return Some(EndReason::Protocol(
+                "claude did not end the delegate's plan turn in time".to_owned(),
+            ));
         }
         if self.interrupt_deadline.is_some_and(|d| d <= now) {
             self.interrupt_deadline = None;
@@ -1302,7 +1330,9 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             None => Err("no running turn to steer"),
             // The CLI is abandoning the turn: a message sent now is not
             // part of it, and `cancel_queued` would drop it anyway.
-            Some(_) if interrupting => Err("the turn is being interrupted"),
+            Some(_) if interrupting || self.finishing_plan.is_some() => {
+                Err("the turn is being interrupted")
+            }
             Some(_) if self.steers.len() >= MAX_STEERS => {
                 Err("too many steering messages are waiting to be taken into the turn")
             }
@@ -1374,6 +1404,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         if self.interrupt_deadline.is_some() {
             return;
         }
+        self.plan_finish_deadline = None;
         self.interrupt_deadline = Some(Instant::now() + self.limits.interrupt_timeout);
         let timeout = self.limits.control_timeout;
         // Messages still queued in the CLI would start a turn of their own
@@ -2293,19 +2324,23 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
     ) {
         let unanswered = self.shared.ask_unanswered.load(Ordering::Acquire);
         let result = permission_result(&decision, &approval, unanswered);
-        if matches!(result, PermissionResult::Deny { .. })
-            && let Some(id) = &approval.tool_use_id
-        {
-            let mut denied = self.shared.denied.lock();
-            if denied.len() < MAX_DENIED {
-                denied.insert(id.to_string());
-            }
+        if matches!(result, PermissionResult::Deny { .. }) {
+            self.record_denial(approval.tool_use_id.as_deref());
         }
         self.emit(EventKind::ApprovalResolved { request, decision })
             .await;
         if reply {
             let payload = serde_json::to_value(&result).ok();
             self.write(success_line(&approval.cli_id, payload)).await;
+        }
+    }
+
+    fn record_denial(&self, tool_use_id: Option<&str>) {
+        if let Some(id) = tool_use_id {
+            let mut denied = self.shared.denied.lock();
+            if denied.len() < MAX_DENIED {
+                denied.insert(id.to_owned());
+            }
         }
     }
 
@@ -2329,7 +2364,10 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             }
         };
         match peek.subtype.as_ref() {
-            "can_use_tool" => self.on_can_use_tool(id, raw.get()).await,
+            "can_use_tool" => {
+                self.on_can_use_tool(id, raw.get(), frame.parent_tool_use_id.is_some())
+                    .await;
+            }
             "mcp_message" => self.on_mcp_message(id, raw.get()).await,
             // `hook_callback` and anything newer: we registered no hooks and
             // opted into no dialogs, so answer instead of leaving the CLI
@@ -2344,8 +2382,8 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         }
     }
 
-    async fn on_can_use_tool(&mut self, cli_id: String, raw: &str) {
-        let req: CanUseTool = match serde_json::from_str(raw) {
+    async fn on_can_use_tool(&mut self, cli_id: String, raw: &str, sidechain: bool) {
+        let mut req: CanUseTool = match serde_json::from_str(raw) {
             Ok(r) => r,
             Err(e) => {
                 self.write(error_line(&cli_id, format!("malformed can_use_tool: {e}")))
@@ -2356,6 +2394,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         // Cancellation wins over permission mode, and must not create a new
         // System turn from a timed-out turn's late permission request.
         if self.stale
+            || self.finishing_plan.is_some()
             || self.shared.turn.lock().interrupting
             || self.shared.closed.load(Ordering::Acquire)
             || self.closing.is_some()
@@ -2374,6 +2413,32 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 "Permission cancelled after interruption",
             ))
             .await;
+            return;
+        }
+        let plan_exit = self.delegate
+            && !sidechain
+            && req.tool_name == "ExitPlanMode"
+            && req.agent_id.is_none()
+            && self.turn_now().is_some()
+            && self.compact_turn.is_none()
+            && *self.shared.mode.lock() == PermissionMode::Plan;
+        if plan_exit
+            && let Some(Value::String(plan)) = req.input.get_mut("plan")
+            && !plan.trim().is_empty()
+        {
+            self.cli_active = true;
+            self.finishing_plan = Some(std::mem::take(plan));
+            tracing::debug!(session = %self.shared.session, request = %cli_id, tool = %req.tool_name,
+                "captured delegate plan; waiting for Claude to end the turn");
+            self.record_denial(req.tool_use_id.as_deref());
+            let result = PermissionResult::Deny {
+                message: "Returning the plan to the delegating session.".to_owned(),
+                interrupt: true,
+            };
+            self.write(success_line(&cli_id, serde_json::to_value(&result).ok()))
+                .await;
+            self.cancel_approvals(true).await;
+            self.plan_finish_deadline = Some(Instant::now() + self.limits.interrupt_timeout);
             return;
         }
         // Bypass still asks for some shell checks and explicit ask rules.

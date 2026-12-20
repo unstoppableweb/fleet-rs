@@ -1281,10 +1281,11 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   session that cannot be resumed (or that fleet failed), or whose tab is closed, withdraws
   the plan with a notice; it stays in the transcript (`proposed plan:`).
 - A delegate in plan mode is not asked: its plan is its report to the delegating session.
-- Claude's plan mode is Claude's own: its `ExitPlanMode` is an ordinary tool approval
-  (`approve` lets it leave plan mode and implement, `deny -m` keeps it planning). In a
-  delegate fleet denies it itself (notice `plan_exit_denied`) and tells the agent to end its
-  turn with its answer, so there is nothing to `approve` or `deny`.
+- In a top-level Claude session, `ExitPlanMode` is an ordinary tool approval
+  (`approve` lets it leave plan mode and implement, `deny -m` keeps it planning).
+  A Claude delegate in plan mode returns `input.plan` as its report (`plan_reported`)
+  without leaving plan mode or waiting for approval. If the plan is missing or blank,
+  fleet denies the exit and asks for a final answer instead (`plan_exit_denied`).
 
 ### Lifecycle
 

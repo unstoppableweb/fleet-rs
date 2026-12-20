@@ -716,10 +716,11 @@ session and settles the plan as kept planning (`wait` then follows that turn; wi
 message there is no turn, and `wait` returns the session's state at once). Closing
 the session's tab withdraws it. A delegate in plan mode is not asked: its plan is its
 result.
-Implementing is the user's call: relay the plan unless you were told to decide. Claude's
-plan mode is Claude's own (`ExitPlanMode` is an ordinary `kind: tool` approval). In a
-delegate fleet denies `ExitPlanMode` itself (notice `plan_exit_denied`) and tells it to end
-its turn with its answer, so a plan-mode delegate never waits on an approval nobody sees.
+Implementing is the user's call: relay the plan unless you were told to decide. In a
+top-level Claude session, `ExitPlanMode` is an ordinary `kind: tool` approval. A Claude
+delegate in plan mode returns `input.plan` through `fleet_delegate_output` (`plan_reported`)
+without leaving plan mode or waiting for approval. If the plan is missing or blank,
+fleet denies the exit and asks for a final answer instead (`plan_exit_denied`).
 
 ### Harness handoff
 

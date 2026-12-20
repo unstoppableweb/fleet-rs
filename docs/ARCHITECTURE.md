@@ -2524,15 +2524,18 @@ approval.
   `plan_reported` notice instead of a request nobody would answer. The parent
   decides what follows (delegate the implementation, or message the
   delegate).
-- **Claude** keeps its own flow: `ExitPlanMode` is a blocking tool permission
-  (`ApprovalSubject::Tool`) that Claude answers by switching modes itself.
-  Only the GUI shows it on the plan card.
-  In a **delegate** (a session with a parent) nobody would answer it, so the
-  daemon denies it at once (`auto_respond`, notice `plan_exit_denied`) with a
-  message telling the agent it is a delegate in plan mode and to end its turn
-  with its final answer (the plan included); the session stays in plan mode
-  and the answer reaches the parent as the delegation's report. A top-level
-  session's person still gets the plan card.
+- **Claude** keeps `ExitPlanMode` as a blocking tool permission
+  (`ApprovalSubject::Tool`) in a top-level session. The person decides on
+  the plan card and Claude switches modes itself if approved.
+  In a **delegate** (`SessionSpec.parent` is set) running in plan mode, the
+  Claude engine takes a nonblank `input.plan` from the delegate's own
+  `ExitPlanMode`. It denies the mode change with `interrupt: true` instead
+  of opening an approval or asking the model to repeat the plan. The engine
+  owns that intentional abort until the CLI's `result` or `idle`: it emits
+  the Markdown plan item and `plan_reported` before the completed turn end.
+  An external interrupt, close or failure does not become a successful plan.
+  Without a usable plan the daemon still denies the delegate's request
+  (`auto_respond`, notice `plan_exit_denied`) and asks for a final answer.
 - A session is `AwaitingApproval` only while its pending list holds the
   blocking request it waits on (asserted at the one transition into it).
 
@@ -5886,9 +5889,8 @@ settings writes). A structured `permission_auto_approved` info log identifies th
 session, CLI request and tool. The adapter's success notice stays internal and
 does not enter the session event journal. Questions, including an unparseable
 `AskUserQuestion` input, still go to the person. `Ask`, `AcceptEdits` and `Plan`
-retain their approval flow, including plan-mode writes and `ExitPlanMode`
-(which a delegate's daemon denies, see
-"Plan mode"). A requested tightening disables auto-approval
+retain their approval flow, including plan-mode writes and top-level
+`ExitPlanMode` (for delegates see "Plan mode"). A requested tightening disables auto-approval
 as soon as the engine receives the mode command, before its acknowledgement.
 Cancellation takes precedence: the Claude handle marks interruption before
 queuing it, the engine denies late/stale permissions without creating a new
@@ -5931,7 +5933,8 @@ and full access set during a connection grants automatic allows only after the
 restart before the next turn (`permission_mode_deferred`). Tools the daemon
 routes by its own policy (`fleet_harness::DAEMON_ROUTED_TOOLS`: `AskUserQuestion`,
 a delegate's `ExitPlanMode`) reach the daemon, except for Antigravity FullAccess
-permission requests. Actual question forms still require a person.
+permission requests and a Claude delegate returning its plan as described in
+"Plan mode". Actual question forms still require a person.
 A successful auto-approval publishes neither an `AwaitingApproval` state
 transition nor a `permission_auto_approved` notice. The daemon logs its
 automatic decisions. Logs omit tool input, prompts, paths and permission
