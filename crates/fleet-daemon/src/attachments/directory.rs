@@ -33,21 +33,19 @@ pub(super) type EntryId = u64;
 pub(super) type EntryId = w::StableFileId;
 
 #[cfg(unix)]
-pub(super) fn file_ino(file: &File) -> Option<EntryId> {
+pub(super) fn file_ino(file: &File) -> io::Result<EntryId> {
     use std::os::unix::fs::MetadataExt as _;
-    file.metadata().ok().map(|meta| meta.ino())
+    Ok(file.metadata()?.ino())
 }
 
 #[cfg(windows)]
-pub(super) fn file_ino(file: &File) -> Option<EntryId> {
-    w::file_identity(file)
-        .ok()
-        .and_then(|id| id.stable_id().ok())
+pub(super) fn file_ino(file: &File) -> io::Result<EntryId> {
+    w::file_identity(file)?.stable_id()
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(super) fn file_ino(_file: &File) -> Option<EntryId> {
-    None
+pub(super) fn file_ino(_file: &File) -> io::Result<EntryId> {
+    Err(unsupported())
 }
 
 #[cfg(unix)]
@@ -105,7 +103,7 @@ pub(super) struct EntryToken;
 #[cfg(not(any(unix, windows)))]
 #[expect(
     clippy::unused_self,
-    reason = "matches the Unix signature while non-Unix attachment workspaces are unimplemented"
+    reason = "matches the Unix signature while other platforms have no attachment workspace"
 )]
 impl EntryToken {
     pub(super) fn from_file(_file: &File) -> io::Result<Self> {
@@ -422,23 +420,24 @@ impl Directory {
             w::ChildKind::Any,
         );
         let mut out = Vec::new();
-        for (name, _, enum_id) in crate::win_fs::enumerate_dir_children_ids(&self.fd)? {
+        crate::win_fs::for_each_dir_child_id(&self.fd, |name, _, enum_id| {
             if name.eq_ignore_ascii_case(STAGED_LOCK) {
-                continue;
+                return Ok(std::ops::ControlFlow::Continue(()));
             }
-            after_enum(&name);
+            after_enum(name);
             // Skip children that vanished or entered STATUS_DELETE_PENDING (OS error 5).
-            match w::open_child_no_follow_raw(&self.fd, &name, spec) {
+            match w::open_child_no_follow_raw(&self.fd, name, spec) {
                 Ok(file) => {
                     if enum_id != 0 && crate::win_fs::nt_file_index(&file)? == enum_id {
-                        out.push((name, w::file_identity(&file)?.stable_id()?));
+                        out.push((name.to_os_string(), w::file_identity(&file)?.stable_id()?));
                     }
                 }
                 Err(err)
                     if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(5) => {}
                 Err(err) => return Err(err),
             }
-        }
+            Ok(std::ops::ControlFlow::Continue(()))
+        })?;
         Ok(out)
     }
 
@@ -453,10 +452,14 @@ impl Directory {
     }
 
     pub(super) fn count(&self) -> io::Result<usize> {
-        Ok(crate::win_fs::enumerate_dir_children(&self.fd)?
-            .into_iter()
-            .filter(|(name, _)| !name.eq_ignore_ascii_case(STAGED_LOCK))
-            .count())
+        let mut count = 0usize;
+        crate::win_fs::for_each_dir_child_id(&self.fd, |name, _, _| {
+            if !name.eq_ignore_ascii_case(STAGED_LOCK) {
+                count += 1;
+            }
+            Ok(std::ops::ControlFlow::Continue(()))
+        })?;
+        Ok(count)
     }
 
     pub(super) fn entry(&self, name: &OsStr) -> io::Result<File> {
@@ -577,7 +580,7 @@ impl Directory {
 #[cfg(not(any(unix, windows)))]
 #[expect(
     clippy::unused_self,
-    reason = "matches the Unix signature while non-Unix attachment workspaces are unimplemented"
+    reason = "matches the Unix signature while other platforms have no attachment workspace"
 )]
 impl Directory {
     pub(super) fn session(_home: &Path, _owner: fleet_core::SessionId) -> io::Result<Self> {
@@ -710,7 +713,7 @@ impl Claim {
         if self.is_dir != is_dir {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
-        (file_ino(file) == Some(self.expected_id))
+        (file_ino(file)? == self.expected_id)
             .then_some(())
             .ok_or_else(|| busy("attachment entry changed"))
     }
@@ -806,7 +809,7 @@ impl Claim {
 #[cfg(not(any(unix, windows)))]
 #[expect(
     clippy::unused_self,
-    reason = "matches the Unix signature while non-Unix attachment workspaces are unimplemented"
+    reason = "matches the Unix signature while other platforms have no attachment workspace"
 )]
 impl Claim {
     pub(super) fn create(_session: &Directory) -> io::Result<(Self, File)> {
@@ -879,7 +882,7 @@ mod win_tests {
         assert_eq!(raw_os, Some(32));
         assert!(staged.path.join("note.txt").exists());
         assert!(!sess.path.join("moved.txt").exists());
-        assert_eq!(file_ino(&reader), Some(orig_id));
+        assert_eq!(file_ino(&reader).unwrap(), orig_id);
         assert_eq!(
             sess.existing(".operations".as_ref())
                 .unwrap()
@@ -897,7 +900,7 @@ mod win_tests {
 
         assert!(!staged.path.join("note.txt").exists());
         let moved = sess.entry("moved.txt".as_ref()).unwrap();
-        assert_eq!(file_ino(&moved), Some(orig_id));
+        assert_eq!(file_ino(&moved).unwrap(), orig_id);
         let id = w::file_identity(&moved).unwrap();
         assert_eq!(id.links, 1);
         crate::win_fs::verify_private_handle(&moved, false, true).unwrap();
@@ -956,21 +959,21 @@ mod win_tests {
             .unwrap_err();
         assert_eq!(busy.kind(), io::ErrorKind::ResourceBusy);
         let kept = staged.entry("swap.bin".as_ref()).unwrap();
-        assert_eq!(file_ino(&kept), Some(second_id));
+        assert_eq!(file_ino(&kept).unwrap(), second_id);
         crate::win_fs::verify_private_handle(&kept, false, true).unwrap();
         drop(kept);
 
         let abort = staged
             .with_claim("swap.bin".as_ref(), &second_tok, &sess, |claim| {
                 let opened = claim.open_file()?;
-                assert_eq!(file_ino(&opened), Some(second_id));
+                assert_eq!(file_ino(&opened).unwrap(), second_id);
                 drop(opened);
                 Err::<(), _>(io::Error::other("abort"))
             })
             .unwrap_err();
         assert_eq!(abort.kind(), io::ErrorKind::Other);
         let back = staged.entry("swap.bin".as_ref()).unwrap();
-        assert_eq!(file_ino(&back), Some(second_id));
+        assert_eq!(file_ino(&back).unwrap(), second_id);
         crate::win_fs::verify_private_handle(&back, false, true).unwrap();
         drop(back);
         assert_eq!(
@@ -1053,7 +1056,7 @@ mod win_tests {
                 w::ChildKind::File,
             )
             .unwrap();
-        assert_eq!(file_ino(&lock_file), Some(lock_id));
+        assert_eq!(file_ino(&lock_file).unwrap(), lock_id);
         drop(lock_file);
         assert_eq!(
             sess.try_lock_staged_shared().unwrap_err().kind(),
@@ -1187,5 +1190,34 @@ mod win_tests {
             .unwrap();
         let names: Vec<_> = listed.into_iter().map(|(n, _)| n).collect();
         assert_eq!(names, vec![OsString::from("keep.txt")]);
+    }
+
+    #[test]
+    fn junctions_at_session_staged_and_entry_fail_closed() {
+        let base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = Directory::prepare_root(base.path()).unwrap();
+
+        let sid_junc = fleet_core::SessionId::new();
+        let sess_junc = root.path.join(sid_junc.to_string());
+        crate::win_fs::create_test_junction(&sess_junc, outside.path());
+        assert!(Directory::session(base.path(), sid_junc).is_err());
+        assert!(root.existing(sid_junc.to_string().as_ref()).is_err());
+        std::fs::remove_dir(&sess_junc).unwrap();
+
+        let sid = fleet_core::SessionId::new();
+        let sess = Directory::session(base.path(), sid).unwrap();
+        let staged_junc = sess.path.join("staged");
+        crate::win_fs::create_test_junction(&staged_junc, outside.path());
+        assert!(sess.child("staged").is_err());
+        assert!(sess.existing("staged".as_ref()).is_err());
+        std::fs::remove_dir(&staged_junc).unwrap();
+
+        let entry_junc = sess.path.join("note.txt");
+        crate::win_fs::create_test_junction(&entry_junc, outside.path());
+        assert!(sess.entry("note.txt".as_ref()).is_err());
+        assert!(sess.create("note.txt").is_err());
+        std::fs::remove_dir(&entry_junc).unwrap();
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 }

@@ -603,6 +603,15 @@ fn create_private_child_dir_checked(
     verify_new: impl FnOnce(&File) -> io::Result<()>,
 ) -> io::Result<File> {
     reject_reserved_prefix(name)?;
+    create_private_child_dir_inner(parent, name, allow_tighten, verify_new)
+}
+
+fn create_private_child_dir_inner(
+    parent: &File,
+    name: &OsStr,
+    allow_tighten: bool,
+    verify_new: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<File> {
     let (sd, a, s) = (owner_only_sd(true)?, DIR_READ_ACCESS, SHARE_ALL);
     let (oe, cr, d) = (
         ChildDisposition::OpenExisting,
@@ -2112,7 +2121,11 @@ pub fn unlink_child_verified(
     delete_handle(&h)
 }
 
-pub(crate) fn enumerate_dir_children_ids(dir: &File) -> io::Result<Vec<(OsString, u32, i64)>> {
+/// Streams direct child `(name, file_attributes, file_id)` entries handle-relative from `dir`.
+pub(crate) fn for_each_dir_child_id(
+    dir: &File,
+    mut visit: impl FnMut(&OsStr, u32, i64) -> io::Result<std::ops::ControlFlow<()>>,
+) -> io::Result<()> {
     let scan = reopen_dir_handle_no_follow(
         dir,
         FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
@@ -2123,11 +2136,10 @@ pub(crate) fn enumerate_dir_children_ids(dir: &File) -> io::Result<Vec<(OsString
         size_of::<wfs::FILE_ID_BOTH_DIR_INFO>(),
         align_of::<wfs::FILE_ID_BOTH_DIR_INFO>().max(8),
     );
-    let (h, mut buf, mut class, mut out) = (
+    let (h, mut buf, mut class) = (
         scan.as_raw_handle().cast(),
         vec![0u64; 1024],
         wfs::FileIdBothDirectoryRestartInfo,
-        Vec::new(),
     );
     loop {
         let bytes = buf.len() * size_of::<u64>();
@@ -2137,7 +2149,7 @@ pub(crate) fn enumerate_dir_children_ids(dir: &File) -> io::Result<Vec<(OsString
         {
             let err = io::Error::last_os_error();
             match err.raw_os_error().map(i32::cast_unsigned) {
-                Some(wf::ERROR_NO_MORE_FILES | wf::ERROR_FILE_NOT_FOUND) => return Ok(out),
+                Some(wf::ERROR_NO_MORE_FILES | wf::ERROR_FILE_NOT_FOUND) => return Ok(()),
                 Some(wf::ERROR_MORE_DATA | wf::ERROR_INSUFFICIENT_BUFFER) if buf.len() < 65_536 => {
                     buf.resize(buf.len().saturating_mul(2), 0);
                     continue;
@@ -2174,7 +2186,10 @@ pub(crate) fn enumerate_dir_children_ids(dir: &File) -> io::Result<Vec<(OsString
                 std::slice::from_raw_parts(buf.as_ptr().cast::<u16>().add(start / 2), nlen / 2)
             };
             if wide != [u16::from(b'.')] && wide != [u16::from(b'.'), u16::from(b'.')] {
-                out.push((OsString::from_wide(wide), attrs, fid));
+                let name = OsString::from_wide(wide);
+                if visit(&name, attrs, fid)?.is_break() {
+                    return Ok(());
+                }
             }
             if next == 0 {
                 break;
@@ -2186,6 +2201,15 @@ pub(crate) fn enumerate_dir_children_ids(dir: &File) -> io::Result<Vec<(OsString
             off = next_off;
         }
     }
+}
+
+pub(crate) fn enumerate_dir_children_ids(dir: &File) -> io::Result<Vec<(OsString, u32, i64)>> {
+    let mut out = Vec::new();
+    for_each_dir_child_id(dir, |name, attrs, fid| {
+        out.push((name.to_os_string(), attrs, fid));
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
+    Ok(out)
 }
 
 /// Enumerates direct child `(name, file_attributes)` entries handle-relative from `dir`.
@@ -2780,6 +2804,214 @@ pub(crate) fn recover_move_aside_in(
         }
     }
     Ok(())
+}
+
+fn create_private_temp_dir_in(parent: &File) -> io::Result<(OsString, File)> {
+    let name = format!(".fleet-stage-{:032x}", rand::random::<u128>());
+    let ro = create_private_child_dir_inner(parent, OsStr::new(&name), false, |d| {
+        verify_private_handle(d, true, true)
+    })?;
+    let expected = file_identity(&ro)?.stable_id()?;
+    drop(ro);
+    let dir = retry_sharing(|| {
+        open_child_no_follow(
+            parent,
+            OsStr::new(&name),
+            DIR_READ_ACCESS | DELETE,
+            SHARE_NO_DELETE,
+            ChildDisposition::OpenExisting,
+            ChildKind::Directory,
+        )
+    })?;
+    if file_identity(&dir)?.stable_id()? != expected {
+        return Err(denied("temporary directory identity changed"));
+    }
+    verify_private_handle(&dir, true, true)?;
+    Ok((OsString::from(name), dir))
+}
+
+fn recover_ow_locked_file(dir: &File, name: &OsStr, enum_id: i64) -> io::Result<bool> {
+    let acc = FILE_GENERIC_READ | READ_CONTROL | SYNCHRONIZE;
+    let disp = ChildDisposition::OpenExisting;
+    let handle = match open_child_no_follow(dir, name, acc, SHARE_NO_DELETE, disp, ChildKind::File)
+    {
+        Ok(h) => h,
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::NotFound | ErrorKind::PermissionDenied
+            ) || err.raw_os_error() == Some(32) =>
+        {
+            return Ok(false);
+        }
+        Err(err) => return Err(err),
+    };
+    if nt_file_index(&handle)? != enum_id
+        || verify_ow_locked_handle(&handle, false, FILE_GENERIC_READ).is_err()
+    {
+        return Ok(false);
+    }
+    let expected = file_identity(&handle)?.stable_id()?;
+    let mut staged = StagedPrivateFile::create_temp_in(dir)?;
+    io::copy(&mut &handle, &mut staged)?;
+    drop(handle);
+    staged.publish_into_mode(dir, name, ReplaceMode::OnlyId(expected))?;
+    Ok(true)
+}
+
+fn copy_ow_locked_tree(src_dir: &File, dst_dir: &File, depth: usize) -> io::Result<()> {
+    if depth > 4 {
+        return Err(denied("locked directory nesting exceeds limit"));
+    }
+    let mut children = Vec::new();
+    for_each_dir_child_id(src_dir, |cname, cattrs, cid| {
+        if is_reserved_prefix(cname) {
+            return Ok(std::ops::ControlFlow::Continue(()));
+        }
+        if cid == 0 || (cattrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(denied("reparse point in locked directory"));
+        }
+        children.push((cname.to_os_string(), cattrs, cid));
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
+    let disp = ChildDisposition::OpenExisting;
+    let f_acc = FILE_GENERIC_READ | READ_CONTROL | SYNCHRONIZE;
+    for (cname, cattrs, cid) in children {
+        if (cattrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            let ch = open_child_no_follow(
+                src_dir,
+                &cname,
+                DIR_READ_ACCESS,
+                SHARE_NO_DELETE,
+                disp,
+                ChildKind::Directory,
+            )?;
+            if nt_file_index(&ch)? != cid {
+                return Err(denied("directory child identity changed"));
+            }
+            if verify_private_handle(&ch, true, true).is_err() {
+                verify_ow_locked_handle(&ch, true, FILE_GENERIC_READ)?;
+            }
+            let sub = create_private_child_dir_inner(dst_dir, &cname, false, |d| {
+                verify_private_handle(d, true, true)
+            })?;
+            copy_ow_locked_tree(&ch, &sub, depth + 1)?;
+        } else {
+            let ch = open_child_no_follow(
+                src_dir,
+                &cname,
+                f_acc,
+                SHARE_NO_DELETE,
+                disp,
+                ChildKind::File,
+            )?;
+            if nt_file_index(&ch)? != cid {
+                return Err(denied("directory child identity changed"));
+            }
+            if verify_private_handle(&ch, false, true).is_err() {
+                verify_ow_locked_handle(&ch, false, FILE_GENERIC_READ)?;
+            }
+            let mut staged = StagedPrivateFile::create_temp_in(dst_dir)?;
+            io::copy(&mut &ch, &mut staged)?;
+            staged.publish_into_mode(dst_dir, &cname, ReplaceMode::CreateOnly)?;
+        }
+    }
+    Ok(())
+}
+
+fn recover_ow_locked_dir(dir: &File, name: &OsStr, enum_id: i64) -> io::Result<bool> {
+    let acc = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | DELETE | SYNCHRONIZE;
+    let disp = ChildDisposition::OpenExisting;
+    let src =
+        match open_child_no_follow(dir, name, acc, SHARE_NO_DELETE, disp, ChildKind::Directory) {
+            Ok(h) => h,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::NotFound | ErrorKind::PermissionDenied
+                ) || err.raw_os_error() == Some(32) =>
+            {
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        };
+    if nt_file_index(&src)? != enum_id
+        || verify_ow_locked_handle(&src, true, FILE_GENERIC_READ).is_err()
+    {
+        return Ok(false);
+    }
+    let (temp_name, fresh) = create_private_temp_dir_in(dir)?;
+    if let Err(err) = copy_ow_locked_tree(&src, &fresh, 0) {
+        drop(fresh);
+        let _ = sweep_entry_recursive(dir, &temp_name, FILE_ATTRIBUTE_DIRECTORY, 0);
+        return Err(err);
+    }
+    let aside = format!(".fleet-move-{:032x}", rand::random::<u128>());
+    if let Err(err) = rename_handle_to(&src, dir, OsStr::new(&aside), false) {
+        drop(fresh);
+        let _ = sweep_entry_recursive(dir, &temp_name, FILE_ATTRIBUTE_DIRECTORY, 0);
+        return Err(err);
+    }
+    if let Err(err) = rename_handle_to(&fresh, dir, name, false) {
+        let _ = rename_handle_to(&src, dir, name, false);
+        drop(fresh);
+        let _ = sweep_entry_recursive(dir, &temp_name, FILE_ATTRIBUTE_DIRECTORY, 0);
+        return Err(err);
+    }
+    drop(src);
+    let _ = sweep_entry_recursive(dir, OsStr::new(&aside), FILE_ATTRIBUTE_DIRECTORY, 0);
+    verify_private_handle(&fresh, true, true)?;
+    Ok(true)
+}
+
+/// Recovers direct children left with the step-1 read-only owner move-lock DACL after an
+/// interrupted private move to strict owner-only DACLs.
+pub(crate) fn restore_interrupted_move_dacl_in(dir: &File) -> io::Result<usize> {
+    verify_private_handle(dir, true, true)?;
+    let probe_acc = FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+    let disp = ChildDisposition::OpenExisting;
+    let mut locked = Vec::new();
+    for_each_dir_child_id(dir, |name, attrs, enum_id| {
+        if enum_id == 0 || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || is_reserved_prefix(name) {
+            return Ok(std::ops::ControlFlow::Continue(()));
+        }
+        let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        let kind = if is_dir {
+            ChildKind::Directory
+        } else {
+            ChildKind::File
+        };
+        let probe = match open_child_no_follow(dir, name, probe_acc, SHARE_ALL, disp, kind) {
+            Ok(h) => h,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::NotFound | ErrorKind::PermissionDenied
+                ) || err.raw_os_error() == Some(32) =>
+            {
+                return Ok(std::ops::ControlFlow::Continue(()));
+            }
+            Err(err) => return Err(err),
+        };
+        if nt_file_index(&probe)? == enum_id
+            && verify_ow_locked_handle(&probe, is_dir, FILE_GENERIC_READ).is_ok()
+        {
+            locked.push((name.to_os_string(), is_dir, enum_id));
+        }
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
+    let mut recovered = 0usize;
+    for (name, is_dir, enum_id) in locked {
+        let done = if is_dir {
+            recover_ow_locked_dir(dir, &name, enum_id)?
+        } else {
+            recover_ow_locked_file(dir, &name, enum_id)?
+        };
+        if done {
+            recovered += 1;
+        }
+    }
+    Ok(recovered)
 }
 
 /// Sweeps `.fleet-stage-*` and `.fleet-move-*` leftovers inside an open strict private directory.
@@ -6019,5 +6251,88 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::PermissionDenied);
         assert_eq!(std::fs::read(&target).unwrap(), b"swapped");
+    }
+
+    #[test]
+    fn restore_interrupted_move_dacl_recovers_step1_entries_and_skips_reparse_and_weak() {
+        let root = tempfile::tempdir().unwrap();
+        let pdir = root.path().join("p");
+        let ph = create_private_dir(&pdir).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+
+        std::fs::write(pdir.join("file.bin"), b"payload").unwrap();
+        let locked_dir = create_private_intermediate_dir(&ph, OsStr::new("sub")).unwrap();
+        let mut inner = create_private_file_new_in(&locked_dir, OsStr::new("inner.txt")).unwrap();
+        std::io::Write::write_all(&mut inner, b"kept").unwrap();
+        drop((inner, locked_dir));
+        let ok_file = create_private_file_new_in(&ph, OsStr::new("ok.bin")).unwrap();
+        let weak_file = create_private_file_new_in(&ph, OsStr::new("weak.bin")).unwrap();
+        drop((ok_file, weak_file));
+
+        test_apply_sddl(&pdir.join("file.bin"), "D:P(A;;FR;;;OW)", false);
+        test_apply_sddl(&pdir.join("sub"), "D:P(A;;FR;;;OW)", true);
+
+        let weak_path = pdir.join("weak.bin");
+        test_apply_sddl(&weak_path, "D:P(A;;FA;;;WD)", false);
+        let weak_before = test_sd_snapshot(&std::fs::File::open(&weak_path).unwrap());
+        let junc_path = pdir.join("junc");
+        create_test_junction(&junc_path, outside.path());
+
+        let (oe, fk, dk, acc) = (
+            ChildDisposition::OpenExisting,
+            ChildKind::File,
+            ChildKind::Directory,
+            FILE_READ_ATTRIBUTES | READ_CONTROL,
+        );
+        let check_file =
+            open_child_no_follow(&ph, OsStr::new("file.bin"), acc, SHARE_ALL, oe, fk).unwrap();
+        assert!(verify_private_handle(&check_file, false, true).is_err());
+        drop(check_file);
+        let check_dir =
+            open_child_no_follow(&ph, OsStr::new("sub"), acc, SHARE_ALL, oe, dk).unwrap();
+        assert!(verify_private_handle(&check_dir, true, true).is_err());
+        drop(check_dir);
+
+        assert_eq!(restore_interrupted_move_dacl_in(&ph).unwrap(), 2);
+        let rec_file =
+            open_child_no_follow(&ph, OsStr::new("file.bin"), acc, SHARE_ALL, oe, fk).unwrap();
+        verify_private_handle(&rec_file, false, true).unwrap();
+        assert_eq!(std::fs::read(pdir.join("file.bin")).unwrap(), b"payload");
+        let rec_dir = open_child_no_follow(&ph, OsStr::new("sub"), acc, SHARE_ALL, oe, dk).unwrap();
+        verify_private_handle(&rec_dir, true, true).unwrap();
+        assert_eq!(
+            std::fs::read(pdir.join("sub").join("inner.txt")).unwrap(),
+            b"kept"
+        );
+        let weak_after = test_sd_snapshot(&std::fs::File::open(&weak_path).unwrap());
+        assert_eq!(weak_after, weak_before);
+        assert!(junc_path.exists());
+        assert_eq!(restore_interrupted_move_dacl_in(&ph).unwrap(), 0);
+
+        let bad_dir = create_private_intermediate_dir(&ph, OsStr::new("bad_sub")).unwrap();
+        let mut a_keep = create_private_file_new_in(&bad_dir, OsStr::new("a_keep.txt")).unwrap();
+        std::io::Write::write_all(&mut a_keep, b"intact").unwrap();
+        let z_weak = create_private_file_new_in(&bad_dir, OsStr::new("z_weak.txt")).unwrap();
+        drop((a_keep, z_weak, bad_dir));
+        test_apply_sddl(
+            &pdir.join("bad_sub").join("z_weak.txt"),
+            "D:P(A;;FA;;;WD)",
+            false,
+        );
+        test_apply_sddl(&pdir.join("bad_sub"), "D:P(A;;FR;;;OW)", true);
+
+        let err = restore_interrupted_move_dacl_in(&ph).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        let _ = sweep_private_staging_leftovers_in(&ph).unwrap();
+        assert_eq!(
+            std::fs::read(pdir.join("bad_sub").join("a_keep.txt")).unwrap(),
+            b"intact"
+        );
+        assert!(
+            !enumerate_dir_children(&ph)
+                .unwrap()
+                .iter()
+                .any(|(n, _)| is_reserved_prefix(n))
+        );
     }
 }

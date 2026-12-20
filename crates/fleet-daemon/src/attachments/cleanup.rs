@@ -25,6 +25,42 @@ impl Root {
         self.home.verify_child("attachments".as_ref(), &self.dir)
     }
 
+    #[cfg(windows)]
+    pub(super) fn home_id(&self) -> io::Result<super::directory::EntryId> {
+        super::directory::file_ino(&self.home.fd)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn recover_move_leftovers(&self) -> io::Result<usize> {
+        self.verify()?;
+        let mut recovered = recover_dir_leftovers(&self.dir)?;
+        if let Some(ops) = optional_directory(&self.dir, ".operations")? {
+            self.dir.verify_child(".operations".as_ref(), &ops)?;
+            recovered += recover_dir_leftovers(&ops)?;
+        }
+        for (name, _) in self.dir.entries()? {
+            if name
+                .to_str()
+                .and_then(|s| s.parse::<SessionId>().ok())
+                .is_none()
+            {
+                continue;
+            }
+            let Ok(sess) = self.dir.existing(&name) else {
+                continue;
+            };
+            self.dir.verify_child(&name, &sess)?;
+            recovered += recover_dir_leftovers(&sess)?;
+            for sub in [".operations", STAGED] {
+                if let Some(child) = optional_directory(&sess, sub)? {
+                    sess.verify_child(sub.as_ref(), &child)?;
+                    recovered += recover_dir_leftovers(&child)?;
+                }
+            }
+        }
+        Ok(recovered)
+    }
+
     pub(super) fn folder(self: &Arc<Self>, id: SessionId) -> io::Result<Folder> {
         self.pin_folder(id, false)
     }
@@ -229,12 +265,22 @@ fn clean_files(
     eligible: impl Fn(&File) -> io::Result<bool>,
     bound: impl Fn() -> io::Result<()>,
 ) -> io::Result<()> {
+    clean_files_with(dir, root_dir, super::directory::file_ino, eligible, bound)
+}
+
+fn clean_files_with(
+    dir: &Directory,
+    root_dir: &Directory,
+    read_id: impl Fn(&File) -> io::Result<super::directory::EntryId>,
+    eligible: impl Fn(&File) -> io::Result<bool>,
+    bound: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
     for (name, ino) in dir.entries()? {
         if !name.to_str().is_some_and(stored_name) {
             continue;
         }
         let Ok(file) = dir.entry(&name) else { continue };
-        if super::directory::file_ino(&file) != Some(ino) || !eligible(&file)? {
+        if read_id(&file)? != ino || !eligible(&file)? {
             continue;
         }
         bound()?;
@@ -280,6 +326,13 @@ fn stored_name(name: &str) -> bool {
         })
 }
 
+#[cfg(windows)]
+fn recover_dir_leftovers(dir: &Directory) -> io::Result<usize> {
+    let restored = crate::win_fs::restore_interrupted_move_dacl_in(&dir.fd)?;
+    let _ = crate::win_fs::sweep_private_staging_leftovers_in(&dir.fd)?;
+    Ok(restored)
+}
+
 fn optional_directory(dir: &Directory, name: &str) -> io::Result<Option<Directory>> {
     match dir.existing(name.as_ref()) {
         Ok(child) => Ok(Some(child)),
@@ -311,5 +364,24 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::ResourceBusy);
         assert!(sess_b.path.join(STAGED).join("keep.txt").exists());
+    }
+
+    #[test]
+    fn clean_files_propagates_identity_error() {
+        let base = tempfile::tempdir().unwrap();
+        let root = Directory::prepare_root(base.path()).unwrap();
+        let sess = Directory::session(base.path(), SessionId::new()).unwrap();
+        let staged = sess.child(STAGED).unwrap();
+        drop(staged.create("keep.txt").unwrap());
+        let err = clean_files_with(
+            &staged,
+            &root,
+            |_| Err(io::Error::new(io::ErrorKind::Interrupted, "metadata error")),
+            |_| Ok(true),
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(staged.path.join("keep.txt").exists());
     }
 }

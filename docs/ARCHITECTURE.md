@@ -1805,6 +1805,8 @@ daemon restart without a persisted counter or deleted-child records.
   folder before the store lookup and keeps that reservation through cleanup.
   A create in another session does not wait for the sweep.
   A known refusal rolls back the copies. A successful or uncertain dispatch keeps them.
+  On Windows, callers drop bound file handles before rollback; a rollback conflict
+  or interrupted claim leaves `.claim-*` entries in `.operations/` for cleanup.
   A message names
   files in `TurnInput.attachments` (`AttachmentRequest{path, name?}`, paths on
   the daemon's machine). Before the turn reaches the harness the daemon checks
@@ -4291,7 +4293,11 @@ that harness is gone or at its usage limit and costs no model call.
   a protected owner-only DACL on `$FLEET_HOME/secrets` without tightening an
   existing directory; if `$FLEET_HOME/secrets` fails that check, inspect and fix
   its ACL or back up existing entries before moving aside an empty unprotected
-  directory. Attachment workspaces use the private move helpers on Windows.
+  directory. Attachment workspaces use the private move helpers and a
+  per-session `.staged.lock` file on Windows; `Attachments::sweep_startup_leftovers`
+  recovers interrupted move entries to strict owner-only DACLs and sweeps
+  attachment `.fleet-stage-*` and `.fleet-move-*` leftovers under an owned
+  `InstanceLock` for the same data root.
 
 ## 5. Persistence (`fleet-store`)
 
@@ -12542,10 +12548,11 @@ uses local named pipes with owner-only protected DACLs, mutual `TokenUser`
 SID checks, file-based startup and instance locks, and fail-closed caller
 classification. Windows `FileVault` and daemon runtime file writes use
 `StagedPrivateFile` and handle-relative no-reparse checks. `fleet-daemon`
-implements the Windows NTFS attachment directory workspace and cleanup sweeps,
-while public upload staging and attachment delivery remain unsupported on
-Windows until `fleet-core` Windows delivery preparation lands; git worktrees,
-harness adapters, and the GUI follow in later changes.
+implements the Windows NTFS attachment directory workspace, startup leftover
+recovery, `discard_staged_uploads`, local file references, and cleanup sweeps,
+while public upload staging, attachment delivery, and scheduled attachments
+remain unsupported on Windows until `fleet-core` Windows delivery preparation
+lands; git worktrees, harness adapters, and the GUI follow in later changes.
 
 **Secure storage needs an OS keychain** (owner decision, 2026-11-10).
 - The vault's key-encryption key lives in the macOS login Keychain or the
