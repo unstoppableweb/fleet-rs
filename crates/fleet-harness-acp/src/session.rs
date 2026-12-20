@@ -8134,7 +8134,7 @@ impl Actor {
                     self.out.push(notice_event(
                         Severity::Error,
                         "permission_history_full",
-                        "Fleet cancelled this tool request because the Antigravity tool ID history is full. When the session is idle, park it. Send a new message to retry.",
+                        "The Antigravity tool ID history is full. When the session is idle, park it. Send a new message to retry.",
                     ));
                 }
                 break 'prepare None;

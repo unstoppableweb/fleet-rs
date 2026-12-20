@@ -7076,10 +7076,14 @@ title, command, MCP server, or arguments for automatic approval. Fleet selects
 with unambiguous turn ownership. It cancels other permission requests without
 a card, including when `allow_once` is missing or the tool ID recurs in a later
 turn. A later refusal cannot block an otherwise eligible first request.
-Fleet tracks up to 8,192 distinct tool IDs per route. It keeps the first
-owner of each ID and never evicts IDs. When the history is full, Fleet
-cancels requests for untracked IDs and reports `permission_history_full`
-as an error. Park the session when it is idle. Send a new message to retry.
+Fleet tracks up to 8,192 distinct tool IDs per open session. It keeps the
+first owner of each ID and never evicts IDs. Fleet counts every tool call
+the agent starts, even if the agent never asks for permission. The count
+resets when you park and reopen the session. When the history is full,
+Fleet cancels permission requests for untracked IDs. Fleet reports the
+error `permission_history_full` only if such a request reaches the
+automatic approval check. Park the session when it is idle. Send a new
+message to retry.
 The 32-request turn limit does not apply to Antigravity.
 This policy also covers permission requests for `AskUserQuestion`
 and `ExitPlanMode`; actual question forms still require a person. The adapter's

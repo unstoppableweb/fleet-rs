@@ -1897,10 +1897,13 @@ async fn agy_full_access_crosses_the_old_history_limit() {
 async fn agy_full_access_reports_full_history_only_for_untracked_ids() {
     run_agy_full_access(async |peer| {
         peer.announce("tracked", "write_file").await;
-        peer.session.refused.seed_permission_history(8191);
-        peer.ask(1, "tracked", target(), false);
+        peer.session.refused.seed_permission_history(8190);
+        peer.announce("last-slot", "write_file").await;
+        peer.ask(1, "last-slot", target(), false);
         peer.approved(1).await;
-        for (id, tool) in [(2, "tracked"), (3, TOOL), (4, "another")] {
+        peer.ask(2, "tracked", target(), false);
+        peer.approved(2).await;
+        for (id, tool) in [(3, "tracked"), (4, TOOL), (5, "another")] {
             if tool != "tracked" {
                 peer.start().await;
                 peer.announce(tool, "run_command").await;
@@ -1915,7 +1918,7 @@ async fn agy_full_access_reports_full_history_only_for_untracked_ids() {
                 };
                 assert_eq!(notice.code, "permission_history_full");
                 assert_eq!(notice.severity, Severity::Error);
-                assert_eq!(notice.message, "Fleet cancelled this tool request because the Antigravity tool ID history is full. When the session is idle, park it. Send a new message to retry.");
+                assert_eq!(notice.message, "The Antigravity tool ID history is full. When the session is idle, park it. Send a new message to retry.");
             }
             peer.queue_finish().await;
             loop {
