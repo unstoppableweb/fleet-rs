@@ -2112,7 +2112,7 @@ pub fn unlink_child_verified(
     delete_handle(&h)
 }
 
-fn enumerate_dir_children_ids(dir: &File) -> io::Result<Vec<(OsString, u32, i64)>> {
+pub(crate) fn enumerate_dir_children_ids(dir: &File) -> io::Result<Vec<(OsString, u32, i64)>> {
     let scan = reopen_dir_handle_no_follow(
         dir,
         FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
@@ -2194,7 +2194,7 @@ pub(crate) fn enumerate_dir_children(dir: &File) -> io::Result<Vec<(OsString, u3
     Ok(entries.into_iter().map(|(n, a, _)| (n, a)).collect())
 }
 
-fn nt_file_index(file: &File) -> io::Result<i64> {
+pub(crate) fn nt_file_index(file: &File) -> io::Result<i64> {
     #[link(name = "ntdll")]
     unsafe extern "system" {
         fn NtQueryInformationFile(
@@ -2867,6 +2867,32 @@ pub(crate) fn create_test_junction(junc: &Path, target: &Path) {
 }
 
 #[cfg(test)]
+pub(crate) fn test_apply_sddl(path: &Path, sddl: &str, is_dir: bool) {
+    let sd = tests::sd_from_sddl(sddl).unwrap();
+    let (parent, leaf) = open_parent_and_leaf_no_follow(path).unwrap();
+    let kind = if is_dir {
+        ChildKind::Directory
+    } else {
+        ChildKind::File
+    };
+    let h = open_child_no_follow(
+        parent.dir(),
+        &leaf,
+        wfs::WRITE_DAC | READ_CONTROL | SYNCHRONIZE,
+        SHARE_ALL,
+        ChildDisposition::OpenExisting,
+        kind,
+    )
+    .unwrap();
+    apply_protected_dacl(h.as_handle(), sd.0).unwrap();
+}
+
+#[cfg(test)]
+pub(crate) fn test_sd_snapshot(file: &File) -> String {
+    tests::sd_snapshot(file)
+}
+
+#[cfg(test)]
 mod tests {
     use std::io::Write as _;
     use std::path::PathBuf;
@@ -2876,7 +2902,7 @@ mod tests {
 
     use super::*;
 
-    fn sd_from_sddl(sddl: &str) -> io::Result<LocalMem> {
+    pub(super) fn sd_from_sddl(sddl: &str) -> io::Result<LocalMem> {
         let wide = encode_wide_nul(OsStr::new(sddl))?;
         let mut raw: ws::PSECURITY_DESCRIPTOR = null_mut();
         // SAFETY: `wide` is NUL-terminated UTF-16; `raw` is freed by `LocalMem`.
@@ -2902,7 +2928,7 @@ mod tests {
         owner
     }
 
-    fn sd_snapshot(f: &File) -> String {
+    pub(super) fn sd_snapshot(f: &File) -> String {
         let (sd, _, _, _g) = query_security(f).unwrap();
         let (mut ptr, mut len) = (null_mut::<u16>(), 0u32);
         let fl = ws::OWNER_SECURITY_INFORMATION | ws::DACL_SECURITY_INFORMATION;
