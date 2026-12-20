@@ -566,9 +566,37 @@ impl Inner {
             if eligible && capacity.is_some() {
                 outcome.capacity_exhausted = true;
                 if let Some(reason) = &mut outcome.reason {
-                    let suffix = format!(" ({CAPACITY_COUNT})");
-                    let limit = MAX_REASON_CHARS - suffix.len() - 1;
-                    *reason = (fleet_core::event::clip_chars(reason, limit) + &suffix).into();
+                    let mut suffix = format!(" ({CAPACITY_COUNT})");
+                    if st.kids_of(child) > 0 {
+                        let runs = st.runs.values();
+                        let mut kids: Vec<_> = runs
+                            .filter(|run| run.rec.parent == child)
+                            .map(|run| run.rec.child)
+                            .collect();
+                        if !kids.is_empty() {
+                            kids.sort();
+                            let ids = kids.iter().take(4).map(SessionId::to_string);
+                            suffix += " Active children at failure: ";
+                            suffix += &ids.collect::<Vec<_>>().join(", ");
+                            if kids.len() > 4 {
+                                use std::fmt::Write as _;
+                                let more = kids.len() - 4;
+                                let _ = write!(
+                                    suffix,
+                                    " (+{more} more). Use fleet_delegates under {child}."
+                                );
+                            } else {
+                                suffix.push('.');
+                            }
+                        }
+                    }
+                    let limit = MAX_REASON_CHARS.saturating_sub(suffix.chars().count() + 1);
+                    *reason = if limit == 0 {
+                        fleet_core::event::clip_chars(&suffix, MAX_REASON_CHARS - 1)
+                    } else {
+                        fleet_core::event::clip_chars(reason, limit) + &suffix
+                    }
+                    .into();
                 }
             }
             self.begin_durable_settlement_with(&mut st, child, outcome, Some(proof));

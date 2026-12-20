@@ -16382,6 +16382,10 @@ async fn retry_record(
 }
 
 async fn assert_retry_wait(rig: &Rig, parent: SessionId, child: SessionId) {
+    assert_wait_count(rig, parent, child, 0).await;
+}
+
+async fn assert_wait_count(rig: &Rig, parent: SessionId, child: SessionId, count: u32) {
     let record = retry_record(rig, parent, child).await;
     assert_eq!(
         record.status,
@@ -16394,7 +16398,7 @@ async fn assert_retry_wait(rig: &Rig, parent: SessionId, child: SessionId) {
     );
     assert!(rig.inner().deliver_now(parent).await.is_none());
     assert_eq!(rig.mentions(parent, child).await, 0);
-    assert_eq!(rig.kernel.broker.tree_stats(parent).running, 0);
+    assert_eq!(rig.kernel.broker.tree_stats(parent).running, count);
 }
 
 async fn advance_retry_time(delay: Duration) {
@@ -18357,6 +18361,85 @@ async fn codex_capacity_retries_five_times_by_default() {
     for change in [false, true] {
         capacity_case(change, false).await;
     }
+}
+
+#[tokio::test]
+async fn capacity_exhaustion_reports_running_child() {
+    check_capacity_children(1, false).await;
+    check_capacity_children(5, false).await;
+}
+
+#[tokio::test]
+async fn capacity_exhaustion_preserves_child_snapshot() {
+    check_capacity_children(1, true).await;
+}
+
+async fn check_capacity_children(count: u32, finish_early: bool) {
+    let (rig, mut attempts) = retry_rig_with_option(count + 1, false).await;
+    let root = rig.root_with_harness(HarnessKind::Codex, "fake:").await;
+    let agent = "fake:chunks=1,steer=1,dispatch_gate=1,capacity=1";
+    let args = json!({"agent": agent, "prompt": "work", "model": "fake-deep"});
+    let (_, (parent, turn)) = tokio::join!(rig.tool(root, "fleet_delegate", args), async {
+        start_capacity_turn(&rig, retry_dispatch(&mut attempts).await).await
+    });
+    let inner = rig.inner();
+    let mut kids = Vec::new();
+    for _ in 0..count {
+        kids.push(rig.long_delegate(parent).await);
+    }
+    kids.sort();
+    let check_active = || {
+        let state = inner.state.lock();
+        assert_eq!(state.kids_of(parent), count);
+        for kid in &kids {
+            assert_eq!(state.runs[kid].rec.parent, parent);
+            assert!(!state.runs[kid].settling);
+        }
+    };
+    check_active();
+    end_capacity_turn(&rig, parent, turn).await;
+    let (settling, release) = if finish_early {
+        inner.gates.settlement_receipt_ready.arm(parent)
+    } else {
+        inner.persist.before_settle.arm(parent)
+    };
+    for number in 1..=5 {
+        assert_wait_count(&rig, root, parent, count).await;
+        advance_retry_step(number, parent).await;
+        refuse_capacity(&rig, retry_dispatch(&mut attempts).await).await;
+    }
+    tokio::time::timeout(WAIT, settling).await.unwrap().unwrap();
+    check_active();
+    if finish_early {
+        rig.finish(parent, kids[0]).await;
+        assert_eq!(inner.state.lock().kids_of(parent), 0);
+    }
+    release.send(()).unwrap();
+    let record = retry_record(&rig, root, parent).await;
+    let reason = record.results[0].reason.as_deref().unwrap();
+    let list = match kids.as_slice() {
+        [only] => format!("{only}."),
+        [first, second, third, fourth, _] => format!(
+            "{first}, {second}, {third}, {fourth} (+1 more). Use fleet_delegates under {parent}."
+        ),
+        _ => unreachable!(),
+    };
+    assert!(reason.ends_with(&format!("Active children at failure: {list}")));
+    assert!(reason.contains("5 retries") && reason.contains("6 tries)"));
+    assert!(reason.chars().count() <= 300);
+    let label = format!("failed ({reason})");
+    assert_retry_report(&rig, root, parent, DelegationStatus::Failed, &label).await;
+    assert!(!inner.state.lock().runs.contains_key(&parent));
+    if !finish_early {
+        check_active();
+        for &kid in &kids {
+            rig.finish(parent, kid).await;
+        }
+    }
+    assert_eq!(inner.state.lock().kids_of(parent), 0);
+    inner.deliver_now(root).await;
+    assert_eq!(rig.mentions(root, parent).await, 1);
+    rig.kernel.shutdown().await;
 }
 
 async fn parent_capacity_progress(rig: &Rig, parent: SessionId) -> Vec<String> {
