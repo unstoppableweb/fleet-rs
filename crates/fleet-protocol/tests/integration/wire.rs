@@ -3004,7 +3004,14 @@ fn empty_meta_is_omitted_and_old_requests_still_parse() {
 
 #[test]
 fn meta_round_trips_and_validates() {
-    let req = Request::new(4, RequestBody::Ping).with_meta(RequestMeta::idempotent("abc"));
+    let mut req = Request::new(4, RequestBody::Ping).with_meta(RequestMeta::idempotent("abc"));
+    round_trip(&req);
+    assert_eq!(json(&req.meta), r#"{"idempotency_key":"abc"}"#);
+    req.meta.include_initial_turn = true;
+    assert_eq!(
+        json(&req.meta),
+        r#"{"idempotency_key":"abc","include_initial_turn":true}"#
+    );
     round_trip(&req);
     assert!(req.meta.validate().is_ok());
     assert!(RequestMeta::default().validate().is_ok());

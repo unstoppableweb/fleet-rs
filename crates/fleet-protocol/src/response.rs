@@ -89,7 +89,8 @@ pub enum CompactThreadStatus {
 pub struct SessionCreateReceipt {
     /// The session that was created, even if its prompt was refused.
     pub session: Session,
-    /// The exact accepted turn, or the refusal. Absent when there was no prompt.
+    /// The exact accepted turn or the submission error. Absent when there was
+    /// no prompt or the replayed receipt does not contain its outcome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_turn: Option<Result<TurnId, ProtoError>>,
 }
@@ -796,7 +797,7 @@ pub enum ResponseBody {
     Sessions(Page<Session>),
     /// Answer to `get_session` and `create_session`.
     Session(Session),
-    /// Answer to `create_session_with_turn`.
+    /// Answer to `create_session_with_turn` or `create_session` with `meta.include_initial_turn`.
     SessionCreated(SessionCreateReceipt),
     /// A create result and a live subscription registered before the session opened.
     SessionCreatedAndSubscribed {

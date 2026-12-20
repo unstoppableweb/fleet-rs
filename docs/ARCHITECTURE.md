@@ -3775,6 +3775,9 @@ that harness is gone or at its usage limit and costs no model call.
   dispatched.
   If the ledger cannot prove the startup outcome, the retry returns a conflict
   and does not send the prompt again.
+- `create_session` with `meta.include_initial_turn` returns the create receipt
+  without changing the method or its keyed ledger binding. Older daemons
+  return the session row, leaving the prompt outcome unknown to the client.
 - `create_session_with_turn` uses the same create path as `create_session`.
   It also returns the initial prompt's submission result, if there was a
   prompt. `create_session_with_turn_and_subscribe` also registers a live
