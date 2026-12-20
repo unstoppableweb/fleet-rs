@@ -567,27 +567,23 @@ impl Inner {
                 outcome.capacity_exhausted = true;
                 if let Some(reason) = &mut outcome.reason {
                     let mut suffix = format!(" ({CAPACITY_COUNT})");
-                    if st.kids_of(child) > 0 {
-                        let runs = st.runs.values();
-                        let mut kids: Vec<_> = runs
-                            .filter(|run| run.rec.parent == child)
-                            .map(|run| run.rec.child)
-                            .collect();
-                        if !kids.is_empty() {
-                            kids.sort();
-                            let ids = kids.iter().take(4).map(SessionId::to_string);
-                            suffix += " Active children at failure: ";
-                            suffix += &ids.collect::<Vec<_>>().join(", ");
-                            if kids.len() > 4 {
-                                use std::fmt::Write as _;
-                                let more = kids.len() - 4;
-                                let _ = write!(
-                                    suffix,
-                                    " (+{more} more). Use fleet_delegates under {child}."
-                                );
-                            } else {
-                                suffix.push('.');
+                    if let Some(kids) = st.kids.get(&child) {
+                        use std::fmt::Write as _;
+                        suffix += " Active children at failure: ";
+                        for (index, id) in kids.iter().take(4).enumerate() {
+                            if index > 0 {
+                                suffix += ", ";
                             }
+                            let _ = write!(suffix, "{id}");
+                        }
+                        if kids.len() > 4 {
+                            let more = kids.len() - 4;
+                            let _ = write!(
+                                suffix,
+                                " (+{more} more). Use fleet_delegates under {child}."
+                            );
+                        } else {
+                            suffix.push('.');
                         }
                     }
                     let limit = MAX_REASON_CHARS.saturating_sub(suffix.chars().count() + 1);
@@ -2214,7 +2210,7 @@ impl Inner {
                 st.enqueue_resume(root, child, from, text, true, authority);
             }
         } else {
-            if let Some(run) = st.runs.remove(&child)
+            if let Some(run) = st.remove_run(child)
                 && away == Some(Away::Stopped)
                 && record.reason.as_deref() == Some("background_wait_timeout")
                 && run.expiry_active()
@@ -2223,7 +2219,7 @@ impl Inner {
                 st.released_waits.push_front((parent, child, generation));
             }
             st.settlement_epoch += 1;
-            if st.remove_kid(parent) == 0 && away == Some(Away::Stopped) {
+            if away == Some(Away::Stopped) && st.kids_of(parent) == 0 {
                 st.away.remove(&parent);
             }
         }

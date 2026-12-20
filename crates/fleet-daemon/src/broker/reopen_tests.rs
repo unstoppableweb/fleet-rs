@@ -12997,7 +12997,7 @@ async fn cutover_end_cannot_match_a_replacement_run_with_the_same_generation() {
         {
             let mut state = inner.state.lock();
             state.trees.get_mut(&root).unwrap().running += 1;
-            state.runs.insert(child, original);
+            state.insert_run(original);
         }
         let hooks = super::Hooks(Arc::downgrade(inner));
         let end = SessionEnd {
@@ -13034,7 +13034,7 @@ async fn cutover_end_cannot_match_a_replacement_run_with_the_same_generation() {
         run.reservation = Some(replacement);
         {
             let mut state = inner.state.lock();
-            assert!(state.runs.insert(child, run).is_some());
+            assert!(state.insert_run(run).is_some());
         }
 
         write(Write::ReopenOwner(Box::new(ReopenOwner {
@@ -18376,6 +18376,8 @@ async fn capacity_exhaustion_preserves_child_snapshot() {
 
 async fn check_capacity_children(count: u32, finish_early: bool) {
     let (rig, mut attempts) = retry_rig_with_option(count + 1, false).await;
+    let other = rig.root().await;
+    let unrelated = rig.long_delegate(other).await;
     let root = rig.root_with_harness(HarnessKind::Codex, "fake:").await;
     let agent = "fake:chunks=1,steer=1,dispatch_gate=1,capacity=1";
     let args = json!({"agent": agent, "prompt": "work", "model": "fake-deep"});
@@ -18387,10 +18389,27 @@ async fn check_capacity_children(count: u32, finish_early: bool) {
     for _ in 0..count {
         kids.push(rig.long_delegate(parent).await);
     }
+    let queued = rig
+        .tool(
+            parent,
+            "fleet_delegate",
+            json!({"agent": LONG, "prompt": "cancel"}),
+        )
+        .await;
+    let stopped = rig
+        .tool(
+            parent,
+            "fleet_delegate_stop",
+            json!({"delegate": queued["delegate"]}),
+        )
+        .await;
+    assert_eq!(stopped["was_queued"], true);
     kids.sort();
     let check_active = || {
         let state = inner.state.lock();
         assert_eq!(state.kids_of(parent), count);
+        assert_eq!(json!(state.kids[&parent]), json!(kids));
+        assert_eq!(json!(state.kids[&other]), json!([unrelated]));
         for kid in &kids {
             assert_eq!(state.runs[kid].rec.parent, parent);
             assert!(!state.runs[kid].settling);
@@ -18437,6 +18456,8 @@ async fn check_capacity_children(count: u32, finish_early: bool) {
         }
     }
     assert_eq!(inner.state.lock().kids_of(parent), 0);
+    rig.finish(other, unrelated).await;
+    assert!(inner.state.lock().kids.is_empty());
     inner.deliver_now(root).await;
     assert_eq!(rig.mentions(root, parent).await, 1);
     rig.kernel.shutdown().await;

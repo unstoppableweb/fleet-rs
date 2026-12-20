@@ -1357,7 +1357,7 @@ pub(crate) struct State {
         HashMap<(SessionId, CompactString), std::sync::Arc<super::person_send::PersonSendReceipt>>,
     pub(super) settlement_epoch: u64,
     pub(super) released_waits: VecDeque<(SessionId, SessionId, u32)>,
-    pub(crate) kids: HashMap<SessionId, u32>,
+    pub(super) kids: HashMap<SessionId, BTreeSet<SessionId>>,
     pub(crate) notices: HashMap<SessionId, Notices>,
     pub(super) startup_wakes: Option<HashSet<SessionId>>,
     pub(super) fresh_scans: BTreeMap<SessionId, super::settle::FreshScan>,
@@ -1577,7 +1577,9 @@ impl State {
 
     /// Active delegates of `parent`.
     pub(crate) fn kids_of(&self, parent: SessionId) -> u32 {
-        self.kids.get(&parent).copied().unwrap_or(0)
+        self.kids
+            .get(&parent)
+            .map_or(0, |kids| u32::try_from(kids.len()).unwrap_or(u32::MAX))
     }
 
     /// Why `id` must not be evicted or idle-parked.
@@ -1604,22 +1606,21 @@ impl State {
             })
     }
 
-    pub(crate) fn add_kid(&mut self, parent: SessionId) -> u32 {
-        let n = self.kids.entry(parent).or_insert(0);
-        *n += 1;
-        *n
+    pub(super) fn insert_run(&mut self, run: Run) -> Option<Run> {
+        let child = run.rec.child;
+        self.kids.entry(run.rec.parent).or_default().insert(child);
+        self.runs.insert(child, run)
     }
 
-    pub(crate) fn remove_kid(&mut self, parent: SessionId) -> u32 {
-        let Some(n) = self.kids.get_mut(&parent) else {
-            return 0;
-        };
-        *n = n.saturating_sub(1);
-        let left = *n;
-        if left == 0 {
-            self.kids.remove(&parent);
+    pub(super) fn remove_run(&mut self, child: SessionId) -> Option<Run> {
+        let run = self.runs.remove(&child)?;
+        if let Some(kids) = self.kids.get_mut(&run.rec.parent)
+            && kids.remove(&child)
+            && kids.is_empty()
+        {
+            self.kids.remove(&run.rec.parent);
         }
-        left
+        Some(run)
     }
 
     // ---- the byte budget ---------------------------------------------------
@@ -2496,7 +2497,7 @@ mod tests {
         (0..n)
             .map(|_| {
                 let child = SessionId::new();
-                st.runs.insert(child, Run::new(rec(child, root)));
+                st.insert_run(Run::new(rec(child, root)));
                 st.trees
                     .get_mut(&root)
                     .unwrap()
@@ -2574,7 +2575,7 @@ mod tests {
         let root = SessionId::new();
         let mut st = State::default();
         let ids = queued(&mut st, root, 3);
-        st.runs.remove(&ids[0]); // cancelled
+        st.remove_run(ids[0]); // cancelled
         assert!(st.take_queued(root, ids[1]).is_some());
         assert!(st.take_queued(root, ids[1]).is_none());
         let got = st.pump(root, 8, &issuer);
@@ -2604,7 +2605,7 @@ mod tests {
         let mut r = rec(child, root);
         r.status = DelegationStatus::Running;
         r.phase = fleet_core::model::DelegationPhase::Idle;
-        st.runs.insert(child, Run::new(r));
+        st.insert_run(Run::new(r));
         child
     }
 
@@ -2797,7 +2798,7 @@ mod tests {
         let (under, elsewhere) = (SessionId::new(), SessionId::new());
         let (a, b) = (SessionId::new(), SessionId::new());
         for child in [a, b] {
-            st.runs.insert(child, Run::new(rec(child, root)));
+            st.insert_run(Run::new(rec(child, root)));
         }
         let token = |st: &State, child| st.trees[&root].spawning[&child].cancel.clone();
         st.push_job(root, spawn_job(a, under, root, "p"), false);
@@ -2824,8 +2825,7 @@ mod tests {
         let root = SessionId::new();
         let mut st = State::default();
         let d = idle_delegate(&mut st, root);
-        st.add_kid(d);
-        st.add_kid(root);
+        idle_delegate(&mut st, d);
         assert_eq!(st.pin_of(d), 0, "a waiting delegate may be parked");
         assert_eq!(st.pin_of(root), 1, "a user's tab stays");
         let now = Instant::now();
@@ -2974,13 +2974,17 @@ mod tests {
 
     #[test]
     fn kids_count_up_and_down_without_leaking_entries() {
-        let p = SessionId::new();
+        let parent = SessionId::new();
         let mut st = State::default();
-        assert_eq!(st.add_kid(p), 1);
-        assert_eq!(st.add_kid(p), 2);
-        assert_eq!(st.remove_kid(p), 1);
-        assert_eq!(st.remove_kid(p), 0);
-        assert_eq!(st.remove_kid(p), 0);
+        let first = idle_delegate(&mut st, parent);
+        assert_eq!(st.kids_of(parent), 1);
+        let second = idle_delegate(&mut st, parent);
+        assert_eq!(st.kids_of(parent), 2);
+        st.remove_run(first);
+        assert!(st.remove_run(first).is_none());
+        assert_eq!(st.kids_of(parent), 1);
+        st.remove_run(second);
+        assert_eq!(st.kids_of(parent), 0);
         assert!(st.kids.is_empty());
     }
 
