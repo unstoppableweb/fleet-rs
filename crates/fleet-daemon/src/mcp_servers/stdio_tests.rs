@@ -84,6 +84,7 @@ if case == 'invalid': reply['jsonrpc'] = marker
 if case == 'both': reply['error'] = dict(code=-1, message=marker)
 if case == 'error': reply = dict(jsonrpc='2.0', id=call['id'], error=dict(code=-1, message=marker))
 if case == 'huge': reply['result']['text'] = marker * 80000
+if case == 'array': reply = [reply]
 print(marker if case == 'garbage' else json.dumps(reply), flush=True)
 if case not in ('reap', 'ignore-eof'):
     assert sys.stdin.read() == ''
@@ -225,6 +226,7 @@ time.sleep(30)
             "error",
             "exit",
             "huge",
+            "array",
             "outgoing",
         ] {
             let error = run(case, None).await.unwrap_err();
@@ -278,16 +280,30 @@ async fn read(peer: &mut Framed<DuplexStream, LinesCodec>) -> Value {
 
 #[tokio::test(start_paused = true)]
 async fn call_with_server_notifications() {
+    exchange_call("2025-11-25", false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn call_with_server_requests() {
+    exchange_call("2025-06-18", true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn call_with_march_messages() {
+    exchange_call("2025-03-26", false).await;
+}
+
+async fn exchange_call(version: &str, large_reply: bool) {
     use tokio::io::AsyncReadExt as _;
 
+    let batches = version == "2025-03-26";
     let (relay, peer) = duplex(512);
     let mut pipe = tokio::io::split(relay);
     let mut peer = Framed::new(peer, LinesCodec::new());
-    let (sender, requests) = mpsc::channel(1);
     let child = async {
         let init = read(&mut peer).await;
         let response = json!({"jsonrpc":"2.0","id":init["id"],"result":{
-            "protocolVersion":"2025-11-25", "capabilities":{"tools":{}},
+            "protocolVersion":version, "capabilities":{"tools":{}},
             "serverInfo":{"name":"fixture","version":"1"}
         }});
         peer.send(response.to_string()).await.unwrap();
@@ -296,26 +312,61 @@ async fn call_with_server_notifications() {
             let first = peer.get_mut().read_u8().await.unwrap();
             peer.read_buffer_mut().extend_from_slice(&[first]);
         }
-        let ping = json!({"jsonrpc":"2.0","id":7,"method":"ping"});
-        peer.send(ping.to_string()).await.unwrap();
+        let id = if large_reply {
+            json!("x".repeat(8192))
+        } else {
+            json!(7)
+        };
+        let ping = json!({"jsonrpc":"2.0","id":id,"method":"ping"});
         let notice = json!({"jsonrpc":"2.0","method":"notifications/message",
             "params":{"level":"info","data":"a".repeat(65_536)}});
+        if batches {
+            peer.send(json!([notice]).to_string()).await.unwrap();
+            let unknown = json!({"jsonrpc":"2.0","id":8,"method":"other"});
+            peer.send(json!([ping, notice, unknown]).to_string())
+                .await
+                .unwrap();
+        } else {
+            peer.send(ping.to_string()).await.unwrap();
+        }
         peer.send(notice.to_string()).await.unwrap();
         let call = read(&mut peer).await;
         assert_eq!(call["method"], "tools/call");
-        assert_eq!(read(&mut peer).await["id"], 7);
         let result = json!({"jsonrpc":"2.0","id":call["id"],"result":{"content":[]}});
-        peer.send(result.to_string()).await.unwrap();
+        if large_reply {
+            peer.send(notice.to_string()).await.unwrap();
+            let next = json!({"jsonrpc":"2.0","id":9,"method":"ping"});
+            peer.send(next.to_string()).await.unwrap();
+            peer.send(result.to_string()).await.unwrap();
+        }
+        let reply = read(&mut peer).await;
+        if batches {
+            assert_eq!(
+                reply,
+                json!([
+                    {"jsonrpc":"2.0","id":7,"result":{}},
+                    {"jsonrpc":"2.0","id":8,"error":{"code":-32601,"message":"Method not found"}}
+                ])
+            );
+            peer.send(json!([ping]).to_string()).await.unwrap();
+            assert_eq!(
+                read(&mut peer).await,
+                json!([{"jsonrpc":"2.0","id":7,"result":{}}])
+            );
+        } else {
+            assert_eq!(reply["id"], id);
+        }
+        if large_reply {
+            assert_eq!(read(&mut peer).await["id"], 9);
+        } else {
+            peer.send(result.to_string()).await.unwrap();
+        }
     };
     let arguments = serde_json::Map::from_iter([("text".into(), json!("b".repeat(65_536)))]);
     let session = async {
-        let (result, relay, ()) = tokio::join!(
-            exchange(sender, "read".into(), arguments),
-            run_stdio(&mut pipe, requests, |_| {}, Some(Dispatch::Fixture)),
-            child,
-        );
-        relay.unwrap();
-        assert_eq!(result.unwrap(), json!({"content":[]}));
+        let client = exchange(&mut pipe, Dispatch::Fixture, "read".into(), arguments);
+        let (result, ()) = tokio::join!(async { client.await.unwrap() }, child);
+        assert_eq!(result, json!({"content":[]}));
     };
     timeout(Duration::from_secs(2), session).await.unwrap();
 }
@@ -328,7 +379,7 @@ async fn managed_stdio_deadline_and_cancellation_keep_the_pipe_open() {
         let (sender, requests) = mpsc::channel(LIMIT + 1);
         tokio::spawn(async move {
             let mut relay = tokio::io::split(relay);
-            run_stdio(&mut relay, requests, |_| {}, None).await.unwrap();
+            run_stdio(&mut relay, requests, |_| {}).await;
         });
         let issue = |message| {
             let (reply, result) = oneshot::channel();
