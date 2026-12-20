@@ -335,6 +335,15 @@ Create and change things:
   `scope: "tree"` or `scope: "children"` instead of the default `project`.
   A projectless `cwd` inside a fleet-owned checkout inherits its project plugin
   and disabled-skill defaults, not project membership or managed MCP defaults.
+  Omit `plugins` to inherit the project's plugins and disabled skills. Set it
+  only when the user, task or brief requests a per-session override. Use only
+  names already installed in the catalog, never paths or URLs. This tool does
+  not install or fetch plugins. `plugins: ["fleet-tools"]` enables only that
+  plugin (`fleet session new --plugin fleet-tools`); `plugins: []` enables none
+  (`--no-plugins`). Either list clears inherited skill exclusions for this
+  session without changing managed MCP server choices or project defaults
+  (`fleet project plugins` is owner-only). Plugin hooks remain inert in Fleet,
+  and Fleet strips plugin MCP server declarations from effective plugin roots.
   For `harness: "acp", agent: "antigravity"`, a standalone create accepts `effort`
   before Fleet learns the model levels. If Antigravity does not offer the level,
   the tool returns an error before any prompt.

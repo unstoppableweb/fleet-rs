@@ -57,6 +57,75 @@ async fn fake_session(mcp: &Mcp, worktree: &str, agent: Option<&str>) -> String 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_inherits_or_replaces_project_plugins() {
+    use fleet_core::mcp_servers::{McpAuth, McpServerConfig, McpServerSource, McpServerTransport};
+    use fleet_core::plugins::{PluginSelection, SkillRef};
+
+    let env = Env::new();
+    let repo = temp_repo();
+    let mcp = Mcp::connect(env.options()).await;
+    let (project, worktree) = mcp.project_and_worktree(repo.path()).await;
+    let project = project.parse().unwrap();
+    let client = Client::connect(&env.paths).await.unwrap();
+    let server = McpServerConfig {
+        name: "docs".parse().unwrap(),
+        description: None,
+        transport: McpServerTransport::Stdio {
+            command: "test-mcp".into(),
+            args: vec![],
+            env: vec![],
+        },
+        auth: McpAuth::None,
+        source: McpServerSource::User,
+    };
+    client.put_mcp_server(server, None).await.unwrap();
+    let mut selected = PluginSelection::of(["fleet-tools"]);
+    selected.mcp_servers.push("docs".into());
+    let mut cleared = selected.clone();
+    cleared.enabled.clear();
+    let mut defaults = selected.clone();
+    defaults
+        .disabled_skills
+        .push(SkillRef::new("fleet-tools", "fleet-cli"));
+    client
+        .set_project_plugins(project, defaults.clone())
+        .await
+        .unwrap();
+
+    for (mut args, expected) in [
+        (json!({}), defaults.clone()),
+        (json!({"plugins": []}), cleared),
+        (json!({"plugins": ["fleet-tools", "fleet-tools"]}), selected),
+    ] {
+        args["harness"] = json!("fake");
+        args["worktree"] = json!(worktree);
+        let created = mcp.call("fleet_session_create", args).await.ok();
+        let session = created["id"].as_str().unwrap().parse().unwrap();
+        assert_eq!(
+            client.session_plugins(session).await.unwrap().selection,
+            expected
+        );
+    }
+
+    let too_long = "a".repeat(129);
+    for (name, reason) in [
+        ("missing", "unknown plugin"),
+        ("", "invalid plugin or skill name"),
+        (too_long.as_str(), "invalid plugin or skill name"),
+    ] {
+        let refused = mcp
+            .call(
+                "fleet_session_create",
+                json!({"harness": "fake", "worktree": worktree, "plugins": [name]}),
+            )
+            .await;
+        assert!(refused.is_error, "{refused:?}");
+        assert!(refused.text.contains(reason), "{refused:?}");
+    }
+    assert_eq!(client.project_plugins(project).await.unwrap(), defaults);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_reports_refusal_and_replays_receipt_from_plain_create() {
     use fleet_protocol::{RequestBody, RequestMeta, ResponseBody, TurnInput};
 
@@ -533,6 +602,11 @@ async fn tools_list_returns_the_catalog_with_schemas_and_hints() {
     }
 
     // Arguments are described for the model, and unknown ones are refused.
+    let create_session = Value::Object((*by_name("fleet_session_create").input_schema).clone());
+    let plugins = &create_session["properties"]["plugins"];
+    assert_eq!(plugins["type"], json!(["array", "null"]));
+    assert_eq!(plugins["items"]["type"], "string");
+
     let send = Value::Object((*by_name("fleet_session_send").input_schema).clone());
     assert!(
         send["properties"]["wait"]["description"].is_string(),
