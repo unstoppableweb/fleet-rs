@@ -480,7 +480,9 @@ fn ambient_mcp_stays_enabled_when_configured_off() {
     };
     let mut session = spec();
     session.env.push(("PATH".into(), None));
-    assert!(plan_open(&cfg, &session).unwrap().config.is_empty());
+    let plan = plan_open(&cfg, &session).unwrap();
+    assert!(!plan.config.0.contains_key("features.apps"));
+    assert!(!plan.config.0.contains_key("features.plugins"));
 }
 
 #[test]
@@ -515,6 +517,7 @@ fn extra_overrides_env_and_thread_config_land_in_the_right_place() {
             ("CODEX_HOME".to_owned(), Some("/fleet/codex".to_owned())),
             ("FLEET_BUILD_SLOT_CONFIG".to_owned(), None),
             ("FLEET_BUILD_SLOT_SESSION".to_owned(), None),
+            ("FLEET_SESSION_ID".to_owned(), None),
             ("HTTPS_PROXY".to_owned(), None)
         ]
     );
@@ -555,7 +558,7 @@ fn thread_scoped_endpoint_keeps_one_process_profile_for_every_endpoint() {
         "Bearer tok-a"
     );
     assert!(!c.contains_key("model_providers.fleet_endpoint.env_key"));
-    assert_eq!(pa.profile.env().len(), 0);
+    assert_eq!(pa.profile.env(), [("FLEET_SESSION_ID".to_owned(), None)]);
     assert_eq!(
         c["model_providers.fleet_endpoint.http_headers.X-Session-ID"],
         fleet_harness::endpoint::opaque_session_id(a.session).as_str()
@@ -1056,7 +1059,8 @@ fn an_operator_override_of_the_plugins_feature_wins() {
     };
     let mut session = spec();
     session.env.push(("PATH".into(), None));
-    assert!(plan_open(&cfg, &session).unwrap().config.is_empty());
+    let plan = plan_open(&cfg, &session).unwrap();
+    assert!(!plan.config.0.contains_key("features.plugins"));
     assert_eq!(
         plan_open(&cfg, &with_plugins(&["/r/aa"], "fp1"))
             .unwrap()

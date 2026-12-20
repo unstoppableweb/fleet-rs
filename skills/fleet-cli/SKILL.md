@@ -405,6 +405,9 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   stays in your session: it takes you for its person and its agents for
   agents. fleetd knows which session a command comes from (its process tree,
   plus the credential), whatever `--home` or the token file say.
+- Claude and Codex tool shells get `FLEET_SESSION_ID` as a hint for seat-bound
+  tools. Authentication uses the session credential. ACP provides the hint
+  only in dedicated adapters with a session credential.
 - **Person-only commands.** fleetd refuses these to an agent session, and to any caller
   it cannot verify, with `Unauthorized` ("…so only the person can do it…; ask the person"):
   - account binding: `fleet canopy login`, `logout`, `telemetry`, `ingest`;

@@ -9,7 +9,7 @@
 
 use std::ffi::{OsStr, OsString};
 
-use fleet_core::session_credential::SESSION_CREDENTIAL_ENV;
+use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_ID_ENV};
 use fleet_harness::EnvInherit;
 use fleet_proc::{EnvPolicy, SAFE_ENV_ALLOWLIST};
 use sha2::{Digest as _, Sha256};
@@ -117,7 +117,7 @@ pub(crate) fn session_identity(name: &OsStr) -> bool {
 }
 
 fn session_identity_for(name: &OsStr, windows: bool) -> bool {
-    ["FLEET_SESSION_ID", SESSION_CREDENTIAL_ENV]
+    [SESSION_ID_ENV, SESSION_CREDENTIAL_ENV]
         .into_iter()
         .any(|key| {
             if windows {

@@ -2170,18 +2170,22 @@ pub(super) fn agent_launch_env(env: &Env) -> Vec<(String, Option<String>)> {
 
 /// The environment every harness process gets on top of the configured agent
 /// env: the issuing daemon's home (`FLEET_SESSION_HOME`, so a client holding a
-/// credential never respawns this daemon itself), and no inherited
-/// `FLEET_SESSION_CREDENTIAL` (a daemon started inside an agent session must
-/// not hand its creator's credential on; the harness sets the session's own).
+/// credential never respawns this daemon itself). Drop inherited session
+/// credentials and IDs so each harness can supply its own session identity.
 /// The same for every session, so it never splits a harness process pool.
 pub(super) fn agent_env(
     configured: &[(String, Option<String>)],
     homes: &[std::path::PathBuf],
 ) -> Vec<(String, Option<String>)> {
-    use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_HOME_ENV};
+    use fleet_core::session_credential::{
+        SESSION_CREDENTIAL_ENV, SESSION_HOME_ENV, SESSION_ID_ENV,
+    };
     let mut env = configured.to_vec();
-    env.retain(|(key, _)| key != SESSION_CREDENTIAL_ENV && key != SESSION_HOME_ENV);
+    env.retain(|(key, _)| {
+        ![SESSION_CREDENTIAL_ENV, SESSION_HOME_ENV, SESSION_ID_ENV].contains(&key.as_str())
+    });
     env.push((SESSION_CREDENTIAL_ENV.to_owned(), None));
+    env.push((SESSION_ID_ENV.to_owned(), None));
     // The chain of roots above the agent (this daemon's first, absolute so an
     // agent working elsewhere compares the same directories), as a path list.
     // A root that cannot be written into the list (it contains the path-list
@@ -2212,6 +2216,16 @@ mod tests {
     use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_HOME_ENV};
 
     use super::agent_env;
+
+    #[test]
+    fn pooled_launch_strips_stale_session_id() {
+        const KEY: &str = "FLEET_SESSION_ID";
+        for configured in [vec![], vec![(KEY.to_owned(), Some("stale".to_owned()))]] {
+            let env = agent_env(&configured, &[]);
+            let edits: Vec<_> = env.iter().filter(|(key, _)| key == KEY).collect();
+            assert_eq!(edits, [&(KEY.to_owned(), None)]);
+        }
+    }
 
     #[test]
     fn agent_env_names_this_home_and_strips_an_inherited_credential() {
