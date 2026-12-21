@@ -4832,16 +4832,22 @@ updates instead:
   use a one-hour budget (`RunnerConfig::long_timeout`): their cost grows with
   repository size, and a multi-GiB pack under load is not a quick operation.
   On Unix, each child leads its own process group (`process_group(0)`), and
-  timeouts, cancellations, bounded-output stops, or dropped futures kill the
-  whole process group and reap the leader. On Windows, each `git` child spawns
+  timeouts, cancellations, pipe errors, bounded-output stops, or dropped
+  futures kill the whole process group. The runner keeps the leader unreaped
+  until pipe handling ends. It checks ownership before each group signal
+  because the system can reuse the group ID after the reap.
+  On Windows, each `git` child spawns
   suspended (`CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`)
   and is assigned to a per-invocation Job Object
   (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) before its primary thread resumes (a
   failed attach or resume terminates the job and kills and reaps the child);
-  timeouts, cancellations, bounded-output stops, and dropped futures call
-  `TerminateJobObject` and reap the child, and at normal exit closing the Job
-  Object handle on `GroupGuard` drop still terminates any surviving descendant
+  timeouts, cancellations, pipe errors, bounded-output stops, and dropped
+  futures call `TerminateJobObject` and reap the child. At normal exit the Job
+  Object handle closes on `GroupGuard` drop and terminates surviving descendant
   helpers in the job via `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+  After a timeout, cancellation, or pipe error, the runner waits up to 500 ms
+  for the killed child. If the reap stalls, the runner logs one warning and
+  a background task waits without the permit or the repository lock.
 - **Project add**: `git clone --bare -c remote.origin.fetch=<mirror refspec>
   -c core.logAllRefUpdates=true <source> <mirror>`, the default branch read
   from the fresh `HEAD` file, and the clone's `refs/heads/*` moved to
@@ -4978,11 +4984,12 @@ updates instead:
   transaction too: if it fails before checkout starts, rollback obtains the
   owned branch's target from its ref listing under the same lock.
   Checkout uses the long git
-  budget, and the CLI waits for it. Cancellation kills and reaps git before
-  rollback; a task retains the mirror lock through rollback even if its caller
-  drops the reply. Before removing a checkout or registration, rollback checks
-  for a deliberate lock: cancellation before git starts must preserve an older
-  protected registration. Failed/timed-out/cancelled checkouts remove their
+  budget, and the CLI waits for it. Cancellation kills git and waits at most
+  500 ms for exit before rollback. A task retains the mirror lock through
+  rollback even if its caller drops the reply. Before removing a checkout or
+  registration, rollback checks for a deliberate lock. Cancellation before
+  git starts must preserve an older protected registration.
+  Failed/timed-out/cancelled checkouts remove their
   partial directory with `remove_dir_all_repairing` (on every platform), remove
   that registration's initialization lock, prune with `--expire=now`, and
   compare-delete only the branch this call created at its recorded OID,
