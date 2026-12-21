@@ -300,7 +300,8 @@ impl<'a> SourceLocation<'a> {
         session: crate::SessionId,
         ops: &PolicyOps<'_>,
     ) -> io::Result<AdmittedSource> {
-        source_policy_with(&self, fleet_home, home, None, Some(session), ops)?;
+        let policy = source_policy_with(&self, fleet_home, home, None, Some(session), ops);
+        map_attachment_policy_error(policy, cfg!(windows))?;
         self.into_admitted(false)
     }
 
@@ -345,6 +346,14 @@ impl<'a> SourceLocation<'a> {
         Ok(self
             .admit_reference(fleet_home, checkout)?
             .map(AdmittedSource::into_path))
+    }
+}
+
+fn map_attachment_policy_error(result: io::Result<()>, keep_native: bool) -> io::Result<()> {
+    if keep_native {
+        result
+    } else {
+        result.map_err(|_| protected())
     }
 }
 
@@ -3910,6 +3919,44 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn distinct_short_alias(short_path: &Path, long_path: &Path) -> Option<PathBuf> {
+        if short_path.as_os_str().is_empty() || crate::win_fs::path_eq_ci(short_path, long_path) {
+            return None;
+        }
+        if short_path
+            .file_name()
+            .zip(long_path.file_name())
+            .is_some_and(|(s, l)| crate::win_fs::path_eq_ci(Path::new(s), Path::new(l)))
+        {
+            return None;
+        }
+        Some(short_path.to_path_buf())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_distinct_short_alias_detects_missing_and_present_8_3_names() {
+        let long = Path::new(r"C:\Temp\long_attachment_home_directory");
+        assert_eq!(
+            distinct_short_alias(Path::new(r"C:\Temp\LONG_A~1"), long),
+            Some(PathBuf::from(r"C:\Temp\LONG_A~1"))
+        );
+        assert_eq!(distinct_short_alias(long, long), None);
+        assert_eq!(
+            distinct_short_alias(Path::new(r"C:\Temp\LONG_ATTACHMENT_HOME_DIRECTORY"), long),
+            None
+        );
+        assert_eq!(
+            distinct_short_alias(
+                Path::new(r"C:\ADMINI~1\long_attachment_home_directory"),
+                Path::new(r"C:\Administrator\long_attachment_home_directory")
+            ),
+            None
+        );
+        assert_eq!(distinct_short_alias(Path::new(""), long), None);
+    }
+
+    #[cfg(windows)]
     #[test]
     fn windows_bind_supports_8_3_short_alias() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -3922,14 +3969,17 @@ mod tests {
         let long_stored = long_sdir.join("note.txt");
         fs::write(&long_stored, b"short")?;
         let plain_long = strip_verbatim_os(&long_parent);
-        let short_home = short_path_name_w(&plain_long)?;
-        assert!(
-            !short_home.as_os_str().is_empty(),
-            "empty short path output"
-        );
+        let raw_short = short_path_name_w(&plain_long)?;
+        let Some(short_home) = distinct_short_alias(&raw_short, &plain_long) else {
+            eprintln!(
+                "skipping 8.3 short-name bind test: volume did not assign a distinct 8.3 alias for {}",
+                plain_long.display()
+            );
+            return Ok(());
+        };
         assert!(
             !crate::win_fs::path_eq_ci(&short_home, &plain_long),
-            "volume must return a distinct 8.3 short alias for {}",
+            "short alias must differ from {}",
             plain_long.display()
         );
         assert_eq!(
@@ -4419,6 +4469,68 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(absent_calls.load(Ordering::Acquire), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn attachment_policy_error_mapping_hides_details_off_windows() {
+        assert!(map_attachment_policy_error(Ok(()), false).is_ok());
+        assert!(map_attachment_policy_error(Ok(()), true).is_ok());
+
+        let hidden =
+            map_attachment_policy_error(Err(io::Error::other("internal-store-detail")), false)
+                .unwrap_err();
+        assert_eq!(hidden.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(hidden.to_string(), protected().to_string());
+        assert!(hidden.raw_os_error().is_none());
+
+        let native =
+            map_attachment_policy_error(Err(io::Error::from_raw_os_error(5)), true).unwrap_err();
+        assert_eq!(native.raw_os_error(), Some(5));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_admit_attachment_hides_policy_error_details() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fleet_home = dir.path().join("fleet");
+        let home = dir.path().join("home");
+        let file = dir.path().join("note.txt");
+        fs::create_dir_all(&fleet_home)?;
+        fs::create_dir_all(&home)?;
+        fs::write(&file, b"ok")?;
+
+        let fail_canon = PolicyOps {
+            env_var: &|_| None,
+            canonicalize: &|_| Err(io::Error::other("internal-store-detail")),
+        };
+        let Err(err) = SourceLocation::resolve(&file)?.admit_attachment_in(
+            &fleet_home,
+            &home,
+            crate::SessionId::new(),
+            &fail_canon,
+        ) else {
+            panic!("expected policy refusal");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(err.to_string(), protected().to_string());
+
+        let rel_env = PolicyOps {
+            env_var: &|name| {
+                (name == "CODEX_HOME").then(|| std::ffi::OsString::from("relative/store"))
+            },
+            canonicalize: &|p| fs::canonicalize(p),
+        };
+        let Err(err) = SourceLocation::resolve(&file)?.admit_attachment_in(
+            &fleet_home,
+            &home,
+            crate::SessionId::new(),
+            &rel_env,
+        ) else {
+            panic!("expected policy refusal");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(err.to_string(), protected().to_string());
         Ok(())
     }
 }
