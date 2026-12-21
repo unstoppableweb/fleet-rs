@@ -335,16 +335,13 @@ pub struct CreateSession {
     pub disabled_skills: Vec<SkillRef>,
 }
 
-/// Deserializes an optional [`Slug`], re-validating it: `Slug`'s own
-/// `Deserialize` accepts any string, but slugs become path segments and branch
-/// names, so untrusted input must pass [`Slug::parse`].
+/// Deserializes an optional [`Slug`], checking slug syntax: `Slug`'s own
+/// `TryFrom` accepts syntax-valid stored slugs, while new worktree inserts
+/// apply platform reserved-name checks in the daemon.
 fn optional_valid_slug<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Slug>, D::Error> {
     let raw: Option<CompactString> = Option::deserialize(d)?;
-    raw.map(|s| {
-        Slug::parse_reason(&s)
-            .map_err(|reason| serde::de::Error::custom(format!("invalid slug: {reason}")))
-    })
-    .transpose()
+    raw.map(|s| Slug::try_from(s).map_err(serde::de::Error::custom))
+        .transpose()
 }
 
 /// A daemon job belongs to one session, not its harness process.
@@ -2167,7 +2164,7 @@ mod slug_tests {
     use super::*;
 
     #[test]
-    fn create_worktree_slug_reports_rejection_reason() {
+    fn worktree_request_slug_checks_syntax_at_protocol_boundary() {
         let project = ProjectId::new();
         let syntax_json = format!(
             r#"{{"method":"create_worktree","params":{{"project":"{project}","slug":"BAD"}}}}"#
@@ -2177,19 +2174,24 @@ mod slug_tests {
             .to_string();
         assert!(syntax_err.contains("1-64 chars"), "{syntax_err}");
 
-        let reserved_json = format!(
+        let attach_json = format!(
+            r#"{{"method":"attach_worktree","params":{{"project":"{project}","path":"/repo","slug":"aux"}}}}"#
+        );
+        let RequestBody::AttachWorktree { slug, .. } =
+            serde_json::from_str::<RequestBody>(&attach_json).unwrap()
+        else {
+            panic!("expected attach_worktree");
+        };
+        assert_eq!(slug.as_ref().map(Slug::as_str), Some("aux"));
+
+        let create_json = format!(
             r#"{{"method":"create_worktree","params":{{"project":"{project}","slug":"con"}}}}"#
         );
-        #[cfg(windows)]
-        {
-            let err = serde_json::from_str::<RequestBody>(&reserved_json)
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("Windows reserved device name"), "{err}");
-        }
-        #[cfg(not(windows))]
-        {
-            assert!(serde_json::from_str::<RequestBody>(&reserved_json).is_ok());
-        }
+        let RequestBody::CreateWorktree { slug, .. } =
+            serde_json::from_str::<RequestBody>(&create_json).unwrap()
+        else {
+            panic!("expected create_worktree");
+        };
+        assert_eq!(slug.as_ref().map(Slug::as_str), Some("con"));
     }
 }

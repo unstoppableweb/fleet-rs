@@ -10770,9 +10770,14 @@ Effective Codex roots instead publish each enabled command as a discoverable
 skills and generated agent policies do not change. The dollar menu uses the
 same names and reports these commands as skills: `$plugin:member`. Authored
 skill names win; commands in catalog name order get lowercase kebab names
-with `-2`, `-3`, etc. on collision. Selection uses the original catalog name
-before projection, so disabling a name shared by a skill and command removes
-both. Claude and ACP continue to receive their original layouts.
+with `-2`, `-3`, etc. on collision. On Windows, name allocation runs in that
+same order first so surviving commands keep their names, and commands or
+agents whose generated skill name is a Windows reserved device name are
+skipped from Codex projection (with compatibility notes and warnings) and
+omitted from the dollar menu because Windows cannot create device-named
+paths. Selection uses the original catalog name before projection, so
+disabling a name shared by a skill and command removes both. Claude and ACP
+continue to receive their original layouts.
 
 Codex's `features.plugins` follows the effective plugin roots, not the applied
 fingerprint. An MCP-only selection therefore does not load the person's own

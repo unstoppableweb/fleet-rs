@@ -128,11 +128,11 @@ pub(super) fn project(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap,
     }
     let mut command_names = BTreeMap::new();
     for command in &plugin.commands {
+        let generated = generated_skill_name(&command.name, &mut used);
         #[cfg(windows)]
-        if super::common::is_windows_reserved_skill_name(&command.name) {
+        if fleet_core::slug::is_windows_reserved_name(&generated) {
             continue;
         }
-        let generated = generated_skill_name(&command.name, &mut used);
         set_ref(
             &mut refs,
             format!("{name}:{}", command.name),
@@ -142,11 +142,11 @@ pub(super) fn project(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap,
     }
     let mut agent_names = BTreeMap::new();
     for agent in &plugin.agents {
+        let generated = generated_skill_name(&agent.name, &mut used);
         #[cfg(windows)]
-        if super::common::is_windows_reserved_skill_name(&agent.name) {
+        if fleet_core::slug::is_windows_reserved_name(&generated) {
             continue;
         }
-        let generated = generated_skill_name(&agent.name, &mut used);
         set_ref(
             &mut refs,
             format!("{name}:{}", agent.name),

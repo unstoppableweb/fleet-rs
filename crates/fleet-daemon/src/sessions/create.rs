@@ -847,8 +847,13 @@ impl Env {
         // The plugin and managed-MCP choices are decided independently and
         // validated before any resource is taken.
         let mcp_servers = mcp_servers.or_else(|| project_id.is_none().then(Vec::new));
-        let selection =
-            self.initial_plugin_selection(defaults_id, plugins, mcp_servers, disabled_skills);
+        let selection = self.initial_plugin_selection(
+            &harness,
+            defaults_id,
+            plugins,
+            mcp_servers,
+            disabled_skills,
+        );
         let selection = if let Some(request) = &fork_request {
             tokio::time::timeout_at(request.admission_deadline, selection)
                 .await
@@ -1243,8 +1248,9 @@ impl Env {
                 // open and every later change see one source of truth.
                 self.deps
                     .plugins
-                    .put_session_selection(
+                    .put_session_selection_for_target(
                         id,
+                        crate::plugins::Target::for_harness(&session.harness),
                         fleet_core::plugins::SelectionRecord {
                             selection,
                             generation: 0,

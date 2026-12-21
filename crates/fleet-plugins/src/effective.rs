@@ -140,27 +140,46 @@ fn build(
     if target == Layout::Codex {
         let projects_commands = matches!(from, Layout::Claude | Layout::Source)
             || (from == Layout::Codex && !parsed.commands.is_empty());
-        if projects_commands {
-            for command in &parsed.commands {
-                if !disabled.contains(&command.name)
-                    && crate::project::is_windows_reserved_skill_name(&command.name)
-                {
-                    warnings.push(format!(
-                        "command `{}` was skipped on Windows because its name is a Windows reserved device name",
-                        command.name
-                    ));
+        let projects_agents = matches!(from, Layout::Claude | Layout::Source);
+        if projects_commands || projects_agents {
+            let mut used: BTreeSet<String> = parsed
+                .skills
+                .iter()
+                .filter(|skill| !disabled.contains(&skill.name))
+                .map(|skill| skill.name.clone())
+                .collect();
+            if projects_commands {
+                let mut commands: Vec<_> = parsed
+                    .commands
+                    .iter()
+                    .filter(|command| !disabled.contains(&command.name))
+                    .collect();
+                commands.sort_by(|left, right| left.name.cmp(&right.name));
+                commands.dedup_by(|left, right| left.name == right.name);
+                for command in commands {
+                    let generated =
+                        fleet_core::plugins::generated_skill_name(&command.name, &mut used);
+                    if fleet_core::slug::is_windows_reserved_name(&generated) {
+                        warnings.push(format!(
+                            "command `{}` was skipped on Windows because its name is a Windows reserved device name",
+                            command.name
+                        ));
+                    }
                 }
             }
-        }
-        if matches!(from, Layout::Claude | Layout::Source) {
-            for agent in &parsed.agents {
-                if !disabled.contains(&agent.name)
-                    && crate::project::is_windows_reserved_skill_name(&agent.name)
-                {
-                    warnings.push(format!(
-                        "agent `{}` was skipped on Windows because its name is a Windows reserved device name",
-                        agent.name
-                    ));
+            if projects_agents {
+                for agent in &parsed.agents {
+                    if disabled.contains(&agent.name) {
+                        continue;
+                    }
+                    let generated =
+                        fleet_core::plugins::generated_skill_name(&agent.name, &mut used);
+                    if fleet_core::slug::is_windows_reserved_name(&generated) {
+                        warnings.push(format!(
+                            "agent `{}` was skipped on Windows because its name is a Windows reserved device name",
+                            agent.name
+                        ));
+                    }
                 }
             }
         }
@@ -760,5 +779,96 @@ mod tests {
             "{:?}",
             built.warnings
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_codex_projection_keeps_surviving_command_and_agent_names() {
+        let (_dir, store) = store();
+
+        let mut claude = FileMap::new();
+        claude
+            .insert_text(
+                ".claude-plugin/plugin.json",
+                r#"{"name":"p","version":"1.0.0"}"#,
+            )
+            .unwrap();
+        claude
+            .insert_text("commands/_aux_.md", "---\ndescription: First\n---\nbody\n")
+            .unwrap();
+        claude
+            .insert_text("commands/aux_.md", "---\ndescription: Second\n---\nbody\n")
+            .unwrap();
+        claude
+            .insert_text(
+                "agents/first.md",
+                "---\nname: con\ndescription: First agent\n---\nbody\n",
+            )
+            .unwrap();
+        claude
+            .insert_text(
+                "agents/second.md",
+                "---\nname: con_\ndescription: Second agent\n---\nbody\n",
+            )
+            .unwrap();
+        let source = store.ingest_map(&claude).unwrap();
+        let built = build_effective(&store, &source, Layout::Codex, &BTreeSet::new()).unwrap();
+        let files = store.read_root(&built.plugin).unwrap();
+        assert!(!files.contains_key("skills/aux/SKILL.md"));
+        assert!(files.contains_key("skills/aux-2/SKILL.md"));
+        assert!(!files.contains_key("skills/con/SKILL.md"));
+        assert!(files.contains_key("skills/con-2/SKILL.md"));
+        assert!(
+            built
+                .warnings
+                .iter()
+                .any(|w| w.contains("command `_aux_` was skipped on Windows")),
+            "{:?}",
+            built.warnings
+        );
+        assert!(
+            !built
+                .warnings
+                .iter()
+                .any(|w| w.contains("command `aux_` was skipped on Windows")),
+            "{:?}",
+            built.warnings
+        );
+        assert!(
+            built
+                .warnings
+                .iter()
+                .any(|w| w.contains("agent `con` was skipped on Windows")),
+            "{:?}",
+            built.warnings
+        );
+        assert!(
+            !built
+                .warnings
+                .iter()
+                .any(|w| w.contains("agent `con_` was skipped on Windows")),
+            "{:?}",
+            built.warnings
+        );
+
+        let mut native = FileMap::new();
+        native
+            .insert_text(
+                ".codex-plugin/plugin.json",
+                r#"{"name":"n","version":"1.0.0"}"#,
+            )
+            .unwrap();
+        native
+            .insert_text("commands/_aux_.md", "---\ndescription: First\n---\nbody\n")
+            .unwrap();
+        native
+            .insert_text("commands/aux_.md", "---\ndescription: Second\n---\nbody\n")
+            .unwrap();
+        let native_source = store.ingest_map(&native).unwrap();
+        let native_built =
+            build_effective(&store, &native_source, Layout::Codex, &BTreeSet::new()).unwrap();
+        let native_files = store.read_root(&native_built.plugin).unwrap();
+        assert!(!native_files.contains_key("skills/aux/SKILL.md"));
+        assert!(native_files.contains_key("skills/aux-2/SKILL.md"));
     }
 }

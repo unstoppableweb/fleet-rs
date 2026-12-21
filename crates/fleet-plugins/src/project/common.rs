@@ -20,14 +20,6 @@ pub(super) fn order_commands(commands: &mut Vec<Member>) {
     commands.dedup_by(|left, right| left.name == right.name);
 }
 
-#[cfg(windows)]
-pub(crate) fn is_windows_reserved_skill_name(name: &str) -> bool {
-    let sanitized = crate::markdown::sanitize_kebab(name);
-    let trimmed = sanitized.trim_end_matches('-');
-    fleet_core::slug::is_windows_reserved_name(name)
-        || (!trimmed.is_empty() && fleet_core::slug::is_windows_reserved_name(trimmed))
-}
-
 pub(super) fn occupied_dirs(files: &FileMap, root: &str) -> BTreeSet<String> {
     below(files, root)
         .map(|(_, rest, _)| {
@@ -99,11 +91,11 @@ pub(super) fn native_command_skills(files: &FileMap) -> Result<FileMap, Projecti
     order_commands(&mut plugin.commands);
     let mut emitted = false;
     for command in &plugin.commands {
+        let generated = generated_skill_name(&command.name, &mut used);
         #[cfg(windows)]
-        if is_windows_reserved_skill_name(&command.name) {
+        if fleet_core::slug::is_windows_reserved_name(&generated) {
             continue;
         }
-        let generated = generated_skill_name(&command.name, &mut used);
         let dir = format!("{root}/{}", generated_skill_name(&generated, &mut dirs));
         let (meta, raw) = frontmatter::parse(files.text(&command.path).unwrap_or_default());
         let body = rewrite_relative_links(raw, &command.path, &format!("{dir}/SKILL.md"));

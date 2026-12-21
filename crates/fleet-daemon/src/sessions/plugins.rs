@@ -471,6 +471,7 @@ impl Env {
     /// and MCP overrides applied independently.
     pub(super) async fn initial_plugin_selection(
         &self,
+        harness: &fleet_core::model::HarnessRef,
         project: Option<fleet_core::ProjectId>,
         plugins: Option<Vec<compact_str::CompactString>>,
         mcp_servers: Option<Vec<compact_str::CompactString>>,
@@ -496,7 +497,9 @@ impl Env {
         {
             // A default that names a plugin removed since is scrubbed at
             // removal; anything else invalid is the caller's mistake.
-            service.validate(&selection).await?;
+            service
+                .validate_for_target(&selection, Target::for_harness(harness))
+                .await?;
         }
         Ok(selection)
     }
@@ -552,7 +555,7 @@ impl Env {
         let (record, changed) = self
             .deps
             .plugins
-            .change_session_selection(id, change)
+            .change_session_selection(id, Target::for_harness(&session.harness), change)
             .await?;
         if changed {
             self.note_plugins_changed(&session, &record);

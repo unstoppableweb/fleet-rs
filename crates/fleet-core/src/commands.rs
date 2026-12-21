@@ -320,6 +320,15 @@ impl CommandReport {
             for command in commands {
                 let current = (!disabled(selection, &plugin.name, &command.name))
                     .then(|| generated_skill_name(&command.name, &mut used));
+                #[cfg(windows)]
+                let current = current.filter(|name| {
+                    if crate::slug::is_windows_reserved_name(name) {
+                        stale.insert(format!("{}:{name}", plugin.name));
+                        false
+                    } else {
+                        true
+                    }
+                });
                 if let Some(all) = &mut unfiltered {
                     let original = generated_skill_name(&command.name, all);
                     if current.as_ref() != Some(&original) {
@@ -690,5 +699,24 @@ mod tests {
         let parsed: SessionCommands = serde_json::from_str(&minimal).unwrap();
         assert_eq!(parsed.commands[0].kind, CommandKind::Command);
         assert!(parsed.project.is_none() && !parsed.truncated);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_dollar_menu_omits_reserved_commands_and_keeps_surviving_names() {
+        let catalog = [plugin("demo", &[], &["_aux_", "aux_", "ok"])];
+        let selection = PluginSelection::of(["demo"]);
+        let dollar = CommandReport::new(
+            CommandSyntax::Dollar,
+            [CommandInfo::new("demo:aux", CommandKind::Skill).described("reported")],
+        );
+        let merged = dollar.through_plugins(&selection, &catalog);
+        assert_eq!(names(&merged), ["demo:aux-2", "demo:ok"]);
+        assert_eq!(merged.commands[0].description, "aux_ of demo");
+        assert_eq!(merged.commands[1].description, "ok of demo");
+
+        let slash = CommandReport::new(CommandSyntax::Slash, []);
+        let slash_merged = slash.through_plugins(&selection, &catalog);
+        assert_eq!(names(&slash_merged), ["demo:_aux_", "demo:aux_", "demo:ok"]);
     }
 }
