@@ -356,7 +356,7 @@ struct PolicyOps<'a> {
     env_var: &'a dyn Fn(&str) -> Option<std::ffi::OsString>,
     canonicalize: &'a dyn Fn(&Path) -> io::Result<PathBuf>,
     #[cfg(windows)]
-    plainly_absent: &'a dyn Fn(&Path) -> bool,
+    plainly_absent: &'a dyn Fn(&Path) -> Option<PathBuf>,
     #[cfg(windows)]
     lookup_entry: &'a dyn Fn(&Path) -> io::Result<(bool, crate::win_fs::StableFileId)>,
     #[cfg(windows)]
@@ -369,7 +369,7 @@ impl PolicyOps<'static> {
             env_var: &|name| std::env::var_os(name),
             canonicalize: &|p| fs::canonicalize(p),
             #[cfg(windows)]
-            plainly_absent: &root_is_plainly_absent,
+            plainly_absent: &resolve_plainly_absent_root,
             #[cfg(windows)]
             lookup_entry: &windows_lookup_entry,
             #[cfg(windows)]
@@ -802,6 +802,33 @@ fn open_candidate_anchor_no_follow(
 }
 
 #[cfg(windows)]
+fn resolve_blocking_regular_file_ancestor(norm: &Path) -> Option<PathBuf> {
+    for ancestor in norm.ancestors().skip(1) {
+        let suffix = norm.strip_prefix(ancestor).ok()?;
+        if suffix.as_os_str().is_empty()
+            || suffix
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return None;
+        }
+        match crate::win_fs::open_entry_walk_pinned_no_follow(ancestor, true) {
+            Ok((_pin, entry)) => {
+                let id = crate::win_fs::file_identity(&entry).ok()?;
+                if id.is_reparse_point() || id.is_dir() || id.stable_id().is_err() {
+                    return None;
+                }
+                let base = crate::win_fs::handle_final_path(&entry).ok()?;
+                return Some(base.join(suffix));
+            }
+            Err(err) if absent(&err) => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
 fn resolve_plainly_absent_root(root: &Path) -> Option<PathBuf> {
     let norm = normalize_ordinary_curdir(root).ok()?;
     match crate::win_fs::walk_existing_prefix_pinned_no_follow_no_retry_allow_short(&norm) {
@@ -821,6 +848,9 @@ fn resolve_plainly_absent_root(root: &Path) -> Option<PathBuf> {
             }
             return Some(resolved);
         }
+        Err(err) if err.kind() == io::ErrorKind::NotADirectory => {
+            return resolve_blocking_regular_file_ancestor(&norm);
+        }
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {}
         Err(_) => return None,
     }
@@ -838,9 +868,24 @@ fn resolve_plainly_absent_root(root: &Path) -> Option<PathBuf> {
             Err(err) if absent(&err) => continue,
             Err(_) => return None,
         };
-        let parent_pin =
-            crate::win_fs::open_dir_walk_pinned_traverse_no_follow(&canonical_parent, false)
-                .ok()?;
+        let parent_pin = match crate::win_fs::open_dir_walk_pinned_traverse_no_follow(
+            &canonical_parent,
+            false,
+        ) {
+            Ok(pin) => pin,
+            Err(err) if err.kind() == io::ErrorKind::NotADirectory => {
+                let (_pin, entry) =
+                    crate::win_fs::open_entry_walk_pinned_no_follow(&canonical_parent, true)
+                        .ok()?;
+                let id = crate::win_fs::file_identity(&entry).ok()?;
+                if id.is_reparse_point() || id.is_dir() || id.stable_id().is_err() {
+                    return None;
+                }
+                let base = crate::win_fs::handle_final_path(&entry).ok()?;
+                return Some(base.join(suffix));
+            }
+            Err(_) => return None,
+        };
         let _ = crate::win_fs::file_identity(parent_pin.dir())
             .and_then(|id| id.stable_id())
             .ok()?;
@@ -855,11 +900,6 @@ fn resolve_plainly_absent_root(root: &Path) -> Option<PathBuf> {
         return Some(base.join(suffix));
     }
     None
-}
-
-#[cfg(windows)]
-fn root_is_plainly_absent(root: &Path) -> bool {
-    resolve_plainly_absent_root(root).is_some()
 }
 
 #[cfg(windows)]
@@ -898,7 +938,7 @@ fn protected_root_allows_sibling_exception(cand_path: &Path, root: &Path) -> boo
             }
             handle_proven_distinct(&cf, csid, &rf, rid, rsid)
         }
-        Err(err) if absent(&err) => root_is_plainly_absent(&norm_root),
+        Err(err) if absent(&err) => resolve_plainly_absent_root(&norm_root).is_some(),
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => check_resolved(),
         Err(_) => false,
     }
@@ -1006,12 +1046,15 @@ fn windows_lookup_ancestors_counted(
         };
         return Ok((vec![id], opens));
     }
+    let mut open_attempts = 0usize;
     let (pinned, tail) =
-        crate::win_fs::walk_existing_prefix_pinned_no_follow_no_retry_allow_short(&norm)?;
+        crate::win_fs::walk_existing_prefix_pinned_no_follow_no_retry_allow_short_counted(
+            &norm,
+            || open_attempts += 1,
+        )?;
     if tail.len() != 1 {
         return Err(io::ErrorKind::NotFound.into());
     }
-    let mut opens = pinned.len();
     let mut ids = Vec::with_capacity(pinned.len() + 1);
     for dir in &pinned {
         ids.push(crate::win_fs::file_identity(dir)?.stable_id()?);
@@ -1020,6 +1063,7 @@ fn windows_lookup_ancestors_counted(
         crate::win_fs::file_identity(handle)?.stable_id()?
     } else {
         let parent = pinned.last().ok_or_else(protected)?;
+        open_attempts += 1;
         let leaf = crate::win_fs::open_child_no_follow(
             parent,
             &tail[0],
@@ -1028,11 +1072,10 @@ fn windows_lookup_ancestors_counted(
             crate::win_fs::ChildDisposition::OpenExisting,
             crate::win_fs::ChildKind::Any,
         )?;
-        opens += 1;
         crate::win_fs::file_identity(&leaf)?.stable_id()?
     };
     ids.push(leaf_id);
-    Ok((ids, opens))
+    Ok((ids, open_attempts))
 }
 
 #[cfg(all(test, windows))]
@@ -1102,15 +1145,9 @@ fn check_against_with_ops(
             Err(error) if absent(&error) => {
                 #[cfg(windows)]
                 {
-                    if !(ops.plainly_absent)(&root) {
+                    let missing_root = (ops.plainly_absent)(&root).ok_or_else(protected)?;
+                    if existing.is_some() && path_within(real, &missing_root) {
                         return Err(protected());
-                    }
-                    if existing.is_some() {
-                        let missing_root =
-                            resolve_plainly_absent_root(&root).ok_or_else(protected)?;
-                        if path_within(real, &missing_root) {
-                            return Err(protected());
-                        }
                     }
                 }
                 #[cfg(not(windows))]
@@ -1174,8 +1211,13 @@ fn windows_matches_protected_root(
 ) -> io::Result<bool> {
     let (is_dir, psid) = match (ops.lookup_entry)(protected_root) {
         Ok(info) => info,
-        Err(err) if absent(&err) && (ops.plainly_absent)(protected_root) => return Ok(false),
-        Err(_) => return Err(protected()),
+        Err(err) if absent(&err) => {
+            if (ops.plainly_absent)(protected_root).is_some() {
+                return Ok(false);
+            }
+            return Err(protected());
+        }
+        Err(err) => return Err(err),
     };
     if !is_dir {
         if existing.is_some() {
@@ -3585,7 +3627,7 @@ mod tests {
             let ops = PolicyOps {
                 env_var: &|_| None,
                 canonicalize: &|_| Err(io::Error::from_raw_os_error(code)),
-                plainly_absent: &|_| true,
+                plainly_absent: &|p| Some(p.to_path_buf()),
                 ..PolicyOps::system()
             };
             let err = check_against_with_ops(
@@ -3601,12 +3643,12 @@ mod tests {
         }
 
         // Row 2: NotFound without plainly_absent fails closed even for disjoint lexical prefixes,
-        // and post-canonicalize open/identity failures fail closed.
+        // and post-canonicalize open/identity failures keep raw OS code 5 intact.
         let disjoint_root = PathBuf::from(r"D:\other_volume\protected");
         let ops_not_plainly_absent = PolicyOps {
             env_var: &|_| None,
             canonicalize: &|_| Err(io::Error::from_raw_os_error(2)),
-            plainly_absent: &|_| false,
+            plainly_absent: &|_| None,
             ..PolicyOps::system()
         };
         assert_eq!(
@@ -3625,7 +3667,7 @@ mod tests {
         let ops_post_canon_err = PolicyOps {
             env_var: &|_| None,
             canonicalize: &|p| Ok(p.to_path_buf()),
-            plainly_absent: &|_| false,
+            plainly_absent: &|_| None,
             lookup_entry: &|p| {
                 if p == disjoint_root {
                     Err(io::Error::from_raw_os_error(5))
@@ -3635,19 +3677,17 @@ mod tests {
             },
             ..PolicyOps::system()
         };
-        assert_eq!(
-            check_against_with_ops(
-                loc.original,
-                &loc.real,
-                None,
-                loc.handle.as_ref(),
-                [disjoint_root.clone()].into_iter(),
-                &ops_post_canon_err,
-            )
-            .unwrap_err()
-            .kind(),
-            io::ErrorKind::PermissionDenied
-        );
+        let post_canon_err = check_against_with_ops(
+            loc.original,
+            &loc.real,
+            None,
+            loc.handle.as_ref(),
+            [disjoint_root.clone()].into_iter(),
+            &ops_post_canon_err,
+        )
+        .unwrap_err();
+        assert_eq!(post_canon_err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(post_canon_err.raw_os_error(), Some(5));
 
         // Row 3: Share-alias directory containment via ancestor StableFileId matches existing and
         // missing candidates, allows distinct IDs, and fails closed when an ancestor ID fails.
@@ -3657,7 +3697,7 @@ mod tests {
         let ops_share_match = PolicyOps {
             env_var: &|_| None,
             canonicalize: &|p| Ok(p.to_path_buf()),
-            plainly_absent: &|_| false,
+            plainly_absent: &|_| None,
             lookup_entry: &|p| {
                 if p == share_alias {
                     Ok((true, sub_id))
@@ -3696,7 +3736,7 @@ mod tests {
         let ops_distinct_dir = PolicyOps {
             env_var: &|_| None,
             canonicalize: &|p| Ok(p.to_path_buf()),
-            plainly_absent: &|_| false,
+            plainly_absent: &|_| None,
             lookup_entry: &|p| {
                 if p == share_alias {
                     Ok((true, (0, u128::MAX)))
@@ -3717,7 +3757,7 @@ mod tests {
         let ops_ancestor_err = PolicyOps {
             env_var: &|_| None,
             canonicalize: &|p| Ok(p.to_path_buf()),
-            plainly_absent: &|_| false,
+            plainly_absent: &|_| None,
             lookup_entry: &|p| {
                 if p == share_alias {
                     Ok((true, (0, u128::MAX)))
@@ -3809,7 +3849,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_bind_supports_traverse_only_acls_case_diff_and_short_alias() -> io::Result<()> {
+    fn windows_bind_supports_traverse_only_acls_and_case_diff() -> io::Result<()> {
         use std::os::windows::process::CommandExt as _;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -3829,7 +3869,7 @@ mod tests {
             }
         }
 
-        // Row 6: traverse-only ACLs (deny RD=FILE_LIST_DIRECTORY and RC=READ_CONTROL) on home,
+        // Traverse-only ACLs (deny RD=FILE_LIST_DIRECTORY and RC=READ_CONTROL) on home,
         // attachments, and session dir allow PreparedAttachment::bind, verified_size, and prefix.
         let dir = tempfile::tempdir()?;
         let base = dir.path().canonicalize()?;
@@ -3854,7 +3894,7 @@ mod tests {
             assert!(status.success(), "icacls deny failed on {d:?}: {status}");
         }
         // Listing open fails with native code 5 while traverse-only bind succeeds (also covering
-        // Row 7 differently-cased `Attachments` on disk).
+        // differently-cased `Attachments` on disk).
         assert_eq!(
             crate::win_fs::open_dir_walk_pinned_no_follow(&home)
                 .unwrap_err()
@@ -3866,9 +3906,15 @@ mod tests {
         assert_eq!(copy.prefix(5)?, (5, b"hello".to_vec()));
         drop(copy);
         drop(guard);
+        Ok(())
+    }
 
-        // Row 7: 8.3 short alias in home and in stored path is accepted by bind/verified_size,
-        // while existing pub open_dir_walk_pinned_no_follow still rejects short aliases.
+    #[cfg(windows)]
+    #[test]
+    fn windows_bind_supports_8_3_short_alias() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let sid = crate::SessionId::new();
         let long_parent = base.join("long_attachment_home_directory");
         let long_att = long_parent.join("Attachments");
         let long_sdir = long_att.join(sid.to_string());
@@ -3881,13 +3927,11 @@ mod tests {
             !short_home.as_os_str().is_empty(),
             "empty short path output"
         );
-        if crate::win_fs::path_eq_ci(&short_home, &plain_long) {
-            eprintln!(
-                "skipping 8.3 alias test: volume returned unchanged long spelling ({})",
-                short_home.display()
-            );
-            return Ok(());
-        }
+        assert!(
+            !crate::win_fs::path_eq_ci(&short_home, &plain_long),
+            "volume must return a distinct 8.3 short alias for {}",
+            plain_long.display()
+        );
         assert_eq!(
             crate::win_fs::open_dir_walk_pinned_no_follow(&short_home)
                 .unwrap_err()
@@ -4068,9 +4112,14 @@ mod tests {
         let depth = loc.real.ancestors().count();
         assert!(depth >= 14, "expected deep path, got depth {depth}");
 
-        let (ids, opens) = windows_lookup_ancestors_counted(&loc.real, loc.handle.as_ref())?;
+        let (ids, opens_with_handle) =
+            windows_lookup_ancestors_counted(&loc.real, loc.handle.as_ref())?;
         assert_eq!(ids.len(), depth);
-        assert_eq!(opens, depth - 1);
+        assert_eq!(opens_with_handle, depth - 1);
+        let (ids_no_handle, opens_without_handle) =
+            windows_lookup_ancestors_counted(&loc.real, None)?;
+        assert_eq!(ids_no_handle, ids);
+        assert_eq!(opens_without_handle, depth);
         let (mid_is_dir, mid_id) = windows_lookup_entry(&mid)?;
         assert!(mid_is_dir);
         assert!(ids.contains(&mid_id));
@@ -4083,7 +4132,7 @@ mod tests {
         let ops_allow = PolicyOps {
             env_var: &|_| None,
             canonicalize: &|p| Ok(p.to_path_buf()),
-            plainly_absent: &|_| false,
+            plainly_absent: &|_| None,
             lookup_entry: &|p| {
                 entry_calls.fetch_add(1, Ordering::AcqRel);
                 if p == alias_a {
@@ -4200,6 +4249,176 @@ mod tests {
             .admit_attachment_in(&fleet, &home, sid, &ops)
             .unwrap_err();
         assert_eq!(plain_err.kind(), io::ErrorKind::NotADirectory);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_post_canonicalize_root_error_keeps_raw_os_code_5() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let work = base.join("work");
+        fs::create_dir_all(&work)?;
+        let note = work.join("note.txt");
+        fs::write(&note, b"ok")?;
+        let loc = SourceLocation::resolve(&note)?;
+        let root = base.join("locked_root");
+
+        let ops_access_denied = PolicyOps {
+            env_var: &|_| None,
+            canonicalize: &|p| Ok(p.to_path_buf()),
+            plainly_absent: &|_| None,
+            lookup_entry: &|p| {
+                if p == root {
+                    Err(io::Error::from_raw_os_error(5))
+                } else {
+                    windows_lookup_entry(p)
+                }
+            },
+            ..PolicyOps::system()
+        };
+        let err = check_against_with_ops(
+            loc.original,
+            &loc.real,
+            None,
+            loc.handle.as_ref(),
+            [root.clone()].into_iter(),
+            &ops_access_denied,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(err.raw_os_error(), Some(5));
+
+        let ops_not_found_unverified = PolicyOps {
+            lookup_entry: &|p| {
+                if p == root {
+                    Err(io::Error::from_raw_os_error(2))
+                } else {
+                    windows_lookup_entry(p)
+                }
+            },
+            ..ops_access_denied
+        };
+        let err_nf = check_against_with_ops(
+            loc.original,
+            &loc.real,
+            None,
+            loc.handle.as_ref(),
+            [root.clone()].into_iter(),
+            &ops_not_found_unverified,
+        )
+        .unwrap_err();
+        assert_eq!(err_nf.kind(), io::ErrorKind::PermissionDenied);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_protected_root_below_regular_file_allows_unrelated_and_refuses_direct_file()
+    -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let home = base.join("home");
+        let fleet = home.join("fleet");
+        let work = base.join("work");
+        fs::create_dir_all(&fleet)?;
+        fs::create_dir_all(&work)?;
+
+        // Existing regular file at home\.ssh also configured as CARGO_HOME so protected roots
+        // CARGO_HOME\credentials and CARGO_HOME\credentials.toml descend through a regular file.
+        let regular_blocker = home.join(".ssh");
+        fs::write(&regular_blocker, b"plain-file")?;
+        let unrelated = work.join("note.txt");
+        fs::write(&unrelated, b"ok")?;
+        let sid = crate::SessionId::new();
+
+        let ops = PolicyOps {
+            env_var: &|name| (name == "CARGO_HOME").then(|| regular_blocker.as_os_str().to_owned()),
+            ..PolicyOps::system()
+        };
+
+        let admitted =
+            SourceLocation::resolve(&unrelated)?.admit_attachment_in(&fleet, &home, sid, &ops)?;
+        assert_eq!(admitted.path(), unrelated);
+
+        let direct_err = SourceLocation::resolve(&regular_blocker)?
+            .admit_attachment_in(&fleet, &home, sid, &ops)
+            .unwrap_err();
+        assert_eq!(direct_err.kind(), io::ErrorKind::PermissionDenied);
+
+        let missing_below_blocker = regular_blocker.join("credentials.toml");
+        let missing_loc = SourceLocation::resolve(&missing_below_blocker)?;
+        let missing_err =
+            source_policy_with(&missing_loc, &fleet, &home, None, None, &ops).unwrap_err();
+        assert_eq!(missing_err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Dangling junction as CARGO_HOME still fails closed for unrelated attachments.
+        let gone_target = base.join("gone_target");
+        fs::create_dir(&gone_target)?;
+        let dangling_cargo = base.join("dangling_cargo");
+        crate::win_fs::tests::create_ntfs_junction(&dangling_cargo, &gone_target)?;
+        fs::remove_dir(&gone_target)?;
+        let dangling_ops = PolicyOps {
+            env_var: &|name| (name == "CARGO_HOME").then(|| dangling_cargo.as_os_str().to_owned()),
+            ..PolicyOps::system()
+        };
+        let dangling_err = SourceLocation::resolve(&unrelated)?
+            .admit_attachment_in(&fleet, &home, sid, &dangling_ops)
+            .unwrap_err();
+        assert_eq!(dangling_err.kind(), io::ErrorKind::PermissionDenied);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_absent_protected_root_resolves_once_per_root() -> io::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let work = base.join("work");
+        fs::create_dir_all(&work)?;
+        let absent_root = base.join("absent_store").join("credentials.toml");
+        let missing_cand = work.join("missing.txt");
+        let missing_loc = SourceLocation::resolve(&missing_cand)?;
+        let missing_base = missing_loc.missing.as_ref().map(|(b, _)| b.as_path());
+        assert!(missing_base.is_some());
+
+        let absent_calls = AtomicUsize::new(0);
+        let ops = PolicyOps {
+            plainly_absent: &|p| {
+                absent_calls.fetch_add(1, Ordering::AcqRel);
+                resolve_plainly_absent_root(p)
+            },
+            ..PolicyOps::system()
+        };
+        check_against_with_ops(
+            missing_loc.original,
+            &missing_loc.real,
+            missing_base,
+            missing_loc.handle.as_ref(),
+            [absent_root.clone()].into_iter(),
+            &ops,
+        )?;
+        assert_eq!(absent_calls.load(Ordering::Acquire), 1);
+
+        // Missing candidate matching a junction-aliased absent protected root is denied in one resolution.
+        let alias_dir = base.join("alias_base");
+        crate::win_fs::tests::create_ntfs_junction(&alias_dir, &base)?;
+        absent_calls.store(0, Ordering::Release);
+        let target_loc = SourceLocation::resolve(&absent_root)?;
+        let target_base = target_loc.missing.as_ref().map(|(b, _)| b.as_path());
+        let err = check_against_with_ops(
+            target_loc.original,
+            &target_loc.real,
+            target_base,
+            target_loc.handle.as_ref(),
+            [alias_dir.join("absent_store")].into_iter(),
+            &ops,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(absent_calls.load(Ordering::Acquire), 1);
         Ok(())
     }
 }

@@ -971,7 +971,7 @@ pub fn walk_existing_prefix_pinned_no_follow_with(
     path: &Path,
     on_retry: impl FnMut(usize),
 ) -> io::Result<(Vec<File>, Vec<OsString>)> {
-    walk_existing_prefix_pinned_inner(path, true, true, on_retry)
+    walk_existing_prefix_pinned_inner(path, true, true, on_retry, || {})
 }
 
 /// Like [`walk_existing_prefix_pinned_no_follow`], with one attempt per component.
@@ -982,13 +982,20 @@ pub fn walk_existing_prefix_pinned_no_follow_with(
 pub fn walk_existing_prefix_pinned_no_follow_no_retry(
     path: &Path,
 ) -> io::Result<(Vec<File>, Vec<OsString>)> {
-    walk_existing_prefix_pinned_inner(path, false, true, |_| {})
+    walk_existing_prefix_pinned_inner(path, false, true, |_| {}, || {})
 }
 
 pub(crate) fn walk_existing_prefix_pinned_no_follow_no_retry_allow_short(
     path: &Path,
 ) -> io::Result<(Vec<File>, Vec<OsString>)> {
-    walk_existing_prefix_pinned_inner(path, false, false, |_| {})
+    walk_existing_prefix_pinned_inner(path, false, false, |_| {}, || {})
+}
+
+pub(crate) fn walk_existing_prefix_pinned_no_follow_no_retry_allow_short_counted(
+    path: &Path,
+    on_open_attempt: impl FnMut(),
+) -> io::Result<(Vec<File>, Vec<OsString>)> {
+    walk_existing_prefix_pinned_inner(path, false, false, |_| {}, on_open_attempt)
 }
 
 fn walk_existing_prefix_pinned_inner(
@@ -996,6 +1003,7 @@ fn walk_existing_prefix_pinned_inner(
     retry: bool,
     reject_short_alias: bool,
     mut on_retry: impl FnMut(usize),
+    mut on_open_attempt: impl FnMut(),
 ) -> io::Result<(Vec<File>, Vec<OsString>)> {
     let (root_w, mut parts) = parse_walk_path(path)?;
     if parts.is_empty() {
@@ -1003,6 +1011,7 @@ fn walk_existing_prefix_pinned_inner(
     }
     let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let sh = SHARE_NO_DELETE;
+    on_open_attempt();
     let mut pinned = vec![open_root_no_follow(&root_w, mid, sh, &|| Ok(()))?];
     let (parent_count, oe, dk) = (
         parts.len() - 1,
@@ -1012,10 +1021,13 @@ fn walk_existing_prefix_pinned_inner(
     for i in 0..parent_count {
         let spec = (mid, SHARE_NO_DELETE, oe, dk, OBJ_CASE_INSENSITIVE);
         let cur = pinned.last().ok_or_else(|| io::Error::other("no root"))?;
-        // SAFETY: Null security descriptor is always valid for `open_child_raw`.
-        let open = || unsafe { open_child_raw(cur, &parts[i], spec, null_mut()) };
+        let mut open = || {
+            on_open_attempt();
+            // SAFETY: Null SD pointer is always valid for `open_child_raw`.
+            unsafe { open_child_raw(cur, &parts[i], spec, null_mut()) }
+        };
         let res = if retry {
-            retry_sharing_with(open, &mut on_retry)
+            retry_sharing_with(&mut open, &mut on_retry)
         } else {
             open()
         };
