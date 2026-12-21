@@ -323,7 +323,7 @@ pub fn resolve_link(checkout: &Path) -> CheckoutLink {
     } else {
         return CheckoutLink::Broken;
     };
-    crate::canonicalize(&target).map_or(CheckoutLink::Broken, CheckoutLink::GitDir)
+    std::fs::canonicalize(&target).map_or(CheckoutLink::Broken, CheckoutLink::GitDir)
 }
 
 /// The path named by the first line of the `.git` file at `path`
@@ -367,9 +367,21 @@ pub(crate) fn read_small_file(path: &Path) -> Option<Vec<u8>> {
 }
 
 async fn canon(path: &str, what: &str) -> Result<PathBuf, GitError> {
-    crate::canonicalize_async(Path::new(path))
+    tokio::fs::canonicalize(Path::new(path))
         .await
         .map_err(|e| GitError::io(format!("canonicalize {what} {path}"), e))
+}
+
+fn ceiling_dir(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    #[cfg(windows)]
+    {
+        Some(crate::strip_verbatim_path(parent))
+    }
+    #[cfg(not(windows))]
+    {
+        Some(parent.to_owned())
+    }
 }
 
 /// Resolves the checkout rooted at `path` (which must be the root of a work
@@ -390,7 +402,7 @@ pub async fn probe(runner: &GitRunner, path: &Path, priority: Priority) -> Resul
     .cwd(path)
     .priority(priority)
     .check(false);
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = ceiling_dir(path) {
         call = call.env("GIT_CEILING_DIRECTORIES", parent);
     }
     let out = runner.run(call).await?;
@@ -411,7 +423,7 @@ pub async fn probe(runner: &GitRunner, path: &Path, priority: Priority) -> Resul
         return Err(not_a_worktree());
     };
     let toplevel = canon(top, "work tree").await?;
-    let want = crate::canonicalize_async(path)
+    let want = tokio::fs::canonicalize(path)
         .await
         .map_err(|e| GitError::io(format!("canonicalize {}", path.display()), e))?;
     #[cfg(windows)]
@@ -442,7 +454,7 @@ pub async fn list(
     let mut call = GitCall::new(["worktree", "list", "--porcelain", "-z"])
         .cwd(repo)
         .priority(priority);
-    if let Some(parent) = repo.parent() {
+    if let Some(parent) = ceiling_dir(repo) {
         call = call.env("GIT_CEILING_DIRECTORIES", parent);
     }
     let out = runner.run(call).await?;
@@ -463,7 +475,7 @@ pub async fn common_dir(
     let mut call = GitCall::new(["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .cwd(repo)
         .priority(priority);
-    if let Some(parent) = repo.parent() {
+    if let Some(parent) = ceiling_dir(repo) {
         call = call.env("GIT_CEILING_DIRECTORIES", parent);
     }
     let out = runner.run(call).await?;
@@ -529,7 +541,7 @@ pub fn read_origin_url(checkout: &Path) -> OriginRead {
             if rel.is_empty() {
                 return OriginRead::NeedsGit;
             }
-            match crate::canonicalize(&git_dir.join(rel)) {
+            match std::fs::canonicalize(git_dir.join(rel)) {
                 Ok(common) => common,
                 Err(_) => return OriginRead::NeedsGit,
             }
@@ -800,13 +812,17 @@ mod tests {
     #[test]
     fn checkout_links_resolve_without_git() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = crate::canonicalize(tmp.path()).unwrap();
-        let admin = root.join("repo/.git/worktrees/feat");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let admin = root
+            .join("repo")
+            .join(".git")
+            .join("worktrees")
+            .join("feat");
         std::fs::create_dir_all(&admin).unwrap();
         // A main checkout: `.git` is a directory.
         assert_eq!(
             resolve_link(&root.join("repo")),
-            CheckoutLink::GitDir(root.join("repo/.git"))
+            CheckoutLink::GitDir(root.join("repo").join(".git"))
         );
         // A linked worktree: `.git` is a file naming the admin dir.
         let linked = root.join("feat");
@@ -843,8 +859,12 @@ mod tests {
     fn the_git_entry_of_a_checkout_is_untrusted() {
         let limit = std::time::Duration::from_secs(5);
         let tmp = tempfile::tempdir().unwrap();
-        let root = crate::canonicalize(tmp.path()).unwrap();
-        let admin = root.join("repo/.git/worktrees/feat");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let admin = root
+            .join("repo")
+            .join(".git")
+            .join("worktrees")
+            .join("feat");
         std::fs::create_dir_all(&admin).unwrap();
         let checkout = root.join("feat");
         std::fs::create_dir_all(&checkout).unwrap();
@@ -921,5 +941,66 @@ mod tests {
             common_dir: "/r/.git".into(),
         };
         assert_eq!(linked.admin_name(), "feat2");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_link_matches_canonical_verbatim_admin_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mirror = tmp.path().join("mirror.git");
+        let admin_plain = mirror.join("worktrees").join("wt1");
+        let foreign_admin = tmp.path().join("other.git").join("worktrees").join("wt1");
+        let linked = tmp.path().join("wt1");
+        let foreign = tmp.path().join("foreign");
+        std::fs::create_dir_all(&admin_plain).unwrap();
+        std::fs::create_dir_all(&foreign_admin).unwrap();
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::create_dir_all(&foreign).unwrap();
+
+        let expected = std::fs::canonicalize(&mirror)
+            .unwrap()
+            .join("worktrees")
+            .join("wt1");
+        assert!(expected.to_string_lossy().starts_with(r"\\?\"));
+
+        let stripped_admin = crate::strip_verbatim_path(&expected);
+        std::fs::write(
+            linked.join(".git"),
+            format!("gitdir: {}\n", stripped_admin.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_link(&linked),
+            CheckoutLink::GitDir(expected.clone())
+        );
+
+        std::fs::write(
+            foreign.join(".git"),
+            format!("gitdir: {}\n", foreign_admin.display()),
+        )
+        .unwrap();
+        assert_ne!(resolve_link(&foreign), CheckoutLink::GitDir(expected));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn probe_keeps_canonical_verbatim_common_dir_matching_protected_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fleet_home = tmp.path().join("fleet-home");
+        let repo = fleet_home.join("worktrees").join("internal");
+        std::fs::create_dir_all(&repo).unwrap();
+        let runner = GitRunner::new(crate::RunnerConfig::default());
+        runner
+            .run(GitCall::new(["init", "-q"]).cwd(&repo))
+            .await
+            .unwrap();
+
+        let protected_root = std::fs::canonicalize(&fleet_home).unwrap();
+        assert!(protected_root.to_string_lossy().starts_with(r"\\?\"));
+
+        let probed = probe(&runner, &repo, Priority::Interactive).await.unwrap();
+        assert!(probed.common_dir.to_string_lossy().starts_with(r"\\?\"));
+        assert!(probed.common_dir.starts_with(&protected_root));
+        assert!(fleet_core::win_fs::strip_prefix_ci(&probed.common_dir, &protected_root).is_some());
     }
 }

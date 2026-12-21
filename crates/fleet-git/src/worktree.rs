@@ -646,8 +646,8 @@ async fn same_path(a: &Path, b: &Path) -> bool {
         return true;
     }
     match (
-        crate::canonicalize_async(a).await,
-        crate::canonicalize_async(b).await,
+        tokio::fs::canonicalize(a).await,
+        tokio::fs::canonicalize(b).await,
     ) {
         #[cfg(windows)]
         (Ok(a), Ok(b)) => fleet_core::win_fs::path_eq_ci(&a, &b),

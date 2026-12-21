@@ -236,27 +236,27 @@ pub(crate) fn remove_dir_all_repairing(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
         const ERROR_ACCESS_DENIED: i32 = 5;
         let mut repaired = false;
         for attempt in 0..10 {
             match std::fs::remove_dir_all(path) {
                 Ok(()) => return Ok(()),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied && !repaired => {
-                    repaired = true;
-                    make_tree_writable(path);
-                }
                 Err(e)
                     if attempt < 9
                         && matches!(
                             e.raw_os_error(),
-                            Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)
+                            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
                         ) =>
                 {
-                    if !repaired {
-                        repaired = true;
-                        make_tree_writable(path);
-                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied && !repaired => {
+                    repaired = true;
+                    make_tree_writable(path);
+                }
+                Err(e) if attempt < 9 && e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
                     std::thread::sleep(std::time::Duration::from_millis(15));
                 }
                 Err(e) => return Err(e),
@@ -291,7 +291,14 @@ fn make_tree_writable(root: &Path) {
 #[cfg(not(unix))]
 fn make_tree_writable(root: &Path) {
     #[cfg(windows)]
-    use std::os::windows::fs::MetadataExt as _;
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    #[cfg(windows)]
+    const DELETE: u32 = 0x0001_0000;
+    #[cfg(windows)]
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    #[cfg(windows)]
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
     let mut stack = vec![root.to_owned()];
     while let Some(p) = stack.pop() {
@@ -307,6 +314,27 @@ fn make_tree_writable(root: &Path) {
         }
         let mut perm = meta.permissions();
         if perm.readonly() {
+            #[cfg(windows)]
+            if !meta.is_dir() {
+                let opened = std::fs::OpenOptions::new()
+                    .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+                    .share_mode(fleet_core::win_fs::SHARE_ALL)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(&p);
+                let Ok(file) = opened else {
+                    continue;
+                };
+                let Ok(id) = fleet_core::win_fs::file_identity(&file) else {
+                    continue;
+                };
+                if id.is_reparse_point() || id.is_dir() {
+                    continue;
+                }
+                if id.links > 1 {
+                    let _ = crate::win_job::unlink_readonly_file(&file);
+                    continue;
+                }
+            }
             #[expect(
                 clippy::permissions_set_readonly_false,
                 reason = "non-unix repair path"
@@ -438,6 +466,57 @@ mod tests {
                 .readonly(),
             "external read-only file must remain untouched"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remove_dir_all_keeps_hardlinked_seed_readonly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let seed_dir = tmp.path().join("seed");
+        let entry = tmp.path().join("trash").join("mirror-1");
+        std::fs::create_dir_all(&seed_dir).unwrap();
+        std::fs::create_dir_all(&entry).unwrap();
+
+        let seed_obj = seed_dir.join("obj.pack");
+        std::fs::write(&seed_obj, b"seed-object").unwrap();
+        let trash_link = entry.join("obj.pack");
+        std::fs::hard_link(&seed_obj, &trash_link).unwrap();
+        let mut seed_perm = std::fs::metadata(&seed_obj).unwrap().permissions();
+        seed_perm.set_readonly(true);
+        std::fs::set_permissions(&seed_obj, seed_perm).unwrap();
+
+        let solo = entry.join("solo.txt");
+        std::fs::write(&solo, b"solo").unwrap();
+        let mut solo_perm = std::fs::metadata(&solo).unwrap().permissions();
+        solo_perm.set_readonly(true);
+        std::fs::set_permissions(&solo, solo_perm).unwrap();
+
+        // Exercise make_tree_writable directly: multiply-linked seed objects
+        // must stay read-only while single-link files in trash become writable.
+        make_tree_writable(&entry);
+        assert!(seed_obj.exists());
+        assert!(
+            std::fs::metadata(&seed_obj)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "hard-linked seed object must remain read-only"
+        );
+        assert!(!trash_link.exists());
+        assert!(!std::fs::metadata(&solo).unwrap().permissions().readonly());
+
+        remove_dir_all_repairing(&entry).unwrap();
+        assert!(!entry.exists());
+        assert!(seed_obj.exists());
+        assert!(
+            std::fs::metadata(&seed_obj)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "hard-linked seed object must remain read-only"
+        );
+
+        remove_dir_all_repairing(&seed_dir).unwrap();
     }
 
     #[tokio::test]

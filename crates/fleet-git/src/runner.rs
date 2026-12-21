@@ -488,6 +488,9 @@ impl GitRunner {
         cmd.arg("-c").arg("core.longpaths=true");
         if let Some(dir) = &call.git_dir {
             let mut arg = OsString::from("--git-dir=");
+            #[cfg(windows)]
+            arg.push(crate::strip_verbatim_path(dir));
+            #[cfg(not(windows))]
             arg.push(dir);
             cmd.arg(arg);
         }
@@ -532,9 +535,10 @@ impl GitRunner {
         cmd.process_group(0);
         #[cfg(windows)]
         {
+            const CREATE_SUSPENDED: u32 = 0x0000_0004;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+            cmd.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
         }
         cmd
     }
@@ -586,6 +590,14 @@ impl GitRunner {
         let _in_flight = InFlight(c);
         // Declare the guard after the child so cancellation drops the process
         // group or attached Job Object first.
+        #[cfg(windows)]
+        let mut group = GroupGuard::attach_and_resume(&mut child)
+            .await
+            .map_err(|source| GitError::Spawn {
+                argv: Self::argv(call),
+                source,
+            })?;
+        #[cfg(not(windows))]
         let mut group = GroupGuard::new(&child);
 
         let stdout_limit = call
@@ -677,12 +689,13 @@ struct GroupGuard {
     #[cfg(unix)]
     pgid: Option<rustix::process::Pid>,
     #[cfg(windows)]
-    job: Option<crate::win_job::WinJob>,
+    job: crate::win_job::WinJob,
     #[cfg(windows)]
     armed: bool,
 }
 
 impl GroupGuard {
+    #[cfg(not(windows))]
     fn new(child: &Child) -> Self {
         #[cfg(unix)]
         {
@@ -693,23 +706,50 @@ impl GroupGuard {
                     .and_then(rustix::process::Pid::from_raw),
             }
         }
-        #[cfg(windows)]
-        {
-            let job = child.raw_handle().and_then(|handle| {
-                match crate::win_job::WinJob::attach(handle) {
-                    Ok(job) => Some(job),
-                    Err(error) => {
-                        tracing::debug!(%error, "could not attach git child to Job Object");
-                        None
-                    }
-                }
-            });
-            Self { job, armed: true }
-        }
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(unix))]
         {
             let _ = child;
             Self {}
+        }
+    }
+
+    #[cfg(windows)]
+    async fn attach_and_resume(child: &mut Child) -> std::io::Result<Self> {
+        Self::attach_and_resume_with(
+            child,
+            crate::win_job::WinJob::attach,
+            crate::win_job::resume_suspended_process,
+        )
+        .await
+    }
+
+    #[cfg(windows)]
+    async fn attach_and_resume_with(
+        child: &mut Child,
+        attach: impl FnOnce(*mut std::ffi::c_void) -> std::io::Result<crate::win_job::WinJob>,
+        resume: impl FnOnce(u32) -> std::io::Result<()>,
+    ) -> std::io::Result<Self> {
+        let setup = (|| -> std::io::Result<crate::win_job::WinJob> {
+            let handle = child
+                .raw_handle()
+                .ok_or_else(|| std::io::Error::other("git child missing process handle"))?;
+            let pid = child
+                .id()
+                .ok_or_else(|| std::io::Error::other("git child missing pid"))?;
+            let job = attach(handle)?;
+            if let Err(err) = resume(pid) {
+                job.terminate();
+                return Err(err);
+            }
+            Ok(job)
+        })();
+        match setup {
+            Ok(job) => Ok(Self { job, armed: true }),
+            Err(err) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                Err(err)
+            }
         }
     }
 
@@ -722,9 +762,7 @@ impl GroupGuard {
             let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
         }
         #[cfg(windows)]
-        if let Some(job) = &self.job {
-            job.terminate();
-        }
+        self.job.terminate();
     }
 
     /// Terminates the process group or attached Job Object, then terminates and
@@ -761,10 +799,8 @@ impl Drop for GroupGuard {
             let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
         }
         #[cfg(windows)]
-        if self.armed
-            && let Some(job) = &self.job
-        {
-            job.terminate();
+        if self.armed {
+            self.job.terminate();
         }
     }
 }
@@ -875,4 +911,61 @@ async fn drive(
         stdout_capped,
         stderr,
     })
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    #[tokio::test]
+    async fn attach_or_resume_failure_terminates_and_reaps_suspended_child() {
+        let spawn_suspended = || {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--list"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+            cmd.spawn().unwrap()
+        };
+
+        // 1. Job assignment failure terminates and reaps the suspended child
+        //    without calling resume.
+        let mut child = spawn_suspended();
+        let mut resume_called = false;
+        let err = GroupGuard::attach_and_resume_with(
+            &mut child,
+            |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "attach failed",
+                ))
+            },
+            |_| {
+                resume_called = true;
+                Ok(())
+            },
+        )
+        .await
+        .err()
+        .expect("attach failure must return Err");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!resume_called);
+        assert!(child.try_wait().unwrap().is_some());
+
+        // 2. Resume failure terminates and reaps the suspended child after job attach.
+        let mut child2 = spawn_suspended();
+        let err2 =
+            GroupGuard::attach_and_resume_with(&mut child2, crate::win_job::WinJob::attach, |_| {
+                Err(std::io::Error::other("resume failed"))
+            })
+            .await
+            .err()
+            .expect("resume failure must return Err");
+        assert_eq!(err2.kind(), std::io::ErrorKind::Other);
+        assert!(child2.try_wait().unwrap().is_some());
+    }
 }

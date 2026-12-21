@@ -47,37 +47,11 @@ pub(crate) fn path_key(path: &std::path::Path) -> std::path::PathBuf {
 }
 
 #[cfg(windows)]
-fn strip_verbatim_path(path: std::path::PathBuf) -> std::path::PathBuf {
+pub(crate) fn strip_verbatim_path(path: &std::path::Path) -> std::path::PathBuf {
     if let Some(s) = path.to_str() {
         std::path::PathBuf::from(fleet_core::win_fs::strip_verbatim(s))
     } else {
-        path
-    }
-}
-
-pub(crate) fn canonicalize(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
-    let canon = std::fs::canonicalize(path)?;
-    #[cfg(windows)]
-    {
-        Ok(strip_verbatim_path(canon))
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(canon)
-    }
-}
-
-pub(crate) async fn canonicalize_async(
-    path: &std::path::Path,
-) -> std::io::Result<std::path::PathBuf> {
-    let canon = tokio::fs::canonicalize(path).await?;
-    #[cfg(windows)]
-    {
-        Ok(strip_verbatim_path(canon))
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(canon)
+        path.to_owned()
     }
 }
 

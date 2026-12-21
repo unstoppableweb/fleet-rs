@@ -1,22 +1,40 @@
 //! Per-invocation Windows Job Object containment for `git.exe` subprocesses.
 //!
-//! Fleet attempts to attach each Git process to a Windows Job Object. Cleanup
-//! terminates the processes assigned to the Job Object when attachment succeeds.
+//! Fleet spawns each Git process suspended, assigns it to a Windows Job Object,
+//! and resumes its primary thread only after assignment succeeds. Cleanup
+//! terminates every process in the Job Object.
 
 #![expect(
     unsafe_code,
-    reason = "Win32 Job Object FFI for containing git.exe and its child helpers"
+    reason = "Win32 Job Object, thread resume, and file disposition FFI for git.exe containment"
 )]
 
 use std::ffi::c_void;
 use std::io;
-use std::mem::size_of;
+use std::mem::{offset_of, size_of};
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::ptr;
 
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
 const INVALID_HANDLE_VALUE: *mut c_void = ptr::without_provenance_mut(usize::MAX);
+const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
+const FILE_DISPOSITION_INFO_EX: i32 = 21;
+const FILE_DISPOSITION_DELETE_POSIX_IGNORE_READONLY: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0010;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ThreadEntry32 {
+    dw_size: u32,
+    cnt_usage: u32,
+    th32_thread_id: u32,
+    th32_owner_process_id: u32,
+    tp_base_pri: i32,
+    tp_delta_pri: i32,
+    dw_flags: u32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -55,6 +73,18 @@ unsafe extern "system" {
     ) -> i32;
     fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
     fn TerminateJobObject(h_job: *mut c_void, u_exit_code: u32) -> i32;
+    fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+    fn Thread32First(h_snapshot: *mut c_void, lpte: *mut ThreadEntry32) -> i32;
+    fn Thread32Next(h_snapshot: *mut c_void, lpte: *mut ThreadEntry32) -> i32;
+    fn OpenThread(dw_desired_access: u32, b_inherit_handle: i32, dw_thread_id: u32) -> *mut c_void;
+    fn GetProcessIdOfThread(thread: *mut c_void) -> u32;
+    fn ResumeThread(h_thread: *mut c_void) -> u32;
+    fn SetFileInformationByHandle(
+        h_file: *mut c_void,
+        file_information_class: i32,
+        lp_file_information: *const c_void,
+        dw_buffer_size: u32,
+    ) -> i32;
 }
 
 /// Unnamed Win32 Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
@@ -114,9 +144,93 @@ impl WinJob {
     }
 }
 
+/// Resumes the suspended primary thread of `pid` while the caller owns the
+/// child process handle so `pid` cannot be recycled.
+pub(crate) fn resume_suspended_process(pid: u32) -> io::Result<()> {
+    // SAFETY: `CreateToolhelp32Snapshot` takes integer flags and returns
+    // `INVALID_HANDLE_VALUE` or a fresh owned snapshot handle.
+    let snap_raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snap_raw.is_null() || snap_raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `snap_raw` is a valid owned handle returned by Toolhelp32.
+    let snap = unsafe { OwnedHandle::from_raw_handle(snap_raw) };
+
+    let struct_size = u32::try_from(size_of::<ThreadEntry32>())
+        .map_err(|_| io::Error::other("THREADENTRY32 size overflow"))?;
+    let min_size = offset_of!(ThreadEntry32, th32_owner_process_id) + size_of::<u32>();
+    let mut entry = ThreadEntry32 {
+        dw_size: struct_size,
+        ..Default::default()
+    };
+
+    // SAFETY: `snap` is a valid Toolhelp32 handle and `entry.dw_size` is set.
+    let mut ok = unsafe { Thread32First(snap.as_raw_handle(), &raw mut entry) };
+    let mut resumed = 0usize;
+    while ok != 0 {
+        if usize::try_from(entry.dw_size).unwrap_or(0) >= min_size
+            && entry.th32_owner_process_id == pid
+        {
+            let flags = THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION;
+            // SAFETY: `OpenThread` returns null or an owned thread handle;
+            // `GetProcessIdOfThread` verifies ownership by `pid`.
+            let Some(thread) = (unsafe {
+                let raw = OpenThread(flags, 0, entry.th32_thread_id);
+                (!raw.is_null())
+                    .then(|| OwnedHandle::from_raw_handle(raw))
+                    .filter(|t| GetProcessIdOfThread(t.as_raw_handle()) == pid)
+            }) else {
+                entry.dw_size = struct_size;
+                // SAFETY: `snap` and `entry` remain valid for the iteration.
+                ok = unsafe { Thread32Next(snap.as_raw_handle(), &raw mut entry) };
+                continue;
+            };
+            // SAFETY: `thread` is a valid thread handle with `THREAD_SUSPEND_RESUME`.
+            let prev = unsafe { ResumeThread(thread.as_raw_handle()) };
+            if prev == u32::MAX {
+                return Err(io::Error::last_os_error());
+            }
+            if prev > 0 {
+                resumed += 1;
+            }
+        }
+        entry.dw_size = struct_size;
+        // SAFETY: `snap` and `entry` remain valid for the iteration.
+        ok = unsafe { Thread32Next(snap.as_raw_handle(), &raw mut entry) };
+    }
+
+    if resumed == 0 {
+        return Err(io::Error::other(
+            "suspended child process has no suspended primary thread to resume",
+        ));
+    }
+    Ok(())
+}
+
+/// Unlinks a file handle opened with `DELETE` access without clearing the
+/// underlying inode's `FILE_ATTRIBUTE_READONLY` bit on surviving hard links.
+pub(crate) fn unlink_readonly_file(file: &std::fs::File) -> io::Result<()> {
+    let flags = FILE_DISPOSITION_DELETE_POSIX_IGNORE_READONLY;
+    let len = u32::try_from(size_of::<u32>()).unwrap_or(4);
+    // SAFETY: `file` is valid and `flags` matches `FILE_DISPOSITION_INFO_EX`.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FILE_DISPOSITION_INFO_EX,
+            (&raw const flags).cast(),
+            len,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead as _, Read as _, Write as _};
+    use std::io::{BufRead as _, Write as _};
     use std::os::windows::process::CommandExt as _;
     use std::process::{Command, Stdio};
 
@@ -154,14 +268,12 @@ mod tests {
 
     #[test]
     fn job_object_terminates_child_and_grandchild_together() {
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
         if let Ok(role) = std::env::var(HELPER_ENV) {
             if role == "parent" {
-                // Wait for the test harness to attach this process to the Job
-                // Object before spawning the grandchild.
-                let mut go = [0u8; 1];
-                if io::stdin().read_exact(&mut go).is_err() {
-                    return;
-                }
+                // Spawn the grandchild immediately on startup; suspended spawn
+                // plus mandatory job assignment before resume keeps it inside
+                // the job without any handshake delay.
                 let exe = std::env::current_exe().unwrap();
                 let mut child = Command::new(exe)
                     .args([
@@ -196,18 +308,14 @@ mod tests {
                 "--nocapture",
             ])
             .env(HELPER_ENV, "parent")
-            .stdin(Stdio::piped())
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
+            .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
             .spawn()
             .unwrap();
         let job = WinJob::attach(child.as_raw_handle()).expect("attach child to job");
-        {
-            let mut stdin = child.stdin.take().unwrap();
-            stdin.write_all(b"g").unwrap();
-            stdin.flush().unwrap();
-        }
+        resume_suspended_process(child.id()).expect("resume suspended child");
         let stdout = child.stdout.take().unwrap();
         let mut reader = io::BufReader::new(stdout);
         let mut line = String::new();

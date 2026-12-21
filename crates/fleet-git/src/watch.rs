@@ -865,7 +865,7 @@ impl MirrorWatcher {
     ) -> Result<(Self, mpsc::Receiver<WatchEvent>), GitError> {
         let handle = tokio::runtime::Handle::try_current()
             .map_err(|e| GitError::Watch(format!("no tokio runtime: {e}")))?;
-        let mirror = crate::canonicalize(mirror)
+        let mirror = std::fs::canonicalize(mirror)
             .map_err(|e| GitError::io(format!("canonicalize {}", mirror.display()), e))?;
         let worktrees = mirror.join("worktrees");
         if layout == Layout::Mirror {
@@ -879,7 +879,7 @@ impl MirrorWatcher {
         let probe = if cfg!(target_os = "macos") && !cfg.probe_wait.is_zero() {
             std::fs::create_dir_all(control_dir)
                 .map_err(|e| GitError::io(format!("create {}", control_dir.display()), e))?;
-            let control = crate::canonicalize(control_dir)
+            let control = std::fs::canonicalize(control_dir)
                 .map_err(|e| GitError::io(format!("canonicalize {}", control_dir.display()), e))?;
             let roots = match layout {
                 Layout::Mirror => vec![worktrees.clone(), mirror.join("refs"), mirror.clone()],
@@ -1631,5 +1631,64 @@ mod tests {
         assert!(shared.rewatch_needed(&batch), "gone");
         // And a batch with neither never looks.
         assert!(!shared.rewatch_needed(&Pending::default()));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_watcher_registers_and_classifies_root_past_max_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let seg = "longsegment_0123456789_abcdefghijklmnopqrstuvwxyz_0123456789";
+        let deep_mirror = base
+            .join(seg)
+            .join(seg)
+            .join(seg)
+            .join(seg)
+            .join("mirror.git");
+        let wt_admin = deep_mirror.join("worktrees").join("wt1");
+        std::fs::create_dir_all(deep_mirror.join("refs")).unwrap();
+        std::fs::create_dir_all(&wt_admin).unwrap();
+        assert!(deep_mirror.to_string_lossy().starts_with(r"\\?\"));
+        assert!(deep_mirror.as_os_str().len() > 260);
+
+        let control = base.join("control");
+        let cfg = WatchConfig {
+            debounce: Duration::from_millis(20),
+            max_wait: Duration::from_millis(50),
+            channel_capacity: 64,
+            probe_wait: Duration::ZERO,
+            stop: ProbeStop::default(),
+        };
+        let (watcher, mut rx) = MirrorWatcher::start(&deep_mirror, &control, cfg).unwrap();
+        assert!(watcher.mirror().to_string_lossy().starts_with(r"\\?\"));
+        assert!(watcher.mirror().as_os_str().len() > 260);
+
+        let head = wt_admin.join("HEAD");
+        assert_eq!(
+            classify(watcher.mirror(), &head, Layout::Mirror),
+            Some(Hit::Worktree(CompactString::from("wt1")))
+        );
+        let stripped_head = crate::strip_verbatim_path(&head);
+        assert_eq!(
+            classify(watcher.mirror(), &stripped_head, Layout::Mirror),
+            Some(Hit::Worktree(CompactString::from("wt1")))
+        );
+
+        std::fs::write(&head, b"ref: refs/heads/main\n").unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_wt1 = false;
+        while tokio::time::Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(rem, rx.recv()).await {
+                Ok(Some(WatchEvent::WorktreesDirty(names))) if names.iter().any(|n| n == "wt1") => {
+                    saw_wt1 = true;
+                    break;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        assert!(saw_wt1, "expected WorktreesDirty([\"wt1\"]) past MAX_PATH");
+        drop(watcher);
     }
 }
