@@ -124,16 +124,17 @@ impl Ctx {
         }
     }
 
-    /// Reserves a bounded fallback budget inside `budget` for retry exhaustion
-    /// and fallback lock classification under one deadline.
+    /// Bounded diagnostic budget for classifying the live Windows daemon lock
+    /// after the full connect timeout has expired.
     #[cfg(windows)]
-    pub(crate) fn split_connect_deadline(
-        budget: std::time::Duration,
-    ) -> (tokio::time::Instant, tokio::time::Instant) {
-        let total = tokio::time::Instant::now() + budget;
-        let fallback = (budget / 4).min(std::time::Duration::from_millis(500));
-        let retry = total.checked_sub(fallback).unwrap_or(total);
-        (retry, total)
+    pub(crate) const FALLBACK_CLASSIFY_BUDGET: std::time::Duration =
+        std::time::Duration::from_millis(500);
+
+    /// Returns the bounded diagnostic deadline for classifying the live
+    /// Windows daemon lock after a connect loop ends without connecting.
+    #[cfg(windows)]
+    pub(crate) fn fallback_classify_deadline() -> tokio::time::Instant {
+        tokio::time::Instant::now() + Self::FALLBACK_CLASSIFY_BUDGET
     }
 
     /// Classifies the live Windows daemon lock within `deadline` after an
@@ -182,16 +183,28 @@ impl Ctx {
         options: &ConnectOptions,
         budget: std::time::Duration,
     ) -> Result<Option<Client>> {
-        self.running_client_until(options, tokio::time::Instant::now() + budget, budget)
+        self.running_client_with_hook(options, budget, |_| {}).await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn running_client_with_hook(
+        &self,
+        options: &ConnectOptions,
+        budget: std::time::Duration,
+        on_retryable: impl FnMut(&ClientError),
+    ) -> Result<Option<Client>> {
+        let dl = tokio::time::Instant::now() + budget;
+        self.running_client_until_with(options, dl, budget, on_retryable)
             .await
     }
 
     #[cfg(windows)]
-    pub(crate) async fn running_client_until(
+    async fn running_client_until_with(
         &self,
         options: &ConnectOptions,
         dl: tokio::time::Instant,
         budget: std::time::Duration,
+        mut on_retryable: impl FnMut(&ClientError),
     ) -> Result<Option<Client>> {
         let conn = fleet_client::Connector::new(self.paths.clone(), options.clone());
         let mut delay = std::time::Duration::from_millis(10);
@@ -220,6 +233,7 @@ impl Ctx {
                     if tokio::time::Instant::now() >= dl {
                         return Err(error).context("could not connect to the fleet daemon");
                     }
+                    on_retryable(&error);
                     last_retryable = Some(error);
                     tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(dl)).await;
                     if tokio::time::Instant::now() >= dl {

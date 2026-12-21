@@ -18,11 +18,19 @@ async fn connect_tool_client_with(
     ctx: &Ctx,
     budget: std::time::Duration,
 ) -> Result<fleet_client::Client> {
-    let (retry_dl, total_dl) = Ctx::split_connect_deadline(budget);
+    connect_tool_client_with_hook(ctx, budget, |_| {}).await
+}
+
+#[cfg(windows)]
+async fn connect_tool_client_with_hook(
+    ctx: &Ctx,
+    budget: std::time::Duration,
+    on_retryable: impl FnMut(&fleet_client::ClientError),
+) -> Result<fleet_client::Client> {
     let res = ctx
-        .running_client_until(&Ctx::connect_options(), retry_dl, budget)
+        .running_client_with_hook(&Ctx::connect_options(), budget, on_retryable)
         .await;
-    tool_connect_result(ctx, res, total_dl).await
+    tool_connect_result(ctx, res, Ctx::fallback_classify_deadline()).await
 }
 
 #[cfg(windows)]
@@ -266,11 +274,89 @@ mod tests {
         ));
         let disc_path = ctx2.paths.discovery.clone();
         let good_bytes = good_disc.to_string().into_bytes();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut seen_tx = Some(seen_tx);
         let updater = tokio::spawn(async move {
-            tokio::task::yield_now().await;
+            seen_rx.await.unwrap();
             write_private(&disc_path, &good_bytes).unwrap();
         });
-        let client = connect_tool_client(&ctx2).await.unwrap();
+        let client = connect_tool_client_with_hook(&ctx2, ctx2.spawn.timeout, |err| {
+            if err.is_outdated_discovery()
+                && let Some(tx) = seen_tx.take()
+            {
+                let _ = tx.send(());
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            seen_tx.is_none(),
+            "retry branch must observe outdated discovery before catch-up"
+        );
+        assert_eq!(client.daemon().pid, cur);
+        drop(client);
+        updater.await.unwrap();
+        srv.await.unwrap().unwrap();
+        drop((lf, dir_h));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_tool_client_connects_within_final_500ms_of_budget() {
+        let home = fleet_test_tempdir::tempdir().unwrap();
+        let (cur, old) = (std::process::id(), u32::from(std::process::id() == 1) + 1);
+        let pipe = std::path::PathBuf::from(format!(r"\\.\pipe\fleetd-{cur:08x}70010003"));
+        let inst = fleet_protocol::Nonce([0x45; 32]);
+        let (ctx, lf, dir_h) = setup_bound_mock_home(
+            home.path(),
+            &pipe,
+            b"tok-tool-late",
+            inst,
+            old,
+            std::path::Path::new(r"\\.\pipe\fleetd-000000000000cafe"),
+        )
+        .unwrap();
+        let good_disc = serde_json::json!({
+            "pid": cur,
+            "started_at": 0,
+            "version": "0.1.0",
+            "protocol": fleet_protocol::ProtocolRange::CURRENT,
+            "socket": pipe,
+        });
+        let srv = tokio::spawn(accept_one_mock_pipe(
+            pipe,
+            b"tok-tool-late".to_vec(),
+            inst,
+            false,
+        ));
+        let disc_path = ctx.paths.discovery.clone();
+        let good_bytes = good_disc.to_string().into_bytes();
+        let budget = Duration::from_secs(2);
+        let started = tokio::time::Instant::now();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut seen_tx = Some(seen_tx);
+        let updater = tokio::spawn(async move {
+            seen_rx.await.unwrap();
+            tokio::time::sleep_until(started + Duration::from_millis(1600)).await;
+            write_private(&disc_path, &good_bytes).unwrap();
+        });
+        let client = connect_tool_client_with_hook(&ctx, budget, |err| {
+            if err.is_outdated_discovery()
+                && let Some(tx) = seen_tx.take()
+            {
+                let _ = tx.send(());
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            seen_tx.is_none(),
+            "retry branch must observe outdated discovery before late readiness"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(1500),
+            "connection completed before final 500ms interval: {:?}",
+            started.elapsed()
+        );
         assert_eq!(client.daemon().pid, cur);
         drop(client);
         updater.await.unwrap();
