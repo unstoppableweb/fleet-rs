@@ -93,23 +93,90 @@ fn ensure_windows_shutdown_authorized(status: &DaemonStatus) -> Result<()> {
 }
 
 #[cfg(windows)]
-async fn connect_and_start_rpc_shutdown<C, F, Fut, G, GFut>(
+const SHUTDOWN_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[cfg(windows)]
+trait ShutdownTarget {
+    fn wait_exit(
+        &mut self,
+    ) -> impl std::future::Future<Output = std::io::Result<std::process::ExitStatus>>;
+
+    fn reap_or_kill(&mut self) -> impl std::future::Future<Output = ()>;
+}
+
+#[cfg(windows)]
+impl ShutdownTarget for Child {
+    async fn wait_exit(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.wait().await
+    }
+
+    async fn reap_or_kill(&mut self) {
+        if !matches!(self.try_wait(), Ok(Some(_))) {
+            let _ = self.kill().await;
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn shutdown_windows_daemon<C, T, F, Fut, G, GFut>(
     expected_pid: u32,
+    connect_limit: Duration,
+    shutdown_limit: Duration,
+    target: &mut T,
     connect: F,
     connected_pid: impl FnOnce(&C) -> u32,
     send_shutdown: G,
-) -> Result<Instant>
+) -> Result<(Duration, std::process::ExitStatus)>
 where
+    T: ShutdownTarget,
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<C>>,
     G: FnOnce(C) -> GFut,
     GFut: std::future::Future<Output = Result<()>>,
 {
-    let client = connect().await?;
-    ensure_expected_pid(connected_pid(&client), expected_pid)?;
-    let started = Instant::now();
-    send_shutdown(client).await?;
-    Ok(started)
+    let client = match tokio::time::timeout(connect_limit, connect()).await {
+        Ok(Ok(client)) => client,
+        Ok(Err(err)) => {
+            target.reap_or_kill().await;
+            return Err(err);
+        }
+        Err(_) => {
+            target.reap_or_kill().await;
+            bail!("timed out after {connect_limit:?} connecting to fleetd for shutdown");
+        }
+    };
+    if let Err(err) = ensure_expected_pid(connected_pid(&client), expected_pid) {
+        target.reap_or_kill().await;
+        return Err(err);
+    }
+    let rpc_start = tokio::time::Instant::now();
+    let deadline = rpc_start + shutdown_limit;
+    match tokio::time::timeout_at(deadline, send_shutdown(client)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            target.reap_or_kill().await;
+            return Err(err);
+        }
+        Err(_) => {
+            target.reap_or_kill().await;
+            bail!("fleetd did not exit within {shutdown_limit:?} of shutdown request");
+        }
+    }
+    if tokio::time::Instant::now() >= deadline {
+        target.reap_or_kill().await;
+        bail!("fleetd did not exit within {shutdown_limit:?} of shutdown request");
+    }
+    match tokio::time::timeout_at(deadline, target.wait_exit()).await {
+        Ok(Ok(status)) => Ok((rpc_start.elapsed(), status)),
+        Ok(Err(err)) => {
+            target.reap_or_kill().await;
+            Err(err.into())
+        }
+        Err(_) => {
+            target.reap_or_kill().await;
+            bail!("fleetd did not exit within {shutdown_limit:?} of shutdown request");
+        }
+    }
 }
 
 /// How the daemon under test is configured.
@@ -200,17 +267,31 @@ fn prepare_bench_home(opts: &DaemonOpts) -> Result<(Option<TempDir>, PathBuf)> {
         // The bench writes `config.toml` and its run files here: never
         // into a directory that already holds something (a real
         // `$FLEET_HOME`, say).
-        if std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some()) {
-            bail!(
-                "--dir {} is not empty; pass an empty or new directory",
-                dir.display()
-            );
-        }
         #[cfg(windows)]
-        fleet_core::win_ipc_acl::ensure_private_empty_dir(dir)
-            .with_context(|| format!("prepare private benchmark directory {}", dir.display()))?;
+        match fleet_core::win_ipc_acl::ensure_private_empty_dir(dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                bail!(
+                    "--dir {} is not empty; pass an empty or new directory",
+                    dir.display()
+                );
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("prepare private benchmark directory {}", dir.display())
+                });
+            }
+        }
         #[cfg(not(windows))]
-        std::fs::create_dir_all(dir)?;
+        {
+            if std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some()) {
+                bail!(
+                    "--dir {} is not empty; pass an empty or new directory",
+                    dir.display()
+                );
+            }
+            std::fs::create_dir_all(dir)?;
+        }
         (None, dir.clone())
     } else {
         #[allow(
@@ -382,7 +463,7 @@ impl BenchDaemon {
     /// finishes the job.
     pub(super) async fn terminate(&mut self, limit: Duration) -> Result<Duration> {
         #[cfg(unix)]
-        let (started, outcome) = {
+        let outcome: Result<(Duration, std::process::ExitStatus)> = {
             let Some(child) = self.child.as_mut() else {
                 bail!("the daemon is not running");
             };
@@ -394,83 +475,47 @@ impl BenchDaemon {
             let started = Instant::now();
             kill_process(pid, Signal::TERM).context("send SIGTERM to fleetd")?;
             let waited = tokio::time::timeout(limit, child.wait()).await;
-            let outcome = if let Ok(status) = waited {
-                status.map_err(anyhow::Error::from)
+            if let Ok(status) = waited {
+                status
+                    .map(|s| (started.elapsed(), s))
+                    .map_err(anyhow::Error::from)
             } else {
                 let _ = child.kill().await;
                 Err(anyhow::anyhow!(
                     "fleetd did not exit within {limit:?} of shutdown request"
                 ))
-            };
-            (started, outcome)
+            }
         };
         #[cfg(windows)]
-        let (started, outcome) = {
-            let Some(child) = self.child.as_ref() else {
+        let outcome: Result<(Duration, std::process::ExitStatus)> = {
+            let paths = self.paths.clone();
+            let Some(child) = self.child.as_mut() else {
                 bail!("the daemon is not running");
             };
             let Some(expected_pid) = child.id() else {
                 bail!("the daemon was already reaped");
             };
-            let rpc_res = tokio::time::timeout(
+            shutdown_windows_daemon(
+                expected_pid,
+                SHUTDOWN_CONNECT_TIMEOUT,
                 limit,
-                connect_and_start_rpc_shutdown(
-                    expected_pid,
-                    || async {
-                        self.client("fleet-bench-shutdown")
-                            .await
-                            .context("connect to fleetd for shutdown")
-                    },
-                    |client| client.daemon().pid,
-                    |client| async move {
-                        client
-                            .shutdown()
-                            .await
-                            .context("send shutdown request to fleetd")
-                    },
-                ),
+                child,
+                || async move {
+                    Client::connect_with(&paths, &connect_options("fleet-bench-shutdown"))
+                        .await
+                        .map_err(|e: ClientError| anyhow::anyhow!("connect to fleetd: {e}"))
+                        .context("connect to fleetd for shutdown")
+                },
+                |client| client.daemon().pid,
+                |client| async move {
+                    client
+                        .shutdown()
+                        .await
+                        .context("send shutdown request to fleetd")
+                },
             )
-            .await;
-            let Some(child) = self.child.as_mut() else {
-                bail!("the daemon is not running");
-            };
-            match rpc_res {
-                Ok(Ok(started)) => {
-                    let rem = limit.saturating_sub(started.elapsed());
-                    let outcome = if let Ok(status) = tokio::time::timeout(rem, child.wait()).await
-                    {
-                        status.map_err(anyhow::Error::from)
-                    } else {
-                        let _ = child.kill().await;
-                        Err(anyhow::anyhow!(
-                            "fleetd did not exit within {limit:?} of shutdown request"
-                        ))
-                    };
-                    (started, outcome)
-                }
-                Ok(Err(err)) => {
-                    let started = Instant::now();
-                    let outcome = if let Ok(Some(status)) = child.try_wait() {
-                        Ok(status)
-                    } else {
-                        let _ = child.kill().await;
-                        Err(err)
-                    };
-                    (started, outcome)
-                }
-                Err(_) => {
-                    let started = Instant::now();
-                    let _ = child.kill().await;
-                    (
-                        started,
-                        Err(anyhow::anyhow!(
-                            "fleetd did not exit within {limit:?} of shutdown request"
-                        )),
-                    )
-                }
-            }
+            .await
         };
-        let took = started.elapsed();
         // `id()` is `None` once the child was reaped (it exited, or the kill
         // above landed): nothing is left for `Drop` to stop. After a failed
         // `wait` the child stays put for `Drop`.
@@ -481,7 +526,7 @@ impl BenchDaemon {
         tokio::task::spawn_blocking(move || sweep_leftovers(&run_dir))
             .await
             .context("sweep the daemon's leftover children")?;
-        let status = outcome?;
+        let (took, status) = outcome?;
         if !status.success() {
             bail!("fleetd exited with {status} after shutdown request");
         }
@@ -814,13 +859,42 @@ mod tests {
     }
 
     #[cfg(windows)]
+    struct FakeShutdownTarget {
+        exit_delay: Duration,
+        reaped: bool,
+    }
+
+    #[cfg(windows)]
+    impl ShutdownTarget for FakeShutdownTarget {
+        async fn wait_exit(&mut self) -> std::io::Result<std::process::ExitStatus> {
+            use std::os::windows::process::ExitStatusExt as _;
+
+            if !self.exit_delay.is_zero() {
+                tokio::time::sleep(self.exit_delay).await;
+            }
+            Ok(std::process::ExitStatus::from_raw(0))
+        }
+
+        async fn reap_or_kill(&mut self) {
+            self.reaped = true;
+        }
+    }
+
+    #[cfg(windows)]
     #[tokio::test]
-    async fn windows_shutdown_binds_pid_and_starts_timer_after_connect() {
+    async fn windows_shutdown_binds_pid_and_enforces_separate_connect_and_single_rpc_deadline() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let shutdown_sent = AtomicBool::new(false);
-        let mismatch = connect_and_start_rpc_shutdown(
+        let mut target = FakeShutdownTarget {
+            exit_delay: Duration::ZERO,
+            reaped: false,
+        };
+        let mismatch = shutdown_windows_daemon(
             4242,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            &mut target,
             || async { Ok(9999u32) },
             |pid| *pid,
             |_pid| async {
@@ -836,39 +910,65 @@ mod tests {
             !shutdown_sent.load(Ordering::SeqCst),
             "Shutdown RPC must not run when pid does not match"
         );
+        assert!(target.reaped, "target must be reaped on pid mismatch");
 
         let zero_err = ensure_expected_pid(4242, 0).expect_err("zero pid must fail");
         assert!(zero_err.to_string().contains("pid 0"), "{zero_err}");
 
-        let connect_done = std::cell::Cell::new(None);
-        let rpc_begin = std::cell::Cell::new(None);
-        let started = connect_and_start_rpc_shutdown(
+        // Slow connect longer than shutdown_limit still succeeds under its own connect budget,
+        // and the reported duration excludes connect setup.
+        let mut slow_connect_target = FakeShutdownTarget {
+            exit_delay: Duration::from_millis(15),
+            reaped: false,
+        };
+        let (took, status) = shutdown_windows_daemon(
             4242,
+            Duration::from_millis(400),
+            Duration::from_millis(120),
+            &mut slow_connect_target,
             || async {
-                let t0 = Instant::now();
-                while Instant::now() == t0 {
-                    std::hint::spin_loop();
-                }
-                connect_done.set(Some(Instant::now()));
+                tokio::time::sleep(Duration::from_millis(160)).await;
                 Ok(4242u32)
             },
             |pid| *pid,
-            |pid| {
-                let rpc_begin = &rpc_begin;
-                async move {
-                    assert_eq!(pid, 4242);
-                    rpc_begin.set(Some(Instant::now()));
-                    Ok(())
-                }
+            |pid| async move {
+                assert_eq!(pid, 4242);
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                Ok(())
             },
         )
         .await
-        .expect("matching pid succeeds");
-        let connect_done = connect_done.get().expect("connect ran");
-        let rpc_begin = rpc_begin.get().expect("shutdown ran");
+        .expect("connect budget must not steal from RPC + exit budget");
+        assert!(status.success());
         assert!(
-            started >= connect_done && started <= rpc_begin,
-            "shutdown timer must start after connect and before Shutdown RPC"
+            took < Duration::from_millis(120),
+            "reported shutdown time must exclude connect delay, got {took:?}"
+        );
+        assert!(!slow_connect_target.reaped);
+
+        // Post-ack exit wait shares the single absolute deadline with RPC ack.
+        let mut shared_deadline_target = FakeShutdownTarget {
+            exit_delay: Duration::from_millis(100),
+            reaped: false,
+        };
+        let err = shutdown_windows_daemon(
+            4242,
+            Duration::from_millis(400),
+            Duration::from_millis(120),
+            &mut shared_deadline_target,
+            || async { Ok(4242u32) },
+            |pid| *pid,
+            |_pid| async {
+                tokio::time::sleep(Duration::from_millis(70)).await;
+                Ok(())
+            },
+        )
+        .await
+        .expect_err("combined ack + exit exceeding single deadline must time out");
+        assert!(err.to_string().contains("did not exit within"), "{err}");
+        assert!(
+            shared_deadline_target.reaped,
+            "timed-out target must be killed and reaped"
         );
 
         assert!(SHUTDOWN_SECTION.contains("RPC shutdown"));
@@ -878,6 +978,42 @@ mod tests {
         assert_eq!(SHUTDOWN_TO_EXIT_LABEL, "RPC shutdown to exit");
         assert!(SHUTDOWN_TO_EXIT_PARKS_LABEL.starts_with("RPC shutdown to exit"));
         assert!(SHUTDOWN_TO_EXIT_FLUSH_LABEL.starts_with("RPC shutdown to exit"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_shutdown_returns_connect_error_and_reaps_exited_child() {
+        let sort = fleet_core::win_fs::system_executable("sort.exe").expect("resolve sort.exe");
+        let mut child = Command::new(sort)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn short-lived child");
+        let pid = child.id().expect("child pid before reap");
+        // Wait briefly so the child exits with status 0 before connect runs, while still unreaped.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(child.id(), Some(pid));
+
+        let err = shutdown_windows_daemon(
+            pid,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            &mut child,
+            || async { Err::<u32, _>(anyhow::anyhow!("connect refused")) },
+            |p| *p,
+            |_p| async { Ok(()) },
+        )
+        .await
+        .expect_err("connect error must not become a successful shutdown sample");
+        assert!(err.to_string().contains("connect refused"), "{err}");
+        assert_eq!(
+            child.id(),
+            None,
+            "already-exited child must still be reaped on connect failure"
+        );
     }
 
     #[cfg(windows)]
@@ -941,5 +1077,61 @@ mod tests {
         fleet_daemon::config::Paths::new(&home)
             .create_private_dirs()
             .expect("fleetd accepts prepared bench data root");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_bench_dir_rejects_junction_before_enumeration() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let nonempty_target = base.path().join("nonempty_target");
+        std::fs::create_dir(&nonempty_target).expect("create target dir");
+        std::fs::write(nonempty_target.join("sentinel.txt"), b"keep").expect("write sentinel");
+
+        let junction = base.path().join("bench_junction");
+        let cmd = fleet_core::win_fs::system_executable("cmd.exe").expect("resolve cmd.exe");
+        let out = std::process::Command::new(cmd)
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&nonempty_target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .expect("create NTFS junction");
+        assert!(
+            out.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let opts = DaemonOpts {
+            dir: Some(junction.clone()),
+            ..DaemonOpts::default()
+        };
+        let err = prepare_bench_home(&opts).expect_err("junction --dir must be rejected");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("is not empty"),
+            "junction must fail no-follow check before enumeration, got: {msg}"
+        );
+        let io_err = err
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .expect("expected io::Error cause");
+        assert_eq!(io_err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!nonempty_target.join("config.toml").exists());
+        std::fs::remove_dir(&junction).expect("remove junction");
+
+        // Regular non-empty directory still reports the --dir non-empty error.
+        let nonempty_err = prepare_bench_home(&DaemonOpts {
+            dir: Some(nonempty_target),
+            ..DaemonOpts::default()
+        })
+        .expect_err("non-empty regular --dir must be rejected");
+        assert!(
+            nonempty_err.to_string().contains("is not empty"),
+            "{nonempty_err}"
+        );
     }
 }

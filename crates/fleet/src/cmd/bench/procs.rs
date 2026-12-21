@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use anyhow::Context as _;
 use anyhow::{Result, bail};
-use fleet_proc::{
-    Child, ReaperKind, ShutdownLadder, SpawnSpec, StdioMode, Supervisor, SupervisorConfig,
-};
+#[cfg(not(windows))]
+use fleet_proc::ShutdownLadder;
+use fleet_proc::{Child, ReaperKind, SpawnSpec, StdioMode, Supervisor, SupervisorConfig};
 use futures::StreamExt as _;
 use serde_json::json;
 
@@ -145,22 +145,27 @@ fn long_lived_spec() -> Result<SpawnSpec> {
     }
 }
 
-fn kill_ladder() -> ShutdownLadder {
+#[cfg(windows)]
+const KILL_REAP_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn kill_long_child(child: &Child) -> Option<Duration> {
+    let t = Instant::now();
     #[cfg(windows)]
     {
-        ShutdownLadder::default()
-            .grace_stdin(Duration::ZERO)
-            .grace_term(Duration::ZERO)
+        child.kill_tree().ok()?;
+        tokio::time::timeout(KILL_REAP_TIMEOUT, child.wait())
+            .await
+            .ok()?
+            .ok()?;
     }
     #[cfg(not(windows))]
     {
-        ShutdownLadder::default().grace_stdin(Duration::ZERO)
+        child
+            .shutdown(ShutdownLadder::default().grace_stdin(Duration::ZERO))
+            .await
+            .ok()?;
     }
-}
-
-#[cfg(windows)]
-fn hold_stdins_for_job_kill(children: &mut [Child]) -> Vec<Option<tokio::process::ChildStdin>> {
-    children.iter_mut().map(Child::take_stdin).collect()
+    Some(t.elapsed())
 }
 
 async fn churn(
@@ -268,20 +273,13 @@ async fn one(args: &ProcsArgs, name: &str, kind: ReaperKind) -> Result<Vec<Secti
     out.push(sec);
 
     // 4. kill them all.
-    #[cfg(windows)]
-    let held_stdins = hold_stdins_for_job_kill(&mut longs);
     let sampler = Sampler::start(std::process::id(), Duration::from_millis(250));
     let started = Instant::now();
     let longs = Arc::new(longs);
-    let ladder = kill_ladder();
     let kill_lat: Vec<Duration> = futures::stream::iter(0..longs.len())
         .map(|i| {
             let longs = Arc::clone(&longs);
-            async move {
-                let t = Instant::now();
-                longs[i].shutdown(ladder).await.ok()?;
-                Some(t.elapsed())
-            }
+            async move { kill_long_child(&longs[i]).await }
         })
         .buffer_unordered(args.concurrency.max(1) * 4)
         .filter_map(std::future::ready)
@@ -302,21 +300,19 @@ async fn one(args: &ProcsArgs, name: &str, kind: ReaperKind) -> Result<Vec<Secti
         .int("supervisor live count after", sup.live_count() as u64, "");
     out.push(sec);
     drop(longs);
-    #[cfg(windows)]
-    drop(held_stdins);
     Ok(out)
 }
 
 #[cfg(all(test, windows))]
 mod tests {
     use std::ffi::OsStr;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
-    use fleet_proc::{ReaperKind, ShutdownLadder, ShutdownStage, Supervisor, SupervisorConfig};
+    use fleet_proc::{ReaperKind, Supervisor, SupervisorConfig};
 
     use super::{
-        KILL_TO_REAPED_LABEL, hold_stdins_for_job_kill, kill_ladder, long_lived_program,
-        long_lived_spec, resolve_reapers, short_lived_program, short_lived_spec,
+        KILL_TO_REAPED_LABEL, kill_long_child, long_lived_program, long_lived_spec,
+        resolve_reapers, short_lived_program, short_lived_spec,
     };
     use crate::cli::ReaperArg;
 
@@ -365,46 +361,25 @@ mod tests {
             "short-lived helper must exit 0, got {short_status}"
         );
 
-        // Hold stdin open so the long-lived child stays alive through the grace period
-        // and exits only when Job Object termination runs.
-        let mut long_grace = vec![
-            sup.spawn(long_lived_spec().expect("long-lived spec"))
-                .expect("spawn long-lived"),
-        ];
+        let mut long = sup
+            .spawn(long_lived_spec().expect("long-lived spec"))
+            .expect("spawn long-lived");
         assert_eq!(sup.live_count(), 1);
-        let held_grace = hold_stdins_for_job_kill(&mut long_grace);
-        let started = Instant::now();
-        let outcome = long_grace[0]
-            .shutdown(
-                ShutdownLadder::default()
-                    .grace_stdin(Duration::from_millis(150))
-                    .grace_term(Duration::from_millis(150)),
-            )
-            .await
-            .expect("shutdown long-lived with grace");
+        tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(
-            started.elapsed() >= Duration::from_millis(100),
-            "long-lived helper must stay alive past grace before Job Object termination"
+            long.try_status().is_none(),
+            "long-lived helper must stay alive until direct Job Object kill"
         );
-        assert_eq!(outcome.stage, ShutdownStage::Killed);
-        drop(long_grace);
-        drop(held_grace);
-        assert_eq!(sup.live_count(), 0);
-
-        // Zero-grace kill ladder triggers Job Object termination immediately.
-        let mut long_kill = vec![
-            sup.spawn(long_lived_spec().expect("long-lived spec"))
-                .expect("spawn long-lived"),
-        ];
-        assert_eq!(sup.live_count(), 1);
-        let held_kill = hold_stdins_for_job_kill(&mut long_kill);
-        let outcome = long_kill[0]
-            .shutdown(kill_ladder())
+        let took = kill_long_child(&long)
             .await
-            .expect("shutdown long-lived via kill ladder");
-        assert_eq!(outcome.stage, ShutdownStage::Killed);
-        drop(long_kill);
-        drop(held_kill);
+            .expect("direct job kill must reap long-lived helper");
+        assert!(took < Duration::from_secs(5));
+        assert!(long.try_status().is_some());
+        assert!(
+            long.take_stdin().is_some(),
+            "direct Job Object kill must bypass shutdown ladder stdin close"
+        );
+        drop(long);
         assert_eq!(sup.live_count(), 0);
     }
 }

@@ -32,7 +32,7 @@ use super::stats::{Summary, per_sec};
 use crate::cli::{WorktreeMode, WorktreesArgs};
 use crate::out::note;
 
-async fn git(dir: &Path, args: &[&str]) -> Result<()> {
+fn git_command(dir: &Path, args: &[&str]) -> Command {
     let null_path = if cfg!(windows) { "nul" } else { "/dev/null" };
     let hooks_path = format!("core.hooksPath={null_path}");
     let mut cmd = Command::new("git");
@@ -45,17 +45,23 @@ async fn git(dir: &Path, args: &[&str]) -> Result<()> {
         "commit.gpgsign=false",
         "-c",
         &hooks_path,
-    ])
-    .args(args)
-    .current_dir(dir)
-    .env("GIT_CONFIG_GLOBAL", null_path)
-    .env("GIT_CONFIG_NOSYSTEM", "1")
-    .env_remove("GIT_DIR")
-    .env_remove("GIT_WORK_TREE")
-    .stdin(Stdio::null());
+    ]);
+    #[cfg(windows)]
+    cmd.args(["-c", "core.longpaths=true"]);
+    cmd.args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", null_path)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .stdin(Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(super::daemon::CREATE_NO_WINDOW);
-    let out = cmd.output().await?;
+    cmd
+}
+
+async fn git(dir: &Path, args: &[&str]) -> Result<()> {
+    let out = git_command(dir, args).output().await?;
     if !out.status.success() {
         bail!(
             "git {args:?} failed: {}",
@@ -437,4 +443,36 @@ async fn wait_for_statuses(
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::ffi::OsStr;
+
+    use fleet_test_tempdir as tempfile;
+
+    use super::git_command;
+
+    #[tokio::test]
+    async fn windows_git_command_enables_core_longpaths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cmd = git_command(dir.path(), &["status"]);
+        let args: Vec<&OsStr> = cmd.as_std().get_args().collect();
+        let longpaths_pos = args
+            .windows(2)
+            .position(|pair| pair == [OsStr::new("-c"), OsStr::new("core.longpaths=true")])
+            .expect("git command must pass -c core.longpaths=true");
+        let subcmd_pos = args
+            .iter()
+            .position(|arg| *arg == OsStr::new("status"))
+            .expect("git subcommand must be present");
+        assert!(longpaths_pos + 1 < subcmd_pos);
+
+        let out = git_command(dir.path(), &["config", "--get", "core.longpaths"])
+            .output()
+            .await
+            .expect("run git config --get core.longpaths");
+        assert!(out.status.success(), "git config query failed");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "true");
+    }
 }
