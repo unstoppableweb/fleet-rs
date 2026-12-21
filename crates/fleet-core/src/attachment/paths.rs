@@ -835,21 +835,14 @@ fn distinct_case_sensitive_entries(cand_prefix: &Path, root_prefix: &Path) -> bo
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 fn check_against(
     path: &Path,
     real: &Path,
     existing: Option<&Path>,
     roots: impl Iterator<Item = PathBuf>,
 ) -> io::Result<()> {
-    check_against_inner(
-        path,
-        real,
-        existing,
-        #[cfg(windows)]
-        None,
-        roots,
-    )
+    check_against_inner(path, real, existing, None, roots)
 }
 
 #[cfg(windows)]
