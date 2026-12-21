@@ -1623,7 +1623,11 @@ impl Inner {
             Ok(()) => {
                 self.reaper.enqueue(dest).await;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && tokio::fs::symlink_metadata(mirror_path)
+                        .await
+                        .is_err_and(|check| check.kind() == std::io::ErrorKind::NotFound) => {}
             Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
                 let path = mirror_path.to_owned();
                 tokio::spawn(async move { remove_dir_blocking(&path).await });

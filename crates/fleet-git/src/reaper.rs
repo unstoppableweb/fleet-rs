@@ -179,6 +179,10 @@ impl Reaper {
     }
 
     async fn scan(&self) -> io::Result<Scan> {
+        #[cfg(test)]
+        if tests::FAIL_SCAN.take() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         #[cfg(not(unix))]
         {
             tokio::fs::read_dir(self.trash_dir()).await
@@ -251,6 +255,7 @@ impl Reaper {
         state.sweeping = true;
         let reaper = self.clone();
         tokio::spawn(async move {
+            let mut delay = std::time::Duration::from_millis(100);
             loop {
                 while reaper.inner.state.lock().known.len() >= MAX_ENTRIES {
                     reaper.inner.space.notified().await;
@@ -260,6 +265,9 @@ impl Reaper {
                 }
                 if let Err(error) = reaper.refill(cursor.take()).await {
                     tracing::warn!(kind = ?error.kind(), "could not resume trash sweep");
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(std::time::Duration::from_secs(30));
+                    continue;
                 }
                 let mut state = reaper.inner.state.lock();
                 if !state.rescan {
@@ -410,6 +418,10 @@ async fn open_trash(root: &TrashRoot, path: &Path) -> io::Result<Arc<std::fs::Fi
 }
 
 pub async fn rename_into_trash(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if tests::MISS_DESTINATION.take() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
     #[cfg(not(unix))]
     {
         tokio::fs::rename(src, dst).await
@@ -419,9 +431,13 @@ pub async fn rename_into_trash(src: &Path, dst: &Path) -> io::Result<()> {
         let parent = dst.parent().ok_or(io::ErrorKind::InvalidInput)?;
         let name = dst.file_name().ok_or(io::ErrorKind::InvalidInput)?;
         let slot = shared_root(parent);
-        let root = open_trash(&slot, parent).await.map_err(io::Error::other)?;
+        let root = open_trash(&slot, parent).await?;
         let (source, name) = (src.to_owned(), name.to_owned());
         tokio::task::spawn_blocking(move || {
+            use std::os::unix::fs::MetadataExt as _;
+            if root.metadata()?.nlink() == 0 {
+                return Err(rustix::io::Errno::STALE.into());
+            }
             rustix::fs::renameat(rustix::fs::CWD, source, root.as_ref(), name).map_err(Into::into)
         })
         .await?
@@ -442,7 +458,7 @@ fn remove_with_repair(path: &Path, repair: impl Fn() -> io::Result<()>) -> io::R
     {
         match std::fs::remove_dir_all(path) {
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                repair()?;
+                let _ = repair();
                 std::fs::remove_dir_all(path)
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -455,8 +471,13 @@ fn remove_with_repair(path: &Path, repair: impl Fn() -> io::Result<()>) -> io::R
         const ERROR_LOCK_VIOLATION: i32 = 33;
         const ERROR_ACCESS_DENIED: i32 = 5;
         let mut repaired = false;
-        for attempt in 0..10 {
-            match std::fs::remove_dir_all(path) {
+        for attempt in 0..=10 {
+            let result = if cfg!(test) && attempt == 0 && path.ends_with("force-repair") {
+                Err(io::ErrorKind::PermissionDenied.into())
+            } else {
+                std::fs::remove_dir_all(path)
+            };
+            match result {
                 Ok(()) => return Ok(()),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
                 Err(e)
@@ -470,7 +491,7 @@ fn remove_with_repair(path: &Path, repair: impl Fn() -> io::Result<()>) -> io::R
                 }
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied && !repaired => {
                     repaired = true;
-                    repair()?;
+                    let _ = repair();
                 }
                 Err(e) if attempt < 9 && e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
                     std::thread::sleep(std::time::Duration::from_millis(15));
@@ -492,6 +513,10 @@ fn open_directory(
     let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY;
     if !repair {
         return Dir::new(openat(parent, name, flags, Mode::empty())?);
+    }
+    #[cfg(test)]
+    if tests::FAIL_REPAIR.take() {
+        return Err(rustix::io::Errno::ACCESS);
     }
     let fd = match openat(parent, name, flags, Mode::empty()) {
         #[cfg(target_os = "linux")]
@@ -558,7 +583,7 @@ fn remove_at(parent: &std::fs::File, name: &OsStr) -> io::Result<()> {
     let first = delete();
     match first {
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            walk_at(parent, name, true)?;
+            let _ = walk_at(parent, name, true);
             delete()
         }
         other => other,
@@ -593,7 +618,9 @@ fn walk_at(parent: &std::fs::File, name: &OsStr, repair: bool) -> io::Result<()>
         Err(Errno::NOENT) => return Ok(()),
         result => result?,
     };
-    let limit = if repair { 128 } else { 1024 };
+    let limit = 1024;
+    #[cfg(test)]
+    let limit = if name == "at-limit" { 1 } else { limit };
     let mut stack = vec![(root, name.to_owned())];
     while !stack.is_empty() {
         let depth = stack.len();
@@ -616,10 +643,11 @@ fn walk_at(parent: &std::fs::File, name: &OsStr, repair: bool) -> io::Result<()>
         };
         let entry = entry?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if !matches!(
-            entry.file_type(),
-            rustix::fs::FileType::Directory | rustix::fs::FileType::Unknown
-        ) {
+        let kind = entry.file_type();
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        let kind = if limit == 1 { FileType::Unknown } else { kind };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if !matches!(kind, FileType::Directory | FileType::Unknown) {
             if !repair {
                 unlinkat(dir.fd()?, entry.file_name(), AtFlags::empty())?;
             }
@@ -629,10 +657,19 @@ fn walk_at(parent: &std::fs::File, name: &OsStr, repair: bool) -> io::Result<()>
         if matches!(name, b"." | b"..") {
             continue;
         }
-        if depth >= limit {
-            return Err(io::Error::other("directory cleanup depth exceeded"));
-        }
         let name = OsStr::from_bytes(name);
+        if depth >= limit {
+            match statat(dir.fd()?, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(Errno::NOENT) => continue,
+                Err(error) => return Err(error.into()),
+                Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Directory => {
+                    return Err(io::Error::other("directory cleanup depth exceeded"));
+                }
+                Ok(_) if !repair => unlinkat(dir.fd()?, name, AtFlags::empty())?,
+                Ok(_) => {}
+            }
+            continue;
+        }
         match open_directory(dir.fd()?, name, repair) {
             Err(Errno::NOTDIR | Errno::LOOP) if !repair => {
                 unlinkat(dir.fd()?, name, AtFlags::empty())?;
@@ -720,12 +757,108 @@ mod tests {
 
     use super::*;
 
+    async fn bounded<T>(future: impl Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(30), future)
+            .await
+            .expect("reaper operation timed out")
+    }
+
+    thread_local! {
+        pub(super) static FAIL_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(super) static MISS_DESTINATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     #[cfg(unix)]
     thread_local! {
+        pub(super) static FAIL_REPAIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static SWAP: std::cell::Cell<Option<(PathBuf, PathBuf)>> = const { std::cell::Cell::new(None) };
         pub(super) static DENY_CHMOD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static REMOVE_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static ON_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repair_error_still_retries_deletion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = tmp.path().join("force-repair");
+        build_tree(&entry);
+        FAIL_REPAIR.set(true);
+        remove_dir_all_repairing(&entry).unwrap();
+        assert!(!FAIL_REPAIR.take());
+        assert!(!entry.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn repair_error_still_retries_deletion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = tmp.path().join("force-repair");
+        build_tree(&entry);
+        let attempted = std::cell::Cell::new(false);
+        remove_with_repair(&entry, || {
+            attempted.set(true);
+            Err(io::ErrorKind::PermissionDenied.into())
+        })
+        .unwrap();
+        assert!(attempted.get());
+        assert!(!entry.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unknown_file_at_depth_limit_is_a_leaf() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = tmp.path().join("at-limit");
+        std::fs::create_dir(&entry).unwrap();
+        std::fs::write(entry.join("file"), b"data").unwrap();
+        walk_at(&pin_root(tmp.path()).unwrap(), OsStr::new("at-limit"), true).unwrap();
+        remove_dir_all_repairing(&entry).unwrap();
+        assert!(!entry.exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_resume_retries_before_idle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = tmp.path().join("pending");
+        build_tree(&entry);
+        let reaper = Reaper::new(tmp.path(), 1);
+        FAIL_SCAN.set(true);
+        reaper.defer_sweep(None);
+        bounded(reaper.wait_idle()).await;
+        assert!(!FAIL_SCAN.take());
+        assert!(!entry.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn missing_destination_does_not_hide_existing_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let trash = tmp.path().join("trash");
+        build_tree(&source);
+        MISS_DESTINATION.set(true);
+        assert!(
+            bounded(crate::worktree::trash_path(&source, &trash))
+                .await
+                .is_err()
+        );
+        assert!(!MISS_DESTINATION.take());
+        assert!(source.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn move_preserves_trash_open_error_kind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let dest = tmp.path().join("missing/entry");
+        let error = bounded(rename_into_trash(&source, &dest))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(source.is_dir());
     }
 
     #[cfg(unix)]
@@ -748,9 +881,9 @@ mod tests {
         let entry = tmp.path().join("entry");
         build_tree(&entry);
         ON_WORKER.set(true);
-        assert!(reaper.enqueue(entry.clone()).await);
+        assert!(bounded(reaper.enqueue(entry.clone())).await);
         ON_WORKER.set(false);
-        reaper.wait_idle().await;
+        bounded(reaper.wait_idle()).await;
         assert!(!entry.exists());
     }
 
@@ -799,17 +932,17 @@ mod tests {
         std::fs::create_dir(&trash).unwrap();
         let reaper = Reaper::new(&trash, 1);
         for index in 0..4096 {
-            assert!(reaper.enqueue(trash.join(index.to_string())).await);
+            assert!(bounded(reaper.enqueue(trash.join(index.to_string()))).await);
         }
         let source = tmp.path().join("checkout");
         let extra = trash.join("extra");
         build_tree(&source);
         std::fs::rename(&source, &extra).unwrap();
-        assert!(!reaper.enqueue(extra.clone()).await);
+        assert!(!bounded(reaper.enqueue(extra.clone())).await);
         assert_eq!(reaper.stats().queued, 4096);
         assert_eq!(reaper.inner.state.lock().known.len(), 4096);
         assert!(extra.is_dir());
-        reaper.wait_idle().await;
+        bounded(reaper.wait_idle()).await;
         assert!(!extra.exists());
     }
 
@@ -856,18 +989,18 @@ mod tests {
         build_tree(&target.join("swept"));
         std::os::unix::fs::symlink(&target, &trash).unwrap();
         let reaper = Reaper::new(&trash, 1);
-        assert!(reaper.enqueue(trash.join("force-repair")).await);
+        assert!(bounded(reaper.enqueue(trash.join("force-repair"))).await);
         std::fs::rename(&target, &moved).unwrap();
         build_tree(&target.join("force-repair"));
         build_tree(&target.join("other"));
-        reaper.wait_idle().await;
+        bounded(reaper.wait_idle()).await;
         assert!(!moved.join("force-repair").exists());
-        assert_eq!(reaper.sweep_existing().await.unwrap(), 1);
-        reaper.wait_idle().await;
+        assert_eq!(bounded(reaper.sweep_existing()).await.unwrap(), 1);
+        bounded(reaper.wait_idle()).await;
         assert!(!moved.join("swept").exists());
         let source = tmp.path().join("checkout");
         build_tree(&source);
-        let dest = crate::worktree::trash_path(&source, &trash)
+        let dest = bounded(crate::worktree::trash_path(&source, &trash))
             .await
             .unwrap()
             .unwrap();
@@ -890,8 +1023,8 @@ mod tests {
         std::os::unix::fs::symlink(tmp.path(), entry.join("link")).unwrap();
         std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o500)).unwrap();
         let reaper = Reaper::new(&trash, 1);
-        assert!(reaper.enqueue(entry.clone()).await);
-        reaper.wait_idle().await;
+        assert!(bounded(reaper.enqueue(entry.clone())).await);
+        bounded(reaper.wait_idle()).await;
         assert!(!entry.exists());
         assert!(trash.is_symlink());
         assert_eq!(reaper.stats().failed_total, 0);
@@ -911,8 +1044,8 @@ mod tests {
             build_tree(&trash.join(format!("e{i}")));
         }
         let reaper = Reaper::new(&trash, 2);
-        assert_eq!(reaper.sweep_existing().await.unwrap(), 10);
-        reaper.wait_idle().await;
+        assert_eq!(bounded(reaper.sweep_existing()).await.unwrap(), 10);
+        bounded(reaper.wait_idle()).await;
         assert_eq!(std::fs::read_dir(&trash).unwrap().count(), 0);
         let s = reaper.stats();
         assert_eq!(
@@ -932,8 +1065,8 @@ mod tests {
             .unwrap();
         std::fs::set_permissions(entry.join("a"), std::fs::Permissions::from_mode(0o000)).unwrap();
         let reaper = Reaper::new(&trash, 2);
-        assert!(reaper.enqueue(entry.clone()).await);
-        reaper.wait_idle().await;
+        assert!(bounded(reaper.enqueue(entry.clone())).await);
+        bounded(reaper.wait_idle()).await;
         assert!(!entry.exists());
         assert_eq!(reaper.stats().failed_total, 0);
     }
@@ -950,8 +1083,8 @@ mod tests {
         perm.set_readonly(true);
         std::fs::set_permissions(&file, perm).unwrap();
         let reaper = Reaper::new(&trash, 2);
-        assert!(reaper.enqueue(entry.clone()).await);
-        reaper.wait_idle().await;
+        assert!(bounded(reaper.enqueue(entry.clone())).await);
+        bounded(reaper.wait_idle()).await;
         assert!(!entry.exists());
         assert_eq!(reaper.stats().failed_total, 0);
     }
@@ -1082,21 +1215,21 @@ mod tests {
         let outside = tmp.path().join("precious");
         std::fs::create_dir_all(&outside).unwrap();
         let reaper = Reaper::new(&trash, 1);
-        assert!(!reaper.enqueue(outside.clone()).await);
-        assert!(!reaper.enqueue(trash.join("x").join("y")).await);
+        assert!(!bounded(reaper.enqueue(outside.clone())).await);
+        assert!(!bounded(reaper.enqueue(trash.join("x").join("y"))).await);
         assert!(outside.exists());
         let entry = trash.join("e");
         build_tree(&entry);
-        assert!(reaper.enqueue(entry.clone()).await);
-        assert!(!reaper.enqueue(entry).await);
-        reaper.wait_idle().await;
+        assert!(bounded(reaper.enqueue(entry.clone())).await);
+        assert!(!bounded(reaper.enqueue(entry)).await);
+        bounded(reaper.wait_idle()).await;
     }
 
     #[tokio::test]
     async fn missing_trash_dir_sweeps_to_zero() {
         let tmp = tempfile::tempdir().unwrap();
         let reaper = Reaper::new(tmp.path().join("nope"), 2);
-        assert_eq!(reaper.sweep_existing().await.unwrap(), 0);
-        reaper.wait_idle().await;
+        assert_eq!(bounded(reaper.sweep_existing()).await.unwrap(), 0);
+        bounded(reaper.wait_idle()).await;
     }
 }

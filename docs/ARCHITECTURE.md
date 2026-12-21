@@ -5059,18 +5059,22 @@ updates instead:
   every platform). Each reaper tracks at most 4,096 queued and active entries
   in total. When capacity returns, one background sweep resumes from its
   directory iterator. New overflow during a sweep requests one more pass.
-  Permission repair stops if its stack would exceed 128 open directories on Unix
-  or 4,096 pending paths on Windows. On Unix, `remove_dir_all_repairing`
-  widens owner directory permissions (`0o700`) relative to open directory
-  handles without following symlinks in the tree. The reaper resolves the
-  configured trash directory once on a blocking thread. Producers rename
-  into that handle. Enqueue and scans await it. Both delete attempts
-  (up to 1,024 directories deep) and repair use this handle, or a pinned
-  parent for a single removal, even if a link changes. If a readable
-  directory refuses a mode change, the delete retry determines the result.
-  On Windows it retries transient sharing or lock violations (`32`/`33`),
-  skips symlinks and
-  reparse points, unlinks multiply-linked read-only regular files via
+  A failed resume restarts the scan after a delay that doubles from 100 ms
+  to 30 s. The reaper stays busy until the scan succeeds. A move reports
+  “already gone” only if a no-follow lookup confirms the source is absent. After
+  a permission error, cleanup tries one repair and always retries deletion,
+  even if repair fails or reaches its limit. The delete result is final.
+  On Unix, a blocking thread opens the configured trash directory once.
+  Moves, scans and cleanup share the handle even if the path changes.
+  Moves refuse a handle with zero links. Standalone cleanup pins the parent.
+  Repair and deletion descend at most 1,024 directories without following
+  symlinks. Files do not count toward depth. Repair adds owner permissions
+  (`0o700`) on open directories. For unreadable directories Linux uses
+  a pinned handle and macOS uses a no-follow name relative to the parent.
+  On Windows, moves, scans and deletion use paths. Deletion retries transient
+  sharing or lock violations (`32`/`33`). Repair keeps at most 4,096 pending
+  paths, skips symlinks and reparse points, unlinks multiply-linked
+  read-only regular files via
   `FileDispositionInfoEx` (`DELETE | POSIX_SEMANTICS |
   IGNORE_READONLY_ATTRIBUTE`) so surviving hard links stay read-only, and
   clears `readonly` on single-link files and directories before retrying.

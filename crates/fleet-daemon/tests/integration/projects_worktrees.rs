@@ -1157,6 +1157,26 @@ async fn fetch_updates_behind_for_all_worktrees_via_tracking() -> TestResult {
 }
 
 #[tokio::test]
+async fn removed_trash_root_keeps_the_worktree_tracked() -> TestResult {
+    tokio::time::timeout(WAIT, async {
+        let env = Env::new().await?;
+        let project = env.add_project(&env.source("repo", 2)?).await?;
+        let wt = env.create_wt(project.id).await?.worktree;
+        let trash = &env.paths.trash;
+        std::fs::create_dir_all(trash)?;
+        let shared = fleet_git::Reaper::shared(trash, 2);
+        shared.sweep_existing().await?;
+        std::fs::remove_dir(trash)?;
+        std::fs::create_dir(trash)?;
+        assert!(env.kernel.worktrees.remove(wt.id, true).await.is_err());
+        assert!(wt.path.is_dir());
+        assert_eq!(env.kernel.worktrees.get(wt.id).await?.path, wt.path);
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
 async fn remove_clean_worktree() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;
