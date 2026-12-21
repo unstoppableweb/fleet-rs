@@ -119,17 +119,42 @@ fn is_url_for(text: &str, windows_separators: bool) -> bool {
         return true;
     }
     // `git@github.com:owner/repo.git`: an `@` before a `:` and no path
-    // separator before either.
+    // separator before either. On Windows, a domain-qualified username
+    // (`DOMAIN\user@host:repo`) may contain a single `\` before `@`.
     match (text.find('@'), text.find(':')) {
         (Some(at), Some(colon)) if at < colon => {
-            let prefix = &text[..colon];
-            if windows_separators {
-                !prefix.contains(['/', '\\'])
-            } else {
-                !prefix.contains('/')
+            if !windows_separators {
+                return !text[..colon].contains('/');
             }
+            let user = &text[..at];
+            let host = &text[at + 1..colon];
+            let path = &text[colon + 1..];
+            is_windows_scp_user(user)
+                && !host.is_empty()
+                && !host.contains(['/', '\\'])
+                && !host.chars().any(char::is_whitespace)
+                && !path.is_empty()
         }
         _ => false,
+    }
+}
+
+fn is_windows_scp_user(user: &str) -> bool {
+    if user.is_empty()
+        || user.starts_with('~')
+        || user.contains('/')
+        || user.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    match user.split_once('\\') {
+        None => true,
+        Some((domain, account)) => {
+            !domain.is_empty()
+                && !matches!(domain, "." | "..")
+                && !account.is_empty()
+                && !account.contains('\\')
+        }
     }
 }
 
@@ -270,34 +295,62 @@ mod tests {
             Some(ProjectInput::Local(PathBuf::from(r"~\\C:\repo")))
         );
         assert_eq!(
-            ProjectInput::parse(r"C:\work\with@sign\repo", home),
-            Some(ProjectInput::Local(PathBuf::from(
-                r"C:\work\with@sign\repo"
-            )))
+            ProjectInput::parse(r"DOMAIN\user@host:repo", home),
+            Some(ProjectInput::Remote(r"DOMAIN\user@host:repo".to_owned()))
         );
+        for local in [
+            r"C:\Users\me\repo",
+            r"\\server\share",
+            r"\\server\dir@host:ads",
+            r"dir\sub\repo",
+            r"dir\sub\file:ads",
+            r"C:\dir@host:repo",
+            r"a\b\c@d:e",
+            r".\user@host:repo",
+            r"C:\work\with@sign\repo",
+            r"work\with@sign\and:colon",
+            r"dir@1\file:2",
+        ] {
+            assert_eq!(
+                ProjectInput::parse(local, home),
+                Some(ProjectInput::Local(PathBuf::from(local))),
+                "{local}"
+            );
+        }
         assert_eq!(
-            ProjectInput::parse(r"work\with@sign\and:colon", home),
+            ProjectInput::parse(r"~\user@host:repo", home),
             Some(ProjectInput::Local(PathBuf::from(
-                r"work\with@sign\and:colon"
+                r"C:\Users\me\user@host:repo"
             )))
-        );
-        assert_eq!(
-            ProjectInput::parse(r"dir@1\file:2", home),
-            Some(ProjectInput::Local(PathBuf::from(r"dir@1\file:2")))
         );
     }
 
     #[test]
-    fn scp_backslash_username_depends_on_platform_separators() {
+    fn domain_qualified_scp_remotes_and_local_backslash_paths_are_distinguished() {
         assert!(is_url_for(r"DOMAIN\user@host:repo", false));
-        assert!(!is_url_for(r"DOMAIN\user@host:repo", true));
+        assert!(is_url_for(r"DOMAIN\user@host:repo", true));
+        assert!(is_url_for("git@github.com:owner/repo.git", true));
+        for local in [
+            r"C:\Users\me\repo",
+            r"\\server\share",
+            r"\\server\dir@host:ads",
+            r"dir\sub\repo",
+            r"dir\sub\file:ads",
+            r"C:\dir@host:repo",
+            r"a\b\c@d:e",
+            r"~\user@host:repo",
+            r"\user@host:repo",
+            r".\user@host:repo",
+            r"..\user@host:repo",
+            r"DOMAIN\@host:repo",
+            r"DOMAIN\user@:repo",
+            r"DOMAIN\user@host:",
+            r"dir@1\file:2",
+            "dir@1/file:2",
+        ] {
+            assert!(!is_url_for(local, true), "{local}");
+        }
         assert!(!is_url_for("dir@1/file:2", false));
-        assert!(!is_url_for("dir@1/file:2", true));
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn unix_scp_backslash_username_is_remote() {
         assert_eq!(
             parse(r"DOMAIN\user@host:repo"),
             Some(ProjectInput::Remote(r"DOMAIN\user@host:repo".to_owned()))

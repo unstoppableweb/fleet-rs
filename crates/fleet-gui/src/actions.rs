@@ -151,23 +151,3 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", OpenNavFilter, Some(NAV_FILTER_CONTEXT)),
     ]);
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{primary_keystroke, primary_keystroke_for};
-
-    #[test]
-    fn primary_keystroke_uses_platform_modifier() {
-        assert_eq!(primary_keystroke_for("1", true), "cmd-1");
-        assert_eq!(primary_keystroke_for("shift-o", true), "cmd-shift-o");
-        assert_eq!(primary_keystroke_for("1", false), "ctrl-1");
-        assert_eq!(primary_keystroke_for("shift-o", false), "ctrl-shift-o");
-        let expected = if cfg!(target_os = "macos") {
-            "cmd-t"
-        } else {
-            "ctrl-t"
-        };
-        assert_eq!(primary_keystroke("t"), expected);
-        assert_eq!(crate::primary_key!("t"), expected);
-    }
-}

@@ -12,7 +12,6 @@ use std::io::Write as _;
 use fleet_gui::config::{Config, Parsed, USAGE};
 use tracing_subscriber::EnvFilter;
 
-#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConsoleStream {
     Stdout,
@@ -27,7 +26,6 @@ struct ConsoleAttachPlan {
     keep_stderr: bool,
 }
 
-#[cfg(any(windows, test))]
 const fn should_attach_parent_console_early(config: &Config) -> bool {
     config.exit_after.is_some()
 }
@@ -108,19 +106,45 @@ fn attach_parent_console_if_needed(stream: ConsoleStream) {
     }
 }
 
+fn attach_parent_console_for_platform(stream: ConsoleStream) {
+    #[cfg(windows)]
+    attach_parent_console_if_needed(stream);
+    #[cfg(not(windows))]
+    let _ = stream;
+}
+
+fn init_tracing() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+}
+
+fn prepare_startup_with(
+    config: &Config,
+    windows_subsystem: bool,
+    attach_console: impl FnOnce(ConsoleStream),
+    init_tracing_fn: impl FnOnce(),
+) {
+    if windows_subsystem && should_attach_parent_console_early(config) {
+        attach_console(ConsoleStream::Stderr);
+    }
+    init_tracing_fn();
+}
+
 fn resolve_cli(parsed: Result<Parsed, String>) -> Result<Config, i32> {
     match parsed {
         Ok(Parsed::Run(config)) => Ok(config),
         Ok(Parsed::Help) => {
-            #[cfg(windows)]
-            attach_parent_console_if_needed(ConsoleStream::Stdout);
+            attach_parent_console_for_platform(ConsoleStream::Stdout);
             println!("{USAGE}");
             let _ = std::io::stdout().flush();
             Err(0)
         }
         Err(error) => {
-            #[cfg(windows)]
-            attach_parent_console_if_needed(ConsoleStream::Stderr);
+            attach_parent_console_for_platform(ConsoleStream::Stderr);
             eprintln!("fleet-gui: {error}\n\n{USAGE}");
             let _ = std::io::stderr().flush();
             Err(2)
@@ -134,16 +158,12 @@ fn main() {
         Err(0) => return,
         Err(code) => std::process::exit(code),
     };
-    #[cfg(windows)]
-    if should_attach_parent_console_early(&config) {
-        attach_parent_console_if_needed(ConsoleStream::Stderr);
-    }
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .with_writer(std::io::stderr)
-        .init();
+    prepare_startup_with(
+        &config,
+        cfg!(windows),
+        attach_parent_console_for_platform,
+        init_tracing,
+    );
     fleet_gui::app::run(config, env!("FLEET_BUILD_ID_RESOLVED"));
 }
 
@@ -152,8 +172,7 @@ mod tests {
     use fleet_gui::config::{Config, Parsed};
 
     use super::{
-        ConsoleAttachPlan, ConsoleStream, plan_console_attach, resolve_cli,
-        should_attach_parent_console_early,
+        ConsoleAttachPlan, ConsoleStream, plan_console_attach, prepare_startup_with, resolve_cli,
     };
 
     #[test]
@@ -166,17 +185,40 @@ mod tests {
     }
 
     #[test]
-    fn exit_after_requests_early_parent_console_attach() {
-        assert!(!should_attach_parent_console_early(&Config::default()));
+    fn startup_dispatch_attaches_parent_console_before_tracing_for_exit_after() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum Step {
+            Attach(ConsoleStream),
+            InitTracing,
+        }
+
+        let record = |config: &Config, windows_subsystem: bool| {
+            let steps = std::cell::RefCell::new(Vec::new());
+            prepare_startup_with(
+                config,
+                windows_subsystem,
+                |stream| steps.borrow_mut().push(Step::Attach(stream)),
+                || steps.borrow_mut().push(Step::InitTracing),
+            );
+            steps.into_inner()
+        };
+
+        assert_eq!(record(&Config::default(), true), vec![Step::InitTracing]);
+
         let Ok(Parsed::Run(normal)) = Config::parse(["--demo".to_owned(), "10".to_owned()]) else {
             panic!("parse failed");
         };
-        assert!(!should_attach_parent_console_early(&normal));
+        assert_eq!(record(&normal, true), vec![Step::InitTracing]);
+
         let Ok(Parsed::Run(timed)) = Config::parse(["--exit-after".to_owned(), "2".to_owned()])
         else {
             panic!("parse failed");
         };
-        assert!(should_attach_parent_console_early(&timed));
+        assert_eq!(
+            record(&timed, true),
+            vec![Step::Attach(ConsoleStream::Stderr), Step::InitTracing]
+        );
+        assert_eq!(record(&timed, false), vec![Step::InitTracing]);
     }
 
     #[test]
