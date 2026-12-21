@@ -260,10 +260,7 @@ fn is_verbatim_path(path: &Path) -> bool {
 #[cfg(windows)]
 fn is_ref_lock_file(rel: &Path, verbatim: bool) -> bool {
     let Some(raw) = rel.to_str() else {
-        return rel
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("lock"));
+        return rel.extension().is_some_and(|e| e == "lock");
     };
     let leaf = if verbatim {
         raw.rsplit('\\').next().unwrap_or("")
@@ -274,7 +271,7 @@ fn is_ref_lock_file(rel: &Path, verbatim: bool) -> bool {
             .trim_end_matches(['.', ' '])
     };
     leaf.rsplit_once('.')
-        .is_some_and(|(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case("lock"))
+        .is_some_and(|(stem, ext)| !stem.is_empty() && ext == "lock")
 }
 
 #[cfg(not(windows))]
@@ -1784,7 +1781,7 @@ mod tests {
         let mirror = Path::new(r"\\?\C:\m\p.git");
         let lref = |s: &str| Some(Hit::LocalRef(CompactString::from(s)));
 
-        // Standard and uppercase .lock extensions are ignored on both verbatim and Win32 paths.
+        // Git reserves lowercase `.lock` for ref and admin lock files.
         assert_eq!(
             classify(
                 mirror,
@@ -1796,7 +1793,7 @@ mod tests {
         assert_eq!(
             classify(
                 mirror,
-                Path::new(r"\\?\C:\m\p.git\refs\heads\main.LOCK"),
+                Path::new(r"\\?\C:\m\p.git\refs\remotes\origin\main.lock"),
                 Layout::Mirror
             ),
             None
@@ -1804,7 +1801,7 @@ mod tests {
         assert_eq!(
             classify(
                 mirror,
-                Path::new(r"\\?\C:\m\p.git\refs\remotes\origin\main.LOCK"),
+                Path::new(r"\\?\C:\m\p.git\refs\remotes\origin\release.LOCK.lock"),
                 Layout::Mirror
             ),
             None
@@ -1812,10 +1809,68 @@ mod tests {
         assert_eq!(
             classify(
                 mirror,
-                Path::new(r"c:\m\p.git\refs\heads\main.LOCK"),
+                Path::new(r"\\?\C:\m\p.git\packed-refs.lock"),
                 Layout::Mirror
             ),
             None
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"\\?\C:\m\p.git\HEAD.lock"),
+                Layout::UserRepo
+            ),
+            None
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"\\?\C:\m\p.git\worktrees\wt1\HEAD.lock"),
+                Layout::Mirror
+            ),
+            None
+        );
+
+        // Non-lowercase `.LOCK` / `.Lock` suffixes are valid Git ref names.
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"\\?\C:\m\p.git\refs\remotes\origin\release.LOCK"),
+                Layout::Mirror
+            ),
+            Some(Hit::Refs)
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"c:\m\p.git\refs\remotes\origin\release.LOCK"),
+                Layout::Mirror
+            ),
+            Some(Hit::Refs)
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"\\?\C:\m\p.git\refs\heads\release.LOCK"),
+                Layout::Mirror
+            ),
+            lref("refs/heads/release.LOCK")
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"c:\m\p.git\refs\heads\release.LOCK"),
+                Layout::Mirror
+            ),
+            lref("refs/heads/release.LOCK")
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"\\?\C:\m\p.git\refs\heads\main.Lock"),
+                Layout::Mirror
+            ),
+            lref("refs/heads/main.Lock")
         );
 
         // Non-verbatim Win32 paths trim trailing dots and spaces, aliasing `.lock`.
@@ -1876,6 +1931,39 @@ mod tests {
                 Layout::Mirror
             ),
             lref("refs/heads/foo.")
+        );
+
+        // Watcher event ingestion queues a tracking refresh for `release.LOCK`
+        // while suppressing `.lock` files.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (shared, _, root) = probed(tmp.path());
+        shared.on_event(Ok(Event::new(EventKind::Modify(
+            notify::event::ModifyKind::Any,
+        ))
+        .add_path(
+            root.join("refs")
+                .join("remotes")
+                .join("origin")
+                .join("main.lock"),
+        )
+        .add_path(root.join("packed-refs.lock"))
+        .add_path(root.join("HEAD.lock"))));
+        let lock_batch = shared.take();
+        assert!(lock_batch.is_empty(), "lock files must not emit refreshes");
+
+        shared.on_event(Ok(Event::new(EventKind::Modify(
+            notify::event::ModifyKind::Any,
+        ))
+        .add_path(
+            root.join("refs")
+                .join("remotes")
+                .join("origin")
+                .join("release.LOCK"),
+        )));
+        let ref_batch = shared.take();
+        assert!(
+            ref_batch.refs,
+            "valid remote ref ending in .LOCK must request RefsChanged"
         );
     }
 }

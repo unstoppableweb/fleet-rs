@@ -4847,12 +4847,13 @@ updates instead:
   until pipe handling ends. It checks ownership before each group signal
   because the system can reuse the group ID after the reap.
   On Windows, each `git` child spawns suspended (`CREATE_SUSPENDED |
-  CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`) on a blocking worker, is
-  assigned to a per-invocation Job Object
-  (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), and its primary thread is resumed
-  through the owned process handle only after assignment succeeds, verifying
-  that the suspend count reaches zero (a failed attach or resume terminates the
-  job and kills and reaps the child under the bounded reap limit); timeouts,
+  CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`) and is assigned to a
+  per-invocation Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) on a
+  blocking worker, and the caller resumes its primary thread through the owned
+  process handle only after receiving the attached child and Job Object without
+  cancellation, verifying that the suspend count reaches zero (a failed attach
+  or resume, or cancellation before handoff, terminates the job and kills and
+  reaps the child under the bounded reap limit without resuming it); timeouts,
   cancellations, pipe errors, bounded-output stops, and dropped futures
   terminate the job and reap the child. At normal exit, closing the
   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object handle on `GroupGuard` drop
