@@ -852,207 +852,6 @@ enum CachedFileId {
     Unavailable,
 }
 
-#[cfg(windows)]
-enum CachedLocalVolume {
-    Pending,
-    Local,
-    NotProven,
-}
-
-#[cfg(windows)]
-fn windows_path_drive_letter(path: &Path) -> Option<u8> {
-    use std::path::{Component, Prefix};
-    match path.components().next()? {
-        Component::Prefix(prefix) => match prefix.kind() {
-            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => Some(drive),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-#[cfg(windows)]
-fn ipv6_is_local_host(addr: std::net::Ipv6Addr) -> bool {
-    addr.is_loopback()
-        || addr.is_unspecified()
-        || addr
-            .to_ipv4_mapped()
-            .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
-}
-
-#[cfg(windows)]
-fn windows_unc_server_is_local(server: &str) -> bool {
-    let trimmed = server.trim_end_matches('.');
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("localhost")
-        || trimmed
-            .rsplit_once('.')
-            .is_some_and(|(_, tail)| tail.eq_ignore_ascii_case("localhost"))
-    {
-        return true;
-    }
-    if let Ok(v4) = trimmed.parse::<std::net::Ipv4Addr>() {
-        return v4.is_loopback() || v4.is_unspecified();
-    }
-    let bracketed = trimmed
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(trimmed);
-    let no_zone = bracketed.split('%').next().unwrap_or(bracketed);
-    if let Ok(v6) = no_zone.parse::<std::net::Ipv6Addr>() {
-        return ipv6_is_local_host(v6);
-    }
-    if let Some(stem) = trimmed.len().checked_sub(17).and_then(|n| {
-        trimmed
-            .get(n..)
-            .filter(|s| s.eq_ignore_ascii_case(".ipv6-literal.net"))
-            .and_then(|_| trimmed.get(..n))
-    }) {
-        let host = stem.split_once(['s', 'S']).map_or(stem, |(h, _)| h);
-        let colon = host.replace('-', ":");
-        if let Ok(v6) = colon.parse::<std::net::Ipv6Addr>() {
-            return ipv6_is_local_host(v6);
-        }
-    }
-    if let Ok(host) = std::env::var("COMPUTERNAME") {
-        let host = host.trim().trim_end_matches('.');
-        if !host.is_empty() {
-            if trimmed.eq_ignore_ascii_case(host) {
-                return true;
-            }
-            if let Ok(domain) = std::env::var("USERDNSDOMAIN") {
-                let domain = domain.trim().trim_end_matches('.');
-                if !domain.is_empty()
-                    && trimmed.len() == host.len() + 1 + domain.len()
-                    && trimmed.as_bytes().get(host.len()) == Some(&b'.')
-                    && trimmed
-                        .get(..host.len())
-                        .is_some_and(|h| h.eq_ignore_ascii_case(host))
-                    && trimmed
-                        .get(host.len() + 1..)
-                        .is_some_and(|d| d.eq_ignore_ascii_case(domain))
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-#[cfg(windows)]
-fn windows_unc_server_share(root: &Path) -> Option<(&str, &str)> {
-    use std::path::{Component, Prefix};
-    let mut parts = root.components();
-    let Component::Prefix(prefix) = parts.next()? else {
-        return None;
-    };
-    match prefix.kind() {
-        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
-            let (s, sh) = (server.to_str()?, share.to_str()?);
-            (!s.is_empty() && !sh.is_empty()).then_some((s, sh))
-        }
-        Prefix::DeviceNS(dev) if dev.eq_ignore_ascii_case("UNC") => {
-            if !matches!(parts.next(), Some(Component::RootDir)) {
-                return None;
-            }
-            let (Some(Component::Normal(server)), Some(Component::Normal(share))) =
-                (parts.next(), parts.next())
-            else {
-                return None;
-            };
-            let (s, sh) = (server.to_str()?, share.to_str()?);
-            (!s.is_empty() && !sh.is_empty()).then_some((s, sh))
-        }
-        Prefix::Disk(_) | Prefix::VerbatimDisk(_) | Prefix::DeviceNS(_) | Prefix::Verbatim(_) => {
-            None
-        }
-    }
-}
-
-#[cfg(windows)]
-fn windows_root_is_remote_or_unmounted(root: &Path, drive_type: &dyn Fn(u8) -> u32) -> bool {
-    use std::path::{Component, Prefix};
-    if let Some((server, _share)) = windows_unc_server_share(root) {
-        return !windows_unc_server_is_local(server);
-    }
-    let Some(Component::Prefix(prefix)) = root.components().next() else {
-        return false;
-    };
-    match prefix.kind() {
-        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => matches!(
-            drive_type(drive),
-            crate::win_fs::DRIVE_REMOTE | crate::win_fs::DRIVE_NO_ROOT_DIR
-        ),
-        Prefix::UNC(_, _)
-        | Prefix::VerbatimUNC(_, _)
-        | Prefix::DeviceNS(_)
-        | Prefix::Verbatim(_) => false,
-    }
-}
-
-#[cfg(windows)]
-fn windows_unavailable_root_outside_local_candidate(
-    path: &Path,
-    real: &Path,
-    existing: Option<&Path>,
-    candidate_handle: Option<&fs::File>,
-    candidate_local: &mut CachedLocalVolume,
-    root: &Path,
-    drive_type: &dyn Fn(u8) -> u32,
-) -> bool {
-    if !windows_root_is_remote_or_unmounted(root, drive_type)
-        || crate::win_fs::path_starts_with_ci(path, root)
-        || crate::win_fs::path_starts_with_ci(real, root)
-    {
-        return false;
-    }
-    if matches!(candidate_local, CachedLocalVolume::Pending) {
-        let local = (|| -> io::Result<()> {
-            if real
-                .components()
-                .any(|part| matches!(part, std::path::Component::ParentDir))
-            {
-                return Err(protected());
-            }
-            let Some(cand_drive) = windows_path_drive_letter(real) else {
-                return Err(protected());
-            };
-            if !crate::win_fs::is_local_drive_type(drive_type(cand_drive)) {
-                return Err(protected());
-            }
-            if let Some(handle) = candidate_handle {
-                crate::win_fs::ensure_handle_on_local_disk(handle)?;
-                let _ = crate::win_fs::file_identity(handle)?.stable_id()?;
-                let handle_path = crate::win_fs::handle_final_path(handle)?;
-                if handle_path != real {
-                    return Err(protected());
-                }
-            } else {
-                let anchor = existing.unwrap_or(real);
-                let (handle, anchor_final) = open_source_no_follow(anchor)?;
-                crate::win_fs::ensure_handle_on_local_disk(&handle)?;
-                let _ = crate::win_fs::file_identity(&handle)?.stable_id()?;
-                if existing.is_some() {
-                    if !crate::win_fs::path_starts_with_ci(real, &anchor_final) {
-                        return Err(protected());
-                    }
-                } else if anchor_final != real {
-                    return Err(protected());
-                }
-            }
-            Ok(())
-        })()
-        .is_ok();
-        *candidate_local = if local {
-            CachedLocalVolume::Local
-        } else {
-            CachedLocalVolume::NotProven
-        };
-    }
-    matches!(*candidate_local, CachedLocalVolume::Local)
-}
-
 fn check_against_inner(
     path: &Path,
     real: &Path,
@@ -1067,10 +866,7 @@ fn check_against_inner(
         #[cfg(windows)]
         candidate_handle,
         roots,
-        #[cfg(windows)]
         &|p: &Path| fs::canonicalize(p),
-        #[cfg(windows)]
-        &crate::win_fs::drive_type_of_letter,
     )
 }
 
@@ -1080,8 +876,7 @@ fn check_against_with(
     existing: Option<&Path>,
     #[cfg(windows)] candidate_handle: Option<&fs::File>,
     roots: impl Iterator<Item = PathBuf>,
-    #[cfg(windows)] canonicalize: &dyn Fn(&Path) -> io::Result<PathBuf>,
-    #[cfg(windows)] drive_type: &dyn Fn(u8) -> u32,
+    canonicalize: &dyn Fn(&Path) -> io::Result<PathBuf>,
 ) -> io::Result<()> {
     #[cfg(unix)]
     let ancestors: Vec<_> = existing
@@ -1091,8 +886,6 @@ fn check_against_with(
         .collect::<io::Result<_>>()?;
     #[cfg(windows)]
     let mut candidate_id = CachedFileId::Pending;
-    #[cfg(windows)]
-    let mut candidate_local = CachedLocalVolume::Pending;
     for root in roots {
         if !root.is_absolute() {
             return Err(io::Error::new(
@@ -1103,11 +896,7 @@ fn check_against_with(
         if path_within(path, &root) || path_within(real, &root) {
             return Err(protected());
         }
-        #[cfg(windows)]
-        let canon = canonicalize(&root);
-        #[cfg(not(windows))]
-        let canon = fs::canonicalize(&root);
-        let protected_root = match canon {
+        let protected_root = match canonicalize(&root) {
             Ok(protected) => protected,
             Err(error) if absent(&error) => {
                 #[cfg(windows)]
@@ -1117,39 +906,9 @@ fn check_against_with(
                 {
                     return Err(protected());
                 }
-                #[cfg(not(windows))]
                 if existing.is_some() && path_within(real, &missing_location(&root, false)?.1) {
                     return Err(protected());
                 }
-                #[cfg(windows)]
-                if existing.is_some()
-                    && !windows_unavailable_root_outside_local_candidate(
-                        path,
-                        real,
-                        existing,
-                        candidate_handle,
-                        &mut candidate_local,
-                        &root,
-                        drive_type,
-                    )
-                    && path_within(real, &missing_location(&root, false)?.1)
-                {
-                    return Err(protected());
-                }
-                continue;
-            }
-            #[cfg(windows)]
-            Err(_)
-                if windows_unavailable_root_outside_local_candidate(
-                    path,
-                    real,
-                    existing,
-                    candidate_handle,
-                    &mut candidate_local,
-                    &root,
-                    drive_type,
-                ) =>
-            {
                 continue;
             }
             Err(error) => return Err(error),
@@ -3436,7 +3195,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_source_policy_handles_unavailable_network_and_local_roots() -> io::Result<()> {
+    fn windows_source_policy_fails_closed_on_unavailable_roots() -> io::Result<()> {
         use std::os::windows::process::CommandExt as _;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -3461,146 +3220,58 @@ mod tests {
         let cand = root.join("local.txt");
         fs::write(&cand, b"ok")?;
         let loc = SourceLocation::resolve(&cand)?;
+        let missing_cand = root.join("missing.txt");
+        let missing_loc = SourceLocation::resolve(&missing_cand)?;
+        let missing_base = missing_loc.missing.as_ref().map(|(b, _)| b.as_path());
 
-        let remote_roots = vec![
+        let redirected_roots = [
             PathBuf::from(r"\\192.0.2.1\profiles\alice\AppData\Roaming\Microsoft\Credentials"),
             PathBuf::from(r"\\fileserver.example\profiles\alice\AppData\Roaming\Microsoft\Protect"),
             PathBuf::from(r"\\?\UNC\fileserver.example\profiles\alice\AppData\Roaming\gcloud"),
             PathBuf::from(r"\\.\UNC\fileserver.example\profiles\alice\AppData\Local\agy"),
             PathBuf::from(r"Z:\AppData\Roaming\Microsoft\Protect"),
-            PathBuf::from(r"Q:\AppData\Roaming\GitHub CLI"),
+            PathBuf::from(r"C:\Users\alice\AppData\Roaming\Microsoft\Credentials"),
         ];
         let fail_net = |_p: &Path| Err(io::Error::from_raw_os_error(1231));
-        let fake_drives = |d: u8| match d.to_ascii_uppercase() {
-            b'Z' => crate::win_fs::DRIVE_REMOTE,
-            b'Q' => crate::win_fs::DRIVE_NO_ROOT_DIR,
-            other => crate::win_fs::drive_type_of_letter(other),
-        };
-        check_against_with(
-            loc.original,
-            &loc.real,
-            None,
-            loc.handle.as_ref(),
-            remote_roots.clone().into_iter(),
-            &fail_net,
-            &fake_drives,
-        )?;
+        let fail_denied = |_p: &Path| Err(io::Error::from_raw_os_error(5));
 
-        // Missing local references also admit when remote or unmounted roots fail resolution.
-        let missing_cand = root.join("missing.txt");
-        let missing_loc = SourceLocation::resolve(&missing_cand)?;
-        let missing_base = missing_loc.missing.as_ref().map(|(b, _)| b.as_path());
-        check_against_with(
-            missing_loc.original,
-            &missing_loc.real,
-            missing_base,
-            missing_loc.handle.as_ref(),
-            remote_roots.clone().into_iter(),
-            &fail_net,
-            &fake_drives,
-        )?;
-        let fail_absent = |_p: &Path| Err(io::Error::from(io::ErrorKind::NotFound));
-        check_against_with(
-            missing_loc.original,
-            &missing_loc.real,
-            missing_base,
-            missing_loc.handle.as_ref(),
-            remote_roots.into_iter(),
-            &fail_absent,
-            &fake_drives,
-        )?;
+        for protected_root in redirected_roots {
+            let net_err = check_against_with(
+                loc.original,
+                &loc.real,
+                None,
+                loc.handle.as_ref(),
+                [protected_root.clone()].into_iter(),
+                &fail_net,
+            )
+            .unwrap_err();
+            assert_eq!(net_err.kind(), io::ErrorKind::NetworkUnreachable);
+            assert_eq!(net_err.raw_os_error(), Some(1231), "{protected_root:?}");
 
-        // A reachable remote root resolving into the local candidate's tree still refuses.
-        let redirect_err = check_against_with(
-            loc.original,
-            &loc.real,
-            None,
-            loc.handle.as_ref(),
-            [PathBuf::from(
-                r"\\fileserver\profiles\alice\AppData\Roaming\gcloud",
-            )]
-            .into_iter(),
-            &|_| Ok(root.clone()),
-            &fake_drives,
-        )
-        .unwrap_err();
-        assert_eq!(redirect_err.kind(), io::ErrorKind::PermissionDenied);
+            let missing_err = check_against_with(
+                missing_loc.original,
+                &missing_loc.real,
+                missing_base,
+                missing_loc.handle.as_ref(),
+                [protected_root.clone()].into_iter(),
+                &fail_net,
+            )
+            .unwrap_err();
+            assert_eq!(missing_err.kind(), io::ErrorKind::NetworkUnreachable);
+            assert_eq!(missing_err.raw_os_error(), Some(1231), "{protected_root:?}");
 
-        // An unverified non-local candidate still fails closed on an unavailable remote root.
-        let non_local = Path::new(r"\\?\UNC\other\share\file.txt");
-        let unverified_err = check_against_with(
-            non_local,
-            non_local,
-            None,
-            None,
-            [PathBuf::from(
-                r"\\fileserver\profiles\alice\AppData\Roaming\gcloud",
-            )]
-            .into_iter(),
-            &fail_net,
-            &fake_drives,
-        )
-        .unwrap_err();
-        assert_eq!(unverified_err.raw_os_error(), Some(1231));
-
-        // Loopback, local-host, and incomplete UNC roots still fail closed on denial or error.
-        assert!(!windows_root_is_remote_or_unmounted(
-            Path::new(r"\\.\UNC"),
-            &fake_drives
-        ));
-        let mut local_unc_roots = vec![
-            PathBuf::from(r"\\localhost\c$\Users\alice\AppData\Roaming\gcloud"),
-            PathBuf::from(r"\\127.0.0.1\c$\Users\alice\AppData\Roaming\gcloud"),
-            PathBuf::from(r"\\?\UNC\localhost\c$\Users\alice\AppData\Roaming\gcloud"),
-            PathBuf::from(r"\\.\UNC\localhost\c$\Users\alice\AppData\Roaming\gcloud"),
-            PathBuf::from(r"\\--1.ipv6-literal.net\c$\Users\alice\AppData\Roaming\gcloud"),
-            PathBuf::from(r"\\.\UNC\"),
-            PathBuf::from(r"\\.\UNC\localhost"),
-        ];
-        if let Ok(name) = std::env::var("COMPUTERNAME")
-            && !name.trim().is_empty()
-        {
-            local_unc_roots.push(PathBuf::from(format!(
-                r"\\{}\c$\Users\alice\AppData\Roaming\gcloud",
-                name.trim()
-            )));
+            let denied_err = check_against_with(
+                loc.original,
+                &loc.real,
+                None,
+                loc.handle.as_ref(),
+                [protected_root.clone()].into_iter(),
+                &fail_denied,
+            )
+            .unwrap_err();
+            assert_eq!(denied_err.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(denied_err.raw_os_error(), Some(5), "{protected_root:?}");
         }
-        let local_denied = |_p: &Path| Err(io::Error::from_raw_os_error(5));
-        for unc_root in local_unc_roots {
-            for (err_code, probe) in [
-                (5, &local_denied as &dyn Fn(&Path) -> io::Result<PathBuf>),
-                (1231, &fail_net as &dyn Fn(&Path) -> io::Result<PathBuf>),
-            ] {
-                let err = check_against_with(
-                    loc.original,
-                    &loc.real,
-                    None,
-                    loc.handle.as_ref(),
-                    [unc_root.clone()].into_iter(),
-                    probe,
-                    &fake_drives,
-                )
-                .unwrap_err();
-                assert_eq!(err.raw_os_error(), Some(err_code), "{unc_root:?}");
-            }
-        }
-
-        // An unreadable local root where containment cannot be disproven still fails closed.
-        let local_err = check_against_with(
-            loc.original,
-            &loc.real,
-            None,
-            loc.handle.as_ref(),
-            [PathBuf::from(
-                r"C:\Users\alice\AppData\Roaming\Microsoft\Credentials",
-            )]
-            .into_iter(),
-            &local_denied,
-            &fake_drives,
-        )
-        .unwrap_err();
-        assert_eq!(local_err.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(local_err.raw_os_error(), Some(5));
 
         // Real OS ACL denial on a local root fails closed through check_against_inner.
         let locked_dir = root.join("locked_root");

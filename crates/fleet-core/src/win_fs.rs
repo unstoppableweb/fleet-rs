@@ -33,7 +33,6 @@ pub const SHARE_READ: u32 = 0x0001;
 pub const SHARE_WRITE: u32 = 0x0002;
 pub const SHARE_NO_DELETE: u32 = SHARE_READ | SHARE_WRITE;
 pub const SHARE_ALL: u32 = 0x0007;
-pub const DRIVE_NO_ROOT_DIR: u32 = 1;
 pub const DRIVE_REMOVABLE: u32 = 2;
 pub const DRIVE_FIXED: u32 = 3;
 pub const DRIVE_REMOTE: u32 = 4;
@@ -179,23 +178,15 @@ pub const fn is_local_disk_device_info(device_type: u32, characteristics: u32) -
     device_type == FILE_DEVICE_DISK && (characteristics & FILE_REMOTE_DEVICE) == 0
 }
 
-/// Queries Win32 `GetDriveTypeW` for an ASCII drive letter (`0` for invalid letters).
-#[must_use]
-pub fn drive_type_of_letter(drive: u8) -> u32 {
-    if !drive.is_ascii_alphabetic() {
-        return 0;
-    }
-    let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
-    // SAFETY: `root` is a NUL-terminated UTF-16 drive root path.
-    unsafe { GetDriveTypeW(root.as_ptr()) }
-}
-
 /// Checks `drive` via `GetDriveTypeW` and rejects non-local drive letters before open.
 pub fn ensure_local_drive_letter(drive: u8) -> io::Result<()> {
     if !drive.is_ascii_alphabetic() {
         return Err(err_k(ErrorKind::InvalidInput, "invalid drive letter"));
     }
-    if is_local_drive_type(drive_type_of_letter(drive)) {
+    let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: `root` is a NUL-terminated UTF-16 drive root path.
+    let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+    if is_local_drive_type(kind) {
         Ok(())
     } else {
         Err(err_k(ErrorKind::PermissionDenied, "non-local drive"))
@@ -2738,6 +2729,5 @@ pub(crate) mod tests {
         let err = ntstatus_to_io_error(0xC000_0022_u32.cast_signed());
         assert_eq!(err.kind(), ErrorKind::PermissionDenied);
         assert_eq!(err.raw_os_error(), Some(5));
-        assert_eq!(drive_type_of_letter(b'!'), 0);
     }
 }
