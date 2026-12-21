@@ -18374,6 +18374,49 @@ async fn capacity_exhaustion_preserves_child_snapshot() {
     check_capacity_children(1, true).await;
 }
 
+#[tokio::test]
+async fn capacity_exhaustion_excludes_committed_child_before_report() {
+    let (rig, mut attempts) = retry_rig_with_option(7, false).await;
+    let root = rig.root_with_harness(HarnessKind::Codex, "fake:").await;
+    let agent = "fake:chunks=1,steer=1,dispatch_gate=1,capacity=1";
+    let args = json!({"agent": agent, "prompt": "work", "model": "fake-deep"});
+    let (_, parent) = tokio::join!(rig.tool(root, "fleet_delegate", args), async {
+        refuse_capacity(&rig, retry_dispatch(&mut attempts).await).await
+    });
+    for number in 1..=4 {
+        assert_retry_wait(&rig, root, parent).await;
+        advance_retry_step(number, parent).await;
+        refuse_capacity(&rig, retry_dispatch(&mut attempts).await).await;
+    }
+    assert_retry_wait(&rig, root, parent).await;
+    advance_retry_step(5, parent).await;
+    let (_, turn) = start_capacity_turn(&rig, retry_dispatch(&mut attempts).await).await;
+    let mut kids = Vec::new();
+    for _ in 0..6 {
+        kids.push(rig.long_delegate(parent).await);
+    }
+    kids.sort();
+    let done = kids.remove(0);
+    let (ready, apply) = rig.inner().gates.settlement_receipt_ready.arm(done);
+    rig.kernel.sessions.interrupt(done).await.unwrap();
+    tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+    wait_for_retry_settlement(&rig, parent, done).await;
+    assert_eq!(rig.inner().state.lock().kids_of(parent), 6);
+    end_capacity_turn(&rig, parent, turn).await;
+    wait_for_retry_settlement(&rig, root, parent).await;
+    let record = retry_record(&rig, root, parent).await;
+    apply.send(()).unwrap();
+    let reason = record.results[0].reason.as_deref().unwrap();
+    assert!(reason.ends_with(&format!(
+        "Active children at failure: {}, {}, {}, {} (+1 more). Use fleet_delegates under {parent}.",
+        kids[0], kids[1], kids[2], kids[3]
+    )));
+    for kid in kids {
+        rig.finish(parent, kid).await;
+    }
+    rig.kernel.shutdown().await;
+}
+
 async fn check_capacity_children(count: u32, finish_early: bool) {
     let (rig, mut attempts) = retry_rig_with_option(count + 1, false).await;
     let other = rig.root().await;

@@ -567,17 +567,24 @@ impl Inner {
                 outcome.capacity_exhausted = true;
                 if let Some(reason) = &mut outcome.reason {
                     let mut suffix = format!(" ({CAPACITY_COUNT})");
-                    if let Some(kids) = st.kids.get(&child) {
+                    let mut active = st
+                        .kids
+                        .get(&child)
+                        .into_iter()
+                        .flatten()
+                        .filter(|&id| st.runs.get(id).is_some_and(|run| !run.settlement_pending))
+                        .peekable();
+                    if active.peek().is_some() {
                         use std::fmt::Write as _;
                         suffix += " Active children at failure: ";
-                        for (index, id) in kids.iter().take(4).enumerate() {
+                        for (index, id) in active.by_ref().take(4).enumerate() {
                             if index > 0 {
                                 suffix += ", ";
                             }
                             let _ = write!(suffix, "{id}");
                         }
-                        if kids.len() > 4 {
-                            let more = kids.len() - 4;
+                        let more = active.count();
+                        if more > 0 {
                             let _ = write!(
                                 suffix,
                                 " (+{more} more). Use fleet_delegates under {child}."
