@@ -1368,10 +1368,10 @@ pub(crate) enum ProjectCommand {
         /// state). Without it the command waits for the mirror.
         #[arg(long)]
         background: bool,
-        /// Remote URLs only: build the mirror from a local clone instead of
-        /// downloading it. The URL remains the mirror's origin. Fleet hard-links
-        /// the clone's objects and uses its upstream branches. The first fetch
-        /// brings the mirror up to date. The clone is only read, and becomes
+        /// Git URLs only (including file://): build the mirror from a local clone
+        /// instead of downloading it. The URL remains the mirror's origin. Fleet
+        /// hard-links the clone's objects and uses its upstream branches. The first
+        /// fetch brings the mirror up to date. The clone is only read, and becomes
         /// the project's local repository. If it cannot be used (another
         /// repository, shallow, missing) the mirror is cloned from the URL
         /// and the command says so.
