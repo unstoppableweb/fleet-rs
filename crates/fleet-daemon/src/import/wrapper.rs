@@ -29,8 +29,12 @@ use fleet_plugins::{FileMap, ReadDirOptions, read_dir};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+/// Directory name of staged imports under `$FLEET_HOME`.
+const IMPORTS: &str = "imports";
 /// File name of the ledger beside a wrapper plugin's tree.
 const LEDGER: &str = "import.json";
+/// Upper byte limit when reading a staging ledger (`1 MiB`).
+const MAX_LEDGER_BYTES: u64 = 1024 * 1024;
 /// Directory name of the plugin tree inside its wrapper directory.
 const TREE: &str = "plugin";
 /// Prefix of scratch directories, removed on the next staging.
@@ -47,30 +51,274 @@ struct Ledger {
 /// Where wrapper plugins of one source live (`$FLEET_HOME/imports/<source>`).
 #[must_use]
 pub(super) fn source_dir(home: &Path, source: &str) -> PathBuf {
-    home.join("imports").join(source)
+    home.join(IMPORTS).join(source)
 }
 
-/// `item id -> wrapper plugin` for every ledger under `source_dir`.
-#[must_use]
-pub(super) fn read_ledgers(source_dir: &Path) -> HashMap<String, String> {
+fn read_regular_file_bounded(file: fs::File, max_bytes: u64) -> io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "staging ledger is not a regular file",
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "staging ledger exceeds size limit",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if !u64::try_from(bytes.len()).is_ok_and(|n| n <= max_bytes) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "staging ledger exceeds size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+fn open_dir_no_follow(path: &Path) -> io::Result<fs::File> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(fs::File::from)
+    .map_err(io::Error::from)
+}
+
+#[cfg(unix)]
+fn open_child_dir_no_follow(dir: &fs::File, name: &str) -> io::Result<fs::File> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(fs::File::from)
+    .map_err(io::Error::from)
+}
+
+#[cfg(unix)]
+fn open_child_file_no_follow(dir: &fs::File, name: &str) -> io::Result<fs::File> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(fs::File::from)
+    .map_err(io::Error::from)
+}
+
+#[cfg(unix)]
+fn list_child_dir_names(dir: &fs::File) -> io::Result<Vec<String>> {
+    use rustix::fs::{Dir, FileType};
+
+    let mut names = Vec::new();
+    for entry in Dir::read_from(dir).map_err(io::Error::from)? {
+        let entry = entry.map_err(io::Error::from)?;
+        if !matches!(entry.file_type(), FileType::Directory | FileType::Unknown) {
+            continue;
+        }
+        if let Ok(name) = entry.file_name().to_str()
+            && name != "."
+            && name != ".."
+        {
+            names.push(name.to_owned());
+        }
+    }
+    Ok(names)
+}
+
+#[cfg(windows)]
+fn open_dir_no_follow(path: &Path) -> io::Result<fs::File> {
+    let abs = std::path::absolute(path)?;
+    let dir = fleet_core::win_fs::open_dir_walk_no_follow(&abs)?;
+    fleet_core::win_fs::ensure_handle_on_local_disk(&dir)?;
+    Ok(dir)
+}
+
+#[cfg(windows)]
+fn open_child_dir_no_follow(dir: &fs::File, name: &str) -> io::Result<fs::File> {
+    use std::ffi::OsStr;
+
+    let child = fleet_core::win_fs::open_child_no_follow(
+        dir,
+        OsStr::new(name),
+        fleet_core::win_fs::DIR_READ_ACCESS,
+        fleet_core::win_fs::SHARE_ALL,
+        fleet_core::win_fs::ChildDisposition::OpenExisting,
+        fleet_core::win_fs::ChildKind::Directory,
+    )?;
+    fleet_core::win_fs::ensure_handle_on_local_disk(&child)?;
+    Ok(child)
+}
+
+#[cfg(windows)]
+fn open_child_file_no_follow(dir: &fs::File, name: &str) -> io::Result<fs::File> {
+    use std::ffi::OsStr;
+
+    let file = fleet_core::win_fs::open_child_no_follow(
+        dir,
+        OsStr::new(name),
+        fleet_core::win_fs::FILE_GENERIC_READ,
+        fleet_core::win_fs::SHARE_ALL,
+        fleet_core::win_fs::ChildDisposition::OpenExisting,
+        fleet_core::win_fs::ChildKind::File,
+    )?;
+    fleet_core::win_fs::ensure_handle_on_local_disk(&file)?;
+    let id = fleet_core::win_fs::file_identity(&file)?;
+    if id.is_dir() || id.is_reparse_point() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "staging ledger is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn list_child_dir_names(dir: &fs::File) -> io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    fleet_core::win_fs::visit_dir_entries(dir, |name, _attrs| {
+        if let Some(text) = name.to_str()
+            && text != "."
+            && text != ".."
+        {
+            names.push(text.to_owned());
+        }
+        true
+    })?;
+    Ok(names)
+}
+
+#[cfg(any(unix, windows))]
+fn read_ledger_in_open_dir(wrapper: &fs::File) -> io::Result<Vec<u8>> {
+    let file = open_child_file_no_follow(wrapper, LEDGER)?;
+    read_regular_file_bounded(file, MAX_LEDGER_BYTES)
+}
+
+fn read_ledger_bytes(wrapper: &Path) -> io::Result<Vec<u8>> {
+    #[cfg(any(unix, windows))]
+    {
+        let dir = open_dir_no_follow(wrapper)?;
+        read_ledger_in_open_dir(&dir)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let dir_meta = fs::symlink_metadata(wrapper)?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "staging wrapper is not a directory",
+            ));
+        }
+        let path = wrapper.join(LEDGER);
+        if fs::symlink_metadata(&path)?.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "staging ledger is a symbolic link",
+            ));
+        }
+        read_regular_file_bounded(fs::File::open(&path)?, MAX_LEDGER_BYTES)
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn read_ledgers_in_open_dir(source_dir: &fs::File) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    let Ok(entries) = fs::read_dir(source_dir) else {
+    let Ok(plugins) = list_child_dir_names(source_dir) else {
         return out;
     };
-    for entry in entries.filter_map(Result::ok) {
-        let Some(plugin) = entry.file_name().to_str().map(str::to_owned) else {
+    for plugin in plugins {
+        let Ok(wrapper) = open_child_dir_no_follow(source_dir, &plugin) else {
             continue;
         };
-        let Ok(text) = fs::read_to_string(entry.path().join(LEDGER)) else {
+        let Ok(bytes) = read_ledger_in_open_dir(&wrapper) else {
             continue;
         };
-        if let Ok(ledger) = serde_json::from_str::<Ledger>(&text) {
+        if let Ok(ledger) = serde_json::from_slice::<Ledger>(&bytes) {
             for item in ledger.items {
                 out.insert(item, plugin.clone());
             }
         }
     }
     out
+}
+
+/// `item id -> wrapper plugin` for every ledger under `<home>/imports/<source>`.
+#[must_use]
+pub(super) fn read_ledgers_in_home(home: &Path, source: &str) -> HashMap<String, String> {
+    #[cfg(any(unix, windows))]
+    {
+        let Ok(home_dir) = open_dir_no_follow(home) else {
+            return HashMap::new();
+        };
+        let Ok(imports_dir) = open_child_dir_no_follow(&home_dir, IMPORTS) else {
+            return HashMap::new();
+        };
+        let Ok(source_dir) = open_child_dir_no_follow(&imports_dir, source) else {
+            return HashMap::new();
+        };
+        read_ledgers_in_open_dir(&source_dir)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        read_ledgers(&source_dir(home, source))
+    }
+}
+
+/// `item id -> wrapper plugin` for every ledger under `source_dir`.
+#[must_use]
+#[cfg(any(test, not(any(unix, windows))))]
+pub(super) fn read_ledgers(source_dir: &Path) -> HashMap<String, String> {
+    #[cfg(any(unix, windows))]
+    {
+        let Ok(dir) = open_dir_no_follow(source_dir) else {
+            return HashMap::new();
+        };
+        read_ledgers_in_open_dir(&dir)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let mut out = HashMap::new();
+        let Ok(meta) = fs::symlink_metadata(source_dir) else {
+            return out;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return out;
+        }
+        let Ok(entries) = fs::read_dir(source_dir) else {
+            return out;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let Some(plugin) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Ok(bytes) = read_ledger_bytes(&entry.path()) else {
+                continue;
+            };
+            if let Ok(ledger) = serde_json::from_slice::<Ledger>(&bytes) {
+                for item in ledger.items {
+                    out.insert(item, plugin.clone());
+                }
+            }
+        }
+        out
+    }
 }
 
 /// Names of the wrapper plugins that have a directory.
@@ -235,9 +483,9 @@ fn sweep_scratch(wrapper: &Path) {
 }
 
 fn read_ledger(wrapper: &Path) -> Ledger {
-    let mut ledger: Ledger = fs::read_to_string(wrapper.join(LEDGER))
+    let mut ledger: Ledger = read_ledger_bytes(wrapper)
         .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
     ledger.version = 1;
     "canopy".clone_into(&mut ledger.source);
@@ -417,5 +665,183 @@ mod tests {
             staged_skill_names(&staged.tree).keys().collect::<Vec<_>>(),
             ["kept", "new"]
         );
+    }
+
+    fn padded_ledger(item: &str, total_bytes: usize) -> Vec<u8> {
+        let mut bytes = serde_json::to_vec(&Ledger {
+            version: 1,
+            source: "canopy".to_owned(),
+            items: BTreeSet::from([item.to_owned()]),
+        })
+        .unwrap();
+        assert!(bytes.len() <= total_bytes);
+        bytes.resize(total_bytes, b' ');
+        bytes
+    }
+
+    #[test]
+    fn staging_ledger_accepts_up_to_cap_and_rejects_oversized_or_non_regular() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sources = source_dir(tmp.path(), "canopy");
+        let cap = usize::try_from(MAX_LEDGER_BYTES).unwrap();
+
+        let exact_dir = sources.join("exact");
+        fs::create_dir_all(&exact_dir).unwrap();
+        fs::write(
+            exact_dir.join(LEDGER),
+            padded_ledger("skill:custom:app/exact", cap),
+        )
+        .unwrap();
+
+        let over_dir = sources.join("oversized");
+        fs::create_dir_all(&over_dir).unwrap();
+        fs::write(
+            over_dir.join(LEDGER),
+            padded_ledger("skill:custom:app/over", cap + 1),
+        )
+        .unwrap();
+
+        let missing_dir = sources.join("missing");
+        fs::create_dir_all(&missing_dir).unwrap();
+
+        let dir_ledger = sources.join("dir-ledger");
+        fs::create_dir_all(dir_ledger.join(LEDGER)).unwrap();
+
+        assert_eq!(read_ledger_bytes(&exact_dir).unwrap().len(), cap);
+        assert_eq!(
+            read_ledger_bytes(&over_dir).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            read_ledger_bytes(&missing_dir).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(read_ledger_bytes(&dir_ledger).is_err());
+
+        assert!(read_ledger(&over_dir).items.is_empty());
+        assert!(read_ledger(&missing_dir).items.is_empty());
+
+        let ledgers = read_ledgers_in_home(tmp.path(), "canopy");
+        assert_eq!(ledgers.len(), 1);
+        assert_eq!(ledgers["skill:custom:app/exact"], "exact");
+        assert!(!ledgers.contains_key("skill:custom:app/over"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_ledger_refuses_symlinks_across_staging_hierarchy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(outside.join("ext-wrap")).unwrap();
+        let ext_ledger = outside.join("ext-wrap").join(LEDGER);
+        fs::write(&ext_ledger, padded_ledger("skill:custom:app/ext", 128)).unwrap();
+
+        // File symlink at import.json inside a real wrapper directory.
+        let home_a = tmp.path().join("home-a");
+        let wrap_a = source_dir(&home_a, "canopy").join("wrap-a");
+        fs::create_dir_all(&wrap_a).unwrap();
+        std::os::unix::fs::symlink(&ext_ledger, wrap_a.join(LEDGER)).unwrap();
+        assert!(read_ledger_bytes(&wrap_a).is_err());
+        assert!(read_ledger(&wrap_a).items.is_empty());
+        assert!(read_ledgers_in_home(&home_a, "canopy").is_empty());
+
+        // Directory symlink at the wrapper plugin directory.
+        let home_b = tmp.path().join("home-b");
+        let src_b = source_dir(&home_b, "canopy");
+        fs::create_dir_all(&src_b).unwrap();
+        std::os::unix::fs::symlink(outside.join("ext-wrap"), src_b.join("linked")).unwrap();
+        assert!(read_ledger_bytes(&src_b.join("linked")).is_err());
+        assert!(read_ledgers_in_home(&home_b, "canopy").is_empty());
+
+        // Directory symlink at <home>/imports/canopy.
+        let home_c = tmp.path().join("home-c");
+        fs::create_dir_all(home_c.join(IMPORTS)).unwrap();
+        std::os::unix::fs::symlink(&outside, source_dir(&home_c, "canopy")).unwrap();
+        assert!(read_ledgers_in_home(&home_c, "canopy").is_empty());
+
+        // Directory symlink at <home>/imports.
+        let home_d = tmp.path().join("home-d");
+        let outside_imports = tmp.path().join("outside-imports");
+        fs::create_dir_all(outside_imports.join("canopy").join("ext-wrap")).unwrap();
+        fs::write(
+            outside_imports.join("canopy").join("ext-wrap").join(LEDGER),
+            padded_ledger("skill:custom:app/ext", 128),
+        )
+        .unwrap();
+        fs::create_dir_all(&home_d).unwrap();
+        std::os::unix::fs::symlink(&outside_imports, home_d.join(IMPORTS)).unwrap();
+        assert!(read_ledgers_in_home(&home_d, "canopy").is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn staging_ledger_refuses_junctions_and_reparse_points() {
+        fn create_junction(link: &Path, target: &Path) {
+            let status = std::os::windows::process::CommandExt::creation_flags(
+                std::process::Command::new("cmd.exe")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null()),
+                0x0800_0000,
+            )
+            .status()
+            .unwrap();
+            assert!(status.success());
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(outside.join("ext-wrap")).unwrap();
+        let ext_ledger = outside.join("ext-wrap").join(LEDGER);
+        fs::write(&ext_ledger, padded_ledger("skill:custom:app/ext", 128)).unwrap();
+
+        // Junction at the wrapper plugin directory.
+        let home_a = tmp.path().join("home-a");
+        let src_a = source_dir(&home_a, "canopy");
+        fs::create_dir_all(&src_a).unwrap();
+        let linked_wrap = src_a.join("linked");
+        create_junction(&linked_wrap, &outside.join("ext-wrap"));
+        assert!(read_ledger_bytes(&linked_wrap).is_err());
+        assert!(read_ledger(&linked_wrap).items.is_empty());
+        assert!(read_ledgers_in_home(&home_a, "canopy").is_empty());
+
+        // Junction at <home>/imports/canopy.
+        let home_b = tmp.path().join("home-b");
+        fs::create_dir_all(home_b.join(IMPORTS)).unwrap();
+        create_junction(&source_dir(&home_b, "canopy"), &outside);
+        assert!(read_ledgers_in_home(&home_b, "canopy").is_empty());
+
+        // Junction at <home>/imports.
+        let home_c = tmp.path().join("home-c");
+        let outside_imports = tmp.path().join("outside-imports");
+        fs::create_dir_all(outside_imports.join("canopy").join("ext-wrap")).unwrap();
+        fs::write(
+            outside_imports.join("canopy").join("ext-wrap").join(LEDGER),
+            padded_ledger("skill:custom:app/ext", 128),
+        )
+        .unwrap();
+        fs::create_dir_all(&home_c).unwrap();
+        create_junction(&home_c.join(IMPORTS), &outside_imports);
+        assert!(read_ledgers_in_home(&home_c, "canopy").is_empty());
+
+        // Junction at import.json inside a real wrapper directory.
+        let home_d = tmp.path().join("home-d");
+        let wrap_d = source_dir(&home_d, "canopy").join("wrap-d");
+        fs::create_dir_all(&wrap_d).unwrap();
+        create_junction(&wrap_d.join(LEDGER), &outside.join("ext-wrap"));
+        assert!(read_ledger_bytes(&wrap_d).is_err());
+        assert!(read_ledgers_in_home(&home_d, "canopy").is_empty());
+
+        // File symlink at import.json when symlink creation is permitted.
+        let home_e = tmp.path().join("home-e");
+        let wrap_e = source_dir(&home_e, "canopy").join("wrap-e");
+        fs::create_dir_all(&wrap_e).unwrap();
+        if std::os::windows::fs::symlink_file(&ext_ledger, wrap_e.join(LEDGER)).is_ok() {
+            assert!(read_ledger_bytes(&wrap_e).is_err());
+            assert!(read_ledger(&wrap_e).items.is_empty());
+            assert!(read_ledgers_in_home(&home_e, "canopy").is_empty());
+        }
     }
 }

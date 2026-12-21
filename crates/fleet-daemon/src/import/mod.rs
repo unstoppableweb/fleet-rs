@@ -426,15 +426,21 @@ impl ImportService {
             .into_iter()
             .map(|entry| (entry.config.name.to_string(), entry))
             .collect();
+        let home = &self.deps.paths.home;
+        let canonical_home = tokio::fs::canonicalize(home)
+            .await
+            .unwrap_or_else(|_| home.clone());
         let configured_staging = self.staging_dir(kind);
         let staging = tokio::fs::canonicalize(&configured_staging)
             .await
             .unwrap_or_else(|_| configured_staging.clone());
-        let dir = staging.clone();
-        let ledgers = tokio::task::spawn_blocking(move || wrapper::read_ledgers(&dir))
-            .await
-            .map_err(|e| ServiceError::internal(format!("ledger task failed: {e}")))?;
-        let home = &self.deps.paths.home;
+        let ledger_home = canonical_home.clone();
+        let source = kind.as_str();
+        let ledgers = tokio::task::spawn_blocking(move || {
+            wrapper::read_ledgers_in_home(&ledger_home, source)
+        })
+        .await
+        .map_err(|e| ServiceError::internal(format!("ledger task failed: {e}")))?;
         Ok(FleetView {
             index: ProjectIndex::build(&projects),
             projects,
@@ -443,9 +449,7 @@ impl ImportService {
             staging,
             configured_staging,
             ledgers,
-            home: tokio::fs::canonicalize(home)
-                .await
-                .unwrap_or_else(|_| home.clone()),
+            home: canonical_home,
             seeding: Self::seeding_supported(),
         })
     }
