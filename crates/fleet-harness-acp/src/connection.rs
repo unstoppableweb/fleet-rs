@@ -97,13 +97,10 @@ pub(crate) fn spawn_spec(
     let retired: std::collections::BTreeSet<std::ffi::OsString> = std::env::vars_os()
         .map(|(name, _)| name)
         .chain(edited_names.map(std::ffi::OsString::from))
-        .filter(|name| {
-            name.as_encoded_bytes()
-                .starts_with(OLD_SLOT_PREFIX.as_bytes())
-        })
+        .filter(|name| crate::env::env_key_starts_with(name, OLD_SLOT_PREFIX))
         .filter(|name| {
             !env.iter()
-                .rfind(|(key, _)| std::ffi::OsStr::new(key) == name)
+                .rfind(|(key, _)| crate::env::env_key_eq_os(std::ffi::OsStr::new(key), name))
                 .is_some_and(|(_, value)| value.is_none())
         })
         .collect();
@@ -1690,7 +1687,18 @@ pub(crate) mod tests {
         (conn, task)
     }
 
-    #[cfg(unix)]
+    #[cfg(windows)]
+    #[test]
+    fn wait_stdin_line_helper() {
+        if std::env::var_os("FLEET_ACP_WAIT_STDIN_LINE").is_none() {
+            return;
+        }
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        std::process::exit(0);
+    }
+
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn late_supervisor_reap_releases_the_connection_permit() {
         use crate::pool::{Placement, Pool};
@@ -1707,9 +1715,13 @@ pub(crate) mod tests {
         task.on_dead = Arc::new(move |key, id| on_reap.try_send((key.clone(), id)).unwrap());
         let mut done = task.done.subscribe();
         let supervisor = Supervisor::new();
-        let mut child = supervisor
-            .spawn(SpawnSpec::new("/bin/sh").args(["-c", "read -r line"]))
-            .unwrap();
+        #[cfg(unix)]
+        let spec = SpawnSpec::new("/bin/sh").args(["-c", "read -r line"]);
+        #[cfg(windows)]
+        let spec = SpawnSpec::new(std::env::current_exe().unwrap())
+            .args(["--exact", "connection::tests::wait_stdin_line_helper"])
+            .set_env("FLEET_ACP_WAIT_STDIN_LINE", "1");
+        let mut child = supervisor.spawn(spec).unwrap();
         let mut input = child.take_stdin().unwrap();
         conn.mark_dead();
         tokio::time::timeout(budget, async {

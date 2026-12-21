@@ -7,6 +7,7 @@
 //! process pool key (two sessions with different effective environments never
 //! share a process).
 
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 
 use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_ID_ENV};
@@ -14,15 +15,107 @@ use fleet_harness::EnvInherit;
 use fleet_proc::{EnvPolicy, SAFE_ENV_ALLOWLIST};
 use sha2::{Digest as _, Sha256};
 
+#[cfg(windows)]
+const WINDOWS_SAFE_ENV_ALLOWLIST: &[&str] = &[
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+];
+
+fn safe_env_allowlist() -> impl Iterator<Item = &'static str> {
+    #[cfg(windows)]
+    {
+        SAFE_ENV_ALLOWLIST
+            .iter()
+            .copied()
+            .chain(WINDOWS_SAFE_ENV_ALLOWLIST.iter().copied())
+    }
+    #[cfg(not(windows))]
+    {
+        SAFE_ENV_ALLOWLIST.iter().copied()
+    }
+}
+
+/// Compares environment variable names using ASCII folding on Windows.
+pub(crate) fn env_key_eq(a: &str, b: &str) -> bool {
+    env_key_eq_for(a, b, cfg!(windows))
+}
+
+fn env_key_eq_for(a: &str, b: &str, windows: bool) -> bool {
+    if windows {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+/// Compares `OsStr` environment variable names using ASCII folding on Windows.
+pub(crate) fn env_key_eq_os(a: &OsStr, b: &OsStr) -> bool {
+    if cfg!(windows) {
+        a.as_encoded_bytes()
+            .eq_ignore_ascii_case(b.as_encoded_bytes())
+    } else {
+        a == b
+    }
+}
+
+/// Checks whether `name` starts with `prefix` using ASCII folding on Windows.
+pub(crate) fn env_key_starts_with(name: &OsStr, prefix: &str) -> bool {
+    env_key_starts_with_for(name, prefix, cfg!(windows))
+}
+
+fn env_key_starts_with_for(name: &OsStr, prefix: &str, windows: bool) -> bool {
+    let bytes = name.as_encoded_bytes();
+    if windows {
+        bytes
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    } else {
+        bytes.starts_with(prefix.as_bytes())
+    }
+}
+
+/// Normalizes an environment key with ASCII uppercase folding on Windows.
+pub(crate) fn env_key_fold(key: &str) -> Cow<'_, str> {
+    env_key_fold_for(key, cfg!(windows))
+}
+
+fn env_key_fold_for(key: &str, windows: bool) -> Cow<'_, str> {
+    if windows {
+        Cow::Owned(key.to_ascii_uppercase())
+    } else {
+        Cow::Borrowed(key)
+    }
+}
+
+fn env_key_fold_bytes(key: &OsStr, windows: bool) -> Cow<'_, [u8]> {
+    let bytes = key.as_encoded_bytes();
+    if windows {
+        Cow::Owned(bytes.to_ascii_uppercase())
+    } else {
+        Cow::Borrowed(bytes)
+    }
+}
+
 /// Whether `name` is selected by `pattern`: an exact name, or a prefix when
 /// the pattern ends in `*` (`ANTHROPIC_*`).
 fn selects(pattern: &str, name: &OsStr) -> bool {
+    selects_for(pattern, name, cfg!(windows))
+}
+
+fn selects_for(pattern: &str, name: &OsStr, windows: bool) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
     match pattern.strip_suffix('*') {
-        Some(prefix) => name.starts_with(prefix),
-        None => name == pattern,
+        Some(prefix) => env_key_starts_with_for(OsStr::new(name), prefix, windows),
+        None => env_key_eq_for(name, pattern, windows),
     }
 }
 
@@ -56,7 +149,7 @@ impl InheritedEnv {
             EnvInherit::All => vars.collect(),
             EnvInherit::Minimal | EnvInherit::MinimalPlus(_) => vars
                 .filter(|(name, _)| {
-                    SAFE_ENV_ALLOWLIST.iter().any(|safe| selects(safe, name))
+                    safe_env_allowlist().any(|safe| selects(safe, name))
                         || agent_extra
                             .iter()
                             .chain(user_extra)
@@ -64,7 +157,15 @@ impl InheritedEnv {
                 })
                 .collect(),
         };
-        picked.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        if cfg!(windows) {
+            picked.sort_unstable_by(|a, b| {
+                env_key_fold_bytes(&a.0, true)
+                    .cmp(&env_key_fold_bytes(&b.0, true))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+        } else {
+            picked.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        }
         if matches!(policy, EnvInherit::All) {
             let mut hasher = Sha256::new();
             update(&mut hasher, &picked);
@@ -133,7 +234,7 @@ fn update(hasher: &mut Sha256, vars: &[(OsString, OsString)]) {
         if session_identity(k) {
             continue;
         }
-        hasher.update(k.as_encoded_bytes());
+        hasher.update(env_key_fold_bytes(k, cfg!(windows)).as_ref());
         hasher.update([0]);
         hasher.update(v.as_encoded_bytes());
         hasher.update([0]);
@@ -252,9 +353,8 @@ mod tests {
             EnvInherit::MinimalPlus(patterns) => patterns.as_slice(),
             EnvInherit::All => panic!("the default session inherits the full environment"),
         };
-        for pattern in SAFE_ENV_ALLOWLIST
-            .iter()
-            .copied()
+        for pattern in safe_env_allowlist()
+            .map(|pattern| -> &str { pattern })
             .chain(agent.env_inherit.iter().map(String::as_str))
             .chain(session_patterns.iter().map(String::as_str))
         {
@@ -317,5 +417,64 @@ mod tests {
         let b = InheritedEnv::resolve_from(&EnvInherit::All, &[], changed.into_iter());
         assert!(matches!(a, InheritedEnv::All { .. }));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn ascii_fold_rules_match_windows_keys_without_unicode_merging() {
+        assert!(selects_for("PATH", OsStr::new("Path"), true));
+        assert!(selects_for("SYSTEMROOT", OsStr::new("SystemRoot"), true));
+        assert!(selects_for(
+            "ANTHROPIC_*",
+            OsStr::new("anthropic_api_key"),
+            true
+        ));
+        assert!(!selects_for("PATH", OsStr::new("Path"), false));
+        assert!(!selects_for(
+            "ANTHROPIC_*",
+            OsStr::new("anthropic_api_key"),
+            false
+        ));
+        assert!(!selects_for("STRAßE", OsStr::new("STRASSE"), true));
+        assert!(!env_key_eq_for("STRAßE", "STRASSE", true));
+        assert_ne!(
+            env_key_fold_for("STRAßE", true),
+            env_key_fold_for("STRASSE", true)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_minimal_inherits_essential_mixed_case_vars_and_hashes_equally() {
+        let mixed = [
+            ("Path", r"C:\Windows\System32"),
+            ("SystemRoot", r"C:\Windows"),
+            ("WinDir", r"C:\Windows"),
+            ("ComSpec", r"C:\Windows\System32\cmd.exe"),
+            ("PathExt", ".COM;.EXE"),
+            ("UserProfile", r"C:\Users\u"),
+            ("AppData", r"C:\Users\u\AppData\Roaming"),
+            ("LocalAppData", r"C:\Users\u\AppData\Local"),
+            ("Temp", r"C:\Temp"),
+            ("Tmp", r"C:\Temp"),
+            ("UNLISTED_TOKEN", "hidden"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        let resolved = InheritedEnv::resolve_from(&EnvInherit::Minimal, &[], mixed);
+        let kept = resolved.names();
+        assert_eq!(kept.len(), 10, "{kept:?}");
+        assert!(!kept.iter().any(|k| k == "UNLISTED_TOKEN"));
+
+        let hash_of = |key: &str| {
+            let env = InheritedEnv::resolve_from(
+                &EnvInherit::Minimal,
+                &[],
+                std::iter::once((OsString::from(key), OsString::from(r"C:\bin"))),
+            );
+            let mut hasher = Sha256::new();
+            env.hash_into(&mut hasher);
+            hasher.finalize()
+        };
+        assert_eq!(hash_of("Path"), hash_of("PATH"));
     }
 }

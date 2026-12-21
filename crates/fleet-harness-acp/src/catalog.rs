@@ -17,8 +17,10 @@ use tokio::time::{Instant, timeout_at};
 use tokio_util::task::task_tracker::TaskTrackerToken;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+use crate::AcpAgentConfig;
 use crate::driver::Changed;
-use crate::{AcpAgentConfig, checked_fleet_home, private_level};
+#[cfg(not(windows))]
+use crate::{checked_fleet_home, private_level};
 
 type Key = (CompactString, [u8; 32]);
 const WORKERS: usize = 2;
@@ -231,16 +233,36 @@ struct Scratch(PathBuf, #[cfg(all(test, unix))] Option<tests::Gate>);
 
 impl Scratch {
     fn create(home: &Path, #[cfg(all(test, unix))] hooks: &Cleanup) -> Option<Self> {
-        let mut dir = checked_fleet_home(home).ok()?;
-        for level in ["acp", "catalog"] {
-            dir.push(level);
-            private_level(&dir).ok()?;
-        }
-        dir.push(OperationId::new().to_string());
-        let builder = &mut std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
-        builder.create(&dir).ok()?;
+        #[cfg(windows)]
+        let dir = {
+            let abs_home = std::path::absolute(home).ok()?;
+            let home_h = fleet_core::win_fs::open_dir_walk_no_follow(&abs_home).ok()?;
+            fleet_core::win_fs::ensure_handle_on_local_disk(&home_h).ok()?;
+            drop(home_h);
+            fleet_core::win_ipc_acl::ensure_private_dir(&abs_home).ok()?;
+            let mut dir = abs_home;
+            for level in ["acp", "catalog"] {
+                dir.push(level);
+                fleet_core::win_ipc_acl::ensure_private_dir(&dir).ok()?;
+            }
+            dir.push(OperationId::new().to_string());
+            fleet_core::win_ipc_acl::ensure_private_dir(&dir).ok()?;
+            dir
+        };
+        #[cfg(not(windows))]
+        let dir = {
+            let mut dir = checked_fleet_home(home).ok()?;
+            for level in ["acp", "catalog"] {
+                dir.push(level);
+                private_level(&dir).ok()?;
+            }
+            dir.push(OperationId::new().to_string());
+            let builder = &mut std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
+            builder.create(&dir).ok()?;
+            dir
+        };
         let home = Self(
             dir,
             #[cfg(all(test, unix))]
@@ -248,9 +270,28 @@ impl Scratch {
         );
         #[cfg(unix)]
         crate::plugin_dir::clear_acl(&home.0).ok()?;
+        #[cfg(not(windows))]
         private_level(&home.0).ok()?;
         Some(home)
     }
+}
+
+#[cfg(windows)]
+fn catalog_env(home: &Path) -> EnvPolicy {
+    let mut policy = EnvPolicy::clean()
+        .set("HOME", home)
+        .set("USERPROFILE", home);
+    for key in ["SYSTEMROOT", "WINDIR"] {
+        if let Some(val) = std::env::var_os(key) {
+            policy = policy.set(key, val);
+        }
+    }
+    policy
+}
+
+#[cfg(not(windows))]
+fn catalog_env(home: &Path) -> EnvPolicy {
+    EnvPolicy::clean().set("HOME", home)
 }
 
 impl Drop for Scratch {
@@ -303,7 +344,7 @@ async fn probe(
             .args(&agent.catalog_args)
             .arg("--fleet-catalog-v1")
             .arg(agent.id.as_str())
-            .env(EnvPolicy::clean().set("HOME", &home.0))
+            .env(catalog_env(&home.0))
             .cwd(&home.0)
             .stdin(StdioMode::Null)
             .stderr(StdioMode::Null)
@@ -459,27 +500,109 @@ fn parse(bytes: &[u8]) -> Option<Vec<SelectTemplate>> {
 }
 
 #[cfg(test)]
+#[test]
+fn static_select_choice_limit() {
+    let choices: Vec<_> = (0..1025)
+        .map(|index| serde_json::json!({"value": index.to_string(), "name": "Choice"}))
+        .collect();
+    let offers = |count: usize| {
+        let doc = serde_json::json!({"version": 1, "configOptions": [{
+            "id": "extra", "name": "Extra", "type": "select", "category": "model",
+            "options": &choices[..count]
+        }]});
+        parse(doc.to_string().as_bytes())
+    };
+    assert!(offers(1024).is_some());
+    assert!(offers(1025).is_none());
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn windows_scratch_home_enforces_private_dacl() {
+        let home = tempfile::tempdir().expect("create catalog test home");
+        assert!(Scratch::create(&home.path().join("missing")).is_none());
+
+        let scratch = Scratch::create(home.path()).expect("create Windows scratch home");
+        let leaf = scratch.0.clone();
+        let acp_dir = home.path().join("acp");
+        let catalog_dir = acp_dir.join("catalog");
+        for dir in [&acp_dir, &catalog_dir, &leaf] {
+            let handle = fleet_core::win_fs::open_dir_walk_no_follow(dir)
+                .expect("open scratch directory without reparse");
+            fleet_core::win_ipc_acl::verify_private_handle(&handle, true)
+                .expect("scratch directory must carry owner-only DACL");
+        }
+
+        let policy = catalog_env(&leaf);
+        let mut cmd = tokio::process::Command::new("unused");
+        policy.apply(&mut cmd);
+        let env: HashMap<_, _> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(std::ffi::OsStr::to_os_string)))
+            .collect();
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("HOME")),
+            Some(&Some(leaf.as_os_str().to_os_string()))
+        );
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("USERPROFILE")),
+            Some(&Some(leaf.as_os_str().to_os_string()))
+        );
+        if std::env::var_os("SYSTEMROOT").is_some() {
+            assert!(env.contains_key(std::ffi::OsStr::new("SYSTEMROOT")));
+        }
+
+        drop(scratch);
+        assert!(!leaf.exists(), "scratch leaf must be removed on drop");
+    }
+
+    #[test]
+    fn windows_scratch_home_refuses_junction_root() {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let root = tempfile::tempdir().expect("create junction test root");
+        let target = root.path().join("target");
+        let junction = root.path().join("junction-home");
+        std::fs::create_dir(&target).expect("create target dir");
+        let status = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "New-Item -ItemType Junction -Path $env:FLEET_JUNC_PATH -Target $env:FLEET_JUNC_TARGET | Out-Null",
+            ])
+            .env("FLEET_JUNC_PATH", &junction)
+            .env("FLEET_JUNC_TARGET", &target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .expect("create junction via PowerShell");
+        assert!(status.success(), "junction creation failed: {status}");
+
+        let created = Scratch::create(&junction);
+        let _ = std::fs::remove_dir(&junction);
+        assert!(created.is_none(), "junction home must be refused");
+        assert!(
+            !target.join("acp").exists(),
+            "refused junction must not write into target"
+        );
+    }
+}
+
+#[cfg(test)]
 #[cfg(unix)]
 mod tests {
     use super::*;
     use std::sync::mpsc;
     use tokio::time::advance;
-
-    #[test]
-    fn static_select_choice_limit() {
-        let choices: Vec<_> = (0..1025)
-            .map(|index| serde_json::json!({"value": index.to_string(), "name": "Choice"}))
-            .collect();
-        let offers = |count: usize| {
-            let doc = serde_json::json!({"version": 1, "configOptions": [{
-                "id": "extra", "name": "Extra", "type": "select", "category": "model",
-                "options": &choices[..count]
-            }]});
-            parse(doc.to_string().as_bytes())
-        };
-        assert!(offers(1024).is_some());
-        assert!(offers(1025).is_none());
-    }
 
     #[derive(Debug)]
     pub(super) struct Gate {

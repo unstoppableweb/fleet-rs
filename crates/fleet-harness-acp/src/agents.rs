@@ -236,6 +236,11 @@ pub struct KnownAgentCaps {
 #[cfg(feature = "test-support")]
 pub type SteerInputGate = Arc<parking_lot::Mutex<Option<(Sender<()>, Receiver<()>)>>>;
 
+#[cfg(windows)]
+type ExecutableId = fleet_core::win_fs::StableFileId;
+#[cfg(not(windows))]
+type ExecutableId = (u64, u64);
+
 /// How to launch and talk to one ACP agent.
 #[derive(Clone)]
 #[non_exhaustive]
@@ -269,7 +274,7 @@ pub struct AcpAgentConfig {
     pub required_account_proxy: Option<(EndpointApi, Option<CompactString>)>,
     pub(crate) routed: Option<Arc<Self>>,
     pub(crate) ri_fleet_home: Option<PathBuf>,
-    ri_executable: Option<(PathBuf, (u64, u64))>,
+    ri_executable: Option<(PathBuf, ExecutableId)>,
     /// Sessions multiplexed on one process before spilling to another.
     pub max_sessions_per_process: u32,
     pub(crate) peer_request_window_configured: bool,
@@ -842,28 +847,47 @@ fn shell_word(word: &str) -> String {
 
 /// `<prefix>/node_modules/<package>/<bin>` as a string argument.
 fn npm_bin_path(prefix: &Path, package: &str, bin: &str) -> String {
-    prefix
-        .join("node_modules")
-        .join(package)
-        .join(bin)
-        .to_string_lossy()
-        .into_owned()
+    let mut path = prefix.join("node_modules");
+    for part in package.split('/').chain(bin.split('/')) {
+        path.push(part);
+    }
+    path.to_string_lossy().into_owned()
 }
 
-fn executable_identity(path: &Path) -> std::io::Result<(PathBuf, (u64, u64))> {
-    let path = path.canonicalize()?;
-    let metadata = path.metadata()?;
-    if !metadata.is_file() {
-        return Err(std::io::ErrorKind::InvalidInput.into());
+fn executable_identity(path: &Path) -> std::io::Result<(PathBuf, ExecutableId)> {
+    #[cfg(windows)]
+    {
+        let abs = std::path::absolute(path)?;
+        let file = fleet_core::win_fs::open_file_walk_no_follow(
+            &abs,
+            fleet_core::win_fs::FILE_READ_ATTRIBUTES,
+            fleet_core::win_fs::SHARE_ALL,
+        )?;
+        fleet_core::win_fs::ensure_handle_on_local_disk(&file)?;
+        let info = fleet_core::win_fs::file_identity(&file)?;
+        if info.is_dir() || info.is_reparse_point() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let identity = info.stable_id()?;
+        let final_path = fleet_core::win_fs::handle_final_path(&file)?;
+        Ok((final_path, identity))
     }
-    #[cfg(unix)]
-    let identity = {
-        use std::os::unix::fs::MetadataExt as _;
-        (metadata.dev(), metadata.ino())
-    };
-    #[cfg(not(unix))]
-    let identity = (0, 0);
-    Ok((path, identity))
+    #[cfg(not(windows))]
+    {
+        let path = path.canonicalize()?;
+        let metadata = path.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt as _;
+            (metadata.dev(), metadata.ino())
+        };
+        #[cfg(not(unix))]
+        let identity = (0, 0);
+        Ok((path, identity))
+    }
 }
 
 #[cfg(test)]
@@ -896,9 +920,12 @@ mod tests {
         assert_eq!(cfg.id, "claude-acp");
         assert_eq!(cfg.version, "0.100.0");
         assert_eq!(cfg.command, PathBuf::from("/usr/bin/node"));
+        assert_eq!(cfg.args.len(), 1);
         assert_eq!(
-            cfg.args,
-            vec!["/opt/fleet/acp/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js"]
+            Path::new(&cfg.args[0]),
+            Path::new(
+                "/opt/fleet/acp/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js"
+            )
         );
         assert_eq!(cfg.max_sessions_per_process, 16);
         assert!(cfg.known.resume && cfg.known.mcp_http);
@@ -910,7 +937,7 @@ mod tests {
         let cfg = AcpAgentConfig::codex_acp("node", Path::new("/p"));
         assert_eq!(cfg.id, "codex-acp");
         assert_eq!(cfg.version, "2.5.0");
-        assert!(cfg.args[0].ends_with("@agentclientprotocol/codex-acp/dist/index.js"));
+        assert!(Path::new(&cfg.args[0]).ends_with("@agentclientprotocol/codex-acp/dist/index.js"));
         assert_eq!(cfg.env_inherit, ["OPENAI_*", "CODEX_*"]);
     }
 
@@ -999,5 +1026,66 @@ mod tests {
         let cfg = AcpAgentConfig::new("x", "/bin/x").env("TOKEN", "hunter2");
         let dbg = format!("{cfg:?}");
         assert!(dbg.contains("TOKEN") && !dbg.contains("hunter2"));
+    }
+
+    #[test]
+    fn ri_executable_identity_detects_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("ri.exe");
+        let other = dir.path().join("other.exe");
+        std::fs::write(&bin, b"first").unwrap();
+        std::fs::write(&other, b"second").unwrap();
+        assert!(executable_identity(dir.path()).is_err());
+
+        let agent = AcpAgentConfig::ri(&bin, dir.path());
+        assert!(agent.launch_command().is_ok());
+
+        let moved = dir.path().join("moved.exe");
+        std::fs::rename(&bin, &moved).unwrap();
+        std::fs::rename(&other, &bin).unwrap();
+        assert!(agent.launch_command().is_err());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            use std::process::{Command, Stdio};
+
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let link = dir.path().join("ri-link.exe");
+            match std::os::windows::fs::symlink_file(&moved, &link) {
+                Ok(()) => {
+                    assert!(
+                        executable_identity(&link).is_err(),
+                        "symlinked executable must be refused"
+                    );
+                }
+                Err(err) if err.raw_os_error() == Some(1314) => {}
+                Err(err) => panic!("unexpected symlink error: {err}"),
+            }
+
+            let real_dir = dir.path().join("real-dir");
+            let junc_dir = dir.path().join("junc-dir");
+            std::fs::create_dir(&real_dir).unwrap();
+            std::fs::write(real_dir.join("ri.exe"), b"target").unwrap();
+            let status = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "New-Item -ItemType Junction -Path $env:FLEET_JUNC_PATH -Target $env:FLEET_JUNC_TARGET | Out-Null",
+                ])
+                .env("FLEET_JUNC_PATH", &junc_dir)
+                .env("FLEET_JUNC_TARGET", &real_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .unwrap();
+            assert!(status.success(), "junction creation failed: {status}");
+            let res = executable_identity(&junc_dir.join("ri.exe"));
+            let _ = std::fs::remove_dir(&junc_dir);
+            assert!(res.is_err(), "executable behind a junction must be refused");
+        }
     }
 }

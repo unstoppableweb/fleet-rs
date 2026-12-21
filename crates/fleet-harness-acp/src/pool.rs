@@ -82,17 +82,17 @@ impl PoolKey {
         inherited: &InheritedEnv,
     ) -> Self {
         // Later edits win; sorted so ordering never splits a pool.
-        let mut merged: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+        let mut merged: BTreeMap<std::borrow::Cow<'_, str>, Option<&str>> = BTreeMap::new();
         for (k, v) in &agent.env {
-            merged.insert(k, Some(v));
+            merged.insert(crate::env::env_key_fold(k), Some(v));
         }
         for (k, v) in env {
-            merged.insert(k, v.as_deref());
+            merged.insert(crate::env::env_key_fold(k), v.as_deref());
         }
         let mut hasher = Sha256::new();
         inherited.hash_into(&mut hasher);
         for (k, v) in merged {
-            if crate::env::session_identity(k.as_ref()) {
+            if crate::env::session_identity(k.as_ref().as_ref()) {
                 continue;
             }
             hasher.update(k.as_bytes());
@@ -1020,8 +1020,12 @@ mod tests {
         tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer))
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
-        for (command, ok) in [("true".into(), true), (dir.path().join("absent"), false)] {
-            let agent = Arc::new(AcpAgentConfig::new("synthetic", command));
+        let (ok_cmd, ok_args) = noop_command();
+        for (command, args, ok) in [
+            (ok_cmd, ok_args, true),
+            (dir.path().join("absent"), Vec::new(), false),
+        ] {
+            let agent = Arc::new(AcpAgentConfig::new("synthetic", command).args(args));
             let result = Box::pin(pool.acquire_with_open_id(
                 test_placement(&agent, None),
                 None,
@@ -1104,6 +1108,60 @@ mod tests {
         assert!(!router.eligible(true));
     }
 
+    #[test]
+    fn noop_child() {}
+
+    fn noop_command() -> (PathBuf, Vec<String>) {
+        #[cfg(windows)]
+        {
+            (
+                std::env::current_exe().unwrap(),
+                vec!["--exact".into(), "pool::tests::noop_child".into()],
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            ("true".into(), Vec::new())
+        }
+    }
+
+    fn noop_agent(id: &str) -> AcpAgentConfig {
+        let (cmd, args) = noop_command();
+        AcpAgentConfig::new(id, cmd).args(args)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pool_key_merges_windows_ascii_case_env_edits() {
+        let base = AcpAgentConfig::new("a", r"C:\bin\a.exe").env("Path", r"C:\first");
+        let k1 = PoolKey::new(
+            &base,
+            PermissionMode::Ask,
+            &[("PATH".into(), Some(r"C:\second".into()))],
+            &InheritedEnv::Vars(Vec::new()),
+        );
+        let k2 = PoolKey::new(
+            &AcpAgentConfig::new("a", r"C:\bin\a.exe"),
+            PermissionMode::Ask,
+            &[("path".into(), Some(r"C:\second".into()))],
+            &InheritedEnv::Vars(Vec::new()),
+        );
+        assert_eq!(k1, k2);
+        let k_sharp = PoolKey::new(
+            &AcpAgentConfig::new("a", r"C:\bin\a.exe"),
+            PermissionMode::Ask,
+            &[("STRAßE".into(), Some("1".into()))],
+            &InheritedEnv::Vars(Vec::new()),
+        );
+        let k_double = PoolKey::new(
+            &AcpAgentConfig::new("a", r"C:\bin\a.exe"),
+            PermissionMode::Ask,
+            &[("STRASSE".into(), Some("1".into()))],
+            &InheritedEnv::Vars(Vec::new()),
+        );
+        assert_ne!(k_sharp, k_double);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn policy_growth_before_spawn_keeps_the_new_child_reusable() {
         let supervisor = Supervisor::new();
@@ -1116,7 +1174,7 @@ mod tests {
                 .insert("FLEET_TEST_SYNTHETIC_LATE_REMOVAL".into());
         }));
         let agent = Arc::new(
-            AcpAgentConfig::new("synthetic", "true")
+            noop_agent("synthetic")
                 .max_sessions_per_process(2)
                 .with_test_request_window(1, 1024),
         );
@@ -1157,7 +1215,7 @@ mod tests {
         let names = fleet_harness::endpoint::GatewayEnvNames::default();
         pool.gateway_env().bind(&names).unwrap();
         let agent = Arc::new(
-            AcpAgentConfig::new("synthetic", "true")
+            noop_agent("synthetic")
                 .max_sessions_per_process(2)
                 .with_test_request_window(1, 1024),
         );
@@ -1182,7 +1240,7 @@ mod tests {
     async fn draining_placements_do_not_charge_other_keys() {
         let supervisor = Supervisor::new();
         let pool = test_pool(supervisor.clone());
-        let agent = Arc::new(AcpAgentConfig::new("synthetic", "true"));
+        let agent = Arc::new(noop_agent("synthetic"));
         let draining = test_connections(&pool, &agent, MAX_POOLED_CHILDREN_PER_KEY);
         for conn in &draining {
             conn.retire();
@@ -1321,7 +1379,7 @@ mod tests {
         let supervisor = Supervisor::new();
         let pool = test_pool(supervisor.clone());
         let agent = Arc::new(
-            AcpAgentConfig::new("synthetic-agent", "true")
+            noop_agent("synthetic-agent")
                 .max_sessions_per_process(2)
                 .with_test_request_window(1, 1024),
         );

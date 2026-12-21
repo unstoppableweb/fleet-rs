@@ -39,8 +39,73 @@ use fleet_proc::{ShutdownLadder, Supervisor};
 #[path = "support/questions.rs"]
 mod questions;
 
+#[cfg(not(windows))]
 #[path = "../../../tests/support/inline_attachment.rs"]
 mod inline_attachment;
+
+#[cfg(windows)]
+mod inline_attachment {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use fleet_core::SessionId;
+    use fleet_core::attachment::{Attachment, AttachmentKind, paths::PreparedAttachment};
+    use fleet_core::event::{ContentBlock, TurnInput};
+
+    pub(super) const ENCODED: &str = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+    const IMAGE: &[u8] =
+        b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x01L\0;";
+
+    pub(super) fn prepared(
+        home: &Path,
+        owner: SessionId,
+        name: &str,
+        swap: bool,
+    ) -> (PathBuf, TurnInput) {
+        let canonical = home.canonicalize().unwrap();
+        let base = canonical
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .map_or_else(|| canonical.clone(), PathBuf::from);
+        let dir = base.join("attachments").join(owner.to_string());
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        fs::write(&path, IMAGE).unwrap();
+        let mut copy =
+            PreparedAttachment::bind(&base, owner, &path, fs::File::open(&path).unwrap()).unwrap();
+        if swap {
+            copy.set_before_read(|path| {
+                let err = fs::rename(path, path.with_extension("blocked"))
+                    .expect_err("Windows SHARE_NO_DELETE must refuse rename during read");
+                assert_eq!(
+                    err.raw_os_error(),
+                    Some(32),
+                    "expected sharing violation: {err}"
+                );
+                fs::write(path.with_extension("original"), b"")
+            });
+        }
+        let mut input = TurnInput::blocks(vec![ContentBlock::attached(
+            path.to_str().unwrap(),
+            Attachment {
+                name: name.into(),
+                kind: AttachmentKind::Image,
+                mime: "image/gif".into(),
+                size: IMAGE.len() as u64,
+            },
+        )]);
+        input.meta.add_copy(copy);
+        (path, input)
+    }
+}
+
+fn work_path(name: &str) -> String {
+    if cfg!(windows) {
+        format!("C:/work/{name}")
+    } else {
+        format!("/work/{name}")
+    }
+}
 
 async fn attachment_frame(name: &str, inline: bool, swap: bool) -> (PathBuf, serde_json::Value) {
     let home = tempfile::tempdir().unwrap();
@@ -84,13 +149,14 @@ async fn inline_attachment_delivers_prepared_bytes() {
 
 #[tokio::test]
 async fn attachment_uri_preserves_the_native_filename() {
+    #[cfg(not(windows))]
+    let (name, suffix) = ("colors #?%20.gif", "/colors%20%23%3F%2520.gif");
+    #[cfg(windows)]
+    let (name, suffix) = ("colors #%20.gif", "/colors%20%23%2520.gif");
     for inline in [false, true] {
-        let (path, block) = attachment_frame("colors #?%20.gif", inline, false).await;
+        let (path, block) = attachment_frame(name, inline, false).await;
         let uri = block["uri"].as_str().unwrap();
-        assert!(
-            uri.ends_with("/colors%20%23%3F%2520.gif"),
-            "encoded filename: {uri}"
-        );
+        assert!(uri.ends_with(suffix), "encoded filename: {uri}");
         assert_eq!(url::Url::parse(uri).unwrap().to_file_path().unwrap(), path);
     }
 }
@@ -139,7 +205,7 @@ fn spec(agent: &str) -> SessionSpec {
     spec
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn acp_shell_inherits_only_its_session_identity() {
     let single = mock("mock")
@@ -1709,14 +1775,17 @@ async fn a_changed_tool_call_is_shown_before_the_automatic_allow() {
     s.permission_mode = PermissionMode::FullAccess;
     let (session, mut stream) = open_spec(&driver, s).await.unwrap();
     let events = run_turn(&session, &mut stream, "askchanged").await;
-    let shown = events.iter().position(|e| matches!(
-        e,
-        EventKind::ItemUpserted { item } if matches!(
-            &item.body,
-            ItemBody::ToolCall(call)
-                if call.title.contains("Write other file") && call.title.contains("/work/other.txt")
+    let target = work_path("other.txt");
+    let shown = events.iter().position(|e| {
+        matches!(
+            e,
+            EventKind::ItemUpserted { item } if matches!(
+                &item.body,
+                ItemBody::ToolCall(call)
+                    if call.title.contains("Write other file") && call.title.contains(&target)
+            )
         )
-    ));
+    });
     let approved = events.iter().position(|e| {
         matches!(
             e,
@@ -2075,7 +2144,7 @@ async fn a_replayed_request_for_a_finished_tool_is_never_allowed_automatically()
 /// that moves the target has the moved item queued before the allow.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_shown_tool_names_its_target_before_an_automatic_allow() {
-    for (moved, target) in [(false, "/work/x.txt"), (true, "/work/y.txt")] {
+    for (moved, target) in [(false, work_path("x.txt")), (true, work_path("y.txt"))] {
         let mut agent = mock("mock").env("MOCK_MODES", "1");
         if moved {
             agent = agent.env("MOCK_ASK_MOVE", "1");
@@ -2090,7 +2159,7 @@ async fn the_shown_tool_names_its_target_before_an_automatic_allow() {
             EventKind::ItemUpserted { item } if matches!(
                 &item.body,
                 ItemBody::ToolCall(call)
-                    if call.title.contains(target) && call.status == ToolStatus::AwaitingApproval
+                    if call.title.contains(&target) && call.status == ToolStatus::AwaitingApproval
             )
         ));
         let approved = events.iter().position(|e| {
@@ -5042,6 +5111,7 @@ fn log_text(log: &tempfile::NamedTempFile) -> String {
     std::fs::read_to_string(log.path()).unwrap()
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn ri_refuses_static_headers_on_a_direct_endpoint_before_launch() {
     let log = tempfile::NamedTempFile::new().unwrap();
@@ -5074,6 +5144,7 @@ async fn ri_refuses_static_headers_on_a_direct_endpoint_before_launch() {
     ));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn ri_rejects_a_non_chat_endpoint_before_mapping() {
     let home = tempfile::tempdir().unwrap();
@@ -5169,7 +5240,6 @@ async fn routed_rpc_errors_report_the_failed_operation() {
     driver.shutdown().await;
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn acp_routed_error_text_is_fixed_for_mode_changes() {
     const MARKER: &str = "http://127.0.0.1:1/v1/mode-marker";
@@ -5211,6 +5281,7 @@ fn routed_spec(id: &str) -> SessionSpec {
     request
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn ri_uses_typed_endpoint_env_without_setting_mode() {
     let log = tempfile::NamedTempFile::new().unwrap();
@@ -6458,11 +6529,26 @@ async fn env_report(driver: &AcpDriver, spec: SessionSpec, names: &str) -> Strin
 async fn agent_processes_do_not_inherit_the_daemons_environment() {
     let (driver, supervisor) = driver(vec![mock("mock")]);
     // Minimal: PATH (safe set) yes, CARGO_PKG_NAME no.
-    let report = env_report(&driver, spec("mock"), "CARGO_PKG_NAME,PATH").await;
-    assert!(
-        report.starts_with("CARGO_PKG_NAME=unset;PATH=/"),
-        "{report}"
-    );
+    #[cfg(not(windows))]
+    {
+        let report = env_report(&driver, spec("mock"), "CARGO_PKG_NAME,PATH").await;
+        assert!(
+            report.starts_with("CARGO_PKG_NAME=unset;PATH=/"),
+            "{report}"
+        );
+    }
+    #[cfg(windows)]
+    {
+        let report = env_report(&driver, spec("mock"), "CARGO_PKG_NAME,PATH,SYSTEMROOT").await;
+        let rest = report
+            .strip_prefix("CARGO_PKG_NAME=unset;PATH=")
+            .unwrap_or_else(|| panic!("{report}"));
+        let (path_val, sys_val) = rest
+            .rsplit_once(";SYSTEMROOT=")
+            .unwrap_or_else(|| panic!("{report}"));
+        assert!(!path_val.is_empty() && path_val != "unset", "{report}");
+        assert!(!sys_val.is_empty() && sys_val != "unset", "{report}");
+    }
 
     // The session can widen it by name or prefix; that is a different
     // effective environment, hence a different process.

@@ -548,7 +548,9 @@ fn valid_proxy_mapping(mapping: &EndpointEnvMapping, windows: bool, env_key: Opt
             };
             [bearer, api_key].into_iter().flatten().all(|name| {
                 valid(name) && url != name.as_str() && (!windows || !url.eq_ignore_ascii_case(name))
-            }) && env_key.is_none_or(|key| key == "PATH" || valid(key))
+            }) && env_key.is_none_or(|key| {
+                key == "PATH" || (windows && key.eq_ignore_ascii_case("PATH")) || valid(key)
+            })
         }
         _ => true,
     }
@@ -601,15 +603,20 @@ pub(crate) fn launch_env(
         env.extend(mapping.env_edits(endpoint));
     }
     let route_len = env.len();
-    let agent_path = agent.env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v);
+    let agent_path = agent
+        .env
+        .iter()
+        .rfind(|(k, _)| crate::env::env_key_eq(k, "PATH"))
+        .map(|(_, v)| v);
     let ferric_bin = edits
         .iter()
-        .find(|(key, _)| key == "FERRIC_HOME")
+        .rfind(|(key, _)| crate::env::env_key_eq(key, "FERRIC_HOME"))
         .and_then(|(_, value)| value.as_deref())
         .map(|home| std::path::Path::new(home).join("bin"));
     for (key, value) in edits {
-        let value = match (key.as_str(), value, agent_path, ferric_bin.as_ref()) {
-            ("PATH", Some(path), Some(agent_path), Some(bin)) => {
+        let is_path = crate::env::env_key_eq(key, "PATH");
+        let value = match (is_path, value, agent_path, ferric_bin.as_ref()) {
+            (true, Some(path), Some(agent_path), Some(bin)) => {
                 let dirs: Vec<_> = std::env::split_paths(agent_path).collect();
                 if !dirs.iter().all(|entry| valid_path_entry(entry)) {
                     return Err(HarnessError::Unavailable(
@@ -625,7 +632,7 @@ pub(crate) fn launch_env(
                 .ok_or_else(|| HarnessError::Unavailable("Cannot join custom ACP PATH".into()))?;
                 Some(path)
             }
-            ("PATH", _, Some(_), None) => continue,
+            (true, _, Some(_), None) => continue,
             _ => value.clone(),
         };
         env.push((key.clone(), value));
@@ -1345,20 +1352,51 @@ mod close_retry_tests {
         assert!(!home.path().join("acp").exists());
     }
 
-    #[cfg(unix)]
+    #[cfg(windows)]
+    #[test]
+    fn check_recovery_env_helper() {
+        let Some(marker) = std::env::var_os("FLEET_ACP_RECOVERY_MARKER") else {
+            return;
+        };
+        let ok = std::env::var_os(SESSION_ID_ENV).is_none()
+            && std::env::var_os(SESSION_CREDENTIAL_ENV).is_none()
+            && std::env::var_os(SESSION_HOME_ENV).as_deref() == Some(std::ffi::OsStr::new("probe"));
+        if ok {
+            let _ = std::fs::write(marker, b"");
+            std::process::exit(0);
+        }
+        std::process::exit(1);
+    }
+
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn native_close_recovery_strips_session_identity() {
         let home = tempfile::tempdir().unwrap();
         let marker = home.path().join("checked");
-        let script = r#"
-            test -z "${FLEET_SESSION_ID+x}" &&
-            test -z "${FLEET_SESSION_CREDENTIAL+x}" &&
-            test "$FLEET_SESSION_HOME" = probe && : > "$1"
-        "#;
-        let agent = AcpAgentConfig::new("fixture", "/bin/sh")
-            .args(["-c", script, "fixture", marker.to_str().unwrap()])
-            .env("FLEET_SESSION_ID", "stale")
-            .env("FLEET_SESSION_CREDENTIAL", "stale");
+        #[cfg(unix)]
+        let agent = {
+            let script = r#"
+                test -z "${FLEET_SESSION_ID+x}" &&
+                test -z "${FLEET_SESSION_CREDENTIAL+x}" &&
+                test "$FLEET_SESSION_HOME" = probe && : > "$1"
+            "#;
+            AcpAgentConfig::new("fixture", "/bin/sh").args([
+                "-c",
+                script,
+                "fixture",
+                marker.to_str().unwrap(),
+            ])
+        };
+        #[cfg(windows)]
+        let agent = AcpAgentConfig::new("fixture", std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "driver::close_retry_tests::check_recovery_env_helper",
+            ])
+            .env("FLEET_ACP_RECOVERY_MARKER", marker.to_str().unwrap());
+        let agent = agent
+            .env("FLEET_SESSION_ID", "old")
+            .env("FLEET_SESSION_CREDENTIAL", "old");
         let driver = AcpDriver::new(AcpDriverConfig::new().agent(agent));
         let mut spec = SessionSpec::new(SessionId::new(), HarnessKind::Acp, home.path().into());
         spec.env_inherit = fleet_harness::EnvInherit::All;

@@ -347,10 +347,21 @@ fn valid_package_bin(bin: &str) -> bool {
 fn valid_binary_cmd(cmd: &str) -> bool {
     cmd.strip_prefix("./").is_some_and(|rest| {
         !rest.is_empty()
+            && !rest.contains('\\')
             && Path::new(rest)
                 .components()
                 .all(|c| matches!(c, Component::Normal(_)))
     })
+}
+
+fn push_posix_rel(base: &Path, rel: &str) -> PathBuf {
+    let mut path = base.to_path_buf();
+    for part in rel.strip_prefix("./").unwrap_or(rel).split('/') {
+        if !part.is_empty() {
+            path.push(part);
+        }
+    }
+    path
 }
 
 impl RegistryAgent {
@@ -367,7 +378,7 @@ impl RegistryAgent {
             Distribution::Npx {
                 package, args, env, ..
             } => {
-                let root = layout.npm_prefix.join("node_modules").join(package);
+                let root = push_posix_rel(&layout.npm_prefix.join("node_modules"), package);
                 let bin = read_package_bin(&root, package).map_err(unresolvable)?;
                 if !valid_package_bin(&bin) {
                     return Err(unresolvable(format!(
@@ -378,7 +389,7 @@ impl RegistryAgent {
                     .inherit_env(preset_inherit(&self.id).iter().copied())
                     .display_name(&self.name)
                     .version(&self.version)
-                    .args([root.join(bin).to_string_lossy().into_owned()])
+                    .args([push_posix_rel(&root, &bin).to_string_lossy().into_owned()])
                     .args(args.iter().cloned());
                 for (k, v) in env {
                     cfg = cfg.env(k, v);
@@ -389,12 +400,10 @@ impl RegistryAgent {
                 let target = targets.get(&layout.platform).ok_or_else(|| {
                     unresolvable(format!("no binary for platform `{}`", layout.platform))
                 })?;
-                let rel = target.cmd.trim_start_matches("./");
-                let command = layout
-                    .binary_root
-                    .join(&self.id)
-                    .join(&self.version)
-                    .join(rel);
+                let command = push_posix_rel(
+                    &layout.binary_root.join(&self.id).join(&self.version),
+                    &target.cmd,
+                );
                 let mut cfg = AcpAgentConfig::new(self.id.as_str(), command)
                     .display_name(&self.name)
                     .version(&self.version)
@@ -468,7 +477,7 @@ mod tests {
         assert_eq!(cfg.command, PathBuf::from("/usr/bin/node"));
         assert_eq!(cfg.version, "0.100.0");
         assert_eq!(cfg.args.len(), 1);
-        assert!(cfg.args[0].ends_with("claude-agent-acp/dist/index.js"));
+        assert!(Path::new(&cfg.args[0]).ends_with("claude-agent-acp/dist/index.js"));
 
         // Not installed: a clear error, never an npm invocation.
         let codex = reg.agents.iter().find(|a| a.id == "codex-acp").unwrap();
@@ -509,6 +518,7 @@ mod tests {
         assert_eq!(split_package("pkg@^1.0.0"), None);
         assert_eq!(split_package("@scope/name"), None);
         assert!(valid_binary_cmd("./bin/agent"));
+        assert!(!valid_binary_cmd("./bin\\agent"));
         assert!(!valid_binary_cmd("../agent"));
         assert!(!valid_binary_cmd("./a/../../b"));
         assert!(!valid_binary_cmd("/abs"));
