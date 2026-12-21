@@ -33,7 +33,7 @@ use serde_json::json;
 const IMPORTS: &str = "imports";
 /// File name of the ledger beside a wrapper plugin's tree.
 const LEDGER: &str = "import.json";
-/// Upper byte limit when reading a staging ledger (`1 MiB`).
+/// Upper byte limit for reading and writing a staging ledger (`1 MiB`).
 const MAX_LEDGER_BYTES: u64 = 1024 * 1024;
 /// Directory name of the plugin tree inside its wrapper directory.
 const TREE: &str = "plugin";
@@ -41,7 +41,7 @@ const TREE: &str = "plugin";
 const SCRATCH: &str = ".tmp-";
 
 /// What `import.json` holds.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Ledger {
     version: u32,
     source: String,
@@ -367,6 +367,12 @@ pub(super) fn stage_skills(
 ) -> Result<Staged, String> {
     let wrapper = source_dir.join(plugin);
     let tree = wrapper.join(TREE);
+    let mut ledger = read_ledger(&wrapper).map_err(io_text("reading the ledger"))?;
+    let mut projected = ledger.clone();
+    for skill in skills {
+        projected.items.insert(skill.item.clone());
+    }
+    serialize_ledger(&projected).map_err(io_text("writing the ledger"))?;
     fs::create_dir_all(&wrapper).map_err(io_text("creating the wrapper directory"))?;
     sweep_scratch(&wrapper);
     if !tree.is_dir()
@@ -376,7 +382,6 @@ pub(super) fn stage_skills(
     }
     write_manifest(&tree, plugin, description).map_err(io_text("writing the manifest"))?;
     let mut results = Vec::with_capacity(skills.len());
-    let mut ledger = read_ledger(&wrapper);
     for skill in skills {
         let outcome = copy_skill(&wrapper, &tree, skill);
         if outcome.is_ok() {
@@ -482,22 +487,45 @@ fn sweep_scratch(wrapper: &Path) {
     }
 }
 
-fn read_ledger(wrapper: &Path) -> Ledger {
-    let mut ledger: Ledger = read_ledger_bytes(wrapper)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
+fn read_ledger(wrapper: &Path) -> io::Result<Ledger> {
+    let mut ledger = match read_ledger_bytes(wrapper) {
+        Ok(bytes) => serde_json::from_slice::<Ledger>(&bytes).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid staging ledger: {e}"),
+            )
+        })?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ledger::default(),
+        Err(e) => return Err(e),
+    };
     ledger.version = 1;
     "canopy".clone_into(&mut ledger.source);
-    ledger
+    Ok(ledger)
+}
+
+fn serialize_ledger(ledger: &Ledger) -> io::Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec_pretty(ledger).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    if !u64::try_from(bytes.len()).is_ok_and(|n| n <= MAX_LEDGER_BYTES) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "staging ledger exceeds size limit",
+        ));
+    }
+    Ok(bytes)
 }
 
 fn write_ledger(wrapper: &Path, ledger: &Ledger) -> io::Result<()> {
-    let mut text = serde_json::to_string_pretty(ledger).map_err(io::Error::other)?;
-    text.push('\n');
+    let bytes = serialize_ledger(ledger)?;
     let scratch = wrapper.join(format!("{SCRATCH}ledger"));
-    fs::write(&scratch, text)?;
-    fs::rename(&scratch, wrapper.join(LEDGER))
+    let result = (|| {
+        fs::write(&scratch, &bytes)?;
+        fs::rename(&scratch, wrapper.join(LEDGER))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&scratch);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -718,13 +746,219 @@ mod tests {
         );
         assert!(read_ledger_bytes(&dir_ledger).is_err());
 
-        assert!(read_ledger(&over_dir).items.is_empty());
-        assert!(read_ledger(&missing_dir).items.is_empty());
+        assert_eq!(
+            read_ledger(&exact_dir).unwrap().items,
+            BTreeSet::from(["skill:custom:app/exact".to_owned()])
+        );
+        assert_eq!(
+            read_ledger(&over_dir).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(read_ledger(&dir_ledger).is_err());
+        assert!(read_ledger(&missing_dir).unwrap().items.is_empty());
 
         let ledgers = read_ledgers_in_home(tmp.path(), "canopy");
         assert_eq!(ledgers.len(), 1);
         assert_eq!(ledgers["skill:custom:app/exact"], "exact");
         assert!(!ledgers.contains_key("skill:custom:app/over"));
+    }
+
+    fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        fn visit(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let rel = path.strip_prefix(root).unwrap().to_owned();
+                if entry.file_type().unwrap().is_dir() {
+                    out.insert(rel, None);
+                    visit(root, &path, out);
+                } else {
+                    out.insert(rel, Some(fs::read(&path).unwrap()));
+                }
+            }
+        }
+
+        let mut out = BTreeMap::new();
+        visit(root, root, &mut out);
+        out
+    }
+
+    fn ledger_with_serialized_len(items: &[&str], target_bytes: usize) -> Ledger {
+        let mut ledger = Ledger {
+            version: 1,
+            source: "canopy".to_owned(),
+            items: items.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        let prefix = "skill:custom:app/pad-";
+        ledger.items.insert(prefix.to_owned());
+        let mut base_bytes = serde_json::to_vec_pretty(&ledger).unwrap();
+        base_bytes.push(b'\n');
+        assert!(base_bytes.len() <= target_bytes);
+        let extra = target_bytes - base_bytes.len();
+        ledger.items.remove(prefix);
+        ledger
+            .items
+            .insert(format!("{prefix}{}", "a".repeat(extra)));
+        let mut final_bytes = serde_json::to_vec_pretty(&ledger).unwrap();
+        final_bytes.push(b'\n');
+        assert_eq!(final_bytes.len(), target_bytes);
+        ledger
+    }
+
+    #[test]
+    fn stage_skills_rejects_oversized_or_malformed_ledger_before_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sources = source_dir(tmp.path(), "canopy");
+        let cap = usize::try_from(MAX_LEDGER_BYTES).unwrap();
+
+        let existing = skill_dir(tmp.path(), "existing", &[("SKILL.md", "original")]);
+        stage_skills(
+            &sources,
+            "wrap",
+            "initial-desc",
+            &[input(existing, "existing")],
+            None,
+        )
+        .unwrap();
+
+        let wrapper = sources.join("wrap");
+        let oversized = padded_ledger("skill:custom:app/existing", cap + 1);
+        fs::write(wrapper.join(LEDGER), &oversized).unwrap();
+        fs::write(wrapper.join(format!("{SCRATCH}keep")), b"untouched").unwrap();
+        let before = snapshot_tree(&wrapper);
+
+        let updated = skill_dir(tmp.path(), "existing-v2", &[("SKILL.md", "updated")]);
+        let added = skill_dir(tmp.path(), "added", &[("SKILL.md", "added")]);
+        let err = stage_skills(
+            &sources,
+            "wrap",
+            "new-desc",
+            &[input(updated, "existing"), input(added.clone(), "added")],
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("reading the ledger"),
+            "unexpected error: {err}"
+        );
+        assert!(err.contains("size limit"), "unexpected error: {err}");
+        assert_eq!(snapshot_tree(&wrapper), before);
+
+        // A missing tree with a seed and an oversized ledger also fails before writes.
+        let seeded_wrap = sources.join("seeded");
+        fs::create_dir_all(&seeded_wrap).unwrap();
+        fs::write(seeded_wrap.join(LEDGER), &oversized).unwrap();
+        let seeded_before = snapshot_tree(&seeded_wrap);
+        let mut seed = FileMap::new();
+        seed.insert(
+            fleet_plugins::RelPath::new("skills/kept/SKILL.md").unwrap(),
+            "kept".into(),
+        );
+        let err = stage_skills(
+            &sources,
+            "seeded",
+            "desc",
+            &[input(added.clone(), "added")],
+            Some(seed),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("reading the ledger"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(snapshot_tree(&seeded_wrap), seeded_before);
+
+        // Malformed JSON in an existing ledger fails before touching disk.
+        let malformed_wrap = sources.join("malformed");
+        fs::create_dir_all(&malformed_wrap).unwrap();
+        fs::write(malformed_wrap.join(LEDGER), b"{not-json").unwrap();
+        let malformed_before = snapshot_tree(&malformed_wrap);
+        let err = stage_skills(
+            &sources,
+            "malformed",
+            "desc",
+            &[input(added, "added")],
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("reading the ledger"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(snapshot_tree(&malformed_wrap), malformed_before);
+    }
+
+    #[test]
+    fn stage_skills_and_write_ledger_enforce_publish_size_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sources = source_dir(tmp.path(), "canopy");
+        let cap = usize::try_from(MAX_LEDGER_BYTES).unwrap();
+
+        let kept = skill_dir(tmp.path(), "kept", &[("SKILL.md", "kept")]);
+        stage_skills(
+            &sources,
+            "wrap",
+            "initial-desc",
+            &[input(kept.clone(), "kept")],
+            None,
+        )
+        .unwrap();
+        let wrapper = sources.join("wrap");
+
+        // Writing a ledger right below the cap succeeds, and merging one more skill within cap succeeds.
+        let near_cap = ledger_with_serialized_len(&["skill:custom:app/kept"], cap - 64);
+        write_ledger(&wrapper, &near_cap).unwrap();
+        let merged = skill_dir(tmp.path(), "fit", &[("SKILL.md", "fit")]);
+        let staged = stage_skills(
+            &sources,
+            "wrap",
+            "merged-desc",
+            &[input(merged, "fit")],
+            None,
+        )
+        .unwrap();
+        assert!(staged.results.iter().all(Result::is_ok));
+        let after_merge = read_ledger(&wrapper).unwrap();
+        assert!(after_merge.items.contains("skill:custom:app/kept"));
+        assert!(after_merge.items.contains("skill:custom:app/fit"));
+
+        // Writing a ledger at the exact cap succeeds and restaging an already-recorded item succeeds.
+        let exact = ledger_with_serialized_len(&["skill:custom:app/kept"], cap);
+        write_ledger(&wrapper, &exact).unwrap();
+        let exact_bytes = fs::read(wrapper.join(LEDGER)).unwrap();
+        assert_eq!(exact_bytes.len(), cap);
+        let restaged =
+            stage_skills(&sources, "wrap", "exact-desc", &[input(kept, "kept")], None).unwrap();
+        assert!(restaged.results[0].is_ok());
+        assert_eq!(fs::read(wrapper.join(LEDGER)).unwrap(), exact_bytes);
+
+        // Direct write_ledger 1 byte over the cap fails without modifying the existing ledger or leaving scratch.
+        let over_by_one = ledger_with_serialized_len(&["skill:custom:app/kept"], cap + 1);
+        assert_eq!(
+            write_ledger(&wrapper, &over_by_one).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read(wrapper.join(LEDGER)).unwrap(), exact_bytes);
+        assert!(!wrapper.join(format!("{SCRATCH}ledger")).exists());
+
+        // Adding a new skill that pushes the merged ledger over the cap fails before any mutation.
+        fs::write(wrapper.join(format!("{SCRATCH}keep")), b"untouched").unwrap();
+        let before = snapshot_tree(&wrapper);
+        let overflow = skill_dir(tmp.path(), "overflow", &[("SKILL.md", "overflow")]);
+        let err = stage_skills(
+            &sources,
+            "wrap",
+            "overflow-desc",
+            &[input(overflow, "overflow")],
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("writing the ledger"),
+            "unexpected error: {err}"
+        );
+        assert!(err.contains("size limit"), "unexpected error: {err}");
+        assert_eq!(snapshot_tree(&wrapper), before);
     }
 
     #[cfg(unix)]
@@ -742,7 +976,7 @@ mod tests {
         fs::create_dir_all(&wrap_a).unwrap();
         std::os::unix::fs::symlink(&ext_ledger, wrap_a.join(LEDGER)).unwrap();
         assert!(read_ledger_bytes(&wrap_a).is_err());
-        assert!(read_ledger(&wrap_a).items.is_empty());
+        assert!(read_ledger(&wrap_a).is_err());
         assert!(read_ledgers_in_home(&home_a, "canopy").is_empty());
 
         // Directory symlink at the wrapper plugin directory.
@@ -804,7 +1038,7 @@ mod tests {
         let linked_wrap = src_a.join("linked");
         create_junction(&linked_wrap, &outside.join("ext-wrap"));
         assert!(read_ledger_bytes(&linked_wrap).is_err());
-        assert!(read_ledger(&linked_wrap).items.is_empty());
+        assert!(read_ledger(&linked_wrap).is_err());
         assert!(read_ledgers_in_home(&home_a, "canopy").is_empty());
 
         // Junction at <home>/imports/canopy.
@@ -840,7 +1074,7 @@ mod tests {
         fs::create_dir_all(&wrap_e).unwrap();
         if std::os::windows::fs::symlink_file(&ext_ledger, wrap_e.join(LEDGER)).is_ok() {
             assert!(read_ledger_bytes(&wrap_e).is_err());
-            assert!(read_ledger(&wrap_e).items.is_empty());
+            assert!(read_ledger(&wrap_e).is_err());
             assert!(read_ledgers_in_home(&home_e, "canopy").is_empty());
         }
     }
