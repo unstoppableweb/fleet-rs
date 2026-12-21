@@ -1013,11 +1013,19 @@ fn a_plugin_selection_turns_the_plugins_feature_on_and_lists_the_roots() {
     // On for this thread only; apps stay off.
     assert_eq!(plan.config.0["features.plugins"], true);
     assert_eq!(plan.config.0["features.apps"], false);
+    let expected_a = std::path::absolute("/store/roots/aa11")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let expected_b = std::path::absolute("/store/roots/bb22")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     assert_eq!(
         serde_json::to_value(&plan.plugin_roots).unwrap(),
         json!([
-            {"id": "aa11", "location": {"type": "environment", "environmentId": "local", "path": "/store/roots/aa11"}},
-            {"id": "bb22", "location": {"type": "environment", "environmentId": "local", "path": "/store/roots/bb22"}},
+            {"id": "aa11", "location": {"type": "environment", "environmentId": "local", "path": expected_a}},
+            {"id": "bb22", "location": {"type": "environment", "environmentId": "local", "path": expected_b}},
         ])
     );
     assert_eq!(plan.native_extra, json!({"plugins": "fp1"}));
@@ -1205,4 +1213,43 @@ fn mcp_only_historical_fork_does_not_enable_plugins() {
     let plan = plan_open(&CodexConfig::default(), &s).unwrap();
     assert_eq!(plan.config.0["features.plugins"], false);
     assert_eq!(plan.native_extra["plugins_have_roots"], false);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_capability_roots_strips_verbatim_drive_prefix() {
+    let roots = capability_roots(&[PathBuf::from(r"\\?\C:\store\roots\aa11")]).unwrap();
+    assert_eq!(
+        roots,
+        vec![SelectedCapabilityRoot::local(
+            "aa11",
+            r"C:\store\roots\aa11"
+        )]
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_clear_old_slots_matches_case_variants() {
+    let cfg = CodexConfig {
+        extra_env: vec![(
+            "fleet_build_slot_config".to_owned(),
+            Some("old-cfg".to_owned()),
+        )],
+        ..CodexConfig::default()
+    };
+    let mut s = spec();
+    s.env = vec![(
+        "Fleet_Build_Slot_Session".to_owned(),
+        Some("old-sess".to_owned()),
+    )];
+    let plan = plan_open(&cfg, &s).unwrap();
+    assert_eq!(
+        plan.profile.env(),
+        [
+            ("fleet_build_slot_config".to_owned(), None),
+            ("Fleet_Build_Slot_Session".to_owned(), None),
+            ("FLEET_SESSION_ID".to_owned(), None),
+        ]
+    );
 }

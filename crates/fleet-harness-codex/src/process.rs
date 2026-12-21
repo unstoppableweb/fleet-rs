@@ -46,6 +46,31 @@ pub const CODEX_ENV_NAMES: &[&str] = &[
 /// (`CODEX_HOME`, CA bundle, sandbox switches).
 pub const CODEX_ENV_PREFIXES: &[&str] = &["OPENAI_", "CODEX_"];
 
+/// Windows baseline variables inherited under [`EnvScope::Minimal`] so the
+/// child can resolve DLLs, sockets, profiles, temp paths, and executables.
+#[cfg(windows)]
+const WINDOWS_ENV_NAMES: &[&str] = &[
+    "SYSTEMROOT",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES",
+    "OS",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+];
+
 /// How much of the daemon's environment an app-server process inherits.
 ///
 /// Part of the process identity: pooled processes are shared, so sessions
@@ -108,9 +133,21 @@ impl EnvScope {
             .map(OsString::from)
             .chain(extra.iter().map(OsString::from))
             .collect();
+        #[cfg(windows)]
+        allowed.extend(WINDOWS_ENV_NAMES.iter().map(OsString::from));
         allowed.extend(present.filter(|name| {
             let n = name.to_string_lossy();
-            CODEX_ENV_PREFIXES.iter().any(|p| n.starts_with(p))
+            #[cfg(windows)]
+            {
+                CODEX_ENV_PREFIXES.iter().any(|p| {
+                    n.get(..p.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(p))
+                })
+            }
+            #[cfg(not(windows))]
+            {
+                CODEX_ENV_PREFIXES.iter().any(|p| n.starts_with(p))
+            }
         }));
         Some(allowed)
     }
@@ -157,7 +194,7 @@ impl SpawnProfile {
             install_file: None,
             mode,
             config_overrides: canonicalize(config_overrides),
-            env: canonicalize(env),
+            env: canonicalize_env(env),
             session_assignments: BTreeSet::new(),
             env_scope: EnvScope::default(),
         }
@@ -242,32 +279,48 @@ impl SpawnProfile {
 
     pub(crate) fn with_session_env(mut self, edits: Vec<(String, Option<String>)>) -> Self {
         if !edits.is_empty() {
-            let edits = canonicalize(edits);
+            let edits = canonicalize_env(edits);
             self.session_assignments.extend(
                 edits
                     .iter()
                     .filter_map(|(name, value)| value.as_ref().map(|_| name.clone())),
             );
-            self.env = canonicalize(self.env.into_iter().chain(edits));
+            self.env = canonicalize_env(self.env.into_iter().chain(edits));
         }
         self
     }
 
     pub(crate) fn with_env_removals(mut self, names: &BTreeSet<String>) -> Self {
         if !names.is_empty() {
-            self.env = canonicalize(
+            self.env = canonicalize_env(
                 self.env.into_iter().chain(
                     names
                         .iter()
                         .filter(|name| {
-                            !RESERVED_CODEX_ENV_NAMES.contains(&name.as_str())
-                                && !self.session_assignments.contains(*name)
+                            !RESERVED_CODEX_ENV_NAMES
+                                .iter()
+                                .any(|reserved| env_name_eq(reserved, name))
+                                && !self
+                                    .session_assignments
+                                    .iter()
+                                    .any(|assigned| env_name_eq(assigned, name))
                         })
                         .map(|name| (name.clone(), None)),
                 ),
             );
         }
         self
+    }
+}
+
+fn env_name_eq(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        a.eq_ignore_ascii_case(b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
     }
 }
 
@@ -278,6 +331,25 @@ fn canonicalize<V>(pairs: impl IntoIterator<Item = (String, V)>) -> Vec<(String,
         map.insert(k, v);
     }
     map.into_iter().collect()
+}
+
+/// Canonicalizes environment edits, folding ASCII case variants on Windows so
+/// last-write-wins yields a single entry per environment variable name.
+fn canonicalize_env(
+    pairs: impl IntoIterator<Item = (String, Option<String>)>,
+) -> Vec<(String, Option<String>)> {
+    #[cfg(windows)]
+    {
+        let mut map = std::collections::BTreeMap::new();
+        for (k, v) in pairs {
+            map.insert(k.to_ascii_uppercase(), (k, v));
+        }
+        map.into_values().collect()
+    }
+    #[cfg(not(windows))]
+    {
+        canonicalize(pairs)
+    }
 }
 
 impl fmt::Debug for SpawnProfile {
@@ -959,6 +1031,134 @@ mod tests {
                 ),
                 "{err:?}"
             );
+        }
+    }
+
+    #[cfg(windows)]
+    mod win_tests {
+        use super::super::*;
+
+        #[test]
+        fn windows_minimal_scope_includes_system_vars_and_matches_prefixes_ci() {
+            let present = [
+                "openai_api_key",
+                "Codex_Home",
+                "my_openai_var",
+                "AWS_SECRET_ACCESS_KEY",
+            ]
+            .map(OsString::from);
+            let names: Vec<String> = EnvScope::Minimal
+                .allowed_names(present.into_iter())
+                .unwrap()
+                .into_iter()
+                .map(|n| n.to_string_lossy().into_owned())
+                .collect();
+            for expected in [
+                "SYSTEMROOT",
+                "USERPROFILE",
+                "LOCALAPPDATA",
+                "PATHEXT",
+                "openai_api_key",
+                "Codex_Home",
+            ] {
+                assert!(
+                    names.iter().any(|n| n == expected),
+                    "{expected} must be in Windows minimal allowlist"
+                );
+            }
+            for excluded in ["my_openai_var", "AWS_SECRET_ACCESS_KEY"] {
+                assert!(
+                    !names.iter().any(|n| n == excluded),
+                    "{excluded} must stay outside Windows minimal allowlist"
+                );
+            }
+        }
+
+        #[test]
+        fn windows_env_removals_match_reserved_and_session_names_ci() {
+            use fleet_core::session_credential::SESSION_CREDENTIAL_ENV;
+            use fleet_harness::endpoint::CODEX_KEY_ENV;
+
+            let profile = SpawnProfile::new(
+                "codex.exe",
+                PermissionMode::Ask,
+                [],
+                [
+                    ("other_gateway_key".to_owned(), Some("v".to_owned())),
+                    ("session_var".to_owned(), Some("old".to_owned())),
+                ],
+            )
+            .with_session_env(vec![
+                ("FLEET_SESSION_ONLY".into(), Some("v".into())),
+                ("SESSION_VAR".into(), Some("new".into())),
+            ]);
+            assert_eq!(
+                profile
+                    .env()
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("SESSION_VAR"))
+                    .collect::<Vec<_>>(),
+                vec![&("SESSION_VAR".to_owned(), Some("new".to_owned()))]
+            );
+            let removals: BTreeSet<String> = [
+                "path".to_owned(),
+                SESSION_CREDENTIAL_ENV.to_ascii_lowercase(),
+                CODEX_KEY_ENV.to_ascii_lowercase(),
+                "fleet_session_only".to_owned(),
+                "OTHER_GATEWAY_KEY".to_owned(),
+            ]
+            .into_iter()
+            .collect();
+            let updated = profile.with_env_removals(&removals);
+            assert_eq!(
+                updated
+                    .env()
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("OTHER_GATEWAY_KEY"))
+                    .collect::<Vec<_>>(),
+                vec![&("OTHER_GATEWAY_KEY".to_owned(), None)]
+            );
+            for kept in [
+                "path",
+                "fleet_session_only",
+                &SESSION_CREDENTIAL_ENV.to_ascii_lowercase(),
+                &CODEX_KEY_ENV.to_ascii_lowercase(),
+            ] {
+                assert!(
+                    !updated
+                        .env()
+                        .iter()
+                        .any(|(k, v)| k.eq_ignore_ascii_case(kept) && v.is_none()),
+                    "{kept} must not be cleared by removals"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn windows_missing_binary_and_batch_script_errors() {
+            let connector = SpawnConnector::new(Supervisor::new(), ConnectionConfig::default());
+            let missing = connector
+                .connect(&SpawnProfile::new(
+                    r"C:\nonexistent-fleet-codex\codex.exe",
+                    PermissionMode::Ask,
+                    [],
+                    [],
+                ))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(missing, CodexError::MissingStartFile(_)),
+                "{missing:?}"
+            );
+
+            let dir = tempfile::tempdir().unwrap();
+            let batch = dir.path().join("codex.cmd");
+            std::fs::write(&batch, "@echo off\r\nexit /b 0\r\n").unwrap();
+            let launch = connector
+                .connect(&SpawnProfile::new(&batch, PermissionMode::Ask, [], []))
+                .await
+                .unwrap_err();
+            assert!(matches!(launch, CodexError::Launch { .. }), "{launch:?}");
         }
     }
 }

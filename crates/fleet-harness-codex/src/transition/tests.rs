@@ -393,7 +393,7 @@ fn rollout_lookup_rejects_symlink_files_and_roots() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn rollout_read_accepts_hard_linked_files() {
     let home = tempfile::tempdir().unwrap();
@@ -408,6 +408,125 @@ fn rollout_read_accepts_hard_linked_files() {
 
     let seed = read_seed(home.path(), &exact).unwrap();
     assert_eq!(seed.items, vec![item]);
+}
+
+#[cfg(windows)]
+fn make_ntfs_junction(link: &Path, target: &Path) -> io::Result<()> {
+    use std::os::windows::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+
+    let status = Command::new("cmd.exe")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("mklink /J exited with {status}")))
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_rollout_lookup_and_read_reject_ntfs_junctions() {
+    let outside = tempfile::tempdir().unwrap();
+    let target = exact_archive_path(outside.path());
+    let item = msg("user", "hello from windows rollout");
+    let mut lines = prefix();
+    lines.push(line("response_item", item.clone()));
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, rollout(&lines)).unwrap();
+
+    // Case-insensitive and verbatim home vs rollout path succeeds for real files.
+    let verbatim_target = target.canonicalize().unwrap();
+    let alt_home = PathBuf::from(outside.path().to_string_lossy().to_ascii_uppercase());
+    let seed = read_seed(&alt_home, &verbatim_target).unwrap();
+    assert_eq!(seed.items, vec![item]);
+
+    // Rollout outside codex home or containing parent traversal is refused.
+    let other_home = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        read_seed(other_home.path(), &target),
+        Err(SeedError::Io(_))
+    ));
+    let escape_root = tempfile::tempdir().unwrap();
+    let nested_home = escape_root.path().join("home");
+    std::fs::create_dir_all(nested_home.join("sessions")).unwrap();
+    let outside_file = escape_root.path().join("outside.jsonl");
+    std::fs::write(&outside_file, rollout(&lines)).unwrap();
+    let dotdot_path = nested_home.join(r"sessions\..\..\outside.jsonl");
+    assert!(matches!(
+        read_seed(&nested_home, &dotdot_path),
+        Err(SeedError::Io(_))
+    ));
+    assert_eq!(
+        open_rollout(&dotdot_path).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+
+    // NTFS junction at archived_sessions is refused by lookup and read.
+    let archive_home = tempfile::tempdir().unwrap();
+    let archive_link = archive_home.path().join("archived_sessions");
+    make_ntfs_junction(&archive_link, target.parent().unwrap()).unwrap();
+    assert_eq!(
+        find_rollout(archive_home.path(), ROLLOUT_V7_ID, 4),
+        RolloutLookup::NotFound
+    );
+    assert!(matches!(
+        read_seed(
+            archive_home.path(),
+            &archive_link.join(target.file_name().unwrap())
+        ),
+        Err(SeedError::Io(_))
+    ));
+
+    // NTFS junction at sessions/<Y> stops exact probes before traversing inside.
+    let year_home = tempfile::tempdir().unwrap();
+    let time = "1970-01-01T00:00:00Z".parse::<jiff::Timestamp>().unwrap();
+    let local = time.to_zoned(jiff::tz::TimeZone::system());
+    let sessions = year_home.path().join("sessions");
+    let year = sessions.join(local.strftime("%Y").to_string());
+    let matching_day = outside.path().join(local.strftime("%m/%d").to_string());
+    std::fs::create_dir(&sessions).unwrap();
+    std::fs::create_dir_all(&matching_day).unwrap();
+    let day_file = matching_day.join(target.file_name().unwrap());
+    std::fs::write(&day_file, rollout(&lines)).unwrap();
+    make_ntfs_junction(&year, outside.path()).unwrap();
+
+    let mut probes = Vec::new();
+    let id = ROLLOUT_V7_ID.parse().unwrap();
+    let suffix = format!("-{id}.jsonl");
+    assert_eq!(
+        exact_rollout(year_home.path(), id, &suffix, |path| {
+            probes.push(path.to_path_buf());
+            std::fs::symlink_metadata(path)
+        }),
+        None
+    );
+    assert_eq!(
+        probes,
+        [
+            sessions,
+            year.clone(),
+            year_home.path().join("archived_sessions")
+        ]
+    );
+    assert_eq!(
+        find_rollout(year_home.path(), ROLLOUT_V7_ID, 4),
+        RolloutLookup::NotFound
+    );
+    let via_junction = year
+        .join(local.strftime("%m/%d").to_string())
+        .join(target.file_name().unwrap());
+    assert!(matches!(
+        read_seed(year_home.path(), &via_junction),
+        Err(SeedError::Io(_))
+    ));
 }
 
 #[test]
