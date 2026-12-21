@@ -405,10 +405,13 @@ mod win {
 
     const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
     const MAX_SHORT_DOS_PATH_UTF16: usize = 260;
-    const MAX_WIN32_CWD_UTF16: usize = 248;
+    // Win32 `CreateProcessW` appends `\` and NUL inside `MAX_PATH` (260), so
+    // non-root DOS working directories fit up to 258 UTF-16 code units.
+    const MAX_WIN32_CWD_UTF16: usize = MAX_SHORT_DOS_PATH_UTF16 - 2;
     const MAX_REPARSE_DEPTH: usize = 8;
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
     const IO_REPARSE_TAG_DFS: u32 = 0x8000_000A;
@@ -481,6 +484,11 @@ mod win {
             lpsz_short_path: *mut u16,
             cch_buffer: u32,
         ) -> u32;
+        fn GetLongPathNameW(
+            lpsz_short_path: *const u16,
+            lpsz_long_path: *mut u16,
+            cch_buffer: u32,
+        ) -> u32;
         fn FindFirstFileW(
             lp_file_name: *const u16,
             lp_find_file_data: *mut Win32FindDataW,
@@ -535,7 +543,10 @@ mod win {
         None
     }
 
-    fn short_path_name(path: &Path) -> Option<PathBuf> {
+    fn query_win32_path_name(
+        path: &Path,
+        query: unsafe extern "system" fn(*const u16, *mut u16, u32) -> u32,
+    ) -> Option<PathBuf> {
         let wide = encode_wide_nul(path.as_os_str())?;
         let mut cap = MAX_SHORT_DOS_PATH_UTF16;
         for _ in 0..4 {
@@ -543,9 +554,12 @@ mod win {
             let Ok(buf_len) = u32::try_from(buf.len()) else {
                 return None;
             };
-            #[expect(unsafe_code, reason = "GetShortPathNameW has no safe stdlib wrapper")]
+            #[expect(
+                unsafe_code,
+                reason = "Win32 path-name query has no safe stdlib wrapper"
+            )]
             // SAFETY: `wide` is NUL-terminated UTF-16 and `buf` is writable for `buf_len` units.
-            let written = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf_len) };
+            let written = unsafe { query(wide.as_ptr(), buf.as_mut_ptr(), buf_len) };
             let written_usize = usize::try_from(written).ok()?;
             if written_usize == 0 {
                 return None;
@@ -556,6 +570,14 @@ mod win {
             cap = written_usize.saturating_add(1);
         }
         None
+    }
+
+    fn short_path_name(path: &Path) -> Option<PathBuf> {
+        query_win32_path_name(path, GetShortPathNameW)
+    }
+
+    fn long_path_name(path: &Path) -> Option<PathBuf> {
+        query_win32_path_name(path, GetLongPathNameW)
     }
 
     fn find_reparse_tag(path: &Path) -> Option<(u32, u32)> {
@@ -958,7 +980,7 @@ mod win {
             total = total.saturating_add(seg.encode_wide().count() + 1);
         }
         let needs_verbatim = prefer_verbatim
-            || total >= MAX_WIN32_CWD_UTF16
+            || total > MAX_WIN32_CWD_UTF16
             || segments.iter().any(|seg| {
                 let ends_dot_or_space = seg
                     .encode_wide()
@@ -1381,14 +1403,14 @@ mod win {
     fn fits_win32_current_dir(path: &Path) -> bool {
         let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
         !wide.is_empty()
-            && wide.len() < MAX_WIN32_CWD_UTF16
+            && wide.len() <= MAX_WIN32_CWD_UTF16
             && !is_verbatim_wide(&wide)
             && !has_unsafe_dos_component(path)
     }
 
     fn verbatim_for_long_local_path(path: &Path) -> Option<PathBuf> {
         let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
-        if raw.len() < MAX_WIN32_CWD_UTF16
+        if raw.len() <= MAX_WIN32_CWD_UTF16
             || is_verbatim_wide(&raw)
             || has_unsafe_dos_component(path)
         {
@@ -1503,33 +1525,84 @@ mod win {
         )
     }
 
-    fn prepare_windows_cwd(cwd: &Path) -> Result<PreparedWinCwd, LaunchError> {
+    fn open_local_dir_no_follow(probe: &Path) -> Option<File> {
+        match win_fs::open_dir_walk_no_follow(probe) {
+            Ok(handle) => return Some(handle),
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => {
+                if is_local_reparse_chain(probe)
+                    && let Some(long_path) = long_path_name(probe)
+                    && long_path != probe
+                    && is_local_drive_path(&long_path)
+                    && let Ok(handle) = win_fs::open_dir_walk_no_follow(&long_path)
+                {
+                    return Some(handle);
+                }
+            }
+            Err(_) => return None,
+        }
+        let wide: Vec<u16> = probe.as_os_str().encode_wide().collect();
+        if !is_verbatim_wide(&wide) || !has_unsafe_dos_component(probe) {
+            return None;
+        }
+        let parent = probe.parent()?;
+        let _parent_pin = win_fs::open_dir_walk_pinned_no_follow(parent).ok()?;
+        OpenOptions::new()
+            .access_mode(win_fs::FILE_READ_ATTRIBUTES)
+            .share_mode(win_fs::SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(probe)
+            .ok()
+    }
+
+    fn inspect_local_dir_handle(handle: &File) -> Option<(PathBuf, win_fs::StableFileId)> {
+        win_fs::ensure_handle_on_local_disk(handle).ok()?;
+        let identity = win_fs::file_identity(handle).ok()?;
+        if !identity.is_dir() || identity.is_reparse_point() {
+            return None;
+        }
+        let stable_id = identity.stable_id().ok()?;
+        let final_path = win_fs::handle_final_path(handle).ok()?;
+        is_local_drive_path(&final_path).then_some((final_path, stable_id))
+    }
+
+    fn prepare_windows_cwd_with_hook(
+        cwd: &Path,
+        after_open: impl FnOnce(),
+    ) -> Result<PreparedWinCwd, LaunchError> {
         let missing =
             || LaunchError::Failed("The worktree directory is no longer available.".into());
         if !is_local_drive_path(cwd) {
             return Err(missing());
         }
         let probe = verbatim_for_long_local_path(cwd).unwrap_or_else(|| cwd.to_path_buf());
-        if !is_local_reparse_chain(&probe) || !probe.is_dir() {
+        let dir_handle = open_local_dir_no_follow(&probe).ok_or_else(missing)?;
+        after_open();
+        let (canonical, canon_id) = inspect_local_dir_handle(&dir_handle).ok_or_else(missing)?;
+        let normalized_probe: PathBuf = probe.components().collect();
+        if !win_fs::path_eq_ci(&canonical, &normalized_probe)
+            && open_local_dir_no_follow(&probe)
+                .and_then(|reopen| inspect_local_dir_handle(&reopen))
+                .is_none_or(|(_, reopen_id)| reopen_id != canon_id)
+        {
             return Err(missing());
         }
-        let canonical = std::fs::canonicalize(&probe).map_err(|_| missing())?;
-        if !is_local_drive_path(&canonical) {
-            return Err(missing());
-        }
-        let Some(canon_id) = local_object_identity(&canonical, true) else {
-            return Err(missing());
-        };
         let display = shorten_verified_verbatim(&canonical, canon_id, true);
         let process_cwd = if fits_win32_current_dir(&display) {
             Some(display.clone())
         } else {
             resolve_verified_short_dir(&canonical, canon_id)
         };
+        if win_fs::handle_final_path(&dir_handle).ok().as_deref() != Some(canonical.as_path()) {
+            return Err(missing());
+        }
         Ok(PreparedWinCwd {
             display,
             process_cwd,
         })
+    }
+
+    fn prepare_windows_cwd(cwd: &Path) -> Result<PreparedWinCwd, LaunchError> {
+        prepare_windows_cwd_with_hook(cwd, || {})
     }
 
     fn fallback_short_dir(program: &Path, roots: &WinRoots, worktree: &Path) -> Option<PathBuf> {
@@ -1942,71 +2015,25 @@ mod win {
                 validate_target_with_roots(&valid_explorer, &roots).expect("pinned explorer");
             assert!(win_fs::path_eq_ci(&resolved_explorer, &real_explorer));
 
-            let temp_subdir_explorer = Target {
-                id: "explorer",
-                name: "File Explorer",
-                path: temp_explorer,
-                icon: None,
-            };
-            assert!(matches!(
-                validate_target_with_roots(&temp_subdir_explorer, &roots),
-                Err(LaunchError::Unavailable)
-            ));
-
-            let temp_subdir_powershell = Target {
-                id: "powershell",
-                name: "Windows PowerShell",
-                path: temp_powershell,
-                icon: None,
-            };
-            assert!(matches!(
-                validate_target_with_roots(&temp_subdir_powershell, &roots),
-                Err(LaunchError::Unavailable)
-            ));
-
-            let forged_explorer = Target {
-                id: "explorer",
-                name: "File Explorer",
-                path: fake_explorer,
-                icon: None,
-            };
-            assert!(matches!(
-                validate_target_with_roots(&forged_explorer, &roots),
-                Err(LaunchError::Unavailable)
-            ));
-
-            let forged_cmd = Target {
-                id: "vscode",
-                name: "VS Code",
-                path: cmd_exe,
-                icon: None,
-            };
-            assert!(matches!(
-                validate_target_with_roots(&forged_cmd, &roots),
-                Err(LaunchError::Unavailable)
-            ));
-
-            let unknown_id = Target {
-                id: "arbitrary",
-                name: "Arbitrary",
-                path: real_vscode.clone(),
-                icon: None,
-            };
-            assert!(matches!(
-                validate_target_with_roots(&unknown_id, &roots),
-                Err(LaunchError::Unavailable)
-            ));
-
-            let script_target = Target {
-                id: "vscode",
-                name: "VS Code",
-                path: batch_vscode,
-                icon: None,
-            };
-            assert!(matches!(
-                validate_target_with_roots(&script_target, &roots),
-                Err(LaunchError::Unavailable)
-            ));
+            for (id, name, path) in [
+                ("explorer", "File Explorer", temp_explorer),
+                ("powershell", "Windows PowerShell", temp_powershell),
+                ("explorer", "File Explorer", fake_explorer),
+                ("vscode", "VS Code", cmd_exe),
+                ("arbitrary", "Arbitrary", real_vscode.clone()),
+                ("vscode", "VS Code", batch_vscode),
+            ] {
+                let target = Target {
+                    id,
+                    name,
+                    path,
+                    icon: None,
+                };
+                assert!(matches!(
+                    validate_target_with_roots(&target, &roots),
+                    Err(LaunchError::Unavailable)
+                ));
+            }
 
             let valid_vscode = Target {
                 id: "vscode",
@@ -2128,24 +2155,20 @@ mod win {
             let local_pwsh = local_bin.join("pwsh.exe");
             touch_file(&local_pwsh);
 
-            let remote_sys = PathBuf::from(r"Z:\RemoteSys");
-            let remote_local_app = PathBuf::from(r"Z:\RemoteLocalApp");
-            let remote_prog_files = PathBuf::from(r"Z:\RemoteProgramFiles");
-            let remote_prog_files_x86 = PathBuf::from(r"Z:\RemoteProgramFilesX86");
-            let remote_bin = PathBuf::from(r"Z:\RemoteBin");
-
             let roots = WinRoots::from_parts(
-                Some(remote_sys),
-                Some(remote_local_app),
-                Some(remote_prog_files),
-                Some(remote_prog_files_x86),
-                vec![remote_bin, local_bin.clone()],
+                Some(PathBuf::from(r"Z:\RemoteSys")),
+                Some(PathBuf::from(r"Z:\RemoteLocalApp")),
+                Some(PathBuf::from(r"Z:\RemoteProgramFiles")),
+                Some(PathBuf::from(r"Z:\RemoteProgramFilesX86")),
+                vec![PathBuf::from(r"Z:\RemoteBin"), local_bin.clone()],
                 |drive| !drive.eq_ignore_ascii_case(&b'Z') && is_local_drive_letter(drive),
             );
-            assert!(roots.system_root.is_none());
-            assert!(roots.local_app_data.is_none());
-            assert!(roots.program_files.is_none());
-            assert!(roots.program_files_x86.is_none());
+            assert!(
+                roots.system_root.is_none()
+                    && roots.local_app_data.is_none()
+                    && roots.program_files.is_none()
+                    && roots.program_files_x86.is_none()
+            );
             assert_eq!(roots.path_dirs, vec![local_bin.clone()]);
 
             let mut probed = Vec::new();
@@ -2153,15 +2176,9 @@ mod win {
                 probed.push(path.to_path_buf());
                 validate_candidate_with_roots(candidate, path, &roots).is_ok()
             });
-            assert!(
-                !probed
-                    .iter()
-                    .any(|path| local_drive_letter(path) == Some(b'Z')),
-                "remote drive must never be probed: {probed:?}"
-            );
+            assert!(!probed.iter().any(|p| local_drive_letter(p) == Some(b'Z')));
             assert_eq!(apps.len(), 1);
-            assert_eq!(apps[0].id, "pwsh");
-            assert_eq!(apps[0].path, local_pwsh);
+            assert_eq!((apps[0].id, &apps[0].path), ("pwsh", &local_pwsh));
 
             let all_remote = WinRoots::from_parts(None, None, None, None, vec![local_bin], |_| {
                 win_fs::is_local_drive_type(win_fs::DRIVE_REMOTE)
@@ -2172,33 +2189,26 @@ mod win {
                 remote_probes += 1;
                 true
             });
-            assert!(remote_apps.is_empty());
-            assert_eq!(remote_probes, 0);
+            assert!(remote_apps.is_empty() && remote_probes == 0);
 
             let mut drive_check = |drive: u8| {
-                let kind = if drive.eq_ignore_ascii_case(&b'Z') {
+                win_fs::is_local_drive_type(if drive.eq_ignore_ascii_case(&b'Z') {
                     win_fs::DRIVE_REMOTE
                 } else {
                     win_fs::DRIVE_FIXED
-                };
-                win_fs::is_local_drive_type(kind)
+                })
             };
-            assert!(!is_local_drive_path_with(
-                Path::new(r"Z:\Share\bin"),
-                &mut drive_check
-            ));
-            assert!(!is_local_drive_path_with(
-                Path::new(r"\\?\Z:\Share\bin"),
-                &mut drive_check
-            ));
-            assert!(is_local_drive_path_with(
-                Path::new(r"C:\Local\bin"),
-                &mut drive_check
-            ));
-            assert!(is_local_drive_path_with(
-                Path::new(r"\\?\C:\Local\bin"),
-                &mut drive_check
-            ));
+            for (path, expected) in [
+                (r"Z:\Share\bin", false),
+                (r"\\?\Z:\Share\bin", false),
+                (r"C:\Local\bin", true),
+                (r"\\?\C:\Local\bin", true),
+            ] {
+                assert_eq!(
+                    is_local_drive_path_with(Path::new(path), &mut drive_check),
+                    expected
+                );
+            }
         }
 
         #[test]
@@ -2597,39 +2607,23 @@ mod win {
             );
             assert_eq!(verified_short, Some(short_plain.clone()));
 
-            assert_eq!(
-                resolve_verified_short_dir_with(
-                    &long_dir,
-                    long_id,
-                    |_| Some(short_verbatim.clone()),
-                    |_| Some(wrong_id),
-                    |_| true,
-                ),
-                None,
-                "mismatched FileId must reject short path"
-            );
-            assert_eq!(
-                resolve_verified_short_dir_with(
-                    &long_dir,
-                    long_id,
-                    |_| Some(long_dir.clone()),
-                    |_| Some(long_id),
-                    |_| true,
-                ),
-                None,
-                "short spelling still over working-directory limit must be rejected"
-            );
-            assert_eq!(
-                resolve_verified_short_dir_with(
-                    &long_dir,
-                    long_id,
-                    |_| Some(PathBuf::from(r"Z:\SHORT~1")),
-                    |_| Some(long_id),
-                    |drive| !drive.eq_ignore_ascii_case(&b'Z'),
-                ),
-                None,
-                "remote drive short spelling must be rejected"
-            );
+            for (candidate, id, label) in [
+                (short_verbatim.clone(), wrong_id, "mismatched FileId"),
+                (long_dir.clone(), long_id, "overlong short spelling"),
+                (PathBuf::from(r"Z:\SHORT~1"), long_id, "remote drive short"),
+            ] {
+                assert_eq!(
+                    resolve_verified_short_dir_with(
+                        &long_dir,
+                        long_id,
+                        |_| Some(candidate.clone()),
+                        |_| Some(id),
+                        |drive| !drive.eq_ignore_ascii_case(&b'Z'),
+                    ),
+                    None,
+                    "must reject {label}"
+                );
+            }
 
             // Case (a): identity-verified short path works for all 15 targets.
             let with_short = PreparedWinCwd {
@@ -2707,177 +2701,179 @@ mod win {
                 }
             }
 
-            // Runtime proof: spawning with the fallback dir succeeds while spawning with
-            // the >260-char verbatim worktree as `current_dir` fails at `CreateProcessW`.
             let exe = std::env::current_exe().expect("current_exe");
-            let ok_spawn = Command::new(&exe)
-                .arg("--list")
-                .current_dir(&fallback_dir)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .expect("spawn with safe short fallback current_dir");
-            assert!(ok_spawn.success());
-
-            let bad_spawn = Command::new(&exe)
-                .arg("--list")
-                .current_dir(&without_short.display)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
+            let spawn_in = |dir: &Path| {
+                Command::new(&exe)
+                    .arg("--list")
+                    .current_dir(dir)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status()
+            };
+            // Real 252- and 258-unit DOS paths succeed directly; 259 exceeds the Win32 cutoff.
+            let plain_root = win_fs::strip_verbatim(&canon_root.to_string_lossy());
+            let _bounds_cleanup = LongTreeGuard(canon_root.join("cwd_bounds"));
+            let make_exact_dir = |tag: &str, target_len: usize| -> PathBuf {
+                let mut rel = format!(r"\cwd_bounds\{tag}");
+                let mut rem = target_len - (plain_root.encode_utf16().count() + rel.len());
+                let mut idx = 0usize;
+                while rem > 41 {
+                    let seg = format!(r"\s{idx:02}_{}", "x".repeat(36));
+                    rel.push_str(&seg);
+                    rem -= seg.len();
+                    idx += 1;
+                }
+                rel.push('\\');
+                rel.push_str(&"a".repeat(rem - 1));
+                let plain = PathBuf::from(format!("{plain_root}{rel}"));
+                let verbatim = PathBuf::from(format!(r"\\?\{plain_root}{rel}"));
+                assert_eq!(plain.as_os_str().encode_wide().count(), target_len);
+                std::fs::create_dir_all(&verbatim).expect("create exact-length dir");
+                plain
+            };
+            for exact_len in [252usize, 258usize] {
+                let plain = make_exact_dir(&format!("len_{exact_len}"), exact_len);
+                let prepared = prepare_windows_cwd(&plain).expect("prepare 248..=258 cwd");
+                assert_eq!(prepared.display, plain);
+                assert_eq!(prepared.process_cwd.as_ref(), Some(&plain));
+                let spec = build_launch_spec("pwsh", "PowerShell", &exe, &prepared, None)
+                    .expect("cwd-only target accepts 248..=258 DOS cwd");
+                assert_eq!(spec.current_dir, plain);
+                assert!(
+                    spawn_in(&spec.current_dir)
+                        .expect("spawn in DOS cwd")
+                        .success()
+                );
+            }
+            let plain_259 = make_exact_dir("len_259", 259);
+            assert!(!fits_win32_current_dir(&plain_259));
+            assert!(spawn_in(&plain_259).is_err(), "259-unit DOS cwd must fail");
             assert!(
-                bad_spawn.is_err(),
+                spawn_in(&fallback_dir)
+                    .expect("spawn in fallback dir")
+                    .success()
+            );
+            assert!(
+                spawn_in(&without_short.display).is_err(),
                 "spawning directly with >260-char verbatim current_dir must fail"
             );
         }
 
         #[test]
         fn win_reparse_chain_rejects_unc_and_remote_targets_before_canonicalize() {
+            use std::os::windows::io::AsRawHandle as _;
+
             const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
             const FILE_ATTR_NORMAL: u32 = 0x0080;
             const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
 
             let mut local_only = |drive: u8| !drive.eq_ignore_ascii_case(&b'Z');
+            let mut single_reparse =
+                |path: &str, reparse_at: &str, attrs: u32, link: Option<&str>, tag: Option<u32>| {
+                    is_local_reparse_chain_with(
+                        Path::new(path),
+                        MAX_REPARSE_DEPTH,
+                        &mut |p| {
+                            Some(if p == Path::new(reparse_at) {
+                                attrs
+                            } else {
+                                FILE_ATTRIBUTE_DIRECTORY
+                            })
+                        },
+                        &mut |_| link.map(PathBuf::from),
+                        &mut |_| tag,
+                        &mut local_only,
+                    )
+                };
 
-            // Direct file symlink to UNC share and raw NT redirector namespaces.
             for remote_target in [
                 r"\\server\share\pwsh.exe",
                 r"\??\UNC\server\share\pwsh.exe",
                 r"\Device\Mup\server\share\pwsh.exe",
             ] {
                 assert!(
-                    !is_local_reparse_chain_with(
-                        Path::new(r"C:\Bin\pwsh.exe"),
-                        MAX_REPARSE_DEPTH,
-                        &mut |p| {
-                            Some(if p == Path::new(r"C:\Bin\pwsh.exe") {
-                                FILE_ATTRIBUTE_REPARSE_POINT
-                            } else {
-                                FILE_ATTRIBUTE_DIRECTORY
-                            })
-                        },
-                        &mut |_| Some(PathBuf::from(remote_target)),
-                        &mut |_| None,
-                        &mut local_only,
+                    !single_reparse(
+                        r"C:\Bin\pwsh.exe",
+                        r"C:\Bin\pwsh.exe",
+                        FILE_ATTRIBUTE_REPARSE_POINT,
+                        Some(remote_target),
+                        None,
                     ),
                     "must reject remote target {remote_target}"
                 );
             }
-
-            // Intermediate directory symlink to UNC share.
-            assert!(!is_local_reparse_chain_with(
-                Path::new(r"C:\Bin\RemoteLink\pwsh.exe"),
-                MAX_REPARSE_DEPTH,
-                &mut |p| {
-                    Some(if p == Path::new(r"C:\Bin\RemoteLink") {
-                        FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY
-                    } else {
-                        FILE_ATTRIBUTE_DIRECTORY
-                    })
-                },
-                &mut |_| Some(PathBuf::from(r"\\?\UNC\server\share")),
-                &mut |_| None,
-                &mut local_only,
+            assert!(!single_reparse(
+                r"C:\Bin\RemoteLink\pwsh.exe",
+                r"C:\Bin\RemoteLink",
+                FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY,
+                Some(r"\\?\UNC\server\share"),
+                None,
+            ));
+            assert!(!single_reparse(
+                r"C:\Bin\dfs_dir\pwsh.exe",
+                r"C:\Bin\dfs_dir",
+                FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY,
+                None,
+                Some(IO_REPARSE_TAG_DFS),
+            ));
+            assert!(single_reparse(
+                r"C:\OneDrive\repo",
+                r"C:\OneDrive",
+                FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY,
+                None,
+                Some(IO_REPARSE_TAG_CLOUD),
             ));
 
-            // Chained local symlink -> remote mapped drive.
+            // Chained local symlink -> remote drive, symlink cycle, and valid relative local link.
             assert!(!is_local_reparse_chain_with(
                 Path::new(r"C:\Bin\hop1.exe"),
                 MAX_REPARSE_DEPTH,
-                &mut |p| {
+                &mut |p| Some(
                     if p == Path::new(r"C:\Bin\hop1.exe") || p == Path::new(r"C:\Bin\hop2.exe") {
-                        Some(FILE_ATTRIBUTE_REPARSE_POINT)
+                        FILE_ATTRIBUTE_REPARSE_POINT
                     } else {
-                        Some(FILE_ATTRIBUTE_DIRECTORY)
+                        FILE_ATTRIBUTE_DIRECTORY
                     }
-                },
-                &mut |p| {
-                    if p == Path::new(r"C:\Bin\hop1.exe") {
-                        Some(PathBuf::from("hop2.exe"))
-                    } else if p == Path::new(r"C:\Bin\hop2.exe") {
-                        Some(PathBuf::from(r"Z:\Remote\pwsh.exe"))
-                    } else {
-                        None
-                    }
+                ),
+                &mut |p| match p.to_str() {
+                    Some(r"C:\Bin\hop1.exe") => Some(PathBuf::from("hop2.exe")),
+                    Some(r"C:\Bin\hop2.exe") => Some(PathBuf::from(r"Z:\Remote\pwsh.exe")),
+                    _ => None,
                 },
                 &mut |_| None,
                 &mut local_only,
             ));
-
-            // Symlink cycle terminates cleanly at depth limit.
             assert!(!is_local_reparse_chain_with(
                 Path::new(r"C:\Bin\loop_a.exe"),
                 MAX_REPARSE_DEPTH,
-                &mut |p| {
+                &mut |p| Some(
                     if p == Path::new(r"C:\Bin\loop_a.exe") || p == Path::new(r"C:\Bin\loop_b.exe")
                     {
-                        Some(FILE_ATTRIBUTE_REPARSE_POINT)
-                    } else {
-                        Some(FILE_ATTRIBUTE_DIRECTORY)
-                    }
-                },
-                &mut |p| {
-                    if p == Path::new(r"C:\Bin\loop_a.exe") {
-                        Some(PathBuf::from(r"C:\Bin\loop_b.exe"))
-                    } else {
-                        Some(PathBuf::from(r"C:\Bin\loop_a.exe"))
-                    }
-                },
-                &mut |_| None,
-                &mut local_only,
-            ));
-
-            // Unreadable DFS and surrogate tags fail closed; local cloud placeholder continues.
-            assert!(!is_local_reparse_chain_with(
-                Path::new(r"C:\Bin\dfs_dir\pwsh.exe"),
-                MAX_REPARSE_DEPTH,
-                &mut |p| {
-                    Some(if p == Path::new(r"C:\Bin\dfs_dir") {
-                        FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY
+                        FILE_ATTRIBUTE_REPARSE_POINT
                     } else {
                         FILE_ATTRIBUTE_DIRECTORY
-                    })
-                },
+                    }
+                ),
+                &mut |p| Some(PathBuf::from(if p == Path::new(r"C:\Bin\loop_a.exe") {
+                    r"C:\Bin\loop_b.exe"
+                } else {
+                    r"C:\Bin\loop_a.exe"
+                })),
                 &mut |_| None,
-                &mut |_| Some(IO_REPARSE_TAG_DFS),
                 &mut local_only,
             ));
-            assert!(is_local_reparse_chain_with(
-                Path::new(r"C:\OneDrive\repo"),
-                MAX_REPARSE_DEPTH,
-                &mut |p| {
-                    Some(if p == Path::new(r"C:\OneDrive") {
-                        FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY
-                    } else {
-                        FILE_ATTRIBUTE_DIRECTORY
-                    })
-                },
-                &mut |_| None,
-                &mut |_| Some(IO_REPARSE_TAG_CLOUD),
-                &mut local_only,
-            ));
-
-            // Valid relative local symlink chain resolves and succeeds.
             assert!(is_local_reparse_chain_with(
                 Path::new(r"C:\Apps\Shims\pwsh.exe"),
                 MAX_REPARSE_DEPTH,
-                &mut |p| {
-                    if p == Path::new(r"C:\Apps\Shims\pwsh.exe") {
-                        Some(FILE_ATTRIBUTE_REPARSE_POINT)
-                    } else if p == Path::new(r"C:\Apps\Real\pwsh.exe") {
-                        Some(FILE_ATTR_NORMAL)
-                    } else {
-                        Some(FILE_ATTRIBUTE_DIRECTORY)
-                    }
-                },
-                &mut |p| {
-                    (p == Path::new(r"C:\Apps\Shims\pwsh.exe"))
-                        .then(|| PathBuf::from(r"..\Real\pwsh.exe"))
-                },
+                &mut |p| Some(match p.to_str() {
+                    Some(r"C:\Apps\Shims\pwsh.exe") => FILE_ATTRIBUTE_REPARSE_POINT,
+                    Some(r"C:\Apps\Real\pwsh.exe") => FILE_ATTR_NORMAL,
+                    _ => FILE_ATTRIBUTE_DIRECTORY,
+                }),
+                &mut |p| (p == Path::new(r"C:\Apps\Shims\pwsh.exe"))
+                    .then(|| PathBuf::from(r"..\Real\pwsh.exe")),
                 &mut |_| None,
                 &mut local_only,
             ));
@@ -2903,7 +2899,6 @@ mod win {
                         validate_candidate_with_roots(pwsh_candidate, &unc_exe_link, &roots),
                         Err(LaunchError::Unavailable)
                     ));
-
                     let unc_dir_link = root.path().join("unc_wt");
                     std::os::windows::fs::symlink_dir(r"\\192.0.2.1\share", &unc_dir_link)
                         .expect("create UNC dir symlink");
@@ -2912,6 +2907,102 @@ mod win {
                 }
                 Err(error) if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {}
                 Err(error) => panic!("unexpected symlink_file error: {error}"),
+            }
+
+            // Handle-based cwd walk rejects regular files, NTFS junctions, and moved paths.
+            let real_dir = root.path().join("real_target");
+            std::fs::create_dir_all(real_dir.join("sub")).expect("create real target");
+            let regular_file = root.path().join("not_a_dir.txt");
+            std::fs::write(&regular_file, b"x").expect("write regular file");
+            assert!(prepare_windows_cwd(&regular_file).is_err());
+
+            let junction = root.path().join("junc_target");
+            {
+                #[expect(
+                    unsafe_code,
+                    reason = "DeviceIoControl creates a test NTFS mount point"
+                )]
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn DeviceIoControl(
+                        h: *mut c_void,
+                        code: u32,
+                        ib: *const u8,
+                        il: u32,
+                        ob: *mut c_void,
+                        ol: u32,
+                        br: *mut u32,
+                        ov: *mut c_void,
+                    ) -> i32;
+                }
+                std::fs::create_dir(&junction).expect("create junction dir");
+                let print = win_fs::strip_verbatim(
+                    &std::fs::canonicalize(&real_dir)
+                        .expect("canon target")
+                        .to_string_lossy(),
+                );
+                let sub = format!(r"\??\{print}");
+                let (sw, pw): (Vec<u16>, Vec<u16>) = (
+                    OsStr::new(&sub).encode_wide().collect(),
+                    OsStr::new(&print).encode_wide().collect(),
+                );
+                let (sb, pb) = (
+                    u16::try_from(sw.len() * 2).expect("sb"),
+                    u16::try_from(pw.len() * 2).expect("pb"),
+                );
+                let mut buf = Vec::from(0xA000_0003u32.to_le_bytes());
+                for w in [8u16 + sb + 2 + pb + 2, 0, 0, sb, sb + 2, pb] {
+                    buf.extend_from_slice(&w.to_le_bytes());
+                }
+                for u in sw.into_iter().chain(Some(0)).chain(pw).chain(Some(0)) {
+                    buf.extend_from_slice(&u.to_le_bytes());
+                }
+                let jh = OpenOptions::new()
+                    .write(true)
+                    .share_mode(win_fs::SHARE_ALL)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(&junction)
+                    .expect("open junction dir");
+                let mut ret = 0u32;
+                #[expect(
+                    unsafe_code,
+                    reason = "FSCTL_SET_REPARSE_POINT sets test NTFS junction"
+                )]
+                // SAFETY: `jh` is a valid handle and `buf` is a valid mount-point buffer.
+                let ok = unsafe {
+                    DeviceIoControl(
+                        jh.as_raw_handle(),
+                        0x0009_00A4,
+                        buf.as_ptr(),
+                        u32::try_from(buf.len()).expect("len"),
+                        ptr::null_mut(),
+                        0,
+                        &raw mut ret,
+                        ptr::null_mut(),
+                    )
+                };
+                assert_ne!(ok, 0, "create NTFS junction");
+            }
+            assert!(prepare_windows_cwd(&junction).is_err());
+            assert!(prepare_windows_cwd(&junction.join("sub")).is_err());
+            std::fs::remove_dir(&junction).expect("remove test junction");
+
+            let move_src = root.path().join("move_src");
+            let move_dst = root.path().join("move_dst");
+            std::fs::create_dir_all(&move_src).expect("create movable dir");
+            assert!(
+                prepare_windows_cwd_with_hook(&move_src, || {
+                    std::fs::rename(&move_src, &move_dst).expect("rename directory while open");
+                })
+                .is_err(),
+                "moved directory must be rejected by handle final-path check"
+            );
+            if let Some(short_alias) = short_path_name(&real_dir)
+                && !win_fs::path_eq_ci(&short_alias, &real_dir)
+            {
+                let from_short =
+                    prepare_windows_cwd(&short_alias).expect("accept verified 8.3 short alias");
+                assert!(win_fs::path_eq_ci(&from_short.display, &real_dir));
             }
         }
     }
