@@ -538,9 +538,46 @@ fn windows_rollout_lookup_and_read_reject_ntfs_junctions() {
         Err(SeedError::Io(_))
     ));
     assert_eq!(
-        open_rollout(&dotdot_path).unwrap_err().kind(),
+        open_rollout_in_home(&nested_home, Path::new(r"sessions\..\..\outside.jsonl"))
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::InvalidInput
     );
+
+    // NTFS junction at codex_home itself is refused by lookup and read.
+    let home_link_root = tempfile::tempdir().unwrap();
+    let home_link = home_link_root.path().join("codex-home");
+    make_ntfs_junction(&home_link, outside.path()).unwrap();
+    assert_eq!(
+        find_rollout(&home_link, ROLLOUT_V7_ID, 4),
+        RolloutLookup::Unreadable("CODEX_HOME")
+    );
+    assert!(matches!(
+        read_seed(&home_link, &exact_archive_path(&home_link)),
+        Err(SeedError::Io(err)) if err.kind() == io::ErrorKind::PermissionDenied
+    ));
+
+    // NTFS junction at an ancestor of codex_home is refused by lookup and read.
+    let real_parent = tempfile::tempdir().unwrap();
+    let real_child_home = real_parent.path().join("nested_home");
+    let real_child_target = exact_archive_path(&real_child_home);
+    std::fs::create_dir_all(real_child_target.parent().unwrap()).unwrap();
+    std::fs::write(&real_child_target, rollout(&lines)).unwrap();
+    let ancestor_root = tempfile::tempdir().unwrap();
+    let ancestor_link = ancestor_root.path().join("linked_parent");
+    make_ntfs_junction(&ancestor_link, real_parent.path()).unwrap();
+    let nested_via_junction = ancestor_link.join("nested_home");
+    assert_eq!(
+        find_rollout(&nested_via_junction, ROLLOUT_V7_ID, 4),
+        RolloutLookup::Unreadable("CODEX_HOME")
+    );
+    assert!(matches!(
+        read_seed(
+            &nested_via_junction,
+            &exact_archive_path(&nested_via_junction)
+        ),
+        Err(SeedError::Io(err)) if err.kind() == io::ErrorKind::PermissionDenied
+    ));
 
     // NTFS junction at archived_sessions is refused by lookup and read.
     let archive_home = tempfile::tempdir().unwrap();
@@ -571,23 +608,12 @@ fn windows_rollout_lookup_and_read_reject_ntfs_junctions() {
     std::fs::write(&day_file, rollout(&lines)).unwrap();
     make_ntfs_junction(&year, outside.path()).unwrap();
 
-    let mut probes = Vec::new();
     let id = ROLLOUT_V7_ID.parse().unwrap();
     let suffix = format!("-{id}.jsonl");
+    let year_home_handle = open_codex_home(year_home.path()).unwrap();
     assert_eq!(
-        exact_rollout(year_home.path(), id, &suffix, |path| {
-            probes.push(path.to_path_buf());
-            std::fs::symlink_metadata(path)
-        }),
+        exact_rollout_win(&year_home_handle, year_home.path(), id, &suffix),
         None
-    );
-    assert_eq!(
-        probes,
-        [
-            sessions.clone(),
-            year.clone(),
-            year_home.path().join("archived_sessions")
-        ]
     );
     assert_eq!(
         find_rollout(year_home.path(), ROLLOUT_V7_ID, 4),
@@ -601,32 +627,169 @@ fn windows_rollout_lookup_and_read_reject_ntfs_junctions() {
         Err(SeedError::Io(_))
     ));
 
-    // Enumeration descent skips reparse directories via cached entry metadata
+    // Enumeration descent skips reparse directories via handle enumeration
     // while descending real directories and skipping non-matching files.
     let real_year = sessions.join("2025");
     std::fs::create_dir(&real_year).unwrap();
     std::fs::write(real_year.join("notes.txt"), "ignore").unwrap();
     let real_rollout = real_year.join(format!("rollout-2025-01-01T00-00-00-{ROLLOUT_V7_ID}.jsonl"));
     std::fs::write(&real_rollout, rollout(&lines)).unwrap();
+    let sessions_handle = open_codex_home(&sessions).unwrap();
     let mut saw_junction = false;
     let mut saw_real = false;
-    for entry in std::fs::read_dir(&sessions).unwrap() {
-        let entry = entry.unwrap();
-        let kind = entry.file_type().unwrap();
-        if entry.path() == year {
+    fleet_core::win_fs::visit_dir_entries(&sessions_handle, |name, attrs| {
+        if name == year.file_name().unwrap() {
             saw_junction = true;
-            assert!(entry_is_reparse(&entry));
-            assert!(!should_descend_dir(&entry, kind, 0));
-        } else if entry.path() == real_year {
+            assert!(!should_descend_win_entry(&name, attrs, 0));
+        } else if name == real_year.file_name().unwrap() {
             saw_real = true;
-            assert!(!entry_is_reparse(&entry));
-            assert!(should_descend_dir(&entry, kind, 0));
+            assert!(should_descend_win_entry(&name, attrs, 0));
         }
-    }
+        true
+    })
+    .unwrap();
     assert!(saw_junction && saw_real);
     assert_eq!(
         find_rollout(year_home.path(), ROLLOUT_V7_ID, 8),
         RolloutLookup::Found(real_rollout)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn win_rollout_lookup_and_read_reject_unc_home_before_open() {
+    for unc_home in [
+        Path::new(r"\\server\share\codex"),
+        Path::new(r"\\?\UNC\server\share\codex"),
+    ] {
+        assert_eq!(
+            find_rollout(unc_home, ROLLOUT_V7_ID, 4),
+            RolloutLookup::Unreadable("CODEX_HOME"),
+            "{unc_home:?}"
+        );
+        let rollout_path = exact_archive_path(unc_home);
+        assert!(
+            matches!(
+                read_seed(unc_home, &rollout_path),
+                Err(SeedError::Io(err)) if err.kind() == io::ErrorKind::PermissionDenied
+            ),
+            "{unc_home:?}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn win_rollout_read_rejects_drive_qualified_or_rooted_suffix() {
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_rollout = outside
+        .path()
+        .join(format!("rollout-2026-11-02T10-00-00-{ROLLOUT_V7_ID}.jsonl"));
+    let item = msg("user", "outside item");
+    let mut lines = prefix();
+    lines.push(line("response_item", item));
+    std::fs::write(&outside_rollout, rollout(&lines)).unwrap();
+
+    // `strip_prefix_ci` accepts a drive-qualified suffix after `home\`;
+    // `strip_codex_home` and `read_seed` must refuse non-normal components.
+    let crafted = PathBuf::from(format!(
+        r"{}\{}",
+        home.path().display(),
+        outside_rollout.display()
+    ));
+    assert!(fleet_core::win_fs::strip_prefix_ci(&crafted, home.path()).is_some());
+    assert_eq!(
+        strip_codex_home(home.path(), &crafted).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert!(matches!(
+        read_seed(home.path(), &crafted),
+        Err(SeedError::Io(err)) if err.kind() == io::ErrorKind::InvalidInput
+    ));
+    assert_eq!(
+        strip_codex_home(home.path(), home.path())
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    for bad in [
+        Path::new(""),
+        Path::new(r"D:rollout.jsonl"),
+        Path::new(r"D:\rollout.jsonl"),
+        Path::new(r"\rooted.jsonl"),
+        Path::new(r".\rollout.jsonl"),
+        Path::new(r"sessions\..\rollout.jsonl"),
+    ] {
+        assert_eq!(
+            validated_relative_components(bad).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn bounded_rollout_reader_enforces_raw_byte_cap() {
+    struct CountingReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        pulled: usize,
+    }
+
+    impl Read for CountingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let remaining = &self.data[self.pos..];
+            let n = remaining.len().min(buf.len()).min(64);
+            buf[..n].copy_from_slice(&remaining[..n]);
+            self.pos += n;
+            self.pulled += n;
+            Ok(n)
+        }
+    }
+
+    // Skipped records keep the replayed seed size at zero so only the raw
+    // file-byte cap bounds the read.
+    let skipped_line = line("event_msg", json!({"type": "heartbeat"}));
+    let text = rollout(&vec![skipped_line; 64]);
+    let exact_len = text.len() as u64;
+    assert!(exact_len > 512);
+
+    assert_eq!(
+        seed_from_bounded_reader(text.as_bytes(), exact_len).unwrap(),
+        Seed::default()
+    );
+
+    let cap = 256u64;
+    let mut reader = CountingReader {
+        data: text.as_bytes(),
+        pos: 0,
+        pulled: 0,
+    };
+    let err = seed_from_bounded_reader(&mut reader, cap).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SeedError::TooLarge {
+                size: 257,
+                limit: 256
+            }
+        ),
+        "{err}"
+    );
+    assert_eq!(reader.pulled, 257);
+
+    let home = tempfile::tempdir().unwrap();
+    let exact = exact_archive_path(home.path());
+    std::fs::create_dir_all(exact.parent().unwrap()).unwrap();
+    std::fs::write(&exact, &text).unwrap();
+    assert!(matches!(
+        read_seed_limited(home.path(), &exact, cap),
+        Err(SeedError::TooLarge { limit: 256, .. })
+    ));
+    assert_eq!(
+        read_seed_limited(home.path(), &exact, exact_len).unwrap(),
+        Seed::default()
     );
 }
 
@@ -680,30 +843,43 @@ fn the_plugin_marker_round_trips_and_keeps_other_keys() {
 }
 
 #[test]
-fn should_descend_dir_checks_depth_type_and_utf8_names() {
-    let dir = tempfile::tempdir().unwrap();
-    let sub = dir.path().join("2026");
-    std::fs::create_dir(&sub).unwrap();
-    let file = dir.path().join("note.txt");
-    std::fs::write(&file, "").unwrap();
-    for entry in std::fs::read_dir(dir.path()).unwrap() {
-        let entry = entry.unwrap();
-        let kind = entry.file_type().unwrap();
-        if entry.path() == sub {
-            assert!(should_descend_dir(&entry, kind, 3));
-            assert!(!should_descend_dir(&entry, kind, 4));
-        } else {
-            assert!(!should_descend_dir(&entry, kind, 0));
-        }
-    }
+fn rollout_dir_descent_checks_depth_type_and_utf8_names() {
     assert!(is_utf8_dir_name(std::ffi::OsStr::new("2026")));
     #[cfg(windows)]
     {
         use std::ffi::OsString;
         use std::os::windows::ffi::OsStringExt as _;
 
+        use fleet_core::win_fs::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
+
+        assert!(should_descend_win_entry(
+            std::ffi::OsStr::new("2026"),
+            FILE_ATTRIBUTE_DIRECTORY,
+            3
+        ));
+        assert!(!should_descend_win_entry(
+            std::ffi::OsStr::new("2026"),
+            FILE_ATTRIBUTE_DIRECTORY,
+            4
+        ));
+        assert!(!should_descend_win_entry(
+            std::ffi::OsStr::new("2026"),
+            FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT,
+            0
+        ));
+        assert!(!should_descend_win_entry(
+            std::ffi::OsStr::new("note.txt"),
+            0,
+            0
+        ));
+
         let non_utf8 = OsString::from_wide(&[u16::from(b'z'), 0xD800]);
         assert!(!is_utf8_dir_name(&non_utf8));
+        assert!(!should_descend_win_entry(
+            &non_utf8,
+            FILE_ATTRIBUTE_DIRECTORY,
+            0
+        ));
     }
     #[cfg(unix)]
     {

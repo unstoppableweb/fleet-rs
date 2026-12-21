@@ -871,7 +871,8 @@ impl CodexDriver {
         let budget = transition::MAX_SCANNED_ENTRIES;
         #[cfg(test)]
         let budget = budget.min(self.rollout_entry_budget);
-        let seed = Self::load_seed(conn, source, budget).await?;
+        let seed_timeout = self.cfg.request_timeout.min(TRANSITION_SEED_READ_TIMEOUT);
+        let seed = Self::load_seed(conn, source, budget, seed_timeout).await?;
         self.prepare_thread_config(conn, plan, &mut config, false)
             .await?;
         let (response, inbox) = self
@@ -958,6 +959,7 @@ impl CodexDriver {
         conn: &Connection,
         source: &str,
         budget: usize,
+        timeout: Duration,
     ) -> Result<Seed, HarnessError> {
         use RolloutLookup::{Found, InvalidId, LimitReached, NotFound, Unreadable};
         let home = conn
@@ -972,7 +974,7 @@ impl CodexDriver {
                 )
             })?;
         let source = source.to_owned();
-        tokio::task::spawn_blocking(move || {
+        await_seed_task(timeout, move || {
             let message = match transition::find_rollout(&home, &source, budget) {
                 Found(path) => {
                     return transition::read_seed(&home, &path)
@@ -988,8 +990,17 @@ impl CodexDriver {
             Err(HarnessError::Protocol(message))
         })
         .await
-        .map_err(|e| HarnessError::Protocol(format!("history read task failed: {e}")))?
     }
+}
+
+async fn await_seed_task<F>(timeout: Duration, task: F) -> Result<Seed, HarnessError>
+where
+    F: FnOnce() -> Result<Seed, HarnessError> + Send + 'static,
+{
+    tokio::time::timeout(timeout, tokio::task::spawn_blocking(task))
+        .await
+        .map_err(|_| HarnessError::Protocol("history read timed out".to_owned()))?
+        .map_err(|e| HarnessError::Protocol(format!("history read task failed: {e}")))?
 }
 
 /// A freshly opened thread: the response, its inbox, and notices to emit.
@@ -1011,6 +1022,8 @@ impl OpenedThread {
 
 /// Longest the cleanup requests of a transition wait.
 const TRANSITION_CLEANUP: Duration = Duration::from_secs(2);
+/// Longest the blocking rollout lookup and read wait before timing out.
+const TRANSITION_SEED_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OpenKind {
@@ -1578,6 +1591,50 @@ fn clear_old_slots(
     );
 }
 
+#[cfg(windows)]
+const MAX_NON_VERBATIM_DIR_UTF16: usize = 248;
+
+#[cfg(windows)]
+fn strip_verbatim_if_safe(path: &std::path::Path, path_raw: &str) -> Option<String> {
+    let mut components = path.components();
+    let Some(std::path::Component::Prefix(prefix)) = components.next() else {
+        return None;
+    };
+    match prefix.kind() {
+        std::path::Prefix::VerbatimDisk(_) => {}
+        std::path::Prefix::VerbatimUNC(server, share) => {
+            let server = server.to_str()?;
+            let share = share.to_str()?;
+            if server.contains('/')
+                || share.contains('/')
+                || server.ends_with(['.', ' '])
+                || share.ends_with(['.', ' '])
+                || fleet_core::win_fs::is_reserved_device_name(server)
+                || fleet_core::win_fs::is_reserved_device_name(share)
+            {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let components_safe = components.all(|component| match component {
+        std::path::Component::RootDir => true,
+        std::path::Component::Normal(part) => part.to_str().is_some_and(|segment| {
+            !segment.ends_with(['.', ' '])
+                && !segment.contains('/')
+                && !fleet_core::win_fs::is_reserved_device_name(segment)
+        }),
+        std::path::Component::Prefix(_)
+        | std::path::Component::CurDir
+        | std::path::Component::ParentDir => false,
+    });
+    if !components_safe {
+        return None;
+    }
+    let stripped = fleet_core::win_fs::strip_verbatim(path_raw);
+    (stripped.encode_utf16().count() < MAX_NON_VERBATIM_DIR_UTF16).then_some(stripped)
+}
+
 /// `selectedCapabilityRoots` entries for the session's plugin roots. The id
 /// is the root directory's name (fleet names roots by content id).
 fn capability_roots(roots: &[PathBuf]) -> Result<Vec<SelectedCapabilityRoot>, HarnessError> {
@@ -1586,31 +1643,20 @@ fn capability_roots(roots: &[PathBuf]) -> Result<Vec<SelectedCapabilityRoot>, Ha
         .map(|root| {
             let absolute = std::path::absolute(root)?;
             let path_raw = absolute.to_str().ok_or_else(|| {
-                HarnessError::Protocol(format!(
-                    "plugin root {} is not valid UTF-8, which the app-server protocol requires",
-                    root.display()
-                ))
+                HarnessError::Protocol(
+                    "plugin root is not valid UTF-8, which the app-server protocol requires"
+                        .to_owned(),
+                )
             })?;
             #[cfg(windows)]
-            let path = match absolute.components().next() {
-                Some(std::path::Component::Prefix(p))
-                    if matches!(
-                        p.kind(),
-                        std::path::Prefix::VerbatimDisk(_) | std::path::Prefix::VerbatimUNC(..)
-                    ) =>
-                {
-                    fleet_core::win_fs::strip_verbatim(path_raw)
-                }
-                _ => path_raw.to_owned(),
-            };
+            let path =
+                strip_verbatim_if_safe(&absolute, path_raw).unwrap_or_else(|| path_raw.to_owned());
             #[cfg(not(windows))]
             let path = path_raw;
             let id = absolute
                 .file_name()
                 .and_then(|n| n.to_str())
-                .ok_or_else(|| {
-                    HarnessError::Protocol(format!("plugin root {} has no name", root.display()))
-                })?;
+                .ok_or_else(|| HarnessError::Protocol("plugin root has no name".to_owned()))?;
             Ok(SelectedCapabilityRoot::local(id, path))
         })
         .collect()
