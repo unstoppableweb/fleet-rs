@@ -967,7 +967,6 @@ impl Server {
 #[cfg(windows)]
 struct RollbackOnDrop {
     lock: Option<InstanceLock>,
-    run_dir: PathBuf,
     new_pipe_id: fleet_core::win_fs::StableFileId,
     #[cfg(test)]
     on_drop: Option<tokio::sync::oneshot::Sender<std::thread::ThreadId>>,
@@ -977,7 +976,7 @@ struct RollbackOnDrop {
 impl RollbackOnDrop {
     fn run(&mut self) {
         if let Some(mut lock) = self.lock.take() {
-            rollback_rotated_pipe_blocking(&mut lock, &self.run_dir, self.new_pipe_id);
+            rollback_rotated_pipe_blocking(&mut lock, self.new_pipe_id);
             drop(lock);
             #[cfg(test)]
             if let Some(tx) = self.on_drop.take() {
@@ -1002,8 +1001,17 @@ struct PendingPipeRotation {
 
 #[cfg(windows)]
 impl PendingPipeRotation {
-    fn disarm(mut self) -> Option<InstanceLock> {
-        self.rollback.take().and_then(|mut guard| guard.lock.take())
+    fn commit(mut self) -> Option<InstanceLock> {
+        let lock = self
+            .rollback
+            .take()
+            .and_then(|mut guard| guard.lock.take())?;
+        let _ = fleet_core::win_ipc_acl::unlock_range(
+            &lock.file,
+            fleet_core::win_ipc_acl::LOCK_HOLDER_OFFSET,
+            fleet_core::win_ipc_acl::LOCK_HOLDER_LEN,
+        );
+        Some(lock)
     }
 
     fn take_rollback(mut self) -> Option<RollbackOnDrop> {
@@ -1086,11 +1094,10 @@ fn rotate_pipe_name_blocking(
         Ok((pin, pinned_pipe)) => {
             lock.pipe_name_file = Some(pin);
             lock.pipe.clone_from(&pinned_pipe);
-            drop(write_guard);
+            write_guard.disarm();
             let pending = PendingPipeRotation {
                 rollback: Some(RollbackOnDrop {
                     lock: Some(lock),
-                    run_dir: run_dir.to_path_buf(),
                     new_pipe_id,
                     #[cfg(test)]
                     on_drop,
@@ -1120,22 +1127,19 @@ fn rotate_pipe_name_blocking(
 #[cfg(windows)]
 fn rollback_rotated_pipe_blocking(
     lock: &mut InstanceLock,
-    run_dir: &Path,
     new_pipe_id: fleet_core::win_fs::StableFileId,
 ) {
     use fleet_core::win_ipc_acl as acl;
-    let deadline = std::time::Instant::now() + files::LOCK_RETRY_BUDGET;
     let _ = acl::unlock_range(&lock.file, acl::LOCK_MARKER_OFFSET, acl::LOCK_MARKER_LEN);
-    if let Ok(_write_guard) = files::lock_holder_write_guard(run_dir, &lock.file, deadline) {
-        let _ = lock.file.set_len(0);
-        let _ = std::io::Write::flush(&mut &*lock.file);
-    }
+    let _ = lock.file.set_len(0);
+    let _ = std::io::Write::flush(&mut &*lock.file);
     lock.pipe_name_file = None;
     let _ = crate::win_fs::delete_private_child_in_dir(
         lock.run_dir(),
         win_pipe::PIPE_NAME_FILE,
         new_pipe_id,
     );
+    let _ = acl::unlock_range(&lock.file, acl::LOCK_HOLDER_OFFSET, acl::LOCK_HOLDER_LEN);
 }
 
 #[cfg(any(unix, windows))]
@@ -1255,7 +1259,7 @@ impl Server {
                 socket_buf = pending.new_pipe.clone();
                 match bind_pipe(socket_buf.clone()) {
                     Ok(l) => {
-                        let Some(rotated_lock) = pending.disarm() else {
+                        let Some(rotated_lock) = pending.commit() else {
                             return Err(ServerError::io(
                                 "rotate named pipe",
                                 &paths.run_dir,
@@ -2147,7 +2151,9 @@ mod win_tests {
         .unwrap();
         assert!(p.pipe_name.exists());
         assert_ne!(
-            std::fs::read(p.run_dir.join("fleetd.lock")).unwrap().len(),
+            std::fs::metadata(p.run_dir.join("fleetd.lock"))
+                .unwrap()
+                .len(),
             0
         );
 
@@ -2166,5 +2172,118 @@ mod win_tests {
             0,
             "fleetd.lock holder record was not truncated"
         );
+    }
+
+    #[tokio::test]
+    async fn pending_pipe_rotation_holds_payload_lock_through_commit_and_rollback() {
+        use fleet_core::win_ipc_acl as acl;
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        use std::sync::mpsc::sync_channel;
+
+        let d1 = crate::test_tempdir::tempdir().unwrap();
+        let p1 = crate::config::Paths::new(d1.path());
+        let lock1 = InstanceLock::acquire(&p1).await.unwrap();
+        let fresh1 = win_pipe::generate_pipe_path();
+        let pending1 =
+            rotate_pipe_name_blocking(lock1, &p1.run_dir, &p1.pipe_name, &fresh1, None, None)
+                .unwrap();
+        let lock_path1 = p1.run_dir.join("fleetd.lock");
+        let probe1 = acl::open_private_read(&lock_path1).unwrap();
+        assert!(
+            !acl::try_lock_range(
+                &probe1,
+                acl::LOCK_HOLDER_OFFSET,
+                acl::LOCK_HOLDER_LEN,
+                false
+            )
+            .unwrap(),
+            "payload lock must stay exclusive while PendingPipeRotation is live"
+        );
+        assert!(
+            !acl::try_lock_range(
+                &probe1,
+                acl::INSTANCE_MARKER_OFFSET,
+                acl::INSTANCE_MARKER_LEN,
+                false,
+            )
+            .unwrap(),
+            "instance marker must remain held while PendingPipeRotation is live"
+        );
+
+        let committed = pending1.commit().expect("commit returns rotated lock");
+        assert!(
+            acl::try_lock_range(
+                &probe1,
+                acl::LOCK_HOLDER_OFFSET,
+                acl::LOCK_HOLDER_LEN,
+                false
+            )
+            .unwrap(),
+            "commit must release payload lock after bind succeeds"
+        );
+        let mut committed_bytes = Vec::new();
+        (&probe1).seek(SeekFrom::Start(0)).unwrap();
+        (&probe1).read_to_end(&mut committed_bytes).unwrap();
+        let _ = acl::unlock_range(&probe1, acl::LOCK_HOLDER_OFFSET, acl::LOCK_HOLDER_LEN);
+        let parsed = acl::LockHolder::parse(&committed_bytes)
+            .expect("committed lock holder payload must parse");
+        assert_eq!(parsed.pipe, fresh1.to_string_lossy());
+        drop(probe1);
+        drop(committed);
+
+        let d2 = crate::test_tempdir::tempdir().unwrap();
+        let p2 = crate::config::Paths::new(d2.path());
+        let lock2 = InstanceLock::acquire(&p2).await.unwrap();
+        let fresh2 = win_pipe::generate_pipe_path();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let pending2 = rotate_pipe_name_blocking(
+            lock2,
+            &p2.run_dir,
+            &p2.pipe_name,
+            &fresh2,
+            None,
+            Some(dropped_tx),
+        )
+        .unwrap();
+        let lock_path2 = p2.run_dir.join("fleetd.lock");
+        let (poller_active_tx, poller_active_rx) = sync_channel(1);
+        let probe_path = lock_path2.clone();
+        let poller = std::thread::spawn(move || {
+            let probe = acl::open_private_read(&probe_path).unwrap();
+            let mut active_tx = Some(poller_active_tx);
+            loop {
+                if acl::try_lock_range(&probe, acl::LOCK_HOLDER_OFFSET, acl::LOCK_HOLDER_LEN, false)
+                    .unwrap()
+                {
+                    let mut bytes = Vec::new();
+                    (&probe).seek(SeekFrom::Start(0)).unwrap();
+                    (&probe).read_to_end(&mut bytes).unwrap();
+                    let _ =
+                        acl::unlock_range(&probe, acl::LOCK_HOLDER_OFFSET, acl::LOCK_HOLDER_LEN);
+                    return bytes;
+                }
+                if let Some(tx) = active_tx.take() {
+                    let _ = tx.send(());
+                }
+                std::thread::yield_now();
+            }
+        });
+
+        poller_active_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("status poller observed exclusive payload lock");
+        drop(pending2);
+        tokio::time::timeout(Duration::from_secs(5), dropped_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let observed = poller.join().unwrap();
+        assert!(
+            observed.is_empty(),
+            "rollback must truncate fleetd.lock before releasing payload lock, saw {} bytes",
+            observed.len()
+        );
+        assert!(!p2.pipe_name.exists(), "replacement run/pipe-name remained");
+        assert_eq!(std::fs::read(&lock_path2).unwrap().len(), 0);
     }
 }

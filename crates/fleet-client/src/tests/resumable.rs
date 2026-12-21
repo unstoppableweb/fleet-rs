@@ -2101,7 +2101,7 @@ async fn windows_fallback_lock_probe_propagates_timeout_over_not_running() {
     let hits = Arc::clone(&sharing_hits);
     let share_err = crate::client::check_unsupported_lock_or_with(
         &held_paths,
-        tokio::time::Instant::now() + Duration::from_millis(120),
+        tokio::time::Instant::now() + Duration::from_millis(250),
         ClientError::NotRunning(held_paths.socket.clone()),
         move |p, a| {
             let res = crate::paths::read_live_lock_holder_checked(p, a);
@@ -2113,8 +2113,8 @@ async fn windows_fallback_lock_probe_propagates_timeout_over_not_running() {
     )
     .await;
     assert!(
-        sharing_hits.load(Ordering::Acquire) > 0,
-        "expected sharing violation error 32 before deadline"
+        sharing_hits.load(Ordering::Acquire) >= 2,
+        "expected at least two sharing violation error 32 attempts before deadline"
     );
     assert!(
         matches!(
@@ -2126,10 +2126,32 @@ async fn windows_fallback_lock_probe_propagates_timeout_over_not_running() {
         ),
         "expected Timeout on locked fleetd.lock sharing violation, got {share_err:?}"
     );
+    let lock_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let lock_violation_err = crate::client::check_unsupported_lock_or_with(
+        &held_paths,
+        lock_deadline,
+        ClientError::NotRunning(held_paths.socket.clone()),
+        |_, _| Err(std::io::Error::from_raw_os_error(33)),
+    )
+    .await;
+    assert!(
+        tokio::time::Instant::now() < lock_deadline,
+        "lock violation check must complete before deadline"
+    );
+    assert!(
+        matches!(
+            lock_violation_err,
+            ClientError::Timeout {
+                method: "connect",
+                ..
+            }
+        ),
+        "expected Timeout on non-expiring lock violation error 33, got {lock_violation_err:?}"
+    );
     let conn = crate::Connector::new(
         held_paths.clone(),
         crate::ConnectOptions {
-            handshake_timeout: Duration::from_millis(120),
+            handshake_timeout: Duration::from_millis(250),
             ..crate::ConnectOptions::default()
         },
     );
@@ -2188,7 +2210,7 @@ async fn windows_starting_marker_sharing_violation_returns_timeout() {
         .paths
         .starting_marker_matches_holder_with(
             &holder,
-            tokio::time::Instant::now() + Duration::from_millis(120),
+            tokio::time::Instant::now() + Duration::from_millis(250),
             move |p, a| {
                 let res = crate::paths::read_file_checked(p, a);
                 if res.as_ref().is_err_and(|e| e.raw_os_error() == Some(32)) {
@@ -2200,8 +2222,8 @@ async fn windows_starting_marker_sharing_violation_returns_timeout() {
         .await
         .unwrap_err();
     assert!(
-        sharing_hits.load(Ordering::Acquire) > 0,
-        "expected sharing violation error 32 before deadline"
+        sharing_hits.load(Ordering::Acquire) >= 2,
+        "expected at least two sharing violation error 32 attempts before deadline"
     );
     assert!(
         matches!(
@@ -2213,9 +2235,31 @@ async fn windows_starting_marker_sharing_violation_returns_timeout() {
         ),
         "expected Timeout on sharing violation, got {marker_err:?}"
     );
+    let lock_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let marker_lock_err = dm
+        .paths
+        .starting_marker_matches_holder_with(&holder, lock_deadline, |_, _| {
+            Err(std::io::Error::from_raw_os_error(33))
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        tokio::time::Instant::now() < lock_deadline,
+        "marker lock violation check must complete before deadline"
+    );
+    assert!(
+        matches!(
+            marker_lock_err,
+            ClientError::Timeout {
+                method: "connect",
+                ..
+            }
+        ),
+        "expected Timeout on non-expiring marker lock violation error 33, got {marker_lock_err:?}"
+    );
     let mismatch_err = crate::client::pipe_mismatch_error(
         &dm.paths,
-        tokio::time::Instant::now() + Duration::from_millis(120),
+        tokio::time::Instant::now() + Duration::from_millis(250),
         &holder,
         "mismatched discovery",
         true,

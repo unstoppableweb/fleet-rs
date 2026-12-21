@@ -150,14 +150,28 @@ pub(super) async fn acquire_instance_lock_file(
     }
 }
 
-/// Releases a byte-range lock on `run/fleetd.lock` when dropped.
+/// Releases a byte-range lock on `run/fleetd.lock` when dropped unless disarmed.
 #[cfg(windows)]
-pub(super) struct RangeUnlockGuard<'a>(&'a File, u64, u64);
+pub(super) struct RangeUnlockGuard<'a> {
+    file: &'a File,
+    offset: u64,
+    len: u64,
+    active: bool,
+}
+
+#[cfg(windows)]
+impl RangeUnlockGuard<'_> {
+    pub(super) fn disarm(mut self) {
+        self.active = false;
+    }
+}
 
 #[cfg(windows)]
 impl Drop for RangeUnlockGuard<'_> {
     fn drop(&mut self) {
-        let _ = fleet_core::win_ipc_acl::unlock_range(self.0, self.1, self.2);
+        if self.active {
+            let _ = fleet_core::win_ipc_acl::unlock_range(self.file, self.offset, self.len);
+        }
     }
 }
 
@@ -214,7 +228,12 @@ pub(super) fn lock_holder_write_guard<'a>(
 ) -> Result<RangeUnlockGuard<'a>, ServerError> {
     use fleet_core::win_ipc_acl::{LOCK_HOLDER_LEN, LOCK_HOLDER_OFFSET};
     lock_range_exclusive_blocking(dir, file, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, deadline)?;
-    Ok(RangeUnlockGuard(file, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN))
+    Ok(RangeUnlockGuard {
+        file,
+        offset: LOCK_HOLDER_OFFSET,
+        len: LOCK_HOLDER_LEN,
+        active: true,
+    })
 }
 
 /// Acquires the exclusive byte-range holder-readiness marker lock on `run/fleetd.lock`,
