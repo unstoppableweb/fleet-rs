@@ -965,54 +965,62 @@ impl Server {
 }
 
 #[cfg(windows)]
-struct PendingPipeRotation {
+struct RollbackOnDrop {
     lock: Option<InstanceLock>,
     run_dir: PathBuf,
-    new_pipe: PathBuf,
     new_pipe_id: fleet_core::win_fs::StableFileId,
     #[cfg(test)]
     on_drop: Option<tokio::sync::oneshot::Sender<std::thread::ThreadId>>,
 }
 
 #[cfg(windows)]
-impl PendingPipeRotation {
-    fn disarm(mut self) -> Option<InstanceLock> {
-        self.lock.take()
-    }
-
-    fn rollback_now(mut self) {
+impl RollbackOnDrop {
+    fn run(&mut self) {
         if let Some(mut lock) = self.lock.take() {
             rollback_rotated_pipe_blocking(&mut lock, &self.run_dir, self.new_pipe_id);
+            drop(lock);
+            #[cfg(test)]
+            if let Some(tx) = self.on_drop.take() {
+                let _ = tx.send(std::thread::current().id());
+            }
         }
-        #[cfg(test)]
-        if let Some(tx) = self.on_drop.take() {
-            let _ = tx.send(std::thread::current().id());
-        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RollbackOnDrop {
+    fn drop(&mut self) {
+        self.run();
+    }
+}
+
+#[cfg(windows)]
+struct PendingPipeRotation {
+    rollback: Option<RollbackOnDrop>,
+    new_pipe: PathBuf,
+}
+
+#[cfg(windows)]
+impl PendingPipeRotation {
+    fn disarm(mut self) -> Option<InstanceLock> {
+        self.rollback.take().and_then(|mut guard| guard.lock.take())
+    }
+
+    fn take_rollback(mut self) -> Option<RollbackOnDrop> {
+        self.rollback.take()
     }
 }
 
 #[cfg(windows)]
 impl Drop for PendingPipeRotation {
     fn drop(&mut self) {
-        let Some(lock) = self.lock.take() else {
+        let Some(mut guard) = self.rollback.take() else {
             return;
         };
-        let run_dir = std::mem::take(&mut self.run_dir);
-        let new_pipe_id = self.new_pipe_id;
-        #[cfg(test)]
-        let on_drop = self.on_drop.take();
-        let run_rollback = move || {
-            let mut lock = lock;
-            rollback_rotated_pipe_blocking(&mut lock, &run_dir, new_pipe_id);
-            #[cfg(test)]
-            if let Some(tx) = on_drop {
-                let _ = tx.send(std::thread::current().id());
-            }
-        };
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn_blocking(run_rollback);
+            rt.spawn_blocking(move || guard.run());
         } else {
-            run_rollback();
+            guard.run();
         }
     }
 }
@@ -1080,12 +1088,14 @@ fn rotate_pipe_name_blocking(
             lock.pipe.clone_from(&pinned_pipe);
             drop(write_guard);
             let pending = PendingPipeRotation {
-                lock: Some(lock),
-                run_dir: run_dir.to_path_buf(),
+                rollback: Some(RollbackOnDrop {
+                    lock: Some(lock),
+                    run_dir: run_dir.to_path_buf(),
+                    new_pipe_id,
+                    #[cfg(test)]
+                    on_drop,
+                }),
                 new_pipe: pinned_pipe,
-                new_pipe_id,
-                #[cfg(test)]
-                on_drop,
             };
             #[cfg(test)]
             if let Some(hook) = before_return {
@@ -1255,7 +1265,9 @@ impl Server {
                         (l, rotated_lock)
                     }
                     Err(e2) => {
-                        let _ = tokio::task::spawn_blocking(move || pending.rollback_now()).await;
+                        if let Some(mut guard) = pending.take_rollback() {
+                            let _ = tokio::task::spawn_blocking(move || guard.run()).await;
+                        }
                         return Err(ServerError::io(
                             "bind named pipe from run/pipe-name",
                             &socket_buf,
@@ -2029,6 +2041,7 @@ mod win_tests {
     #[tokio::test]
     async fn cancelling_ready_pipe_rotation_offloads_rollback_from_async_worker() {
         use std::future::Future as _;
+        use std::sync::mpsc::sync_channel;
         use std::task::{Context, Poll, Wake, Waker};
         use std::time::Duration;
         use win_pipe::{BindError, BindStage};
@@ -2052,6 +2065,8 @@ mod win_tests {
             build: None,
         };
         let lock = InstanceLock::acquire(&p).await.unwrap();
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = sync_channel(1);
         let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
         let mut fut = Box::pin(Server::publish_ipc_with_hooks(
             &p,
@@ -2064,7 +2079,10 @@ mod win_tests {
                     std::io::Error::from_raw_os_error(5),
                 ))
             },
-            None,
+            Some(Box::new(move || {
+                reached_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })),
             Some(dropped_tx),
         ));
 
@@ -2073,6 +2091,13 @@ mod win_tests {
         let waker = Waker::from(Arc::clone(&wake));
         let mut cx = Context::from_waker(&waker);
         assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+
+        tokio::time::timeout(Duration::from_secs(5), reached_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(p.pipe_name.exists());
+        release_tx.send(()).unwrap();
 
         // Wait until spawn_blocking stores the ready PendingPipeRotation into JoinHandle.
         tokio::time::timeout(Duration::from_secs(5), notified)
@@ -2092,6 +2117,49 @@ mod win_tests {
             rollback_tid, cancel_tid,
             "PendingPipeRotation::drop ran rollback inline on the cancelling async worker"
         );
+        assert!(!p.pipe_name.exists(), "replacement run/pipe-name remained");
+        assert_eq!(
+            std::fs::read(p.run_dir.join("fleetd.lock")).unwrap().len(),
+            0,
+            "fleetd.lock holder record was not truncated"
+        );
+    }
+
+    #[test]
+    fn dropping_pending_pipe_rotation_on_shutdown_runtime_runs_rollback_before_unlock() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let d = crate::test_tempdir::tempdir().unwrap();
+        let p = crate::config::Paths::new(d.path());
+        let lock = rt.block_on(InstanceLock::acquire(&p)).unwrap();
+        let fresh = win_pipe::generate_pipe_path();
+        let (dropped_tx, mut dropped_rx) = tokio::sync::oneshot::channel();
+        let pending = rotate_pipe_name_blocking(
+            lock,
+            &p.run_dir,
+            &p.pipe_name,
+            &fresh,
+            None,
+            Some(dropped_tx),
+        )
+        .unwrap();
+        assert!(p.pipe_name.exists());
+        assert_ne!(
+            std::fs::read(p.run_dir.join("fleetd.lock")).unwrap().len(),
+            0
+        );
+
+        let handle = rt.handle().clone();
+        rt.shutdown_background();
+        let drop_tid = std::thread::current().id();
+        {
+            let _entered = handle.enter();
+            drop(pending);
+        }
+
+        assert_eq!(dropped_rx.try_recv().unwrap(), drop_tid);
         assert!(!p.pipe_name.exists(), "replacement run/pipe-name remained");
         assert_eq!(
             std::fs::read(p.run_dir.join("fleetd.lock")).unwrap().len(),

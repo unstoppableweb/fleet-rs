@@ -2097,13 +2097,25 @@ async fn windows_fallback_lock_probe_propagates_timeout_over_not_running() {
         .share_mode(0)
         .open(&lock_path)
         .unwrap();
-    let short_dl = tokio::time::Instant::now() + Duration::from_millis(15);
-    let share_err = crate::client::check_unsupported_lock_or(
+    let sharing_hits = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&sharing_hits);
+    let share_err = crate::client::check_unsupported_lock_or_with(
         &held_paths,
-        short_dl,
+        tokio::time::Instant::now() + Duration::from_millis(120),
         ClientError::NotRunning(held_paths.socket.clone()),
+        move |p, a| {
+            let res = crate::paths::read_live_lock_holder_checked(p, a);
+            if res.as_ref().is_err_and(|e| e.raw_os_error() == Some(32)) {
+                hits.fetch_add(1, Ordering::AcqRel);
+            }
+            res
+        },
     )
     .await;
+    assert!(
+        sharing_hits.load(Ordering::Acquire) > 0,
+        "expected sharing violation error 32 before deadline"
+    );
     assert!(
         matches!(
             share_err,
@@ -2117,7 +2129,7 @@ async fn windows_fallback_lock_probe_propagates_timeout_over_not_running() {
     let conn = crate::Connector::new(
         held_paths.clone(),
         crate::ConnectOptions {
-            handshake_timeout: Duration::from_millis(15),
+            handshake_timeout: Duration::from_millis(120),
             ..crate::ConnectOptions::default()
         },
     );
@@ -2170,12 +2182,27 @@ async fn windows_starting_marker_sharing_violation_returns_timeout() {
         .share_mode(0)
         .open(&marker)
         .unwrap();
-    let short_dl = tokio::time::Instant::now() + Duration::from_millis(15);
+    let sharing_hits = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&sharing_hits);
     let marker_err = dm
         .paths
-        .starting_marker_matches_holder_until(&holder, short_dl)
+        .starting_marker_matches_holder_with(
+            &holder,
+            tokio::time::Instant::now() + Duration::from_millis(120),
+            move |p, a| {
+                let res = crate::paths::read_file_checked(p, a);
+                if res.as_ref().is_err_and(|e| e.raw_os_error() == Some(32)) {
+                    hits.fetch_add(1, Ordering::AcqRel);
+                }
+                res
+            },
+        )
         .await
         .unwrap_err();
+    assert!(
+        sharing_hits.load(Ordering::Acquire) > 0,
+        "expected sharing violation error 32 before deadline"
+    );
     assert!(
         matches!(
             marker_err,
@@ -2188,7 +2215,7 @@ async fn windows_starting_marker_sharing_violation_returns_timeout() {
     );
     let mismatch_err = crate::client::pipe_mismatch_error(
         &dm.paths,
-        tokio::time::Instant::now() + Duration::from_millis(15),
+        tokio::time::Instant::now() + Duration::from_millis(120),
         &holder,
         "mismatched discovery",
         true,

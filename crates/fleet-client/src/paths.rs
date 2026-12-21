@@ -218,10 +218,21 @@ impl Paths {
         holder: &fleet_core::win_ipc_acl::LockHolder,
         deadline: tokio::time::Instant,
     ) -> Result<bool> {
+        self.starting_marker_matches_holder_with(holder, deadline, |p, a| read_file_checked(p, a))
+            .await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn starting_marker_matches_holder_with(
+        &self,
+        holder: &fleet_core::win_ipc_acl::LockHolder,
+        deadline: tokio::time::Instant,
+        read_op: impl Fn(&Path, &dyn Fn() -> bool) -> io::Result<Vec<u8>> + Send + Sync + 'static,
+    ) -> Result<bool> {
         let path = self.run_dir.join("starting.json");
         let holder = holder.clone();
         match run_runtime_op_with(&path, deadline, move |p, a| {
-            let buf = read_file_checked(p, a)?;
+            let buf = read_op(p, a)?;
             a().then_some(()).ok_or_else(runtime_read_timeout)?;
             Ok(Self::parse_starting_marker(&buf) == Some(holder.pid)
                 && verify_live_holder_process(&holder))
@@ -376,9 +387,18 @@ impl Paths {
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<LiveLockHolder> {
+        self.read_live_lock_holder_until_with(deadline, |p, a| read_live_lock_holder_checked(p, a))
+            .await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn read_live_lock_holder_until_with(
+        &self,
+        deadline: tokio::time::Instant,
+        read_op: impl Fn(&Path, &dyn Fn() -> bool) -> io::Result<LiveLockHolder> + Send + Sync + 'static,
+    ) -> Result<LiveLockHolder> {
         let path = self.run_dir.join("fleetd.lock");
-        match run_runtime_op_with(&path, deadline, |p, a| read_live_lock_holder_checked(p, a)).await
-        {
+        match run_runtime_op_with(&path, deadline, read_op).await {
             Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(ClientError::Timeout {
                 method: "connect",
                 after: std::time::Duration::ZERO,
@@ -431,7 +451,7 @@ fn probe_range_locked(
 }
 
 #[cfg(windows)]
-fn read_live_lock_holder_checked(
+pub(crate) fn read_live_lock_holder_checked(
     p: &Path,
     active: &dyn Fn() -> bool,
 ) -> io::Result<LiveLockHolder> {

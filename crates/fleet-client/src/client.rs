@@ -400,7 +400,29 @@ pub(crate) async fn check_unsupported_lock_or(
     deadline: tokio::time::Instant,
     fallback: ClientError,
 ) -> ClientError {
-    match paths.read_live_lock_holder_until(deadline).await {
+    check_unsupported_lock_or_with(paths, deadline, fallback, |p, a| {
+        crate::paths::read_live_lock_holder_checked(p, a)
+    })
+    .await
+}
+
+#[cfg(windows)]
+pub(crate) async fn check_unsupported_lock_or_with(
+    paths: &Paths,
+    deadline: tokio::time::Instant,
+    fallback: ClientError,
+    read_op: impl Fn(
+        &std::path::Path,
+        &dyn Fn() -> bool,
+    ) -> std::io::Result<crate::paths::LiveLockHolder>
+    + Send
+    + Sync
+    + 'static,
+) -> ClientError {
+    match paths
+        .read_live_lock_holder_until_with(deadline, read_op)
+        .await
+    {
         Ok(crate::paths::LiveLockHolder::UnsupportedFormat) => {
             crate::paths::unsupported_lock_format_error()
         }
