@@ -8964,12 +8964,16 @@ key structure is Canopy's daemon-native vault's (ADR 7), as record format
   through `windows-sys` (`Win32_Security_Credentials`) behind `cfg(windows)`.
   `keychain:SERVICE/ACCOUNT` user secret references remain macOS-only
   (`SecretError::Unsupported`).
-- *Tests.* Tests never use the real keychain. Daemon tests get an in-memory
-  key store: `MemoryKeyStore`, which the test-support kernel openers force.
-  Real daemons started by tests get `FLEET_VAULT_KEYS=ephemeral`, whose sealed
-  entries do not survive a restart. Its key lives only in the process, so its
-  header (`vault-header.ephemeral`) left by an earlier process is a lost key,
-  never a corrupt header: the first write after a restart starts a new one.
+- *Tests.* Default tests never use the real keychain. Daemon tests get an
+  in-memory key store: `MemoryKeyStore`, which the test-support kernel openers
+  force. Real daemons started by tests get `FLEET_VAULT_KEYS=ephemeral`, whose
+  sealed entries do not survive a restart. Its key lives only in the process,
+  so its header (`vault-header.ephemeral`) left by an earlier process is a lost
+  key, never a corrupt header: the first write after a restart starts a new
+  one. The one opt-in exception is the Windows Credential Manager round-trip
+  unit test (`windows_credential_manager_round_trips_and_cleans_up`), which
+  compiles only with `--features live`, is marked `#[ignore]`, and returns
+  early unless `FLEET_LIVE_TESTS=1` is set.
 - *What the person sees.* On macOS, the Keychain item is created by `fleetd`
   itself, so its default access list trusts that binary and reads do not
   prompt. After `fleetd` is rebuilt or upgraded (an unsigned binary's identity

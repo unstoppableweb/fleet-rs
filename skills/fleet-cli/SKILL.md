@@ -1979,10 +1979,12 @@ keeps the sign-in attempt open and asks for another callback URL; paste the
 correct callback URL to retry. Ctrl-C cancels the pending attempt. A successful
 login reports the access-token expiry; terminal typed sign-in failures produce
 a clear message and a failing exit code. Tokens stay in fleet's vault, sealed
-with a key held in the OS keychain (the macOS Keychain or the Linux Secret
-Service), and never appear in CLI output. If that keychain is unavailable or
-locked, login is refused before the browser step, and `status` shows "signed
-out" with the reason "the OS keychain is unavailable or locked". A stored grant
+with a key held in the OS keychain (the macOS Keychain, the Linux Secret
+Service, or the Windows Credential Manager), and never appear in CLI output.
+User `keychain:SERVICE/ACCOUNT` secret references remain macOS-only. If that
+keychain is unavailable or locked, login is refused before the browser step,
+and `status` shows "signed out" with the reason "the OS keychain is unavailable
+or locked". A stored grant
 is kept. If the macOS prompt is allowed late, the grant returns on its own
 within about a minute. After Deny or a locked keychain, it returns at the next
 `login` or daemon start, since fleet never prompts in the background.
@@ -2088,8 +2090,10 @@ An organization requirement is shown as a warning, but fleet does not turn
 sharing on for you. `--json` returns the current or updated `CanopyAccount`.
 
 The Canopy key lives in fleetd's sealed vault and never reaches the CLI. Fleetd
-seals the vault key with the operating system keychain (macOS Keychain or Linux
-Secret Service); that keychain must be available and unlocked for sign-in. If
+seals the vault key with the operating system keychain (macOS Keychain, Linux
+Secret Service, or Windows Credential Manager); user `keychain:SERVICE/ACCOUNT`
+secret references remain macOS-only. That keychain must be available and
+unlocked for sign-in. If
 it is unavailable or locked, `fleet canopy login` is refused before the browser
 opens so fleetd cannot obtain a key it cannot store securely. `status` reports
 that signed-out reason.
