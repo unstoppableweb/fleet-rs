@@ -363,6 +363,7 @@ pub(crate) struct Run {
     /// The run is being settled by the event consumer; other paths leave it.
     pub(crate) settling: bool,
     pub(crate) settlement_pending: bool,
+    pub(super) settlement_status: DelegationStatus,
     pub(super) pending_expiry: Option<crate::sessions::OwnedEnd>,
     pub(super) settlement_waiters: Vec<oneshot::Sender<bool>>,
     pub(super) resume_after_stop: bool,
@@ -485,6 +486,7 @@ impl Drop for BackgroundWait {
 impl Run {
     pub(crate) fn new(rec: Delegation) -> Self {
         Self {
+            settlement_status: rec.status,
             rec,
             planned_mode: None,
             reservation: None,
@@ -1617,8 +1619,10 @@ impl State {
 
     pub(super) fn insert_run(&mut self, run: Run) -> Option<Run> {
         let child = run.rec.child;
+        let previous = self.remove_run(child);
         self.kids.entry(run.rec.parent).or_default().insert(child);
-        self.runs.insert(child, run)
+        self.runs.insert(child, run);
+        previous
     }
 
     pub(super) fn remove_run(&mut self, child: SessionId) -> Option<Run> {
@@ -3010,8 +3014,13 @@ mod tests {
         st.remove_run(first);
         assert!(st.remove_run(first).is_none());
         assert_eq!(st.kids_of(parent), 1);
+        let other = SessionId::new();
+        st.insert_run(Run::new(rec(second, other)));
+        assert_eq!(st.kids_of(parent), 0);
+        assert_eq!(st.kids_of(other), 1);
         st.remove_run(second);
         assert_eq!(st.kids_of(parent), 0);
+        assert_eq!(st.kids_of(other), 0);
         assert!(st.kids.is_empty());
     }
 

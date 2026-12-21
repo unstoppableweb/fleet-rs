@@ -16169,7 +16169,7 @@ async fn codex_report_park_releases_uncharged_turn_and_launches_queued_wake() {
         assert_eq!(state.uncharged_turns.get(&parent), Some(&turn));
         let mut run = Run::new(next);
         run.wake_queued = true;
-        state.runs.insert(parent, run);
+        state.insert_run(run);
         let batch = state.notices_of(parent, Instant::now());
         assert!(!batch.redo);
         batch.delivering = true;
@@ -19597,6 +19597,15 @@ async fn capacity_exhaustion_excludes_committed_child_before_report() {
     rig.kernel.sessions.interrupt(done).await.unwrap();
     tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
     wait_for_retry_settlement(&rig, parent, done).await;
+    let continuing = kids[0];
+    let (ready, resume) = rig.inner().gates.settlement_receipt_ready.arm(continuing);
+    {
+        let mut state = rig.inner().state.lock();
+        state.runs.get_mut(&continuing).unwrap().resume_after_stop = true;
+        state.hold_accepted(continuing, parent, "continue", None);
+    }
+    rig.kernel.sessions.interrupt(continuing).await.unwrap();
+    tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
     assert_eq!(rig.inner().state.lock().kids_of(parent), 6);
     end_capacity_turn(&rig, parent, turn).await;
     wait_for_retry_settlement(&rig, root, parent).await;
@@ -19604,10 +19613,11 @@ async fn capacity_exhaustion_excludes_committed_child_before_report() {
     apply.send(()).unwrap();
     let reason = record.results[0].reason.as_deref().unwrap();
     assert!(reason.ends_with(&format!(
-        "Active children at failure: {}, {}, {}, {} (+1 more). Use fleet_delegates under {parent}.",
+        "Active children at failure (best-effort snapshot): {}, {}, {}, {} (+1 more). Use fleet_delegates under {parent}.",
         kids[0], kids[1], kids[2], kids[3]
     )));
-    for kid in kids {
+    resume.send(()).unwrap();
+    for kid in kids.into_iter().skip(1) {
         rig.finish(parent, kid).await;
     }
     rig.kernel.shutdown().await;
@@ -19682,7 +19692,9 @@ async fn check_capacity_children(count: u32, finish_early: bool) {
         ),
         _ => unreachable!(),
     };
-    assert!(reason.ends_with(&format!("Active children at failure: {list}")));
+    assert!(reason.ends_with(&format!(
+        "Active children at failure (best-effort snapshot): {list}"
+    )));
     assert!(reason.contains("5 retries") && reason.contains("6 tries)"));
     assert!(reason.chars().count() <= 300);
     let label = format!("failed ({reason})");

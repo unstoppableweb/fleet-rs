@@ -577,11 +577,16 @@ impl Inner {
                         .get(&child)
                         .into_iter()
                         .flatten()
-                        .filter(|&id| st.runs.get(id).is_some_and(|run| !run.settlement_pending))
+                        .filter(|&id| {
+                            st.runs.get(id).is_some_and(|run| {
+                                !run.settlement_pending
+                                    || Self::continues(run, run.settlement_status)
+                            })
+                        })
                         .peekable();
                     if active.peek().is_some() {
                         use std::fmt::Write as _;
-                        suffix += " Active children at failure: ";
+                        suffix += " Active children at failure (best-effort snapshot): ";
                         for (index, id) in active.by_ref().take(4).enumerate() {
                             if index > 0 {
                                 suffix += ", ";
@@ -1600,6 +1605,7 @@ impl Inner {
         run.settling = true;
         run.report_park_pending = false;
         run.settlement_pending = true;
+        run.settlement_status = record.status;
         if let Some(end) = run.installing {
             self.release_install(run, end);
         }
