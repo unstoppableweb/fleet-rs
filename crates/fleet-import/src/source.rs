@@ -347,6 +347,41 @@ impl Ord for WinCiPath {
     }
 }
 
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum WinLabelKey {
+    Id(fleet_core::win_fs::StableFileId),
+    Path(WinCiPath),
+}
+
+#[cfg(windows)]
+fn local_path_stable_id(path: &Path) -> Option<fleet_core::win_fs::StableFileId> {
+    if !is_valid_local_root(path) {
+        return None;
+    }
+    let file = fleet_core::win_fs::open_dir_walk_no_follow(path).ok()?;
+    fleet_core::win_fs::ensure_handle_on_local_disk(&file).ok()?;
+    fleet_core::win_fs::file_identity(&file)
+        .and_then(|info| info.stable_id())
+        .ok()
+}
+
+#[cfg(windows)]
+fn win_label_key_with(
+    path: PathBuf,
+    resolve_id: impl FnOnce(&Path) -> Option<fleet_core::win_fs::StableFileId>,
+) -> WinLabelKey {
+    match resolve_id(&path) {
+        Some(id) => WinLabelKey::Id(id),
+        None => WinLabelKey::Path(WinCiPath(path)),
+    }
+}
+
+#[cfg(windows)]
+fn win_label_key(path: PathBuf) -> WinLabelKey {
+    win_label_key_with(path, local_path_stable_id)
+}
+
 /// The names a tool's user gave worktrees, by checkout directory.
 ///
 /// Keys are canonical paths where the directory exists (what `attach`
@@ -360,13 +395,14 @@ pub struct WorktreeLabels {
 
 /// The names a tool's user gave worktrees, by checkout directory.
 ///
-/// Keys are canonical paths where the directory exists (what `attach`
-/// canonicalises to), so a lookup with a canonical path finds them whichever
-/// way the source spelled the directory.
+/// Existing local checkouts are keyed by stable file identity so distinct
+/// case-sensitive NTFS directories stay separate while case-insensitive
+/// aliases resolve to the same entry. Missing or non-local paths fall back
+/// to case-insensitive path keys.
 #[cfg(windows)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorktreeLabels {
-    by_path: BTreeMap<WinCiPath, WorktreeLabel>,
+    by_path: BTreeMap<WinLabelKey, WorktreeLabel>,
 }
 
 impl WorktreeLabels {
@@ -374,7 +410,7 @@ impl WorktreeLabels {
     pub fn insert(&mut self, path: PathBuf, label: WorktreeLabel) {
         #[cfg(windows)]
         {
-            self.by_path.insert(WinCiPath(path), label);
+            self.by_path.insert(win_label_key(path), label);
         }
         #[cfg(not(windows))]
         {
@@ -387,12 +423,37 @@ impl WorktreeLabels {
     pub fn get(&self, path: &Path) -> Option<&WorktreeLabel> {
         #[cfg(windows)]
         {
-            self.by_path.get(&WinCiPath(path.to_path_buf()))
+            let key = match local_path_stable_id(path) {
+                Some(id) => WinLabelKey::Id(id),
+                None => WinLabelKey::Path(WinCiPath(path.to_path_buf())),
+            };
+            self.by_path.get(&key)
         }
         #[cfg(not(windows))]
         {
             self.by_path.get(path)
         }
+    }
+
+    #[cfg(all(test, windows))]
+    fn insert_with(
+        &mut self,
+        path: PathBuf,
+        label: WorktreeLabel,
+        resolve_id: impl FnOnce(&Path) -> Option<fleet_core::win_fs::StableFileId>,
+    ) {
+        self.by_path
+            .insert(win_label_key_with(path, resolve_id), label);
+    }
+
+    #[cfg(all(test, windows))]
+    fn get_with(
+        &self,
+        path: &Path,
+        resolve_id: impl FnOnce(&Path) -> Option<fleet_core::win_fs::StableFileId>,
+    ) -> Option<&WorktreeLabel> {
+        self.by_path
+            .get(&win_label_key_with(path.to_path_buf(), resolve_id))
     }
 
     /// Folds `other` in; a label already here wins.
@@ -630,6 +691,136 @@ mod tests {
                 Some(&expected)
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_worktree_labels_key_existing_dirs_by_identity_and_keep_case_sensitive_siblings_separate()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("RepoA");
+        let dir_b = tmp.path().join("RepoB");
+        std::fs::create_dir(&dir_a).unwrap();
+        std::fs::create_dir(&dir_b).unwrap();
+
+        let id_a = local_path_stable_id(&dir_a).expect("local directory has stable id");
+        let id_b = local_path_stable_id(&dir_b).expect("second directory has stable id");
+        assert_ne!(id_a, id_b);
+        assert_eq!(
+            local_path_stable_id(Path::new(r"\\server\share\repo")),
+            None
+        );
+
+        let l1 = WorktreeLabel::fit("alpha").unwrap();
+        let l2 = WorktreeLabel::fit("beta").unwrap();
+        let mut real_labels = WorktreeLabels::default();
+        let verbatim_trailing = PathBuf::from(format!(r"\\?\{}\", dir_a.display()));
+        real_labels.insert(verbatim_trailing, l1.clone());
+        real_labels.insert(dir_b.clone(), l2.clone());
+        assert_eq!(real_labels.len(), 2);
+        assert!(real_labels.by_path.contains_key(&WinLabelKey::Id(id_a)));
+        assert!(real_labels.by_path.contains_key(&WinLabelKey::Id(id_b)));
+        assert_eq!(real_labels.get(&dir_a), Some(&l1));
+        assert_eq!(
+            real_labels.get(Path::new(&dir_a.to_string_lossy().to_ascii_uppercase())),
+            Some(&l1)
+        );
+        assert_eq!(
+            real_labels.get(Path::new(&dir_a.to_string_lossy().replace('\\', "/"))),
+            Some(&l1)
+        );
+        assert_eq!(real_labels.get(&dir_b), Some(&l2));
+
+        let lookup = |p: &Path| match p.to_str() {
+            Some(r"C:\cs\Repo" | r"c:/cs/Repo") => Some((1u64, 100u128)),
+            Some(r"C:\cs\repo") => Some((1u64, 200u128)),
+            _ => None,
+        };
+        let mut cs_labels = WorktreeLabels::default();
+        cs_labels.insert_with(PathBuf::from(r"C:\cs\Repo"), l1.clone(), lookup);
+        cs_labels.insert_with(PathBuf::from(r"C:\cs\repo"), l2.clone(), lookup);
+        assert_eq!(cs_labels.len(), 2);
+        assert_eq!(
+            cs_labels.get_with(Path::new(r"C:\cs\Repo"), lookup),
+            Some(&l1)
+        );
+        assert_eq!(
+            cs_labels.get_with(Path::new(r"c:/cs/Repo"), lookup),
+            Some(&l1)
+        );
+        assert_eq!(
+            cs_labels.get_with(Path::new(r"C:\cs\repo"), lookup),
+            Some(&l2)
+        );
+        assert_eq!(cs_labels.get_with(Path::new(r"C:\cs\REPO"), lookup), None);
+
+        let mut other = WorktreeLabels::default();
+        let l3 = WorktreeLabel::fit("gamma").unwrap();
+        other.insert_with(PathBuf::from(r"c:/cs/Repo"), l3, lookup);
+        cs_labels.merge(other);
+        assert_eq!(cs_labels.len(), 2);
+        assert_eq!(
+            cs_labels.get_with(Path::new(r"C:\cs\Repo"), lookup),
+            Some(&l1)
+        );
+        assert_eq!(
+            cs_labels.get_with(Path::new(r"C:\cs\repo"), lookup),
+            Some(&l2)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_local_path_stable_id_refuses_junctions_without_traversing() {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let make_junction = |link: &Path, target: &Path| {
+            let status = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "New-Item -ItemType Junction -Path $env:FLEET_TEST_LINK -Target $env:FLEET_TEST_TARGET | Out-Null",
+                ])
+                .env("FLEET_TEST_LINK", link)
+                .env("FLEET_TEST_TARGET", target)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "New-Item -ItemType Junction failed: {status}"
+            );
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real_parent = tmp.path().join("real-parent");
+        let real_target = real_parent.join("RepoA");
+        std::fs::create_dir_all(&real_target).unwrap();
+        let real_id = local_path_stable_id(&real_target).expect("real dir has stable id");
+
+        let leaf_junction = tmp.path().join("leaf-junction");
+        make_junction(&leaf_junction, &real_target);
+        assert_eq!(local_path_stable_id(&leaf_junction), None);
+
+        let ancestor_junction = tmp.path().join("ancestor-junction");
+        make_junction(&ancestor_junction, &real_parent);
+        let under_ancestor = ancestor_junction.join("RepoA");
+        assert_eq!(local_path_stable_id(&under_ancestor), None);
+
+        let label = WorktreeLabel::fit("alpha").unwrap();
+        let mut labels = WorktreeLabels::default();
+        labels.insert(real_target.clone(), label.clone());
+        assert!(labels.by_path.contains_key(&WinLabelKey::Id(real_id)));
+        assert_eq!(labels.get(&real_target), Some(&label));
+        assert_eq!(labels.get(&leaf_junction), None);
+        assert_eq!(labels.get(&under_ancestor), None);
     }
 
     #[cfg(windows)]

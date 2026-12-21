@@ -41,16 +41,36 @@ const MAX_DESCRIPTION: usize = 200;
 /// Longest skill directory name accepted (it becomes a path in a plugin).
 const MAX_SKILL_NAME: usize = 64;
 
+#[cfg(windows)]
+fn warn_refused_dir(what: &str, path: &Path, err: &std::io::Error, notes: &mut Notes) {
+    if is_symlink(path)
+        || (err.kind() == std::io::ErrorKind::PermissionDenied
+            && err.to_string().contains("reparse"))
+    {
+        notes.warn(
+            what,
+            "is a symbolic link, which fleet does not follow; skipped",
+        );
+    } else {
+        notes.warn(what, format!("could not be read ({}); skipped", err.kind()));
+    }
+}
+
 /// Reads every skill under `root`.
 pub(super) fn scan(root: &Path, notes: &mut Notes) -> Vec<SourceItem> {
     let skills_dir = root.join("skills");
     #[cfg(windows)]
     let mut dirs: Vec<(String, PathBuf)> = {
-        let Ok(handle) = super::files::open_dir_no_follow(&skills_dir) else {
-            return Vec::new();
+        let handle = match super::files::open_dir_no_follow(&skills_dir) {
+            Ok(handle) => handle,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(err) => {
+                warn_refused_dir("skills", &skills_dir, &err, notes);
+                return Vec::new();
+            }
         };
         let mut found = Vec::new();
-        if fleet_core::win_fs::visit_dir_entries(&handle, |name, attrs| {
+        if let Err(err) = fleet_core::win_fs::visit_dir_entries(&handle, |name, attrs| {
             if (attrs & fleet_core::win_fs::FILE_ATTRIBUTE_DIRECTORY) != 0
                 && let Ok(name_str) = name.into_string()
             {
@@ -58,9 +78,11 @@ pub(super) fn scan(root: &Path, notes: &mut Notes) -> Vec<SourceItem> {
                 found.push((name_str, path));
             }
             true
-        })
-        .is_err()
-        {
+        }) {
+            notes.warn(
+                "skills",
+                format!("could not be read ({}); skipped", err.kind()),
+            );
             return Vec::new();
         }
         found
@@ -93,7 +115,8 @@ pub(super) fn scan(root: &Path, notes: &mut Notes) -> Vec<SourceItem> {
         if flat_v1 {
             // Version 1 layout: the skill sits directly under `skills/`.
             let source = legacy_source(&dir_name, &lock);
-            items.extend(skill_item(&source, &dir_name, &dir, false));
+            let rel = format!("skills/{dir_name}");
+            items.extend(skill_item(&source, &dir_name, &dir, false, &rel, notes));
         } else {
             items.extend(source_items(&dir_name, &dir, &lock, notes));
         }
@@ -266,24 +289,52 @@ fn source_items(dir_name: &str, dir: &Path, lock: &Lock, notes: &mut Notes) -> V
         origin: Some(meta.url.trim().to_owned()).filter(|u| !u.is_empty()),
         id,
     };
-    let Ok(children) = fs::read_dir(dir) else {
-        return Vec::new();
+    let children = match fs::read_dir(dir) {
+        Ok(children) => children,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(err) => {
+            notes.warn(
+                &format!("skills/{dir_name}"),
+                format!("could not be read ({}); skipped", err.kind()),
+            );
+            return Vec::new();
+        }
     };
-    let mut skills: Vec<(String, PathBuf)> = children
+    let mut entries: Vec<(String, PathBuf)> = children
         .filter_map(Result::ok)
         .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
-        .filter(|(_, path)| {
-            #[cfg(windows)]
-            if is_symlink(path) {
-                use std::os::windows::fs::MetadataExt as _;
-                return fs::symlink_metadata(path).is_ok_and(|m| {
-                    (m.file_attributes() & fleet_core::win_fs::FILE_ATTRIBUTE_DIRECTORY) != 0
-                });
-            }
-            is_dir(path) && path.join("SKILL.md").is_file()
-        })
         .collect();
-    skills.sort();
+    entries.sort();
+    let mut skills = Vec::new();
+    for (name, path) in entries {
+        #[cfg(windows)]
+        if is_symlink(&path) {
+            use std::os::windows::fs::MetadataExt as _;
+            let is_link_dir = fs::symlink_metadata(&path).is_ok_and(|m| {
+                (m.file_attributes() & fleet_core::win_fs::FILE_ATTRIBUTE_DIRECTORY) != 0
+            });
+            if is_link_dir || !name.eq_ignore_ascii_case("source.json") {
+                notes.warn(
+                    &format!("skills/{dir_name}/{name}"),
+                    "is a symbolic link, which fleet does not follow; skipped",
+                );
+            }
+            if is_link_dir {
+                skills.push((name, path));
+            }
+            continue;
+        }
+        #[cfg(windows)]
+        let has_skill_md = {
+            let skill_md = path.join("SKILL.md");
+            is_symlink(&skill_md) || super::files::open_regular_no_follow(&skill_md).is_ok()
+        };
+        #[cfg(not(windows))]
+        let has_skill_md = path.join("SKILL.md").is_file();
+        if is_dir(&path) && has_skill_md {
+            skills.push((name, path));
+        }
+    }
     skills
         .into_iter()
         .filter_map(|(name, path)| {
@@ -294,7 +345,8 @@ fn source_items(dir_name: &str, dir: &Path, lock: &Lock, notes: &mut Notes) -> V
                     .map(|e| e.source_url.trim().to_owned())
                     .filter(|u| !u.is_empty());
             }
-            skill_item(&source, &name, &path, source_linked)
+            let rel = format!("skills/{dir_name}/{name}");
+            skill_item(&source, &name, &path, source_linked, &rel, notes)
         })
         .collect()
 }
@@ -432,7 +484,14 @@ fn is_symlink(path: &Path) -> bool {
 }
 
 /// `source_linked`: the directory holding the skill is a symbolic link.
-fn skill_item(source: &Source, name: &str, dir: &Path, source_linked: bool) -> Option<SourceItem> {
+fn skill_item(
+    source: &Source,
+    name: &str,
+    dir: &Path,
+    source_linked: bool,
+    rel: &str,
+    scan_notes: &mut Notes,
+) -> Option<SourceItem> {
     if !valid_skill_name(name) {
         return None;
     }
@@ -454,7 +513,17 @@ fn skill_item(source: &Source, name: &str, dir: &Path, source_linked: bool) -> O
             )
         })
         .filter(|d| !d.is_empty());
-    let (files, truncated) = if linked { (0, false) } else { count_files(dir) };
+    let (files, truncated, skipped_links) = if linked {
+        (0, false, false)
+    } else {
+        count_files(dir)
+    };
+    if skipped_links {
+        scan_notes.warn(
+            rel,
+            "contains a symbolic link, which fleet does not follow; skipped",
+        );
+    }
     let mut facts = vec![ImportFact::new("Source", source.label.clone())];
     if let Some(origin) = &source.origin {
         facts.push(ImportFact::new(
@@ -516,10 +585,12 @@ fn truncate(text: &str, max: usize) -> String {
     out
 }
 
-/// Regular files under `dir`, bounded; the flag says the bound was hit.
-fn count_files(dir: &Path) -> (usize, bool) {
+/// Regular files under `dir`, bounded; the flags say the bound was hit and
+/// whether any nested symbolic link was skipped.
+fn count_files(dir: &Path) -> (usize, bool, bool) {
     let mut count = 0usize;
     let mut seen = 0usize;
+    let mut skipped_links = false;
     let mut stack = vec![(dir.to_path_buf(), 0usize)];
     while let Some((current, depth)) = stack.pop() {
         let Ok(entries) = fs::read_dir(&current) else {
@@ -528,16 +599,21 @@ fn count_files(dir: &Path) -> (usize, bool) {
         for entry in entries.filter_map(Result::ok) {
             seen += 1;
             if seen > MAX_COUNTED_ENTRIES {
-                return (count, true);
+                return (count, true, skipped_links);
             }
             let child = entry.path();
             #[cfg(windows)]
             if is_symlink(&child) {
+                skipped_links = true;
                 continue;
             }
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
+            if kind.is_symlink() {
+                skipped_links = true;
+                continue;
+            }
             if kind.is_file() {
                 count += 1;
             } else if kind.is_dir() && depth < MAX_COUNT_DEPTH {
@@ -545,7 +621,7 @@ fn count_files(dir: &Path) -> (usize, bool) {
             }
         }
     }
-    (count, false)
+    (count, false, skipped_links)
 }
 
 #[cfg(test)]
@@ -640,10 +716,10 @@ mod tests {
         use std::process::{Command, Stdio};
 
         let make_junction = |link: &Path, target: &Path| {
+            let link = link.to_string_lossy().replace('/', r"\");
+            let target = target.to_string_lossy().replace('/', r"\");
             let status = Command::new("cmd.exe")
-                .args(["/C", "mklink", "/J"])
-                .arg(link)
-                .arg(target)
+                .args(["/C", "mklink", "/J", &link, &target])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -761,6 +837,105 @@ mod tests {
                 .any(|fact| fact.label == "Files" && fact.value == "0"),
             "{:?}",
             item.facts
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_refused_skills_root_and_nested_links_emit_warnings() {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        let make_junction = |link: &Path, target: &Path| {
+            let link = link.to_string_lossy().replace('/', r"\");
+            let target = target.to_string_lossy().replace('/', r"\");
+            let status = Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J", &link, &target])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed: {status}");
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Missing skills directory produces no warning.
+        let empty_root = tmp.path().join("empty-root");
+        fs::create_dir_all(&empty_root).unwrap();
+        let mut empty_notes = Notes::default();
+        assert!(scan(&empty_root, &mut empty_notes).is_empty());
+        assert_eq!(empty_notes.into_vec(), Vec::<ImportNote>::new());
+
+        // Refused top-level skills junction emits a path-free warning.
+        let root_junc = tmp.path().join("junc-root");
+        fs::create_dir_all(&root_junc).unwrap();
+        let outside = tmp.path().join("outside-skills");
+        fs::create_dir_all(outside.join("custom%3Aapp/other")).unwrap();
+        fs::write(outside.join("custom%3Aapp/other/SKILL.md"), "body").unwrap();
+        make_junction(&root_junc.join("skills"), &outside);
+        let mut root_notes = Notes::default();
+        assert!(scan(&root_junc, &mut root_notes).is_empty());
+        let root_warnings: Vec<String> =
+            root_notes.into_vec().into_iter().map(|n| n.text).collect();
+        assert!(
+            root_warnings
+                .iter()
+                .any(|w| w == "skills: is a symbolic link, which fleet does not follow; skipped"),
+            "{root_warnings:?}"
+        );
+        assert!(
+            root_warnings.iter().all(|w| !w.contains("outside-skills")),
+            "{root_warnings:?}"
+        );
+
+        // Nested skill junction, skipped invalid-name junction, and nested link inside a skill
+        // all emit warnings.
+        let nested_root = tmp.path().join("nested-root");
+        let source = nested_root.join("skills/custom%3Aapp");
+        let plain = source.join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        fs::write(plain.join("SKILL.md"), "body").unwrap();
+        make_junction(&plain.join("nested-link"), &outside);
+        make_junction(&source.join("linked"), &outside);
+        make_junction(&source.join("invalid link name"), &outside);
+
+        let mut nested_notes = Notes::default();
+        let items = scan(&nested_root, &mut nested_notes);
+        assert!(
+            items
+                .iter()
+                .any(|i| i.name == "plain" && i.unavailable.is_none())
+        );
+        assert!(
+            items
+                .iter()
+                .any(|i| i.name == "linked" && i.unavailable.is_some())
+        );
+        let warnings: Vec<String> = nested_notes
+            .into_vec()
+            .into_iter()
+            .map(|n| n.text)
+            .collect();
+        assert!(
+            warnings.iter().any(|w| {
+                w == "skills/custom%3Aapp/linked: is a symbolic link, which fleet does not follow; skipped"
+            }),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| {
+                w == "skills/custom%3Aapp/invalid link name: is a symbolic link, which fleet does not follow; skipped"
+            }),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| {
+                w == "skills/custom%3Aapp/plain: contains a symbolic link, which fleet does not follow; skipped"
+            }),
+            "{warnings:?}"
         );
     }
 }

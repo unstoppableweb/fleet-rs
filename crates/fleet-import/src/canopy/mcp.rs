@@ -40,11 +40,29 @@ const MAX_SERVER_NAME: usize = 64;
 /// Longest source wrapper name used to distinguish colliding configurations.
 const MAX_PLUGIN_NAME: usize = 64;
 
+#[cfg(windows)]
+fn warn_refused_dir(what: &str, path: &Path, err: &std::io::Error, notes: &mut Notes) {
+    if fs::symlink_metadata(path).is_ok_and(|m| is_link_meta(&m))
+        || (err.kind() == std::io::ErrorKind::PermissionDenied
+            && err.to_string().contains("reparse"))
+    {
+        notes.warn(
+            what,
+            "is a symbolic link, which fleet does not follow; skipped",
+        );
+    } else {
+        notes.warn(what, format!("could not be read ({}); skipped", err.kind()));
+    }
+}
+
 /// Reads every MCP server under `root`.
 pub(super) fn scan(root: &Path, notes: &mut Notes) -> Vec<SourceItem> {
     let dir = root.join("mcp-servers");
     #[cfg(windows)]
-    if super::files::open_dir_no_follow(&dir).is_err() {
+    if let Err(err) = super::files::open_dir_no_follow(&dir) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            warn_refused_dir("mcp-servers", &dir, &err, notes);
+        }
         return Vec::new();
     }
     #[cfg(not(windows))]
@@ -733,22 +751,56 @@ struct WrapperLedger {
 }
 
 /// The wrappers whose provenance appears in a valid fleet-owned ledger.
+#[cfg(all(test, windows))]
 pub(super) fn migrations(
     scan: &super::super::source::SourceScan,
     staging: &Path,
+) -> Vec<SourceItem> {
+    let mut notes = Notes::default();
+    migrations_with_notes(scan, staging, &mut notes)
+}
+
+/// The wrappers whose provenance appears in a valid fleet-owned ledger.
+pub(super) fn migrations_with_notes(
+    scan: &super::super::source::SourceScan,
+    staging: &Path,
+    notes: &mut Notes,
 ) -> Vec<SourceItem> {
     if scan.install.source != fleet_core::import::ImportSourceKind::Canopy {
         return Vec::new();
     }
     #[cfg(windows)]
     let staging_buf = match std::path::absolute(staging) {
-        Ok(abs) if super::files::open_dir_no_follow(&abs).is_ok() => abs,
-        _ => return Vec::new(),
+        Ok(abs) => match super::files::open_dir_no_follow(&abs) {
+            Ok(_) => abs,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(err) => {
+                warn_refused_dir("mcp-migrations", &abs, &err, notes);
+                return Vec::new();
+            }
+        },
+        Err(err) => {
+            notes.warn(
+                "mcp-migrations",
+                format!("could not be read ({}); skipped", err.kind()),
+            );
+            return Vec::new();
+        }
     };
     #[cfg(windows)]
     let staging = staging_buf.as_path();
     #[cfg(not(windows))]
     if !safe_staging_path(staging) {
+        if staging
+            .ancestors()
+            .take(3)
+            .any(|p| fs::symlink_metadata(p).is_ok_and(|m| is_link_meta(&m)))
+        {
+            notes.warn(
+                "mcp-migrations",
+                "is a symbolic link, which fleet does not follow; skipped",
+            );
+        }
         return Vec::new();
     }
     let scanned: HashMap<&str, &SourceItem> = scan
@@ -757,31 +809,58 @@ pub(super) fn migrations(
         .filter(|item| item.kind == ImportItemKind::McpServer)
         .map(|item| (item.id.as_str(), item))
         .collect();
-    let Ok(entries) = fs::read_dir(staging) else {
-        return Vec::new();
+    let entries = match fs::read_dir(staging) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(err) => {
+            notes.warn(
+                "mcp-migrations",
+                format!("could not be read ({}); skipped", err.kind()),
+            );
+            return Vec::new();
+        }
     };
     let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
     entries.sort_by_key(fs::DirEntry::file_name);
-    entries
-        .into_iter()
-        .filter_map(|entry| {
-            let plugin = entry.file_name().into_string().ok()?;
-            if !plugin.starts_with("canopy-mcp-") || !is_safe_segment(&plugin) {
-                return None;
+    let mut items = Vec::new();
+    for entry in entries {
+        let Ok(plugin) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !plugin.starts_with("canopy-mcp-") || !is_safe_segment(&plugin) {
+            continue;
+        }
+        let wrapper = entry.path();
+        match fs::symlink_metadata(&wrapper) {
+            Ok(metadata) if metadata.is_dir() && !is_link_meta(&metadata) => {}
+            Ok(metadata) if is_link_meta(&metadata) => {
+                notes.warn(
+                    &format!("mcp-migrations/{plugin}"),
+                    "is a symbolic link, which fleet does not follow; skipped",
+                );
+                continue;
             }
-            let wrapper = entry.path();
-            if !is_real_directory(&wrapper) {
-                return None;
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                notes.warn(
+                    &format!("mcp-migrations/{plugin}"),
+                    format!("could not be read ({}); skipped", err.kind()),
+                );
+                continue;
             }
-            let source_item = read_wrapper_ledger(&wrapper)?;
-            Some(migration_item(
-                &plugin,
-                &source_item,
-                &wrapper,
-                scanned.get(source_item.as_str()).copied(),
-            ))
-        })
-        .collect()
+        }
+        let Some(source_item) = read_wrapper_ledger(&wrapper) else {
+            continue;
+        };
+        items.push(migration_item(
+            &plugin,
+            &source_item,
+            &wrapper,
+            scanned.get(source_item.as_str()).copied(),
+        ));
+    }
+    items
 }
 
 #[cfg(not(windows))]

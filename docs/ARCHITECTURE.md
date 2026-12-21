@@ -11008,12 +11008,15 @@ content**: nothing refers to the other tool's files afterwards.
   that cannot be read (a symbolic link, whether the skill folder, the folder
   above it or a file inside, or a file over the plugin size caps) fails
   alone; the reader lists a linked skill as unavailable and the staging step
-  refuses it again. On Windows, fleet does not traverse directory reparse
-  points: a symlinked or junctioned top-level `skills/` directory is skipped
-  with no items or warning, a symlinked or junctioned direct child folder under
-  `skills/` emits a single warning note instead of per-skill unavailable rows,
-  and a linked skill subfolder inside a real source directory or a linked
-  `SKILL.md` is listed as unavailable.
+  refuses it again. On Windows, fleet does not traverse directory
+  reparse points: a symlinked or junctioned top-level `skills/`
+  directory is skipped with a warning note and no items, a symlinked or
+  junctioned direct child folder under `skills/` emits a single warning
+  note instead of per-skill unavailable rows, a linked skill subfolder
+  inside a real source directory emits a warning note and is listed as
+  unavailable (while skipped non-directory links also emit a warning
+  note), a linked `SKILL.md` is listed as unavailable, and a nested link
+  inside a skill directory is skipped with a warning note.
 * A name already in the catalog that the importer did not create is a
   **conflict**: the item is skipped with a reason and the plugin is never
   replaced. "Already imported" needs the ledger and the catalog entry.
