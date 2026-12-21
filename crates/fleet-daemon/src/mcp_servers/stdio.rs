@@ -441,6 +441,7 @@ fn server_reply(method: &str, id: &Value) -> Value {
 #[derive(Default)]
 struct CallInbox {
     batches: bool,
+    replies_closed: bool,
     replies: VecDeque<String>,
     result: Option<Value>,
 }
@@ -471,7 +472,9 @@ impl CallInbox {
                 if message.get("result").is_some() || message.get("error").is_some() {
                     return Err(call_failed());
                 }
-                if let Some(id) = message.get("id") {
+                if !self.replies_closed
+                    && let Some(id) = message.get("id")
+                {
                     replies.push(server_reply(method, id));
                 }
             } else {
@@ -532,7 +535,15 @@ impl CallInbox {
                 loop {
                     tokio::select! {
                         biased;
-                        result = &mut write => { result?; break; }
+                        result = &mut write => {
+                            if result.is_err() && expected == Some(CALL_ID) {
+                                self.replies.clear();
+                                self.replies_closed = true;
+                            } else {
+                                result?;
+                            }
+                            break;
+                        }
                         received = self.receive(stdout, expected) => {
                             if let Some(result) = received? {
                                 return Ok(result);

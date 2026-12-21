@@ -873,12 +873,6 @@ impl Kernel {
             error = guard.stopped() => return Err(error),
             result = service.prepare_call(id, &opened, grants, &call) => result?,
         };
-        tracing::info!(
-            target: "fleet::audit",
-            method = "call_session_mcp_tool", session = %id, server = %call.server,
-            tool = %call.tool, caller = ctx.caller.kind(), conn = ctx.conn,
-            "allowed: managed MCP tool call"
-        );
         let call = StdioCall {
             transport,
             line,

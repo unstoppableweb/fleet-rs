@@ -11002,8 +11002,8 @@ Fleet can refresh this caller's authority up to three times per check. The
 selection epoch stays fixed at admission. Fleet admits one call per session
 and at most 16 per daemon. It rejects excess calls without a queue.
 Fleet refuses access when session close starts. At admission, `fleet::audit`
-records the session, server and tool, never the arguments.
-Fleet checks the complete `tools/call` line before it resolves secrets.
+records only the session, server and tool as request fields. Fleet checks the
+complete `tools/call` line and permission before this event. It resolves secrets after the event.
 
 Arguments default to `{}`. Use `-` to read one JSON object from stdin.
 The input and each complete stdio message must fit in 1 MiB each. Fleet
@@ -11014,6 +11014,7 @@ while it waits up to one second for exit. The deadline, cancellation or
 shutdown ends this wait.
 Only `2025-03-26` permits nonempty batches after initialization. Fleet
 replies to requests in one array per batch. Notifications alone get no reply.
+After Fleet sends `tools/call`, a failed reply write stops replies, not reads.
 Fleet queues up to 16 reply frames for server requests. A valid tool result
 ends the exchange, even in a batch. Fleet discards pending replies.
 Fleet waits for child cleanup even after cancellation or shutdown.
@@ -11023,6 +11024,12 @@ per check. If contention persists, Fleet returns `Unavailable` and does not
 repeat the tool call. Fleet can refuse delivery with `Unauthorized` after
 the tool returns a result. A `Timeout` or `Unavailable` during delivery does
 not prove that the tool did not run.
+
+For `Unauthorized`, the daemon reports `this session cannot call this managed MCP tool`
+for a caller refusal or `managed MCP tool not permitted` for a grant refusal.
+The CLI reports `refused: this session cannot call this managed MCP tool` for both.
+For an oversized call line, the daemon returns `InvalidRequest` with
+`invalid managed MCP payload`. The CLI prints the same message.
 
 Fleet checks authority, selection and stop state again before it releases
 the first response byte. The CLI writes `content` and any `isError` and

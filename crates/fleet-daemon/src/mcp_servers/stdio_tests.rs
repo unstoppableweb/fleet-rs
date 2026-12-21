@@ -298,6 +298,31 @@ async fn call_result_ends_blocked_replies() {
     exchange_call("2025-03-26", false, true).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn call_result_survives_a_closed_reply_pipe() {
+    let (relay, peer) = duplex(512);
+    let (stdout, mut stdin) = tokio::io::split(relay);
+    let mut stdout = FramedRead::new(stdout, LinesCodec::new());
+    let child = async move {
+        let mut peer = Framed::new(peer, LinesCodec::new());
+        let call = read(&mut peer).await;
+        assert_eq!(call["method"], "tools/call");
+        let ping = json!({"jsonrpc":"2.0","id":7,"method":"ping"});
+        let result = json!({"jsonrpc":"2.0","id":call["id"],"result":{"content":[]}});
+        peer.send(format!("{ping}\n{result}")).await.unwrap();
+    };
+    let mut inbox = CallInbox::default();
+    let call = inbox.request(
+        &mut stdout,
+        &mut stdin,
+        Some(Dispatch::Fixture),
+        Some(CALL_ID),
+        call_line("read", serde_json::Map::new()),
+    );
+    let (result, ()) = tokio::join!(call, child);
+    assert_eq!(result.unwrap(), json!({"content":[]}));
+}
+
 async fn exchange_call(version: &str, large_reply: bool, blocked: bool) {
     use tokio::io::AsyncReadExt as _;
 

@@ -147,6 +147,12 @@ impl McpServerService {
         if entry.status != McpServerStatus::Ready {
             return Err(unavailable());
         }
+        tracing::info!(
+            target: "fleet::audit",
+            method = "call_session_mcp_tool", session = %session, server = %call.server,
+            tool = %call.tool,
+            "allowed: managed MCP tool call"
+        );
         let spec = self
             .spec_for(&entry, None, &mut Vec::new())
             .await

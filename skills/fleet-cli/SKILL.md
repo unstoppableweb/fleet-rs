@@ -294,6 +294,9 @@ The CLI prints JSON on stdout, with or without `--json`: `content`, optional `st
 Treat the result as sensitive. Do not copy it to logs or public messages.
 Success returns exit `0`. `isError: true` returns exit `1` with the JSON result.
 Daemon and input errors use stderr and exit `1`. Missing the tool after a server name returns exit `2`.
+For `Unauthorized`, the daemon reports `this session cannot call this managed MCP tool` for a caller refusal or `managed MCP tool not permitted` for a grant refusal.
+The CLI reports `refused: this session cannot call this managed MCP tool` for both.
+If the complete call exceeds 1 MiB, the daemon returns `InvalidRequest` with `invalid managed MCP payload`. The CLI prints the same message.
 Fleet rechecks permission and selection until it starts writing the tool request, and again before it starts delivering the result.
 The 60-second deadline includes up to one second for the server to exit after stdin closes.
 Cleanup can add about seven seconds.
@@ -302,6 +305,7 @@ Fleet can refuse delivery (`Unauthorized`) after the tool returns a result, incl
 After a timeout, `unavailable` or `refused`, check the outcome before you retry.
 Only MCP `2025-03-26` permits nonempty batches after initialization. Fleet sends one reply array per batch with requests.
 Notifications alone get no reply. Fleet queues at most 16 reply frames for server requests.
+After Fleet sends `tools/call`, a failed reply write stops replies, not reads.
 A valid tool result ends the exchange, even in a batch. Fleet discards pending replies.
 
 ## Tracked worktree base

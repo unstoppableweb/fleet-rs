@@ -130,6 +130,7 @@ async fn call_mcp(
             bail!("managed MCP call timed out. The tool may have run.")
         }
         Err(error) => match error.code() {
+            Some(ErrorCode::InvalidRequest) => bail!("invalid managed MCP payload"),
             Some(ErrorCode::Unauthorized) => {
                 bail!("refused: this session cannot call this managed MCP tool")
             }

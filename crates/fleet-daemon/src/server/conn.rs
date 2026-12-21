@@ -1972,7 +1972,8 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
 
     #[tokio::test]
     async fn call_audits_only_the_admitted_names() {
-        let rig = Fixture::for_calls().await;
+        let rig = Fixture::open(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
+        let reads = rig.kernel.deps.mcp_servers.read_counts().2;
         let output = rig.dir.path().join("audit.jsonl");
         let subscriber = tracing_subscriber::fmt()
             .with_writer(std::fs::File::create(&output).unwrap())
@@ -1985,6 +1986,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         .unwrap();
         let error = rig.kernel.handle(&rig.ctx, request).await.unwrap_err();
         assert_eq!(error.code, ErrorCode::Unavailable);
+        assert_eq!(rig.kernel.deps.mcp_servers.read_counts().2, reads + 1);
         drop(capture);
         let log = std::fs::read_to_string(output).unwrap();
         let mut lines = log.lines().filter(|line| line.contains("fleet::audit"));
@@ -1992,9 +1994,13 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         assert!(lines.next().is_none());
         assert!(!line.contains("argument-marker") && !line.contains("query"));
         let event: serde_json::Value = serde_json::from_str(line).unwrap();
-        assert_eq!(event["fields"]["session"], rig.id.to_string());
-        assert_eq!(event["fields"]["server"], "docs");
-        assert_eq!(event["fields"]["tool"], "search");
+        assert_eq!(
+            event["fields"],
+            json!({
+                "message":"allowed: managed MCP tool call", "method":"call_session_mcp_tool",
+                "session":rig.id.to_string(), "server":"docs", "tool":"search"
+            })
+        );
         rig.kernel.shutdown().await;
     }
 

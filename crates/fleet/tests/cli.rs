@@ -130,6 +130,7 @@ async fn run_mcp_call_io() {
         assert_eq!(output.stderr, b"");
     }
     for (code, expected) in [
+        (ErrorCode::InvalidRequest, "invalid managed MCP payload"),
         (ErrorCode::Timeout, "timed out"),
         (ErrorCode::Unavailable, "unavailable"),
     ] {

@@ -7546,12 +7546,19 @@ impl Actor {
                 );
             }
         }
-        if reach.is_some_and(|at| !self.env.deps.credentials.authority_settled(at)) {
+        let stale = || reach.is_some_and(|at| !self.env.deps.credentials.authority_settled(at));
+        let closing = !stale()
+            && self.live.with_shown_row(|_| {
+                if stale() {
+                    return false;
+                }
+                self.live.set_phase(Phase::Closing);
+                true
+            });
+        if !closing {
             let _ = reply.send(Err(crate::credentials::authority_unsettled().into()));
             return;
         }
-        self.live
-            .with_shown_row(|_| self.live.set_phase(Phase::Closing));
         self.close_started = Some(started);
         self.closing = Some(Closing {
             mode,
