@@ -195,18 +195,49 @@ pub struct SourceLocation<'a> {
     deferred_error: Option<io::Error>,
 }
 
+/// Rejects relative paths and, on Windows, UNC, device, non-disk verbatim, and non-local drives.
+///
+/// # Errors
+/// Returns `InvalidInput` for non-absolute paths or non-local Windows path prefixes.
+pub fn reject_unc_or_device(path: &Path) -> io::Result<()> {
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the path must be absolute",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let raw = path.as_os_str().as_encoded_bytes();
+        let double_sep =
+            raw.len() >= 2 && matches!(raw[0], b'/' | b'\\') && matches!(raw[1], b'/' | b'\\');
+        let non_local = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "attachment path must be on a local drive",
+            )
+        };
+        let Some(Component::Prefix(prefix)) = path.components().next() else {
+            return Err(non_local());
+        };
+        let drive = match prefix.kind() {
+            Prefix::Disk(drive) if !double_sep => drive,
+            Prefix::VerbatimDisk(drive) if raw.starts_with(br"\\?\") => drive,
+            _ => return Err(non_local()),
+        };
+        crate::win_fs::ensure_local_drive_letter(drive).map_err(|_| non_local())?;
+    }
+    Ok(())
+}
+
 impl<'a> SourceLocation<'a> {
     /// Resolves a name or its existing prefix.
     ///
     /// # Errors
     /// Returns an error if the location is uncertain.
     pub fn resolve(path: &'a Path) -> io::Result<Self> {
-        if !path.is_absolute() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the path must be absolute",
-            ));
-        }
+        reject_unc_or_device(path)?;
         #[cfg(windows)]
         let (mut handle, mut deferred_error) = (None, None);
         #[cfg(windows)]
@@ -3094,6 +3125,51 @@ mod tests {
             copy.prefix(5).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_source_location_rejects_unc_device_and_remote_drives_before_open() -> io::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let local = dir.path().join("ok.txt");
+        fs::write(&local, b"ok")?;
+        reject_unc_or_device(&local)?;
+        let canon = local.canonicalize()?;
+        reject_unc_or_device(&canon)?;
+
+        let non_local = (b'D'..=b'Z')
+            .rev()
+            .find(|&d| crate::win_fs::ensure_local_drive_letter(d).is_err())
+            .unwrap() as char;
+        let remote_disk = format!(r"{non_local}:\file.txt");
+        let remote_verbatim = format!(r"\\?\{non_local}:\file.txt");
+        for bad in [
+            r"\\192.0.2.1\share\file.txt",
+            r"\\?\UNC\192.0.2.1\share\file.txt",
+            "//192.0.2.1/share/file.txt",
+            r"\/192.0.2.1/share/file.txt",
+            r"/\192.0.2.1\share\file.txt",
+            r"\\.\pipe\fleet-test",
+            "//./pipe/fleet-test",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\a",
+            "//?/C:/a",
+            remote_disk.as_str(),
+            remote_verbatim.as_str(),
+        ] {
+            let p = Path::new(bad);
+            assert_eq!(
+                reject_unc_or_device(p).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{bad}"
+            );
+            assert_eq!(
+                SourceLocation::resolve(p).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{bad}"
+            );
+        }
         Ok(())
     }
 
