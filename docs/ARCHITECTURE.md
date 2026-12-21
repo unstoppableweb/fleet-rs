@@ -10896,7 +10896,9 @@ content**: nothing refers to the other tool's files afterwards.
   that cannot be read (a symbolic link, whether the skill folder, the folder
   above it or a file inside, or a file over the plugin size caps) fails
   alone; the reader lists a linked skill as unavailable and the staging step
-  refuses it again.
+  refuses it again. On Windows, a symlinked or junctioned `skills` folder emits
+  a single warning instead of per-skill unavailable rows because fleet does not
+  traverse directory reparse points on Windows.
 * A name already in the catalog that the importer did not create is a
   **conflict**: the item is skipped with a reason and the plugin is never
   replaced. "Already imported" needs the ledger and the catalog entry.

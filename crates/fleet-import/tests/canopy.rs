@@ -740,6 +740,8 @@ fn detection_finds_each_channel_once() {
     let env = DetectEnv {
         home: Some(home.path().to_path_buf()),
         #[cfg(windows)]
+        user_profile: None,
+        #[cfg(windows)]
         app_data: None,
         #[cfg(windows)]
         local_app_data: None,

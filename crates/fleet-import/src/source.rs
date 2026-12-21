@@ -33,6 +33,9 @@ use fleet_core::mcp_servers::{McpAuth, SecretSlot};
 pub struct DetectEnv {
     /// The user's home directory.
     pub home: Option<PathBuf>,
+    /// The user's Windows profile directory (`USERPROFILE`), when also set alongside `HOME`.
+    #[cfg(windows)]
+    pub user_profile: Option<PathBuf>,
     /// The user's roaming application data directory (`APPDATA`).
     #[cfg(windows)]
     pub app_data: Option<PathBuf>,
@@ -97,16 +100,28 @@ impl DetectEnv {
         Self::from_lookup(extra_roots, |name| std::env::var_os(name))
     }
 
-    fn from_lookup(extra_roots: Vec<PathBuf>, lookup: impl Fn(&str) -> Option<OsString>) -> Self {
+    pub(crate) fn from_lookup(
+        extra_roots: Vec<PathBuf>,
+        lookup: impl Fn(&str) -> Option<OsString>,
+    ) -> Self {
         let var = |name: &str| lookup(name).filter(|v| !v.is_empty()).map(PathBuf::from);
         #[cfg(windows)]
-        let home = var("USERPROFILE")
-            .filter(|p| is_valid_env_root(p))
-            .or_else(|| var("HOME").filter(|p| is_valid_env_root(p)));
+        let (home, user_profile) = {
+            let env_home = var("HOME").filter(|p| is_valid_env_root(p));
+            let env_profile = var("USERPROFILE").filter(|p| is_valid_env_root(p));
+            match (env_home, env_profile) {
+                (Some(h), Some(p)) => (Some(h), Some(p)),
+                (Some(h), None) => (Some(h), None),
+                (None, Some(p)) => (Some(p), None),
+                (None, None) => (None, None),
+            }
+        };
         #[cfg(not(windows))]
         let home = var("HOME").or_else(|| var("USERPROFILE"));
         Self {
             home,
+            #[cfg(windows)]
+            user_profile,
             #[cfg(windows)]
             app_data: var("APPDATA").filter(|p| is_valid_env_root(p)),
             #[cfg(windows)]
@@ -637,7 +652,11 @@ mod tests {
                 _ => None,
             },
         );
-        assert_eq!(env.home.as_deref(), Some(Path::new(r"C:\Users\alice")));
+        assert_eq!(env.home.as_deref(), Some(Path::new(r"C:\msys\alice")));
+        assert_eq!(
+            env.user_profile.as_deref(),
+            Some(Path::new(r"C:\Users\alice"))
+        );
         assert_eq!(
             env.app_data.as_deref(),
             Some(Path::new(r"C:\Users\alice\AppData\Roaming"))
@@ -661,8 +680,17 @@ mod tests {
             fallback.home.as_deref(),
             Some(Path::new(r"C:\FallbackHome"))
         );
+        assert_eq!(fallback.user_profile, None);
         assert_eq!(fallback.app_data, None);
         assert_eq!(fallback.local_app_data, None);
         assert_eq!(fallback.data_dir_override, None);
+
+        let unc_home = DetectEnv::from_lookup(Vec::new(), |name| match name {
+            "HOME" => Some(OsString::from(r"\\server\share\home")),
+            "USERPROFILE" => Some(OsString::from(r"C:\Users\alice")),
+            _ => None,
+        });
+        assert_eq!(unc_home.home.as_deref(), Some(Path::new(r"C:\Users\alice")));
+        assert_eq!(unc_home.user_profile, None);
     }
 }

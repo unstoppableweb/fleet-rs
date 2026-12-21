@@ -319,57 +319,71 @@ fn install_dirs_windows(
         record(dir.clone(), "Canopy (CANOPY_DATA_DIR)".to_owned(), handle);
     }
 
+    let mut seen_home_ids: HashSet<StableFileId> = HashSet::new();
+    let mut seen_home_paths: Vec<PathBuf> = Vec::new();
     let mut seen_appdata_ids: HashSet<StableFileId> = HashSet::new();
     let mut seen_appdata_paths: Vec<PathBuf> = Vec::new();
-    let mut scan_base =
-        |base: &Path, table: &[(&str, &str)], dedup_base: bool, on_open: &mut dyn FnMut(&str)| {
-            let Ok(base_handle) = files::open_dir_no_follow(base) else {
-                return;
-            };
-            if dedup_base {
-                if let Ok(id) = file_identity(&base_handle).and_then(|info| info.stable_id()) {
-                    if !seen_appdata_ids.insert(id) {
-                        return;
-                    }
-                } else {
-                    let canonical =
-                        handle_final_path(&base_handle).unwrap_or_else(|_| base.to_path_buf());
-                    if already_seen(&seen_appdata_paths, &canonical) {
-                        return;
-                    }
-                    seen_appdata_paths.push(canonical);
-                }
-            }
-            let mut present: HashSet<String> = HashSet::new();
-            if visit_dir_entries(&base_handle, |name, attrs| {
-                if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
-                    && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0
-                    && let Some(text) = name.to_str()
-                {
-                    present.insert(text.to_ascii_lowercase());
-                }
-                true
-            })
-            .is_err()
-            {
-                return;
-            }
-            for &(name, label) in table {
-                if !present.contains(&name.to_ascii_lowercase()) {
-                    continue;
-                }
-                on_open(name);
-                if let Ok(child) = files::open_child_dir_no_follow(&base_handle, name) {
-                    record(base.join(name), label.to_owned(), child);
-                }
-            }
+    let mut scan_base = |base: &Path,
+                         table: &[(&str, &str)],
+                         seen_base_ids: &mut HashSet<StableFileId>,
+                         seen_base_paths: &mut Vec<PathBuf>,
+                         on_open: &mut dyn FnMut(&str)| {
+        let Ok(base_handle) = files::open_dir_no_follow(base) else {
+            return;
         };
+        if let Ok(id) = file_identity(&base_handle).and_then(|info| info.stable_id()) {
+            if !seen_base_ids.insert(id) {
+                return;
+            }
+        } else {
+            let canonical = handle_final_path(&base_handle).unwrap_or_else(|_| base.to_path_buf());
+            if already_seen(seen_base_paths, &canonical) {
+                return;
+            }
+            seen_base_paths.push(canonical);
+        }
+        let mut present: HashSet<String> = HashSet::new();
+        if visit_dir_entries(&base_handle, |name, attrs| {
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
+                && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+                && let Some(text) = name.to_str()
+            {
+                present.insert(text.to_ascii_lowercase());
+            }
+            true
+        })
+        .is_err()
+        {
+            return;
+        }
+        for &(name, label) in table {
+            if !present.contains(&name.to_ascii_lowercase()) {
+                continue;
+            }
+            on_open(name);
+            if let Ok(child) = files::open_child_dir_no_follow(&base_handle, name) {
+                record(base.join(name), label.to_owned(), child);
+            }
+        }
+    };
 
-    if let Some(home) = &env.home {
-        scan_base(home, CHANNELS, false, &mut on_child_open);
+    for base in [&env.home, &env.user_profile].into_iter().flatten() {
+        scan_base(
+            base,
+            CHANNELS,
+            &mut seen_home_ids,
+            &mut seen_home_paths,
+            &mut on_child_open,
+        );
     }
     for base in [&env.app_data, &env.local_app_data].into_iter().flatten() {
-        scan_base(base, WINDOWS_APP_DATA_DIRS, true, &mut on_child_open);
+        scan_base(
+            base,
+            WINDOWS_APP_DATA_DIRS,
+            &mut seen_appdata_ids,
+            &mut seen_appdata_paths,
+            &mut on_child_open,
+        );
     }
     for dir in &env.extra_roots {
         if let Ok(handle) = files::open_dir_no_follow(dir) {
@@ -588,6 +602,7 @@ mod win_tests {
         );
         let env = DetectEnv {
             home: Some(home.clone()),
+            user_profile: None,
             app_data: Some(app_data.clone()),
             local_app_data: Some(local_app_data.clone()),
             data_dir_override: Some(override_dir.clone()),
@@ -855,6 +870,7 @@ mod win_tests {
         let alt_case_canopy = PathBuf::from(canopy.to_string_lossy().to_ascii_uppercase());
         let env = DetectEnv {
             home: Some(home),
+            user_profile: None,
             app_data: Some(app_data.clone()),
             local_app_data: Some(app_data),
             data_dir_override: None,
@@ -864,5 +880,62 @@ mod win_tests {
         let found = install_dirs_windows(&env, |name| opened.push(name.to_owned()));
         assert_eq!(opened, vec!["Canopy".to_owned()]);
         assert_eq!(found, vec![(canopy, "Canopy".to_owned())]);
+    }
+
+    #[test]
+    fn windows_detect_keeps_home_install_when_userprofile_differs_and_dedups_same_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git_bash_home = tmp.path().join("msys-home");
+        let win_profile = tmp.path().join("win-profile");
+        fs::create_dir_all(&git_bash_home).unwrap();
+        fs::create_dir_all(&win_profile).unwrap();
+        let home_install = git_bash_home.join(".canopy");
+        write_marker(&home_install).unwrap();
+
+        let env = DetectEnv::from_lookup(Vec::new(), |name| match name {
+            "HOME" => Some(git_bash_home.as_os_str().to_owned()),
+            "USERPROFILE" => Some(win_profile.as_os_str().to_owned()),
+            _ => None,
+        });
+        assert_eq!(CanopySource.roots(&env), vec![home_install.clone()]);
+
+        // Same directory under HOME and USERPROFILE (different casing) is listed once.
+        let upper_home = git_bash_home.to_string_lossy().to_ascii_uppercase();
+        let same_env = DetectEnv::from_lookup(Vec::new(), |name| match name {
+            "HOME" => Some(git_bash_home.as_os_str().to_owned()),
+            "USERPROFILE" => Some(std::ffi::OsString::from(&upper_home)),
+            _ => None,
+        });
+        assert_eq!(CanopySource.roots(&same_env), vec![home_install.clone()]);
+
+        // Invalid/UNC USERPROFILE does not drop valid HOME, and invalid/UNC HOME does not drop valid USERPROFILE.
+        let unc_profile_env = DetectEnv::from_lookup(Vec::new(), |name| match name {
+            "HOME" => Some(git_bash_home.as_os_str().to_owned()),
+            "USERPROFILE" => Some(std::ffi::OsString::from(r"\\server\share\profile")),
+            _ => None,
+        });
+        assert_eq!(
+            CanopySource.roots(&unc_profile_env),
+            vec![home_install.clone()]
+        );
+
+        let profile_install = win_profile.join(".canopy-dev");
+        write_marker(&profile_install).unwrap();
+        let both_env = DetectEnv::from_lookup(Vec::new(), |name| match name {
+            "HOME" => Some(git_bash_home.as_os_str().to_owned()),
+            "USERPROFILE" => Some(win_profile.as_os_str().to_owned()),
+            _ => None,
+        });
+        assert_eq!(
+            CanopySource.roots(&both_env),
+            vec![home_install, profile_install.clone()]
+        );
+
+        let unc_home_env = DetectEnv::from_lookup(Vec::new(), |name| match name {
+            "HOME" => Some(std::ffi::OsString::from(r"\\server\share\home")),
+            "USERPROFILE" => Some(win_profile.as_os_str().to_owned()),
+            _ => None,
+        });
+        assert_eq!(CanopySource.roots(&unc_home_env), vec![profile_install]);
     }
 }
