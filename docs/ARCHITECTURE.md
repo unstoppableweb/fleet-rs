@@ -10832,7 +10832,11 @@ apply**:
    (Canopy: `~/.canopy`, `-rc`, `-dev`, `-internal` and the `.unstoppable-code*` names,
    `$CANOPY_DATA_DIR`, plus any root the caller names), each with approximate
    counts from index files. A root is an install only if it holds one of
-   Canopy's own files. Electron's `Application Support` directory and the
+   Canopy's own files. On Windows, discovery checks both `HOME` and
+   `USERPROFILE` (for `.canopy*` and `.unstoppable-code*` channels) as well as
+   `APPDATA` and `LOCALAPPDATA`, deduplicating base folders and installs by
+   directory identity and ignoring non-local, UNC, device, and symlinked or
+   junctioned roots. Electron's `Application Support` directory and the
    `*-secure` directories (encrypted secrets, MCP OAuth tokens) are never read.
 2. *Scan* (`ScanImport`): a synchronous, read-only reader (`ImportSource`)
    turns a root into `SourceItem`s, each with a stable id, facts and notes for
@@ -10896,9 +10900,12 @@ content**: nothing refers to the other tool's files afterwards.
   that cannot be read (a symbolic link, whether the skill folder, the folder
   above it or a file inside, or a file over the plugin size caps) fails
   alone; the reader lists a linked skill as unavailable and the staging step
-  refuses it again. On Windows, a symlinked or junctioned `skills` folder emits
-  a single warning instead of per-skill unavailable rows because fleet does not
-  traverse directory reparse points on Windows.
+  refuses it again. On Windows, fleet does not traverse directory reparse
+  points: a symlinked or junctioned top-level `skills/` directory is skipped
+  with no items or warning, a symlinked or junctioned direct child folder under
+  `skills/` emits a single warning note instead of per-skill unavailable rows,
+  and a linked skill subfolder inside a real source directory or a linked
+  `SKILL.md` is listed as unavailable.
 * A name already in the catalog that the importer did not create is a
   **conflict**: the item is skipped with a reason and the plugin is never
   replaced. "Already imported" needs the ledger and the catalog entry.
