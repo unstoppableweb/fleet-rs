@@ -64,7 +64,8 @@ async fn http(ctx: &Ctx, args: &McpArgs, spawn: SpawnOptions) -> Result<ExitCode
     // Register OS shutdown signals before staging so signal absorption stays
     // active across publish, serve, and token file cleanup.
     #[cfg(windows)]
-    let signals = register_shutdown_signals(shutdown.clone(), publish_lock.clone())?;
+    let (signals, commit_arbiter) =
+        register_shutdown_signals(shutdown.clone(), publish_lock.clone())?;
     #[cfg(not(windows))]
     let signals = register_shutdown_signals(shutdown.clone())?;
 
@@ -74,7 +75,12 @@ async fn http(ctx: &Ctx, args: &McpArgs, spawn: SpawnOptions) -> Result<ExitCode
         let token_for_publish = token.clone();
         let lock_for_publish = publish_lock.clone();
         let publish_res = tokio::task::spawn_blocking(move || {
-            publish_token_if_active(&path_for_publish, &token_for_publish, &lock_for_publish)
+            publish_token_if_active(
+                &path_for_publish,
+                &token_for_publish,
+                &lock_for_publish,
+                commit_arbiter,
+            )
         })
         .await
         .context("joining MCP token publish task")?;
@@ -122,13 +128,19 @@ async fn http(ctx: &Ctx, args: &McpArgs, spawn: SpawnOptions) -> Result<ExitCode
     };
     drop(signals);
 
+    combine_http_results(run_res, cleanup_res)
+}
+
+fn combine_http_results(run_res: Result<()>, cleanup_res: Result<()>) -> Result<ExitCode> {
     match (run_res, cleanup_res) {
         (Ok(()), Ok(())) => Ok(ExitCode::SUCCESS),
         (Err(run_err), Ok(())) => Err(run_err),
         (Ok(()), Err(cleanup_err)) => Err(cleanup_err),
-        (Err(run_err), Err(cleanup_err)) => {
-            Err(run_err.context(format!("MCP token file cleanup failed: {cleanup_err:#}")))
-        }
+        // Keep the cleanup error as the returned source chain so a closed
+        // stdout pipe on startup cannot mask a failed token file removal.
+        (Err(run_err), Err(cleanup_err)) => Err(cleanup_err.context(format!(
+            "MCP token file cleanup failed after server error: {run_err:#}"
+        ))),
     }
 }
 
@@ -170,26 +182,66 @@ fn mark_cancelled(
 }
 
 #[cfg(windows)]
+#[derive(Debug)]
+struct CommitArbiter {
+    tx: tokio::sync::oneshot::Sender<std::sync::mpsc::SyncSender<bool>>,
+}
+
+#[cfg(windows)]
+impl CommitArbiter {
+    fn request_commit(self) -> bool {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        if self.tx.send(reply_tx).is_err() {
+            return false;
+        }
+        reply_rx.recv().unwrap_or(false)
+    }
+}
+
+#[cfg(windows)]
 trait SignalStream {
-    fn recv_signal(&mut self) -> impl std::future::Future<Output = Option<()>> + Send;
+    fn poll_recv_signal(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<()>>;
+
+    fn recv_signal(&mut self) -> impl std::future::Future<Output = Option<()>> + Send
+    where
+        Self: Send,
+    {
+        std::future::poll_fn(|cx| self.poll_recv_signal(cx))
+    }
 }
 
 #[cfg(windows)]
 impl SignalStream for tokio::signal::windows::CtrlC {
-    fn recv_signal(&mut self) -> impl std::future::Future<Output = Option<()>> + Send {
-        self.recv()
+    fn poll_recv_signal(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<()>> {
+        self.poll_recv(cx)
     }
 }
 
 #[cfg(windows)]
 impl SignalStream for tokio::signal::windows::CtrlBreak {
-    fn recv_signal(&mut self) -> impl std::future::Future<Output = Option<()>> + Send {
-        self.recv()
+    fn poll_recv_signal(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<()>> {
+        self.poll_recv(cx)
     }
 }
 
 #[cfg(windows)]
-async fn recv_opt<S: SignalStream>(stream: &mut Option<S>) -> Option<()> {
+fn try_take_pending_signal<S: SignalStream>(stream: &mut Option<S>) -> bool {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let Some(signal) = stream.as_mut() else {
+        return false;
+    };
+    match signal.poll_recv_signal(&mut cx) {
+        std::task::Poll::Ready(Some(())) => true,
+        std::task::Poll::Ready(None) => {
+            *stream = None;
+            false
+        }
+        std::task::Poll::Pending => false,
+    }
+}
+
+#[cfg(windows)]
+async fn recv_opt<S: SignalStream + Send>(stream: &mut Option<S>) -> Option<()> {
     match stream.as_mut() {
         Some(signal) => signal.recv_signal().await,
         None => std::future::pending().await,
@@ -197,9 +249,20 @@ async fn recv_opt<S: SignalStream>(stream: &mut Option<S>) -> Option<()> {
 }
 
 #[cfg(windows)]
-async fn drive_windows_shutdown_signals<C: SignalStream, B: SignalStream>(
+async fn recv_commit_opt(
+    rx: &mut Option<tokio::sync::oneshot::Receiver<std::sync::mpsc::SyncSender<bool>>>,
+) -> Option<std::sync::mpsc::SyncSender<bool>> {
+    match rx.as_mut() {
+        Some(channel) => channel.await.ok(),
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(windows)]
+async fn drive_windows_shutdown_signals<C: SignalStream + Send, B: SignalStream + Send>(
     ctrl_c: C,
     mut ctrl_break: Option<B>,
+    mut commit_rx: Option<tokio::sync::oneshot::Receiver<std::sync::mpsc::SyncSender<bool>>>,
     done: tokio_util::sync::CancellationToken,
     shutdown: tokio_util::sync::CancellationToken,
     publish_lock: std::sync::Arc<std::sync::Mutex<PublishGate>>,
@@ -217,6 +280,25 @@ async fn drive_windows_shutdown_signals<C: SignalStream, B: SignalStream>(
                 Some(()) => mark_cancelled(&publish_lock, &shutdown),
                 None => ctrl_break = None,
             },
+            req = recv_commit_opt(&mut commit_rx), if commit_rx.is_some() && (ctrl_c.is_some() || ctrl_break.is_some()) => {
+                commit_rx = None;
+                if let Some(reply_tx) = req {
+                    let mut state = publish_lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let signalled = try_take_pending_signal(&mut ctrl_c)
+                        || try_take_pending_signal(&mut ctrl_break);
+                    if signalled {
+                        state.cancelled = true;
+                    }
+                    let allow_commit = !state.cancelled;
+                    drop(state);
+                    if signalled {
+                        shutdown.cancel();
+                    }
+                    let _ = reply_tx.send(allow_commit);
+                }
+            }
             else => break,
         }
     }
@@ -228,33 +310,39 @@ fn spawn_windows_shutdown_signals<C, B>(
     ctrl_break: Option<B>,
     shutdown: tokio_util::sync::CancellationToken,
     publish_lock: std::sync::Arc<std::sync::Mutex<PublishGate>>,
-) -> (ShutdownSignals, tokio::task::JoinHandle<()>)
+) -> (ShutdownSignals, CommitArbiter, tokio::task::JoinHandle<()>)
 where
     C: SignalStream + Send + 'static,
     B: SignalStream + Send + 'static,
 {
     let done = tokio_util::sync::CancellationToken::new();
     let loop_done = done.clone();
+    let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
     let handle = tokio::spawn(drive_windows_shutdown_signals(
         ctrl_c,
         ctrl_break,
+        Some(commit_rx),
         loop_done,
         shutdown,
         publish_lock,
     ));
-    (ShutdownSignals { done }, handle)
+    (
+        ShutdownSignals { done },
+        CommitArbiter { tx: commit_tx },
+        handle,
+    )
 }
 
 #[cfg(windows)]
 fn register_shutdown_signals(
     shutdown: tokio_util::sync::CancellationToken,
     publish_lock: std::sync::Arc<std::sync::Mutex<PublishGate>>,
-) -> Result<ShutdownSignals> {
+) -> Result<(ShutdownSignals, CommitArbiter)> {
     let ctrl_c = tokio::signal::windows::ctrl_c().context("registering Ctrl-C handler")?;
     let ctrl_break = tokio::signal::windows::ctrl_break().ok();
-    let (signals, _task) =
+    let (signals, commit_arbiter, _task) =
         spawn_windows_shutdown_signals(ctrl_c, ctrl_break, shutdown, publish_lock);
-    Ok(signals)
+    Ok((signals, commit_arbiter))
 }
 
 #[cfg(not(windows))]
@@ -308,7 +396,17 @@ fn publish_token_if_active(
     if shutdown.is_cancelled() {
         return Ok(None);
     }
-    let guard = publish_token(path, token)?;
+    #[cfg(unix)]
+    let Some(guard) = publish_token_unix_if_active(path, token, shutdown, || {})? else {
+        return Ok(None);
+    };
+    #[cfg(not(unix))]
+    let guard = {
+        write_token(path, token)?;
+        TokenFile {
+            path: path.to_path_buf(),
+        }
+    };
     after_publish();
     if shutdown.is_cancelled() {
         drop(guard);
@@ -322,6 +420,7 @@ fn publish_token_if_active(
     path: &Path,
     token: &str,
     publish_lock: &std::sync::Mutex<PublishGate>,
+    commit_arbiter: CommitArbiter,
 ) -> Result<Option<TokenFile>> {
     publish_token_if_active_with_hooks(
         path,
@@ -332,6 +431,7 @@ fn publish_token_if_active(
             file.write_all(bytes)?;
             file.sync_all()
         },
+        move || commit_arbiter.request_commit(),
     )
 }
 
@@ -402,12 +502,19 @@ impl Drop for TokenFile {
     }
 }
 
-#[cfg(not(windows))]
-fn publish_token(path: &Path, token: &str) -> Result<TokenFile> {
-    write_token(path, token)?;
-    Ok(TokenFile {
+#[cfg(unix)]
+fn publish_token_unix_if_active(
+    path: &Path,
+    token: &str,
+    shutdown: &tokio_util::sync::CancellationToken,
+    before_unlink: impl FnOnce(),
+) -> Result<Option<TokenFile>> {
+    if !write_token_if_active(path, token, shutdown, before_unlink)? {
+        return Ok(None);
+    }
+    Ok(Some(TokenFile {
         path: path.to_path_buf(),
-    })
+    }))
 }
 
 /// A fresh 256-bit token as 64 hex characters.
@@ -420,9 +527,32 @@ fn new_token() -> String {
     })
 }
 
+/// Unlinks an earlier token file only if shutdown has not been cancelled.
+#[cfg(any(unix, test))]
+fn remove_existing_if_active(
+    path: &Path,
+    shutdown: &tokio_util::sync::CancellationToken,
+    before_unlink: impl FnOnce(),
+) -> Result<bool> {
+    before_unlink();
+    if shutdown.is_cancelled() {
+        return Ok(false);
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e).with_context(|| format!("replace {}", path.display())),
+    }
+}
+
 /// Writes the token to `path` with mode 0600 (replacing any earlier file).
 #[cfg(unix)]
-fn write_token(path: &Path, token: &str) -> Result<()> {
+fn write_token_if_active(
+    path: &Path,
+    token: &str,
+    shutdown: &tokio_util::sync::CancellationToken,
+    before_unlink: impl FnOnce(),
+) -> Result<bool> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -431,10 +561,8 @@ fn write_token(path: &Path, token: &str) -> Result<()> {
             .with_context(|| format!("create {}", dir.display()))?;
     }
     // Replace rather than truncate: an existing file may have looser bits.
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("replace {}", path.display())),
+    if !remove_existing_if_active(path, shutdown, before_unlink)? {
+        return Ok(false);
     }
     let mut file = OpenOptions::new()
         .write(true)
@@ -443,7 +571,8 @@ fn write_token(path: &Path, token: &str) -> Result<()> {
         .open(path)
         .with_context(|| format!("create {}", path.display()))?;
     file.write_all(token.as_bytes())
-        .with_context(|| format!("write {}", path.display()))
+        .with_context(|| format!("write {}", path.display()))?;
+    Ok(true)
 }
 
 #[cfg(windows)]
@@ -666,6 +795,7 @@ fn publish_token_if_active_with_hooks(
     publish_lock: &std::sync::Mutex<PublishGate>,
     before_create_dir: impl FnOnce(),
     write_fn: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+    before_commit: impl FnOnce() -> bool,
 ) -> Result<Option<TokenFile>> {
     use fleet_core::{win_fs, win_ipc_acl};
 
@@ -730,8 +860,17 @@ fn publish_token_if_active_with_hooks(
         }
     };
 
+    // Ask the signal receiver to arbitrate Staged -> Committing so any queued
+    // Ctrl-C or Ctrl-Break notification takes priority over publication.
+    if !before_commit() {
+        let delete_res = win_fs::delete_handle(&file);
+        drop((file, parent));
+        delete_res.with_context(|| format!("remove staged token file {}", tmp_path.display()))?;
+        return Ok(None);
+    }
+
     // Hold the publish mutex only across the cancellation check and atomic
-    // no-replace rename so signals can cancel while write_all/sync_all run.
+    // no-replace rename so signals can cancel while write_all/sync_all execute.
     let commit_res = {
         let state = publish_lock
             .lock()
@@ -788,9 +927,20 @@ mod tests {
 
     #[cfg(windows)]
     impl SignalStream for tokio::sync::mpsc::Receiver<()> {
-        fn recv_signal(&mut self) -> impl std::future::Future<Output = Option<()>> + Send {
-            self.recv()
+        fn poll_recv_signal(
+            &mut self,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<()>> {
+            self.poll_recv(cx)
         }
+    }
+
+    #[cfg(unix)]
+    fn write_token(path: &Path, token: &str) -> Result<()> {
+        let active = tokio_util::sync::CancellationToken::new();
+        let wrote = write_token_if_active(path, token, &active, || {})?;
+        assert!(wrote, "uncancelled write_token must write token");
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -801,8 +951,18 @@ mod tests {
     #[cfg(windows)]
     fn test_publish(path: &Path, token: &str) -> Result<TokenFile> {
         let lock = active_publish_lock();
-        Ok(publish_token_if_active(path, token, &lock)?
-            .expect("active publish returns token guard"))
+        Ok(publish_token_if_active_with_hooks(
+            path,
+            token,
+            &lock,
+            || {},
+            |file, bytes| {
+                file.write_all(bytes)?;
+                file.sync_all()
+            },
+            || true,
+        )?
+        .expect("active publish returns token guard"))
     }
 
     #[cfg(windows)]
@@ -813,7 +973,7 @@ mod tests {
     ) -> Result<TokenFile> {
         let lock = active_publish_lock();
         Ok(
-            publish_token_if_active_with_hooks(path, token, &lock, || {}, write_fn)?
+            publish_token_if_active_with_hooks(path, token, &lock, || {}, write_fn, || true)?
                 .expect("active publish returns token guard"),
         )
     }
@@ -1103,7 +1263,18 @@ mod tests {
 
         // Case 1: pre-cancelled before staging creates neither dir nor target.
         let pre = std::sync::Mutex::new(PublishGate { cancelled: true });
-        let skipped = publish_token_if_active(&path, "skip-tok", &pre).unwrap();
+        let skipped = publish_token_if_active_with_hooks(
+            &path,
+            "skip-tok",
+            &pre,
+            || {},
+            |file, bytes| {
+                file.write_all(bytes)?;
+                file.sync_all()
+            },
+            || true,
+        )
+        .unwrap();
         assert!(skipped.is_none());
         assert!(!run_dir.exists());
         assert!(!path.exists());
@@ -1122,6 +1293,7 @@ mod tests {
                 cancel_absent.lock().unwrap().cancelled = true;
                 Ok(())
             },
+            || true,
         )
         .unwrap();
         assert!(res.is_none());
@@ -1148,6 +1320,7 @@ mod tests {
                 cancel_other.lock().unwrap().cancelled = true;
                 Ok(())
             },
+            || true,
         )
         .unwrap();
         assert!(res_other.is_none());
@@ -1165,9 +1338,19 @@ mod tests {
         // Case 4: active publish succeeds and cleanup_async removes it.
         std::fs::remove_file(&path).unwrap();
         let active = active_publish_lock();
-        let mut guard = publish_token_if_active(&path, "active-tok", &active)
-            .unwrap()
-            .expect("active startup publishes token");
+        let mut guard = publish_token_if_active_with_hooks(
+            &path,
+            "active-tok",
+            &active,
+            || {},
+            |file, bytes| {
+                file.write_all(bytes)?;
+                file.sync_all()
+            },
+            || true,
+        )
+        .unwrap()
+        .expect("active startup publishes token");
         assert!(path.exists());
         guard.cleanup_async().await.unwrap();
         assert!(!path.exists());
@@ -1187,7 +1370,7 @@ mod tests {
         let (ctrl_c_tx, ctrl_c_rx) = tokio::sync::mpsc::channel(1);
         let (ctrl_break_tx, ctrl_break_rx) = tokio::sync::mpsc::channel(1);
 
-        let (signals, signal_task) = spawn_windows_shutdown_signals(
+        let (signals, _commit_arbiter, signal_task) = spawn_windows_shutdown_signals(
             ctrl_c_rx,
             Some(ctrl_break_rx),
             shutdown.clone(),
@@ -1470,6 +1653,7 @@ mod tests {
                 file.write_all(bytes)?;
                 file.sync_all()
             },
+            || true,
         )
         .unwrap()
         .expect("active publish returns token guard");
@@ -1502,5 +1686,192 @@ mod tests {
             assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidInput);
             assert_eq!(std::fs::read_to_string(&existing).unwrap(), "keep-me");
         }
+    }
+
+    #[test]
+    fn closed_pipe_with_cleanup_failure_exits_nonzero() {
+        let pipe_err: Result<()> = Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
+        let cleanup_err: Result<()> = Err(anyhow::anyhow!(
+            "remove token file: sharing violation held past budget"
+        ));
+        let combined = combine_http_results(pipe_err, cleanup_err).unwrap_err();
+        let (code, text) = crate::report(&combined, false, false);
+        assert_eq!(code, 1, "cleanup failure must always exit non-zero");
+        let text = text.expect("cleanup failure must emit diagnostic text");
+        assert!(text.contains("cleanup failed"), "{text}");
+
+        // When cleanup succeeds, a closed stdout pipe still maps to exit 0.
+        let pipe_only = combine_http_results(
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into()),
+            Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(crate::report(&pipe_only, false, false), (0, None));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_closed_pipe_with_locked_token_cleanup_exits_nonzero() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run").join("locked-pipe.token");
+        let mut guard = test_publish(&path, "locked-pipe-token-value-42").unwrap();
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(fleet_core::win_fs::SHARE_READ)
+            .open(&path)
+            .unwrap();
+        let policy = CleanupRetryPolicy {
+            budget: std::time::Duration::ZERO,
+            initial_backoff: std::time::Duration::ZERO,
+            max_backoff: std::time::Duration::ZERO,
+            max_attempts: Some(1),
+        };
+        let cleanup_res = guard.cleanup_async_with(policy, |_| {}).await;
+        let combined = combine_http_results(
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into()),
+            cleanup_res,
+        )
+        .unwrap_err();
+        let (code, text) = crate::report(&combined, false, false);
+        assert_eq!(code, 1);
+        let text = text.expect("failed cleanup must produce diagnostic line");
+        assert!(!text.contains("locked-pipe-token-value-42"), "{text}");
+        drop(holder);
+        drop(guard);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_queued_signal_wins_over_staged_token_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let run_dir = dir.path().join("run");
+
+        // Case 1: queued Ctrl-C and commit request ready before first poll.
+        {
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let publish_lock = std::sync::Arc::new(active_publish_lock());
+            let (ctrl_c_tx, ctrl_c_rx) = tokio::sync::mpsc::channel(1);
+            let (_ctrl_break_tx, ctrl_break_rx) = tokio::sync::mpsc::channel(1);
+            let (signals, commit_arbiter, signal_task) = spawn_windows_shutdown_signals(
+                ctrl_c_rx,
+                Some(ctrl_break_rx),
+                shutdown.clone(),
+                publish_lock.clone(),
+            );
+            ctrl_c_tx.try_send(()).unwrap();
+            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+            commit_arbiter.tx.send(reply_tx).unwrap();
+            tokio::task::yield_now().await;
+            assert!(
+                !reply_rx.recv().unwrap(),
+                "queued Ctrl-C must take priority over commit"
+            );
+            assert!(is_cancelled(&publish_lock));
+            assert!(shutdown.is_cancelled());
+            drop(signals);
+            signal_task.await.unwrap();
+        }
+
+        // Case 2: end-to-end staged publish with Ctrl-C queued before commit arbitration.
+        for use_ctrl_break in [false, true] {
+            let token_name = if use_ctrl_break {
+                "queued-break.token"
+            } else {
+                "queued-ctrlc.token"
+            };
+            let path = run_dir.join(token_name);
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let publish_lock = std::sync::Arc::new(active_publish_lock());
+            let (ctrl_c_tx, ctrl_c_rx) = tokio::sync::mpsc::channel(1);
+            let (ctrl_break_tx, ctrl_break_rx) = tokio::sync::mpsc::channel(1);
+            let (signals, commit_arbiter, signal_task) = spawn_windows_shutdown_signals(
+                ctrl_c_rx,
+                Some(ctrl_break_rx),
+                shutdown.clone(),
+                publish_lock.clone(),
+            );
+            let (staged_tx, staged_rx) = std::sync::mpsc::channel();
+            let path_for_worker = path.clone();
+            let lock_for_worker = publish_lock.clone();
+            let pub_task = tokio::task::spawn_blocking(move || {
+                publish_token_if_active_with_hooks(
+                    &path_for_worker,
+                    "queued-signal-token",
+                    &lock_for_worker,
+                    || {},
+                    move |file, bytes| {
+                        file.write_all(bytes)?;
+                        file.sync_all()?;
+                        if use_ctrl_break {
+                            ctrl_break_tx.try_send(()).unwrap();
+                        } else {
+                            ctrl_c_tx.try_send(()).unwrap();
+                        }
+                        staged_tx.send(()).unwrap();
+                        Ok(())
+                    },
+                    move || commit_arbiter.request_commit(),
+                )
+            });
+
+            // Block the current_thread executor until the worker has synced and
+            // queued the signal, so Tokio has not polled the receiver yet.
+            staged_rx.recv().unwrap();
+            assert!(!is_cancelled(&publish_lock));
+
+            let published = pub_task.await.unwrap().unwrap();
+            assert!(published.is_none());
+            assert!(!path.exists());
+            let leftovers: Vec<_> = std::fs::read_dir(&run_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(".mcp-token-"))
+                .collect();
+            assert!(leftovers.is_empty(), "temp files remained: {leftovers:?}");
+            assert!(is_cancelled(&publish_lock));
+            assert!(shutdown.is_cancelled());
+            drop(signals);
+            signal_task.await.unwrap();
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn pre_unlink_cancellation_aborts_without_removing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing.token");
+        std::fs::write(&path, "prior-token").unwrap();
+
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let cancel_before_unlink = shutdown.clone();
+        let proceeded = remove_existing_if_active(&path, &shutdown, move || {
+            cancel_before_unlink.cancel();
+        })
+        .unwrap();
+        assert!(!proceeded);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "prior-token");
+
+        let active = tokio_util::sync::CancellationToken::new();
+        assert!(remove_existing_if_active(&path, &active, || {}).unwrap());
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_write_token_pre_unlink_cancellation_leaves_existing_file_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run").join("existing.token");
+        write_token(&path, "prior-unix-token").unwrap();
+
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let cancel_before_unlink = shutdown.clone();
+        let wrote = write_token_if_active(&path, "new-unix-token", &shutdown, move || {
+            cancel_before_unlink.cancel();
+        })
+        .unwrap();
+        assert!(!wrote);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "prior-unix-token");
     }
 }
