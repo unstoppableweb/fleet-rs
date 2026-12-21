@@ -328,10 +328,12 @@ fn stored_name(name: &str) -> bool {
 
 #[cfg(windows)]
 fn recover_dir_leftovers(dir: &Directory) -> io::Result<usize> {
-    let mut restored = crate::win_fs::reconcile_move_recover_records_in(&dir.fd)?;
-    let _ = crate::win_fs::sweep_private_staging_leftovers_in(&dir.fd)?;
-    restored += crate::win_fs::recover_ow_locked_entries_in(&dir.fd)?;
-    Ok(restored)
+    // Startup recovery reconciles only entries backed by a verified recovery
+    // record or step-1 move lock, leaving unrecorded `.fleet-stage-*`,
+    // `.fleet-move-*`, and `.operations` leftovers on disk.
+    let mut recovered = crate::win_fs::reconcile_move_recover_records_in(&dir.fd)?;
+    recovered += crate::win_fs::recover_ow_locked_entries_in(&dir.fd)?;
+    Ok(recovered)
 }
 
 fn optional_directory(dir: &Directory, name: &str) -> io::Result<Option<Directory>> {

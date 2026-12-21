@@ -2561,10 +2561,14 @@ fn sweep_entry_recursive_with(
         for (child, child_attrs) in enumerate_dir_children(&h)? {
             sweep_entry_recursive_with(&h, &child, child_attrs, depth + 1, recover)?;
         }
-    } else if file_identity(&h)?.links != 1 {
-        return Err(denied("hard-linked staging leftover"));
+        delete_handle(&h)
+    } else {
+        let meta = file_identity(&h)?;
+        if meta.links != 1 {
+            return Err(denied("hard-linked staging leftover"));
+        }
+        delete_recovery_file_handle(&h, meta.attributes)
     }
-    delete_handle(&h)
 }
 
 type AsideGroups = std::collections::BTreeMap<String, (VaultSizeClass, Vec<OsString>)>;
@@ -3049,6 +3053,100 @@ fn write_move_recover_record(
     Ok((rec_name, rec_id))
 }
 
+const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+const FILE_ATTRIBUTE_NORMAL_ATTR: u32 = 0x80;
+const FILE_BASIC_INFO_CLASS: i32 = 0;
+const FILE_DISPOSITION_INFO_EX_CLASS: i32 = 21;
+const FILE_DISPOSITION_DELETE_READONLY: u32 = 0x13;
+
+#[repr(C)]
+struct FileBasicInfo {
+    creation_time: i64,
+    last_access_time: i64,
+    last_write_time: i64,
+    change_time: i64,
+    file_attributes: u32,
+    _pad: u32,
+}
+
+fn clear_readonly_and_delete(h: &File, attrs: u32) -> io::Result<()> {
+    let cleared_attrs = attrs & !FILE_ATTRIBUTE_READONLY;
+    let mut basic = FileBasicInfo {
+        creation_time: 0,
+        last_access_time: 0,
+        last_write_time: 0,
+        change_time: 0,
+        file_attributes: if cleared_attrs == 0 {
+            FILE_ATTRIBUTE_NORMAL_ATTR
+        } else {
+            cleared_attrs
+        },
+        _pad: 0,
+    };
+    let reopen_acc = wfs::FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
+    // SAFETY: `h` owns a valid file handle; `ReOpenFile` returns an owned
+    // handle to the same file or `INVALID_HANDLE_VALUE`.
+    let raw = unsafe {
+        wfs::ReOpenFile(
+            h.as_raw_handle().cast(),
+            reopen_acc,
+            SHARE_ALL,
+            wfs::FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+    };
+    if raw.is_null() || raw == wf::INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `ReOpenFile` succeeded and returned an owned handle.
+    let reopened = unsafe { File::from_raw_handle(raw) };
+    // SAFETY: `reopened` is an open file handle with `FILE_WRITE_ATTRIBUTES`;
+    // `basic` is a properly aligned `FILE_BASIC_INFO` struct with zero
+    // timestamps (leaving timestamps unchanged) and updated `FileAttributes`
+    // for class `FileBasicInfo` (0).
+    let cleared = unsafe {
+        wfs::SetFileInformationByHandle(
+            reopened.as_raw_handle(),
+            FILE_BASIC_INFO_CLASS,
+            (&raw mut basic).cast(),
+            u32::try_from(size_of::<FileBasicInfo>()).unwrap_or(40),
+        )
+    };
+    if cleared == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    drop(reopened);
+    delete_handle(h)
+}
+
+fn delete_recovery_file_handle(h: &File, attrs: u32) -> io::Result<()> {
+    if (attrs & FILE_ATTRIBUTE_READONLY) == 0 {
+        return delete_handle(h);
+    }
+    let mut flags = FILE_DISPOSITION_DELETE_READONLY;
+    // SAFETY: `h` is an open file handle with `DELETE`; `flags` is a 4-byte
+    // `FILE_DISPOSITION_INFO_EX` value (`DELETE | POSIX_SEMANTICS |
+    // IGNORE_READONLY_ATTRIBUTE`) matching class `FileDispositionInfoEx` (21).
+    let ok = unsafe {
+        wfs::SetFileInformationByHandle(
+            h.as_raw_handle(),
+            FILE_DISPOSITION_INFO_EX_CLASS,
+            (&raw mut flags).cast(),
+            4,
+        )
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if !matches!(
+        err.raw_os_error().map(i32::cast_unsigned),
+        Some(1 | 50 | 87)
+    ) {
+        return Err(err);
+    }
+    clear_readonly_and_delete(h, attrs)
+}
+
 fn sweep_entry_verified_id(
     dir: &File,
     name: &OsStr,
@@ -3083,7 +3181,7 @@ fn sweep_entry_verified_id(
         if meta.links != 1 {
             return Err(denied("hard-linked recovery target"));
         }
-        delete_handle(&h)
+        delete_recovery_file_handle(&h, meta.attributes)
     }
 }
 
@@ -3437,7 +3535,6 @@ fn restore_interrupted_move_dacl_in_with_hook(
     before_copy: impl FnMut(&File) -> io::Result<()>,
 ) -> io::Result<usize> {
     let mut recovered = reconcile_move_recover_records_in(dir)?;
-    let _ = sweep_private_staging_leftovers_in(dir)?;
     recovered += recover_ow_locked_entries_with_hook(dir, before_copy)?;
     Ok(recovered)
 }
@@ -7076,7 +7173,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_recovery_sweeps_abandoned_staging_before_ow_locked_copy() {
+    fn startup_recovery_keeps_unrecorded_leftovers_and_recovers_ow_locked_target() {
         let root = tempfile::tempdir().unwrap();
         let pdir = root.path().join("priv");
         let ph = create_private_dir(&pdir).unwrap();
@@ -7086,6 +7183,9 @@ mod tests {
             create_private_file_new_in(&abandoned_dir, OsStr::new("abandoned.bin")).unwrap();
         std::io::Write::write_all(&mut abandoned, b"abandoned-bytes").unwrap();
         drop((abandoned, abandoned_dir));
+
+        let unrecorded_move = pdir.join(format!(".fleet-move-old-{:032x}", 0xabu128));
+        std::fs::write(&unrecorded_move, b"keep-unrecorded-move").unwrap();
 
         let sub = create_private_intermediate_dir(&ph, OsStr::new("target")).unwrap();
         let mut f = create_private_file_new_in(&sub, OsStr::new("data.txt")).unwrap();
@@ -7105,11 +7205,18 @@ mod tests {
         .unwrap();
         assert!(called);
         assert!(
-            !abandoned_seen_before_copy,
-            "abandoned staging directory remained present before OW-locked copy allocation"
+            abandoned_seen_before_copy,
+            "unrecorded staging directory stays on disk during startup recovery"
         );
         assert_eq!(recovered, 1);
-        assert!(!pdir.join(&abandoned_name).exists());
+        assert_eq!(
+            std::fs::read(pdir.join(&abandoned_name).join("abandoned.bin")).unwrap(),
+            b"abandoned-bytes"
+        );
+        assert_eq!(
+            std::fs::read(&unrecorded_move).unwrap(),
+            b"keep-unrecorded-move"
+        );
         assert_eq!(
             std::fs::read(pdir.join("target").join("data.txt")).unwrap(),
             b"kept-data"
@@ -7124,5 +7231,75 @@ mod tests {
         )
         .unwrap();
         verify_private_handle(&rec, true, true).unwrap();
+    }
+
+    #[test]
+    fn reconcile_move_recover_record_deletes_readonly_ntfs_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let pdir = root.path().join("priv");
+        let ph = create_private_dir(&pdir).unwrap();
+
+        let backup_name = format!(".fleet-move-old-{:032x}", 0x11u128);
+        let fresh_name = format!(".fleet-stage-{:032x}", 0x22u128);
+        let backup_path = pdir.join(&backup_name);
+        let live_path = pdir.join("committed.json");
+
+        let mut backup = StagedPrivateFile::create_temp_in(&ph).unwrap();
+        std::io::Write::write_all(&mut backup, b"old-readonly").unwrap();
+        let (backup_vol, backup_id) = backup.stable_id().unwrap();
+        backup
+            .publish_reserved_create_only(&ph, OsStr::new(&backup_name))
+            .unwrap();
+        let mut perms = std::fs::metadata(&backup_path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&backup_path, perms).unwrap();
+
+        let mut live = StagedPrivateFile::create_temp_in(&ph).unwrap();
+        std::io::Write::write_all(&mut live, b"committed-replacement").unwrap();
+        let (fresh_vol, fresh_id) = live.stable_id().unwrap();
+        live.publish_into(&ph, OsStr::new("committed.json"), true)
+            .unwrap();
+
+        let rec = MoveRecoverRecord {
+            kind: MoveKind::File,
+            live_name_w: std::os::windows::ffi::OsStrExt::encode_wide(OsStr::new("committed.json"))
+                .collect(),
+            backup_name: backup_name.clone(),
+            backup_vol,
+            backup_id,
+            fresh_name,
+            fresh_vol,
+            fresh_id,
+        };
+        let (rec_name, _) = write_move_recover_record(&ph, &rec).unwrap();
+        assert!(backup_path.exists());
+        assert!(pdir.join(&rec_name).exists());
+
+        assert_eq!(reconcile_move_recover_records_in(&ph).unwrap(), 1);
+        assert!(!backup_path.exists());
+        assert!(!pdir.join(&rec_name).exists());
+        assert_eq!(std::fs::read(&live_path).unwrap(), b"committed-replacement");
+
+        let fb_name = OsStr::new("readonly-fallback.bin");
+        let fb_path = pdir.join(fb_name);
+        let mut fb = StagedPrivateFile::create_temp_in(&ph).unwrap();
+        std::io::Write::write_all(&mut fb, b"fallback-readonly").unwrap();
+        fb.publish_into(&ph, fb_name, true).unwrap();
+        let mut perms = std::fs::metadata(&fb_path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&fb_path, perms).unwrap();
+        let fh = open_child_no_follow(
+            &ph,
+            fb_name,
+            FILE_READ_ATTRIBUTES | READ_CONTROL | DELETE | SYNCHRONIZE,
+            SHARE_NO_DELETE,
+            ChildDisposition::OpenExisting,
+            ChildKind::File,
+        )
+        .unwrap();
+        let attrs = file_identity(&fh).unwrap().attributes;
+        clear_readonly_and_delete(&fh, attrs).unwrap();
+        drop(fh);
+        assert!(!fb_path.exists());
     }
 }

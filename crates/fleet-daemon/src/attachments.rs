@@ -1053,8 +1053,9 @@ impl Attachments {
         .unwrap_or_default()
     }
 
-    /// Recovers interrupted Windows private move DACLs and staging leftovers
-    /// across the attachment workspace under an owned daemon instance lock.
+    /// Reconciles recorded Windows move recovery entries and step-1 move locks
+    /// across the attachment workspace under an owned daemon instance lock,
+    /// leaving unrecorded leftovers on disk.
     ///
     /// # Errors
     /// Fails if the lock does not match this store's data root or if workspace
@@ -2224,6 +2225,12 @@ mod tests {
         let dir = Directory::session(base.path(), session).unwrap();
         let staged = dir.child(STAGED).unwrap();
         assert!(staged.entry("note.txt".as_ref()).is_err());
+        let ops_dir = paths.attachments.join(".operations");
+        fs::create_dir_all(&ops_dir).unwrap();
+        let unrecorded_stage = paths.attachments.join(".fleet-stage-unrecorded");
+        let unrecorded_move = ops_dir.join(".fleet-move-unrecorded");
+        fs::write(&unrecorded_stage, b"keep-stage").unwrap();
+        fs::write(&unrecorded_move, b"keep-move").unwrap();
         drop((staged, dir));
 
         let wrong_lock = crate::server::InstanceLock::acquire(&other_paths)
@@ -2247,5 +2254,7 @@ mod tests {
         let recovered = staged.entry("note.txt".as_ref()).unwrap();
         drop(recovered);
         assert_eq!(fs::read(&up.path).unwrap(), b"staged");
+        assert_eq!(fs::read(&unrecorded_stage).unwrap(), b"keep-stage");
+        assert_eq!(fs::read(&unrecorded_move).unwrap(), b"keep-move");
     }
 }

@@ -4295,9 +4295,9 @@ that harness is gone or at its usage limit and costs no model call.
   its ACL or back up existing entries before moving aside an empty unprotected
   directory. Attachment workspaces use the private move helpers and a
   per-session `.staged.lock` file on Windows; `Attachments::sweep_startup_leftovers`
-  recovers interrupted move entries to strict owner-only DACLs and sweeps
-  attachment `.fleet-stage-*` and `.fleet-move-*` leftovers under an owned
-  `InstanceLock` for the same data root.
+  reconciles recorded move recovery entries and step-1 move locks under an
+  owned `InstanceLock` for the same data root, leaving unrecorded
+  `.fleet-stage-*`, `.fleet-move-*`, and `.operations` leftovers on disk.
 
 ## 5. Persistence (`fleet-store`)
 
@@ -12548,8 +12548,10 @@ uses local named pipes with owner-only protected DACLs, mutual `TokenUser`
 SID checks, file-based startup and instance locks, and fail-closed caller
 classification. Windows `FileVault` and daemon runtime file writes use
 `StagedPrivateFile` and handle-relative no-reparse checks. `fleet-daemon`
-implements the Windows NTFS attachment directory workspace, startup leftover
-recovery, `discard_staged_uploads`, local file references, and cleanup sweeps,
+implements the Windows NTFS attachment directory workspace, startup move
+recovery (reconciling recorded move entries and step-1 move locks while leaving
+unrecorded leftovers on disk), `discard_staged_uploads`, local file references,
+and cleanup sweeps,
 while public upload staging, attachment delivery, and scheduled attachments
 remain unsupported on Windows until `fleet-core` Windows delivery preparation
 lands; git worktrees, harness adapters, and the GUI follow in later changes.

@@ -3485,7 +3485,9 @@ mod earlier_children_tests {
         claim.sync_all().unwrap();
         drop(claim);
         let stage_leftover = paths.attachments.join(".fleet-stage-leftover");
-        std::fs::write(&stage_leftover, b"tmp").unwrap();
+        let move_leftover = ops_path.join(".fleet-move-leftover");
+        std::fs::write(&stage_leftover, b"tmp-stage").unwrap();
+        std::fs::write(&move_leftover, b"tmp-move").unwrap();
         drop(att_dir);
         let claim_path = ops_path.join("claim.txt");
         crate::win_fs::test_apply_sddl(&claim_path, "D:P(A;;FR;;;OW)", false);
@@ -3534,9 +3536,15 @@ mod earlier_children_tests {
         );
         drop((recovered, ops_dir));
         assert_eq!(std::fs::read(&claim_path).unwrap(), b"staged");
-        assert!(
-            !stage_leftover.exists(),
-            "kernel startup must sweep staging leftover"
+        assert_eq!(
+            std::fs::read(&stage_leftover).unwrap(),
+            b"tmp-stage",
+            "kernel startup keeps unrecorded staging leftovers on disk"
+        );
+        assert_eq!(
+            std::fs::read(&move_leftover).unwrap(),
+            b"tmp-move",
+            "kernel startup keeps unrecorded move leftovers under .operations on disk"
         );
         kernel.deps.shutdown.cancel();
         drop((kernel, lock));
