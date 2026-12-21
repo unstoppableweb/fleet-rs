@@ -810,8 +810,10 @@ fleet project rm app
   read and becomes the project's local repository, and the first fetch from the URL
   catches up. If the clone cannot be used, fleet falls back to cloning the URL and says
   so. With a local path source it is an error.
-- Adding a local path sets that path as the project's local repository. Adding a URL
-  does not, until you `set-repo` or seed it.
+- Fleet mirrors a local repository directly. The mirror's `origin` is the local path,
+  not the checkout's own `origin`. The path also becomes the project's local repository.
+  Adding a URL keeps the URL as `origin` and sets no local repository unless you seed
+  it or use `set-repo`.
 
 - `project set <project> --source <url>` switches a ready project's mirror to a git
   URL of the same repository. Fleet checks shared default-branch history before
