@@ -817,6 +817,9 @@ fleet project rm app
   Fleet checks every existing local source and seed candidate, even if Git
   would not use it. This includes `.git` entries and Git and common directories.
   A missing pointer target counts as absent. A seed can still supply the mirror.
+  A pointer file read error always fails the path check. Fleet ignores a
+  `commondir` parse error only outside a `.git` entry in a candidate directory
+  without a Git-like `HEAD`.
 - Adding a URL clones a mirror and waits for it. `--background` returns as soon as the
   project is registered; poll `fleet project list` until its state is `ready` (or
   `failed`, then `fleet project retry`). Sessions and worktrees need `ready`. If it
@@ -826,9 +829,10 @@ fleet project rm app
   same repository instead of downloading it: objects are hard-linked, the clone is only
   read and becomes the project's local repository, and the first fetch from the URL
   catches up. Fleet refuses a new source or seed inside its home or run directory.
-  A missing or unsuitable clone, or a stored seed that now fails the checks,
-  causes Fleet to clone the URL instead, and Fleet says so. Local sources cannot
-  take a seed.
+  If Fleet refuses a new seed, the add or import item fails without a URL clone.
+  If the seed is missing or Fleet cannot build the mirror from an accepted
+  seed, Fleet tries the URL. Fleet also tries the URL if it refuses a stored
+  seed on retry or restart. The URL clone can fail. Local sources cannot take a seed.
 - Fleet mirrors a local repository directly. The mirror's `origin` is the local path,
   not the checkout's own `origin`. The path also becomes the project's local repository.
   Adding a URL keeps the URL as `origin` and sets no local repository unless you seed

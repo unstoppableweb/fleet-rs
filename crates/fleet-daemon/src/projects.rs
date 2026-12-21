@@ -1736,6 +1736,7 @@ async fn resume_preparing(inner: Arc<Inner>) {
             .filter(|p| matches!(p.state, ProjectState::Preparing { .. }))
         {
             if let Err(err) = check_stored_source(&project.source) {
+                remove_dir_blocking(&inner.deps.paths.mirror(project.id)).await;
                 inner.finish_failed(project.id, err.message).await;
                 continue;
             }

@@ -3602,25 +3602,39 @@ async fn restart_and_retry_refuse_stored_relative_sources_before_preparation() -
             note: None,
         };
         let id = project.id;
+        assert!(env.paths.mirror(id).join("HEAD").is_file());
         env.kernel
             .deps
             .store
             .write(fleet_store::WriteCmd::UpsertProject(project))
             .await?;
+        assert!(matches!(
+            env.project_state(id).await?,
+            ProjectState::Preparing {
+                step: PrepareStep::Queued,
+                ..
+            }
+        ));
         let (kernel, paths, _tmp) = restart(env).await?;
-        eventually("the stored source to be refused", || async {
-            kernel.projects.get(id).await.is_ok_and(|project| {
-                matches!(project.state, ProjectState::Failed { reason } if reason.contains("relative"))
-            })
-        })
-        .await?;
-        let failed = kernel.projects.get(id).await?;
+        let bus = kernel.bus();
+        let start = fleet_protocol::event::Cursor {
+            epoch: bus.epoch(),
+            seq: 0,
+        };
+        let mut sub = bus.subscribe(SubscriptionFilter::default(), Some(start))?;
+        let first = expect(&mut sub, "the first state after restart", upserted(id)).await?;
+        let EventBody::ProjectUpserted(failed) = &*first else {
+            unreachable!()
+        };
+        assert!(
+            matches!(&failed.state, ProjectState::Failed { reason } if reason.contains("relative"))
+        );
+        assert!(!paths.mirror(id).try_exists()?);
         assert_eq!(
             code(kernel.projects.retry(id).await),
             ErrorCode::InvalidRequest
         );
-        assert_eq!(kernel.projects.get(id).await?, failed);
-        assert!(paths.mirror(id).join("HEAD").exists());
+        assert_eq!(&kernel.projects.get(id).await?, failed);
         kernel.shutdown().await;
     }
     Ok(())

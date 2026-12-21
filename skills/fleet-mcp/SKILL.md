@@ -309,6 +309,11 @@ Create and change things:
   Fleet's home and run directories, even if Git would not use it. This includes
   `.git` entries and Git and common directories. A missing pointer target
   counts as absent. A stored seed can still supply the mirror on retry.
+  A pointer file read error always fails the path check. Fleet ignores a
+  `commondir` parse error only outside a `.git` entry in a candidate directory
+  without a Git-like `HEAD`. If Fleet refuses a new seed, the add or import
+  item fails without a URL clone. If Fleet refuses a stored seed on retry
+  or restart, it tries to clone the URL. That clone can fail.
   The add tool does not switch sources. A source switch requires a ready
   project and a URL, not a plain path. New `file://` URLs get the same checks.
 - `fleet_worktree_create` - a new owned worktree (waits until ready by default).
