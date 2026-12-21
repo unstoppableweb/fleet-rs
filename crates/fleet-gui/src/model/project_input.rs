@@ -1,7 +1,7 @@
 //! What the add-project form's text field holds: a local repository path or a
 //! git URL. Pure Rust: no GPUI.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Why a typed folder cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -15,15 +15,31 @@ pub enum FolderError {
     Relative(String),
 }
 
-/// Expands a leading `~` to `home`. Without a home, or for `~user/..`, the
-/// text stays as typed.
-fn expand_home(text: &str, home: Option<&Path>) -> PathBuf {
+/// Expands a leading `~` to `home`. Repeated leading separators after `~` are
+/// collapsed, and any remaining rooted or drive-prefixed suffix stays as typed
+/// so `home.join` never replaces `home`. Without a home, or for `~user/..`,
+/// the text stays as typed.
+pub(super) fn expand_home(text: &str, home: Option<&Path>) -> PathBuf {
     #[cfg(windows)]
-    let rest = text.strip_prefix("~/").or_else(|| text.strip_prefix(r"~\"));
+    let rest = text
+        .strip_prefix("~/")
+        .or_else(|| text.strip_prefix(r"~\"))
+        .map(|s| s.trim_start_matches(['/', '\\']));
     #[cfg(not(windows))]
-    let rest = text.strip_prefix("~/");
+    let rest = text.strip_prefix("~/").map(|s| s.trim_start_matches('/'));
     match (rest, home) {
-        (Some(rest), Some(home)) => home.join(rest),
+        (Some(rest), Some(home))
+            if !matches!(
+                Path::new(rest).components().next(),
+                Some(Component::Prefix(_) | Component::RootDir)
+            ) =>
+        {
+            if rest.is_empty() {
+                home.to_owned()
+            } else {
+                home.join(rest)
+            }
+        }
         (None, Some(home)) if text == "~" => home.to_owned(),
         _ => PathBuf::from(text),
     }
@@ -189,6 +205,11 @@ mod tests {
             folder_root("  ~/Library/Canopy ", home),
             Ok(home_path.join("Library/Canopy"))
         );
+        assert_eq!(folder_root("~//repo", home), Ok(home_path.join("repo")));
+        assert_eq!(
+            ProjectInput::parse("~//repo", home),
+            Some(ProjectInput::Local(home_path.join("repo")))
+        );
         assert_eq!(folder_root("~", home), Ok(home_path.to_path_buf()));
         assert_eq!(
             folder_root(&abs_path.to_string_lossy(), home),
@@ -223,6 +244,30 @@ mod tests {
         assert_eq!(
             folder_root(r"~\AppData\Roaming\Canopy", home),
             Ok(PathBuf::from(r"C:\Users\me\AppData\Roaming\Canopy"))
+        );
+        assert_eq!(
+            folder_root(r"~\\repo", home),
+            Ok(PathBuf::from(r"C:\Users\me\repo"))
+        );
+        assert_eq!(
+            ProjectInput::parse(r"~\\repo", home),
+            Some(ProjectInput::Local(PathBuf::from(r"C:\Users\me\repo")))
+        );
+        assert_eq!(
+            folder_root(r"~/C:\repo", home),
+            Err(FolderError::Relative(r"~/C:\repo".to_owned()))
+        );
+        assert_eq!(
+            folder_root(r"~\\C:\repo", home),
+            Err(FolderError::Relative(r"~\\C:\repo".to_owned()))
+        );
+        assert_eq!(
+            ProjectInput::parse(r"~/C:\repo", home),
+            Some(ProjectInput::Local(PathBuf::from(r"~/C:\repo")))
+        );
+        assert_eq!(
+            ProjectInput::parse(r"~\\C:\repo", home),
+            Some(ProjectInput::Local(PathBuf::from(r"~\\C:\repo")))
         );
         assert_eq!(
             ProjectInput::parse(r"C:\work\with@sign\repo", home),

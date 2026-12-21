@@ -22,7 +22,7 @@
 //! words the form shows. [`Review`] is the marketplace preview's tick list.
 
 use std::collections::HashSet;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 use compact_str::CompactString;
 use fleet_core::plugins::{
@@ -492,14 +492,7 @@ impl SourceForm {
                 if text.is_empty() {
                     return Err(SourceError::NoFolder);
                 }
-                #[cfg(windows)]
-                let rest = text.strip_prefix("~/").or_else(|| text.strip_prefix(r"~\"));
-                #[cfg(not(windows))]
-                let rest = text.strip_prefix("~/");
-                let path = match (rest, home) {
-                    (Some(rest), Some(home)) => home.join(rest),
-                    _ => PathBuf::from(text),
-                };
+                let path = super::project_input::expand_home(text, home);
                 if !path.is_absolute() {
                     return Err(SourceError::NotAbsolute);
                 }
@@ -1122,6 +1115,14 @@ mod tests {
                 root: None,
             })
         );
+        f.folder = "~//repo".into();
+        assert_eq!(
+            f.source(Some(home)),
+            Ok(PluginSource::Path {
+                path: home.join("repo"),
+                root: None,
+            })
+        );
         #[cfg(windows)]
         {
             f.folder = r"  ~\code\plugins  ".into();
@@ -1132,6 +1133,19 @@ mod tests {
                     root: None,
                 })
             );
+            f.folder = r"~\\repo".into();
+            assert_eq!(
+                f.source(Some(home)),
+                Ok(PluginSource::Path {
+                    path: home.join("repo"),
+                    root: None,
+                })
+            );
+            f.folder = r"~/C:\repo".into();
+            assert_eq!(f.source(Some(home)), Err(SourceError::NotAbsolute));
+            f.folder = r"~\\C:\repo".into();
+            assert_eq!(f.source(Some(home)), Err(SourceError::NotAbsolute));
+            f.folder = r"  ~\code\plugins  ".into();
         }
         assert_eq!(
             f.source(None),
