@@ -31,26 +31,29 @@ use crate::cli::{WorktreeMode, WorktreesArgs};
 use crate::out::note;
 
 async fn git(dir: &Path, args: &[&str]) -> Result<()> {
-    let out = Command::new("git")
-        .args([
-            "-c",
-            "user.name=bench",
-            "-c",
-            "user.email=bench@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-        ])
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .stdin(Stdio::null())
-        .output()
-        .await?;
+    let null_path = if cfg!(windows) { "nul" } else { "/dev/null" };
+    let hooks_path = format!("core.hooksPath={null_path}");
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "-c",
+        "user.name=bench",
+        "-c",
+        "user.email=bench@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        &hooks_path,
+    ])
+    .args(args)
+    .current_dir(dir)
+    .env("GIT_CONFIG_GLOBAL", null_path)
+    .env("GIT_CONFIG_NOSYSTEM", "1")
+    .env_remove("GIT_DIR")
+    .env_remove("GIT_WORK_TREE")
+    .stdin(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(super::daemon::CREATE_NO_WINDOW);
+    let out = cmd.output().await?;
     if !out.status.success() {
         bail!(
             "git {args:?} failed: {}",

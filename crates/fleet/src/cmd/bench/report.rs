@@ -133,6 +133,12 @@ impl Machine {
     }
 }
 
+#[cfg(windows)]
+const fn load_avg_1m() -> Option<f64> {
+    None
+}
+
+#[cfg(not(windows))]
 fn load_avg_1m() -> Option<f64> {
     if let Ok(text) = std::fs::read_to_string("/proc/loadavg") {
         return text.split_whitespace().next()?.parse().ok();
@@ -222,5 +228,35 @@ impl Report {
             line(&format!("note: {n}"))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{Machine, Report, Section, Slo, Verdict};
+
+    #[test]
+    fn report_probe_and_slo_serialize_cleanly() {
+        let machine = Machine::probe();
+        assert_eq!(machine.os, std::env::consts::OS);
+        assert_eq!(machine.arch, std::env::consts::ARCH);
+        assert!(machine.cpus >= 1);
+        #[cfg(windows)]
+        assert!(machine.load_avg_1m.is_none());
+
+        let mut report = Report::new("sample", json!({ "count": 1 }));
+        let mut sec = Section::new("phase");
+        sec.int("items", 1, "").num("nan", f64::NAN, "ms");
+        report.sections.push(sec);
+        report.slo.push(Slo::below("lat", 1.0, 5.0, "ms", true));
+        report.slo.push(Slo::below("lat", 10.0, 5.0, "ms", false));
+        assert_eq!(report.slo[0].verdict, Verdict::Pass);
+        assert_eq!(report.slo[1].verdict, Verdict::NotApplicable);
+
+        let encoded = serde_json::to_value(&report).expect("serialize report");
+        assert_eq!(encoded["scenario"], "sample");
+        assert_eq!(encoded["sections"][0]["metrics"][1]["value"], json!(null));
     }
 }

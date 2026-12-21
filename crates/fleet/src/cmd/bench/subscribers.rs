@@ -24,8 +24,12 @@ use fleet_protocol::{SnapshotReason, SubscriptionFilter, Topics};
 use parking_lot::Mutex;
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::UnixStream;
 use tokio_util::sync::CancellationToken;
+
+#[cfg(unix)]
+type BenchStream = tokio::net::UnixStream;
+#[cfg(windows)]
+type BenchStream = tokio::net::windows::named_pipe::NamedPipeClient;
 
 use super::BenchEnv;
 use super::daemon::{BENCH_SHUTDOWN_TIMEOUT, BenchDaemon, DaemonOpts, connect_options};
@@ -39,7 +43,7 @@ use crate::out::note;
 /// A socket whose reads can be switched off: while paused it never reads
 /// from the kernel, so the daemon sees a peer that stopped consuming.
 struct Pausable {
-    inner: UnixStream,
+    inner: BenchStream,
     paused: Arc<AtomicBool>,
     waker: Arc<Mutex<Option<Waker>>>,
 }
@@ -314,14 +318,99 @@ impl Stalled {
     }
 }
 
+#[cfg(unix)]
+fn read_private_bytes(path: &std::path::Path) -> io::Result<Vec<u8>> {
+    std::fs::read(path)
+}
+
+#[cfg(windows)]
+fn read_private_bytes(path: &std::path::Path) -> io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let mut file = fleet_core::win_ipc_acl::open_private_read(path)?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+#[cfg(unix)]
+async fn connect_stream(socket: &str, _expected_pid: u32) -> io::Result<BenchStream> {
+    tokio::net::UnixStream::connect(socket).await
+}
+
+#[cfg(windows)]
+fn is_local_pipe_path(socket: &str) -> bool {
+    const PIPE_PREFIX: &[u8] = br"\\.\pipe\";
+    const NAME_PREFIX: &[u8] = b"fleetd-";
+    const MIN_HEX_LEN: usize = 16;
+    const MAX_HEX_LEN: usize = 64;
+
+    let bytes = socket.as_bytes();
+    if bytes.contains(&0) {
+        return false;
+    }
+    let Some((prefix, rest)) = bytes.split_at_checked(PIPE_PREFIX.len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(PIPE_PREFIX) {
+        return false;
+    }
+    let Some((name_prefix, suffix)) = rest.split_at_checked(NAME_PREFIX.len()) else {
+        return false;
+    };
+    name_prefix == NAME_PREFIX
+        && (MIN_HEX_LEN..=MAX_HEX_LEN).contains(&suffix.len())
+        && suffix.iter().all(u8::is_ascii_hexdigit)
+}
+
+#[cfg(windows)]
+async fn connect_stream(socket: &str, expected_pid: u32) -> io::Result<BenchStream> {
+    use std::os::windows::io::AsHandle as _;
+
+    const ERROR_PIPE_BUSY: i32 = 231;
+    const SECURITY_SQOS_IDENTIFICATION: u32 = 0x0011_0000;
+    if expected_pid == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid expected daemon pid 0",
+        ));
+    }
+    if !is_local_pipe_path(socket) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            r"expected local named pipe path under \\.\pipe\fleetd-<hex>",
+        ));
+    }
+    let mut opts = tokio::net::windows::named_pipe::ClientOptions::new();
+    opts.security_qos_flags(SECURITY_SQOS_IDENTIFICATION);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match opts.open(socket) {
+            Ok(client) => {
+                let _ = fleet_core::win_ipc_acl::verify_pipe_server_same_user(
+                    client.as_handle(),
+                    Some(expected_pid),
+                )?;
+                return Ok(client);
+            }
+            Err(err)
+                if err.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 async fn stalled_subscriber(daemon: &BenchDaemon) -> Result<Stalled> {
-    let discovery = std::fs::read(&daemon.paths.discovery)?;
+    let discovery = read_private_bytes(&daemon.paths.discovery)?;
     let discovery: serde_json::Value = serde_json::from_slice(&discovery)?;
     let socket = discovery["socket"]
         .as_str()
         .context("socket in discovery")?;
-    let token = std::fs::read(&daemon.paths.token)?;
-    let stream = UnixStream::connect(socket).await?;
+    let token = read_private_bytes(&daemon.paths.token)?;
+    let stream = connect_stream(socket, daemon.pid()).await?;
     let paused = Arc::new(AtomicBool::new(false));
     let waker = Arc::new(Mutex::new(None));
     let io = Pausable {
@@ -457,4 +546,50 @@ async fn slow_subscriber(daemon: &BenchDaemon) -> Result<Slow> {
         stop,
         _client: client,
     })
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::io;
+
+    use super::{connect_stream, is_local_pipe_path};
+
+    #[test]
+    fn local_pipe_path_accepts_only_fleetd_local_pipes() {
+        assert!(is_local_pipe_path(r"\\.\pipe\fleetd-0123456789abcdef"));
+        assert!(is_local_pipe_path(
+            r"\\.\PIPE\fleetd-0123456789abcdefABCDEF0123456789abcdef"
+        ));
+        assert!(!is_local_pipe_path(r"\\.\pipe\other-0123456789abcdef"));
+        assert!(!is_local_pipe_path(r"\\.\pipe\others-0123456789abcdef"));
+        assert!(!is_local_pipe_path(r"\\.\pipe\FLEETD-0123456789abcdef"));
+        assert!(!is_local_pipe_path(r"\\.\pipe\fleetd-0123"));
+        assert!(!is_local_pipe_path(r"\\.\pipe\."));
+        assert!(!is_local_pipe_path(r"\\.\pipe\.."));
+        assert!(!is_local_pipe_path(r"\\.\pipe\fleetd-0123456789abcdef."));
+        assert!(!is_local_pipe_path(r"\\.\pipe\fleetd-0123456789abcdef "));
+        assert!(!is_local_pipe_path(r"\\?\pipe\fleetd-0123456789abcdef"));
+        assert!(!is_local_pipe_path(
+            r"\\remote\pipe\fleetd-0123456789abcdef"
+        ));
+        assert!(!is_local_pipe_path(r"\\.\pipe\"));
+        assert!(!is_local_pipe_path(
+            r"\\.\pipe\fleetd-0123456789abcdef\nested"
+        ));
+        assert!(!is_local_pipe_path(r"C:\pipe\fleetd-0123456789abcdef"));
+        assert!(!is_local_pipe_path(""));
+    }
+
+    #[tokio::test]
+    async fn connect_stream_rejects_remote_pipe_path_and_zero_pid() {
+        let err = connect_stream(r"\\remote.invalid\pipe\fleetd-0123456789abcdef", 1234)
+            .await
+            .expect_err("non-local pipe must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let err = connect_stream(r"\\.\pipe\fleetd-0123456789abcdef", 0)
+            .await
+            .expect_err("zero expected pid must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
 }
