@@ -351,6 +351,15 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   unverified. Status gives the file paths. **If you are an agent:**
   report this state to the person and never stop fleetd or change
   these files.
+  On Windows, while `run/fleetd.lock` is held and `run/daemon.json` is missing
+  or retryably outdated, `fleet daemon status` reports `state: starting` and
+  the PID (exit `0`) when a supported lock holder has a verified
+  `run/starting.json` marker; without a verified marker it reports not running
+  (exit `3`) when discovery is missing and exits `1` when discovery is
+  outdated. Malformed `run/daemon.json` exits `1` with a protocol error even
+  when a matching startup marker exists, and an unsupported lock format,
+  unmatched discovery identity, or fallback lock/marker probe timeout or
+  sharing conflict also exits `1`.
   `fleet daemon status` reports `state: starting` and the PID (exit 0) during
   initialization. `fleet status` starts it and prints counters, who the daemon takes the connection for (`connected as:`), and warnings when fleetd does not lead its own Unix session (run directly or with `--foreground`) or when earlier daemons shared terminal sessions: other callers in those sessions are treated as unverified. If a crashed earlier fleetd left processes that may still be running (or its child registry `run/children.json` is damaged), fleet treats no caller outside its own processes as the person until every one is gone: `fleet status` prints `warning:` lines saying so, one per leftover (`still running: pid …, started <time>` for a process whose pid and start time fleet confirmed in both passes of its last check, with its start time as `ps -o lstart=` shows it; `cannot be confirmed: a record of pid …` otherwise; the first 50, then how many more; control characters escaped), and the recovery. `--json` has `outside_callers_limited`, `earlier_children` (each with `pid`, `program`, `label`, `reason` = `survivor` or `unknown`, `started_unix_secs` for a survivor, and `why`), `earlier_children_total` and `earlier_registry_problem`. **If you are an agent:** report the leftovers to your person or lead and never stop any process yourself. The person's recovery, the same as the status and a refusal print: (1) for each `still running` row, check that `ps -o lstart=,command= -p <pid>` shows exactly the start time and the program that the row shows, then stop it yourself; never stop a row that cannot be confirmed. The limit lifts by itself within about 10 seconds once every row is gone. Only if a row that cannot be confirmed, or a damaged registry, remains: (2) send SIGTERM once to fleetd's own pid: `kill -TERM <fleetd pid>` (`fleet daemon stop` is refused during the limit); (3) wait until that fleetd process has exited (`ps -p <fleetd pid>` lists nothing): fleetd closes its socket before it writes the registry, so `fleet daemon status` saying it is not running is too early; (4) only then remove `<home>/run/children.json` (the status prints the resolved path). Removing it does not prove that the leftovers are gone, so do it only after step 1; (5) run `fleet --home <home> daemon start` with the same home (the status prints it). Connections opened during the limit must reconnect after it lifts (each fleet command does). fleet never signals a saved process id. `fleet daemon restart` stops it gracefully (every session that can
   resume is parked and continues on its next message; a running turn is interrupted and
@@ -811,8 +820,10 @@ fleet project rm app
   read and becomes the project's local repository, and the first fetch from the URL
   catches up. If the clone cannot be used, fleet falls back to cloning the URL and says
   so. With a local path source it is an error.
-- Adding a local path sets that path as the project's local repository. Adding a URL
-  does not, until you `set-repo` or seed it.
+- Fleet mirrors a local repository directly. The mirror's `origin` is the local path,
+  not the checkout's own `origin`. The path also becomes the project's local repository.
+  Adding a URL keeps the URL as `origin` and sets no local repository unless you seed
+  it or use `set-repo`.
 
 - `project set <project> --source <url>` switches a ready project's mirror to a git
   URL of the same repository. Fleet checks shared default-branch history before
@@ -1984,6 +1995,11 @@ short version:
   The plan can also offer `mcp_migration` items for importer-owned wrappers:
   `--mcp [names or ids]` selects servers and migrations; `--all` leaves migrations
   unselected. Migration preserves project/session selections atomically.
+  On Windows, discovery checks both `HOME` and `USERPROFILE` alongside
+  `%APPDATA%` and `%LOCALAPPDATA%` (deduplicating by directory identity);
+  `--from` / `--canopy-home` requires an existing non-reparse local drive
+  directory (UNC, device, non-local drive, and symlinked or junctioned paths
+  are skipped by discovery and reported as not Canopy data).
 
 ## Managed MCP servers
 

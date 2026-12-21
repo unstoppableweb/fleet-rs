@@ -40,6 +40,13 @@ impl Root {
             .then(|| dir.try_lock_staged_exclusive())
             .transpose()?;
         let staged = match optional_directory(&dir, STAGED) {
+            #[cfg(windows)]
+            Err(error)
+                if error.kind() == io::ErrorKind::NotADirectory
+                    && dir.entry(STAGED.as_ref()).is_ok() =>
+            {
+                None
+            }
             Err(error)
                 if for_discard
                     && error.kind() == io::ErrorKind::NotADirectory
@@ -54,6 +61,9 @@ impl Root {
             name,
             dir,
             staged,
+            #[cfg(windows)]
+            lock,
+            #[cfg(not(windows))]
             _lock: lock,
         })
     }
@@ -64,6 +74,9 @@ pub(crate) struct Folder {
     name: String,
     pub(super) dir: Directory,
     staged: Option<Directory>,
+    #[cfg(windows)]
+    lock: Option<FileLock<Arc<File>>>,
+    #[cfg(not(windows))]
     _lock: Option<FileLock<Arc<File>>>,
 }
 
@@ -74,6 +87,19 @@ impl Folder {
     }
 
     pub(super) fn expire(&self, before: SystemTime) -> io::Result<()> {
+        #[cfg(windows)]
+        let lock_guard = if self.staged.is_some() && self.lock.is_none() {
+            Some(self.dir.try_lock_staged_exclusive()?)
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        if lock_guard.is_some() {
+            self.verify()?;
+            if let Some(staged) = &self.staged {
+                self.dir.verify_child(STAGED.as_ref(), staged)?;
+            }
+        }
         self.staged_files(|file| Ok(file.metadata()?.modified()? < before))
     }
 
@@ -101,13 +127,49 @@ impl Folder {
     }
 
     pub(super) fn stop(&mut self) -> io::Result<()> {
+        #[cfg(windows)]
+        let _lock_guard = if self.lock.is_none() {
+            if self.staged.is_some() {
+                Some(self.dir.try_lock_staged_exclusive()?)
+            } else {
+                self.dir.try_lock_staged_exclusive_if_present()?
+            }
+        } else {
+            None
+        };
         self.verify()?;
+        #[cfg(windows)]
+        if let Some(staged) = &self.staged {
+            self.dir.verify_child(STAGED.as_ref(), staged)?;
+        }
         let staged = self.staged.take();
         clear_staged_dir(&self.dir, &self.root.dir, staged, || self.verify())
     }
 
     pub(super) fn discard(mut self) -> io::Result<()> {
+        #[cfg(windows)]
+        if self.lock.is_none() {
+            self.lock = Some(self.dir.try_lock_staged_exclusive()?);
+        }
         self.verify()?;
+        #[cfg(windows)]
+        if let Some(staged) = &self.staged {
+            self.dir.verify_child(STAGED.as_ref(), staged)?;
+        } else {
+            match optional_directory(&self.dir, STAGED) {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ResourceBusy,
+                        "attachment directory changed",
+                    ));
+                }
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotADirectory
+                        && self.dir.entry(STAGED.as_ref()).is_ok() => {}
+                Err(error) => return Err(error),
+            }
+        }
         let expected = super::directory::EntryToken::from_file(&self.dir.fd)?;
         let staged_expected = self
             .staged
@@ -120,7 +182,7 @@ impl Folder {
             dir,
             staged: _,
             #[cfg(windows)]
-                _lock: lock,
+            lock,
             #[cfg(not(windows))]
             _lock,
         } = self;
@@ -133,6 +195,8 @@ impl Folder {
                 bound()?;
                 let claimed = open_claimed_dir(claim, &expected)?;
                 let inner = (|| -> io::Result<()> {
+                    #[cfg(windows)]
+                    claimed.remove_staged_lock()?;
                     if let Some(staged_expected) = &staged_expected {
                         clear_staged_expected(&claimed, &root.dir, staged_expected, bound)
                             .or_else(keep_nonempty)?;
@@ -154,8 +218,6 @@ impl Folder {
                             .or_else(keep_nonempty)?;
                     }
                     clean_files(&claimed, &root.dir, |_| Ok(true), bound)?;
-                    #[cfg(windows)]
-                    claimed.remove_staged_lock()?;
                     Ok(())
                 })();
                 drop(claimed);
@@ -340,5 +402,71 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
         assert!(staged.path.join("keep.txt").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn orphan_with_regular_staged_file_is_swept() {
+        let base = tempfile::tempdir().unwrap();
+        let sid = SessionId::new();
+        let sess = Directory::session(base.path(), sid).unwrap();
+        let sess_path = sess.path.clone();
+        let mut f = sess.create(STAGED).unwrap();
+        std::io::Write::write_all(&mut f, b"sent").unwrap();
+        drop((f, sess));
+
+        let root = Arc::new(Root::open(base.path()).unwrap());
+        let mut folder = root.folder(sid).unwrap();
+        assert!(folder.staged.is_none());
+        folder.expire(SystemTime::now()).unwrap();
+        folder.stop().unwrap();
+        assert!(!sess_path.join(".staged.lock").exists());
+        folder.discard().unwrap();
+        assert!(!sess_path.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_routes_skip_while_shared_staging_lock_held() {
+        let base = tempfile::tempdir().unwrap();
+        let sid = SessionId::new();
+        let sess = Directory::session(base.path(), sid).unwrap();
+        let sess_path = sess.path.clone();
+        let staged = sess.child(STAGED).unwrap();
+        let mut f = staged.create("note.txt").unwrap();
+        std::io::Write::write_all(&mut f, b"upload").unwrap();
+        let note_path = staged.path.join("note.txt");
+        drop((f, staged));
+
+        let shared = sess.try_lock_staged_shared().unwrap();
+        let root = Arc::new(Root::open(base.path()).unwrap());
+        let future = SystemTime::now() + std::time::Duration::from_secs(60);
+
+        let f_exp = root.folder(sid).unwrap();
+        assert_eq!(
+            f_exp.expire(future).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(f_exp);
+        assert_eq!(std::fs::read(&note_path).unwrap(), b"upload");
+
+        let mut f_stop = root.folder(sid).unwrap();
+        assert_eq!(f_stop.stop().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(f_stop);
+        assert_eq!(std::fs::read(&note_path).unwrap(), b"upload");
+
+        let f_disc = root.folder(sid).unwrap();
+        assert_eq!(
+            f_disc.discard().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(sess_path.exists());
+        assert_eq!(std::fs::read(&note_path).unwrap(), b"upload");
+
+        drop((shared, sess));
+        root.folder(sid).unwrap().stop().unwrap();
+        assert!(!note_path.exists());
+        root.folder(sid).unwrap().discard().unwrap();
+        assert!(!sess_path.exists());
     }
 }

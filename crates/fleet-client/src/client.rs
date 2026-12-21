@@ -253,16 +253,43 @@ impl Connector {
         use fleet_core::win_ipc_acl as acl;
         (budget.rejected, budget.token_rotated) = (false, false);
         let paths = &self.inner.paths;
-        let Some(discovery) = paths.read_discovery_until(deadline).await? else {
-            return Err(ClientError::NotRunning(paths.socket.clone()));
+        let discovery = match paths.read_discovery_until(deadline).await {
+            Ok(Some(d)) => d,
+            Ok(None) => {
+                return Err(check_unsupported_lock_or(
+                    paths,
+                    deadline,
+                    ClientError::NotRunning(paths.socket.clone()),
+                )
+                .await);
+            }
+            Err(err @ ClientError::Timeout { .. }) => return Err(err),
+            Err(err)
+                if matches!(
+                    &err,
+                    ClientError::Io { source, .. } if source.raw_os_error() == Some(32)
+                ) =>
+            {
+                return Err(err);
+            }
+            Err(err) => return Err(check_unsupported_lock_or(paths, deadline, err).await),
         };
         if discovery.pid == 0 {
-            return Err(ClientError::ServerIdentity(
-                "invalid discovery daemon pid 0".into(),
-            ));
+            return Err(check_unsupported_lock_or(
+                paths,
+                deadline,
+                ClientError::ServerIdentity("invalid discovery daemon pid 0".into()),
+            )
+            .await);
         }
-        validate_local_pipe_path(&discovery.socket)
-            .map_err(|e| ClientError::io("connect local named pipe", e))?;
+        if let Err(e) = validate_local_pipe_path(&discovery.socket) {
+            return Err(check_unsupported_lock_or(
+                paths,
+                deadline,
+                ClientError::io("connect local named pipe", e),
+            )
+            .await);
+        }
         let holder = match target {
             ConnectTarget::ExpectedHolder(h) => h.clone(),
             ConnectTarget::LiveDaemon | ConnectTarget::ExpectedPid(_) => {
@@ -310,6 +337,7 @@ impl Connector {
                 deadline,
                 &holder,
                 "missing persisted named pipe path in run/pipe-name",
+                false,
             )
             .await);
         };
@@ -319,6 +347,7 @@ impl Connector {
                 deadline,
                 &holder,
                 "persisted named pipe path does not match daemon lock",
+                false,
             )
             .await);
         }
@@ -328,6 +357,7 @@ impl Connector {
                 deadline,
                 &holder,
                 "discovery pipe path does not match run/pipe-name",
+                true,
             )
             .await);
         }
@@ -365,11 +395,61 @@ impl Connector {
 }
 
 #[cfg(windows)]
-async fn pipe_mismatch_error(
+pub(crate) async fn check_unsupported_lock_or(
+    paths: &Paths,
+    deadline: tokio::time::Instant,
+    fallback: ClientError,
+) -> ClientError {
+    check_unsupported_lock_or_with(paths, deadline, fallback, |p, a| {
+        crate::paths::read_live_lock_holder_checked(p, a)
+    })
+    .await
+}
+
+#[cfg(windows)]
+pub(crate) async fn check_unsupported_lock_or_with(
+    paths: &Paths,
+    deadline: tokio::time::Instant,
+    fallback: ClientError,
+    read_op: impl Fn(
+        &std::path::Path,
+        &dyn Fn() -> bool,
+    ) -> std::io::Result<crate::paths::LiveLockHolder>
+    + Send
+    + Sync
+    + 'static,
+) -> ClientError {
+    match paths
+        .read_live_lock_holder_until_with(deadline, read_op)
+        .await
+    {
+        Ok(crate::paths::LiveLockHolder::UnsupportedFormat) => {
+            crate::paths::unsupported_lock_format_error()
+        }
+        Err(err @ ClientError::Timeout { .. }) => err,
+        Err(ClientError::Io { source, .. })
+            if matches!(source.raw_os_error(), Some(32 | 33))
+                || matches!(
+                    source.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+        {
+            ClientError::Timeout {
+                method: "connect",
+                after: Duration::ZERO,
+            }
+        }
+        _ => fallback,
+    }
+}
+
+#[cfg(windows)]
+pub(crate) async fn pipe_mismatch_error(
     paths: &Paths,
     deadline: tokio::time::Instant,
     holder: &fleet_core::win_ipc_acl::LockHolder,
     stable_msg: &str,
+    discovery_mismatch: bool,
 ) -> ClientError {
     use crate::paths::{
         LiveLockHolder, unbound_lock_identity_error, unsupported_lock_format_error,
@@ -396,7 +476,23 @@ async fn pipe_mismatch_error(
                 )
             }
         }
-        Ok(LiveLockHolder::Bound(_)) => ClientError::ServerIdentity(stable_msg.into()),
+        Ok(LiveLockHolder::Bound(fresh)) => {
+            if discovery_mismatch {
+                match paths
+                    .starting_marker_matches_holder_until(&fresh, deadline)
+                    .await
+                {
+                    Ok(true) => ClientError::io(
+                        "daemon discovery is updating",
+                        acl::outdated_pipe_server_publishing(),
+                    ),
+                    Ok(false) => ClientError::ServerIdentity(stable_msg.into()),
+                    Err(err) => err,
+                }
+            } else {
+                ClientError::ServerIdentity(stable_msg.into())
+            }
+        }
         Err(err) => err,
     }
 }

@@ -44,14 +44,21 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
 - **One daemon per data root** (`$FLEET_HOME`, default `~/.fleet`). The
   advisory lock `run/fleetd.lock` is the single-instance lock, acquired before
   orphan recovery and store opening. The socket binds only after initialization.
-- **Startup visibility.** The instance-lock owner atomically publishes mode-0600
-  `run/starting.json` (`{"pid": <pid>, "state": "starting"}`), including while
+- **Startup visibility.** The instance-lock owner publishes mode-0600
+  `run/starting.json` (`{"pid": <pid>, "state": "starting"}`), atomically on
+  Unix and via a two-rename move-aside sequence on Windows (replace-publish on
+  Windows is not atomic, so the target name is briefly absent between the two
+  renames, including during `run/pipe-name` rotation), including while
   opening/backing up/migrating the store on a blocking worker. This advisory
   marker is removed after discovery is published and on lock-owner drop; a crash
   may leave it behind, so clients ignore it unless its PID is live and
-  `fleetd.lock` is held. It is
+  `fleetd.lock` is held (on Windows, clients require a verified live `Bound`
+  lock holder in `fleetd.lock` whose PID matches `run/starting.json` and whose
+  64-bit `creation_time` matches the live same-user process). It is
   progress only: only a regular, non-symlink file of at most 4 KiB is read,
-  using a nonblocking open and a bounded read. Unreadable, oversized, invalid
+  using a nonblocking open and a bounded read; on Windows, lock-holder reads
+  stay strictly within `[0, 4096)` and never read at byte `4096` (where
+  range-lock markers sit). Unreadable, oversized, invalid
   or special-file metadata is ignored, and readiness still
   requires an authenticated socket connection. Progress publication failures warn and cannot cancel
   a healthy start; real discovery/token/socket errors still propagate.
@@ -67,8 +74,9 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
   The bounded default budget is five minutes,
   overridden by `FLEET_SPAWN_TIMEOUT` whole seconds (1–86400). CLI progress goes
   to stderr (including JSON mode); `daemon status` reports `state: starting`
-  and the marker PID until ready. A timed-out start leaves the daemon working;
-  another attempt waits without relaunching it.
+  and the marker PID until ready (including on Windows during a pipe rotation
+  while a verified `run/starting.json` marker is present). A timed-out start
+  leaves the daemon working; another attempt waits without relaunching it.
 - Agents survive client disconnects by default.
 
 ## 2. Workspace layout (crates)
@@ -1833,7 +1841,9 @@ daemon restart without a persisted counter or deleted-child records.
   verify the opened handle against the admitted file identity), a file over 32 MiB,
   more than 10 files or 64 MiB in one message, anything inside `$FLEET_HOME`
   other than this session's own copies, and attachment metadata a client put
-  in `content` itself (only the daemon sets it). `kind` is `image` only for
+  in `content` itself (only the daemon sets it). On Windows, requests with
+  non-empty `attachments` return `Unsupported` before client-supplied metadata
+  validation because attachment delivery is disabled on Windows. `kind` is `image` only for
   PNG, JPEG, GIF and WebP recognised by content; everything else is `file`
   with a media type from the extension. Bytes with no path (a pasted
   screenshot) are uploaded first with `stage_attachment` (at most 6 MiB, one
@@ -4837,16 +4847,31 @@ updates instead:
   use a one-hour budget (`RunnerConfig::long_timeout`): their cost grows with
   repository size, and a multi-GiB pack under load is not a quick operation.
   On Unix, each child leads its own process group (`process_group(0)`), and
-  timeouts, cancellations, bounded-output stops, or dropped futures kill the
-  whole process group and reap the leader. On Windows, each `git` child spawns
+  timeouts, cancellations, pipe errors, bounded-output stops, or dropped
+  futures kill the whole process group. The runner keeps the leader unreaped
+  until pipe handling ends. It checks ownership before each group signal
+  because the system can reuse the group ID after the reap.
+  On Windows, each `git` child spawns
   suspended (`CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`)
   and is assigned to a per-invocation Job Object
   (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) before its primary thread resumes (a
   failed attach or resume terminates the job and kills and reaps the child);
-  timeouts, cancellations, bounded-output stops, and dropped futures call
-  `TerminateJobObject` and reap the child, and at normal exit closing the Job
-  Object handle on `GroupGuard` drop still terminates any surviving descendant
+  timeouts, cancellations, pipe errors, bounded-output stops, and dropped
+  futures call `TerminateJobObject` and reap the child. At normal exit the Job
+  Object handle closes on `GroupGuard` drop and terminates surviving descendant
   helpers in the job via `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+  The runner flushes stdin after it writes the input. It reports write and
+  flush errors unless the pipe broke after git exited. A read error stops
+  the call without waiting for the other pipe. When a NUL listing exceeds
+  its byte limit, the runner stops git and returns the complete records
+  that fit, even if the reap stalls.
+  After a timeout, cancellation, pipe error, or NUL listing stop, the runner
+  waits up to 500 ms for the killed child. If the reap stalls, the runner
+  logs one warning and a background task waits without the concurrency
+  permit or repository lock. Each call reserves one of 64 process-wide
+  reap slots before spawn. If all slots are in use, the call fails with
+  `WouldBlock`. A background reap keeps its slot until the wait ends,
+  including on error.
 - **Project add**: `git clone --bare -c remote.origin.fetch=<mirror refspec>
   -c core.logAllRefUpdates=true <source> <mirror>`, the default branch read
   from the fresh `HEAD` file, and the clone's `refs/heads/*` moved to
@@ -4983,11 +5008,15 @@ updates instead:
   transaction too: if it fails before checkout starts, rollback obtains the
   owned branch's target from its ref listing under the same lock.
   Checkout uses the long git
-  budget, and the CLI waits for it. Cancellation kills and reaps git before
-  rollback; a task retains the mirror lock through rollback even if its caller
-  drops the reply. Before removing a checkout or registration, rollback checks
-  for a deliberate lock: cancellation before git starts must preserve an older
-  protected registration. Failed/timed-out/cancelled checkouts remove their
+  budget, and the CLI waits for it. Cancellation kills git and waits at most
+  500 ms for exit before rollback. If the runner cannot confirm that git
+  exited, it reports incomplete rollback and leaves the checkout,
+  registration, and branch intact so cleanup cannot race git. Otherwise,
+  a task retains the mirror lock through rollback even if its caller drops
+  the reply. Before removing a checkout or
+  registration, rollback checks for a deliberate lock. Cancellation before
+  git starts must preserve an older protected registration.
+  Failed/timed-out/cancelled checkouts remove their
   partial directory with `remove_dir_all_repairing` (on every platform), remove
   that registration's initialization lock, prune with `--expire=now`, and
   compare-delete only the branch this call created at its recorded OID,
@@ -10916,7 +10945,11 @@ apply**:
    (Canopy: `~/.canopy`, `-rc`, `-dev`, `-internal` and the `.unstoppable-code*` names,
    `$CANOPY_DATA_DIR`, plus any root the caller names), each with approximate
    counts from index files. A root is an install only if it holds one of
-   Canopy's own files. Electron's `Application Support` directory and the
+   Canopy's own files. On Windows, discovery checks both `HOME` and
+   `USERPROFILE` (for `.canopy*` and `.unstoppable-code*` channels) as well as
+   `APPDATA` and `LOCALAPPDATA`, deduplicating base folders and installs by
+   directory identity and ignoring non-local, UNC, device, and symlinked or
+   junctioned roots. Electron's `Application Support` directory and the
    `*-secure` directories (encrypted secrets, MCP OAuth tokens) are never read.
 2. *Scan* (`ScanImport`): a synchronous, read-only reader (`ImportSource`)
    turns a root into `SourceItem`s, each with a stable id, facts and notes for
@@ -10980,7 +11013,12 @@ content**: nothing refers to the other tool's files afterwards.
   that cannot be read (a symbolic link, whether the skill folder, the folder
   above it or a file inside, or a file over the plugin size caps) fails
   alone; the reader lists a linked skill as unavailable and the staging step
-  refuses it again.
+  refuses it again. On Windows, fleet does not traverse directory reparse
+  points: a symlinked or junctioned top-level `skills/` directory is skipped
+  with no items or warning, a symlinked or junctioned direct child folder under
+  `skills/` emits a single warning note instead of per-skill unavailable rows,
+  and a linked skill subfolder inside a real source directory or a linked
+  `SKILL.md` is listed as unavailable.
 * A name already in the catalog that the importer did not create is a
   **conflict**: the item is skipped with a reason and the plugin is never
   replaced. "Already imported" needs the ledger and the catalog entry.

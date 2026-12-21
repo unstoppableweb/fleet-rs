@@ -580,6 +580,12 @@ impl Attachments {
         hide_diagnostics: bool,
         receiver: Option<ReferenceReceiver>,
     ) -> ServiceResult<Resolved> {
+        #[cfg(windows)]
+        if !input.attachments.is_empty() {
+            return Err(ServiceError::unsupported(
+                "attachment delivery is unavailable on this platform",
+            ));
+        }
         refuse_forged(&input)?;
         if input.attachments.is_empty() {
             self.reference_blocks(&input, receiver, false).await?;
@@ -1384,6 +1390,8 @@ fn cleanup_ok(result: io::Result<()>) -> bool {
     match result {
         Ok(()) => true,
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        #[cfg(windows)]
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
         Err(e) => {
             tracing::warn!(kind = ?e.kind(), "could not remove attachments");
             false
@@ -1582,7 +1590,15 @@ mod tests {
             .stage_local(session, "note".into(), vec![1])
             .await
             .unwrap();
+        #[cfg(windows)]
+        let mut folder = store
+            .cleanup_root()
+            .unwrap()
+            .folder_for_discard(session)
+            .unwrap();
+        #[cfg(not(windows))]
         let mut folder = store.cleanup_root().unwrap().folder(session).unwrap();
+        #[cfg(not(windows))]
         let lock = folder.dir.try_lock_staged_exclusive().unwrap();
         folder.stop().unwrap();
         let files = || Some(vec![AttachmentRequest::new(&upload.path)]);
@@ -1591,7 +1607,9 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(busy.code, ErrorCode::Conflict);
-        drop((lock, folder));
+        #[cfg(not(windows))]
+        drop(lock);
+        drop(folder);
         let missing = store
             .staged_uploads_local(session, files())
             .await
@@ -2056,6 +2074,27 @@ mod tests {
             if attempt == 0 {
                 assert!(!store.session_dir(session).exists());
             }
+        }
+        #[cfg(windows)]
+        {
+            let mut forged_mixed = input();
+            forged_mixed.content.push(ContentBlock::attached(
+                "file:///C:/forged.txt",
+                Attachment {
+                    name: "forged.txt".into(),
+                    kind: fleet_core::attachment::AttachmentKind::File,
+                    mime: "text/plain".into(),
+                    size: 1,
+                },
+            ));
+            assert_eq!(
+                store
+                    .resolve_with_privacy(session, forged_mixed, false, None)
+                    .await
+                    .unwrap_err()
+                    .code,
+                fleet_protocol::ErrorCode::Unsupported
+            );
         }
         assert!(
             store

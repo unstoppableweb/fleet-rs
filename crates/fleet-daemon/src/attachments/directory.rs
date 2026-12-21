@@ -421,11 +421,13 @@ impl Directory {
         );
         let mut out = Vec::new();
         crate::win_fs::for_each_dir_child_id(&self.fd, |name, _, enum_id| {
-            if name.eq_ignore_ascii_case(STAGED_LOCK) {
+            if name.eq_ignore_ascii_case(STAGED_LOCK)
+                || w::is_reserved_device_name(&name.to_string_lossy())
+            {
                 return Ok(std::ops::ControlFlow::Continue(()));
             }
             after_enum(name);
-            // Skip children that vanished or entered STATUS_DELETE_PENDING (OS error 5).
+            // Skip vanished, delete-pending (OS error 5), or unsupported-spelling children.
             match w::open_child_no_follow_raw(&self.fd, name, spec) {
                 Ok(file) => {
                     if enum_id != 0 && crate::win_fs::nt_file_index(&file)? == enum_id {
@@ -433,7 +435,10 @@ impl Directory {
                     }
                 }
                 Err(err)
-                    if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(5) => {}
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+                    ) || err.raw_os_error() == Some(5) => {}
                 Err(err) => return Err(err),
             }
             Ok(std::ops::ControlFlow::Continue(()))
@@ -466,8 +471,15 @@ impl Directory {
         if name.eq_ignore_ascii_case(STAGED_LOCK) {
             return Err(io::Error::from(io::ErrorKind::NotFound));
         }
+        self.open_verified_entry(name)
+    }
+
+    fn open_verified_entry(&self, name: &OsStr) -> io::Result<File> {
         let acc = w::FILE_GENERIC_READ | w::READ_CONTROL | w::SYNCHRONIZE;
         let file = self.open_child(name, acc, w::ChildKind::File)?;
+        if crate::win_fs::long_leaf_name_from_handle(&file)?.eq_ignore_ascii_case(STAGED_LOCK) {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
         crate::win_fs::verify_private_handle(&file, false, true)?;
         Ok(file)
     }
@@ -487,6 +499,9 @@ impl Directory {
         to: &Self,
         new_name: &OsStr,
     ) -> io::Result<()> {
+        if new_name.eq_ignore_ascii_case(STAGED_LOCK) {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
         if is_dir {
             crate::win_fs::move_private_dir_into(&self.fd, name, Some(expected), &to.fd, new_name)
         } else {
@@ -540,7 +555,7 @@ impl Directory {
             .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))
     }
 
-    fn lock_staged(&self, exclusive: bool) -> io::Result<FileLock<Arc<File>>> {
+    fn try_lock_staged(&self, exclusive: bool) -> io::Result<FileLock<Arc<File>>> {
         let file = self.open_staged_lock()?;
         let locked_id = w::file_identity(&file)?.stable_id()?;
         if exclusive {
@@ -554,11 +569,25 @@ impl Directory {
     }
 
     pub(super) fn try_lock_staged_shared(&self) -> io::Result<FileLock<Arc<File>>> {
-        self.lock_staged(false)
+        self.try_lock_staged(false)
     }
 
     pub(super) fn try_lock_staged_exclusive(&self) -> io::Result<FileLock<Arc<File>>> {
-        self.lock_staged(true)
+        self.try_lock_staged(true)
+    }
+
+    pub(super) fn try_lock_staged_exclusive_if_present(
+        &self,
+    ) -> io::Result<Option<FileLock<Arc<File>>>> {
+        let Some(file) = self.open_staged_lock_file(LOCK_ACCESS, w::SHARE_NO_DELETE)? else {
+            return Ok(None);
+        };
+        crate::win_fs::verify_private_handle(&file, false, true)?;
+        let locked_id = w::file_identity(&file)?.stable_id()?;
+        file.try_lock()?;
+        let lock = FileLock::adopt(Arc::new(file));
+        self.recheck_staged_lock_id(locked_id)?;
+        Ok(Some(lock))
     }
 
     pub(super) fn remove_staged_lock(&self) -> io::Result<()> {
@@ -1219,5 +1248,73 @@ mod win_tests {
         assert!(sess.create("note.txt").is_err());
         std::fs::remove_dir(&entry_junc).unwrap();
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn entries_skips_unsupported_sibling_names_without_aborting() {
+        let base = tempfile::tempdir().unwrap();
+        let sess = Directory::session(base.path(), fleet_core::SessionId::new()).unwrap();
+        drop(sess.create("keep.txt").unwrap());
+        let trailing = PathBuf::from(format!(r"{}\bad.", sess.path.display()));
+        std::fs::write(&trailing, b"odd").unwrap();
+        let listed = sess.entries().unwrap();
+        let names: Vec<_> = listed.into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, vec![OsString::from("keep.txt")]);
+        assert_eq!(std::fs::read(&trailing).unwrap(), b"odd");
+        std::fs::remove_file(&trailing).unwrap();
+    }
+
+    #[test]
+    fn claim_move_to_and_entry_refuse_staged_lock_names() {
+        let base = tempfile::tempdir().unwrap();
+        let sess = Directory::session(base.path(), fleet_core::SessionId::new()).unwrap();
+        let (claim, mut file) = Claim::create(&sess).unwrap();
+        std::io::Write::write_all(&mut file, b"data").unwrap();
+        drop(file);
+        for reserved in [STAGED_LOCK, ".STAGED.LOCK"] {
+            assert_eq!(
+                claim
+                    .move_to(&sess, OsStr::new(reserved))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        assert!(!sess.path.join(STAGED_LOCK).exists());
+        claim.discard().unwrap();
+
+        let lock = sess.try_lock_staged_shared().unwrap();
+        for reserved in [STAGED_LOCK, ".STAGED.LOCK"] {
+            assert_eq!(
+                sess.entry(OsStr::new(reserved)).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+        // Exercise the post-open long-leaf check directly so it is verified
+        // even on NTFS volumes where 8.3 short names are disabled.
+        assert_eq!(
+            sess.open_verified_entry(OsStr::new(STAGED_LOCK))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        let acc = w::FILE_READ_ATTRIBUTES | w::SYNCHRONIZE;
+        let raw_lock = sess
+            .open_child(OsStr::new(STAGED_LOCK), acc, w::ChildKind::File)
+            .unwrap();
+        let raw_id = w::file_identity(&raw_lock).unwrap().stable_id().unwrap();
+        if let Ok(short_file) = sess.open_child(OsStr::new("STAGED~1.LOC"), acc, w::ChildKind::File)
+        {
+            assert_eq!(
+                w::file_identity(&short_file).unwrap().stable_id().unwrap(),
+                raw_id
+            );
+            drop(short_file);
+            assert_eq!(
+                sess.entry(OsStr::new("STAGED~1.LOC")).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+        drop((raw_lock, lock));
     }
 }

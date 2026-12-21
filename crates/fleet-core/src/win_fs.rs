@@ -1644,6 +1644,33 @@ pub fn dir_is_empty(dir: &File) -> io::Result<bool> {
     Ok(empty)
 }
 
+/// Case-insensitive, separator- and verbatim-normalized total ordering over native UTF-16 units.
+///
+/// Consistent with [`path_eq_ci`]: `path_cmp_ci(a, b) == Ordering::Equal` iff `path_eq_ci(a, b)`.
+#[must_use]
+pub fn path_cmp_ci(a: &Path, b: &Path) -> std::cmp::Ordering {
+    let (na, nb) = (norm_sep_wide(a), norm_sep_wide(b));
+    cmp_wide_ci(trim_norm_wide(&na), trim_norm_wide(&nb))
+}
+
+fn cmp_wide_ci(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if a.is_empty() || b.is_empty() {
+        return a.len().cmp(&b.len());
+    }
+    let (Ok(la), Ok(lb)) = (i32::try_from(a.len()), i32::try_from(b.len())) else {
+        return a.cmp(b);
+    };
+    // SAFETY: `a` and `b` hold `la` and `lb` valid UTF-16 code units; `CompareStringOrdinal`
+    // returns `1` (`CSTR_LESS_THAN`), `2` (`CSTR_EQUAL`), or `3` (`CSTR_GREATER_THAN`).
+    match unsafe { CompareStringOrdinal(a.as_ptr(), la, b.as_ptr(), lb, 1) } {
+        1 => Ordering::Less,
+        2 => Ordering::Equal,
+        3 => Ordering::Greater,
+        _ => a.cmp(b),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::fs::OpenOptions;
@@ -2640,6 +2667,68 @@ pub(crate) mod tests {
         let c = AtomicUsize::new(0);
         check_component_long_name_checked(&f, OsStr::new("check.txt"), true, &step(2, &c)).unwrap();
         assert_eq!(c.load(Relaxed), 2);
+    }
+
+    #[test]
+    fn path_cmp_ci_is_total_order_and_matches_path_eq_ci() {
+        use std::cmp::Ordering;
+
+        let surrogate_a = PathBuf::from(OsString::from_wide(&[
+            u16::from(b'C'),
+            u16::from(b':'),
+            u16::from(b'\\'),
+            0xD800,
+        ]));
+        let surrogate_b = PathBuf::from(OsString::from_wide(&[
+            u16::from(b'C'),
+            u16::from(b':'),
+            u16::from(b'\\'),
+            0xD801,
+        ]));
+        let samples = vec![
+            PathBuf::new(),
+            PathBuf::from(r"C:\"),
+            PathBuf::from("c:/"),
+            PathBuf::from(r"\\?\C:\wt"),
+            PathBuf::from(r"c:\WT\"),
+            PathBuf::from("C:\\wt\\caf\u{00E9}"),
+            PathBuf::from("c:/WT/CAF\u{00C9}"),
+            PathBuf::from("C:\\wt\\\u{00DF}"),
+            PathBuf::from(r"C:\wt\ss"),
+            PathBuf::from("C:\\wt\\\u{0130}"),
+            PathBuf::from("C:\\wt\\i\u{0307}"),
+            PathBuf::from("C:\\wt\\\u{212A}"),
+            PathBuf::from(r"C:\wt\k"),
+            surrogate_a,
+            surrogate_b,
+        ];
+        for a in &samples {
+            assert_eq!(path_cmp_ci(a, a), Ordering::Equal);
+            for b in &samples {
+                let ab = path_cmp_ci(a, b);
+                let ba = path_cmp_ci(b, a);
+                assert_eq!(ab, ba.reverse(), "antisymmetry: {a:?} vs {b:?}");
+                assert_eq!(
+                    ab == Ordering::Equal,
+                    path_eq_ci(a, b),
+                    "eq agreement: {a:?} vs {b:?}"
+                );
+                for c in &samples {
+                    let bc = path_cmp_ci(b, c);
+                    let ac = path_cmp_ci(a, c);
+                    if ab == Ordering::Less && bc == Ordering::Less {
+                        assert_eq!(ac, Ordering::Less, "transitivity: {a:?} < {b:?} < {c:?}");
+                    }
+                    if ab == Ordering::Equal && bc == Ordering::Equal {
+                        assert_eq!(
+                            ac,
+                            Ordering::Equal,
+                            "eq transitivity: {a:?} == {b:?} == {c:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
