@@ -567,7 +567,7 @@ fn collect_parts<'input, Part>(
 }
 
 fn render_part(text: &str, check_reference: bool) -> Cow<'_, str> {
-    if check_reference && let Some(path) = fleet_core::attachment::paths::literal_reference(text) {
+    if check_reference && let Some(path) = fleet_core::file_uri::parse_literal_reference(text) {
         Cow::Owned(format!("@{path}"))
     } else {
         Cow::Borrowed(text)
@@ -815,6 +815,11 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let owner = fleet_core::SessionId::new();
+        #[cfg(windows)]
+        let home = std::path::PathBuf::from(fleet_core::win_fs::strip_verbatim(
+            &dir.path().canonicalize().unwrap().to_string_lossy(),
+        ));
+        #[cfg(not(windows))]
         let home = dir.path().canonicalize().unwrap();
         let folder = home.join("attachments").join(owner.to_string());
         std::fs::create_dir_all(&folder).unwrap();
@@ -907,6 +912,29 @@ mod tests {
                 "<system_instruction>Review these attachments before responding to the user message:\n\
                  {pdf}\n</system_instruction>"
             ))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_uri_resource_becomes_at_path() {
+        let input = TurnInput::blocks(vec![
+            ContentBlock::Text {
+                text: "inspect".into(),
+            },
+            ContentBlock::resource("file:///C:/work/a.rs"),
+            ContentBlock::resource("file://filesrv/share/b.rs"),
+        ]);
+        let (parts, dropped) = text_parts(&input);
+        assert_eq!(dropped, 0);
+        let v: Value = serde_json::from_slice(&user_line(&parts, None)).unwrap();
+        assert_eq!(
+            v["message"]["content"],
+            json!([
+                {"type": "text", "text": "inspect"},
+                {"type": "text", "text": r"@C:\work\a.rs"},
+                {"type": "text", "text": r"@\\filesrv\share\b.rs"}
+            ])
         );
     }
 }

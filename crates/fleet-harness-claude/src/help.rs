@@ -65,16 +65,31 @@ pub(crate) async fn documented_aliases(
     removals: Option<&fleet_harness::endpoint::GatewayEnvNames>,
 ) -> Option<Vec<String>> {
     let mut cmd = Command::new(binary);
-    fleet_proc::EnvPolicy::allowlist(super::launch::minimal_env_names())
-        .with_harness_path()
-        .apply(&mut cmd);
     cmd.arg("--help")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     let mut child = {
         let names = removals.map(|set| set.read());
+        #[cfg(windows)]
+        let base_names = match &names {
+            Some(names) => super::launch::filter_windows_allowlist(
+                super::launch::minimal_env_names(),
+                names.iter().map(String::as_str),
+            ),
+            None => super::launch::minimal_env_names(),
+        };
+        #[cfg(not(windows))]
+        let base_names = super::launch::minimal_env_names();
+        fleet_proc::EnvPolicy::allowlist(base_names)
+            .with_harness_path()
+            .apply(&mut cmd);
         if let Some(names) = &names {
             for name in names.iter() {
                 cmd.env_remove(name);
@@ -251,6 +266,23 @@ Options:
                     .is_none()
             );
             assert!(started.elapsed() < Duration::from_secs(10), "bounded");
+        }
+    }
+
+    #[cfg(windows)]
+    mod windows_run {
+        use super::*;
+
+        #[tokio::test]
+        async fn missing_or_non_claude_binary_returns_none_without_console() {
+            let dir = tempfile::tempdir().unwrap();
+            assert!(
+                documented_aliases(&dir.path().join("absent.exe"), TIMEOUT, None)
+                    .await
+                    .is_none()
+            );
+            let self_exe = std::env::current_exe().unwrap();
+            assert!(documented_aliases(&self_exe, TIMEOUT, None).await.is_none());
         }
     }
 }

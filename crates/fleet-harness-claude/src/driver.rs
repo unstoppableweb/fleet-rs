@@ -196,6 +196,15 @@ impl HarnessDriver for ClaudeDriver {
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
         let cfg = &*self.config;
         let launch = launch::plan(cfg, &spec)?;
+        #[cfg(windows)]
+        let (launch_args, mcp_file_guard) = materialize_windows_mcp_config(
+            cfg,
+            &launch.session_id,
+            launch.args,
+            launch.mcp_config_file,
+        )?;
+        #[cfg(not(windows))]
+        let launch_args = launch.args;
         let fork_discard = matches!(spec.resume_mode, fleet_harness::ResumeMode::Fork { .. })
             .then(|| (sink.clone(), launch.session_id.clone()));
 
@@ -209,7 +218,7 @@ impl HarnessDriver for ClaudeDriver {
                 };
             }
             let mut process = SpawnSpec::new(&cfg.binary)
-                .args(&launch.args)
+                .args(&launch_args)
                 .cwd(&spec.cwd)
                 .env(policy.with_harness_path())
                 .label(format!("claude:{}", spec.session));
@@ -292,6 +301,8 @@ impl HarnessDriver for ClaudeDriver {
                 limits,
                 fresh: launch.fresh,
                 on_exit: Box::new(move || {
+                    #[cfg(windows)]
+                    drop(mcp_file_guard);
                     live.lock().remove(&key);
                 }),
                 models: self.models.clone(),
@@ -309,7 +320,7 @@ impl HarnessDriver for ClaudeDriver {
         .unwrap_or(Err(HarnessError::Timeout("initialize")));
         if let Err(error) = init {
             let _ = child.kill_tree();
-            link.abort();
+            link.abort_and_wait().await;
             let error = startup_error(error, &child);
             confirm_failed_fork_reap(fork_discard, child);
             return Err(error);
@@ -460,6 +471,73 @@ fn launch_error(cfg: &ClaudeConfig, error: &ProcError) -> HarnessError {
     }
 }
 
+#[cfg(windows)]
+struct TempMcpConfigFile(std::path::PathBuf);
+
+#[cfg(windows)]
+impl Drop for TempMcpConfigFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Writes an oversized Windows `--mcp-config` payload into a private
+/// owner-only session-scoped file inside `cfg.runtime_dir` and inserts
+/// `--mcp-config=<path>` at its planned argument slot, enforcing the
+/// Windows UTF-16 command-line ceiling afterwards.
+#[cfg(windows)]
+fn materialize_windows_mcp_config(
+    cfg: &ClaudeConfig,
+    session_id: &str,
+    mut args: Vec<std::ffi::OsString>,
+    spilled: Option<launch::SpilledMcpConfig>,
+) -> Result<(Vec<std::ffi::OsString>, Option<TempMcpConfigFile>), HarnessError> {
+    use std::io::Write as _;
+
+    let Some(spilled) = spilled else {
+        return Ok((args, None));
+    };
+    let Some(run_dir) = &cfg.runtime_dir else {
+        return Err(HarnessError::Protocol(
+            "MCP server config exceeds the Windows inline command-line budget and no runtime directory is configured"
+                .to_owned(),
+        ));
+    };
+    let run_dir = std::path::absolute(run_dir).map_err(|error| {
+        HarnessError::Protocol(format!(
+            "cannot resolve runtime directory for MCP config: {error}"
+        ))
+    })?;
+    fleet_core::win_ipc_acl::ensure_private_dir(&run_dir).map_err(|error| {
+        HarnessError::Protocol(format!(
+            "cannot prepare private runtime directory for MCP config: {error}"
+        ))
+    })?;
+    let safe_id: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(64)
+        .collect();
+    let nonce = uuid::Uuid::now_v7();
+    let path = run_dir.join(format!("claude-mcp-{safe_id}-{nonce}.json"));
+    let mut file = fleet_core::win_ipc_acl::create_private_file_new(&path).map_err(|error| {
+        HarnessError::Protocol(format!("cannot create private MCP config file: {error}"))
+    })?;
+    let guard = TempMcpConfigFile(path.clone());
+    let write_result = file.write_all(spilled.json.as_bytes());
+    drop(file);
+    write_result.map_err(|error| {
+        HarnessError::Protocol(format!("cannot write private MCP config file: {error}"))
+    })?;
+
+    let mut flag = std::ffi::OsString::from("--mcp-config=");
+    flag.push(path.as_os_str());
+    let insert_at = spilled.insert_at.min(args.len());
+    args.insert(insert_at, flag);
+    launch::check_windows_cmdline_limit(&cfg.binary, &args)?;
+    Ok((args, Some(guard)))
+}
+
 /// Enriches a handshake failure with what the process said on stderr.
 fn startup_error(error: HarnessError, child: &Child) -> HarnessError {
     let tail = tail_of(&child.stderr_tail(), STDERR_TAIL_IN_ERROR);
@@ -504,10 +582,15 @@ mod tests {
     #[tokio::test]
     async fn fork_startup_failure_confirms_the_dedicated_child_reap() {
         let cwd = tempfile::tempdir().unwrap();
-        let driver = ClaudeDriver::new(
-            ClaudeConfig::with_binary("/usr/bin/false"),
-            Supervisor::new(),
-        );
+        #[cfg(windows)]
+        let cfg = ClaudeConfig {
+            binary: std::env::current_exe().unwrap(),
+            extra_args: vec!["--definitely-unknown-flag".into()],
+            ..ClaudeConfig::default()
+        };
+        #[cfg(not(windows))]
+        let cfg = ClaudeConfig::with_binary("/usr/bin/false");
+        let driver = ClaudeDriver::new(cfg, Supervisor::new());
         let id = fleet_core::SessionId::new();
         let mut spec = SessionSpec::new(id, HarnessKind::Claude, cwd.path().to_path_buf());
         spec.resume = Some(NativeRef {
@@ -558,5 +641,169 @@ mod tests {
         let t = tail_of(&"é".repeat(2000), 11);
         assert!(t.starts_with("..."));
         assert!(t.len() <= 3 + 11);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_mcp_config_file_materializes_privately_and_cleans_up_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let run_dir = dir.path().join("run");
+
+        let spilled = |insert_at: usize, json: &str| launch::SpilledMcpConfig {
+            insert_at,
+            json: json.to_owned(),
+        };
+
+        // Missing runtime_dir fails closed when a spill payload is present.
+        let no_dir = ClaudeConfig::default();
+        assert!(matches!(
+            materialize_windows_mcp_config(
+                &no_dir,
+                "sess-1",
+                Vec::new(),
+                Some(spilled(0, "{\"mcpServers\":{}}")),
+            ),
+            Err(HarnessError::Protocol(_))
+        ));
+
+        let cfg = ClaudeConfig {
+            runtime_dir: Some(run_dir.clone()),
+            extra_args: vec!["--effort".into(), "low".into()],
+            ..ClaudeConfig::default()
+        };
+        let initial = vec![
+            "--verbose".into(),
+            "--plugin-dir".into(),
+            r"C:\plugins\one".into(),
+            "--effort".into(),
+            "low".into(),
+        ];
+        let (args, guard) = materialize_windows_mcp_config(
+            &cfg,
+            "sess-1/..\\bad",
+            initial,
+            Some(spilled(1, "{\"mcpServers\":{\"a\":{}}}")),
+        )
+        .unwrap();
+        let guard = guard.expect("file guard created");
+        assert!(guard.0.is_file());
+        assert_eq!(
+            std::fs::read_to_string(&guard.0).unwrap(),
+            "{\"mcpServers\":{\"a\":{}}}"
+        );
+        // Inserted at planned slot before `--plugin-dir` and `extra_args`.
+        assert_eq!(args[0], "--verbose");
+        let flag = args[1].to_string_lossy();
+        assert!(flag.starts_with("--mcp-config="), "{flag}");
+        assert_eq!(args[2], "--plugin-dir");
+        assert_eq!(&args[args.len() - 2..], ["--effort", "low"]);
+
+        let path = guard.0.clone();
+        drop(guard);
+        assert!(
+            !path.exists(),
+            "temp MCP config file must be removed on drop"
+        );
+        assert!(
+            std::fs::read_dir(&run_dir).unwrap().next().is_none(),
+            "runtime dir must have no leftover spill files"
+        );
+
+        // Relative runtime_dir resolves to an absolute `--mcp-config=<path>`.
+        let rel_base = tempfile::tempdir_in(".").unwrap();
+        let rel_run_dir =
+            std::path::PathBuf::from(rel_base.path().file_name().unwrap()).join("run");
+        assert!(!rel_run_dir.is_absolute());
+        let rel_cfg = ClaudeConfig {
+            runtime_dir: Some(rel_run_dir),
+            ..ClaudeConfig::default()
+        };
+        let (rel_args, rel_guard) = materialize_windows_mcp_config(
+            &rel_cfg,
+            "sess-rel",
+            Vec::new(),
+            Some(spilled(0, "{\"mcpServers\":{}}")),
+        )
+        .unwrap();
+        let rel_guard = rel_guard.expect("relative runtime_dir guard created");
+        assert!(rel_guard.0.is_absolute());
+        let rel_flag = rel_args[0].to_string_lossy();
+        let rel_path_str = rel_flag
+            .strip_prefix("--mcp-config=")
+            .expect("relative runtime_dir produces --mcp-config flag");
+        assert!(
+            std::path::Path::new(rel_path_str).is_absolute(),
+            "relative runtime_dir must emit an absolute --mcp-config path: {rel_flag}"
+        );
+        let rel_path = rel_guard.0.clone();
+        drop(rel_guard);
+        assert!(!rel_path.exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_mcp_config_spill_cleans_up_on_spawn_and_init_failure() {
+        use fleet_harness::{McpServerSpec, McpTransport};
+
+        let dir = tempfile::tempdir().unwrap();
+        let run_dir = dir.path().join("run");
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let make_spec = || {
+            let mut spec = SessionSpec::new(
+                fleet_core::SessionId::new(),
+                HarnessKind::Claude,
+                cwd.clone(),
+            );
+            for i in 0..220 {
+                spec.mcp_servers.push(McpServerSpec {
+                    name: format!("server_{i:03}").into(),
+                    transport: McpTransport::Stdio {
+                        command: "node".into(),
+                        args: vec![
+                            "--experimental-flag".into(),
+                            format!("mcp-server-script-{i:03}.mjs"),
+                        ],
+                        env: vec![("API_TOKEN".into(), format!("token-{i}"))],
+                    },
+                });
+            }
+            spec
+        };
+
+        // Case 1: spawn failure (missing binary) cleans up spill file immediately.
+        let missing_driver = ClaudeDriver::new(
+            ClaudeConfig {
+                binary: dir.path().join("missing-claude.exe"),
+                runtime_dir: Some(run_dir.clone()),
+                ..ClaudeConfig::default()
+            },
+            Supervisor::new(),
+        );
+        let (sink, _events) = fleet_harness::sink::channel(8);
+        assert!(missing_driver.open(make_spec(), sink).await.is_err());
+        assert!(run_dir.is_dir());
+        assert!(
+            std::fs::read_dir(&run_dir).unwrap().next().is_none(),
+            "spill file must be cleaned up after spawn failure"
+        );
+
+        // Case 2: real process spawn followed by initialize failure cleans up spill file.
+        let failing_driver = ClaudeDriver::new(
+            ClaudeConfig {
+                binary: std::env::current_exe().unwrap(),
+                extra_args: vec!["--definitely-unknown-flag".into()],
+                runtime_dir: Some(run_dir.clone()),
+                ..ClaudeConfig::default()
+            },
+            Supervisor::new(),
+        );
+        let (sink, _events) = fleet_harness::sink::channel(8);
+        assert!(failing_driver.open(make_spec(), sink).await.is_err());
+        assert!(
+            std::fs::read_dir(&run_dir).unwrap().next().is_none(),
+            "spill file must be cleaned up after initialize failure"
+        );
     }
 }
