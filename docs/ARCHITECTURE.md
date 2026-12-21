@@ -4845,9 +4845,18 @@ updates instead:
   futures call `TerminateJobObject` and reap the child. At normal exit the Job
   Object handle closes on `GroupGuard` drop and terminates surviving descendant
   helpers in the job via `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
-  After a timeout, cancellation, or pipe error, the runner waits up to 500 ms
-  for the killed child. If the reap stalls, the runner logs one warning and
-  a background task waits without the permit or the repository lock.
+  The runner flushes stdin after it writes the input. It reports write and
+  flush errors unless the pipe broke after git exited. A read error stops
+  the call without waiting for the other pipe. When a NUL listing exceeds
+  its byte limit, the runner stops git and returns the complete records
+  that fit, even if the reap stalls.
+  After a timeout, cancellation, pipe error, or NUL listing stop, the runner
+  waits up to 500 ms for the killed child. If the reap stalls, the runner
+  logs one warning and a background task waits without the concurrency
+  permit or repository lock. Each call reserves one of 64 process-wide
+  reap slots before spawn. If all slots are in use, the call fails with
+  `WouldBlock`. A background reap keeps its slot until the wait ends,
+  including on error.
 - **Project add**: `git clone --bare -c remote.origin.fetch=<mirror refspec>
   -c core.logAllRefUpdates=true <source> <mirror>`, the default branch read
   from the fresh `HEAD` file, and the clone's `refs/heads/*` moved to
@@ -4985,8 +4994,11 @@ updates instead:
   owned branch's target from its ref listing under the same lock.
   Checkout uses the long git
   budget, and the CLI waits for it. Cancellation kills git and waits at most
-  500 ms for exit before rollback. A task retains the mirror lock through
-  rollback even if its caller drops the reply. Before removing a checkout or
+  500 ms for exit before rollback. If the runner cannot confirm that git
+  exited, it reports incomplete rollback and leaves the checkout,
+  registration, and branch intact so cleanup cannot race git. Otherwise,
+  a task retains the mirror lock through rollback even if its caller drops
+  the reply. Before removing a checkout or
   registration, rollback checks for a deliberate lock. Cancellation before
   git starts must preserve an older protected registration.
   Failed/timed-out/cancelled checkouts remove their

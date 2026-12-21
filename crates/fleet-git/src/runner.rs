@@ -329,14 +329,17 @@ impl RepoGuard {
 
     /// Cancellation kills git and waits up to 500 ms for the reap before
     /// rollback under the same repository lock. If the reap stalls after
-    /// SIGKILL, a background task waits without the lock. In that case,
-    /// rollback can start before the system confirms that git exited.
+    /// SIGKILL, a background task waits without the lock. The caller must
+    /// skip rollback when `reap_pending` is set.
     pub(crate) async fn run_until(
         &self,
         call: GitCall,
         cancelled: impl Future<Output = ()>,
+        reap_pending: &mut bool,
     ) -> Result<GitOutput, GitError> {
-        self.runner.exec_until(call, true, cancelled).await
+        self.runner
+            .exec_until(call, true, cancelled, reap_pending)
+            .await
     }
 
     /// Runs a mutating call while holding the repository lock.
@@ -444,7 +447,7 @@ impl GitRunner {
     }
 
     async fn exec(&self, call: GitCall, mutating: bool) -> Result<GitOutput, GitError> {
-        self.exec_until(call, mutating, std::future::pending())
+        self.exec_until(call, mutating, std::future::pending(), &mut false)
             .await
     }
 
@@ -453,10 +456,11 @@ impl GitRunner {
         call: GitCall,
         mutating: bool,
         cancelled: impl Future<Output = ()>,
+        reap_pending: &mut bool,
     ) -> Result<GitOutput, GitError> {
         // Process execution is cold; keep its buffers/select state out of
         // every caller's future (notably daemon initialization).
-        let result = Box::pin(self.exec_inner(&call, mutating, cancelled)).await;
+        let result = Box::pin(self.exec_inner(&call, mutating, cancelled, reap_pending)).await;
         if result.is_err() {
             self.inner.counters.failed.fetch_add(1, Ordering::Relaxed);
         }
@@ -568,6 +572,7 @@ impl GitRunner {
         call: &GitCall,
         mutating: bool,
         cancelled: impl Future<Output = ()>,
+        reap_pending: &mut bool,
     ) -> Result<GitOutput, GitError> {
         let cfg = &self.inner.cfg;
         let c = &self.inner.counters;
@@ -582,6 +587,15 @@ impl GitRunner {
             permit = self.acquire(call.priority) => permit,
         };
 
+        let slots = &REAP_SLOTS;
+        #[cfg(all(test, unix))]
+        let slots = tests::REAP_BUDGET.try_with(|slots| *slots).unwrap_or(slots);
+        let slot = slots.try_acquire().map_err(|_| {
+            GitError::io(
+                "git reap capacity exhausted; retry later",
+                std::io::ErrorKind::WouldBlock.into(),
+            )
+        })?;
         let mut child = self
             .command(call, mutating)
             .spawn()
@@ -612,7 +626,7 @@ impl GitRunner {
         let driven = tokio::select! {
             biased;
             () = &mut cancelled => {
-                group.kill_tree(child).await;
+                group.kill_tree(child, slot, reap_pending).await;
                 return Err(cancellation_error());
             }
             driven = tokio::time::timeout(
@@ -629,7 +643,7 @@ impl GitRunner {
         let driven = match driven {
             Ok(r) => r,
             Err(_elapsed) => {
-                group.kill_tree(child).await;
+                group.kill_tree(child, slot, reap_pending).await;
                 c.timed_out.fetch_add(1, Ordering::Relaxed);
                 let argv = Self::argv(call);
                 tracing::warn!(?timeout, "git call timed out; killed");
@@ -640,7 +654,7 @@ impl GitRunner {
         let driven = match driven {
             Ok(d) => d,
             Err(source) => {
-                group.kill_tree(child).await;
+                group.kill_tree(child, slot, reap_pending).await;
                 return Err(GitError::Pipe {
                     argv: Self::argv(call),
                     source,
@@ -648,7 +662,7 @@ impl GitRunner {
             }
         };
         let Some(status) = driven.status else {
-            group.kill_tree(child).await;
+            group.kill_tree(child, slot, reap_pending).await;
             return Ok(GitOutput {
                 code: 0,
                 stdout: driven.stdout,
@@ -806,8 +820,13 @@ impl GroupGuard {
 
     /// Terminates the process group or Job Object, then kills the child and
     /// waits up to 500 ms to reap it. A background task finishes a stalled
-    /// reap without the permit or the repository lock.
-    async fn kill_tree(mut self, mut child: Child) {
+    /// reap with only the reap slot, not the call permit or repository lock.
+    async fn kill_tree(
+        mut self,
+        mut child: Child,
+        slot: tokio::sync::SemaphorePermit<'static>,
+        reap_pending: &mut bool,
+    ) {
         let deadline = tokio::time::Instant::now() + REAP_LIMIT;
         self.terminate_group();
         self.disarm();
@@ -820,9 +839,11 @@ impl GroupGuard {
             child.wait().await
         };
         if !matches!(tokio::time::timeout_at(deadline, reap).await, Ok(Ok(_))) {
+            *reap_pending = true;
             tracing::warn!(pid = ?child.id(), "git child not reaped, waiting in background");
             tokio::spawn(async move {
                 let _ = child.wait().await;
+                drop(slot);
             });
         }
     }
@@ -866,6 +887,7 @@ struct Driven {
 
 const STDERR_CAP: usize = 1024 * 1024;
 const REAP_LIMIT: Duration = Duration::from_millis(500);
+static REAP_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
 
 /// Keeps at most `cap` bytes, reading to EOF unless a bounded-record call
 /// signals that the process group must stop.
@@ -985,18 +1007,19 @@ async fn drive(
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::cell::Cell;
     use std::io::ErrorKind;
     use tokio::time::timeout;
 
     tokio::task_local! {
-        pub(super) static STALL_REAP: ();
+        pub(crate) static STALL_REAP: ();
+        pub(super) static REAP_BUDGET: &'static tokio::sync::Semaphore;
         pub(super) static RECORD_SIGNAL: Cell<bool>;
         pub(super) static STOP_TIME: Cell<Option<tokio::time::Instant>>;
         pub(super) static HOLD_STDIN: (Cell<Option<tokio::process::ChildStdin>>, usize);
-        pub(super) static FAIL_READ: ();
+        pub(crate) static FAIL_READ: ();
     }
 
     fn shell() -> GitRunner {
@@ -1032,6 +1055,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn detached_reap_holds_capacity_until_completion() {
+        static ONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let runner = shell();
+        let call = || GitCall::new(["-c", "exit 0"]);
+        REAP_BUDGET
+            .scope(&ONE, async {
+                tokio::time::pause();
+                let result = STALL_REAP
+                    .scope((), FAIL_READ.scope((), runner.run(call())))
+                    .await;
+                tokio::time::resume();
+                assert!(matches!(result, Err(GitError::Pipe { .. })));
+                let denied = runner.run(call()).await;
+                assert!(
+                    matches!(denied, Err(GitError::Io { source, .. }) if source.kind() == ErrorKind::WouldBlock)
+                );
+                assert_eq!(runner.stats().spawned_total, 1);
+                let slot = timeout(Duration::from_secs(5), ONE.acquire()).await.unwrap().unwrap();
+                drop(slot);
+                runner.run(call()).await.unwrap();
+            })
+            .await;
+    }
+
+    #[tokio::test]
     async fn stalled_reap_releases_repo_and_permit() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path();
@@ -1045,7 +1093,7 @@ mod tests {
         };
         let result = timeout(
             Duration::from_secs(5),
-            STALL_REAP.scope((), guard.run_until(call, cancel)),
+            STALL_REAP.scope((), guard.run_until(call, cancel, &mut false)),
         )
         .await
         .expect("cleanup must not wait indefinitely");
