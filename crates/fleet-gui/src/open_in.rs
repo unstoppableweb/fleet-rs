@@ -392,10 +392,12 @@ mod win {
     use std::fs::{File, OpenOptions};
     use std::mem::{MaybeUninit, size_of};
     use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
-    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
     use std::os::windows::process::CommandExt as _;
     use std::path::{Component, Path, PathBuf, Prefix};
     use std::process::{Command, Stdio};
+    use std::ptr;
 
     use fleet_core::win_fs;
 
@@ -403,9 +405,15 @@ mod win {
 
     const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
     const MAX_SHORT_DOS_PATH_UTF16: usize = 260;
+    const MAX_WIN32_CWD_UTF16: usize = 248;
+    const MAX_REPARSE_DEPTH: usize = 8;
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
+    const IO_REPARSE_TAG_DFS: u32 = 0x8000_000A;
+    const IO_REPARSE_TAG_DFSR: u32 = 0x8000_0012;
+    const IO_REPARSE_TAG_NFS: u32 = 0x8000_0014;
     const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
     const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
 
@@ -425,22 +433,84 @@ mod win {
 
     const _: () = assert!(size_of::<Win32FindDataW>() == 592);
 
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: *mut c_void,
+        h_std_output: *mut c_void,
+        h_std_error: *mut c_void,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(size_of::<StartupInfoW>() == 104);
+
+    #[repr(C)]
+    struct ProcessInformation {
+        h_process: *mut c_void,
+        h_thread: *mut c_void,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(size_of::<ProcessInformation>() == 24);
+
     #[expect(
         unsafe_code,
-        reason = "Win32 kernel32 queries authoritative system root and AppExecLink reparse tags"
+        reason = "Win32 kernel32 queries system root, short paths, reparse tags, and spawns detached consoles"
     )]
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetSystemWindowsDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+        fn GetShortPathNameW(
+            lpsz_long_path: *const u16,
+            lpsz_short_path: *mut u16,
+            cch_buffer: u32,
+        ) -> u32;
         fn FindFirstFileW(
             lp_file_name: *const u16,
             lp_find_file_data: *mut Win32FindDataW,
         ) -> *mut c_void;
         fn FindClose(h_find_file: *mut c_void) -> i32;
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *const c_void,
+            lp_thread_attributes: *const c_void,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *const c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *const StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> i32;
+    }
+
+    fn encode_wide_nul(value: &OsStr) -> Option<Vec<u16>> {
+        let mut wide: Vec<u16> = value.encode_wide().collect();
+        if wide.is_empty() || wide.contains(&0) {
+            return None;
+        }
+        wide.push(0);
+        Some(wide)
     }
 
     fn system_windows_dir() -> Option<PathBuf> {
-        let mut cap = 260usize;
+        let mut cap = MAX_SHORT_DOS_PATH_UTF16;
         for _ in 0..4 {
             let mut buf = vec![0u16; cap];
             let Ok(buf_len) = u32::try_from(buf.len()) else {
@@ -465,21 +535,40 @@ mod win {
         None
     }
 
-    fn has_app_exec_link_reparse_tag(path: &Path) -> bool {
-        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-        if wide.is_empty() || wide.contains(&0) {
-            return false;
+    fn short_path_name(path: &Path) -> Option<PathBuf> {
+        let wide = encode_wide_nul(path.as_os_str())?;
+        let mut cap = MAX_SHORT_DOS_PATH_UTF16;
+        for _ in 0..4 {
+            let mut buf = vec![0u16; cap];
+            let Ok(buf_len) = u32::try_from(buf.len()) else {
+                return None;
+            };
+            #[expect(unsafe_code, reason = "GetShortPathNameW has no safe stdlib wrapper")]
+            // SAFETY: `wide` is NUL-terminated UTF-16 and `buf` is writable for `buf_len` units.
+            let written = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf_len) };
+            let written_usize = usize::try_from(written).ok()?;
+            if written_usize == 0 {
+                return None;
+            }
+            if written_usize < buf.len() {
+                return Some(PathBuf::from(OsString::from_wide(&buf[..written_usize])));
+            }
+            cap = written_usize.saturating_add(1);
         }
-        wide.push(0);
+        None
+    }
+
+    fn find_reparse_tag(path: &Path) -> Option<(u32, u32)> {
+        let wide = encode_wide_nul(path.as_os_str())?;
         let mut data = MaybeUninit::<Win32FindDataW>::zeroed();
         #[expect(
             unsafe_code,
-            reason = "FindFirstFileW reads the reparse tag of an App Execution Alias"
+            reason = "FindFirstFileW reads the reparse tag of a directory entry without following it"
         )]
         // SAFETY: `wide` is NUL-terminated UTF-16 and `data` is a writable `WIN32_FIND_DATAW`.
         let handle = unsafe { FindFirstFileW(wide.as_ptr(), data.as_mut_ptr()) };
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            return false;
+            return None;
         }
         #[expect(
             unsafe_code,
@@ -495,9 +584,14 @@ mod win {
         )]
         // SAFETY: `FindFirstFileW` succeeded and populated `data`.
         let data = unsafe { data.assume_init() };
-        (data.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0
-            && (data.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            && data.dw_reserved0 == IO_REPARSE_TAG_APPEXECLINK
+        ((data.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            .then_some((data.dw_file_attributes, data.dw_reserved0))
+    }
+
+    fn has_app_exec_link_reparse_tag(path: &Path) -> bool {
+        find_reparse_tag(path).is_some_and(|(attrs, tag)| {
+            (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 && tag == IO_REPARSE_TAG_APPEXECLINK
+        })
     }
 
     #[derive(Clone, Copy)]
@@ -783,13 +877,25 @@ mod win {
         }
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum WinStdioMode {
+        Null,
+        NewConsoleFresh,
+    }
+
     #[derive(Debug, PartialEq, Eq)]
     struct WinLaunchSpec {
         program: PathBuf,
         args: Vec<OsString>,
         current_dir: PathBuf,
         creation_flags: u32,
-        inherit_stdio: bool,
+        stdio: WinStdioMode,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct PreparedWinCwd {
+        display: PathBuf,
+        process_cwd: Option<PathBuf>,
     }
 
     fn has_control_or_nul(path: &Path) -> bool {
@@ -803,6 +909,17 @@ mod win {
             .encode_wide()
             .last()
             .is_some_and(|unit| unit == u16::from(b'\\') || unit == u16::from(b'/'))
+    }
+
+    fn is_verbatim_wide(wide: &[u16]) -> bool {
+        wide.len() >= 4
+            && wide[..4]
+                == [
+                    u16::from(b'\\'),
+                    u16::from(b'\\'),
+                    u16::from(b'?'),
+                    u16::from(b'\\'),
+                ]
     }
 
     fn local_drive_letter(path: &Path) -> Option<u8> {
@@ -832,6 +949,194 @@ mod win {
 
     fn is_local_drive_path(path: &Path) -> bool {
         is_local_drive_path_with(path, &mut is_local_drive_letter)
+    }
+
+    fn build_local_drive_path(drive: u8, segments: &[OsString], prefer_verbatim: bool) -> PathBuf {
+        let mut wide = Vec::new();
+        let mut total = 3usize;
+        for seg in segments {
+            total = total.saturating_add(seg.encode_wide().count() + 1);
+        }
+        let needs_verbatim = prefer_verbatim
+            || total >= MAX_WIN32_CWD_UTF16
+            || segments.iter().any(|seg| {
+                let ends_dot_or_space = seg
+                    .encode_wide()
+                    .last()
+                    .is_some_and(|u| u == u16::from(b'.') || u == u16::from(b' '));
+                let lossy = seg.to_string_lossy();
+                ends_dot_or_space || lossy.contains(':') || win_fs::is_reserved_device_name(&lossy)
+            });
+        if needs_verbatim {
+            wide.extend_from_slice(&[
+                u16::from(b'\\'),
+                u16::from(b'\\'),
+                u16::from(b'?'),
+                u16::from(b'\\'),
+            ]);
+        }
+        wide.extend_from_slice(&[u16::from(drive), u16::from(b':'), u16::from(b'\\')]);
+        for (idx, seg) in segments.iter().enumerate() {
+            if idx > 0 {
+                wide.push(u16::from(b'\\'));
+            }
+            wide.extend(seg.encode_wide());
+        }
+        PathBuf::from(OsString::from_wide(&wide))
+    }
+
+    fn resolve_reparse_target(
+        prefix: &Path,
+        target: &Path,
+        remaining: &[OsString],
+    ) -> Option<PathBuf> {
+        if target.as_os_str().is_empty() || has_control_or_nul(target) {
+            return None;
+        }
+        let mut target_components = target.components();
+        let first = target_components.next()?;
+        let (drive, mut segments, prefer_verbatim) = match first {
+            Component::Prefix(prefix_comp) => {
+                let (drive, verbatim) = match prefix_comp.kind() {
+                    Prefix::Disk(d) => (d, false),
+                    Prefix::VerbatimDisk(d) => (d, true),
+                    _ => return None,
+                };
+                if !matches!(target_components.next(), Some(Component::RootDir)) {
+                    return None;
+                }
+                (drive, Vec::new(), verbatim)
+            }
+            Component::RootDir => {
+                let mut rest = target_components.clone();
+                if let Some(Component::Normal(head)) = rest.next()
+                    && head
+                        .to_str()
+                        .is_some_and(|s| s == "??" || s.eq_ignore_ascii_case("device"))
+                {
+                    return None;
+                }
+                let drive = local_drive_letter(prefix)?;
+                let verbatim =
+                    is_verbatim_wide(&prefix.as_os_str().encode_wide().collect::<Vec<_>>());
+                (drive, Vec::new(), verbatim)
+            }
+            Component::CurDir | Component::ParentDir | Component::Normal(_) => {
+                let parent = prefix.parent()?;
+                let drive = local_drive_letter(parent)?;
+                let verbatim =
+                    is_verbatim_wide(&parent.as_os_str().encode_wide().collect::<Vec<_>>());
+                let mut stack = Vec::new();
+                for comp in parent.components() {
+                    if let Component::Normal(seg) = comp {
+                        stack.push(seg.to_os_string());
+                    }
+                }
+                match first {
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        stack.pop()?;
+                    }
+                    Component::Normal(seg) => stack.push(seg.to_os_string()),
+                    _ => return None,
+                }
+                (drive, stack, verbatim)
+            }
+        };
+
+        for comp in target_components {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    segments.pop()?;
+                }
+                Component::Normal(seg) => segments.push(seg.to_os_string()),
+                Component::Prefix(_) | Component::RootDir => return None,
+            }
+        }
+        segments.extend(remaining.iter().cloned());
+        Some(build_local_drive_path(drive, &segments, prefer_verbatim))
+    }
+
+    fn is_unreadable_redirect_reparse_tag(tag: u32) -> bool {
+        (tag & REPARSE_TAG_NAME_SURROGATE) != 0
+            || matches!(
+                tag,
+                IO_REPARSE_TAG_DFS
+                    | IO_REPARSE_TAG_DFSR
+                    | IO_REPARSE_TAG_NFS
+                    | IO_REPARSE_TAG_APPEXECLINK
+            )
+    }
+
+    fn is_local_reparse_chain_with(
+        path: &Path,
+        depth: usize,
+        get_attrs: &mut impl FnMut(&Path) -> Option<u32>,
+        read_link: &mut impl FnMut(&Path) -> Option<PathBuf>,
+        get_reparse_tag: &mut impl FnMut(&Path) -> Option<u32>,
+        is_local_drive: &mut impl FnMut(u8) -> bool,
+    ) -> bool {
+        if !is_local_drive_path_with(path, is_local_drive) {
+            return false;
+        }
+        let mut prefix = PathBuf::new();
+        let mut normals: Vec<OsString> = Vec::new();
+        for comp in path.components() {
+            match comp {
+                Component::Prefix(_) | Component::RootDir => prefix.push(comp),
+                Component::Normal(seg) => normals.push(seg.to_os_string()),
+                Component::CurDir | Component::ParentDir => return false,
+            }
+        }
+        for idx in 0..normals.len() {
+            prefix.push(&normals[idx]);
+            let Some(attrs) = get_attrs(&prefix) else {
+                return false;
+            };
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                if let Some(target) = read_link(&prefix) {
+                    if depth == 0 {
+                        return false;
+                    }
+                    let Some(resolved) =
+                        resolve_reparse_target(&prefix, &target, &normals[idx + 1..])
+                    else {
+                        return false;
+                    };
+                    return is_local_reparse_chain_with(
+                        &resolved,
+                        depth - 1,
+                        get_attrs,
+                        read_link,
+                        get_reparse_tag,
+                        is_local_drive,
+                    );
+                }
+                let Some(tag) = get_reparse_tag(&prefix) else {
+                    return false;
+                };
+                if is_unreadable_redirect_reparse_tag(tag) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn is_local_reparse_chain(path: &Path) -> bool {
+        is_local_reparse_chain_with(
+            path,
+            MAX_REPARSE_DEPTH,
+            &mut |p| {
+                std::fs::symlink_metadata(p)
+                    .ok()
+                    .map(|m| m.file_attributes())
+            },
+            &mut |p| std::fs::read_link(p).ok(),
+            &mut |p| find_reparse_tag(p).map(|(_, tag)| tag),
+            &mut is_local_drive_letter,
+        )
     }
 
     fn open_metadata_handle(path: &Path) -> Option<File> {
@@ -882,7 +1187,9 @@ mod win {
         let Some(apps_dir) = roots.windows_apps_dir() else {
             return false;
         };
-        win_fs::path_starts_with_ci(path, &apps_dir) && has_app_exec_link_reparse_tag(path)
+        win_fs::path_starts_with_ci(path, &apps_dir)
+            && path.parent().is_some_and(is_local_reparse_chain)
+            && has_app_exec_link_reparse_tag(path)
     }
 
     fn find_jetbrains_exe(
@@ -899,6 +1206,9 @@ mod win {
             search_bases.push(la.join("Programs"));
         }
         for base in search_bases {
+            if !is_local_reparse_chain(&base) {
+                continue;
+            }
             let Ok(entries) = std::fs::read_dir(&base) else {
                 continue;
             };
@@ -1003,6 +1313,9 @@ mod win {
             return Ok(strip_short_verbatim_prefix(path));
         }
 
+        if !is_local_reparse_chain(path) {
+            return Err(LaunchError::Unavailable);
+        }
         let canonical = std::fs::canonicalize(path).map_err(|_| LaunchError::Unavailable)?;
         if !is_safe_windows_exe_path(&canonical) {
             return Err(LaunchError::Unavailable);
@@ -1025,8 +1338,10 @@ mod win {
                 .iter()
                 .filter(|&&(kind, _)| matches!(kind, RootKind::SystemRoot))
                 .any(|&(_, rel)| {
-                    std::fs::canonicalize(system_root.join(rel))
-                        .is_ok_and(|expected| win_fs::path_eq_ci(&canonical, &expected))
+                    let expected_path = system_root.join(rel);
+                    is_local_reparse_chain(&expected_path)
+                        && std::fs::canonicalize(&expected_path)
+                            .is_ok_and(|expected| win_fs::path_eq_ci(&canonical, &expected))
                 });
             if !matches_pinned {
                 return Err(LaunchError::Unavailable);
@@ -1063,16 +1378,60 @@ mod win {
         })
     }
 
-    fn strip_short_verbatim_prefix(path: &Path) -> PathBuf {
+    fn fits_win32_current_dir(path: &Path) -> bool {
         let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-        let prefix = [
+        !wide.is_empty()
+            && wide.len() < MAX_WIN32_CWD_UTF16
+            && !is_verbatim_wide(&wide)
+            && !has_unsafe_dos_component(path)
+    }
+
+    fn verbatim_for_long_local_path(path: &Path) -> Option<PathBuf> {
+        let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if raw.len() < MAX_WIN32_CWD_UTF16
+            || is_verbatim_wide(&raw)
+            || has_unsafe_dos_component(path)
+        {
+            return None;
+        }
+        let mut components = path.components();
+        let Some(Component::Prefix(prefix)) = components.next() else {
+            return None;
+        };
+        if !matches!(prefix.kind(), Prefix::Disk(_)) {
+            return None;
+        }
+        if components.any(|comp| matches!(comp, Component::CurDir | Component::ParentDir)) {
+            return None;
+        }
+        let mut wide = Vec::with_capacity(raw.len() + 4);
+        wide.extend_from_slice(&[
             u16::from(b'\\'),
             u16::from(b'\\'),
             u16::from(b'?'),
             u16::from(b'\\'),
-        ];
+        ]);
+        let mut prev_sep = false;
+        for unit in raw {
+            let normalized = if unit == u16::from(b'/') {
+                u16::from(b'\\')
+            } else {
+                unit
+            };
+            let is_sep = normalized == u16::from(b'\\');
+            if is_sep && prev_sep {
+                continue;
+            }
+            wide.push(normalized);
+            prev_sep = is_sep;
+        }
+        Some(PathBuf::from(OsString::from_wide(&wide)))
+    }
+
+    fn strip_short_verbatim_prefix(path: &Path) -> PathBuf {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
         if wide.len() >= 7
-            && wide[..4] == prefix
+            && is_verbatim_wide(&wide)
             && u8::try_from(wide[4]).is_ok_and(|b| b.is_ascii_alphabetic())
             && wide[5] == u16::from(b':')
             && wide[6] == u16::from(b'\\')
@@ -1114,68 +1473,318 @@ mod win {
         })
     }
 
-    fn prepare_windows_cwd(cwd: &Path) -> Result<PathBuf, LaunchError> {
+    fn resolve_verified_short_dir_with(
+        canonical: &Path,
+        expected_id: win_fs::StableFileId,
+        mut get_short: impl FnMut(&Path) -> Option<PathBuf>,
+        mut lookup_id: impl FnMut(&Path) -> Option<win_fs::StableFileId>,
+        mut is_local_drive: impl FnMut(u8) -> bool,
+    ) -> Option<PathBuf> {
+        let short_raw = get_short(canonical)?;
+        let candidate = strip_short_verbatim_prefix(&short_raw);
+        if !fits_win32_current_dir(&candidate)
+            || !is_local_drive_path_with(&candidate, &mut is_local_drive)
+        {
+            return None;
+        }
+        (lookup_id(&candidate) == Some(expected_id)).then_some(candidate)
+    }
+
+    fn resolve_verified_short_dir(
+        canonical: &Path,
+        expected_id: win_fs::StableFileId,
+    ) -> Option<PathBuf> {
+        resolve_verified_short_dir_with(
+            canonical,
+            expected_id,
+            short_path_name,
+            |path| local_object_identity(path, true),
+            is_local_drive_letter,
+        )
+    }
+
+    fn prepare_windows_cwd(cwd: &Path) -> Result<PreparedWinCwd, LaunchError> {
         let missing =
             || LaunchError::Failed("The worktree directory is no longer available.".into());
-        if !is_local_drive_path(cwd) || !cwd.is_dir() {
+        if !is_local_drive_path(cwd) {
             return Err(missing());
         }
-        let canonical = std::fs::canonicalize(cwd).map_err(|_| missing())?;
+        let probe = verbatim_for_long_local_path(cwd).unwrap_or_else(|| cwd.to_path_buf());
+        if !is_local_reparse_chain(&probe) || !probe.is_dir() {
+            return Err(missing());
+        }
+        let canonical = std::fs::canonicalize(&probe).map_err(|_| missing())?;
         if !is_local_drive_path(&canonical) {
             return Err(missing());
         }
         let Some(canon_id) = local_object_identity(&canonical, true) else {
             return Err(missing());
         };
-        Ok(shorten_verified_verbatim(&canonical, canon_id, true))
+        let display = shorten_verified_verbatim(&canonical, canon_id, true);
+        let process_cwd = if fits_win32_current_dir(&display) {
+            Some(display.clone())
+        } else {
+            resolve_verified_short_dir(&canonical, canon_id)
+        };
+        Ok(PreparedWinCwd {
+            display,
+            process_cwd,
+        })
     }
 
-    fn build_launch_spec(target_id: &str, program: &Path, display_cwd: &Path) -> WinLaunchSpec {
-        let (args, creation_flags) = match target_id {
+    fn fallback_short_dir(program: &Path, roots: &WinRoots, worktree: &Path) -> Option<PathBuf> {
+        if let Some(parent) = program.parent()
+            && fits_win32_current_dir(parent)
+            && is_local_drive_path(parent)
+            && parent.is_dir()
+        {
+            return Some(parent.to_path_buf());
+        }
+        if let Some(sys_root) = roots.system_root.as_deref()
+            && fits_win32_current_dir(sys_root)
+            && is_local_drive_path(sys_root)
+            && sys_root.is_dir()
+        {
+            return Some(sys_root.to_path_buf());
+        }
+        local_drive_letter(worktree).map(|drive| {
+            let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\')];
+            PathBuf::from(OsString::from_wide(&root))
+        })
+    }
+
+    fn build_launch_spec(
+        target_id: &str,
+        target_name: &str,
+        program: &Path,
+        cwd: &PreparedWinCwd,
+        fallback_cwd: Option<&Path>,
+    ) -> Result<WinLaunchSpec, LaunchError> {
+        let too_long = || {
+            LaunchError::Failed(format!(
+                "Could not open {target_name}: the worktree path exceeds the Windows working-directory limit."
+            ))
+        };
+        let (args, creation_flags, requires_worktree_cwd) = match target_id {
             // `-d .` inherits `current_dir` directly so semicolons or spaces in
             // the path are never interpreted as Windows Terminal subcommands.
-            "windows-terminal" => (vec![OsString::from("-d"), OsString::from(".")], 0),
-            "pwsh" | "powershell" => (vec![OsString::from("-NoExit")], CREATE_NEW_CONSOLE),
-            "git-bash" => (vec![OsString::from("--cd=.")], 0),
+            "windows-terminal" => (vec![OsString::from("-d"), OsString::from(".")], 0, true),
+            "pwsh" | "powershell" => (vec![OsString::from("-NoExit")], CREATE_NEW_CONSOLE, true),
+            "git-bash" => (vec![OsString::from("--cd=.")], 0, true),
             "alacritty" => (
                 vec![
                     OsString::from("--working-directory"),
-                    display_cwd.as_os_str().to_owned(),
+                    cwd.display.as_os_str().to_owned(),
                 ],
                 0,
+                false,
             ),
-            _ => (vec![display_cwd.as_os_str().to_owned()], 0),
+            _ => (vec![cwd.display.as_os_str().to_owned()], 0, false),
         };
-        WinLaunchSpec {
+        let current_dir = if requires_worktree_cwd {
+            cwd.process_cwd
+                .as_deref()
+                .filter(|dir| fits_win32_current_dir(dir))
+                .ok_or_else(too_long)?
+                .to_path_buf()
+        } else {
+            cwd.process_cwd
+                .as_deref()
+                .filter(|dir| fits_win32_current_dir(dir))
+                .or_else(|| fallback_cwd.filter(|dir| fits_win32_current_dir(dir)))
+                .ok_or_else(too_long)?
+                .to_path_buf()
+        };
+        let stdio = if (creation_flags & CREATE_NEW_CONSOLE) != 0 {
+            WinStdioMode::NewConsoleFresh
+        } else {
+            WinStdioMode::Null
+        };
+        Ok(WinLaunchSpec {
             program: program.to_path_buf(),
             args,
-            current_dir: display_cwd.to_path_buf(),
+            current_dir,
             creation_flags,
-            // Interactive console shells attach to the new console's CONIN$/CONOUT$
-            // only when STARTF_USESTDHANDLES is left unset.
-            inherit_stdio: (creation_flags & CREATE_NEW_CONSOLE) != 0,
+            stdio,
+        })
+    }
+
+    fn make_win32_command_line(program: &Path, args: &[OsString]) -> Option<Vec<u16>> {
+        let program_wide: Vec<u16> = program.as_os_str().encode_wide().collect();
+        if program_wide.is_empty()
+            || program_wide.contains(&0)
+            || program_wide.contains(&u16::from(b'"'))
+        {
+            return None;
         }
+        let mut cmd = Vec::with_capacity(program_wide.len() + 3);
+        cmd.push(u16::from(b'"'));
+        cmd.extend_from_slice(&program_wide);
+        cmd.push(u16::from(b'"'));
+        for arg in args {
+            let arg_wide: Vec<u16> = arg.encode_wide().collect();
+            if arg_wide.contains(&0) {
+                return None;
+            }
+            cmd.push(u16::from(b' '));
+            let needs_quotes = arg_wide.is_empty()
+                || arg_wide.iter().any(|&unit| {
+                    unit == u16::from(b' ') || unit == u16::from(b'\t') || unit == u16::from(b'"')
+                });
+            if !needs_quotes {
+                cmd.extend_from_slice(&arg_wide);
+                continue;
+            }
+            cmd.push(u16::from(b'"'));
+            let mut backslashes = 0usize;
+            for &unit in &arg_wide {
+                if unit == u16::from(b'\\') {
+                    backslashes += 1;
+                    cmd.push(unit);
+                } else if unit == u16::from(b'"') {
+                    for _ in 0..=backslashes {
+                        cmd.push(u16::from(b'\\'));
+                    }
+                    cmd.push(unit);
+                    backslashes = 0;
+                } else {
+                    backslashes = 0;
+                    cmd.push(unit);
+                }
+            }
+            for _ in 0..backslashes {
+                cmd.push(u16::from(b'\\'));
+            }
+            cmd.push(u16::from(b'"'));
+        }
+        cmd.push(0);
+        Some(cmd)
+    }
+
+    fn spawn_new_console_process(
+        program: &Path,
+        args: &[OsString],
+        current_dir: &Path,
+        creation_flags: u32,
+        startup_flags: u32,
+        show_cmd: u16,
+    ) -> std::io::Result<OwnedHandle> {
+        let invalid = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid Windows launch argument",
+            )
+        };
+        let app_w = encode_wide_nul(program.as_os_str()).ok_or_else(invalid)?;
+        let mut cmd_w = make_win32_command_line(program, args).ok_or_else(invalid)?;
+        let cwd_w = encode_wide_nul(current_dir.as_os_str()).ok_or_else(invalid)?;
+        let cb = u32::try_from(size_of::<StartupInfoW>()).map_err(|_| invalid())?;
+        // Leave `STARTF_USESTDHANDLES` unset and pass `bInheritHandles = FALSE`
+        // so Windows allocates fresh console standard handles for the new console
+        // instead of inheriting redirected parent handles.
+        let si = StartupInfoW {
+            cb,
+            lp_reserved: ptr::null_mut(),
+            lp_desktop: ptr::null_mut(),
+            lp_title: ptr::null_mut(),
+            dw_x: 0,
+            dw_y: 0,
+            dw_x_size: 0,
+            dw_y_size: 0,
+            dw_x_count_chars: 0,
+            dw_y_count_chars: 0,
+            dw_fill_attribute: 0,
+            dw_flags: startup_flags,
+            w_show_window: show_cmd,
+            cb_reserved2: 0,
+            lp_reserved2: ptr::null_mut(),
+            h_std_input: ptr::null_mut(),
+            h_std_output: ptr::null_mut(),
+            h_std_error: ptr::null_mut(),
+        };
+        let mut pi = ProcessInformation {
+            h_process: ptr::null_mut(),
+            h_thread: ptr::null_mut(),
+            dw_process_id: 0,
+            dw_thread_id: 0,
+        };
+        #[expect(
+            unsafe_code,
+            reason = "CreateProcessW spawns a new-console shell with bInheritHandles=FALSE and fresh console stdio"
+        )]
+        // SAFETY: `app_w`, `cmd_w`, and `cwd_w` are NUL-terminated UTF-16 buffers,
+        // `cmd_w` is mutable as required by `CreateProcessW`, and `si`/`pi` are valid.
+        let ok = unsafe {
+            CreateProcessW(
+                app_w.as_ptr(),
+                cmd_w.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                creation_flags,
+                ptr::null(),
+                cwd_w.as_ptr(),
+                &raw const si,
+                &raw mut pi,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if !pi.h_thread.is_null() && pi.h_thread != INVALID_HANDLE_VALUE {
+            #[expect(
+                unsafe_code,
+                reason = "CreateProcessW returned an owned thread handle to close via OwnedHandle"
+            )]
+            // SAFETY: `pi.h_thread` is a valid owned handle returned by `CreateProcessW`.
+            let _thread = unsafe { OwnedHandle::from_raw_handle(pi.h_thread) };
+        }
+        if pi.h_process.is_null() || pi.h_process == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::other(
+                "CreateProcessW returned an invalid process handle",
+            ));
+        }
+        #[expect(
+            unsafe_code,
+            reason = "CreateProcessW returned an owned process handle wrapped in OwnedHandle"
+        )]
+        // SAFETY: `pi.h_process` is a valid owned handle returned by `CreateProcessW`.
+        Ok(unsafe { OwnedHandle::from_raw_handle(pi.h_process) })
     }
 
     pub(super) fn launch(target: &Target, cwd: &Path) -> Result<(), LaunchError> {
         let roots = WinRoots::from_env();
         let program = validate_target_with_roots(target, &roots)?;
-        let display_cwd = prepare_windows_cwd(cwd)?;
-        let spec = build_launch_spec(target.id, &program, &display_cwd);
-        let mut command = Command::new(&spec.program);
-        command
-            .args(&spec.args)
-            .current_dir(&spec.current_dir)
-            .creation_flags(spec.creation_flags);
-        if !spec.inherit_stdio {
-            command
+        let prepared_cwd = prepare_windows_cwd(cwd)?;
+        let fallback_cwd = fallback_short_dir(&program, &roots, &prepared_cwd.display);
+        let spec = build_launch_spec(
+            target.id,
+            target.name,
+            &program,
+            &prepared_cwd,
+            fallback_cwd.as_deref(),
+        )?;
+        match spec.stdio {
+            WinStdioMode::Null => Command::new(&spec.program)
+                .args(&spec.args)
+                .current_dir(&spec.current_dir)
+                .creation_flags(spec.creation_flags)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null());
+                .stderr(Stdio::null())
+                .spawn()
+                .map(|_| ()),
+            WinStdioMode::NewConsoleFresh => spawn_new_console_process(
+                &spec.program,
+                &spec.args,
+                &spec.current_dir,
+                spec.creation_flags,
+                0,
+                0,
+            )
+            .map(|_| ()),
         }
-        command.spawn().map(|_| ()).map_err(|error| {
-            LaunchError::Failed(format!("Could not open {} ({error}).", target.name))
-        })
+        .map_err(|error| LaunchError::Failed(format!("Could not open {} ({error}).", target.name)))
     }
 
     #[cfg(test)]
@@ -1418,12 +2027,14 @@ mod win {
             let marker = worktree.join("file.txt");
             std::fs::write(&marker, b"x").expect("write marker");
 
-            let display = prepare_windows_cwd(&worktree).expect("valid local worktree");
-            assert!(display.is_dir());
+            let prepared = prepare_windows_cwd(&worktree).expect("valid local worktree");
+            assert!(prepared.display.is_dir());
             assert!(
-                !display.to_string_lossy().starts_with(r"\\?\"),
-                "short canonical path should drop verbatim prefix: {display:?}"
+                !prepared.display.to_string_lossy().starts_with(r"\\?\"),
+                "short canonical path should drop verbatim prefix: {:?}",
+                prepared.display
             );
+            assert_eq!(prepared.process_cwd.as_ref(), Some(&prepared.display));
 
             for bad in [
                 Path::new("relative/worktree"),
@@ -1447,13 +2058,20 @@ mod win {
             let root = fleet_test_tempdir::tempdir().expect("tempdir");
             let hostile_cwd = root.path().join("wt & %TEMP% ^ ; 'quoted' (sub) !bang!");
             std::fs::create_dir_all(&hostile_cwd).expect("create hostile cwd");
-            let display_cwd = prepare_windows_cwd(&hostile_cwd).expect("prepare hostile cwd");
+            let prepared_cwd = prepare_windows_cwd(&hostile_cwd).expect("prepare hostile cwd");
 
             for candidate in WIN_CANDIDATES {
                 let exe = root.path().join(candidate.exe_name);
-                let spec = build_launch_spec(candidate.id, &exe, &display_cwd);
+                let spec = build_launch_spec(
+                    candidate.id,
+                    candidate.name,
+                    &exe,
+                    &prepared_cwd,
+                    Some(root.path()),
+                )
+                .expect("launch spec for short cwd");
                 assert_eq!(spec.program, exe);
-                assert_eq!(spec.current_dir, display_cwd);
+                assert_eq!(spec.current_dir, prepared_cwd.display);
                 assert!(
                     !spec.current_dir.to_string_lossy().starts_with(r"\\?\"),
                     "short current_dir must not use verbatim prefix: {:?}",
@@ -1471,33 +2089,33 @@ mod win {
                     "windows-terminal" => {
                         assert_eq!(spec.args, vec![OsString::from("-d"), OsString::from(".")]);
                         assert_eq!(spec.creation_flags, 0);
-                        assert!(!spec.inherit_stdio);
+                        assert_eq!(spec.stdio, WinStdioMode::Null);
                     }
                     "pwsh" | "powershell" => {
                         assert_eq!(spec.args, vec![OsString::from("-NoExit")]);
                         assert_eq!(spec.creation_flags, CREATE_NEW_CONSOLE);
-                        assert!(spec.inherit_stdio);
+                        assert_eq!(spec.stdio, WinStdioMode::NewConsoleFresh);
                     }
                     "git-bash" => {
                         assert_eq!(spec.args, vec![OsString::from("--cd=.")]);
                         assert_eq!(spec.creation_flags, 0);
-                        assert!(!spec.inherit_stdio);
+                        assert_eq!(spec.stdio, WinStdioMode::Null);
                     }
                     "alacritty" => {
                         assert_eq!(
                             spec.args,
                             vec![
                                 OsString::from("--working-directory"),
-                                display_cwd.as_os_str().to_owned()
+                                prepared_cwd.display.as_os_str().to_owned()
                             ]
                         );
                         assert_eq!(spec.creation_flags, 0);
-                        assert!(!spec.inherit_stdio);
+                        assert_eq!(spec.stdio, WinStdioMode::Null);
                     }
                     _ => {
-                        assert_eq!(spec.args, vec![display_cwd.as_os_str().to_owned()]);
+                        assert_eq!(spec.args, vec![prepared_cwd.display.as_os_str().to_owned()]);
                         assert_eq!(spec.creation_flags, 0);
-                        assert!(!spec.inherit_stdio);
+                        assert_eq!(spec.stdio, WinStdioMode::Null);
                     }
                 }
             }
@@ -1715,16 +2333,21 @@ mod win {
                     "verbatim directory {suffix:?} must be distinct from sibling"
                 );
 
-                let display = prepare_windows_cwd(&special).expect("prepare verbatim special cwd");
+                let prepared = prepare_windows_cwd(&special).expect("prepare verbatim special cwd");
                 assert!(
-                    display.to_string_lossy().starts_with(r"\\?\"),
-                    "verbatim prefix must stay for {suffix:?}: {display:?}"
+                    prepared.display.to_string_lossy().starts_with(r"\\?\"),
+                    "verbatim prefix must stay for {suffix:?}: {:?}",
+                    prepared.display
                 );
                 assert_eq!(
-                    local_object_identity(&display, true),
+                    local_object_identity(&prepared.display, true),
                     Some(special_id),
                     "prepared cwd for {suffix:?} must open the exact same object"
                 );
+                if let Some(ref short_dir) = prepared.process_cwd {
+                    assert!(fits_win32_current_dir(short_dir));
+                    assert_eq!(local_object_identity(short_dir, true), Some(special_id));
+                }
             }
 
             for keep in [
@@ -1755,6 +2378,541 @@ mod win {
             let matched =
                 shorten_verified_verbatim_with(&canon_plain, plain_id, |_| Some(plain_id));
             assert!(!matched.to_string_lossy().starts_with(r"\\?\"));
+        }
+
+        #[test]
+        fn win_new_console_spawn_detaches_redirected_parent_stdio() {
+            use std::os::windows::io::AsRawHandle as _;
+
+            const PROBE_DIR_ENV: &str = "FLEET_OPEN_IN_STDIO_PROBE_DIR";
+            const STD_INPUT_HANDLE: u32 = (-10i32).cast_unsigned();
+            const STD_OUTPUT_HANDLE: u32 = (-11i32).cast_unsigned();
+            const STD_ERROR_HANDLE: u32 = (-12i32).cast_unsigned();
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const STARTF_USESHOWWINDOW: u32 = 0x0000_0001;
+            const SW_HIDE: u16 = 0;
+
+            #[expect(
+                unsafe_code,
+                reason = "Win32 kernel32 test helpers inspect child console handles and wait for exit"
+            )]
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+                fn GetFileType(h_file: *mut c_void) -> u32;
+                fn GetConsoleMode(h_console_handle: *mut c_void, lp_mode: *mut u32) -> i32;
+                fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+                fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
+            }
+
+            let describe_stdio = || -> String {
+                let inspect = |std_id: u32| -> (u32, bool) {
+                    #[expect(
+                        unsafe_code,
+                        reason = "Query standard handle type and console mode inside test helper"
+                    )]
+                    // SAFETY: `GetStdHandle`, `GetFileType`, and `GetConsoleMode` accept any std handle ID/handle.
+                    unsafe {
+                        let handle = GetStdHandle(std_id);
+                        let file_type = GetFileType(handle);
+                        let mut mode = 0u32;
+                        let is_console = GetConsoleMode(handle, &raw mut mode) != 0;
+                        (file_type, is_console)
+                    }
+                };
+                let (in_ft, in_con) = inspect(STD_INPUT_HANDLE);
+                let (out_ft, out_con) = inspect(STD_OUTPUT_HANDLE);
+                let (err_ft, err_con) = inspect(STD_ERROR_HANDLE);
+                format!("in={in_ft},{in_con}\nout={out_ft},{out_con}\nerr={err_ft},{err_con}\n")
+            };
+
+            if let Some(probe_dir) = std::env::var_os(PROBE_DIR_ENV) {
+                let probe_dir = PathBuf::from(probe_dir);
+                let sentinel = probe_dir.join("spawned.flag");
+                if sentinel.exists() {
+                    std::fs::write(probe_dir.join("grandchild.txt"), describe_stdio())
+                        .expect("write grandchild stdio report");
+                    return;
+                }
+                std::fs::write(probe_dir.join("parent.txt"), describe_stdio())
+                    .expect("write parent stdio report");
+                std::fs::write(&sentinel, b"1").expect("write stage sentinel");
+
+                let exe = std::env::current_exe().expect("current_exe");
+                let child_args = vec![
+                    OsString::from("--exact"),
+                    OsString::from(
+                        "open_in::win::tests::win_new_console_spawn_detaches_redirected_parent_stdio",
+                    ),
+                ];
+                let proc_handle = spawn_new_console_process(
+                    &exe,
+                    &child_args,
+                    &probe_dir,
+                    CREATE_NEW_CONSOLE,
+                    STARTF_USESHOWWINDOW,
+                    SW_HIDE,
+                )
+                .expect("spawn hidden new-console grandchild");
+                let mut exit_code = 1u32;
+                #[expect(
+                    unsafe_code,
+                    reason = "Wait for hidden test child process before returning"
+                )]
+                // SAFETY: `proc_handle` is a valid owned process handle.
+                let wait_rc = unsafe {
+                    let rc = WaitForSingleObject(proc_handle.as_raw_handle(), 10_000);
+                    let _ = GetExitCodeProcess(proc_handle.as_raw_handle(), &raw mut exit_code);
+                    rc
+                };
+                assert_eq!(wait_rc, 0, "grandchild timed out");
+                assert_eq!(exit_code, 0, "grandchild exited with {exit_code}");
+                return;
+            }
+
+            let encoded = make_win32_command_line(
+                Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe"),
+                &[
+                    OsString::from("-NoExit"),
+                    OsString::from(r#"a "b" c\"#),
+                    OsString::from(""),
+                ],
+            )
+            .expect("encode command line");
+            let decoded = OsString::from_wide(&encoded[..encoded.len() - 1]);
+            assert_eq!(
+                decoded,
+                OsString::from(
+                    r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoExit "a \"b\" c\\" """#
+                )
+            );
+            assert!(
+                make_win32_command_line(Path::new(r#"C:\bad"exe.exe"#), &[]).is_none(),
+                "must reject embedded quote in executable path"
+            );
+            assert!(
+                make_win32_command_line(Path::new(r"C:\ok.exe"), &[OsString::from("a\0b")])
+                    .is_none(),
+                "must reject embedded NUL in argument"
+            );
+
+            let root = fleet_test_tempdir::tempdir().expect("tempdir");
+            let exe = std::env::current_exe().expect("current_exe");
+            let child = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "open_in::win::tests::win_new_console_spawn_detaches_redirected_parent_stdio",
+                ])
+                .current_dir(root.path())
+                .env(PROBE_DIR_ENV, root.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .expect("spawn redirected intermediate parent");
+            let output = child.wait_with_output().expect("wait for parent");
+            assert!(
+                output.status.success(),
+                "parent helper failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+
+            let parent_report = std::fs::read_to_string(root.path().join("parent.txt"))
+                .expect("read parent report");
+            assert_eq!(
+                parent_report, "in=3,false\nout=3,false\nerr=3,false\n",
+                "intermediate parent must have redirected pipe handles"
+            );
+
+            let grandchild_report = std::fs::read_to_string(root.path().join("grandchild.txt"))
+                .expect("read grandchild report");
+            assert_eq!(
+                grandchild_report, "in=2,true\nout=2,true\nerr=2,true\n",
+                "new-console child must receive fresh console handles, not parent pipes or NUL"
+            );
+        }
+
+        #[test]
+        fn win_long_worktree_cwd_uses_verified_short_path_or_argv_fallback_and_refuses_cwd_only_targets()
+         {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+            struct LongTreeGuard(PathBuf);
+            impl Drop for LongTreeGuard {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+
+            let root = fleet_test_tempdir::tempdir().expect("tempdir");
+            let canon_root = std::fs::canonicalize(root.path()).expect("canonical tempdir");
+            let long_anchor = canon_root.join("long_wt_root");
+            let mut long_dir = long_anchor.clone();
+            let segment = "sub_directory_segment_0123456789_abcdef";
+            while long_dir.as_os_str().encode_wide().count() < 280 {
+                long_dir = long_dir.join(segment);
+            }
+            std::fs::create_dir_all(&long_dir).expect("create >260-char worktree");
+            let _cleanup = LongTreeGuard(long_anchor);
+
+            let long_id = local_object_identity(&long_dir, true).expect("long dir identity");
+            let prepared_verbatim =
+                prepare_windows_cwd(&long_dir).expect("prepare verbatim long worktree");
+            assert!(
+                prepared_verbatim
+                    .display
+                    .to_string_lossy()
+                    .starts_with(r"\\?\")
+            );
+            assert_eq!(
+                local_object_identity(&prepared_verbatim.display, true),
+                Some(long_id)
+            );
+            if let Some(ref short_dir) = prepared_verbatim.process_cwd {
+                assert!(fits_win32_current_dir(short_dir));
+                assert_eq!(local_object_identity(short_dir, true), Some(long_id));
+            }
+
+            let non_verbatim_long =
+                PathBuf::from(win_fs::strip_verbatim(&long_dir.to_string_lossy()));
+            assert!(!non_verbatim_long.to_string_lossy().starts_with(r"\\?\"));
+            let prepared_plain = prepare_windows_cwd(&non_verbatim_long)
+                .expect("prepare non-verbatim long worktree");
+            assert_eq!(prepared_plain.display, prepared_verbatim.display);
+            assert_eq!(prepared_plain.process_cwd, prepared_verbatim.process_cwd);
+
+            // Deterministic seam checks for `resolve_verified_short_dir_with`.
+            let short_dir = root.path().join("SHORT~1");
+            std::fs::create_dir_all(&short_dir).expect("create short alias stand-in");
+            let short_verbatim = std::fs::canonicalize(&short_dir).expect("canonical short");
+            let short_plain = strip_short_verbatim_prefix(&short_verbatim);
+            let wrong_id = (long_id.0, long_id.1 ^ 1);
+            let verified_short = resolve_verified_short_dir_with(
+                &long_dir,
+                long_id,
+                |_| Some(short_verbatim.clone()),
+                |p| (p == short_plain).then_some(long_id),
+                |_| true,
+            );
+            assert_eq!(verified_short, Some(short_plain.clone()));
+
+            assert_eq!(
+                resolve_verified_short_dir_with(
+                    &long_dir,
+                    long_id,
+                    |_| Some(short_verbatim.clone()),
+                    |_| Some(wrong_id),
+                    |_| true,
+                ),
+                None,
+                "mismatched FileId must reject short path"
+            );
+            assert_eq!(
+                resolve_verified_short_dir_with(
+                    &long_dir,
+                    long_id,
+                    |_| Some(long_dir.clone()),
+                    |_| Some(long_id),
+                    |_| true,
+                ),
+                None,
+                "short spelling still over working-directory limit must be rejected"
+            );
+            assert_eq!(
+                resolve_verified_short_dir_with(
+                    &long_dir,
+                    long_id,
+                    |_| Some(PathBuf::from(r"Z:\SHORT~1")),
+                    |_| Some(long_id),
+                    |drive| !drive.eq_ignore_ascii_case(&b'Z'),
+                ),
+                None,
+                "remote drive short spelling must be rejected"
+            );
+
+            // Case (a): identity-verified short path works for all 15 targets.
+            let with_short = PreparedWinCwd {
+                display: prepared_verbatim.display.clone(),
+                process_cwd: Some(short_plain.clone()),
+            };
+            let fallback_dir = root.path().join("AppBin");
+            std::fs::create_dir_all(&fallback_dir).expect("create fallback app dir");
+            for candidate in WIN_CANDIDATES {
+                let exe = fallback_dir.join(candidate.exe_name);
+                let spec = build_launch_spec(
+                    candidate.id,
+                    candidate.name,
+                    &exe,
+                    &with_short,
+                    Some(&fallback_dir),
+                )
+                .expect("short path enables every target");
+                assert_eq!(spec.current_dir, short_plain);
+            }
+
+            // Case (b) & (c): no short path fits -> argv targets use safe short fallback,
+            // cwd-only targets refuse cleanly with a user-facing error.
+            let without_short = PreparedWinCwd {
+                display: prepared_verbatim.display.clone(),
+                process_cwd: None,
+            };
+            let roots = WinRoots {
+                system_root: system_windows_dir(),
+                local_app_data: None,
+                program_files: None,
+                program_files_x86: None,
+                path_dirs: Vec::new(),
+            };
+            for candidate in WIN_CANDIDATES {
+                let exe = fallback_dir.join(candidate.exe_name);
+                let chosen_fallback = fallback_short_dir(&exe, &roots, &without_short.display);
+                assert_eq!(chosen_fallback.as_deref(), Some(fallback_dir.as_path()));
+                let result = build_launch_spec(
+                    candidate.id,
+                    candidate.name,
+                    &exe,
+                    &without_short,
+                    chosen_fallback.as_deref(),
+                );
+                match candidate.id {
+                    "windows-terminal" | "pwsh" | "powershell" | "git-bash" => {
+                        assert!(
+                            matches!(result, Err(LaunchError::Failed(ref msg)) if msg.contains(candidate.name)),
+                            "cwd-only target {} must refuse cleanly: {result:?}",
+                            candidate.id
+                        );
+                    }
+                    "alacritty" => {
+                        let spec = result.expect("alacritty accepts full path in argv");
+                        assert_eq!(spec.current_dir, fallback_dir);
+                        assert!(fits_win32_current_dir(&spec.current_dir));
+                        assert_eq!(
+                            spec.args,
+                            vec![
+                                OsString::from("--working-directory"),
+                                without_short.display.as_os_str().to_owned()
+                            ]
+                        );
+                    }
+                    _ => {
+                        let spec = result.expect("argv target accepts full path in argv");
+                        assert_eq!(spec.current_dir, fallback_dir);
+                        assert!(fits_win32_current_dir(&spec.current_dir));
+                        assert_eq!(
+                            spec.args,
+                            vec![without_short.display.as_os_str().to_owned()]
+                        );
+                    }
+                }
+            }
+
+            // Runtime proof: spawning with the fallback dir succeeds while spawning with
+            // the >260-char verbatim worktree as `current_dir` fails at `CreateProcessW`.
+            let exe = std::env::current_exe().expect("current_exe");
+            let ok_spawn = Command::new(&exe)
+                .arg("--list")
+                .current_dir(&fallback_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .expect("spawn with safe short fallback current_dir");
+            assert!(ok_spawn.success());
+
+            let bad_spawn = Command::new(&exe)
+                .arg("--list")
+                .current_dir(&without_short.display)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+            assert!(
+                bad_spawn.is_err(),
+                "spawning directly with >260-char verbatim current_dir must fail"
+            );
+        }
+
+        #[test]
+        fn win_reparse_chain_rejects_unc_and_remote_targets_before_canonicalize() {
+            const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+            const FILE_ATTR_NORMAL: u32 = 0x0080;
+            const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+
+            let mut local_only = |drive: u8| !drive.eq_ignore_ascii_case(&b'Z');
+
+            // Direct file symlink to UNC share and raw NT redirector namespaces.
+            for remote_target in [
+                r"\\server\share\pwsh.exe",
+                r"\??\UNC\server\share\pwsh.exe",
+                r"\Device\Mup\server\share\pwsh.exe",
+            ] {
+                assert!(
+                    !is_local_reparse_chain_with(
+                        Path::new(r"C:\Bin\pwsh.exe"),
+                        MAX_REPARSE_DEPTH,
+                        &mut |p| {
+                            Some(if p == Path::new(r"C:\Bin\pwsh.exe") {
+                                FILE_ATTRIBUTE_REPARSE_POINT
+                            } else {
+                                FILE_ATTRIBUTE_DIRECTORY
+                            })
+                        },
+                        &mut |_| Some(PathBuf::from(remote_target)),
+                        &mut |_| None,
+                        &mut local_only,
+                    ),
+                    "must reject remote target {remote_target}"
+                );
+            }
+
+            // Intermediate directory symlink to UNC share.
+            assert!(!is_local_reparse_chain_with(
+                Path::new(r"C:\Bin\RemoteLink\pwsh.exe"),
+                MAX_REPARSE_DEPTH,
+                &mut |p| {
+                    Some(if p == Path::new(r"C:\Bin\RemoteLink") {
+                        FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY
+                    } else {
+                        FILE_ATTRIBUTE_DIRECTORY
+                    })
+                },
+                &mut |_| Some(PathBuf::from(r"\\?\UNC\server\share")),
+                &mut |_| None,
+                &mut local_only,
+            ));
+
+            // Chained local symlink -> remote mapped drive.
+            assert!(!is_local_reparse_chain_with(
+                Path::new(r"C:\Bin\hop1.exe"),
+                MAX_REPARSE_DEPTH,
+                &mut |p| {
+                    if p == Path::new(r"C:\Bin\hop1.exe") || p == Path::new(r"C:\Bin\hop2.exe") {
+                        Some(FILE_ATTRIBUTE_REPARSE_POINT)
+                    } else {
+                        Some(FILE_ATTRIBUTE_DIRECTORY)
+                    }
+                },
+                &mut |p| {
+                    if p == Path::new(r"C:\Bin\hop1.exe") {
+                        Some(PathBuf::from("hop2.exe"))
+                    } else if p == Path::new(r"C:\Bin\hop2.exe") {
+                        Some(PathBuf::from(r"Z:\Remote\pwsh.exe"))
+                    } else {
+                        None
+                    }
+                },
+                &mut |_| None,
+                &mut local_only,
+            ));
+
+            // Symlink cycle terminates cleanly at depth limit.
+            assert!(!is_local_reparse_chain_with(
+                Path::new(r"C:\Bin\loop_a.exe"),
+                MAX_REPARSE_DEPTH,
+                &mut |p| {
+                    if p == Path::new(r"C:\Bin\loop_a.exe") || p == Path::new(r"C:\Bin\loop_b.exe")
+                    {
+                        Some(FILE_ATTRIBUTE_REPARSE_POINT)
+                    } else {
+                        Some(FILE_ATTRIBUTE_DIRECTORY)
+                    }
+                },
+                &mut |p| {
+                    if p == Path::new(r"C:\Bin\loop_a.exe") {
+                        Some(PathBuf::from(r"C:\Bin\loop_b.exe"))
+                    } else {
+                        Some(PathBuf::from(r"C:\Bin\loop_a.exe"))
+                    }
+                },
+                &mut |_| None,
+                &mut local_only,
+            ));
+
+            // Unreadable DFS and surrogate tags fail closed; local cloud placeholder continues.
+            assert!(!is_local_reparse_chain_with(
+                Path::new(r"C:\Bin\dfs_dir\pwsh.exe"),
+                MAX_REPARSE_DEPTH,
+                &mut |p| {
+                    Some(if p == Path::new(r"C:\Bin\dfs_dir") {
+                        FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY
+                    } else {
+                        FILE_ATTRIBUTE_DIRECTORY
+                    })
+                },
+                &mut |_| None,
+                &mut |_| Some(IO_REPARSE_TAG_DFS),
+                &mut local_only,
+            ));
+            assert!(is_local_reparse_chain_with(
+                Path::new(r"C:\OneDrive\repo"),
+                MAX_REPARSE_DEPTH,
+                &mut |p| {
+                    Some(if p == Path::new(r"C:\OneDrive") {
+                        FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY
+                    } else {
+                        FILE_ATTRIBUTE_DIRECTORY
+                    })
+                },
+                &mut |_| None,
+                &mut |_| Some(IO_REPARSE_TAG_CLOUD),
+                &mut local_only,
+            ));
+
+            // Valid relative local symlink chain resolves and succeeds.
+            assert!(is_local_reparse_chain_with(
+                Path::new(r"C:\Apps\Shims\pwsh.exe"),
+                MAX_REPARSE_DEPTH,
+                &mut |p| {
+                    if p == Path::new(r"C:\Apps\Shims\pwsh.exe") {
+                        Some(FILE_ATTRIBUTE_REPARSE_POINT)
+                    } else if p == Path::new(r"C:\Apps\Real\pwsh.exe") {
+                        Some(FILE_ATTR_NORMAL)
+                    } else {
+                        Some(FILE_ATTRIBUTE_DIRECTORY)
+                    }
+                },
+                &mut |p| {
+                    (p == Path::new(r"C:\Apps\Shims\pwsh.exe"))
+                        .then(|| PathBuf::from(r"..\Real\pwsh.exe"))
+                },
+                &mut |_| None,
+                &mut local_only,
+            ));
+
+            // Real filesystem symlink-to-UNC check (rejected before canonicalize).
+            let root = fleet_test_tempdir::tempdir().expect("tempdir");
+            let unc_exe_link = root.path().join("pwsh.exe");
+            match std::os::windows::fs::symlink_file(r"\\192.0.2.1\share\pwsh.exe", &unc_exe_link) {
+                Ok(()) => {
+                    assert!(!is_local_reparse_chain(&unc_exe_link));
+                    let pwsh_candidate = WIN_CANDIDATES
+                        .iter()
+                        .find(|entry| entry.id == "pwsh")
+                        .expect("pwsh candidate");
+                    let roots = WinRoots {
+                        system_root: None,
+                        local_app_data: None,
+                        program_files: None,
+                        program_files_x86: None,
+                        path_dirs: vec![root.path().to_path_buf()],
+                    };
+                    assert!(matches!(
+                        validate_candidate_with_roots(pwsh_candidate, &unc_exe_link, &roots),
+                        Err(LaunchError::Unavailable)
+                    ));
+
+                    let unc_dir_link = root.path().join("unc_wt");
+                    std::os::windows::fs::symlink_dir(r"\\192.0.2.1\share", &unc_dir_link)
+                        .expect("create UNC dir symlink");
+                    assert!(!is_local_reparse_chain(&unc_dir_link));
+                    assert!(prepare_windows_cwd(&unc_dir_link).is_err());
+                }
+                Err(error) if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {}
+                Err(error) => panic!("unexpected symlink_file error: {error}"),
+            }
         }
     }
 }
