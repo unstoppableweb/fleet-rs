@@ -193,7 +193,11 @@ mod win_browser {
         Ok(wide)
     }
 
-    fn shell_execute_open(verb: &[u16], target: &[u16]) -> io::Result<()> {
+    pub(super) const fn open_verb() -> &'static [u16] {
+        OPEN_VERB
+    }
+
+    pub(super) fn shell_execute_open(verb: &[u16], target: &[u16]) -> io::Result<()> {
         // SAFETY: Both `verb` and `target` are NUL-terminated UTF-16 slices
         // valid for the duration of `ShellExecuteW`, and null pointers indicate
         // no parent HWND, parameters, or working directory.
@@ -235,14 +239,52 @@ pub(crate) fn open_browser_url(url: &str) -> io::Result<()> {
     win_browser::open_http_url(url)
 }
 
+#[cfg(windows)]
+fn note_browser_open_error(error: &io::Error) {
+    crate::out::note(&format!(
+        "could not open a browser ({error}); use the authorization URL printed above"
+    ));
+}
+
+#[cfg(windows)]
+fn open_authorization_url_with(
+    url: &str,
+    launch: impl FnOnce(&[u16], &[u16]) -> io::Result<()> + Send + 'static,
+    on_error: impl Fn(&io::Error) + Send + Sync + 'static,
+) -> Option<thread::JoinHandle<()>> {
+    let target = match win_browser::validate_http_url(url) {
+        Ok(target) => target,
+        Err(reason) => {
+            let error = io::Error::new(io::ErrorKind::InvalidInput, reason);
+            on_error(&error);
+            return None;
+        }
+    };
+    let on_error = std::sync::Arc::new(on_error);
+    let on_error_bg = on_error.clone();
+    match thread::Builder::new()
+        .name("fleet-browser-open".to_owned())
+        .spawn(move || {
+            if let Err(error) = launch(win_browser::open_verb(), &target) {
+                on_error_bg(&error);
+            }
+        }) {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            on_error(&error);
+            None
+        }
+    }
+}
+
 pub(crate) fn open_authorization_url(url: &str) {
     #[cfg(windows)]
     {
-        if let Err(error) = open_browser_url(url) {
-            crate::out::note(&format!(
-                "could not open a browser ({error}); use the authorization URL printed above"
-            ));
-        }
+        let _ = open_authorization_url_with(
+            url,
+            win_browser::shell_execute_open,
+            note_browser_open_error,
+        );
     }
     #[cfg(not(windows))]
     {
@@ -347,5 +389,90 @@ mod win_browser_tests {
         })
         .unwrap_err();
         assert!(!err.to_string().contains("once-only-xyz"), "{err}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_open_authorization_url_is_non_blocking_and_validates_synchronously() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+
+        let url = "https://example.com/desktop-auth?token=once-only-nonblocking";
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let released_cleanly = Arc::new(AtomicBool::new(false));
+        let released_for_thread = released_cleanly.clone();
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let errors_for_thread = errors.clone();
+
+        let handle = super::open_authorization_url_with(
+            url,
+            move |_verb, _target| {
+                let _ = started_tx.send(());
+                if release_rx.recv_timeout(Duration::from_secs(2)).is_ok() {
+                    released_for_thread.store(true, Ordering::SeqCst);
+                }
+                Err(std::io::Error::other("ShellExecuteW failed with code 5"))
+            },
+            move |error| {
+                errors_for_thread.lock().unwrap().push(error.to_string());
+            },
+        )
+        .expect("valid URL spawns detached browser-open thread");
+
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("browser-open thread enters launcher");
+
+        // Ctrl-C cancellation completes while the browser launcher thread remains blocked.
+        let (_cb_tx, cb_rx) = tokio::sync::mpsc::channel(1);
+        let outcome = super::drive(
+            std::future::pending::<fleet_client::Result<&'static str>>(),
+            |_cb| async { Ok("finished") },
+            || async { "cancelled" },
+            cb_rx,
+            std::future::ready(Ok(())),
+            "wait",
+            "finish",
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, "cancelled");
+        assert!(
+            !handle.is_finished(),
+            "launcher thread should remain blocked while Ctrl-C cancels sign-in"
+        );
+
+        release_tx.send(()).unwrap();
+        handle.join().unwrap();
+        assert!(
+            released_cleanly.load(Ordering::SeqCst),
+            "launcher thread must be released by caller after non-blocking return"
+        );
+        let recorded = errors.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].contains("ShellExecuteW failed with code 5"));
+        assert!(!recorded[0].contains("once-only-nonblocking"));
+
+        // Invalid URL fails synchronously without spawning a thread or invoking the launcher.
+        let invoked = Arc::new(AtomicBool::new(false));
+        let invoked_cb = invoked.clone();
+        let sync_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sync_errors_cb = sync_errors.clone();
+        let invalid = super::open_authorization_url_with(
+            "javascript:alert(1)",
+            move |_, _| {
+                invoked_cb.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            move |error| {
+                sync_errors_cb.lock().unwrap().push(error.to_string());
+            },
+        );
+        assert!(invalid.is_none());
+        assert!(!invoked.load(Ordering::SeqCst));
+        let recorded_sync = sync_errors.lock().unwrap();
+        assert_eq!(recorded_sync.len(), 1);
+        assert!(!recorded_sync[0].contains("javascript:alert(1)"));
     }
 }
