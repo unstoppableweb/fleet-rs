@@ -15,7 +15,7 @@
 //! the corresponding scanned configuration for its non-secret auth settings.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read as _;
 use std::path::Path;
 
@@ -29,7 +29,7 @@ use super::credentials::{
     is_env_reference, is_header_flag, is_secret_flag, looks_like_credential, redact_url,
     shell_tokens,
 };
-use super::files::{Loaded, Notes, is_safe_segment, read_versioned};
+use super::files::{Loaded, Notes, is_link_meta, is_safe_segment, read_versioned};
 use super::model::{McpConfig, McpDefinition, McpIndex, McpOAuth, McpServerFile, Secret};
 use crate::source::{Intent, McpIntent, McpSpec, SourceItem, slugify};
 
@@ -43,7 +43,12 @@ const MAX_PLUGIN_NAME: usize = 64;
 /// Reads every MCP server under `root`.
 pub(super) fn scan(root: &Path, notes: &mut Notes) -> Vec<SourceItem> {
     let dir = root.join("mcp-servers");
-    if !dir.is_dir() {
+    #[cfg(windows)]
+    if super::files::open_dir_no_follow(&dir).is_err() {
+        return Vec::new();
+    }
+    #[cfg(not(windows))]
+    if !is_real_directory(&dir) {
         return Vec::new();
     }
     let mut files = Vec::new();
@@ -771,27 +776,38 @@ pub(super) fn migrations(
 }
 
 fn safe_staging_path(staging: &Path) -> bool {
-    // The staging directory is `<FLEET_HOME>/imports/canopy`; reject symlinks
-    // in those three path components so a reader cannot be redirected into
-    // Canopy's data or a user's checkout.
-    staging.ancestors().take(3).all(is_real_directory)
+    #[cfg(windows)]
+    {
+        super::files::open_dir_no_follow(staging).is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        // The staging directory is `<FLEET_HOME>/imports/canopy`; reject symlinks
+        // in those three path components so a reader cannot be redirected into
+        // Canopy's data or a user's checkout.
+        staging.ancestors().take(3).all(is_real_directory)
+    }
 }
 
 fn is_real_directory(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir() && !is_link_meta(&metadata))
 }
 
+#[cfg(not(windows))]
 fn is_regular_file(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file() && !is_link_meta(&metadata))
 }
 
 fn read_json_file(path: &Path) -> Option<Value> {
-    if !is_regular_file(path) {
-        return None;
-    }
-    let mut file = File::open(path).ok()?;
+    #[cfg(windows)]
+    let mut file = super::files::open_regular_no_follow(path).ok()?;
+    #[cfg(not(windows))]
+    let mut file = {
+        if !is_regular_file(path) {
+            return None;
+        }
+        fs::File::open(path).ok()?
+    };
     let metadata = file.metadata().ok()?;
     let limit = super::files::MAX_JSON_BYTES;
     if !metadata.is_file() || metadata.len() > limit {

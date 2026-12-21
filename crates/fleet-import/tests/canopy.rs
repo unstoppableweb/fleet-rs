@@ -739,6 +739,10 @@ fn detection_finds_each_channel_once() {
     home.install("cache-v1", "elsewhere");
     let env = DetectEnv {
         home: Some(home.path().to_path_buf()),
+        #[cfg(windows)]
+        app_data: None,
+        #[cfg(windows)]
+        local_app_data: None,
         data_dir_override: Some(home.root()),
         extra_roots: vec![home.path().join("elsewhere"), home.root()],
     };

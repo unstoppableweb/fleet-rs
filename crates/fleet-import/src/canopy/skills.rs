@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use fleet_core::import::{ImportFact, ImportItemId, ImportItemKind, ImportNote};
 use fleet_plugins::parse_frontmatter;
 
-use super::files::{Loaded, Notes, is_dir, is_safe_segment, read_head, read_plain, read_versioned};
+use super::files::{
+    Loaded, Notes, is_dir, is_link_meta, is_safe_segment, read_head, read_plain, read_versioned,
+};
 use super::model::{LockEntry, SkillsLock, SourceJson};
 use crate::source::{Intent, SkillIntent, SourceItem, slugify};
 
@@ -42,6 +44,14 @@ const MAX_SKILL_NAME: usize = 64;
 /// Reads every skill under `root`.
 pub(super) fn scan(root: &Path, notes: &mut Notes) -> Vec<SourceItem> {
     let skills_dir = root.join("skills");
+    #[cfg(windows)]
+    if super::files::open_dir_no_follow(&skills_dir).is_err() {
+        return Vec::new();
+    }
+    #[cfg(not(windows))]
+    if is_symlink(&skills_dir) {
+        return Vec::new();
+    }
     let Ok(entries) = fs::read_dir(&skills_dir) else {
         return Vec::new();
     };
@@ -78,7 +88,16 @@ pub(super) fn scan(root: &Path, notes: &mut Notes) -> Vec<SourceItem> {
 
 /// How many skills `root` holds, without reading any of them (detection).
 pub(super) fn count(root: &Path) -> usize {
-    let Ok(entries) = fs::read_dir(root.join("skills")) else {
+    let skills_dir = root.join("skills");
+    #[cfg(windows)]
+    if super::files::open_dir_no_follow(&skills_dir).is_err() {
+        return 0;
+    }
+    #[cfg(not(windows))]
+    if is_symlink(&skills_dir) {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(&skills_dir) else {
         return 0;
     };
     let mut total = 0;
@@ -86,15 +105,20 @@ pub(super) fn count(root: &Path) -> usize {
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with('.') || is_builtin(&name) || !is_dir(&path) {
+        if name.starts_with('.') || is_builtin(&name) || is_symlink(&path) || !is_dir(&path) {
             continue;
         }
-        if path.join("SKILL.md").is_file() {
+        if !is_symlink(&path.join("SKILL.md")) && path.join("SKILL.md").is_file() {
             total += 1;
         } else if let Ok(children) = fs::read_dir(&path) {
             total += children
                 .filter_map(Result::ok)
-                .filter(|c| c.path().join("SKILL.md").is_file())
+                .filter(|c| {
+                    let cp = c.path();
+                    !is_symlink(&cp)
+                        && !is_symlink(&cp.join("SKILL.md"))
+                        && cp.join("SKILL.md").is_file()
+                })
                 .count();
         }
     }
@@ -148,6 +172,11 @@ struct Source {
 }
 
 fn source_items(dir_name: &str, dir: &Path, lock: &Lock, notes: &mut Notes) -> Vec<SourceItem> {
+    let source_linked = is_symlink(dir);
+    #[cfg(windows)]
+    if source_linked {
+        return Vec::new();
+    }
     let rel = format!("skills/{dir_name}/source.json");
     let meta: SourceJson = read_plain(&dir.join("source.json"), &rel, notes)
         .found()
@@ -168,12 +197,19 @@ fn source_items(dir_name: &str, dir: &Path, lock: &Lock, notes: &mut Notes) -> V
     let Ok(children) = fs::read_dir(dir) else {
         return Vec::new();
     };
-    let source_linked = is_symlink(dir);
     let mut skills: Vec<(String, PathBuf)> = children
         .filter_map(Result::ok)
-        .filter(|e| is_dir(&e.path()))
         .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
-        .filter(|(_, path)| path.join("SKILL.md").is_file())
+        .filter(|(_, path)| {
+            #[cfg(windows)]
+            if is_symlink(path) {
+                use std::os::windows::fs::MetadataExt as _;
+                return fs::symlink_metadata(path).is_ok_and(|m| {
+                    (m.file_attributes() & fleet_core::win_fs::FILE_ATTRIBUTE_DIRECTORY) != 0
+                });
+            }
+            is_dir(path) && path.join("SKILL.md").is_file()
+        })
         .collect();
     skills.sort();
     skills
@@ -318,9 +354,9 @@ fn valid_skill_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-/// Whether `path` is itself a symbolic link (not what it points at).
+/// Whether `path` is itself a symbolic link or Windows reparse point.
 fn is_symlink(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+    fs::symlink_metadata(path).is_ok_and(|m| is_link_meta(&m))
 }
 
 /// `source_linked`: the directory holding the skill is a symbolic link.
@@ -422,13 +458,17 @@ fn count_files(dir: &Path) -> (usize, bool) {
             if seen > MAX_COUNTED_ENTRIES {
                 return (count, true);
             }
+            let child = entry.path();
+            if is_symlink(&child) {
+                continue;
+            }
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
             if kind.is_file() {
                 count += 1;
             } else if kind.is_dir() && depth < MAX_COUNT_DEPTH {
-                stack.push((entry.path(), depth + 1));
+                stack.push((child, depth + 1));
             }
         }
     }

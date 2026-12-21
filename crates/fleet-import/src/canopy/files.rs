@@ -62,11 +62,46 @@ impl<T> Loaded<T> {
     }
 }
 
+#[cfg(windows)]
+pub(super) fn open_regular_no_follow(path: &Path) -> std::io::Result<File> {
+    if !crate::source::is_valid_env_root(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path must be an absolute local drive path",
+        ));
+    }
+    let abs = std::path::absolute(path)?;
+    fleet_core::win_fs::open_file_walk_no_follow(
+        &abs,
+        fleet_core::win_fs::FILE_GENERIC_READ,
+        fleet_core::win_fs::SHARE_ALL,
+    )
+}
+
+#[cfg(windows)]
+pub(super) fn open_dir_no_follow(path: &Path) -> std::io::Result<File> {
+    if !crate::source::is_valid_env_root(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path must be an absolute local drive path",
+        ));
+    }
+    let abs = std::path::absolute(path)?;
+    fleet_core::win_fs::open_dir_walk_no_follow(&abs)
+}
+
 /// Reads `path` as JSON (at most [`MAX_JSON_BYTES`]).
 fn read_value(path: &Path) -> Result<Option<Value>, String> {
-    let mut file = match File::open(path) {
+    #[cfg(windows)]
+    let opened = open_regular_no_follow(path);
+    #[cfg(not(windows))]
+    let opened = File::open(path);
+    let mut file = match opened {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::IsADirectory => {
+            return Err("is not a regular file".into());
+        }
         Err(e) => return Err(format!("could not be read ({})", e.kind())),
     };
     let meta = file
@@ -184,6 +219,9 @@ pub(super) fn read_plain<T: DeserializeOwned>(
 
 /// Reads the first `limit` bytes of a text file (front matter), lossily.
 pub(super) fn read_head(path: &Path, limit: u64) -> Option<String> {
+    #[cfg(windows)]
+    let file = open_regular_no_follow(path).ok()?;
+    #[cfg(not(windows))]
     let file = File::open(path).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
@@ -196,6 +234,20 @@ pub(super) fn read_head(path: &Path, limit: u64) -> Option<String> {
 /// Whether `path` is an existing directory (symlinks followed).
 pub(super) fn is_dir(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+/// Whether `meta` describes a symbolic link or Windows reparse point.
+pub(super) fn is_link_meta(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & fleet_core::win_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 /// Whether `name` is safe as one path segment taken from a data file.

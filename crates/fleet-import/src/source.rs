@@ -14,6 +14,7 @@
 //! MCP values become unfilled slots inside the reader.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -30,6 +31,12 @@ use fleet_core::mcp_servers::{McpAuth, SecretSlot};
 pub struct DetectEnv {
     /// The user's home directory.
     pub home: Option<PathBuf>,
+    /// The user's roaming application data directory (`APPDATA`).
+    #[cfg(windows)]
+    pub app_data: Option<PathBuf>,
+    /// The user's local application data directory (`LOCALAPPDATA`).
+    #[cfg(windows)]
+    pub local_app_data: Option<PathBuf>,
     /// A data-directory override the tool itself honours
     /// (`CANOPY_DATA_DIR`).
     pub data_dir_override: Option<PathBuf>,
@@ -37,21 +44,47 @@ pub struct DetectEnv {
     pub extra_roots: Vec<PathBuf>,
 }
 
+#[cfg(windows)]
+pub(crate) fn is_valid_env_root(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    path.is_absolute()
+        && matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        )
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_valid_env_root(path: &Path) -> bool {
+    path.is_absolute()
+}
+
 impl DetectEnv {
     /// The environment of this process, plus `extra_roots`.
     #[must_use]
     pub fn from_process(extra_roots: Vec<PathBuf>) -> Self {
-        let var = |name: &str| {
-            std::env::var_os(name)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        };
+        Self::from_lookup(extra_roots, |name| std::env::var_os(name))
+    }
+
+    fn from_lookup(extra_roots: Vec<PathBuf>, lookup: impl Fn(&str) -> Option<OsString>) -> Self {
+        let var = |name: &str| lookup(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+        #[cfg(windows)]
+        let home = var("USERPROFILE")
+            .filter(|p| is_valid_env_root(p))
+            .or_else(|| var("HOME").filter(|p| is_valid_env_root(p)));
+        #[cfg(not(windows))]
+        let home = var("HOME").or_else(|| var("USERPROFILE"));
         Self {
-            home: var("HOME").or_else(|| var("USERPROFILE")),
-            data_dir_override: var("CANOPY_DATA_DIR").filter(|p| p.is_absolute()),
+            home,
+            #[cfg(windows)]
+            app_data: var("APPDATA").filter(|p| is_valid_env_root(p)),
+            #[cfg(windows)]
+            local_app_data: var("LOCALAPPDATA").filter(|p| is_valid_env_root(p)),
+            data_dir_override: var("CANOPY_DATA_DIR").filter(|p| is_valid_env_root(p)),
             extra_roots: extra_roots
                 .into_iter()
-                .filter(|p| p.is_absolute())
+                .filter(|p| is_valid_env_root(p))
                 .collect(),
         }
     }
@@ -251,16 +284,46 @@ pub struct WorktreeLabels {
     by_path: HashMap<PathBuf, WorktreeLabel>,
 }
 
+#[cfg(windows)]
+fn worktree_label_key(path: &Path) -> PathBuf {
+    let stripped = fleet_core::win_fs::strip_verbatim(&path.to_string_lossy()).replace('/', r"\");
+    let trimmed = stripped.trim_end_matches('\\');
+    let normalized = if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        format!(r"{trimmed}\")
+    } else if trimmed.is_empty() && !stripped.is_empty() {
+        r"\".to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    PathBuf::from(normalized.to_lowercase())
+}
+
 impl WorktreeLabels {
     /// Records a label for a checkout directory.
     pub fn insert(&mut self, path: PathBuf, label: WorktreeLabel) {
-        self.by_path.insert(path, label);
+        #[cfg(windows)]
+        let key = {
+            let normalized = worktree_label_key(&path);
+            drop(path);
+            normalized
+        };
+        #[cfg(not(windows))]
+        let key = path;
+        self.by_path.insert(key, label);
     }
 
     /// The label of the checkout at `path`, if the source's user gave it one.
     #[must_use]
     pub fn get(&self, path: &Path) -> Option<&WorktreeLabel> {
-        self.by_path.get(path)
+        #[cfg(windows)]
+        {
+            let key = worktree_label_key(path);
+            self.by_path.get(&key)
+        }
+        #[cfg(not(windows))]
+        {
+            self.by_path.get(path)
+        }
     }
 
     /// Folds `other` in; a label already here wins.
@@ -435,5 +498,65 @@ mod tests {
                 .to_item(ImportState::AlreadyImported, None, None, 0)
                 .selected
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_worktree_labels_match_across_case_slashes_and_verbatim() {
+        let label = WorktreeLabel::fit("Feature Worktree").unwrap();
+        let mut labels = WorktreeLabels::default();
+        labels.insert(PathBuf::from(r"\\?\C:\Dev\Repo\Worktree\"), label.clone());
+        assert_eq!(labels.get(Path::new(r"C:\Dev\Repo\Worktree")), Some(&label));
+        assert_eq!(labels.get(Path::new("c:/dev/repo/worktree")), Some(&label));
+        assert_eq!(labels.get(Path::new(r"C:\DEV\REPO\WORKTREE")), Some(&label));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_detect_env_reads_appdata_and_ignores_invalid_values() {
+        let extra_unicode = PathBuf::from("D:\\Extra\\\u{00dc}ser");
+        let env = DetectEnv::from_lookup(
+            vec![
+                PathBuf::from("relative"),
+                PathBuf::from(r"\\server\share\canopy"),
+                PathBuf::from(r"\\.\C:\device"),
+                extra_unicode.clone(),
+            ],
+            |name| match name {
+                "USERPROFILE" => Some(OsString::from(r"C:\Users\alice")),
+                "HOME" => Some(OsString::from(r"C:\msys\alice")),
+                "APPDATA" => Some(OsString::from(r"C:\Users\alice\AppData\Roaming")),
+                "LOCALAPPDATA" => Some(OsString::from(r"C:\Users\alice\AppData\Local")),
+                "CANOPY_DATA_DIR" => Some(OsString::from("relative/override")),
+                _ => None,
+            },
+        );
+        assert_eq!(env.home.as_deref(), Some(Path::new(r"C:\Users\alice")));
+        assert_eq!(
+            env.app_data.as_deref(),
+            Some(Path::new(r"C:\Users\alice\AppData\Roaming"))
+        );
+        assert_eq!(
+            env.local_app_data.as_deref(),
+            Some(Path::new(r"C:\Users\alice\AppData\Local"))
+        );
+        assert_eq!(env.data_dir_override, None);
+        assert_eq!(env.extra_roots, vec![extra_unicode]);
+
+        let fallback = DetectEnv::from_lookup(Vec::new(), |name| match name {
+            "USERPROFILE" => Some(OsString::from(r"relative\profile")),
+            "HOME" => Some(OsString::from(r"C:\FallbackHome")),
+            "APPDATA" => Some(OsString::from("")),
+            "LOCALAPPDATA" => Some(OsString::from(r"\\server\share\local")),
+            "CANOPY_DATA_DIR" => Some(OsString::from(r"\\server\share\override")),
+            _ => None,
+        });
+        assert_eq!(
+            fallback.home.as_deref(),
+            Some(Path::new(r"C:\FallbackHome"))
+        );
+        assert_eq!(fallback.app_data, None);
+        assert_eq!(fallback.local_app_data, None);
+        assert_eq!(fallback.data_dir_override, None);
     }
 }
