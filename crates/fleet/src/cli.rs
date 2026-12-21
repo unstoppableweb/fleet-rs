@@ -225,17 +225,23 @@ pub(crate) enum BenchCommand {
 /// Which reaper `fleet-proc` uses (see `FLEET_PROC_REAPER`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum ReaperArg {
-    /// Both, one after the other (`procs` only; on macOS: tokio, then kqueue).
+    /// Both, one after the other (`procs` only; on macOS: tokio, then kqueue; on Windows: windows job once).
     Both,
-    /// The platform's best (kqueue on macOS, pidfd on Linux).
+    /// The platform's best (kqueue on macOS, pidfd on Linux, windows job on Windows).
     Auto,
-    /// Force tokio's reaper (SIGCHLD-driven on macOS).
+    /// Force tokio's reaper (SIGCHLD-driven on macOS; uses windows job on Windows).
     Tokio,
 }
 
 #[cfg(any(unix, windows))]
 impl ReaperArg {
     pub(crate) const fn as_str(self) -> &'static str {
+        #[cfg(windows)]
+        {
+            let _ = self;
+            "windows job"
+        }
+        #[cfg(not(windows))]
         match self {
             Self::Both | Self::Auto => "auto",
             Self::Tokio => "tokio",

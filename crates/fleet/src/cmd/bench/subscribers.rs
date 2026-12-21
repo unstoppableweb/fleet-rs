@@ -319,18 +319,101 @@ impl Stalled {
 }
 
 #[cfg(unix)]
-fn read_private_bytes(path: &std::path::Path) -> io::Result<Vec<u8>> {
+#[expect(
+    clippy::unused_async,
+    reason = "matches the deadline-aware Windows reader signature"
+)]
+async fn read_private_bytes_until(
+    path: &std::path::Path,
+    _deadline: tokio::time::Instant,
+) -> io::Result<Vec<u8>> {
     std::fs::read(path)
 }
 
 #[cfg(windows)]
-fn read_private_bytes(path: &std::path::Path) -> io::Result<Vec<u8>> {
+const MAX_RUNTIME_FILE_BYTES: u64 = 64 * 1024;
+
+#[cfg(windows)]
+fn read_private_bytes_checked(
+    path: &std::path::Path,
+    active: &dyn Fn() -> bool,
+) -> io::Result<Vec<u8>> {
     use std::io::Read as _;
 
-    let mut file = fleet_core::win_ipc_acl::open_private_read(path)?;
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf)?;
-    Ok(buf)
+    let timeout = || io::Error::new(io::ErrorKind::TimedOut, "runtime file read timed out");
+    let too_big = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "runtime file exceeds size limit",
+        )
+    };
+    if !active() {
+        return Err(timeout());
+    }
+    let mut file = fleet_core::win_ipc_acl::open_private_read_no_retry_checked(path, active)?;
+    if !active() {
+        return Err(timeout());
+    }
+    let len = file.metadata()?.len();
+    if len > MAX_RUNTIME_FILE_BYTES {
+        return Err(too_big());
+    }
+    let cap = usize::try_from(len).unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    let mut chunk = [0u8; 8192];
+    loop {
+        if !active() {
+            return Err(timeout());
+        }
+        match file.read(&mut chunk)? {
+            0 => return Ok(buf),
+            n => {
+                if u64::try_from(buf.len().saturating_add(n)).unwrap_or(u64::MAX)
+                    > MAX_RUNTIME_FILE_BYTES
+                {
+                    return Err(too_big());
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn read_private_bytes_until(
+    path: &std::path::Path,
+    deadline: tokio::time::Instant,
+) -> io::Result<Vec<u8>> {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let timeout = || io::Error::new(io::ErrorKind::TimedOut, "runtime file read timed out");
+    let mut delay = Duration::from_millis(2);
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(timeout());
+        }
+        let std_dl = Instant::now() + deadline.saturating_duration_since(now);
+        let owned = path.to_path_buf();
+        let read_fut = tokio::task::spawn_blocking(move || {
+            let active = || Instant::now() < std_dl;
+            read_private_bytes_checked(&owned, &active)
+        });
+        let Ok(joined) = tokio::time::timeout_at(deadline, read_fut).await else {
+            return Err(timeout());
+        };
+        let res = joined.map_err(|e| io::Error::other(format!("runtime file reader task: {e}")))?;
+        match res {
+            Err(err)
+                if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                let next = (tokio::time::Instant::now() + delay).min(deadline);
+                tokio::time::sleep_until(next).await;
+                delay = (delay * 2).min(Duration::from_millis(25));
+            }
+            other => return other,
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -404,12 +487,13 @@ async fn connect_stream(socket: &str, expected_pid: u32) -> io::Result<BenchStre
 }
 
 async fn stalled_subscriber(daemon: &BenchDaemon) -> Result<Stalled> {
-    let discovery = read_private_bytes(&daemon.paths.discovery)?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let discovery = read_private_bytes_until(&daemon.paths.discovery, deadline).await?;
     let discovery: serde_json::Value = serde_json::from_slice(&discovery)?;
     let socket = discovery["socket"]
         .as_str()
         .context("socket in discovery")?;
-    let token = read_private_bytes(&daemon.paths.token)?;
+    let token = read_private_bytes_until(&daemon.paths.token, deadline).await?;
     let stream = connect_stream(socket, daemon.pid()).await?;
     let paused = Arc::new(AtomicBool::new(false));
     let waker = Arc::new(Mutex::new(None));
@@ -550,9 +634,12 @@ async fn slow_subscriber(daemon: &BenchDaemon) -> Result<Slow> {
 
 #[cfg(all(test, windows))]
 mod tests {
-    use std::io;
+    use std::io::{self, Write as _};
+    use std::time::Duration;
 
-    use super::{connect_stream, is_local_pipe_path};
+    use fleet_test_tempdir as tempfile;
+
+    use super::{connect_stream, is_local_pipe_path, read_private_bytes_until};
 
     #[test]
     fn local_pipe_path_accepts_only_fleetd_local_pipes() {
@@ -591,5 +678,38 @@ mod tests {
             .await
             .expect_err("zero expected pid must be rejected");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn windows_private_read_enforces_size_cap_and_deadline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let small = dir.path().join("token");
+        let mut f = fleet_core::win_ipc_acl::create_private_file_new(&small).expect("create small");
+        f.write_all(b"bench-token").expect("write small");
+        drop(f);
+
+        let future = tokio::time::Instant::now() + Duration::from_secs(5);
+        let got = read_private_bytes_until(&small, future)
+            .await
+            .expect("read within cap");
+        assert_eq!(got, b"bench-token");
+
+        let expired = tokio::time::Instant::now();
+        let err = read_private_bytes_until(&small, expired)
+            .await
+            .expect_err("expired deadline must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        let oversized = dir.path().join("oversized.json");
+        let mut f =
+            fleet_core::win_ipc_acl::create_private_file_new(&oversized).expect("create oversized");
+        let too_large = vec![b'x'; 64 * 1024 + 1];
+        f.write_all(&too_large).expect("write oversized");
+        drop(f);
+
+        let err = read_private_bytes_until(&oversized, future)
+            .await
+            .expect_err("oversized file must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

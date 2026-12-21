@@ -22,7 +22,9 @@ use serde_json::json;
 use tokio::process::Command;
 
 use super::BenchEnv;
-use super::daemon::{BENCH_SHUTDOWN_TIMEOUT, BenchDaemon, DaemonOpts};
+use super::daemon::{
+    BENCH_SHUTDOWN_TIMEOUT, BenchDaemon, DaemonOpts, SHUTDOWN_TO_EXIT_FLUSH_LABEL,
+};
 use super::report::{Report, Section, Slo};
 use super::sample::Sampler;
 use super::sessions::{kib_mib, ms};
@@ -344,28 +346,24 @@ pub(super) async fn run(args: WorktreesArgs, bx: &BenchEnv) -> Result<Report> {
     }
     let cold_summary = Summary::of_durations(&cold);
     let mut sec = Section::new(format!("restart with {m_actual} worktrees"));
-    sec.num(
-        "SIGTERM to exit (flushes the status snapshot)",
-        ms(term),
-        "ms",
-    )
-    .num(
-        "first start (empty data root): spawn to ping",
-        ms(first_start),
-        "ms",
-    )
-    .num(
-        "cold start: spawn to first ping, p50 of 3",
-        cold_summary.p50_ms,
-        "ms",
-    )
-    .num("cold start: slowest of 3", cold_summary.max_ms, "ms")
-    .num(
-        "spawn to every worktree listed with a status, p50 of 3",
-        Summary::of_durations(&cached).p50_ms,
-        "ms",
-    )
-    .int("git spawns after the restart", spawns_after_restart, "");
+    sec.num(SHUTDOWN_TO_EXIT_FLUSH_LABEL, ms(term), "ms")
+        .num(
+            "first start (empty data root): spawn to ping",
+            ms(first_start),
+            "ms",
+        )
+        .num(
+            "cold start: spawn to first ping, p50 of 3",
+            cold_summary.p50_ms,
+            "ms",
+        )
+        .num("cold start: slowest of 3", cold_summary.max_ms, "ms")
+        .num(
+            "spawn to every worktree listed with a status, p50 of 3",
+            Summary::of_durations(&cached).p50_ms,
+            "ms",
+        )
+        .int("git spawns after the restart", spawns_after_restart, "");
     report.sections.push(sec);
 
     report.slo.push(Slo::below(

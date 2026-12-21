@@ -28,15 +28,14 @@ use super::stats::{Summary, per_sec};
 use crate::cli::ProcsArgs;
 use crate::out::note;
 
-pub(super) async fn run(args: ProcsArgs) -> Result<Report> {
-    let mut report = Report::new(
-        "procs",
-        json!({ "long": args.long, "churn": args.churn, "concurrency": args.concurrency }),
-    );
-    // Each long-lived child costs three descriptors here.
-    let want = u64::try_from(args.long)? * 4 + 256;
-    raise_nofile(want);
-    let kinds: Vec<(&str, ReaperKind)> = match args.reaper {
+fn resolve_reapers(reaper: crate::cli::ReaperArg) -> Vec<(&'static str, ReaperKind)> {
+    #[cfg(windows)]
+    {
+        let _ = reaper;
+        vec![("windows job", ReaperKind::Auto)]
+    }
+    #[cfg(not(windows))]
+    match reaper {
         crate::cli::ReaperArg::Both => {
             let mut v = vec![("tokio", ReaperKind::Tokio)];
             if cfg!(target_os = "macos") {
@@ -48,19 +47,34 @@ pub(super) async fn run(args: ProcsArgs) -> Result<Report> {
         crate::cli::ReaperArg::Auto => vec![(
             if cfg!(target_os = "macos") {
                 "kqueue"
-            } else if cfg!(windows) {
-                "windows job"
             } else {
                 "tokio (pidfd)"
             },
             ReaperKind::Auto,
         )],
-    };
-    for (name, kind) in kinds {
+    }
+}
+
+#[cfg(windows)]
+const KILL_TO_REAPED_LABEL: &str = "job kill to reaped";
+#[cfg(not(windows))]
+const KILL_TO_REAPED_LABEL: &str = "SIGTERM to reaped";
+
+pub(super) async fn run(args: ProcsArgs) -> Result<Report> {
+    let mut report = Report::new(
+        "procs",
+        json!({ "long": args.long, "churn": args.churn, "concurrency": args.concurrency }),
+    );
+    // Each long-lived child costs three descriptors here.
+    let want = u64::try_from(args.long)? * 4 + 256;
+    raise_nofile(want);
+    for (name, kind) in resolve_reapers(args.reaper) {
         report.sections.extend(one(&args, name, kind).await?);
     }
     if cfg!(target_os = "macos") {
         report.note("kqueue = EVFILT_PROC reaper (default on macOS); tokio = SIGCHLD-driven, O(children) per exit");
+    } else if cfg!(windows) {
+        report.note("windows job = Windows Job Object reaper (single backend on Windows)");
     }
     Ok(report)
 }
@@ -180,9 +194,9 @@ async fn one(args: &ProcsArgs, name: &str, kind: ReaperKind) -> Result<Vec<Secti
         )
         .latency("spawn call", &Summary::of_durations(&spawn_lat))
         .num(
-            "fds per child (stdin, stdout, stderr pipes + reaper)",
+            sample::PER_CHILD_RESOURCES_LABEL,
             fds_after.saturating_sub(fds_before) as f64 / longs.len().max(1) as f64,
-            "fds",
+            sample::RESOURCES_UNIT,
         )
         .int("supervisor live count", sup.live_count() as u64, "");
     out.push(sec);
@@ -235,7 +249,7 @@ async fn one(args: &ProcsArgs, name: &str, kind: ReaperKind) -> Result<Vec<Secti
             per_sec(kill_lat.len() as u64, wall),
             "children/s",
         )
-        .latency("SIGTERM to reaped", &Summary::of_durations(&kill_lat))
+        .latency(KILL_TO_REAPED_LABEL, &Summary::of_durations(&kill_lat))
         .num("cpu of this process", window.cpu_percent(), "% of one core")
         .num("wall", ms(wall), "ms")
         .int("supervisor live count after", sup.live_count() as u64, "");
@@ -248,9 +262,22 @@ async fn one(args: &ProcsArgs, name: &str, kind: ReaperKind) -> Result<Vec<Secti
 mod tests {
     use std::time::Duration;
 
-    use fleet_proc::{ShutdownLadder, Supervisor, SupervisorConfig};
+    use fleet_proc::{ReaperKind, ShutdownLadder, Supervisor, SupervisorConfig};
 
-    use super::{long_lived_spec, short_lived_spec};
+    use super::{KILL_TO_REAPED_LABEL, long_lived_spec, resolve_reapers, short_lived_spec};
+    use crate::cli::ReaperArg;
+
+    #[test]
+    fn windows_reaper_selection_deduplicates_to_windows_job() {
+        for arg in [ReaperArg::Both, ReaperArg::Auto, ReaperArg::Tokio] {
+            assert_eq!(
+                resolve_reapers(arg),
+                vec![("windows job", ReaperKind::Auto)]
+            );
+            assert_eq!(arg.as_str(), "windows job");
+        }
+        assert_eq!(KILL_TO_REAPED_LABEL, "job kill to reaped");
+    }
 
     #[tokio::test]
     async fn windows_proc_specs_spawn_and_reap() {

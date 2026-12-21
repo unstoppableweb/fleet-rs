@@ -35,6 +35,83 @@ const DROP_GRACE: Duration = Duration::from_secs(30);
 /// leaves busy hosts time to flush shutdown work before killing the daemon.
 pub(super) const BENCH_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(120);
 
+#[cfg(windows)]
+pub(super) const SHUTDOWN_SECTION: &str = "graceful shutdown (RPC shutdown)";
+#[cfg(not(windows))]
+pub(super) const SHUTDOWN_SECTION: &str = "graceful shutdown (SIGTERM)";
+
+#[cfg(windows)]
+pub(super) const LIVE_AT_SHUTDOWN_LABEL: &str = "live sessions at RPC shutdown";
+#[cfg(not(windows))]
+pub(super) const LIVE_AT_SHUTDOWN_LABEL: &str = "live sessions at SIGTERM";
+
+#[cfg(windows)]
+pub(super) const SHUTDOWN_TO_EXIT_LABEL: &str = "RPC shutdown to exit";
+#[cfg(not(windows))]
+pub(super) const SHUTDOWN_TO_EXIT_LABEL: &str = "SIGTERM to exit";
+
+#[cfg(windows)]
+pub(super) const SHUTDOWN_TO_EXIT_PARKS_LABEL: &str = "RPC shutdown to exit (parks the live ones)";
+#[cfg(not(windows))]
+pub(super) const SHUTDOWN_TO_EXIT_PARKS_LABEL: &str = "SIGTERM to exit (parks the live ones)";
+
+#[cfg(windows)]
+pub(super) const SHUTDOWN_TO_EXIT_FLUSH_LABEL: &str =
+    "RPC shutdown to exit (flushes the status snapshot)";
+#[cfg(not(windows))]
+pub(super) const SHUTDOWN_TO_EXIT_FLUSH_LABEL: &str =
+    "SIGTERM to exit (flushes the status snapshot)";
+
+#[cfg(windows)]
+fn ensure_expected_pid(connected_pid: u32, expected_pid: u32) -> Result<()> {
+    if expected_pid == 0 {
+        bail!("invalid expected benchmark fleetd pid 0");
+    }
+    if connected_pid != expected_pid {
+        bail!(
+            "refusing to shut down fleetd pid {connected_pid}: expected benchmark daemon pid {expected_pid}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn ensure_windows_shutdown_authorized(status: &DaemonStatus) -> Result<()> {
+    match status.caller.as_ref().map(|caller| caller.kind) {
+        Some(fleet_protocol::CallerKind::Person) => Ok(()),
+        Some(fleet_protocol::CallerKind::Session) => bail!(
+            "fleet bench on Windows requires person-level daemon authority for Shutdown RPC; \
+             this connection was classified as a session caller (unset FLEET_SESSION_CREDENTIAL \
+             and run outside an agent session)"
+        ),
+        _ => bail!(
+            "fleet bench on Windows requires person-level daemon authority for Shutdown RPC; \
+             this connection was not verified as a person caller (run from a direct user shell \
+             outside an agent session)"
+        ),
+    }
+}
+
+#[cfg(windows)]
+async fn connect_and_start_rpc_shutdown<C, F, Fut, G, GFut>(
+    expected_pid: u32,
+    connect: F,
+    connected_pid: impl FnOnce(&C) -> u32,
+    send_shutdown: G,
+) -> Result<Instant>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<C>>,
+    G: FnOnce(C) -> GFut,
+    GFut: std::future::Future<Output = Result<()>>,
+{
+    let client = connect().await?;
+    ensure_expected_pid(connected_pid(&client), expected_pid)?;
+    let started = Instant::now();
+    send_shutdown(client).await?;
+    Ok(started)
+}
+
 /// How the daemon under test is configured.
 #[derive(Debug, Clone)]
 pub(super) struct DaemonOpts {
@@ -210,7 +287,17 @@ impl BenchDaemon {
                     Client::connect_with(&self.paths, &connect_options("fleet-bench")).await
                 && client.ping().await.is_ok()
             {
-                return Ok(started.elapsed());
+                let took = started.elapsed();
+                #[cfg(windows)]
+                {
+                    ensure_expected_pid(client.daemon().pid, self.pid)?;
+                    let status = client
+                        .daemon_status()
+                        .await
+                        .context("query fleetd status for Windows shutdown preflight")?;
+                    ensure_windows_shutdown_authorized(&status)?;
+                }
+                return Ok(took);
             }
             if Instant::now() > deadline {
                 bail!("fleetd did not start within 60 s: {}", self.stderr_tail());
@@ -281,53 +368,66 @@ impl BenchDaemon {
             let Some(child) = self.child.as_ref() else {
                 bail!("the daemon is not running");
             };
-            if child.id().is_none() {
+            let Some(expected_pid) = child.id() else {
                 bail!("the daemon was already reaped");
-            }
-            let started = Instant::now();
-            let shutdown_res = tokio::time::timeout(limit, async {
-                let client = self
-                    .client("fleet-bench-shutdown")
-                    .await
-                    .context("connect to fleetd for shutdown")?;
-                client
-                    .shutdown()
-                    .await
-                    .context("send shutdown request to fleetd")?;
-                Ok::<(), anyhow::Error>(())
-            })
+            };
+            let rpc_res = tokio::time::timeout(
+                limit,
+                connect_and_start_rpc_shutdown(
+                    expected_pid,
+                    || async {
+                        self.client("fleet-bench-shutdown")
+                            .await
+                            .context("connect to fleetd for shutdown")
+                    },
+                    |client| client.daemon().pid,
+                    |client| async move {
+                        client
+                            .shutdown()
+                            .await
+                            .context("send shutdown request to fleetd")
+                    },
+                ),
+            )
             .await;
             let Some(child) = self.child.as_mut() else {
                 bail!("the daemon is not running");
             };
-            let outcome = match shutdown_res {
-                Ok(Ok(())) => {
+            match rpc_res {
+                Ok(Ok(started)) => {
                     let rem = limit.saturating_sub(started.elapsed());
-                    if let Ok(status) = tokio::time::timeout(rem, child.wait()).await {
+                    let outcome = if let Ok(status) = tokio::time::timeout(rem, child.wait()).await
+                    {
                         status.map_err(anyhow::Error::from)
                     } else {
                         let _ = child.kill().await;
                         Err(anyhow::anyhow!(
                             "fleetd did not exit within {limit:?} of shutdown request"
                         ))
-                    }
+                    };
+                    (started, outcome)
                 }
                 Ok(Err(err)) => {
-                    if let Ok(Some(status)) = child.try_wait() {
+                    let started = Instant::now();
+                    let outcome = if let Ok(Some(status)) = child.try_wait() {
                         Ok(status)
                     } else {
                         let _ = child.kill().await;
                         Err(err)
-                    }
+                    };
+                    (started, outcome)
                 }
                 Err(_) => {
+                    let started = Instant::now();
                     let _ = child.kill().await;
-                    Err(anyhow::anyhow!(
-                        "fleetd did not exit within {limit:?} of shutdown request"
-                    ))
+                    (
+                        started,
+                        Err(anyhow::anyhow!(
+                            "fleetd did not exit within {limit:?} of shutdown request"
+                        )),
+                    )
                 }
-            };
-            (started, outcome)
+            }
         };
         let took = started.elapsed();
         // `id()` is `None` once the child was reaped (it exited, or the kill
@@ -597,5 +697,141 @@ mod tests {
         // Stopped through the test's own handle to its own child.
         orphan.kill().expect("kill own child");
         orphan.wait().expect("wait");
+    }
+
+    #[cfg(windows)]
+    fn sample_status_with_caller(kind: Option<fleet_protocol::CallerKind>) -> DaemonStatus {
+        let mut status: DaemonStatus = serde_json::from_value(serde_json::json!({
+            "daemon": {
+                "pid": 4242,
+                "started_at": 0,
+                "version": "0.1.0",
+                "protocol": { "min": 1, "max": 1 }
+            },
+            "epoch": 1,
+            "uptime_ms": 10,
+            "counters": {
+                "projects": 0,
+                "worktrees": 0,
+                "sessions": 0,
+                "sessions_live": 0,
+                "sessions_peak_live": 0,
+                "connections": 1,
+                "subscriptions": 0,
+                "child_processes": 0,
+                "children_spawned": 0,
+                "evictions": 0,
+                "resumes": 0,
+                "idle_parks": 0,
+                "git_spawns": 0,
+                "events_published": 0,
+                "deltas_coalesced": 0,
+                "subscriber_resets": 0,
+                "item_upserts": 0,
+                "item_writes": 0,
+                "item_flush_deferrals": 0,
+                "store_ops": 0,
+                "store_batches": 0,
+                "store_busy_us": 0,
+                "store_queue_depth": 0
+            }
+        }))
+        .expect("deserialize sample DaemonStatus");
+        status.caller = kind.map(|kind| fleet_protocol::CallerView {
+            kind,
+            session: None,
+        });
+        status
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shutdown_preflight_requires_person_caller() {
+        let person = sample_status_with_caller(Some(fleet_protocol::CallerKind::Person));
+        ensure_windows_shutdown_authorized(&person).expect("person caller is authorized");
+
+        let session = sample_status_with_caller(Some(fleet_protocol::CallerKind::Session));
+        let err = ensure_windows_shutdown_authorized(&session)
+            .expect_err("session caller must fail preflight");
+        assert!(
+            err.to_string().contains("FLEET_SESSION_CREDENTIAL"),
+            "{err}"
+        );
+
+        let unverified = sample_status_with_caller(Some(fleet_protocol::CallerKind::Unverified));
+        let err = ensure_windows_shutdown_authorized(&unverified)
+            .expect_err("unverified caller must fail preflight");
+        assert!(err.to_string().contains("person-level"), "{err}");
+
+        let absent = sample_status_with_caller(None);
+        ensure_windows_shutdown_authorized(&absent)
+            .expect_err("missing caller must fail preflight");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_shutdown_binds_pid_and_starts_timer_after_connect() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let shutdown_sent = AtomicBool::new(false);
+        let mismatch = connect_and_start_rpc_shutdown(
+            4242,
+            || async { Ok(9999u32) },
+            |pid| *pid,
+            |_pid| async {
+                shutdown_sent.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .expect_err("mismatched daemon pid must fail before Shutdown RPC");
+        assert!(mismatch.to_string().contains("9999"), "{mismatch}");
+        assert!(mismatch.to_string().contains("4242"), "{mismatch}");
+        assert!(
+            !shutdown_sent.load(Ordering::SeqCst),
+            "Shutdown RPC must not run when pid does not match"
+        );
+
+        let zero_err = ensure_expected_pid(4242, 0).expect_err("zero pid must fail");
+        assert!(zero_err.to_string().contains("pid 0"), "{zero_err}");
+
+        let connect_done = std::cell::Cell::new(None);
+        let rpc_begin = std::cell::Cell::new(None);
+        let started = connect_and_start_rpc_shutdown(
+            4242,
+            || async {
+                let t0 = Instant::now();
+                while Instant::now() == t0 {
+                    std::hint::spin_loop();
+                }
+                connect_done.set(Some(Instant::now()));
+                Ok(4242u32)
+            },
+            |pid| *pid,
+            |pid| {
+                let rpc_begin = &rpc_begin;
+                async move {
+                    assert_eq!(pid, 4242);
+                    rpc_begin.set(Some(Instant::now()));
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .expect("matching pid succeeds");
+        let connect_done = connect_done.get().expect("connect ran");
+        let rpc_begin = rpc_begin.get().expect("shutdown ran");
+        assert!(
+            started >= connect_done && started <= rpc_begin,
+            "shutdown timer must start after connect and before Shutdown RPC"
+        );
+
+        assert!(SHUTDOWN_SECTION.contains("RPC shutdown"));
+        assert!(!SHUTDOWN_SECTION.contains("SIGTERM"));
+        assert!(LIVE_AT_SHUTDOWN_LABEL.contains("RPC shutdown"));
+        assert!(!LIVE_AT_SHUTDOWN_LABEL.contains("SIGTERM"));
+        assert_eq!(SHUTDOWN_TO_EXIT_LABEL, "RPC shutdown to exit");
+        assert!(SHUTDOWN_TO_EXIT_PARKS_LABEL.starts_with("RPC shutdown to exit"));
+        assert!(SHUTDOWN_TO_EXIT_FLUSH_LABEL.starts_with("RPC shutdown to exit"));
     }
 }

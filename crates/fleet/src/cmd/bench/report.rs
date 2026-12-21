@@ -259,4 +259,43 @@ mod tests {
         assert_eq!(encoded["scenario"], "sample");
         assert_eq!(encoded["sections"][0]["metrics"][1]["value"], json!(null));
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_resource_labels_use_handles_in_table_and_json() {
+        use super::super::sample::{
+            OPEN_RESOURCES_LABEL, OPEN_RESOURCES_UNIT, PER_CHILD_RESOURCES_LABEL, RESOURCES_UNIT,
+            WHOLE_DAEMON_PER_CHILD_RESOURCES_LABEL,
+        };
+
+        let mut report = Report::new("resources", json!({}));
+        let mut sec = Section::new("daemon resources");
+        sec.int(OPEN_RESOURCES_LABEL, 42, OPEN_RESOURCES_UNIT)
+            .num(PER_CHILD_RESOURCES_LABEL, 6.0, RESOURCES_UNIT)
+            .num(WHOLE_DAEMON_PER_CHILD_RESOURCES_LABEL, 8.0, RESOURCES_UNIT);
+        report.sections.push(sec);
+
+        let encoded = serde_json::to_value(&report).expect("serialize report");
+        let metrics = encoded["sections"][0]["metrics"]
+            .as_array()
+            .expect("metrics");
+        assert_eq!(metrics[0]["name"], "open handles");
+        assert_eq!(metrics[0]["unit"], "handles");
+        assert_eq!(
+            metrics[1]["name"],
+            "handles per child (stdin, stdout, stderr pipes + reaper)"
+        );
+        assert_eq!(metrics[1]["unit"], "handles");
+        assert_eq!(
+            metrics[2]["name"],
+            "handles per child (whole daemon / children)"
+        );
+        assert_eq!(metrics[2]["unit"], "handles");
+        for m in metrics {
+            let name = m["name"].as_str().expect("name");
+            let unit = m["unit"].as_str().expect("unit");
+            assert!(!name.contains("fd"), "unexpected fd label: {name}");
+            assert!(!unit.contains("fd"), "unexpected fd unit: {unit}");
+        }
+    }
 }

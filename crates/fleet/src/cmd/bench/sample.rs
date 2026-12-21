@@ -95,6 +95,35 @@ fn linux_sample(pid: u32) -> Option<ProcSample> {
     })
 }
 
+#[cfg(windows)]
+pub(super) const OPEN_RESOURCES_LABEL: &str = "open handles";
+#[cfg(not(windows))]
+pub(super) const OPEN_RESOURCES_LABEL: &str = "open fds";
+
+#[cfg(windows)]
+pub(super) const OPEN_RESOURCES_UNIT: &str = "handles";
+#[cfg(not(windows))]
+pub(super) const OPEN_RESOURCES_UNIT: &str = "";
+
+#[cfg(windows)]
+pub(super) const PER_CHILD_RESOURCES_LABEL: &str =
+    "handles per child (stdin, stdout, stderr pipes + reaper)";
+#[cfg(not(windows))]
+pub(super) const PER_CHILD_RESOURCES_LABEL: &str =
+    "fds per child (stdin, stdout, stderr pipes + reaper)";
+
+#[cfg(windows)]
+pub(super) const WHOLE_DAEMON_PER_CHILD_RESOURCES_LABEL: &str =
+    "handles per child (whole daemon / children)";
+#[cfg(not(windows))]
+pub(super) const WHOLE_DAEMON_PER_CHILD_RESOURCES_LABEL: &str =
+    "fds per child (whole daemon / children)";
+
+#[cfg(windows)]
+pub(super) const RESOURCES_UNIT: &str = "handles";
+#[cfg(not(windows))]
+pub(super) const RESOURCES_UNIT: &str = "fds";
+
 /// Open file descriptors of `pid` (`lsof` lines on macOS, `/proc/<pid>/fd`
 /// entries on Linux, process handle count on Windows). Slow with thousands of
 /// descriptors on Unix: call sparingly.
