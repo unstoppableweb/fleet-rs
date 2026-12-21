@@ -1024,15 +1024,15 @@ fn build(base: &Path, dir: &Path, files: &FileMap) -> Result<Option<(u64, u64)>,
         Ok(id) => id,
         Err(e) => return Err(with_cleanup(e, discard(&stage))),
     };
-    match rename_new(&stage, dir) {
-        Ok(()) => {}
-        Err(e) if is_rename_collision(&e) => {
+    match publish_rename(&stage, dir) {
+        Ok(true) => {}
+        Ok(false) => {
             if let Err(cleanup) = discard(&stage) {
                 tracing::warn!(error = %cleanup, "plugin folder staging was not removed");
             }
             return Ok(None);
         }
-        Err(e) => return Err(with_cleanup(publish_error_ref(dir, &e), discard(&stage))),
+        Err(reason) => return Err(with_cleanup(reason, discard(&stage))),
     }
     tests::after_rename(dir);
     #[cfg(unix)]
@@ -1096,13 +1096,21 @@ fn prepare_stage(_: &Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn is_rename_collision(e: &Errno) -> bool {
-    matches!(e, Errno::EXIST | Errno::NOTEMPTY)
+fn publish_rename(stage: &Path, dir: &Path) -> Result<bool, String> {
+    match rename_new(stage, dir) {
+        Ok(()) => Ok(true),
+        Err(Errno::EXIST | Errno::NOTEMPTY) => Ok(false),
+        Err(e) => Err(publish_error(dir, e)),
+    }
 }
 
 #[cfg(windows)]
-fn is_rename_collision(e: &std::io::Error) -> bool {
-    e.kind() == ErrorKind::AlreadyExists
+fn publish_rename(stage: &Path, dir: &Path) -> Result<bool, String> {
+    match rename_new(stage, dir) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(publish_error(dir, &e)),
+    }
 }
 
 /// Renames `from` to `to`, failing with `EEXIST` when `to` exists. There is
@@ -1130,16 +1138,6 @@ fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
         || w::rename_handle_to(&from_h, to_parent.dir(), &to_leaf, false),
         |_| {},
     )
-}
-
-#[cfg(unix)]
-fn publish_error_ref(dir: &Path, e: &Errno) -> String {
-    publish_error(dir, *e)
-}
-
-#[cfg(windows)]
-fn publish_error_ref(dir: &Path, e: &std::io::Error) -> String {
-    publish_error(dir, e)
 }
 
 /// The `plugins_failed` reason for a publishing rename that failed.
