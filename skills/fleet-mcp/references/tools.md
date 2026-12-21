@@ -73,6 +73,10 @@ Fleet attempts a best-effort parent transcript notice once per failed turn stamp
 without waking the parent. Completion or exhaustion produces one final result.
 On `delegate_retry_wait`, Fleet restores each model or effort field that still holds the value
 the refused follow-up applied, only if the resulting pair passes validation.
+Fleet makes one restore attempt and retries at most three times, only for a stale settings snapshot.
+Fleet never retries permanent conflicts. All attempts, including validation, share one 30-second deadline to start the write.
+Fleet does not use the provider capacity schedule for a restore.
+It waits for the result of a write that already started.
 After confirmed exit, a failed transcript write does not postpone the handoff.
 The session posts `handoff_transcript_gap` if the stored transcript may be incomplete.
 
@@ -122,9 +126,11 @@ The receipt gives `prompt_sha256` and `prompt_bytes`.
 ### Session tools: model and effort arguments
 
 The delegation tools are injected into sessions, not served by `fleet serve mcp`; their full
-arguments are in [delegation.md](delegation.md). The ones that choose a model or thinking
-effort (checked like `fleet_session_create` and `fleet_session_set`: a level the agent or
-model refuses is `invalid_request`, naming the accepted levels):
+arguments are in [delegation.md](delegation.md). If you specify an unsupported effort,
+Fleet returns `invalid_request` and lists the accepted levels. A model-only `fleet_session_set`
+keeps the current effort without a new check. A delegate retune or restore that changes
+the model checks the retained effort against that model.
+Fleet refuses the retune if that effort changes after the broker checks it.
 
 | Session tool | Model and effort arguments | Notes |
 |---|---|---|

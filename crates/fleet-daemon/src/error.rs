@@ -46,6 +46,7 @@ pub struct ServiceError {
     /// then did a resume of an earlier conversation fail. Never on the wire.
     pub harness_open: bool,
     pub(crate) acp_admission_deferred: bool,
+    pub(crate) stale_settings: bool,
 }
 
 impl ServiceError {
@@ -70,6 +71,7 @@ impl ServiceError {
             unsent_cause: None,
             harness_open: false,
             acp_admission_deferred: false,
+            stale_settings: false,
         }
     }
 
