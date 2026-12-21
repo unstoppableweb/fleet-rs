@@ -10775,7 +10775,9 @@ same order first so surviving commands keep their names, and commands or
 agents whose generated skill name is a Windows reserved device name are
 skipped from Codex projection (with compatibility notes and warnings) and
 omitted from the dollar menu because Windows cannot create device-named
-paths. Selection uses the original catalog name before projection, so
+paths. Disabled authored members keep any Windows reserved device name they
+claimed so surviving commands and agents keep their non-reserved names.
+Selection uses the original catalog name before projection, so
 disabling a name shared by a skill and command removes both. Claude and ACP
 continue to receive their original layouts.
 

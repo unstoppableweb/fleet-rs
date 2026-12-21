@@ -289,6 +289,10 @@ impl CommandReport {
             let mut used = BTreeSet::new();
             for skill in &plugin.inventory.skills {
                 if disabled(selection, &plugin.name, &skill.name) {
+                    #[cfg(windows)]
+                    if project && crate::slug::is_windows_reserved_name(&skill.name) {
+                        used.insert(skill.name.to_string());
+                    }
                     continue;
                 }
                 if project {
@@ -318,8 +322,19 @@ impl CommandReport {
             commands.sort_by(|left, right| left.name.cmp(&right.name));
             commands.dedup_by(|left, right| left.name == right.name);
             for command in commands {
-                let current = (!disabled(selection, &plugin.name, &command.name))
-                    .then(|| generated_skill_name(&command.name, &mut used));
+                let current = if disabled(selection, &plugin.name, &command.name) {
+                    #[cfg(windows)]
+                    {
+                        let mut probe = used.clone();
+                        let reserved = generated_skill_name(&command.name, &mut probe);
+                        if crate::slug::is_windows_reserved_name(&reserved) {
+                            used.insert(reserved);
+                        }
+                    }
+                    None
+                } else {
+                    Some(generated_skill_name(&command.name, &mut used))
+                };
                 #[cfg(windows)]
                 let current = current.filter(|name| {
                     if crate::slug::is_windows_reserved_name(name) {
@@ -718,5 +733,28 @@ mod tests {
         let slash = CommandReport::new(CommandSyntax::Slash, []);
         let slash_merged = slash.through_plugins(&selection, &catalog);
         assert_eq!(names(&slash_merged), ["demo:_aux_", "demo:aux_", "demo:ok"]);
+
+        // Disabling `_aux_` keeps the Windows reserved name claimed so `aux_`
+        // stays at `aux-2` instead of collapsing onto reserved `aux`.
+        let mut disabled_first = PluginSelection::of(["demo"]);
+        disabled_first
+            .disabled_skills
+            .push(SkillRef::new("demo", "_aux_"));
+        let after_disable = merged.through_plugins(&disabled_first, &catalog);
+        assert_eq!(names(&after_disable), ["demo:aux-2", "demo:ok"]);
+        assert_eq!(after_disable.commands[0].description, "aux_ of demo");
+        assert_eq!(after_disable.commands[1].description, "ok of demo");
+
+        // Disabling an authored skill whose name is Windows reserved also keeps
+        // that name claimed for surviving commands.
+        let skill_catalog = [plugin("demo", &["aux"], &["aux_"])];
+        let mut disabled_skill = PluginSelection::of(["demo"]);
+        disabled_skill
+            .disabled_skills
+            .push(SkillRef::new("demo", "aux"));
+        let skill_after = CommandReport::new(CommandSyntax::Dollar, [])
+            .through_plugins(&disabled_skill, &skill_catalog);
+        assert_eq!(names(&skill_after), ["demo:aux-2"]);
+        assert_eq!(skill_after.commands[0].description, "aux_ of demo");
     }
 }

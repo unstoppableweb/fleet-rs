@@ -108,7 +108,11 @@ fn member_body<'a>(files: &'a FileMap, member: &Member) -> &'a str {
         .map_or("", |raw| frontmatter::parse(raw).1)
 }
 
-pub(super) fn project(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap, ProjectionError> {
+pub(super) fn project(
+    files: &FileMap,
+    opts: &ProjectOptions,
+    reserved_skill_names: &BTreeSet<String>,
+) -> Result<FileMap, ProjectionError> {
     let mut plugin = Plugin::parse(files, Layout::Claude)?;
     if opts.discover_commands {
         super::common::order_commands(&mut plugin.commands);
@@ -118,6 +122,7 @@ pub(super) fn project(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap,
 
     // Names: skills keep theirs; commands then agents get deterministic generated names.
     let mut used: BTreeSet<String> = plugin.skills.iter().map(|s| s.name.clone()).collect();
+    used.extend(reserved_skill_names.iter().cloned());
     let mut refs: Vec<(String, String)> = Vec::new();
     for skill in &plugin.skills {
         set_ref(
@@ -211,7 +216,7 @@ pub(super) fn project(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap,
         let Some(generated) = ctx.command_names.get(&command.name) else {
             notes.push(format!(
                 "Command \"{}\" was skipped on Windows because its name is a Windows reserved device name.",
-                command.name
+                command.name.escape_default()
             ));
             continue;
         };
@@ -262,7 +267,7 @@ pub(super) fn project(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap,
         let Some(generated) = ctx.agent_names.get(&agent.name) else {
             notes.push(format!(
                 "Agent \"{}\" was skipped on Windows because its name is a Windows reserved device name.",
-                agent.name
+                agent.name.escape_default()
             ));
             continue;
         };
@@ -500,9 +505,13 @@ mod tests {
         ])
     }
 
+    fn run(files: &FileMap, opts: &ProjectOptions) -> FileMap {
+        project(files, opts, &BTreeSet::new()).unwrap()
+    }
+
     #[test]
     fn projects_skills_commands_agents() {
-        let out = project(&sample(), &ProjectOptions::default()).unwrap();
+        let out = run(&sample(), &ProjectOptions::default());
         let text = |p: &str| {
             out.text(p)
                 .unwrap_or_else(|| panic!("missing {p}"))
@@ -556,7 +565,7 @@ mod tests {
 
     #[test]
     fn manifest_and_readme() {
-        let out = project(&sample(), &ProjectOptions::default()).unwrap();
+        let out = run(&sample(), &ProjectOptions::default());
         let manifest: Value = serde_json::from_slice(&out[".codex-plugin/plugin.json"]).unwrap();
         assert_eq!(manifest["name"], "demo");
         assert_eq!(manifest["skills"], "./skills/");
@@ -580,14 +589,14 @@ mod tests {
 
     #[test]
     fn mcp_policy() {
-        let kept = project(&sample(), &ProjectOptions::default()).unwrap();
+        let kept = run(&sample(), &ProjectOptions::default());
         let mcp: Value = serde_json::from_slice(&kept[".mcp.json"]).unwrap();
         assert_eq!(mcp["mcpServers"]["srv"]["command"], "./bin/s");
         let opts = ProjectOptions {
             mcp: McpPolicy::Strip,
             ..ProjectOptions::default()
         };
-        let stripped = project(&sample(), &opts).unwrap();
+        let stripped = run(&sample(), &opts);
         assert!(!stripped.contains_key(".mcp.json"));
         let manifest: Value =
             serde_json::from_slice(&stripped[".codex-plugin/plugin.json"]).unwrap();
@@ -604,7 +613,7 @@ mod tests {
             plugin_root: "/abs/root".into(),
             ..ProjectOptions::default()
         };
-        let out = project(&map, &opts).unwrap();
+        let out = run(&map, &opts);
         assert_eq!(out.text("references/r.md"), Some("/abs/root/x"));
         let manifest: Value = serde_json::from_slice(&out[".codex-plugin/plugin.json"]).unwrap();
         assert_eq!(manifest["version"], "0.0.0-compat");
@@ -627,7 +636,7 @@ mod tests {
             ("commands/review.md", "---\ndescription: c\n---\nx"),
             ("agents/review.md", "---\ndescription: a\n---\nx"),
         ]);
-        let out = project(&map, &ProjectOptions::default()).unwrap();
+        let out = run(&map, &ProjectOptions::default());
         assert!(out.contains_key("skills/review/SKILL.md"));
         assert!(out.contains_key("skills/review-2/SKILL.md"));
         assert!(out.contains_key("skills/review-3/SKILL.md"));
@@ -644,7 +653,7 @@ mod tests {
             ..ProjectOptions::default()
         };
         assert_eq!(
-            project(&map, &opts).unwrap().text("references/r.md"),
+            run(&map, &opts).text("references/r.md"),
             Some("run $other:thing-2 now")
         );
     }
@@ -667,7 +676,7 @@ mod tests {
                 "---\ndescription: Normal\n---\nMention /p:_aux_ and $p:aux.",
             ),
         ]);
-        let out = project(&map, &ProjectOptions::default()).unwrap();
+        let out = run(&map, &ProjectOptions::default());
         assert!(!out.contains_key("skills/aux/SKILL.md"));
         assert!(!out.contains_key("skills/aux-2/SKILL.md"));
         assert!(!out.contains_key("skills/con/SKILL.md"));

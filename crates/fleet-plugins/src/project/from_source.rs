@@ -133,8 +133,13 @@ struct Plan {
 }
 
 impl Plan {
-    fn build(plugin: &Plugin, extra: &[(String, String)]) -> Self {
+    fn build(
+        plugin: &Plugin,
+        extra: &[(String, String)],
+        reserved_skill_names: &BTreeSet<String>,
+    ) -> Self {
         let mut used: BTreeSet<String> = plugin.skills.iter().map(|s| s.name.clone()).collect();
+        used.extend(reserved_skill_names.iter().cloned());
         let name = &plugin.manifest.name;
         let mut refs = Vec::new();
         for skill in &plugin.skills {
@@ -275,16 +280,20 @@ fn generated_skill(
 /// The cross-plugin reference entries `plugin` contributes to a repository-wide
 /// map (see [`super::codex_references`]).
 pub(super) fn references(plugin: &Plugin) -> Vec<(String, String)> {
-    let plan = Plan::build(plugin, &[]);
+    let plan = Plan::build(plugin, &[], &BTreeSet::new());
     plan.own_references(plugin)
 }
 
-pub(super) fn to_codex(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap, ProjectionError> {
+pub(super) fn to_codex(
+    files: &FileMap,
+    opts: &ProjectOptions,
+    reserved_skill_names: &BTreeSet<String>,
+) -> Result<FileMap, ProjectionError> {
     let (mut plugin, config) = load(files, opts)?;
     if opts.discover_commands {
         super::common::order_commands(&mut plugin.commands);
     }
-    let plan = Plan::build(&plugin, &opts.extra_references);
+    let plan = Plan::build(&plugin, &opts.extra_references, reserved_skill_names);
     let name = plugin.manifest.name.as_str();
     let mut out = FileMap::new();
     let mut notes: Vec<String> = Vec::new();
@@ -344,7 +353,7 @@ pub(super) fn to_codex(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap
         let Some(generated) = plan.command_names.get(&command.name) else {
             notes.push(format!(
                 "Source command `{}` was skipped on Windows because its name is a Windows reserved device name.",
-                command.name
+                command.name.escape_default()
             ));
             continue;
         };
@@ -395,7 +404,7 @@ pub(super) fn to_codex(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap
         let Some(generated) = plan.agent_names.get(&agent.name) else {
             notes.push(format!(
                 "Source agent `{}` was skipped on Windows because its name is a Windows reserved device name.",
-                agent.name
+                agent.name.escape_default()
             ));
             continue;
         };
@@ -573,7 +582,7 @@ mod windows_tests {
         )
         .unwrap();
 
-        let out = to_codex(&map, &ProjectOptions::default()).unwrap();
+        let out = to_codex(&map, &ProjectOptions::default(), &BTreeSet::new()).unwrap();
         assert!(!out.contains_key("skills/aux/SKILL.md"));
         assert!(!out.contains_key("skills/aux-2/SKILL.md"));
         assert!(!out.contains_key("skills/con/SKILL.md"));

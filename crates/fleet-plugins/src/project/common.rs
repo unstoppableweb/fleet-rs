@@ -62,7 +62,10 @@ pub(super) fn write_command_skill(
     Ok(())
 }
 
-pub(super) fn native_command_skills(files: &FileMap) -> Result<FileMap, ProjectionError> {
+pub(super) fn native_command_skills(
+    files: &FileMap,
+    reserved_skill_names: &BTreeSet<String>,
+) -> Result<FileMap, ProjectionError> {
     let index = SkillIndex::new(files);
     let mut plugin = parse_manifest_layout(files, Layout::Codex, &index)?;
     let mut out = files.clone();
@@ -76,11 +79,12 @@ pub(super) fn native_command_skills(files: &FileMap) -> Result<FileMap, Projecti
         .iter()
         .find(|path| !path.is_empty() && index.count(path) == 0);
     let root = container.map_or("skills", String::as_str);
-    let mut used = plugin
+    let mut used: BTreeSet<String> = plugin
         .skills
         .iter()
         .map(|skill| skill.name.clone())
         .collect();
+    used.extend(reserved_skill_names.iter().cloned());
     let mut dirs = occupied_dirs(files, root);
     let mut listed = (container.is_none() && manifest.get("skills").is_some()).then(|| {
         paths
@@ -245,7 +249,7 @@ mod tests {
             )
             .unwrap();
 
-        let projected = native_command_skills(&files).unwrap();
+        let projected = native_command_skills(&files, &BTreeSet::new()).unwrap();
         let manifest: Value =
             serde_json::from_slice(&projected[".codex-plugin/plugin.json"]).unwrap();
         assert!(

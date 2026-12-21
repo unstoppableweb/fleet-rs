@@ -1333,17 +1333,22 @@ impl PluginService {
     }
 
     /// Checks that every plugin and skill a selection names exists in the
-    /// catalog, and validates `LinkFarm` destinations when `target` uses links.
+    /// catalog, and validates `LinkFarm` destinations for plugins that `target`
+    /// links.
     pub(crate) async fn validate_for_target(
         &self,
         selection: &PluginSelection,
         target: Target,
     ) -> ServiceResult<()> {
-        self.validate(selection).await?;
+        let catalog = self.validate_catalog(selection).await?;
         if target.links && !selection.enabled.is_empty() {
-            LinkFarm::validate_names(selection.enabled.iter().map(CompactString::as_str)).map_err(
-                |e| ServiceError::invalid(format!("conflicting plugin link names: {e}")),
-            )?;
+            let linked = selection.enabled.iter().filter_map(|name| {
+                let entry = catalog.get(name)?;
+                target.layout_for(entry).map(|_| name.as_str())
+            });
+            LinkFarm::validate_names(linked).map_err(|e| {
+                ServiceError::invalid(format!("conflicting plugin link names: {e}"))
+            })?;
         }
         Ok(())
     }
@@ -1351,14 +1356,21 @@ impl PluginService {
     /// Checks that every plugin and skill a selection names exists in the
     /// catalog.
     pub async fn validate(&self, selection: &PluginSelection) -> ServiceResult<()> {
+        self.validate_catalog(selection).await.map(|_| ())
+    }
+
+    async fn validate_catalog(
+        &self,
+        selection: &PluginSelection,
+    ) -> ServiceResult<HashMap<CompactString, PluginEntry>> {
         selection.validate().map_err(ServiceError::invalid)?;
         if selection.enabled.is_empty()
             && selection.disabled_skills.is_empty()
             && selection.mcp_servers.is_empty()
         {
-            return Ok(());
+            return Ok(HashMap::new());
         }
-        if !selection.enabled.is_empty() || !selection.disabled_skills.is_empty() {
+        let catalog = if !selection.enabled.is_empty() || !selection.disabled_skills.is_empty() {
             let catalog: HashMap<CompactString, PluginEntry> = self
                 .list()
                 .await?
@@ -1383,7 +1395,10 @@ impl PluginService {
                     )));
                 }
             }
-        }
+            catalog
+        } else {
+            HashMap::new()
+        };
         if !selection.mcp_servers.is_empty() {
             let mcp_catalog: HashSet<CompactString> = self
                 .db
@@ -1400,7 +1415,7 @@ impl PluginService {
                 }
             }
         }
-        Ok(())
+        Ok(catalog)
     }
 
     async fn validate_mcp_patch(&self, patch: &PluginPatch) -> ServiceResult<()> {
@@ -3586,5 +3601,145 @@ mod tests {
 
         kernel.deps.shutdown.cancel();
         drop((kernel, lock));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_claude_save_skips_native_only_antigravity_link_collisions() {
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let paths = crate::config::Paths::new(base.path());
+        let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
+        let kernel = crate::kernel::Kernel::open_after_sweep(
+            paths,
+            crate::config::DaemonConfig {
+                vault_keys: crate::secrets::sealed::VaultKeys::Ephemeral,
+                ..crate::config::DaemonConfig::default()
+            },
+            crate::DriverRegistry::new(),
+            fleet_proc::Supervisor::new(),
+            crate::endpoints::RoutingConfig::default(),
+            &fleet_proc::SweepReport::default(),
+            &lock,
+        )
+        .await
+        .unwrap();
+
+        let src_dir = crate::test_tempdir::tempdir().unwrap();
+        let make_plugin =
+            |dir_name: &str, marker_dir: &str, plugin_name: &str, skill_name: &str| {
+                let dir = src_dir.path().join(dir_name);
+                std::fs::create_dir_all(dir.join(marker_dir)).unwrap();
+                std::fs::create_dir_all(dir.join(format!("skills/{skill_name}"))).unwrap();
+                std::fs::write(
+                    dir.join(format!("{marker_dir}/plugin.json")),
+                    format!(r#"{{"name":"{plugin_name}","version":"1.0.0"}}"#),
+                )
+                .unwrap();
+                std::fs::write(
+                    dir.join(format!("skills/{skill_name}/SKILL.md")),
+                    format!("---\nname: {skill_name}\ndescription: demo\n---\nbody\n"),
+                )
+                .unwrap();
+                dir
+            };
+
+        let service = &kernel.deps.plugins;
+        let aux_hash = format!("aux-{}", HEXLOWER.encode(&Sha256::digest(b"aux")[..4]));
+        let con_hash = format!("con-{}", HEXLOWER.encode(&Sha256::digest(b"con")[..4]));
+        for (dir_name, marker_dir, plugin_name, skill_name) in [
+            ("agy-aux", ".antigravity-plugin", "aux", "agy-skill"),
+            (
+                "claude-aux-hash",
+                ".claude-plugin",
+                aux_hash.as_str(),
+                "claude-aux",
+            ),
+            ("claude-con", ".claude-plugin", "con", "con-first"),
+            (
+                "claude-con-hash",
+                ".claude-plugin",
+                con_hash.as_str(),
+                "con-second",
+            ),
+        ] {
+            service
+                .add(PluginSource::Path {
+                    path: make_plugin(dir_name, marker_dir, plugin_name, skill_name),
+                    root: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        let claude = Target::for_kind(HarnessKind::Claude);
+        let mixed = PluginSelection::of(["aux", aux_hash.as_str()]);
+        let sid = SessionId::new();
+        service
+            .put_session_selection_for_target(
+                sid,
+                claude,
+                SelectionRecord {
+                    selection: PluginSelection::of(["aux"]),
+                    generation: 0,
+                },
+            )
+            .await
+            .unwrap();
+        let (updated, changed) = service
+            .change_session_selection(
+                sid,
+                claude,
+                SelectionChange::Patch(PluginPatch {
+                    enable: vec![aux_hash.as_str().into()],
+                    ..PluginPatch::default()
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(changed);
+        assert_eq!(updated.selection, mixed);
+        assert_eq!(
+            service
+                .session_selection(sid)
+                .await
+                .unwrap()
+                .map(|r| r.selection),
+            Some(mixed.clone())
+        );
+
+        let lease = PluginLease::new(service, sid);
+        let materialized = service.materialize(&lease, claude, &mixed).await.unwrap();
+        assert!(
+            materialized
+                .warnings
+                .iter()
+                .any(|w| w.contains("plugin `aux` is native to Antigravity and was skipped")),
+            "{:?}",
+            materialized.warnings
+        );
+
+        let both_claude = PluginSelection::of(["con", con_hash.as_str()]);
+        let claude_sid2 = SessionId::new();
+        let err = service
+            .put_session_selection_for_target(
+                claude_sid2,
+                claude,
+                SelectionRecord {
+                    selection: both_claude,
+                    generation: 0,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, fleet_protocol::ErrorCode::InvalidRequest);
+        assert!(
+            err.message.contains("conflicting plugin link names"),
+            "{}",
+            err.message
+        );
+        assert_eq!(service.session_selection(claude_sid2).await.unwrap(), None);
+
+        kernel.deps.shutdown.cancel();
+        drop((materialized, lease, kernel, lock));
     }
 }
