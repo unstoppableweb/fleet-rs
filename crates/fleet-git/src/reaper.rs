@@ -13,6 +13,8 @@ use std::sync::{Arc, LazyLock, Weak};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
+const MAX_ENTRIES: usize = 4096;
+
 /// Counters for a [`Reaper`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReaperStats {
@@ -101,7 +103,8 @@ impl Reaper {
 
     /// Queues one trash entry (a direct child of the trash directory).
     /// Anything else is refused: the reaper only ever deletes inside its own
-    /// trash. Returns whether the entry was newly queued.
+    /// trash. Returns whether the entry was newly queued. If the reaper
+    /// is full, the entry stays in trash for a later sweep.
     pub fn enqueue(&self, entry: PathBuf) -> bool {
         #[cfg(windows)]
         let inside_trash = entry.file_name().is_some()
@@ -112,11 +115,17 @@ impl Reaper {
         let inside_trash =
             entry.file_name().is_some() && entry.parent() == Some(self.inner.trash_dir.as_path());
         if !inside_trash {
-            tracing::warn!(entry = %entry.display(), "refusing to reap a path outside the trash directory");
+            tracing::warn!("refusing to reap a path outside the trash directory");
             return false;
         }
         let spawn_worker = {
             let mut st = self.inner.state.lock();
+            if st.known.len() >= MAX_ENTRIES {
+                static WARN: std::sync::Once = std::sync::Once::new();
+                drop(st);
+                WARN.call_once(|| tracing::warn!("trash queue full; a later sweep retries"));
+                return false;
+            }
             if !st.known.insert(crate::path_key(&entry)) {
                 return false;
             }
@@ -134,7 +143,7 @@ impl Reaper {
         true
     }
 
-    /// Queues everything already in the trash directory (crash recovery).
+    /// Queues existing trash entries up to capacity (crash recovery).
     /// Returns how many entries were newly queued.
     pub async fn sweep_existing(&self) -> io::Result<usize> {
         let mut dir = match tokio::fs::read_dir(&self.inner.trash_dir).await {
@@ -199,11 +208,11 @@ async fn worker(inner: Arc<Inner>) {
             }
             Ok(Err(e)) => {
                 inner.failed.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(path = %path.display(), error = %e, "failed to delete trash entry; a later sweep retries");
+                tracing::warn!(kind = ?e.kind(), "failed to delete trash entry; a later sweep retries");
             }
             Err(join) => {
                 inner.failed.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(path = %path.display(), error = %join, "trash deletion task failed");
+                tracing::warn!(panic = join.is_panic(), "trash deletion task failed");
             }
         }
         let idle = {
@@ -226,7 +235,7 @@ pub(crate) fn remove_dir_all_repairing(path: &Path) -> io::Result<()> {
     {
         match std::fs::remove_dir_all(path) {
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                make_tree_writable(path);
+                make_tree_writable(path)?;
                 std::fs::remove_dir_all(path)
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -254,7 +263,7 @@ pub(crate) fn remove_dir_all_repairing(path: &Path) -> io::Result<()> {
                 }
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied && !repaired => {
                     repaired = true;
-                    make_tree_writable(path);
+                    make_tree_writable(path)?;
                 }
                 Err(e) if attempt < 9 && e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
                     std::thread::sleep(std::time::Duration::from_millis(15));
@@ -267,29 +276,95 @@ pub(crate) fn remove_dir_all_repairing(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn make_tree_writable(root: &Path) {
-    use std::os::unix::fs::PermissionsExt as _;
-    let mut stack = vec![root.to_owned()];
-    while let Some(dir) = stack.pop() {
-        let Ok(meta) = std::fs::symlink_metadata(&dir) else {
-            continue;
-        };
-        if !meta.is_dir() {
-            continue;
+fn repair_directory(
+    parent: std::os::fd::BorrowedFd<'_>,
+    name: &std::ffi::OsStr,
+) -> rustix::io::Result<rustix::fs::Dir> {
+    use rustix::fs::{Dir, Mode, OFlags, fchmod, fstat, openat};
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY;
+    let fd = match openat(parent, name, flags, Mode::empty()) {
+        #[cfg(target_os = "linux")]
+        Err(rustix::io::Errno::ACCESS) => {
+            use std::os::fd::AsRawFd as _;
+            let pinned = openat(parent, name, flags | OFlags::PATH, Mode::empty())?;
+            let mode = Mode::from_raw_mode(fstat(&pinned)?.st_mode);
+            rustix::fs::chmod(
+                format!("/proc/self/fd/{}", pinned.as_raw_fd()),
+                mode | Mode::RWXU,
+            )?;
+            openat(&pinned, c".", flags, Mode::empty())?
         }
-        let mode = meta.permissions().mode();
-        if mode & 0o700 != 0o700 {
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode | 0o700));
+        #[cfg(target_os = "macos")]
+        Err(rustix::io::Errno::ACCESS) => {
+            use rustix::fs::{AtFlags, FileType, chmodat, statat};
+            let nofollow = AtFlags::SYMLINK_NOFOLLOW;
+            let stat = statat(parent, name, nofollow)?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+                return Err(rustix::io::Errno::NOTDIR);
+            }
+            let mode = Mode::from_raw_mode(stat.st_mode);
+            chmodat(parent, name, mode | Mode::RWXU, nofollow)?;
+            openat(parent, name, flags, Mode::empty())?
         }
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        stack.extend(rd.flatten().map(|e| e.path()));
+        result => result?,
+    };
+    let mode = Mode::from_raw_mode(fstat(&fd)?.st_mode);
+    if !mode.contains(Mode::RWXU) {
+        #[cfg(test)]
+        tests::swap_before_chmod();
+        fchmod(&fd, mode | Mode::RWXU)?;
     }
+    Dir::new(fd)
+}
+
+#[cfg(unix)]
+fn make_tree_writable(root: &Path) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags, open};
+    use rustix::io::Errno;
+    use std::os::fd::AsFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let name = root.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let parent = root
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY;
+    let parent = open(parent, flags, Mode::empty())?;
+    let mut stack = vec![repair_directory(parent.as_fd(), name)?];
+    while !stack.is_empty() {
+        let depth = stack.len();
+        let dir = &mut stack[depth - 1];
+        let Some(entry) = dir.next() else {
+            stack.pop();
+            continue;
+        };
+        let entry = entry?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if !matches!(
+            entry.file_type(),
+            rustix::fs::FileType::Directory | rustix::fs::FileType::Unknown
+        ) {
+            continue;
+        }
+        let name = entry.file_name().to_bytes();
+        if matches!(name, b"." | b"..") {
+            continue;
+        }
+        if depth >= 128 {
+            return Err(io::Error::other("directory repair depth exceeded"));
+        }
+        match repair_directory(dir.fd()?, std::ffi::OsStr::from_bytes(name)) {
+            Err(Errno::NOTDIR | Errno::LOOP | Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+            Ok(child) => stack.push(child),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn make_tree_writable(root: &Path) {
+fn make_tree_writable(root: &Path) -> io::Result<()> {
     #[cfg(windows)]
     use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 
@@ -345,9 +420,15 @@ fn make_tree_writable(root: &Path) {
         if meta.is_dir()
             && let Ok(rd) = std::fs::read_dir(&p)
         {
-            stack.extend(rd.flatten().map(|e| e.path()));
+            for entry in rd.flatten() {
+                if stack.len() >= MAX_ENTRIES {
+                    return Err(io::Error::other("directory repair stack full"));
+                }
+                stack.push(entry.path());
+            }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -356,6 +437,56 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
+
+    #[cfg(unix)]
+    thread_local! {
+        static SWAP: std::cell::Cell<Option<(PathBuf, PathBuf)>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(unix)]
+    pub(super) fn swap_before_chmod() {
+        if let Some((entry, outside)) = SWAP.take() {
+            std::fs::rename(&entry, entry.with_extension("moved")).unwrap();
+            std::os::unix::fs::symlink(outside, entry).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repair_does_not_follow_a_replaced_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = tmp.path().join("entry");
+        let outside = tmp.path().join("outside");
+        let nested = outside.join("nested");
+        for dir in [&entry, &outside, &nested] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        for dir in [&entry, &outside, &nested] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        SWAP.set(Some((entry.clone(), outside.clone())));
+        let _ = make_tree_writable(&entry);
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let after = (mode(&outside), mode(&nested));
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(entry.is_symlink());
+        assert_eq!(after, (0o500, 0o500));
+    }
+
+    #[tokio::test]
+    async fn full_queue_leaves_excess_trash_for_a_later_sweep() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reaper = Reaper::new(tmp.path(), 1);
+        for index in 0..4096 {
+            assert!(reaper.enqueue(tmp.path().join(index.to_string())));
+        }
+        let extra = tmp.path().join("extra");
+        std::fs::create_dir(&extra).unwrap();
+        assert!(!reaper.enqueue(extra.clone()));
+        assert_eq!(reaper.stats().queued, 4096);
+        assert_eq!(reaper.inner.state.lock().known.len(), 4096);
+        assert!(extra.is_dir());
+    }
 
     fn build_tree(root: &Path) {
         std::fs::create_dir_all(root.join("a/b")).unwrap();
@@ -458,7 +589,7 @@ mod tests {
 
         // Exercise make_tree_writable directly while the junction exists: the internal
         // read-only file becomes writable while the external target stays read-only.
-        make_tree_writable(&entry);
+        make_tree_writable(&entry).unwrap();
         assert!(
             !std::fs::metadata(&ro).unwrap().permissions().readonly(),
             "internal read-only file must become writable"
@@ -508,7 +639,7 @@ mod tests {
 
         // Exercise make_tree_writable directly: multiply-linked seed objects
         // must stay read-only while single-link files in trash become writable.
-        make_tree_writable(&entry);
+        make_tree_writable(&entry).unwrap();
         assert!(seed_obj.exists());
         assert!(
             std::fs::metadata(&seed_obj)

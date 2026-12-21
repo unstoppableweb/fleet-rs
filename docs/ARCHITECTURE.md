@@ -5056,8 +5056,12 @@ updates instead:
   branch) → one shared background reaper per trash directory deletes with
   bounded concurrency using `remove_dir_all_repairing` (also used for failed
   seed cleanup in `seed.rs` and failed checkout cleanup in `worktree.rs` on
-  every platform). When a delete is refused, `remove_dir_all_repairing` widens
-  owner directory permissions (`0o700`) inside the tree on Unix; on Windows it
+  every platform). Each reaper tracks at most 4,096 queued and active entries
+  in total. Excess entries stay in trash for a later sweep. Permission repair
+  stops with an error if its stack would exceed 128 open directories on Unix
+  or 4,096 pending paths on Windows. On Unix, `remove_dir_all_repairing`
+  widens owner directory permissions (`0o700`) relative to open directory
+  handles without following symlinks in the tree. On Windows it
   retries transient sharing or lock violations (`32`/`33`), skips symlinks and
   reparse points, unlinks multiply-linked read-only regular files via
   `FileDispositionInfoEx` (`DELETE | POSIX_SEMANTICS |
