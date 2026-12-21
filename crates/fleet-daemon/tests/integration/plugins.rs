@@ -3659,10 +3659,14 @@ async fn retired_link_collision_restarts_when_parkable_and_blocks_dispatch_when_
     assert_eq!(rig.log.opens()[0].view, Vec::<String>::new());
     rig.kernel.sessions.stop(both_session.id).await.unwrap();
 
-    // Open with "aux", then swap to the colliding link name so the retired stub collides.
+    // Open with "aux", run an initial turn so resume carries a conversation,
+    // then swap to the colliding link name so the retired stub collides.
     let session = rig.create(Some(vec!["aux"]), &[]).await;
     assert_eq!(rig.log.opens().len(), 2);
     assert_eq!(names(&rig.log.opens()[1].view), ["aux:aux-first"]);
+    rig.turn(session.id).await;
+    assert_eq!(rig.log.turns().len(), 1);
+    assert_eq!(names(&rig.log.turns()[0].view), ["aux:aux-first"]);
 
     rig.patch(
         session.id,
@@ -3678,7 +3682,7 @@ async fn retired_link_collision_restarts_when_parkable_and_blocks_dispatch_when_
     rig.log.0.lock().park_blocked = true;
     let blocked = rig.send(session.id).await.unwrap_err();
     assert_eq!(blocked.code, ErrorCode::Conflict);
-    assert_eq!(rig.log.turns().len(), 0, "turn must not dispatch");
+    assert_eq!(rig.log.turns().len(), 1, "turn must not dispatch");
     assert_eq!(rig.log.applies().len(), 0);
     assert_eq!(rig.log.opens().len(), 2);
 
@@ -3689,6 +3693,6 @@ async fn retired_link_collision_restarts_when_parkable_and_blocks_dispatch_when_
     assert_eq!(opens.len(), 3);
     assert!(opens[2].resumed);
     assert_eq!(names(&opens[2].view), ["aux-321f6814:aux-second"]);
-    assert_eq!(rig.log.turns().len(), 1);
-    assert_eq!(names(&rig.log.turns()[0].view), ["aux-321f6814:aux-second"]);
+    assert_eq!(rig.log.turns().len(), 2);
+    assert_eq!(names(&rig.log.turns()[1].view), ["aux-321f6814:aux-second"]);
 }
