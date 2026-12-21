@@ -17,8 +17,6 @@
 //!   per item, Try again for what failed.
 //! * **Failed**: a notice with Retry.
 
-use std::path::PathBuf;
-
 use fleet_core::import::{
     ImportItem, ImportItemKind, ImportItemResult, ImportOutcome, ImportState, NoteLevel,
 };
@@ -218,7 +216,7 @@ impl ImportDialog {
     }
 
     fn look_here(&mut self, cx: &mut Context<'_, Self>) {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = std::env::home_dir();
         match folder_root(self.path.read(cx).text(), home.as_deref()) {
             Ok(root) => {
                 self.path_error = None;
