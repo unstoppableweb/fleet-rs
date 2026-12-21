@@ -3229,18 +3229,20 @@ that harness is gone or at its usage limit and costs no model call.
     The daemon checks the process binding and the credential generation again when the broker admits the call.
     Fleet binds a tool call to the calling process. For a pooled root, Fleet does not bind the call to the session of the credential.
     The request cannot select a caller. Native MCP delivery does not change.
-  - `fleet run mcp` uses the same root and one additive `Read` method,
-    `list_session_mcp_servers`, without caller or server parameters. Only a
+  - `fleet run mcp` uses the same root and two additive `Read` methods,
+    `list_session_mcp_servers` and `call_session_mcp_tool`. Neither accepts
+    a caller parameter. The list takes no parameters. Only a
     live, identified Claude session on macOS or Linux with Fleet tools and
-    a dedicated process can list. Both proofs must match the current open.
+    a dedicated process can list or call. Both proofs must match the current open.
     The process must have exactly one active binding. Even two bindings to
     the same session disqualify it.
     The effective permission floor must be `full_access`. This does not
     expand the permissions of `run_tool` or Remote Control.
     The daemon checks the caller, floor, selection and deadline again before
     the first response byte, including during shutdown drain. A selection or
-    catalog write invalidates pending lists for affected sessions under the
-    selection lock. A list has five seconds or the shorter request deadline.
+    catalog write invalidates pending results for affected sessions under the
+    selection lock. A list has five seconds and a call has 60 seconds, or
+    the shorter request deadline. See §10a for cleanup time.
     At admission and delivery, shutdown takes precedence over cancellation,
     and cancellation takes precedence over the deadline.
   - *Daemons started inside a session* (an agent's test daemon in another
@@ -10997,8 +10999,7 @@ tool = "search"
 
 Each rule names one read-only tool. Use it only for a tool the operator
 permits with every valid argument object. Tool names contain 1 to 128 ASCII
-letters, digits, dots, underscores or hyphens. No wildcards apply. This
-command lists servers only. It cannot invoke a tool. At least one rule must
+letters, digits, dots, underscores or hyphens. No wildcards apply. At least one rule must
 match the selected user-defined stdio server and its current revision.
 That revision must also match the one at Claude open. The command path
 must be absolute. No rule means no visible server. Selection, permission
@@ -11007,6 +11008,55 @@ Restart fleetd after rule changes. An edited or recreated server needs a
 matching revision and a new session open. Before a rollback, remove these
 rules. A daemon without `cli_read` support rejects a configuration that
 contains them.
+
+`fleet run mcp <server> <tool> [arguments]` calls only the exact tool in
+a matching rule. It uses the list's local Claude caller checks (§4), including
+one active process binding, a verified ancestry chain, matching credentials
+and a `full_access` floor. A call needs a selected, ready stdio server.
+Fleet refuses HTTP. It resolves only that server's slots. It checks the caller
+and selection before spawning the child in the session directory and again
+after `notifications/initialized`. For both `tools/call` and the socket reply,
+Fleet checks each nonblocking write attempt until the first byte is accepted.
+It releases the guards before waiting. If the authority generation changed,
+Fleet can refresh this caller's authority up to three times per check. The
+selection epoch stays fixed at admission. Fleet admits one call per session
+and at most 16 per daemon. It rejects excess calls without a queue.
+Fleet refuses access when session close starts. At admission, `fleet::audit`
+records only the session, server and tool as request fields. Fleet checks the
+complete `tools/call` line and permission before this event. It resolves secrets after the event.
+
+Arguments default to `{}`. Use `-` to read one JSON object from stdin.
+The input and each complete stdio message must fit in 1 MiB each. Fleet
+offers MCP `2025-11-25` and also accepts `2025-06-18` and `2025-03-26`.
+It rejects other versions before `tools/call`. Each call starts a fresh
+server. After a valid result, Fleet closes stdin and discards further stdout
+while it waits up to one second for exit. The deadline, cancellation or
+shutdown ends this wait.
+Only `2025-03-26` permits nonempty batches after initialization. Fleet
+replies to requests in one array per batch. Notifications alone get no reply.
+After Fleet sends `tools/call`, a failed reply write stops replies, not reads.
+Fleet queues up to 16 reply frames for server requests. A valid tool result
+ends the exchange, even in a batch. Fleet discards pending replies.
+Fleet waits for child cleanup even after cancellation or shutdown.
+Cleanup can add about seven seconds to the deadline. The CLI waits up to
+75 seconds. The list and call retry a busy caller check for up to 50 ms
+per check. If contention persists, Fleet returns `Unavailable` and does not
+repeat the tool call. Fleet can refuse delivery with `Unauthorized` after
+the tool returns a result. A `Timeout` or `Unavailable` during delivery does
+not prove that the tool did not run.
+
+For `Unauthorized`, the daemon reports `this session cannot call this managed MCP tool`
+for a caller refusal or `managed MCP tool not permitted` for a grant refusal.
+The CLI reports `refused: this session cannot call this managed MCP tool` for both.
+For an oversized call line, the daemon returns `InvalidRequest` with
+`invalid managed MCP payload`. The CLI prints the same message.
+
+Fleet checks authority, selection and stop state again before it releases
+the first response byte. The CLI writes `content` and any `isError` and
+`structuredContent` fields as JSON. It exits with code 1 for `isError: true`
+or a daemon error. Treat arguments and results as sensitive. Fleet omits
+both from debug output and discards child stderr. A result can contain
+sensitive data from the server, even when the tool reports an error.
 
 Each environment variable, HTTP header, bearer credential and OAuth client
 secret is a `SecretSlot`: `unset`, a person-managed `ref(SecretRef)` (`env:`,

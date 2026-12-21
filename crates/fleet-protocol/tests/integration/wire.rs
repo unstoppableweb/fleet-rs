@@ -700,6 +700,37 @@ fn canopy_web_link_debug_redacts_all_nested_wire_carriers() {
 }
 
 #[test]
+fn session_mcp_call_contract() {
+    use serde_json::json;
+
+    let mut wire = json!({"method":"call_session_mcp_tool","params":{
+        "server":"docs","tool":"search","arguments":{"query":"fixture-detail"}
+    }});
+    let request: RequestBody = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+    assert!(!format!("{request:?}").contains("fixture-detail"));
+    round_trip(&request);
+    for input in [json!([]), json!(null), json!("fixture-detail")] {
+        wire["params"]["arguments"] = input;
+        let error = serde_json::from_value::<RequestBody>(wire.clone()).unwrap_err();
+        assert!(!error.to_string().contains("fixture-detail"));
+    }
+    let bad = json!({"type":"session_mcp_tool_result","data":{"content":"fixture-detail"}});
+    let error = serde_json::from_value::<ResponseBody>(bad).unwrap_err();
+    assert!(!error.to_string().contains("fixture-detail"));
+    for data in [
+        json!({"content":[{"type":"text","text":"fixture-detail"}]}),
+        json!({"content":[],"isError":true,"structuredContent":{"value":"fixture-detail"}}),
+    ] {
+        let wire = json!({"type":"session_mcp_tool_result","data":data});
+        let reply: ResponseBody = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&reply).unwrap(), wire);
+        assert!(!format!("{reply:?}").contains("fixture-detail"));
+        round_trip(&reply);
+    }
+}
+
+#[test]
 fn request_catalog_covers_every_method_name_once() {
     let mut names: Vec<_> = all_requests().iter().map(RequestBody::method).collect();
     let total = names.len();
@@ -2110,7 +2141,7 @@ fn golden_json_requests() {
     // The Remote Control methods are appended at the end and also get fresh
     // ids so the earlier method ids stay stable.
     let mut canopy_id = u64::try_from(
-        reqs.len() - 13 - fresh_canopy_count - group_count - remote_count - repair_count,
+        reqs.len() - 14 - fresh_canopy_count - group_count - remote_count - repair_count,
     )
     .unwrap();
     let refresh_canopy_id = canopy_id + u64::try_from(existing_canopy_count).unwrap();
@@ -2136,6 +2167,8 @@ fn golden_json_requests() {
                 acp_binding_id + 8
             } else if matches!(&body, RequestBody::BackgroundJob { .. }) {
                 acp_binding_id + 9
+            } else if matches!(&body, RequestBody::CallSessionMcpTool(_)) {
+                acp_binding_id + 10
             } else if matches!(&body, RequestBody::GetSessionUsage { .. }) {
                 token_usage_id
             } else if matches!(&body, RequestBody::RefreshCanopyAccount) {

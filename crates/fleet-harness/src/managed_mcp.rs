@@ -1,13 +1,13 @@
 #![expect(missing_debug_implementations, reason = "No raw MCP frames")]
 
 use compact_str::CompactString;
+pub use fleet_core::mcp_servers::MAX_MANAGED_MCP_LINE;
 use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 pub const MANAGED_STDIO_UNAVAILABLE: &str = "The managed stdio MCP server is unavailable.";
-pub const MAX_MANAGED_MCP_LINE: usize = 1024 * 1024;
 
 pub struct ManagedMcpRequest {
     pub message: Value,

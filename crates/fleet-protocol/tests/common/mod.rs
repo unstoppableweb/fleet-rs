@@ -1137,6 +1137,11 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
                 argv: vec!["true".into()],
             },
         },
+        RequestBody::CallSessionMcpTool(CallSessionMcpTool {
+            server: "docs".parse().unwrap(),
+            tool: "search".into(),
+            arguments: serde_json::Map::new(),
+        }),
     ]
 }
 
@@ -1869,6 +1874,11 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
             }],
         }),
         ResponseBody::RemoteMessaging(fleet_core::remote::RemoteMessaging::default()),
+        ResponseBody::SessionMcpToolResult(SessionMcpToolResult {
+            content: vec![],
+            is_error: Some(false),
+            structured_content: None,
+        }),
     ]
 }
 

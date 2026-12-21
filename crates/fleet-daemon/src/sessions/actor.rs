@@ -7551,7 +7551,16 @@ impl Actor {
                 );
             }
         }
-        if reach.is_some_and(|at| !self.env.deps.credentials.authority_settled(at)) {
+        let stale = || reach.is_some_and(|at| !self.env.deps.credentials.authority_settled(at));
+        let closing = !stale()
+            && self.live.with_shown_row(|_| {
+                if stale() {
+                    return false;
+                }
+                self.live.set_phase(Phase::Closing);
+                true
+            });
+        if !closing {
             let _ = reply.send(Err(crate::credentials::authority_unsettled().into()));
             return;
         }
@@ -7578,7 +7587,8 @@ impl Actor {
                 result: tokio::sync::watch::Sender::new(None),
             });
         }
-        self.live.set_phase(Phase::Closing);
+        #[cfg(test)]
+        self.env.close_started_gate.pause(self.id).await;
         if mode == CloseMode::Stop || policy == ClosePolicy::Handoff {
             self.env.jobs.stop(self.id).await;
         }

@@ -78,6 +78,11 @@ pub(super) struct PluginState {
 
 impl super::SessionManager {
     #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    pub(crate) fn close_started_gate(&self) -> &crate::test_gate::Gate {
+        &self.env.close_started_gate
+    }
+
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     pub(crate) fn change_list_kind(&self, id: SessionId) {
         let Some(live) = self.env.index.live(id) else {
             return;
@@ -136,6 +141,9 @@ impl super::SessionManager {
                         return Ok(None);
                     }
                     probed.try_with_authority(Some(epoch), || {
+                        if live.phase() == super::index::Phase::Closing {
+                            return None;
+                        }
                         Some(use_caller(*selection, &live.plugins.managed_at_open))
                     })
                 })

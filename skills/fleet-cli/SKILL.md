@@ -277,8 +277,36 @@ Success returns exit `0` and JSON on stdout, with or without `--json`:
 `{"servers":[{"name":"docs","readiness":"configured"}]}`.
 `needs_value` means an unset slot. `configured` does not guarantee that the server runs.
 Fleet starts no server and calls no tool. Native MCP delivery stays the same.
-`refused` means the caller lacks permission. `unavailable` includes an absent or older daemon and a timeout.
-Both errors use stderr and exit `1`. Extra arguments return exit `2`.
+`refused` means the caller lacks permission. `unavailable` includes an absent or older daemon, a busy caller check and a timeout.
+Both errors use stderr and exit `1`.
+
+## Call a permitted managed MCP tool
+
+Use `fleet run mcp <server> <tool> [arguments]` in the same session.
+The exact tool must match the operator rule for the selected stdio server and revision.
+A listed server does not grant access to every tool. Fleet refuses HTTP servers.
+Omit `arguments` for `{}` or supply one JSON object. Use `-` for stdin, especially for sensitive input.
+The input and the complete MCP message must each fit in 1 MiB.
+
+For example, `fleet run mcp docs search '{"query":"install"}'` starts one server for one call.
+Fleet permits one active call per session and 16 per daemon. It rejects excess calls.
+The CLI prints JSON on stdout, with or without `--json`: `content`, optional `structuredContent` and optional `isError`.
+Treat the result as sensitive. Do not copy it to logs or public messages.
+Success returns exit `0`. `isError: true` returns exit `1` with the JSON result.
+Daemon and input errors use stderr and exit `1`. Missing the tool after a server name returns exit `2`.
+For `Unauthorized`, the daemon reports `this session cannot call this managed MCP tool` for a caller refusal or `managed MCP tool not permitted` for a grant refusal.
+The CLI reports `refused: this session cannot call this managed MCP tool` for both.
+If the complete call exceeds 1 MiB, the daemon returns `InvalidRequest` with `invalid managed MCP payload`. The CLI prints the same message.
+Fleet rechecks permission and selection until it starts writing the tool request, and again before it starts delivering the result.
+The 60-second deadline includes up to one second for the server to exit after stdin closes.
+Cleanup can add about seven seconds.
+Fleet can report `unavailable` if the caller check stays busy, even after the tool runs.
+Fleet can refuse delivery (`Unauthorized`) after the tool returns a result, including when the session starts to close.
+After a timeout, `unavailable` or `refused`, check the outcome before you retry.
+Only MCP `2025-03-26` permits nonempty batches after initialization. Fleet sends one reply array per batch with requests.
+Notifications alone get no reply. Fleet queues at most 16 reply frames for server requests.
+After Fleet sends `tools/call`, a failed reply write stops replies, not reads.
+A valid tool result ends the exchange, even in a batch. Fleet discards pending replies.
 
 ## Tracked worktree base
 

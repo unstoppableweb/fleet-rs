@@ -934,12 +934,18 @@ pub(crate) struct PluginToggles {
     pub(crate) only: Vec<String>,
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Subcommand)]
 pub(crate) enum RunCommand {
     #[command(
-        about = "List permitted managed stdio servers for this Claude session as JSON. Starts no server."
+        about = "List permitted managed stdio servers for this Claude session or call a permitted tool. Returns JSON."
     )]
-    Mcp,
+    Mcp {
+        #[arg(requires = "tool")]
+        server: Option<String>,
+        tool: Option<String>,
+        #[arg(help = "JSON object (default: {}), or - to read it from stdin")]
+        arguments: Option<String>,
+    },
     /// Call a read-only Fleet tool.
     Tool {
         /// Fleet tool name.
@@ -948,6 +954,15 @@ pub(crate) enum RunCommand {
         #[arg(default_value = "{}")]
         arguments: String,
     },
+}
+
+impl std::fmt::Debug for RunCommand {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Mcp { .. } => "Mcp(<redacted>)",
+            Self::Tool { .. } => "Tool(<redacted>)",
+        })
+    }
 }
 
 #[derive(Debug, Subcommand)]
