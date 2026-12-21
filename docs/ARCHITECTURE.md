@@ -6218,16 +6218,19 @@ ASCII case-insensitive comparison across both `RESERVED_CODEX_ENV_NAMES` and
 `home`, or `systemroot` are also rejected. On Windows only, when startup skips
 or ignores a rejected configured or stored gateway endpoint or account-proxy
 entry, the daemon records valid ASCII identifier `env:` names from that rejected
-entry only in the removal set(s) of the driver(s) targeted by that entry, never
-in the shared set or unrelated drivers, and never for essential OS, runtime, or
-Fleet-owned variables (`WINDOWS_ESSENTIAL_ENV_NAMES`). Every spelling of
-`CODEX_HOME` (exact or mixed case) from a rejected Codex startup entry is
-recorded only in the Codex driver's removal set. Interactive rejections on save
-do not record names. In Windows Codex launches, all essential variables stay
-protected from removal, while any recorded spelling of `CODEX_HOME` excludes
-ambient `CODEX_HOME` from the `Minimal` allowlist and suppresses inheritance
-unless set explicitly by the session. `GatewayEnvBinding::spawn_session` also
-protects `WINDOWS_ESSENTIAL_ENV_NAMES` at OS spawn.
+entry only in the removal set(s) of the matching driver(s) and ACP presets for
+that entry's API(s) (using the same derived `-chat` availability and shadowing
+rules for configured account proxies), never in the shared set or unrelated
+drivers, and never for essential OS, runtime, or Fleet-owned variables
+(`WINDOWS_ESSENTIAL_ENV_NAMES`). Every spelling of `CODEX_HOME` (exact or mixed
+case) from a rejected Codex-compatible startup entry is recorded only in the
+native Codex driver's removal set. Interactive rejections on save do not record
+names. In Windows Codex launches, all essential variables stay protected from
+removal, while any recorded spelling of `CODEX_HOME` excludes ambient
+`CODEX_HOME` from the `Minimal` allowlist and suppresses inheritance unless set
+explicitly by the session. `GatewayEnvBinding::spawn_session` also protects
+`WINDOWS_ESSENTIAL_ENV_NAMES` at OS spawn, and `fleet-harness-codex` and
+`fleet-proc` share `fleet_proc::WinEnvKey` for Windows environment-key folding.
 Codex, Claude (including model discovery), and ACP processes do not inherit
 variables named by a gateway credential or a proxy client or management key,
 even for sessions with no endpoint. The filter leaves explicit session values

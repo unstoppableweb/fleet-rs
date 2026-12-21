@@ -128,6 +128,8 @@ pub use spec::{
 pub use supervisor::{
     ChildInfo, DEFAULT_STDERR_TAIL_BYTES, ShutdownAllReport, Supervisor, SupervisorConfig,
 };
+#[cfg(windows)]
+pub use win_job::WinEnvKey;
 
 #[cfg(all(test, unix))]
 mod tests;

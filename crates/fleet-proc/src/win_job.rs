@@ -739,20 +739,42 @@ impl Drop for WindowsLeader {
     }
 }
 
-/// Case-insensitive Windows environment key for deduplication.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct WinEnvKey(Vec<u16>);
+/// Folds a character for Windows environment-key comparison.
+///
+/// Matches Windows ordinal case-insensitive lookup: ASCII letters fold to
+/// uppercase, single-unit BMP case pairs stay distinct from ASCII, and
+/// multi-character expansions (such as sharp-s) or cross-ASCII folds
+/// (Kelvin K, long-s, dotless i) remain distinct.
+fn fold_win_env_char(ch: char) -> char {
+    if ch.is_ascii() {
+        return ch.to_ascii_uppercase();
+    }
+    let mut upper = ch.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(single), None)
+            if ch.len_utf16() == 1 && single.len_utf16() == 1 && !single.is_ascii() =>
+        {
+            single
+        }
+        _ => ch,
+    }
+}
+
+/// Case-insensitive Windows environment key shared across launch policy
+/// canonicalization and process environment resolution.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WinEnvKey(Vec<u16>);
 
 impl WinEnvKey {
-    fn from_wide(units: &[u16]) -> Self {
+    /// Builds a folded key from UTF-16 code units, retaining unpaired surrogates.
+    #[must_use]
+    pub fn from_wide(units: &[u16]) -> Self {
         let mut folded = Vec::with_capacity(units.len());
         for decoded in std::char::decode_utf16(units.iter().copied()) {
             match decoded {
                 Ok(ch) => {
-                    for upper in ch.to_uppercase() {
-                        let mut buf = [0u16; 2];
-                        folded.extend_from_slice(upper.encode_utf16(&mut buf));
-                    }
+                    let mut buf = [0u16; 2];
+                    folded.extend_from_slice(fold_win_env_char(ch).encode_utf16(&mut buf));
                 }
                 Err(unpaired) => folded.push(unpaired.unpaired_surrogate()),
             }
@@ -760,9 +782,23 @@ impl WinEnvKey {
         Self(folded)
     }
 
-    fn from_os(s: &OsStr) -> Self {
+    /// Builds a folded key from an OS string.
+    #[must_use]
+    pub fn from_os(s: &OsStr) -> Self {
         let units: Vec<u16> = s.encode_wide().collect();
         Self::from_wide(&units)
+    }
+
+    /// Builds a folded key from a UTF-8 variable name.
+    #[must_use]
+    pub fn from_name(s: &str) -> Self {
+        Self::from_os(OsStr::new(s))
+    }
+
+    /// Whether this folded key starts with `prefix`.
+    #[must_use]
+    pub fn starts_with(&self, prefix: &Self) -> bool {
+        self.0.starts_with(&prefix.0)
     }
 }
 
@@ -1085,6 +1121,55 @@ mod tests {
                 ("KeepMe".to_owned(), "yes".to_owned()),
                 ("PATH".to_owned(), r"C:\new".to_owned()),
             ]
+        );
+    }
+
+    #[test]
+    fn env_resolution_keeps_sharp_s_and_ss_distinct_while_folding_ascii_and_bmp_case() {
+        let policy = EnvPolicy::clean()
+            .set("APP_SS", "session-ss")
+            .set("APP_\u{00df}", "config-sharp-s")
+            .set("app_key", "config-lower")
+            .set("APP_KEY", "session-upper")
+            .set("APP_\u{00e9}", "config-e")
+            .set("app_\u{00c9}", "session-e");
+        let resolved = resolve_env(&policy, None, &[]).unwrap();
+        let entries = resolved.entries.expect("resolved entries");
+        assert_eq!(
+            entries
+                .get(&WinEnvKey::from_name("APP_SS"))
+                .map(|(_, v)| v.as_os_str()),
+            Some(OsStr::new("session-ss"))
+        );
+        assert_eq!(
+            entries
+                .get(&WinEnvKey::from_name("APP_\u{00df}"))
+                .map(|(_, v)| v.as_os_str()),
+            Some(OsStr::new("config-sharp-s"))
+        );
+        assert_eq!(
+            entries
+                .get(&WinEnvKey::from_name("APP_KEY"))
+                .map(|(_, v)| v.as_os_str()),
+            Some(OsStr::new("session-upper"))
+        );
+        assert_eq!(
+            entries
+                .get(&WinEnvKey::from_name("APP_\u{00e9}"))
+                .map(|(_, v)| v.as_os_str()),
+            Some(OsStr::new("session-e"))
+        );
+        assert_ne!(
+            WinEnvKey::from_name("OPENAI_KEY"),
+            WinEnvKey::from_name("OPENAI_\u{212a}EY")
+        );
+        assert_ne!(
+            WinEnvKey::from_name("SHELL"),
+            WinEnvKey::from_name("\u{017f}hell")
+        );
+        assert_ne!(
+            WinEnvKey::from_name("WINDIR"),
+            WinEnvKey::from_name("W\u{0131}NDIR")
         );
     }
 
