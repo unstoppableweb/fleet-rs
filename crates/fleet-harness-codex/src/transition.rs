@@ -395,7 +395,7 @@ fn open_rollout(path: &Path) -> io::Result<(std::fs::File, u64)> {
 }
 
 #[cfg(windows)]
-fn open_codex_home(home: &Path) -> io::Result<std::fs::File> {
+fn open_codex_home(home: &Path) -> io::Result<Vec<std::fs::File>> {
     let mut components = home.components();
     let drive = match components.next() {
         Some(std::path::Component::Prefix(prefix)) => match prefix.kind() {
@@ -427,37 +427,62 @@ fn open_codex_home(home: &Path) -> io::Result<std::fs::File> {
         ));
     }
     fleet_core::win_fs::ensure_local_drive_letter(drive)?;
-    let dir = fleet_core::win_fs::open_dir_walk_no_follow(home)?;
-    fleet_core::win_fs::ensure_handle_on_local_disk(&dir)?;
-    Ok(dir)
+    let (pinned, tail) =
+        fleet_core::win_fs::walk_existing_prefix_pinned_no_follow(&home.join("sessions"))?;
+    if tail.len() != 1 {
+        return Err(io::Error::from(io::ErrorKind::NotFound));
+    }
+    let dir = pinned
+        .last()
+        .ok_or_else(|| io::Error::other("missing codex home handle"))?;
+    fleet_core::win_fs::ensure_handle_on_local_disk(dir)?;
+    Ok(pinned)
 }
 
 #[cfg(windows)]
 fn open_rollout_in_home(home: &Path, relative: &Path) -> io::Result<(std::fs::File, u64)> {
+    open_rollout_in_home_with(home, relative, || {})
+}
+
+#[cfg(windows)]
+fn open_rollout_in_home_with(
+    home: &Path,
+    relative: &Path,
+    before_leaf: impl FnOnce(),
+) -> io::Result<(std::fs::File, u64)> {
     use fleet_core::win_fs::{
         ChildDisposition, ChildKind, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_TRAVERSE,
-        SHARE_ALL, SYNCHRONIZE, ensure_handle_on_local_disk, file_identity, open_child_no_follow,
+        SHARE_ALL, SHARE_NO_DELETE, SYNCHRONIZE, ensure_handle_on_local_disk, file_identity,
+        open_child_no_follow,
     };
 
     let parts = validated_relative_components(relative)?;
     let Some((leaf, dirs)) = parts.split_last() else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
-    let mut dir = open_codex_home(home)?;
+    let mut pinned = open_codex_home(home)?;
     let dir_access = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     for part in dirs {
-        dir = open_child_no_follow(
-            &dir,
+        let parent = pinned
+            .last()
+            .ok_or_else(|| io::Error::other("missing rollout parent handle"))?;
+        let next = open_child_no_follow(
+            parent,
             part,
             dir_access,
-            SHARE_ALL,
+            SHARE_NO_DELETE,
             ChildDisposition::OpenExisting,
             ChildKind::Directory,
         )?;
-        ensure_handle_on_local_disk(&dir)?;
+        ensure_handle_on_local_disk(&next)?;
+        pinned.push(next);
     }
+    before_leaf();
+    let parent = pinned
+        .last()
+        .ok_or_else(|| io::Error::other("missing rollout parent handle"))?;
     let file = open_child_no_follow(
-        &dir,
+        parent,
         leaf,
         FILE_GENERIC_READ,
         SHARE_ALL,
@@ -469,6 +494,7 @@ fn open_rollout_in_home(home: &Path, relative: &Path) -> io::Result<(std::fs::Fi
     if id.is_reparse_point() || id.is_dir() {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    drop(pinned);
     Ok((file, id.size))
 }
 
@@ -533,8 +559,9 @@ fn exact_rollout_win(
     use std::ffi::OsStr;
 
     use fleet_core::win_fs::{
-        ChildDisposition, ChildKind, FILE_READ_ATTRIBUTES, FILE_TRAVERSE, SHARE_ALL, SYNCHRONIZE,
-        ensure_handle_on_local_disk, file_identity, open_child_no_follow,
+        ChildDisposition, ChildKind, FILE_READ_ATTRIBUTES, FILE_TRAVERSE, SHARE_ALL,
+        SHARE_NO_DELETE, SYNCHRONIZE, ensure_handle_on_local_disk, file_identity,
+        open_child_no_follow,
     };
 
     if id.get_version_num() != 7 || id.get_variant() != uuid::Variant::RFC4122 {
@@ -553,24 +580,24 @@ fn exact_rollout_win(
     let candidates: [&[&str]; 2] = [&session_parts, &archive_parts];
     let dir_access = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     candidates.into_iter().find_map(|parts| {
-        let mut current: Option<std::fs::File> = None;
+        let mut held: Vec<std::fs::File> = Vec::with_capacity(parts.len());
         let mut path = home.to_path_buf();
         for part in parts {
-            let parent = current.as_ref().unwrap_or(home_dir);
+            let parent = held.last().unwrap_or(home_dir);
             let next = open_child_no_follow(
                 parent,
                 OsStr::new(part),
                 dir_access,
-                SHARE_ALL,
+                SHARE_NO_DELETE,
                 ChildDisposition::OpenExisting,
                 ChildKind::Directory,
             )
             .ok()?;
             ensure_handle_on_local_disk(&next).ok()?;
             path.push(part);
-            current = Some(next);
+            held.push(next);
         }
-        let parent = current.as_ref()?;
+        let parent = held.last()?;
         let file = open_child_no_follow(
             parent,
             OsStr::new(&name),
@@ -585,6 +612,7 @@ fn exact_rollout_win(
         if info.is_reparse_point() || info.is_dir() {
             return None;
         }
+        drop(held);
         path.push(&name);
         Some(path)
     })
@@ -614,16 +642,17 @@ enum ChildDirOpen {
 #[cfg(windows)]
 fn open_child_dir_no_follow(parent: &std::fs::File, name: &std::ffi::OsStr) -> ChildDirOpen {
     use fleet_core::win_fs::{
-        ChildDisposition, ChildKind, DIR_READ_ACCESS, SHARE_ALL, ensure_handle_on_local_disk,
-        file_identity, open_child_no_follow_raw,
+        ChildDisposition, ChildKind, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, SHARE_NO_DELETE,
+        SYNCHRONIZE, ensure_handle_on_local_disk, file_identity, open_child_no_follow_raw,
     };
 
+    let list_access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let child = match open_child_no_follow_raw(
         parent,
         name,
         (
-            DIR_READ_ACCESS,
-            SHARE_ALL,
+            list_access,
+            SHARE_NO_DELETE,
             ChildDisposition::OpenExisting,
             ChildKind::Any,
         ),
@@ -733,19 +762,22 @@ fn find_rollout_win(codex_home: &Path, thread_id: &str, budget: usize) -> Rollou
         _ => return RolloutLookup::InvalidId,
     };
     let suffix = format!("-{id}.jsonl");
-    let home_dir = match open_codex_home(codex_home) {
-        Ok(dir) => dir,
+    let home_pinned = match open_codex_home(codex_home) {
+        Ok(pinned) => pinned,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return RolloutLookup::NotFound,
         Err(_) => return RolloutLookup::Unreadable("CODEX_HOME"),
     };
-    if let Some(path) = exact_rollout_win(&home_dir, codex_home, id, &suffix) {
+    let Some(home_dir) = home_pinned.last() else {
+        return RolloutLookup::Unreadable("CODEX_HOME");
+    };
+    if let Some(path) = exact_rollout_win(home_dir, codex_home, id, &suffix) {
         return RolloutLookup::Found(path);
     }
     let expected_len = ROLLOUT_PREFIX.len() + ROLLOUT_STAMP_LEN + suffix.len();
     let mut limited = None;
     let mut unreadable = None;
     'roots: for root in ["sessions", "archived_sessions"] {
-        let root_dir = match open_child_dir_no_follow(&home_dir, OsStr::new(root)) {
+        let root_dir = match open_child_dir_no_follow(home_dir, OsStr::new(root)) {
             ChildDirOpen::Dir(dir) => dir,
             ChildDirOpen::NotFound | ChildDirOpen::Skip => continue 'roots,
             ChildDirOpen::Err => {

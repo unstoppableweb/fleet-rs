@@ -610,9 +610,10 @@ fn windows_rollout_lookup_and_read_reject_ntfs_junctions() {
 
     let id = ROLLOUT_V7_ID.parse().unwrap();
     let suffix = format!("-{id}.jsonl");
-    let year_home_handle = open_codex_home(year_home.path()).unwrap();
+    let year_home_pinned = open_codex_home(year_home.path()).unwrap();
+    let year_home_handle = year_home_pinned.last().unwrap();
     assert_eq!(
-        exact_rollout_win(&year_home_handle, year_home.path(), id, &suffix),
+        exact_rollout_win(year_home_handle, year_home.path(), id, &suffix),
         None
     );
     assert_eq!(
@@ -634,7 +635,11 @@ fn windows_rollout_lookup_and_read_reject_ntfs_junctions() {
     std::fs::write(real_year.join("notes.txt"), "ignore").unwrap();
     let real_rollout = real_year.join(format!("rollout-2025-01-01T00-00-00-{ROLLOUT_V7_ID}.jsonl"));
     std::fs::write(&real_rollout, rollout(&lines)).unwrap();
-    let sessions_handle = open_codex_home(&sessions).unwrap();
+    let ChildDirOpen::Dir(sessions_handle) =
+        open_child_dir_no_follow(year_home_handle, std::ffi::OsStr::new("sessions"))
+    else {
+        panic!("expected readable sessions directory handle");
+    };
     let mut saw_junction = false;
     let mut saw_real = false;
     fleet_core::win_fs::visit_dir_entries(&sessions_handle, |name, attrs| {
@@ -648,11 +653,190 @@ fn windows_rollout_lookup_and_read_reject_ntfs_junctions() {
         true
     })
     .unwrap();
+    drop(sessions_handle);
+    drop(year_home_pinned);
     assert!(saw_junction && saw_real);
     assert_eq!(
         find_rollout(year_home.path(), ROLLOUT_V7_ID, 8),
         RolloutLookup::Found(real_rollout)
     );
+}
+
+#[cfg(windows)]
+struct DirDaclGuard {
+    handle: std::os::windows::io::OwnedHandle,
+    full_sd: fleet_core::win_ipc_acl::OwnerOnlySd,
+}
+
+#[cfg(windows)]
+#[expect(unsafe_code, reason = "Windows test-only DACL setup and cleanup")]
+impl DirDaclGuard {
+    fn apply(path: &Path, ace_prefix: &str) -> io::Result<Self> {
+        use std::ffi::c_void;
+        use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+        use std::ptr;
+
+        const WRITE_DAC: u32 = 0x0004_0000;
+        const SHARE_ALL: u32 = 0x0000_0007;
+        const OPEN_EXISTING: u32 = 3;
+        const BACKUP_NO_FOLLOW: u32 = 0x0220_0000;
+        const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+        const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateFileW(
+                name: *const u16,
+                access: u32,
+                share: u32,
+                sec: *const c_void,
+                disp: u32,
+                flags: u32,
+                tmpl: *mut c_void,
+            ) -> *mut c_void;
+        }
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn SetKernelObjectSecurity(handle: *mut c_void, sec_info: u32, sd: *mut c_void) -> i32;
+        }
+
+        let wide = fleet_core::win_ipc_acl::encode_wide_nul(path.as_os_str())?;
+        let restricted_sd = fleet_core::win_ipc_acl::OwnerOnlySd::for_user_ace(ace_prefix)?;
+        let full_sd = fleet_core::win_ipc_acl::OwnerOnlySd::for_user_ace("A;OICI;FA")?;
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `restricted_sd` holds a
+        // valid self-relative Win32 descriptor alive across the call.
+        let handle = unsafe {
+            let raw = CreateFileW(
+                wide.as_ptr(),
+                WRITE_DAC,
+                SHARE_ALL,
+                ptr::null(),
+                OPEN_EXISTING,
+                BACKUP_NO_FOLLOW,
+                ptr::null_mut(),
+            );
+            if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            let owned = OwnedHandle::from_raw_handle(raw);
+            if SetKernelObjectSecurity(
+                owned.as_raw_handle(),
+                DACL_SECURITY_INFORMATION,
+                restricted_sd.raw_descriptor(),
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            owned
+        };
+        Ok(Self { handle, full_sd })
+    }
+}
+
+#[cfg(windows)]
+#[expect(unsafe_code, reason = "Windows test-only DACL setup and cleanup")]
+impl Drop for DirDaclGuard {
+    fn drop(&mut self) {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle as _;
+
+        const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn SetKernelObjectSecurity(handle: *mut c_void, sec_info: u32, sd: *mut c_void) -> i32;
+        }
+
+        // SAFETY: `self.handle` holds `WRITE_DAC` and `self.full_sd` holds a
+        // valid self-relative Win32 descriptor.
+        let _ = unsafe {
+            SetKernelObjectSecurity(
+                self.handle.as_raw_handle(),
+                DACL_SECURITY_INFORMATION,
+                self.full_sd.raw_descriptor(),
+            )
+        };
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn win_rollout_lookup_and_read_support_non_listable_home_acl() {
+    let outer = tempfile::tempdir().unwrap();
+    let home = outer.path().join("codex-home");
+    let exact = exact_archive_path(&home);
+    let item = msg("user", "traverse only item");
+    let mut lines = prefix();
+    lines.push(line("response_item", item.clone()));
+    std::fs::create_dir_all(exact.parent().unwrap()).unwrap();
+    std::fs::write(&exact, rollout(&lines)).unwrap();
+
+    let sessions = home.join("sessions");
+    let day = sessions.join("2026/11/02");
+    std::fs::create_dir_all(&day).unwrap();
+    let v4_rollout = day.join(format!("rollout-2026-11-02T10-00-00-{ROLLOUT_V4_ID}.jsonl"));
+    std::fs::write(&v4_rollout, rollout(&lines)).unwrap();
+
+    // Grant only FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE (no
+    // FILE_LIST_DIRECTORY and no READ_CONTROL) on CODEX_HOME.
+    let _home_guard = DirDaclGuard::apply(&home, "A;;0x001000A0").unwrap();
+    assert_eq!(
+        std::fs::read_dir(&home).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        fleet_core::win_fs::open_dir_walk_no_follow(&home)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        find_rollout(&home, ROLLOUT_V7_ID, 4),
+        RolloutLookup::Found(exact.clone())
+    );
+    assert_eq!(read_seed(&home, &exact).unwrap().items, vec![item]);
+
+    // Fallback enumeration opens `sessions` without READ_CONTROL.
+    {
+        let _sessions_list_only = DirDaclGuard::apply(&sessions, "A;;0x001000A1").unwrap();
+        assert_eq!(
+            find_rollout(&home, ROLLOUT_V4_ID, 8),
+            RolloutLookup::Found(v4_rollout)
+        );
+    }
+
+    // A non-listable `sessions` directory reports unreadable on fallback walk.
+    {
+        let _sessions_no_list = DirDaclGuard::apply(&sessions, "A;;0x001000A0").unwrap();
+        assert_eq!(
+            find_rollout(&home, ROLLOUT_V4_ID, 8),
+            RolloutLookup::Unreadable("sessions")
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn win_rollout_open_pins_ancestors_without_delete_share() {
+    let home = tempfile::tempdir().unwrap();
+    let sessions = home.path().join("sessions");
+    let day = sessions.join("2026/11/02");
+    std::fs::create_dir_all(&day).unwrap();
+    let target = day.join(format!("rollout-2026-11-02T10-00-00-{ROLLOUT_V4_ID}.jsonl"));
+    std::fs::write(&target, "").unwrap();
+    let moved = home.path().join("sessions-moved");
+    let rel = Path::new(r"sessions\2026\11\02").join(target.file_name().unwrap());
+
+    let mut rename_os_error = None;
+    let (file, _size) = open_rollout_in_home_with(home.path(), &rel, || {
+        rename_os_error = std::fs::rename(&sessions, &moved)
+            .err()
+            .and_then(|err| err.raw_os_error());
+    })
+    .unwrap();
+    assert_eq!(rename_os_error, Some(32));
+    drop(file);
+    std::fs::rename(&sessions, &moved).unwrap();
 }
 
 #[cfg(windows)]

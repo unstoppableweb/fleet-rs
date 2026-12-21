@@ -1255,32 +1255,96 @@ fn mcp_only_historical_fork_does_not_enable_plugins() {
 
 #[tokio::test(start_paused = true)]
 async fn seed_read_timeout_bounds_stalled_blocking_task() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let limiter = SeedReadLimiter::new(1);
     assert_eq!(
-        await_seed_task(Duration::from_secs(5), || Ok(Seed::default()))
-            .await
-            .unwrap(),
+        await_seed_task(&limiter, "th-ok", Duration::from_secs(5), || Ok(
+            Seed::default()
+        ))
+        .await
+        .unwrap(),
         Seed::default()
     );
+    assert_eq!(limiter.available_global_permits(), 1);
+    assert_eq!(limiter.tracked_sources(), 0);
 
+    let spawned = Arc::new(AtomicUsize::new(0));
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let mut fut = std::pin::pin!(await_seed_task(Duration::from_secs(5), move || {
-        let _ = entered_tx.send(());
-        let _ = release_rx.recv();
-        Ok(Seed::default())
-    }));
-    assert!(futures::poll!(&mut fut).is_pending());
+    let spawned_first = Arc::clone(&spawned);
+    let mut first = std::pin::pin!(await_seed_task(
+        &limiter,
+        "th-1",
+        Duration::from_secs(5),
+        move || {
+            spawned_first.fetch_add(1, Ordering::SeqCst);
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            Ok(Seed::default())
+        }
+    ));
+    assert!(futures::poll!(&mut first).is_pending());
     entered_rx.await.unwrap();
+    assert_eq!(spawned.load(Ordering::SeqCst), 1);
+    assert_eq!(limiter.available_global_permits(), 0);
+
     tokio::time::advance(Duration::from_secs(6)).await;
-    let outcome = futures::poll!(&mut fut);
-    let _ = release_tx.send(());
-    let std::task::Poll::Ready(Err(err)) = outcome else {
-        panic!("expected history read timeout, got {outcome:?}");
+    let first_outcome = futures::poll!(&mut first);
+    let std::task::Poll::Ready(Err(err)) = first_outcome else {
+        let _ = release_tx.send(());
+        panic!("expected history read timeout, got {first_outcome:?}");
     };
     assert!(
         matches!(err, HarnessError::Protocol(ref msg) if msg.contains("timed out")),
         "expected timeout error, got {err:?}"
     );
+    // The running blocking read keeps its permit until it exits.
+    assert_eq!(limiter.available_global_permits(), 0);
+    assert_eq!(limiter.tracked_sources(), 1);
+
+    // Queued retries for the same source or another source cancel cleanly on
+    // timeout without spawning additional blocking tasks.
+    for source in ["th-1", "th-2"] {
+        let spawned_queued = Arc::clone(&spawned);
+        let mut queued = std::pin::pin!(await_seed_task(
+            &limiter,
+            source,
+            Duration::from_secs(5),
+            move || {
+                spawned_queued.fetch_add(1, Ordering::SeqCst);
+                Ok(Seed::default())
+            }
+        ));
+        assert!(futures::poll!(&mut queued).is_pending());
+        tokio::time::advance(Duration::from_secs(6)).await;
+        let outcome = futures::poll!(&mut queued);
+        let std::task::Poll::Ready(Err(err)) = outcome else {
+            let _ = release_tx.send(());
+            panic!("expected queued read timeout for {source}, got {outcome:?}");
+        };
+        assert!(
+            matches!(err, HarnessError::Protocol(ref msg) if msg.contains("timed out")),
+            "expected queued timeout error for {source}, got {err:?}"
+        );
+    }
+    assert_eq!(spawned.load(Ordering::SeqCst), 1);
+    assert_eq!(limiter.available_global_permits(), 0);
+
+    // Releasing the paused blocking read returns its permits so a later read
+    // proceeds normally.
+    let _ = release_tx.send(());
+    let spawned_next = Arc::clone(&spawned);
+    let recovered = await_seed_task(&limiter, "th-1", Duration::from_secs(5), move || {
+        spawned_next.fetch_add(1, Ordering::SeqCst);
+        Ok(Seed::default())
+    })
+    .await
+    .unwrap();
+    assert_eq!(recovered, Seed::default());
+    assert_eq!(spawned.load(Ordering::SeqCst), 2);
+    assert_eq!(limiter.available_global_permits(), 1);
+    assert_eq!(limiter.tracked_sources(), 0);
 }
 
 #[cfg(windows)]

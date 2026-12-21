@@ -215,6 +215,7 @@ pub struct CodexDriver {
     /// The cached `model/list` answer.
     catalog: Arc<ModelCatalog>,
     discovery: Arc<ModelDiscovery>,
+    seed_read_limiter: SeedReadLimiter,
     #[cfg(test)]
     pub(crate) rollout_entry_budget: usize,
 }
@@ -273,6 +274,7 @@ impl CodexDriver {
             cfg: Arc::new(cfg),
             pool,
             catalog: Arc::default(),
+            seed_read_limiter: SeedReadLimiter::new(MAX_CONCURRENT_SEED_READS),
             #[cfg(test)]
             rollout_entry_budget: transition::MAX_SCANNED_ENTRIES,
         }
@@ -872,7 +874,7 @@ impl CodexDriver {
         #[cfg(test)]
         let budget = budget.min(self.rollout_entry_budget);
         let seed_timeout = self.cfg.request_timeout.min(TRANSITION_SEED_READ_TIMEOUT);
-        let seed = Self::load_seed(conn, source, budget, seed_timeout).await?;
+        let seed = self.load_seed(conn, source, budget, seed_timeout).await?;
         self.prepare_thread_config(conn, plan, &mut config, false)
             .await?;
         let (response, inbox) = self
@@ -956,6 +958,7 @@ impl CodexDriver {
 
     /// The replayable history of `source`, read from its rollout.
     async fn load_seed(
+        &self,
         conn: &Connection,
         source: &str,
         budget: usize,
@@ -973,15 +976,15 @@ impl CodexDriver {
                         .to_owned(),
                 )
             })?;
-        let source = source.to_owned();
-        await_seed_task(timeout, move || {
-            let message = match transition::find_rollout(&home, &source, budget) {
+        let source_owned = source.to_owned();
+        await_seed_task(&self.seed_read_limiter, source, timeout, move || {
+            let message = match transition::find_rollout(&home, &source_owned, budget) {
                 Found(path) => {
                     return transition::read_seed(&home, &path)
                         .map_err(|e| HarnessError::Protocol(e.to_string()));
                 }
                 NotFound => format!(
-                    "cannot carry thread `{source}` over to the new plugin selection: its history file was not found under CODEX_HOME"
+                    "cannot carry thread `{source_owned}` over to the new plugin selection: its history file was not found under CODEX_HOME"
                 ),
                 LimitReached(root) => format!("The rollout search reached its limit in {root}."),
                 Unreadable(root) => format!("Cannot complete the rollout search in {root}."),
@@ -993,14 +996,115 @@ impl CodexDriver {
     }
 }
 
-async fn await_seed_task<F>(timeout: Duration, task: F) -> Result<Seed, HarnessError>
+type SourceSemMap = std::collections::HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>;
+
+/// Bounds concurrent blocking rollout reads globally and per source thread.
+#[derive(Debug, Clone)]
+struct SeedReadLimiter {
+    global: Arc<tokio::sync::Semaphore>,
+    per_source: Arc<parking_lot::Mutex<SourceSemMap>>,
+}
+
+struct SourceHandle {
+    sem: Arc<tokio::sync::Semaphore>,
+    per_source: Arc<parking_lot::Mutex<SourceSemMap>>,
+    source: String,
+}
+
+impl Drop for SourceHandle {
+    fn drop(&mut self) {
+        let mut map = self.per_source.lock();
+        if Arc::strong_count(&self.sem) == 1
+            && map
+                .get(&self.source)
+                .is_some_and(|weak| weak.ptr_eq(&Arc::downgrade(&self.sem)))
+        {
+            map.remove(&self.source);
+        }
+    }
+}
+
+/// Permits held by a blocking rollout task until the task exits.
+struct SeedReadPermits {
+    _global: tokio::sync::OwnedSemaphorePermit,
+    _source_permit: tokio::sync::OwnedSemaphorePermit,
+    _source_handle: SourceHandle,
+}
+
+impl SeedReadLimiter {
+    fn new(max_concurrent: usize) -> Self {
+        Self {
+            global: Arc::new(tokio::sync::Semaphore::new(max_concurrent)),
+            per_source: Arc::new(parking_lot::Mutex::new(SourceSemMap::new())),
+        }
+    }
+
+    fn source_handle(&self, source: &str) -> SourceHandle {
+        let mut map = self.per_source.lock();
+        let sem = map
+            .get(source)
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap_or_else(|| {
+                let fresh = Arc::new(tokio::sync::Semaphore::new(1));
+                map.insert(source.to_owned(), Arc::downgrade(&fresh));
+                fresh
+            });
+        SourceHandle {
+            sem,
+            per_source: Arc::clone(&self.per_source),
+            source: source.to_owned(),
+        }
+    }
+
+    async fn acquire(&self, source: &str) -> Result<SeedReadPermits, HarnessError> {
+        let source_handle = self.source_handle(source);
+        let source_permit = Arc::clone(&source_handle.sem)
+            .acquire_owned()
+            .await
+            .map_err(|_| HarnessError::Protocol("rollout read limiter closed".to_owned()))?;
+        let global_permit = Arc::clone(&self.global)
+            .acquire_owned()
+            .await
+            .map_err(|_| HarnessError::Protocol("rollout read limiter closed".to_owned()))?;
+        Ok(SeedReadPermits {
+            _global: global_permit,
+            _source_permit: source_permit,
+            _source_handle: source_handle,
+        })
+    }
+
+    #[cfg(test)]
+    fn available_global_permits(&self) -> usize {
+        self.global.available_permits()
+    }
+
+    #[cfg(test)]
+    fn tracked_sources(&self) -> usize {
+        self.per_source.lock().len()
+    }
+}
+
+async fn await_seed_task<F>(
+    limiter: &SeedReadLimiter,
+    source: &str,
+    timeout: Duration,
+    task: F,
+) -> Result<Seed, HarnessError>
 where
     F: FnOnce() -> Result<Seed, HarnessError> + Send + 'static,
 {
-    tokio::time::timeout(timeout, tokio::task::spawn_blocking(task))
+    let read = async {
+        let permits = limiter.acquire(source).await?;
+        tokio::task::spawn_blocking(move || {
+            let _permits = permits;
+            task()
+        })
+        .await
+        .map_err(|e| HarnessError::Protocol(format!("history read task failed: {e}")))?
+    };
+    tokio::time::timeout(timeout, read)
         .await
         .map_err(|_| HarnessError::Protocol("history read timed out".to_owned()))?
-        .map_err(|e| HarnessError::Protocol(format!("history read task failed: {e}")))?
 }
 
 /// A freshly opened thread: the response, its inbox, and notices to emit.
@@ -1024,6 +1128,8 @@ impl OpenedThread {
 const TRANSITION_CLEANUP: Duration = Duration::from_secs(2);
 /// Longest the blocking rollout lookup and read wait before timing out.
 const TRANSITION_SEED_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum number of blocking rollout reads running concurrently per driver.
+const MAX_CONCURRENT_SEED_READS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OpenKind {
