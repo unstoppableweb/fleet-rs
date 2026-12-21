@@ -697,34 +697,99 @@ fn verify_safe_to_tighten(dacl: Raw, usid: Raw) -> io::Result<()> {
     Ok(())
 }
 
-fn verify_inherited_owner_file_dacl(sd: Raw, dacl: Raw, usid: Raw) -> io::Result<()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileSecurityState {
+    Private,
+    Upgradeable,
+    Invalid(&'static str),
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExistingFileStage {
+    BeforeInitialClassify,
+    AfterSnapshot,
+    BeforeReopenClassify,
+    BeforeApplyDacl,
+}
+
+#[cfg(test)]
+type ExistingFileStageHook = Box<dyn FnMut(ExistingFileStage)>;
+
+#[cfg(test)]
+thread_local! {
+    static ON_EXISTING_FILE_STAGE: std::cell::RefCell<Option<ExistingFileStageHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn fire_existing_file_stage(stage: ExistingFileStage) {
+    ON_EXISTING_FILE_STAGE.with(|slot| {
+        let cb = slot.borrow_mut().take();
+        if let Some(mut f) = cb {
+            f(stage);
+            let mut cur = slot.borrow_mut();
+            if cur.is_none() {
+                *cur = Some(f);
+            }
+        }
+    });
+}
+
+fn classify_existing_file_dacl(file: &File, usid: Raw) -> io::Result<FileSecurityState> {
+    let (sd, owner, dacl, _guard) = query_owner_and_dacl(file)?;
+    #[cfg(test)]
+    fire_existing_file_stage(ExistingFileStage::AfterSnapshot);
+    // SAFETY: `owner` and `usid` are valid SID pointers when non-null.
+    if owner.is_null() || unsafe { EqualSid(owner, usid) } == 0 {
+        return Ok(FileSecurityState::Invalid("owned by another principal"));
+    }
     if dacl.is_null() {
-        return Err(denied("null DACL grants untrusted access"));
+        return Ok(FileSecurityState::Invalid(
+            "null DACL grants untrusted access",
+        ));
     }
     let (mut ctrl, mut rev) = (0u16, 0u32);
-    // SAFETY: `sd` is a valid descriptor kept alive by the caller's guard.
+    // SAFETY: `sd` is a valid descriptor kept alive by `_guard`.
     nz(unsafe { GetSecurityDescriptorControl(sd, &raw mut ctrl, &raw mut rev) } != 0)?;
+    let count = acl_ace_count(dacl, NOOP)?;
     if (ctrl & 0x1000) != 0 {
-        return Err(denied("protected DACL does not match owner-only policy"));
+        let mut has_owner = false;
+        for idx in 0..count {
+            let (flags, mask, sid) = read_allowed_ace(dacl, idx, NOOP)?;
+            // SAFETY: `sid` is validated within ACE bounds and `usid` is valid.
+            if unsafe { EqualSid(sid, usid) } == 0 {
+                return Ok(FileSecurityState::Invalid("foreign ACE SID"));
+            }
+            let full = (mask & FILE_ALL_ACCESS) == FILE_ALL_ACCESS || (mask & GENERIC_ALL) != 0;
+            has_owner |= full && (flags & 0x08) == 0;
+        }
+        return if has_owner {
+            Ok(FileSecurityState::Private)
+        } else {
+            Ok(FileSecurityState::Invalid("DACL missing full owner access"))
+        };
     }
     let mut owner_mask = 0u32;
-    for idx in 0..acl_ace_count(dacl, NOOP)? {
+    for idx in 0..count {
         let (flags, mask, sid) = read_allowed_ace(dacl, idx, NOOP)?;
         // SAFETY: `sid` is validated within ACE bounds and `usid` is valid.
-        if unsafe { EqualSid(sid, usid) != 0 } {
+        if unsafe { EqualSid(sid, usid) } != 0 {
             if (flags & 0x08) == 0 {
                 owner_mask |= expand_file_access(mask);
             }
         } else if !is_system_or_admin_sid(sid) {
-            return Err(denied(
+            return Ok(FileSecurityState::Invalid(
                 "existing file grants access to an unexpected principal",
             ));
         }
     }
     if owner_mask != FILE_ALL_ACCESS {
-        return Err(denied("existing file lacks full owner access"));
+        return Ok(FileSecurityState::Invalid(
+            "existing file lacks full owner access",
+        ));
     }
-    Ok(())
+    Ok(FileSecurityState::Upgradeable)
 }
 
 fn reopen_file_for_dacl_update(file: &File) -> io::Result<File> {
@@ -1142,14 +1207,17 @@ pub fn ensure_private_existing_file_until(
         return Err(denied("bad type or hard link"));
     }
     let initial = id.stable_id()?;
-    if verify_private_handle(&ro, false).is_ok() {
-        drop(parent);
-        return Ok(Some(initial));
-    }
     let (_ub, usid) = current_user_sid()?;
-    let (ro_sd, ro_owner, ro_dacl, _g1) = query_owner_and_dacl(&ro)?;
-    verify_strict_owner(ro_owner, usid)?;
-    verify_inherited_owner_file_dacl(ro_sd, ro_dacl, usid)?;
+    #[cfg(test)]
+    fire_existing_file_stage(ExistingFileStage::BeforeInitialClassify);
+    match classify_existing_file_dacl(&ro, usid)? {
+        FileSecurityState::Private => {
+            drop((ro, parent));
+            return Ok(Some(initial));
+        }
+        FileSecurityState::Upgradeable => {}
+        FileSecurityState::Invalid(msg) => return Err(denied(msg)),
+    }
 
     let sd = OwnerOnlySd::for_user_ace("A;;FA")?;
     let dac_h = retry_sharing_until(deadline, || reopen_file_for_dacl_update(&ro))?;
@@ -1161,12 +1229,17 @@ pub fn ensure_private_existing_file_until(
     {
         return Err(denied("file identity changed before ACL update"));
     }
-    if verify_private_handle(&dac_h, false).is_err() {
-        let (rw_sd, rw_owner, rw_dacl, _g2) = query_owner_and_dacl(&dac_h)?;
-        verify_strict_owner(rw_owner, usid)?;
-        verify_inherited_owner_file_dacl(rw_sd, rw_dacl, usid)?;
-        apply_protected_dacl(&dac_h, sd.raw_descriptor())?;
-        verify_private_handle(&dac_h, false)?;
+    #[cfg(test)]
+    fire_existing_file_stage(ExistingFileStage::BeforeReopenClassify);
+    match classify_existing_file_dacl(&dac_h, usid)? {
+        FileSecurityState::Private => {}
+        FileSecurityState::Upgradeable => {
+            #[cfg(test)]
+            fire_existing_file_stage(ExistingFileStage::BeforeApplyDacl);
+            apply_protected_dacl(&dac_h, sd.raw_descriptor())?;
+            verify_private_handle(&dac_h, false)?;
+        }
+        FileSecurityState::Invalid(msg) => return Err(denied(msg)),
     }
     let after = win_fs::file_identity(&dac_h)?;
     if after.is_reparse_point()
@@ -2240,5 +2313,205 @@ mod tests {
                 .kind(),
             K::PermissionDenied
         );
+    }
+
+    #[test]
+    fn ensure_private_existing_file_handles_concurrent_acl_upgrade_interleavings() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct StageHookGuard;
+        impl Drop for StageHookGuard {
+            fn drop(&mut self) {
+                ON_EXISTING_FILE_STAGE.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+
+        fn run_with_stage_hook(
+            path: &Path,
+            cb: impl FnMut(ExistingFileStage) + 'static,
+        ) -> io::Result<Option<win_fs::StableFileId>> {
+            let _guard = StageHookGuard;
+            ON_EXISTING_FILE_STAGE.with(|slot| *slot.borrow_mut() = Some(Box::new(cb)));
+            ensure_private_existing_file(path)
+        }
+
+        fn make_inherited(dir: &Path, name: &str) -> (std::path::PathBuf, win_fs::StableFileId) {
+            let path = dir.join(name);
+            std::fs::write(&path, b"lock").unwrap();
+            let id = win_fs::file_identity(
+                &win_fs::open_file_walk_no_follow(
+                    &path,
+                    win_fs::FILE_READ_ATTRIBUTES | win_fs::SYNCHRONIZE,
+                    win_fs::SHARE_ALL,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .stable_id()
+            .unwrap();
+            (path, id)
+        }
+
+        let sid = current_user_sid_string().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("concurrent");
+        std::fs::create_dir(&store_dir).unwrap();
+
+        // Another opener upgrades the file before the initial snapshot runs.
+        let (before_init, before_init_id) = make_inherited(&store_dir, "before-init.lock");
+        let (snaps, reopened, applied) = (
+            Rc::new(Cell::new(0usize)),
+            Rc::new(Cell::new(false)),
+            Rc::new(Cell::new(false)),
+        );
+        let (p1, s1, r1, a1) = (
+            before_init.clone(),
+            Rc::clone(&snaps),
+            Rc::clone(&reopened),
+            Rc::clone(&applied),
+        );
+        let res = run_with_stage_hook(&before_init, move |stage| match stage {
+            ExistingFileStage::BeforeInitialClassify => {
+                assert_eq!(
+                    ensure_private_existing_file(&p1).unwrap(),
+                    Some(before_init_id)
+                );
+            }
+            ExistingFileStage::AfterSnapshot => s1.set(s1.get() + 1),
+            ExistingFileStage::BeforeReopenClassify => r1.set(true),
+            ExistingFileStage::BeforeApplyDacl => a1.set(true),
+        })
+        .unwrap();
+        assert_eq!(res, Some(before_init_id));
+        assert_eq!(snaps.get(), 1);
+        assert!(!reopened.get());
+        assert!(!applied.get());
+        verify_private_handle(&open_private_file(&before_init, false).unwrap(), false).unwrap();
+
+        // Another opener upgrades the file right after the initial snapshot is read.
+        let (after_init, after_init_id) = make_inherited(&store_dir, "after-init.lock");
+        let (snaps, reopened, applied) = (
+            Rc::new(Cell::new(0usize)),
+            Rc::new(Cell::new(false)),
+            Rc::new(Cell::new(false)),
+        );
+        let (p2, s2, r2, a2) = (
+            after_init.clone(),
+            Rc::clone(&snaps),
+            Rc::clone(&reopened),
+            Rc::clone(&applied),
+        );
+        let res = run_with_stage_hook(&after_init, move |stage| match stage {
+            ExistingFileStage::AfterSnapshot => {
+                let n = s2.get() + 1;
+                s2.set(n);
+                if n == 1 {
+                    assert_eq!(
+                        ensure_private_existing_file(&p2).unwrap(),
+                        Some(after_init_id)
+                    );
+                }
+            }
+            ExistingFileStage::BeforeReopenClassify => r2.set(true),
+            ExistingFileStage::BeforeApplyDacl => a2.set(true),
+            ExistingFileStage::BeforeInitialClassify => {}
+        })
+        .unwrap();
+        assert_eq!(res, Some(after_init_id));
+        assert_eq!(snaps.get(), 2);
+        assert!(reopened.get());
+        assert!(!applied.get());
+        verify_private_handle(&open_private_file(&after_init, false).unwrap(), false).unwrap();
+
+        // Another opener upgrades the file between initial classification and WRITE_DAC inspection.
+        let (before_reopen, before_reopen_id) = make_inherited(&store_dir, "before-reopen.lock");
+        let (snaps, reopened, applied) = (
+            Rc::new(Cell::new(0usize)),
+            Rc::new(Cell::new(false)),
+            Rc::new(Cell::new(false)),
+        );
+        let (p3, s3, r3, a3) = (
+            before_reopen.clone(),
+            Rc::clone(&snaps),
+            Rc::clone(&reopened),
+            Rc::clone(&applied),
+        );
+        let res = run_with_stage_hook(&before_reopen, move |stage| match stage {
+            ExistingFileStage::BeforeReopenClassify => {
+                r3.set(true);
+                assert_eq!(
+                    ensure_private_existing_file(&p3).unwrap(),
+                    Some(before_reopen_id)
+                );
+            }
+            ExistingFileStage::AfterSnapshot => s3.set(s3.get() + 1),
+            ExistingFileStage::BeforeApplyDacl => a3.set(true),
+            ExistingFileStage::BeforeInitialClassify => {}
+        })
+        .unwrap();
+        assert_eq!(res, Some(before_reopen_id));
+        assert_eq!(snaps.get(), 2);
+        assert!(reopened.get());
+        assert!(!applied.get());
+        verify_private_handle(&open_private_file(&before_reopen, false).unwrap(), false).unwrap();
+
+        // Another opener upgrades the file right after the WRITE_DAC snapshot is read.
+        let (after_reopen, after_reopen_id) = make_inherited(&store_dir, "after-reopen.lock");
+        let (snaps, applied) = (Rc::new(Cell::new(0usize)), Rc::new(Cell::new(false)));
+        let (p4, s4, a4) = (after_reopen.clone(), Rc::clone(&snaps), Rc::clone(&applied));
+        let res = run_with_stage_hook(&after_reopen, move |stage| match stage {
+            ExistingFileStage::AfterSnapshot => {
+                let n = s4.get() + 1;
+                s4.set(n);
+                if n == 2 {
+                    assert_eq!(
+                        ensure_private_existing_file(&p4).unwrap(),
+                        Some(after_reopen_id)
+                    );
+                }
+            }
+            ExistingFileStage::BeforeApplyDacl => a4.set(true),
+            ExistingFileStage::BeforeInitialClassify | ExistingFileStage::BeforeReopenClassify => {}
+        })
+        .unwrap();
+        assert_eq!(res, Some(after_reopen_id));
+        assert_eq!(snaps.get(), 2);
+        assert!(applied.get());
+        verify_private_handle(&open_private_file(&after_reopen, false).unwrap(), false).unwrap();
+
+        // A foreign protected DACL installed before WRITE_DAC inspection is refused unchanged.
+        let (foreign_reopen, _) = make_inherited(&store_dir, "foreign-reopen.lock");
+        let foreign_sddl = format!("O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;BA)");
+        let applied = Rc::new(Cell::new(false));
+        let (p5, a5, sddl5) = (
+            foreign_reopen.clone(),
+            Rc::clone(&applied),
+            foreign_sddl.clone(),
+        );
+        let err = run_with_stage_hook(&foreign_reopen, move |stage| match stage {
+            ExistingFileStage::BeforeReopenClassify => {
+                let h = win_fs::open_file_walk_no_follow(
+                    &p5,
+                    WRITE_DAC | win_fs::READ_CONTROL | win_fs::SYNCHRONIZE,
+                    win_fs::SHARE_ALL,
+                )
+                .unwrap();
+                let sd = OwnerOnlySd::from_sddl(&sddl5).unwrap();
+                apply_protected_dacl(&h, sd.raw_descriptor()).unwrap();
+            }
+            ExistingFileStage::BeforeApplyDacl => a5.set(true),
+            ExistingFileStage::BeforeInitialClassify | ExistingFileStage::AfterSnapshot => {}
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), K::PermissionDenied);
+        assert!(!applied.get());
+        let check_h = win_fs::open_file_walk_no_follow(
+            &foreign_reopen,
+            win_fs::READ_CONTROL | win_fs::SYNCHRONIZE,
+            win_fs::SHARE_ALL,
+        )
+        .unwrap();
+        assert_eq!(handle_sddl(&check_h), foreign_sddl);
     }
 }

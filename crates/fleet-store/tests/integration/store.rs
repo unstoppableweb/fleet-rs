@@ -2324,6 +2324,42 @@ async fn win_inherited_open_and_writer_locks_upgrade_in_place_on_store_open() {
         Err(StoreError::Io(_))
     ));
     assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
+
+    // Concurrent store opens over an existing inherited open lock all succeed cleanly.
+    let concurrent_dir = dir.path().join("concurrent-upgraded-store");
+    std::fs::create_dir(&concurrent_dir).unwrap();
+    let concurrent_db = concurrent_dir.join("fleet.db");
+    let concurrent_lock = concurrent_dir.join("fleet.db.open-lock");
+    std::fs::write(&concurrent_lock, b"").unwrap();
+    let (concurrent_before_id, concurrent_before_priv) = probe_id(&concurrent_lock);
+    assert!(
+        !concurrent_before_priv,
+        "concurrent open lock starts with inherited DACL"
+    );
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let threads: Vec<_> = (0..4)
+        .map(|_| {
+            let db = concurrent_db.clone();
+            let b = std::sync::Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                b.wait();
+                let cfg = StoreConfig {
+                    wal_presize_bytes: 0,
+                    ..StoreConfig::default()
+                };
+                Store::open(db, cfg).map(drop)
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap().unwrap();
+    }
+    let (concurrent_after_id, concurrent_after_priv) = probe_id(&concurrent_lock);
+    assert_eq!(concurrent_after_id, concurrent_before_id);
+    assert!(
+        concurrent_after_priv,
+        "concurrent open lock upgraded in place"
+    );
 }
 
 #[cfg(windows)]
