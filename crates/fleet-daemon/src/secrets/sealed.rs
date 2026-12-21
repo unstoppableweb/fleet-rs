@@ -2289,7 +2289,7 @@ mod tests {
             &hex.as_bytes()[..KEY_LEN * 2 - 2],
             &[b'0'; KEY_LEN * 2 + 2][..],
             &bad_tail[..],
-            hex.to_ascii_uppercase().as_bytes(),
+            &[b'A'; KEY_LEN * 2][..],
         ] {
             assert!(matches!(
                 SlotKey::decode(malformed),
