@@ -283,10 +283,17 @@ impl LockHolder {
             ));
         }
         let len = u64::try_from(bytes.len()).map_err(io::Error::other)?;
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(&bytes)?;
-        file.set_len(len)?;
-        file.flush()
+        let res = (|| -> io::Result<()> {
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(&bytes)?;
+            file.set_len(len)?;
+            file.flush()
+        })();
+        if res.is_err() {
+            let _ = file.set_len(0);
+            let _ = file.flush();
+        }
+        res
     }
 }
 
@@ -350,20 +357,23 @@ pub fn read_lock_holder_bytes_checked(
             .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "runtime file read timed out"))
     };
     check()?;
+    let Ok(len) = usize::try_from(file.metadata()?.len()) else {
+        return Ok(None);
+    };
+    if len > MAX_LOCK_HOLDER_BYTES {
+        return Ok(None);
+    }
     file.seek(SeekFrom::Start(0))?;
-    let (mut buf, mut chunk) = (Vec::new(), [0u8; 1024]);
-    loop {
+    let (mut buf, mut chunk) = (Vec::with_capacity(len), [0u8; 1024]);
+    while buf.len() < len {
         check()?;
-        match file.read(&mut chunk)? {
-            0 => return Ok(Some(buf)),
-            n => {
-                if buf.len().saturating_add(n) > MAX_LOCK_HOLDER_BYTES {
-                    return Ok(None);
-                }
-                buf.extend_from_slice(&chunk[..n]);
-            }
+        let rem = (len - buf.len()).min(chunk.len());
+        match file.read(&mut chunk[..rem])? {
+            0 => break,
+            n => buf.extend_from_slice(&chunk[..n]),
         }
     }
+    Ok(Some(buf))
 }
 
 /// Returns the 64-bit `FILETIME` creation time of `proc_handle` via `GetProcessTimes`.
@@ -1978,5 +1988,20 @@ mod tests {
         let pub_err = outdated_pipe_server_publishing();
         assert_eq!(pub_err.kind(), K::ConnectionAborted);
         assert!(is_outdated_pipe_server(&pub_err));
+
+        // Full 4096-byte record reads strictly within [0, 4096) while markers 4096/4097 are locked.
+        assert!(try_lock_range(&lk, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, true).unwrap());
+        assert!(try_lock_range(&lk, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, true).unwrap());
+        (&lk).seek(SeekFrom::Start(0)).unwrap();
+        (&lk).write_all(&vec![b'x'; MAX_LOCK_HOLDER_BYTES]).unwrap();
+        lk.set_len(MAX_LOCK_HOLDER_BYTES as u64).unwrap();
+        assert!(try_lock_range(&rd, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, false).unwrap());
+        let full = read_lock_holder_bytes(&rd).unwrap().unwrap();
+        assert_eq!(full.len(), MAX_LOCK_HOLDER_BYTES);
+        unlock_range(&rd, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN).unwrap();
+        lk.set_len((MAX_LOCK_HOLDER_BYTES + 1) as u64).unwrap();
+        assert!(read_lock_holder_bytes(&rd).unwrap().is_none());
+        unlock_range(&lk, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN).unwrap();
+        unlock_range(&lk, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN).unwrap();
     }
 }

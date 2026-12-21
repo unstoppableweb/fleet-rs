@@ -126,7 +126,7 @@ mod win {
     }
 }
 #[cfg(windows)]
-pub(crate) use win::{is_alive, open_exit_handle, wait_for_exit, wait_for_exit_handle};
+pub(crate) use win::{open_exit_handle, wait_for_exit, wait_for_exit_handle};
 
 /// Polls until process `pid` no longer exists.
 #[cfg(not(any(unix, windows)))]
