@@ -8833,7 +8833,9 @@ key structure is Canopy's daemon-native vault's (ADR 7), as record format
   Storage`, account `vault-key-<hash of the canonical vault path>`), read
   through `security-framework`. On Linux it is an item in the Secret Service
   default collection with the same `application` and `account` attributes,
-  read through `secret-service`. Other platforms have no keychain (below).
+  read through `secret-service`. On Windows it is a Credential Manager
+  generic credential (`fleet Safe Storage/<account>`, below). Other platforms
+  have no keychain.
 - *The header* (`vault-header`) is
   `fleet-vault-header:v2:<vault id>:<base64url nonce‖wrapped data key‖tag>`.
   The vault id is minted once (32 lower-case hex digits, so it fits Canopy's

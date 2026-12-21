@@ -2376,14 +2376,18 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "live"))]
     #[test]
+    #[ignore = "requires FLEET_LIVE_TESTS=1 and live Windows Credential Manager"]
     fn windows_credential_manager_round_trips_and_cleans_up() {
         struct CredCleanup(OsKeychain);
         impl Drop for CredCleanup {
             fn drop(&mut self) {
                 let _ = self.0.delete();
             }
+        }
+        if std::env::var("FLEET_LIVE_TESTS").as_deref() != Ok("1") {
+            return;
         }
 
         let suffix = HEXLOWER.encode(&*random::<8>().unwrap());
