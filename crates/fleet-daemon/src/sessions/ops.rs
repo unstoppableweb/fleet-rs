@@ -956,7 +956,7 @@ impl Env {
             }
             (input, None)
         };
-        let copies = undo.and_then(InitialCopies::arm);
+        let copies = undo.and_then(|u| InitialCopies::arm(u, &self.attachments));
         let retry_busy = plan.scheduled && options.is_none_or(|options| !options.steer);
         let sent = self
             .resume_and_start_inner(

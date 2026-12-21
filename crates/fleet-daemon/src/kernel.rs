@@ -3279,6 +3279,9 @@ impl Kernel {
         self.broker.shutdown().await;
         // Sends cut off by shutdown record their outcome before the flush.
         self.scheduled.drain().await;
+        self.attachments
+            .drain_rollbacks(crate::attachments::ROLLBACK_DRAIN_TIMEOUT)
+            .await;
         self.deps.endpoints.shutdown();
         close_store(&self.deps.store).await;
     }

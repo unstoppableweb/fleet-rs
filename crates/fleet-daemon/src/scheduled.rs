@@ -4021,15 +4021,76 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_scheduled_attachments_refuse_non_empty_and_unc_before_canon() {
+        use super::{PageRequest, RequestCtx, Timestamp, TurnInput};
         use fleet_core::attachment::AttachmentRequest;
+        use fleet_core::model::{HarnessKind, HarnessRef, PermissionMode};
+        use fleet_harness::fake::{FakeConfig, FakeDriver};
+        use fleet_protocol::request::{CreateSession, SendOptions};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        assert!(super::check_scheduled_attachments_support(&[]).is_ok());
-        let unc = AttachmentRequest::new(r"\\192.0.2.1\share\file.txt");
-        let err =
-            super::check_scheduled_attachments_support(std::slice::from_ref(&unc)).unwrap_err();
+        let home = crate::test_tempdir::tempdir().unwrap();
+        let local_file = home.path().join("note.txt");
+        std::fs::write(&local_file, b"ok").unwrap();
+        let driver = Arc::new(FakeDriver::new(FakeConfig::default()));
+        let kernel = crate::test_support::open(
+            crate::Paths::new(home.path().join("fleet")),
+            crate::DaemonConfig::default(),
+            crate::DriverRegistry::new().with(driver),
+            fleet_proc::Supervisor::new(),
+        )
+        .await
+        .unwrap();
+        let session = kernel
+            .sessions
+            .create(
+                &RequestCtx::internal(),
+                CreateSession {
+                    labels: fleet_core::session_labels::SessionLabels::default(),
+                    select: None,
+                    mcp_servers: None,
+                    harness: HarnessRef::new(HarnessKind::Fake),
+                    worktree: None,
+                    cwd: Some(home.path().to_owned()),
+                    model: None,
+                    reasoning_effort: None,
+                    speed: None,
+                    permission_mode: Some(PermissionMode::Ask),
+                    endpoint: None,
+                    title: None,
+                    no_endpoint: false,
+                    plugins: None,
+                    disabled_skills: Vec::new(),
+                    initial_prompt: None,
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+
+        let err = kernel
+            .scheduled
+            .schedule(
+                &RequestCtx::internal(),
+                session,
+                TurnInput::text("hi").with_attachments(vec![AttachmentRequest::new(&local_file)]),
+                SendOptions::default(),
+                Timestamp(Timestamp::now().0 + 60_000),
+                None,
+            )
+            .await
+            .unwrap_err();
         assert_eq!(err.code, fleet_protocol::ErrorCode::Unsupported);
+        let stored = kernel
+            .scheduled
+            .list(None, Vec::new(), PageRequest::default())
+            .await
+            .unwrap();
+        assert!(
+            stored.items.is_empty(),
+            "refused scheduled send must not persist a record"
+        );
+        kernel.shutdown().await;
 
         let called = Arc::new(AtomicBool::new(false));
         let root = std::path::Path::new(r"C:\fleet\attachments");

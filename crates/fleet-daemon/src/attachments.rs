@@ -60,6 +60,8 @@ const STAGED: &str = "staged";
 pub const STAGED_MAX_AGE: Duration = Duration::from_hours(24);
 /// Most `-N` suffixes tried for a free name.
 const MAX_SUFFIX: u32 = 999;
+/// Bounded wait for in-flight attachment rollbacks during daemon shutdown.
+pub(crate) const ROLLBACK_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 type ReferenceReceiver = (
     std::sync::Arc<crate::worktrees::WorktreeService>,
@@ -90,12 +92,72 @@ impl ReferenceScope {
 type ClaimHook = fn(&Path, bool);
 
 #[cfg(test)]
+type PausePair = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
+#[cfg(test)]
 #[derive(Debug, Default)]
 struct AccessProbes {
     session_dir: std::sync::atomic::AtomicUsize,
     caller_path: std::sync::atomic::AtomicUsize,
     cancel_undo_done:
         parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<std::thread::ThreadId>>>,
+    rollback_pause: parking_lot::Mutex<Option<PausePair>>,
+}
+
+#[derive(Debug, Default)]
+struct RollbackTracker {
+    in_flight: std::sync::atomic::AtomicUsize,
+    done: tokio::sync::Notify,
+}
+
+struct RollbackPermit(Arc<RollbackTracker>);
+
+impl Drop for RollbackPermit {
+    fn drop(&mut self) {
+        if self
+            .0
+            .in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            self.0.done.notify_waiters();
+        }
+    }
+}
+
+impl RollbackTracker {
+    fn acquire(self: &Arc<Self>) -> RollbackPermit {
+        self.in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        RollbackPermit(Arc::clone(self))
+    }
+
+    async fn drain(&self, timeout: Duration) -> bool {
+        let wait = async {
+            loop {
+                let notified = self.done.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.in_flight.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        if tokio::time::timeout(timeout, wait).await.is_ok() {
+            return true;
+        }
+        let remaining = self.in_flight.load(std::sync::atomic::Ordering::Acquire);
+        if remaining == 0 {
+            return true;
+        }
+        tracing::warn!(
+            ?timeout,
+            remaining,
+            "attachment rollbacks did not finish before shutdown deadline"
+        );
+        false
+    }
 }
 
 /// The attachments store: one folder per session under the data root.
@@ -106,6 +168,7 @@ pub struct Attachments {
     /// `$FLEET_HOME`, to refuse fleet's own files.
     home: PathBuf,
     creates: std::sync::Arc<KeyedLocks>,
+    rollbacks: Arc<RollbackTracker>,
     #[cfg(feature = "test-support")]
     claim_hook: Arc<parking_lot::RwLock<Option<ClaimHook>>>,
     #[cfg(test)]
@@ -141,14 +204,16 @@ pub struct Undo(Vec<Step>);
 pub(crate) struct InitialCopies {
     undo: Option<Undo>,
     dispatched: std::sync::atomic::AtomicBool,
+    rollbacks: Arc<RollbackTracker>,
 }
 
 impl InitialCopies {
-    pub(crate) fn arm(undo: Undo) -> Option<std::sync::Arc<Self>> {
+    pub(crate) fn arm(undo: Undo, store: &Attachments) -> Option<std::sync::Arc<Self>> {
         (!undo.0.is_empty()).then(|| {
             std::sync::Arc::new(Self {
                 undo: Some(undo),
                 dispatched: false.into(),
+                rollbacks: Arc::clone(&store.rollbacks),
             })
         })
     }
@@ -180,7 +245,20 @@ impl InitialCopies {
 impl Drop for InitialCopies {
     fn drop(&mut self) {
         if let Some(undo) = self.take_unsent() {
-            tokio::task::spawn_blocking(move || undo.apply());
+            let permit = self.rollbacks.acquire();
+            let guard = UndoOnDrop {
+                undo: Some(undo),
+                _permit: Some(permit),
+                #[cfg(test)]
+                probes: None,
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = guard.run();
+                });
+            } else {
+                let _ = guard.run();
+            }
         }
     }
 }
@@ -201,12 +279,20 @@ enum Step {
 
 struct UndoOnDrop {
     undo: Option<Undo>,
+    _permit: Option<RollbackPermit>,
     #[cfg(test)]
     probes: Option<Arc<AccessProbes>>,
 }
 
 impl UndoOnDrop {
     fn run(mut self) -> ServiceResult<()> {
+        #[cfg(test)]
+        if let Some(probes) = &self.probes
+            && let Some((entered, release)) = probes.rollback_pause.lock().take()
+        {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
         let res = match self.undo.take() {
             Some(undo) if !undo.0.is_empty() => undo.apply(),
             _ => Ok(()),
@@ -240,17 +326,26 @@ impl Drop for UndoOnDrop {
 
 struct PendingResolve {
     inner: Option<(TurnInput, Vec<ContentBlock>, Undo)>,
+    rollbacks: Arc<RollbackTracker>,
+    permit: Option<RollbackPermit>,
     #[cfg(test)]
     probes: Arc<AccessProbes>,
 }
 
 impl Drop for PendingResolve {
     fn drop(&mut self) {
+        let permit = self.permit.take();
         if let Some((input, _blocks, undo)) = self.inner.take() {
             // Release bound file handles before rollback (required on Windows).
             drop(input);
+            if undo.0.is_empty() {
+                drop(permit);
+                return;
+            }
+            let permit = permit.unwrap_or_else(|| self.rollbacks.acquire());
             let guard = UndoOnDrop {
                 undo: Some(undo),
+                _permit: Some(permit),
                 #[cfg(test)]
                 probes: Some(Arc::clone(&self.probes)),
             };
@@ -261,6 +356,8 @@ impl Drop for PendingResolve {
             } else {
                 let _ = guard.run();
             }
+        } else {
+            drop(permit);
         }
     }
 }
@@ -280,11 +377,17 @@ impl Attachments {
             root: paths.attachments.clone(),
             home: paths.home.clone(),
             creates: std::sync::Arc::default(),
+            rollbacks: Arc::default(),
             #[cfg(feature = "test-support")]
             claim_hook: Arc::default(),
             #[cfg(test)]
             access_probes: Arc::default(),
         }
+    }
+
+    /// Waits up to `timeout` for in-flight attachment rollbacks to finish.
+    pub async fn drain_rollbacks(&self, timeout: Duration) -> bool {
+        self.rollbacks.drain(timeout).await
     }
 
     #[cfg(test)]
@@ -542,12 +645,16 @@ impl Attachments {
             index.wait_for_reference_index().await?;
         }
         let requests = std::mem::take(&mut input.attachments);
+        let permit = self.rollbacks.acquire();
         let this = self.clone();
         let mut pending = tokio::task::spawn_blocking(move || {
             let mut undo = Undo::default();
             if requests.is_empty() {
+                drop(permit);
                 return Ok(PendingResolve {
                     inner: Some((input, Vec::new(), undo)),
+                    rollbacks: Arc::clone(&this.rollbacks),
+                    permit: None,
                     #[cfg(test)]
                     probes: Arc::clone(&this.access_probes),
                 });
@@ -563,12 +670,16 @@ impl Attachments {
             ) {
                 Ok(blocks) => Ok(PendingResolve {
                     inner: Some((input, blocks, undo)),
+                    rollbacks: Arc::clone(&this.rollbacks),
+                    permit: Some(permit),
                     #[cfg(test)]
                     probes: Arc::clone(&this.access_probes),
                 }),
                 Err(e) => {
                     drop(input);
-                    undo.apply()?;
+                    let res = undo.apply();
+                    drop(permit);
+                    res?;
                     Err(e)
                 }
             }
@@ -584,6 +695,7 @@ impl Attachments {
         let Some((mut input, blocks, undo)) = pending.inner.take() else {
             return Err(ServiceError::internal("attachment result unavailable"));
         };
+        drop(pending.permit.take());
         input.content.extend(blocks);
         Ok(Resolved { input, undo })
     }
@@ -599,6 +711,7 @@ impl Attachments {
         }
         let guard = UndoOnDrop {
             undo: Some(undo),
+            _permit: Some(self.rollbacks.acquire()),
             #[cfg(test)]
             probes: None,
         };
@@ -2045,6 +2158,8 @@ mod tests {
         let (input2, undo2) = resolved.into_parts();
         let pending = PendingResolve {
             inner: Some((input2, Vec::new(), undo2)),
+            rollbacks: Arc::clone(&store.rollbacks),
+            permit: None,
             probes: Arc::clone(&store.access_probes),
         };
         drop(pending);
@@ -2106,6 +2221,8 @@ mod tests {
         let _entered = handle.enter();
         let pending = PendingResolve {
             inner: Some((input, Vec::new(), undo)),
+            rollbacks: Arc::clone(&store.rollbacks),
+            permit: None,
             probes: Arc::clone(&store.access_probes),
         };
         drop(pending);
@@ -2174,5 +2291,122 @@ mod tests {
             let (leaf, _) = with_free_name(input, |name| dir.create(name)).unwrap();
             assert_eq!(leaf, OsStr::new(expected));
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drain_rollbacks_waits_for_blocked_cancelled_resolve_and_bounds_timeout() {
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let store = Attachments::new(&Paths::new(base.path()));
+        let session = SessionId::new();
+        let up = store
+            .stage_local(session, "drain.txt".into(), b"drain-body".to_vec())
+            .await
+            .unwrap();
+        let orig_id = directory::file_ino(&File::open(&up.path).unwrap()).unwrap();
+        let resolved = store
+            .resolve_local(
+                session,
+                TurnInput::text("d").with_attachments(vec![AttachmentRequest::new(&up.path)]),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!up.path.exists());
+        assert!(store.session_dir(session).join("drain.txt").exists());
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *store.access_probes.rollback_pause.lock() = Some((entered_tx, release_rx));
+        let (input, undo) = resolved.into_parts();
+        let pending = PendingResolve {
+            inner: Some((input, Vec::new(), undo)),
+            rollbacks: Arc::clone(&store.rollbacks),
+            permit: Some(store.rollbacks.acquire()),
+            probes: Arc::clone(&store.access_probes),
+        };
+        drop(pending);
+
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            !store.drain_rollbacks(Duration::from_millis(20)).await,
+            "bounded drain must return false while rollback is blocked"
+        );
+        assert!(store.session_dir(session).join("drain.txt").exists());
+
+        let drain_store = store.clone();
+        let drain_task =
+            tokio::spawn(async move { drain_store.drain_rollbacks(Duration::from_secs(5)).await });
+        release_tx.send(()).unwrap();
+        assert!(
+            drain_task.await.unwrap(),
+            "drain must return true once rollback finishes"
+        );
+        assert!(!store.session_dir(session).join("drain.txt").exists());
+        assert_eq!(fs::read(&up.path).unwrap(), b"drain-body");
+        assert_eq!(
+            directory::file_ino(&File::open(&up.path).unwrap()).unwrap(),
+            orig_id
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kernel_shutdown_drains_in_flight_attachment_rollback() {
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let kernel = crate::test_support::open(
+            Paths::new(base.path().join("fleet")),
+            crate::DaemonConfig::default(),
+            crate::DriverRegistry::new(),
+            fleet_proc::Supervisor::new(),
+        )
+        .await
+        .unwrap();
+        let store = kernel.attachments.clone();
+        let session = SessionId::new();
+        let _hold = store.hold_create(session).await;
+        let up = store
+            .stage_local(session, "shut.txt".into(), b"shut-body".to_vec())
+            .await
+            .unwrap();
+        let resolved = store
+            .resolve_local(
+                session,
+                TurnInput::text("k").with_attachments(vec![AttachmentRequest::new(&up.path)]),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *store.access_probes.rollback_pause.lock() = Some((entered_tx, release_rx));
+        let (input, undo) = resolved.into_parts();
+        let pending = PendingResolve {
+            inner: Some((input, Vec::new(), undo)),
+            rollbacks: Arc::clone(&store.rollbacks),
+            permit: Some(store.rollbacks.acquire()),
+            probes: Arc::clone(&store.access_probes),
+        };
+        drop(pending);
+
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+        let shutdown_kernel = Arc::clone(&kernel);
+        let mut shutdown_task = tokio::spawn(async move {
+            shutdown_kernel.shutdown().await;
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut shutdown_task)
+                .await
+                .is_err(),
+            "kernel shutdown must wait while attachment rollback is blocked"
+        );
+        release_tx.send(()).unwrap();
+        shutdown_task.await.unwrap();
+        assert!(!store.session_dir(session).join("shut.txt").exists());
+        assert_eq!(fs::read(&up.path).unwrap(), b"shut-body");
     }
 }
