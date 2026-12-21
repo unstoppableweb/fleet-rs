@@ -614,6 +614,30 @@ mod tests {
     }
 
     #[test]
+    fn generated_names_avoid_windows_reserved_names() {
+        let map = files(&[
+            (".claude-plugin/plugin.json", r#"{"name":"p"}"#),
+            (
+                "commands/helper.md",
+                "---\nname: aux\ndescription: Auxiliary helper\n---\nUse /p:aux now.",
+            ),
+            ("references/r.md", "Invoke /p:aux when ready."),
+        ]);
+        let out = project(&map, &ProjectOptions::default()).unwrap();
+        assert!(!out.contains_key("skills/aux/SKILL.md"));
+        assert!(out.contains_key("skills/aux-2/SKILL.md"));
+        assert!(out.contains_key("skills/aux-2/agents/openai.yaml"));
+        let skill = out.text("skills/aux-2/SKILL.md").unwrap();
+        assert!(skill.contains("name: aux-2\n"), "{skill}");
+        assert!(skill.contains("$p:aux-2"), "{skill}");
+        assert!(!skill.contains("$p:aux "), "{skill}");
+        assert_eq!(
+            out.text("references/r.md"),
+            Some("Invoke $p:aux-2 when ready.")
+        );
+    }
+
+    #[test]
     fn extra_references_cover_other_plugins() {
         let map = files(&[
             (".claude-plugin/plugin.json", r#"{"name":"p"}"#),

@@ -1503,6 +1503,13 @@ impl PluginService {
                     stubs.push((linked.clone(), stub));
                 }
             }
+            LinkFarm::validate_names(
+                built
+                    .iter()
+                    .map(|(n, _, _)| n.as_str())
+                    .chain(stubs.iter().map(|(n, _)| n.as_str())),
+            )
+            .map_err(|e| ServiceError::invalid(format!("conflicting plugin link names: {e}")))?;
         }
         let mut pins: Vec<PluginRef> = built.iter().map(|(_, e, _)| e.plugin).collect();
         pins.extend(stubs.iter().map(|(_, s)| *s));

@@ -86,7 +86,7 @@ pub fn generated_skill_name(source: &str, used: &mut BTreeSet<String>) -> String
         "skill".clone_into(&mut resolved);
     }
     let mut counter = 2;
-    while used.contains(&resolved) {
+    while used.contains(&resolved) || crate::slug::is_windows_reserved_name(&resolved) {
         resolved = with_counter_suffix(&base, counter);
         counter += 1;
     }

@@ -52,6 +52,14 @@ pub fn is_windows_reserved_name(name: &str) -> bool {
         || (head.eq_ignore_ascii_case(b"lpt") && (ch.is_ascii_digit() || sup))
 }
 
+fn is_valid_slug_syntax(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+}
+
 /// A short human-readable alias, unique-ish by construction.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "CompactString", into = "CompactString")]
@@ -79,13 +87,8 @@ impl Slug {
     /// with `-`, and not a Windows reserved device name.
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
-        let ok = (1..=64).contains(&s.len())
-            && s.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            && !s.starts_with('-')
-            && !s.ends_with('-')
-            && !is_windows_reserved_name(s);
-        ok.then(|| Self(CompactString::from(s)))
+        (is_valid_slug_syntax(s) && !is_windows_reserved_name(s))
+            .then(|| Self(CompactString::from(s)))
     }
 
     /// The slug text.
@@ -99,7 +102,9 @@ impl TryFrom<CompactString> for Slug {
     type Error = InvalidSlug;
 
     fn try_from(s: CompactString) -> Result<Self, Self::Error> {
-        Self::parse(&s).ok_or(InvalidSlug)
+        is_valid_slug_syntax(&s)
+            .then_some(Self(s))
+            .ok_or(InvalidSlug)
     }
 }
 
@@ -228,10 +233,17 @@ mod tests {
 
     #[test]
     fn deserialize_validates() {
-        assert!(serde_json::from_str::<Slug>("\"../x\"").is_err());
+        for bad in ["\"../x\"", "\"UPPER\"", "\"\"", "\"-a\""] {
+            assert!(serde_json::from_str::<Slug>(bad).is_err(), "{bad}");
+        }
         assert_eq!(
             serde_json::from_str::<Slug>("\"ok-1\"").unwrap().as_str(),
             "ok-1"
         );
+        for existing in ["aux", "con", "com1", "lpt0"] {
+            assert_eq!(Slug::parse(existing), None, "{existing}");
+            let decoded: Slug = serde_json::from_str(&format!("\"{existing}\"")).unwrap();
+            assert_eq!(decoded.as_str(), existing);
+        }
     }
 }
