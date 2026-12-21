@@ -389,8 +389,10 @@ fn bundle_icon(bundle: &Path) -> Option<Arc<Image>> {
 #[cfg(windows)]
 mod win {
     use std::ffi::{OsStr, OsString, c_void};
+    use std::fs::{File, OpenOptions};
     use std::mem::{MaybeUninit, size_of};
     use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+    use std::os::windows::fs::OpenOptionsExt as _;
     use std::os::windows::process::CommandExt as _;
     use std::path::{Component, Path, PathBuf, Prefix};
     use std::process::{Command, Stdio};
@@ -400,10 +402,10 @@ mod win {
     use super::{LaunchError, Target};
 
     const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-    const ERROR_CANT_ACCESS_FILE: i32 = 1920;
     const MAX_SHORT_DOS_PATH_UTF16: usize = 260;
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
     const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
 
@@ -728,25 +730,40 @@ mod win {
 
     impl WinRoots {
         fn from_env() -> Self {
-            let env_local_dir = |name: &str| {
-                std::env::var_os(name)
-                    .map(PathBuf::from)
-                    .filter(|path| is_local_drive_path(path))
-            };
-            let system_root = system_windows_dir();
             let path_dirs = std::env::var_os("PATH")
-                .map(|raw| {
-                    std::env::split_paths(&raw)
-                        .filter(|dir| is_local_drive_path(dir))
-                        .collect()
-                })
+                .map(|raw| std::env::split_paths(&raw).collect())
                 .unwrap_or_default();
-            Self {
-                system_root,
-                local_app_data: env_local_dir("LOCALAPPDATA"),
-                program_files: env_local_dir("ProgramFiles"),
-                program_files_x86: env_local_dir("ProgramFiles(x86)"),
+            Self::from_parts(
+                system_windows_dir(),
+                std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+                std::env::var_os("ProgramFiles").map(PathBuf::from),
+                std::env::var_os("ProgramFiles(x86)").map(PathBuf::from),
                 path_dirs,
+                is_local_drive_letter,
+            )
+        }
+
+        fn from_parts(
+            system_root: Option<PathBuf>,
+            local_app_data: Option<PathBuf>,
+            program_files: Option<PathBuf>,
+            program_files_x86: Option<PathBuf>,
+            path_dirs: Vec<PathBuf>,
+            mut is_local_drive: impl FnMut(u8) -> bool,
+        ) -> Self {
+            Self {
+                system_root: system_root
+                    .filter(|dir| is_local_drive_path_with(dir, &mut is_local_drive)),
+                local_app_data: local_app_data
+                    .filter(|dir| is_local_drive_path_with(dir, &mut is_local_drive)),
+                program_files: program_files
+                    .filter(|dir| is_local_drive_path_with(dir, &mut is_local_drive)),
+                program_files_x86: program_files_x86
+                    .filter(|dir| is_local_drive_path_with(dir, &mut is_local_drive)),
+                path_dirs: path_dirs
+                    .into_iter()
+                    .filter(|dir| is_local_drive_path_with(dir, &mut is_local_drive))
+                    .collect(),
             }
         }
 
@@ -788,18 +805,52 @@ mod win {
             .is_some_and(|unit| unit == u16::from(b'\\') || unit == u16::from(b'/'))
     }
 
-    fn is_local_drive_path(path: &Path) -> bool {
+    fn local_drive_letter(path: &Path) -> Option<u8> {
         if path.as_os_str().is_empty() || !path.is_absolute() || has_control_or_nul(path) {
-            return false;
+            return None;
         }
         let mut components = path.components();
         let Some(Component::Prefix(prefix)) = components.next() else {
-            return false;
+            return None;
         };
-        if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) {
-            return false;
+        let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
+            return None;
+        };
+        if components.any(|component| matches!(component, Component::ParentDir)) {
+            return None;
         }
-        !components.any(|component| matches!(component, Component::ParentDir))
+        Some(drive)
+    }
+
+    fn is_local_drive_letter(drive: u8) -> bool {
+        win_fs::ensure_local_drive_letter(drive).is_ok()
+    }
+
+    fn is_local_drive_path_with(path: &Path, is_local_drive: &mut impl FnMut(u8) -> bool) -> bool {
+        local_drive_letter(path).is_some_and(is_local_drive)
+    }
+
+    fn is_local_drive_path(path: &Path) -> bool {
+        is_local_drive_path_with(path, &mut is_local_drive_letter)
+    }
+
+    fn open_metadata_handle(path: &Path) -> Option<File> {
+        OpenOptions::new()
+            .access_mode(win_fs::FILE_READ_ATTRIBUTES)
+            .share_mode(win_fs::SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .ok()
+    }
+
+    fn local_object_identity(path: &Path, expect_dir: bool) -> Option<win_fs::StableFileId> {
+        let handle = open_metadata_handle(path)?;
+        win_fs::ensure_handle_on_local_disk(&handle).ok()?;
+        let identity = win_fs::file_identity(&handle).ok()?;
+        if identity.is_dir() != expect_dir {
+            return None;
+        }
+        identity.stable_id().ok()
     }
 
     fn is_safe_windows_exe_path(path: &Path) -> bool {
@@ -834,26 +885,11 @@ mod win {
         win_fs::path_starts_with_ci(path, &apps_dir) && has_app_exec_link_reparse_tag(path)
     }
 
-    fn windows_executable_exists(path: &Path, roots: &WinRoots) -> bool {
-        if !is_safe_windows_exe_path(path) {
-            return false;
-        }
-        match std::fs::metadata(path) {
-            Ok(meta) => meta.is_file(),
-            Err(error) if error.raw_os_error() == Some(ERROR_CANT_ACCESS_FILE) => {
-                // App Execution Aliases in `%LOCALAPPDATA%\Microsoft\WindowsApps`
-                // can report `ERROR_CANT_ACCESS_FILE` on `metadata` while still
-                // launching through `CreateProcessW`.
-                is_windows_apps_app_exec_alias(path, roots)
-            }
-            Err(_) => false,
-        }
-    }
-
     fn find_jetbrains_exe(
         roots: &WinRoots,
+        candidate: &WinCandidate,
         rule: JetBrainsRule,
-        installed: &mut impl FnMut(&Path) -> bool,
+        valid: &mut impl FnMut(&WinCandidate, &Path) -> bool,
     ) -> Option<PathBuf> {
         let mut search_bases = Vec::new();
         if let Some(pf) = roots.program_files.as_deref() {
@@ -878,9 +914,9 @@ mod win {
                 .collect();
             dirs.sort_by(|a, b| b.cmp(a));
             for dir in dirs {
-                let candidate = dir.join(rule.exe_rel);
-                if is_safe_windows_exe_path(&candidate) && installed(&candidate) {
-                    return Some(candidate);
+                let path = dir.join(rule.exe_rel);
+                if is_safe_windows_exe_path(&path) && valid(candidate, &path) {
+                    return Some(path);
                 }
             }
         }
@@ -889,7 +925,7 @@ mod win {
 
     fn detect_with_roots(
         roots: &WinRoots,
-        mut installed: impl FnMut(&Path) -> bool,
+        mut valid: impl FnMut(&WinCandidate, &Path) -> bool,
     ) -> Vec<Target> {
         let mut found = Vec::new();
         for candidate in WIN_CANDIDATES {
@@ -899,7 +935,7 @@ mod win {
                     continue;
                 };
                 let full = base.join(rel);
-                if is_safe_windows_exe_path(&full) && installed(&full) {
+                if is_safe_windows_exe_path(&full) && valid(candidate, &full) {
                     located = Some(full);
                     break;
                 }
@@ -907,12 +943,12 @@ mod win {
             if located.is_none()
                 && let Some(rule) = candidate.jetbrains
             {
-                located = find_jetbrains_exe(roots, rule, &mut installed);
+                located = find_jetbrains_exe(roots, candidate, rule, &mut valid);
             }
             if located.is_none() && candidate.allow_path_lookup {
                 for dir in &roots.path_dirs {
                     let full = dir.join(candidate.exe_name);
-                    if is_safe_windows_exe_path(&full) && installed(&full) {
+                    if is_safe_windows_exe_path(&full) && valid(candidate, &full) {
                         located = Some(full);
                         break;
                     }
@@ -930,44 +966,50 @@ mod win {
         found
     }
 
-    pub(super) fn detect() -> Vec<Target> {
-        let roots = WinRoots::from_env();
-        detect_with_roots(&roots, |path| windows_executable_exists(path, &roots))
+    fn detect_validated_with_roots(roots: &WinRoots) -> Vec<Target> {
+        detect_with_roots(roots, |candidate, path| {
+            validate_candidate_with_roots(candidate, path, roots).is_ok()
+        })
     }
 
-    fn validate_target_with_roots(
-        target: &Target,
+    pub(super) fn detect() -> Vec<Target> {
+        let roots = WinRoots::from_env();
+        detect_validated_with_roots(&roots)
+    }
+
+    fn validate_candidate_with_roots(
+        candidate: &WinCandidate,
+        path: &Path,
         roots: &WinRoots,
     ) -> Result<PathBuf, LaunchError> {
-        let Some(candidate) = WIN_CANDIDATES.iter().find(|entry| entry.id == target.id) else {
-            return Err(LaunchError::Unavailable);
-        };
-        if !is_safe_windows_exe_path(&target.path) {
+        if !is_safe_windows_exe_path(path) {
             return Err(LaunchError::Unavailable);
         }
-        let Some(file_name) = target.path.file_name().and_then(OsStr::to_str) else {
+        let Some(file_name) = path.file_name().and_then(OsStr::to_str) else {
             return Err(LaunchError::Unavailable);
         };
         if !file_name.eq_ignore_ascii_case(candidate.exe_name) {
             return Err(LaunchError::Unavailable);
         }
 
-        if !candidate.system_only && is_windows_apps_app_exec_alias(&target.path, roots) {
+        if !candidate.system_only && is_windows_apps_app_exec_alias(path, roots) {
             let Some(apps_dir) = roots.windows_apps_dir() else {
                 return Err(LaunchError::Unavailable);
             };
             let expected_alias = apps_dir.join(candidate.exe_name);
-            if !win_fs::path_eq_ci(&target.path, &expected_alias) {
+            if !win_fs::path_eq_ci(path, &expected_alias) {
                 return Err(LaunchError::Unavailable);
             }
-            return Ok(strip_short_verbatim_prefix(&target.path));
+            return Ok(strip_short_verbatim_prefix(path));
         }
 
-        let canonical =
-            std::fs::canonicalize(&target.path).map_err(|_| LaunchError::Unavailable)?;
-        if !canonical.is_file() || !is_safe_windows_exe_path(&canonical) {
+        let canonical = std::fs::canonicalize(path).map_err(|_| LaunchError::Unavailable)?;
+        if !is_safe_windows_exe_path(&canonical) {
             return Err(LaunchError::Unavailable);
         }
+        let Some(canon_id) = local_object_identity(&canonical, false) else {
+            return Err(LaunchError::Unavailable);
+        };
         let Some(canon_name) = canonical.file_name().and_then(OsStr::to_str) else {
             return Err(LaunchError::Unavailable);
         };
@@ -990,7 +1032,35 @@ mod win {
                 return Err(LaunchError::Unavailable);
             }
         }
-        Ok(strip_short_verbatim_prefix(&canonical))
+        Ok(shorten_verified_verbatim(&canonical, canon_id, false))
+    }
+
+    fn validate_target_with_roots(
+        target: &Target,
+        roots: &WinRoots,
+    ) -> Result<PathBuf, LaunchError> {
+        let Some(candidate) = WIN_CANDIDATES.iter().find(|entry| entry.id == target.id) else {
+            return Err(LaunchError::Unavailable);
+        };
+        validate_candidate_with_roots(candidate, &target.path, roots)
+    }
+
+    fn has_unsafe_dos_component(path: &Path) -> bool {
+        path.components().any(|component| match component {
+            Component::Normal(segment) => {
+                let ends_dot_or_space = segment
+                    .encode_wide()
+                    .last()
+                    .is_some_and(|unit| unit == u16::from(b'.') || unit == u16::from(b' '));
+                if ends_dot_or_space {
+                    return true;
+                }
+                let lossy = segment.to_string_lossy();
+                lossy.contains(':') || win_fs::is_reserved_device_name(&lossy)
+            }
+            Component::ParentDir | Component::CurDir => true,
+            Component::Prefix(_) | Component::RootDir => false,
+        })
     }
 
     fn strip_short_verbatim_prefix(path: &Path) -> PathBuf {
@@ -1009,10 +1079,39 @@ mod win {
         {
             let stripped = &wide[4..];
             if stripped.len() < MAX_SHORT_DOS_PATH_UTF16 {
-                return PathBuf::from(OsString::from_wide(stripped));
+                let candidate = PathBuf::from(OsString::from_wide(stripped));
+                if !has_unsafe_dos_component(&candidate) {
+                    return candidate;
+                }
             }
         }
         path.to_path_buf()
+    }
+
+    fn shorten_verified_verbatim_with(
+        canonical: &Path,
+        expected_id: win_fs::StableFileId,
+        mut lookup_id: impl FnMut(&Path) -> Option<win_fs::StableFileId>,
+    ) -> PathBuf {
+        let shortened = strip_short_verbatim_prefix(canonical);
+        if shortened == canonical {
+            return canonical.to_path_buf();
+        }
+        if lookup_id(&shortened) == Some(expected_id) {
+            shortened
+        } else {
+            canonical.to_path_buf()
+        }
+    }
+
+    fn shorten_verified_verbatim(
+        canonical: &Path,
+        expected_id: win_fs::StableFileId,
+        expect_dir: bool,
+    ) -> PathBuf {
+        shorten_verified_verbatim_with(canonical, expected_id, |path| {
+            local_object_identity(path, expect_dir)
+        })
     }
 
     fn prepare_windows_cwd(cwd: &Path) -> Result<PathBuf, LaunchError> {
@@ -1022,10 +1121,13 @@ mod win {
             return Err(missing());
         }
         let canonical = std::fs::canonicalize(cwd).map_err(|_| missing())?;
-        if !is_local_drive_path(&canonical) || !canonical.is_dir() {
+        if !is_local_drive_path(&canonical) {
             return Err(missing());
         }
-        Ok(strip_short_verbatim_prefix(&canonical))
+        let Some(canon_id) = local_object_identity(&canonical, true) else {
+            return Err(missing());
+        };
+        Ok(shorten_verified_verbatim(&canonical, canon_id, true))
     }
 
     fn build_launch_spec(target_id: &str, program: &Path, display_cwd: &Path) -> WinLaunchSpec {
@@ -1133,7 +1235,7 @@ mod win {
                 path_dirs: vec![path_bin],
             };
 
-            let apps = detect_with_roots(&roots, |path| windows_executable_exists(path, &roots));
+            let apps = detect_validated_with_roots(&roots);
             let ids: Vec<_> = apps.iter().map(|app| app.id).collect();
             assert_eq!(
                 ids,
@@ -1399,6 +1501,260 @@ mod win {
                     }
                 }
             }
+        }
+
+        #[test]
+        fn win_roots_rejects_remote_drives_before_metadata_probes() {
+            let root = fleet_test_tempdir::tempdir().expect("tempdir");
+            let local_bin = root.path().join("LocalBin");
+            let local_pwsh = local_bin.join("pwsh.exe");
+            touch_file(&local_pwsh);
+
+            let remote_sys = PathBuf::from(r"Z:\RemoteSys");
+            let remote_local_app = PathBuf::from(r"Z:\RemoteLocalApp");
+            let remote_prog_files = PathBuf::from(r"Z:\RemoteProgramFiles");
+            let remote_prog_files_x86 = PathBuf::from(r"Z:\RemoteProgramFilesX86");
+            let remote_bin = PathBuf::from(r"Z:\RemoteBin");
+
+            let roots = WinRoots::from_parts(
+                Some(remote_sys),
+                Some(remote_local_app),
+                Some(remote_prog_files),
+                Some(remote_prog_files_x86),
+                vec![remote_bin, local_bin.clone()],
+                |drive| !drive.eq_ignore_ascii_case(&b'Z') && is_local_drive_letter(drive),
+            );
+            assert!(roots.system_root.is_none());
+            assert!(roots.local_app_data.is_none());
+            assert!(roots.program_files.is_none());
+            assert!(roots.program_files_x86.is_none());
+            assert_eq!(roots.path_dirs, vec![local_bin.clone()]);
+
+            let mut probed = Vec::new();
+            let apps = detect_with_roots(&roots, |candidate, path| {
+                probed.push(path.to_path_buf());
+                validate_candidate_with_roots(candidate, path, &roots).is_ok()
+            });
+            assert!(
+                !probed
+                    .iter()
+                    .any(|path| local_drive_letter(path) == Some(b'Z')),
+                "remote drive must never be probed: {probed:?}"
+            );
+            assert_eq!(apps.len(), 1);
+            assert_eq!(apps[0].id, "pwsh");
+            assert_eq!(apps[0].path, local_pwsh);
+
+            let all_remote = WinRoots::from_parts(None, None, None, None, vec![local_bin], |_| {
+                win_fs::is_local_drive_type(win_fs::DRIVE_REMOTE)
+            });
+            assert_eq!(all_remote.path_dirs, Vec::<PathBuf>::new());
+            let mut remote_probes = 0usize;
+            let remote_apps = detect_with_roots(&all_remote, |_, _| {
+                remote_probes += 1;
+                true
+            });
+            assert!(remote_apps.is_empty());
+            assert_eq!(remote_probes, 0);
+
+            let mut drive_check = |drive: u8| {
+                let kind = if drive.eq_ignore_ascii_case(&b'Z') {
+                    win_fs::DRIVE_REMOTE
+                } else {
+                    win_fs::DRIVE_FIXED
+                };
+                win_fs::is_local_drive_type(kind)
+            };
+            assert!(!is_local_drive_path_with(
+                Path::new(r"Z:\Share\bin"),
+                &mut drive_check
+            ));
+            assert!(!is_local_drive_path_with(
+                Path::new(r"\\?\Z:\Share\bin"),
+                &mut drive_check
+            ));
+            assert!(is_local_drive_path_with(
+                Path::new(r"C:\Local\bin"),
+                &mut drive_check
+            ));
+            assert!(is_local_drive_path_with(
+                Path::new(r"\\?\C:\Local\bin"),
+                &mut drive_check
+            ));
+        }
+
+        #[test]
+        fn win_discovery_skips_invalid_candidate_and_selects_later_valid_match() {
+            const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+
+            let root = fleet_test_tempdir::tempdir().expect("tempdir");
+            let local_app = root.path().join("LocalApp");
+            let prog_files = root.path().join("ProgramFiles");
+            let path_first = root.path().join("PathFirst");
+            let path_second = root.path().join("PathSecond");
+            let decoy_dir = root.path().join("Decoy");
+
+            let decoy_exe = decoy_dir.join("other.exe");
+            let valid_pwsh = path_second.join("pwsh.exe");
+            let valid_vscode = prog_files.join(r"Microsoft VS Code\Code.exe");
+            touch_file(&decoy_exe);
+            touch_file(&valid_pwsh);
+            touch_file(&valid_vscode);
+
+            let first_pwsh_link = path_first.join("pwsh.exe");
+            std::fs::create_dir_all(&path_first).expect("create first PATH dir");
+            let first_vscode_link = local_app.join(r"Programs\Microsoft VS Code\Code.exe");
+            if let Some(parent) = first_vscode_link.parent() {
+                std::fs::create_dir_all(parent).expect("create first vscode dir");
+            }
+
+            match std::os::windows::fs::symlink_file(&decoy_exe, &first_pwsh_link) {
+                Ok(()) => {
+                    std::os::windows::fs::symlink_file(&decoy_exe, &first_vscode_link)
+                        .expect("create second decoy symlink");
+                    let roots = WinRoots {
+                        system_root: None,
+                        local_app_data: Some(local_app),
+                        program_files: Some(prog_files),
+                        program_files_x86: None,
+                        path_dirs: vec![path_first, path_second.clone()],
+                    };
+                    let apps = detect_validated_with_roots(&roots);
+                    let pwsh = apps
+                        .iter()
+                        .find(|app| app.id == "pwsh")
+                        .expect("later valid pwsh selected");
+                    assert_eq!(pwsh.path, valid_pwsh);
+                    let vscode = apps
+                        .iter()
+                        .find(|app| app.id == "vscode")
+                        .expect("later valid vscode selected");
+                    assert_eq!(vscode.path, valid_vscode);
+
+                    let rejected_target = Target {
+                        id: "pwsh",
+                        name: "PowerShell",
+                        path: first_pwsh_link,
+                        icon: None,
+                    };
+                    assert!(matches!(
+                        validate_target_with_roots(&rejected_target, &roots),
+                        Err(LaunchError::Unavailable)
+                    ));
+                }
+                Err(error) if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {}
+                Err(error) => panic!("unexpected symlink_file error: {error}"),
+            }
+
+            let dir_collision = root.path().join("DirCollision");
+            std::fs::create_dir_all(dir_collision.join("pwsh.exe"))
+                .expect("create directory matching exe name");
+            let collision_roots = WinRoots {
+                system_root: None,
+                local_app_data: None,
+                program_files: None,
+                program_files_x86: None,
+                path_dirs: vec![dir_collision, path_second],
+            };
+            let collision_apps = detect_validated_with_roots(&collision_roots);
+            assert_eq!(collision_apps.len(), 1);
+            assert_eq!(collision_apps[0].id, "pwsh");
+            assert_eq!(collision_apps[0].path, valid_pwsh);
+
+            let seam_first = root.path().join("SeamFirst");
+            let seam_second = root.path().join("SeamSecond");
+            let seam_first_pwsh = seam_first.join("pwsh.exe");
+            let seam_second_pwsh = seam_second.join("pwsh.exe");
+            touch_file(&seam_first_pwsh);
+            touch_file(&seam_second_pwsh);
+            let seam_roots = WinRoots {
+                system_root: None,
+                local_app_data: None,
+                program_files: None,
+                program_files_x86: None,
+                path_dirs: vec![seam_first, seam_second],
+            };
+            let mut visited = Vec::new();
+            let seam_apps = detect_with_roots(&seam_roots, |candidate, path| {
+                if candidate.id == "pwsh" {
+                    visited.push(path.to_path_buf());
+                    path == seam_second_pwsh
+                } else {
+                    false
+                }
+            });
+            assert_eq!(visited, vec![seam_first_pwsh, seam_second_pwsh.clone()]);
+            assert_eq!(seam_apps.len(), 1);
+            assert_eq!(seam_apps[0].path, seam_second_pwsh);
+        }
+
+        #[test]
+        fn win_verbatim_cwd_keeps_prefix_for_trailing_dot_space_and_id_mismatch() {
+            struct VerbatimDirGuard(PathBuf);
+            impl Drop for VerbatimDirGuard {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir(&self.0);
+                }
+            }
+
+            let root = fleet_test_tempdir::tempdir().expect("tempdir");
+            let plain_dir = root.path().join("wt");
+            std::fs::create_dir_all(&plain_dir).expect("create sibling dir");
+            let canon_root = std::fs::canonicalize(root.path()).expect("canonical tempdir");
+            let plain_id = local_object_identity(&plain_dir, true).expect("sibling file id");
+
+            for suffix in ["wt.", "wt "] {
+                let special = canon_root.join(suffix);
+                std::fs::create_dir(&special).expect("create verbatim special dir");
+                let _guard = VerbatimDirGuard(special.clone());
+
+                let special_id =
+                    local_object_identity(&special, true).expect("verbatim special file id");
+                assert_ne!(
+                    special_id, plain_id,
+                    "verbatim directory {suffix:?} must be distinct from sibling"
+                );
+
+                let display = prepare_windows_cwd(&special).expect("prepare verbatim special cwd");
+                assert!(
+                    display.to_string_lossy().starts_with(r"\\?\"),
+                    "verbatim prefix must stay for {suffix:?}: {display:?}"
+                );
+                assert_eq!(
+                    local_object_identity(&display, true),
+                    Some(special_id),
+                    "prepared cwd for {suffix:?} must open the exact same object"
+                );
+            }
+
+            for keep in [
+                Path::new(r"\\?\C:\tmp\dir."),
+                Path::new(r"\\?\C:\tmp\dir "),
+                Path::new(r"\\?\C:\tmp\parent.\child"),
+                Path::new(r"\\?\C:\tmp\parent \child"),
+                Path::new(r"\\?\C:\tmp\CON"),
+                Path::new(r"\\?\C:\tmp\NUL.txt"),
+            ] {
+                assert_eq!(
+                    strip_short_verbatim_prefix(keep),
+                    keep,
+                    "must keep verbatim prefix for {keep:?}"
+                );
+            }
+
+            let canon_plain = std::fs::canonicalize(&plain_dir).expect("canonical sibling");
+            let wrong_id = (plain_id.0, plain_id.1 ^ 1);
+            assert_eq!(
+                shorten_verified_verbatim_with(&canon_plain, plain_id, |_| Some(wrong_id)),
+                canon_plain
+            );
+            assert_eq!(
+                shorten_verified_verbatim_with(&canon_plain, plain_id, |_| None),
+                canon_plain
+            );
+            let matched =
+                shorten_verified_verbatim_with(&canon_plain, plain_id, |_| Some(plain_id));
+            assert!(!matched.to_string_lossy().starts_with(r"\\?\"));
         }
     }
 }
