@@ -25,42 +25,6 @@ impl Root {
         self.home.verify_child("attachments".as_ref(), &self.dir)
     }
 
-    #[cfg(windows)]
-    pub(super) fn home_id(&self) -> io::Result<super::directory::EntryId> {
-        super::directory::file_ino(&self.home.fd)
-    }
-
-    #[cfg(windows)]
-    pub(super) fn recover_move_leftovers(&self) -> io::Result<usize> {
-        self.verify()?;
-        let mut recovered = recover_dir_leftovers(&self.dir)?;
-        if let Some(ops) = optional_directory(&self.dir, ".operations")? {
-            self.dir.verify_child(".operations".as_ref(), &ops)?;
-            recovered += recover_dir_leftovers(&ops)?;
-        }
-        for (name, _) in self.dir.entries()? {
-            if name
-                .to_str()
-                .and_then(|s| s.parse::<SessionId>().ok())
-                .is_none()
-            {
-                continue;
-            }
-            let Ok(sess) = self.dir.existing(&name) else {
-                continue;
-            };
-            self.dir.verify_child(&name, &sess)?;
-            recovered += recover_dir_leftovers(&sess)?;
-            for sub in [".operations", STAGED] {
-                if let Some(child) = optional_directory(&sess, sub)? {
-                    sess.verify_child(sub.as_ref(), &child)?;
-                    recovered += recover_dir_leftovers(&child)?;
-                }
-            }
-        }
-        Ok(recovered)
-    }
-
     pub(super) fn folder(self: &Arc<Self>, id: SessionId) -> io::Result<Folder> {
         self.pin_folder(id, false)
     }
@@ -324,16 +288,6 @@ fn stored_name(name: &str) -> bool {
                     && base_matches(base)
             })
         })
-}
-
-#[cfg(windows)]
-fn recover_dir_leftovers(dir: &Directory) -> io::Result<usize> {
-    // Startup recovery reconciles only entries backed by a verified recovery
-    // record or step-1 move lock, leaving unrecorded `.fleet-stage-*`,
-    // `.fleet-move-*`, and `.operations` leftovers on disk.
-    let mut recovered = crate::win_fs::reconcile_move_recover_records_in(&dir.fd)?;
-    recovered += crate::win_fs::recover_ow_locked_entries_in(&dir.fd)?;
-    Ok(recovered)
 }
 
 fn optional_directory(dir: &Directory, name: &str) -> io::Result<Option<Directory>> {

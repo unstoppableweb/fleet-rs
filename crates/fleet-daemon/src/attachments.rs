@@ -1053,37 +1053,6 @@ impl Attachments {
         .unwrap_or_default()
     }
 
-    /// Reconciles recorded Windows move recovery entries and step-1 move locks
-    /// across the attachment workspace under an owned daemon instance lock,
-    /// leaving unrecorded leftovers on disk.
-    ///
-    /// # Errors
-    /// Fails if the lock does not match this store's data root or if workspace
-    /// recovery encounters a filesystem error.
-    #[cfg(windows)]
-    pub fn sweep_startup_leftovers(&self, lock: &crate::server::InstanceLock) -> io::Result<usize> {
-        self.sweep_startup_leftovers_with_guard(&lock.vault_sweep_guard())
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn sweep_startup_leftovers_with_guard(
-        &self,
-        guard: &crate::server::VaultSweepGuard,
-    ) -> io::Result<usize> {
-        let root = match self.cleanup_root() {
-            Ok(root) => root,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
-            Err(err) => return Err(err),
-        };
-        if root.home_id()? != guard.home_id() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "attachment startup sweep root did not match locked data root",
-            ));
-        }
-        root.recover_move_leftovers()
-    }
-
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub async fn sweep_for_test(
@@ -2205,56 +2174,5 @@ mod tests {
             let (leaf, _) = with_free_name(input, |name| dir.create(name)).unwrap();
             assert_eq!(leaf, OsStr::new(expected));
         }
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn windows_startup_leftover_sweep_recovers_step1_move_and_checks_instance_lock() {
-        let base = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir().unwrap();
-        let paths = Paths::new(base.path());
-        let other_paths = Paths::new(other.path());
-        let store = Attachments::new(&paths);
-        let session = SessionId::new();
-        let up = store
-            .stage_local(session, "note.txt".into(), b"staged".to_vec())
-            .await
-            .unwrap();
-        crate::win_fs::test_apply_sddl(&up.path, "D:P(A;;FR;;;OW)", false);
-
-        let dir = Directory::session(base.path(), session).unwrap();
-        let staged = dir.child(STAGED).unwrap();
-        assert!(staged.entry("note.txt".as_ref()).is_err());
-        let ops_dir = paths.attachments.join(".operations");
-        fs::create_dir_all(&ops_dir).unwrap();
-        let unrecorded_stage = paths.attachments.join(".fleet-stage-unrecorded");
-        let unrecorded_move = ops_dir.join(".fleet-move-unrecorded");
-        fs::write(&unrecorded_stage, b"keep-stage").unwrap();
-        fs::write(&unrecorded_move, b"keep-move").unwrap();
-        drop((staged, dir));
-
-        let wrong_lock = crate::server::InstanceLock::acquire(&other_paths)
-            .await
-            .unwrap();
-        assert_eq!(
-            store
-                .sweep_startup_leftovers(&wrong_lock)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::PermissionDenied
-        );
-        drop(wrong_lock);
-
-        let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
-        assert_eq!(store.sweep_startup_leftovers(&lock).unwrap(), 1);
-        drop(lock);
-
-        let dir = Directory::session(base.path(), session).unwrap();
-        let staged = dir.child(STAGED).unwrap();
-        let recovered = staged.entry("note.txt".as_ref()).unwrap();
-        drop(recovered);
-        assert_eq!(fs::read(&up.path).unwrap(), b"staged");
-        assert_eq!(fs::read(&unrecorded_stage).unwrap(), b"keep-stage");
-        assert_eq!(fs::read(&unrecorded_move).unwrap(), b"keep-move");
     }
 }
