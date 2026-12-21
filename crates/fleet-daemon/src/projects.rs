@@ -781,7 +781,13 @@ impl Inner {
         };
         Self::refuse_fleet_dirs(&canon, dirs).await?;
         match git_path_for(&canon).await {
-            Ok(_) => Ok(Seeding::Use(canon)),
+            Ok(git_path) => {
+                let source = git_path
+                    .to_str()
+                    .ok_or_else(|| ServiceError::invalid("seed path is not valid UTF-8"))?;
+                Self::validate_source_url(source, dirs).await?;
+                Ok(Seeding::Use(canon))
+            }
             Err(e) => Ok(Seeding::Missing(format!(
                 "The local clone at {} cannot be used as a git seed ({e}); cloning from the network instead.",
                 path.display()
@@ -1447,7 +1453,7 @@ impl Inner {
     {
         let file = parse_remote_file_url(url)?;
         let path = file.as_deref().unwrap_or_else(|| Path::new(url));
-        if !path.is_absolute() {
+        if !path.is_absolute() && remote_url_parts(url).is_some() {
             return Ok(());
         }
         require_local_path(path, "source path")?;
@@ -1475,6 +1481,7 @@ impl Inner {
         let meta = tokio::fs::metadata(canon)
             .await
             .map_err(|e| source_path_error(&e))?;
+        let probe_root = meta.is_dir() && !candidate.ends_with(".git");
         let git_dir = if meta.is_file() {
             let Some(target) = read_git_pointer(canon, b"gitdir: ").await? else {
                 return Ok(());
@@ -1492,11 +1499,6 @@ impl Inner {
                 .await
                 .map_err(|e| source_path_error(&e))?
         } else if meta.is_dir() {
-            match tokio::fs::symlink_metadata(canon.join("HEAD")).await {
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(err) => return Err(source_path_error(&err)),
-                Ok(_) => {}
-            }
             git_path_for(canon)
                 .await
                 .map_err(|e| source_path_error(&e))?
@@ -1511,6 +1513,9 @@ impl Inner {
             Err(err) => return Err(source_path_error(&err)),
             Ok(_) => {}
         }
+        if probe_root && !has_git_head(&git_dir.join("HEAD")).await? {
+            return Ok(());
+        }
         let pointer = canonicalize_path(&common_file)
             .await
             .map_err(|e| source_path_error(&e))?;
@@ -1518,11 +1523,22 @@ impl Inner {
         let common = read_git_pointer(&pointer, b"")
             .await?
             .ok_or_else(|| ServiceError::invalid("invalid Git common directory"))?;
-        match canonicalize_path(&git_dir.join(common)).await {
-            Ok(resolved) => Self::refuse_fleet_dirs(&resolved, dirs).await,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(source_path_error(&err)),
+        let resolved = match canonicalize_path(&git_dir.join(common)).await {
+            Ok(resolved) => resolved,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(source_path_error(&err)),
+        };
+        if probe_root {
+            for entry in ["objects", "refs"] {
+                match tokio::fs::metadata(resolved.join(entry)).await {
+                    Ok(meta) if !meta.is_dir() => return Ok(()),
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(err) => return Err(source_path_error(&err)),
+                }
+            }
         }
+        Self::refuse_fleet_dirs(&resolved, dirs).await
     }
 
     /// Canonicalises `path` and checks that it is a checkout of the
@@ -1801,6 +1817,24 @@ async fn backfill_local_repo(inner: Arc<Inner>) {
     }
 }
 
+fn remote_url_parts(url: &str) -> Option<(&str, &str)> {
+    let (prefix, rest) = url.split_once(':')?;
+    // Git treats a slash before the first colon as a local path. An SCP
+    // username is optional: host:repo is just as remote as git@host:repo.
+    if prefix.is_empty()
+        || prefix.starts_with('~')
+        || prefix.contains(['/', '\\'])
+        || rest.is_empty()
+    {
+        return None;
+    }
+    #[cfg(windows)]
+    if prefix.len() == 1 && prefix.as_bytes()[0].is_ascii_alphabetic() {
+        return None;
+    }
+    Some((prefix, rest))
+}
+
 /// Checks URL shape before a source can reach git or a project event.
 fn validate_source_syntax(url: &str) -> ServiceResult<()> {
     let invalid = || {
@@ -1808,23 +1842,10 @@ fn validate_source_syntax(url: &str) -> ServiceResult<()> {
             "source must be a git URL; switching to a local path is not supported",
         )
     };
-    if url.is_empty() || url.starts_with('-') || url.chars().any(char::is_control) {
+    if url.starts_with('-') || url.chars().any(char::is_control) || Path::new(url).is_absolute() {
         return Err(invalid());
     }
-    let (prefix, rest) = url.split_once(':').ok_or_else(invalid)?;
-    // Git treats a slash before the first colon as a local path. An SCP
-    // username is optional: host:repo is just as remote as git@host:repo.
-    if prefix.is_empty()
-        || prefix.contains(['/', '\\'])
-        || rest.is_empty()
-        || Path::new(url).is_absolute()
-    {
-        return Err(invalid());
-    }
-    #[cfg(windows)]
-    if prefix.len() == 1 && prefix.as_bytes()[0].is_ascii_alphabetic() {
-        return Err(invalid());
-    }
+    let (prefix, rest) = remote_url_parts(url).ok_or_else(invalid)?;
     // Git's transport::address form invokes a remote helper, which can
     // interpret the address differently and bypass the URI checks below.
     if rest.starts_with(':') {
@@ -1985,11 +2006,10 @@ fn source_path_error(err: &std::io::Error) -> ServiceError {
     ServiceError::invalid(format!("source path: {err}"))
 }
 
-async fn read_git_pointer(path: &Path, prefix: &[u8]) -> ServiceResult<Option<PathBuf>> {
+async fn read_git_file(path: &Path, limit: u64) -> ServiceResult<Vec<u8>> {
     use tokio::io::AsyncReadExt as _;
 
-    const LIMIT: usize = 16 * 1024;
-    let invalid = || ServiceError::invalid("invalid Git directory pointer");
+    let invalid = || ServiceError::invalid("invalid Git metadata file");
     let mut options = tokio::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -2010,10 +2030,39 @@ async fn read_git_pointer(path: &Path, prefix: &[u8]) -> ServiceResult<Option<Pa
         return Err(invalid());
     }
     let mut bytes = Vec::new();
-    file.take(LIMIT as u64)
+    file.take(limit)
         .read_to_end(&mut bytes)
         .await
         .map_err(|e| source_path_error(&e))?;
+    Ok(bytes)
+}
+
+async fn has_git_head(path: &Path) -> ServiceResult<bool> {
+    match tokio::fs::symlink_metadata(path).await {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(source_path_error(&err)),
+        Ok(meta) if meta.is_symlink() => {
+            let target = tokio::fs::read_link(path)
+                .await
+                .map_err(|e| source_path_error(&e))?;
+            return Ok(target.as_os_str().as_encoded_bytes().starts_with(b"refs/"));
+        }
+        Ok(meta) if !meta.is_file() => return Ok(false),
+        Ok(_) => {}
+    }
+    let bytes = read_git_file(path, 255).await?;
+    Ok(bytes
+        .strip_prefix(b"ref:")
+        .is_some_and(|name| name.trim_ascii_start().starts_with(b"refs/"))
+        || bytes
+            .get(..40)
+            .is_some_and(|oid| oid.iter().all(u8::is_ascii_hexdigit)))
+}
+
+async fn read_git_pointer(path: &Path, prefix: &[u8]) -> ServiceResult<Option<PathBuf>> {
+    const LIMIT: usize = 16 * 1024;
+    let invalid = || ServiceError::invalid("invalid Git directory pointer");
+    let bytes = read_git_file(path, LIMIT as u64).await?;
     let Some(raw) = bytes.strip_prefix(prefix) else {
         return Ok(None);
     };

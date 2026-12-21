@@ -4839,15 +4839,17 @@ updates instead:
   clone succeeded. A link can change between registration and a retry or
   restart. On add and before it prepares a registered project, the daemon
   checks local sources and remote sources that use a `file://` URL or a plain
-  absolute path. For a path `P`, Git's `enter_repo` tries `P/.git`, `P`,
+  absolute path. It refuses relative paths and `~` in place of an absolute
+  path. For a path `P`, Git's `enter_repo` tries `P/.git`, `P`,
   `P.git/.git` and `P.git` after it removes trailing slashes. For plain paths,
   `git clone` also checks the original spelling and `P.bundle`. The daemon
   refuses any candidate that resolves into Fleet's home or run directory.
   It also checks the Git directory and the common directory of each repository.
   A file cannot contain a `.git` entry. The daemon skips that probe but still
   checks the file itself, which can be a Git bundle or a Git directory pointer.
-  A seed can supply the mirror even if the remote origin is missing. Other
-  path errors stop preparation.
+  A missing target of a `gitdir:` or `commondir` pointer counts as a missing
+  candidate. A seed can still supply the mirror if the remote origin is
+  missing. Other path errors stop preparation.
   **Why a clone takes the time it does**
   (`docs/perf/worktrees.md`, "Adding a project"): a local source is cloned with
   git's hardlink fast path, which costs one `link` per object *file*, so a
@@ -4883,16 +4885,19 @@ updates instead:
   branches, and one that is not a repository are refused. It must be the same repository:
   its `origin` (normalised) is the URL, or, for a fork or relocated clone, it
   holds the commit the URL's `HEAD` is at (one `ls-remote`, no objects). The
-  daemon refuses a seed for a local source, a relative path and anything
-  inside `$FLEET_HOME`; a seed that is missing, corrupt or the wrong
+  daemon refuses a seed for a local source or a relative seed path. It checks
+  the seed, its `.git` entry, Git directory and common directory against
+  Fleet's home and run directories. A seed that is missing, corrupt or the wrong
   repository is **not an error**: the mirror is cloned from the URL and the
   project's `preparing` state carries a `note` saying why (shown by the GUI and
   CLI; it ends with the project `Ready`). The seed is stored as the project's
   `local_repo` (it *is* the user's own checkout of the repository, which makes
   its worktrees attachable). Before it uses a stored seed, the daemon checks
   the path again. If the path no longer resolves or points into Fleet's home
-  or run directory, it clones from the URL instead. An unused seed clears
-  `local_repo`. (An import from another tool is the exception:
+  or run directory, it clones from the URL instead. If this clone fails, the
+  project keeps the stored seed for the next retry. When the fallback clone
+  makes the project ready, the daemon clears `local_repo`.
+  (An import from another tool is the exception:
   `ProjectService::add_imported` uses the seed to build the mirror and then
   forgets it, because the clone is the other tool's, not the user's; see
   section 10.) The hard-link clone raises the link count (and so the ctime)

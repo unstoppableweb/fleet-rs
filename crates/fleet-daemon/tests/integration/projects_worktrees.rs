@@ -407,6 +407,18 @@ async fn add_project_from_local_path() -> TestResult {
 }
 
 #[tokio::test]
+async fn add_refuses_relative_remote_paths_before_registration() -> TestResult {
+    let env = Env::new().await?;
+    for url in ["repo", "../repo", "~/repo", "./dir/host:repo"] {
+        let source = ProjectSource::Remote { url: url.into() };
+        let err = env.add_in_background(source, None).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest, "{url}");
+    }
+    assert_eq!(count_projects(&env).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn add_refuses_sources_inside_fleet_home() -> TestResult {
     let env = Env::new().await?;
     let inside = env.paths.home.join("repo");
@@ -549,6 +561,21 @@ async fn add_refuses_git_directories_inside_fleet_home_before_clone() -> TestRes
         let err = result.unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidRequest);
         assert!(err.message.contains("inside fleet's own data directory"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn add_accepts_ordinary_head_and_commondir_files_in_a_checkout() -> TestResult {
+    let env = Env::new().await?;
+    for (name, head, common) in [
+        ("notes", "Heading\n", "one\ntwo\n"),
+        ("sample", "ref: refs/heads/main\n", "../../fleet\n"),
+    ] {
+        let repo = env.source(name, 1)?;
+        std::fs::write(repo.join("HEAD"), head)?;
+        std::fs::write(repo.join("commondir"), common)?;
+        assert!(env.add_project(&repo).await?.is_ready());
     }
     Ok(())
 }
@@ -3857,6 +3884,29 @@ async fn a_seed_that_is_missing_is_a_note_not_an_error() -> TestResult {
         "{states:?}"
     );
     assert_eq!(env.kernel.projects.get(project.id).await?.local_repo, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn add_refuses_a_seed_with_a_git_directory_inside_fleet_home() -> TestResult {
+    let env = Env::new().await?;
+    let seeded = env.seeded()?;
+    let entry = seeded.seed.join(".git");
+    std::fs::rename(&entry, env.paths.home.join("seed.git"))?;
+    let admin = env.root.join("admin");
+    std::fs::create_dir(&admin)?;
+    std::fs::write(admin.join("HEAD"), "ref: refs/heads/main\n")?;
+    std::fs::write(admin.join("commondir"), "../fleet/seed.git\n")?;
+    for target in ["../fleet/seed.git", "../admin"] {
+        std::fs::write(&entry, format!("gitdir: {target}\n"))?;
+        let err = env
+            .add_seeded(&seeded.url, &seeded.seed, true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
+        assert!(err.message.contains("inside fleet's own data directory"));
+    }
+    assert_eq!(count_projects(&env).await?, 0);
     Ok(())
 }
 
