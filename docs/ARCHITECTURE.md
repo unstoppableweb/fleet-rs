@@ -4924,6 +4924,24 @@ updates instead:
   garbage-collects their repository, which an alternates file does not
   survive, and a `--dissociate` repack only moves the cost. The delay is
   therefore not removed but made visible and non-blocking.
+- **Windows project sources and seeds**: on Windows, remote project sources
+  (`add`, `retry`, `resume`, and `update`, including same-source updates)
+  validate URL syntax and refuse raw UNC, device, and drive-letter paths as
+  well as `file:` without `//`. Local project sources, seeds, and local
+  `file://` URLs (`file:///X:/...` or `file://localhost/X:/...`, without
+  percent encoding) require non-removable local drives (`DRIVE_FIXED` or
+  `DRIVE_RAMDISK`). Before canonicalizing a Windows source, candidate, pointer
+  target, or seed path, the daemon walks components without following reparse
+  points and inspects every symlink or mount-point target so UNC, device,
+  volume-GUID, and non-fixed drive targets are refused before canonicalization
+  runs. Canonicalized targets are rechecked for fixed-drive locality, and
+  drive-type checks, reparse inspection, and canonicalization run together on a
+  blocking thread. Stored seed and local source paths recheck
+  `DRIVE_FIXED`/`DRIVE_RAMDISK` locality and ordinary UTF-8 git-path identity
+  before git runs; non-`NotFound` seed canonicalization errors and missing
+  directory ancestors fail closed. Checkout deduplication and import indexing
+  key existing local checkouts by filesystem authority and stable file
+  identity, falling back to a lossless UTF-16 case-folded spelling when absent.
 - **Project add from a local clone** (`add_project{source: Remote, seed_from:
   <path>}`, `fleet project add <url> --seed-from <path>`): a user who already
   has the repository on disk (an IDE's clone, another tool's) does not need to

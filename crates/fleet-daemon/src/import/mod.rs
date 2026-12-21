@@ -435,8 +435,17 @@ impl ImportService {
             .await
             .map_err(|e| ServiceError::internal(format!("ledger task failed: {e}")))?;
         let home = &self.deps.paths.home;
+        #[cfg(windows)]
+        let (projects, index) = tokio::task::spawn_blocking(move || {
+            let index = ProjectIndex::build(&projects);
+            (projects, index)
+        })
+        .await
+        .map_err(|e| ServiceError::internal(format!("project index task failed: {e}")))?;
+        #[cfg(not(windows))]
+        let index = ProjectIndex::build(&projects);
         Ok(FleetView {
-            index: ProjectIndex::build(&projects),
+            index,
             projects,
             plugins,
             mcp_servers,

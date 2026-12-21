@@ -18,7 +18,7 @@ use fleet_git::{Priority, attach};
 use fleet_import::{GitOrigin, Intent, McpIntent, ProjectIntent, SkillIntent, SourceItem};
 
 use crate::kernel::Deps;
-use crate::projects::checkout_key;
+use crate::projects::{CheckoutKey, checkout_key};
 
 /// What fleet has, read once per scan or apply.
 #[derive(Debug)]
@@ -57,6 +57,8 @@ impl FleetView {
 pub(super) struct Probe {
     /// The checkout's canonical path.
     pub(super) canonical: Option<PathBuf>,
+    /// Resolved checkout key for `canonical` (computed on a blocking worker).
+    pub(super) checkout_key: Option<CheckoutKey>,
     /// `remote.origin.url`, credentials removed.
     pub(super) origin: Option<String>,
 }
@@ -68,11 +70,16 @@ pub(super) async fn probe(deps: &Deps, repo: &Path) -> Probe {
     // The config file answers almost always, at the cost of a few small reads;
     // `git config` (35-60 ms a process, per project) only for what it cannot
     // read with certainty.
-    let read = {
+    let (read, checkout_key) = {
         let target = target.to_owned();
-        tokio::task::spawn_blocking(move || attach::read_origin_url(&target))
-            .await
-            .unwrap_or(attach::OriginRead::NeedsGit)
+        let key_path = canonical.clone();
+        tokio::task::spawn_blocking(move || {
+            let read = attach::read_origin_url(&target);
+            let key = key_path.as_deref().map(checkout_key);
+            (read, key)
+        })
+        .await
+        .unwrap_or((attach::OriginRead::NeedsGit, None))
     };
     let origin = match read {
         attach::OriginRead::Url(url) => Some(url),
@@ -84,7 +91,11 @@ pub(super) async fn probe(deps: &Deps, repo: &Path) -> Probe {
     }
     .map(|url| strip_credentials(&url))
     .filter(|url| !url.is_empty());
-    Probe { canonical, origin }
+    Probe {
+        canonical,
+        checkout_key,
+        origin,
+    }
 }
 
 /// `https://user:pass@host/x` -> `https://host/x`.
@@ -259,7 +270,12 @@ fn judge_project<'a>(
     if let Some(origin) = &probe.origin {
         facts.push(ImportFact::new("Remote", origin.clone()));
     }
-    if let Some(existing) = find_project(view, probe.canonical.as_deref(), remote.as_deref()) {
+    if let Some(existing) = find_project(
+        view,
+        probe.checkout_key.as_ref(),
+        probe.canonical.as_deref(),
+        remote.as_deref(),
+    ) {
         let mut judged = Judged::already(
             item,
             existing.slug.as_str(),
@@ -378,12 +394,13 @@ fn managed_clone(url: &str, clone: &Path, seeding: bool) -> Mapping {
 /// project with the same (normalized) URL.
 fn find_project<'v>(
     view: &'v FleetView,
+    key: Option<&CheckoutKey>,
     canonical: Option<&Path>,
     remote: Option<&str>,
 ) -> Option<&'v Project> {
     let remote = remote.map(attach::normalize_url);
     view.index
-        .find(canonical, remote.as_deref())
+        .find_key(key, canonical, remote.as_deref())
         .map(|at| &view.projects[at])
 }
 
@@ -394,7 +411,7 @@ fn find_project<'v>(
 pub(super) struct ProjectIndex {
     /// Local path (a project's `local_repo` or `Local` source) -> position of
     /// the first project that has it.
-    by_checkout: HashMap<PathBuf, usize>,
+    by_checkout: HashMap<CheckoutKey, usize>,
     /// Normalised URL of a `Remote` project -> position of the first one.
     by_remote: HashMap<String, usize>,
 }
@@ -423,10 +440,24 @@ impl ProjectIndex {
 
     /// The earliest project that is the same checkout or the same (already
     /// normalised) remote.
-    fn find(&self, checkout: Option<&Path>, remote: Option<&str>) -> Option<usize> {
-        let by_checkout = checkout.and_then(|c| self.by_checkout.get(&checkout_key(c)));
+    fn find_key(
+        &self,
+        key: Option<&CheckoutKey>,
+        checkout: Option<&Path>,
+        remote: Option<&str>,
+    ) -> Option<usize> {
+        let by_checkout = if let Some(key) = key {
+            self.by_checkout.get(key)
+        } else {
+            checkout.and_then(|c| self.by_checkout.get(&checkout_key(c)))
+        };
         let by_remote = remote.and_then(|r| self.by_remote.get(r));
         by_checkout.into_iter().chain(by_remote).min().copied()
+    }
+
+    #[cfg(all(windows, test))]
+    fn find(&self, checkout: Option<&Path>, remote: Option<&str>) -> Option<usize> {
+        self.find_key(None, checkout, remote)
     }
 }
 
@@ -822,7 +853,7 @@ mod tests {
         view.index = ProjectIndex::build(&projects);
         view.projects = projects;
         let at = |checkout: Option<&str>, remote: Option<&str>| {
-            find_project(&view, checkout.map(Path::new), remote)
+            find_project(&view, None, checkout.map(Path::new), remote)
                 .map(|p| view.projects.iter().position(|q| q.id == p.id).unwrap())
         };
         // By the remote in any spelling, and by a checkout, both reaching
@@ -842,13 +873,16 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_project_index_matches_verbatim_and_ordinary_checkouts() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt as _;
+
         let mk = |p: &str| project(ProjectSource::Local { path: p.into() }, Some(p));
         let ps = [r"C:\w\o", r"\\?\C:\w\v", r"\\?\C:\w\d.", r"\\s\sh\r"].map(mk);
         let idx = ProjectIndex::build(&ps);
         let f = |q| idx.find(Some(Path::new(q)), None);
         assert_eq!((f(r"\\?\C:\w\o"), f(r"c:/w/o/")), (Some(0), Some(0)));
         assert_eq!((f(r"C:\w\v"), f(r"\\?\UNC\S\sh\r")), (Some(1), Some(3)));
-        assert_eq!((f(r"C:\w\d"), f(r"\\?\C:\w\O")), (None, None));
+        assert_eq!((f(r"C:\w\d"), f(r"\\?\C:\w\O")), (None, Some(0)));
         let u = ProjectIndex::build(&[
             mk(r"\\con.example\aux\repo"),
             mk(r"\\?\UNC\srv\sh\con"),
@@ -861,6 +895,44 @@ mod tests {
             (Some(0), None)
         );
         assert_eq!((uf(r"C:\a\.\b"), uf(r"C:\a\..\b")), (None, None));
+
+        // Existing directory matches across ordinary, verbatim, case-changed, and junction aliases by identity.
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("MixedCaseDir");
+        std::fs::create_dir(&real).unwrap();
+        let canon = std::fs::canonicalize(&real).unwrap();
+        let plain = fleet_core::win_fs::strip_verbatim(&canon.to_string_lossy());
+        let alias = tmp.path().join("AliasDir");
+        crate::win_fs::tests::create_raw_ntfs_junction(&alias, &format!(r"\??\{plain}"), &plain)
+            .unwrap();
+        let real_proj = project(
+            ProjectSource::Local { path: real.clone() },
+            Some(&real.to_string_lossy()),
+        );
+        let live_idx = ProjectIndex::build(&[real_proj]);
+        assert_eq!(live_idx.find(Some(&canon), None), Some(0));
+        assert_eq!(live_idx.find(Some(&alias), None), Some(0));
+        let renamed = tmp.path().join("MIXEDCASEDIR");
+        let _ = std::fs::rename(&real, &renamed);
+        assert_eq!(live_idx.find(Some(&renamed), None), Some(0));
+
+        // Non-UTF-8 (lone UTF-16 surrogate) paths remain lossless and match across verbatim/case spellings.
+        let mut w_lo: Vec<u16> = r"c:\nonutf8\".encode_utf16().collect();
+        w_lo.push(0xD800);
+        w_lo.extend(r"\repo".encode_utf16());
+        let mut w_hi: Vec<u16> = r"\\?\C:\NONUTF8\".encode_utf16().collect();
+        w_hi.push(0xD800);
+        w_hi.extend(r"\REPO".encode_utf16());
+        let mut w_other: Vec<u16> = r"c:\nonutf8\".encode_utf16().collect();
+        w_other.push(0xD801);
+        w_other.extend(r"\repo".encode_utf16());
+        let p_lo = PathBuf::from(OsString::from_wide(&w_lo));
+        let p_hi = PathBuf::from(OsString::from_wide(&w_hi));
+        let p_other = PathBuf::from(OsString::from_wide(&w_other));
+        let nu_proj = project(ProjectSource::Local { path: p_lo.clone() }, None);
+        let nu_idx = ProjectIndex::build(&[nu_proj]);
+        assert_eq!(nu_idx.find(Some(&p_hi), None), Some(0));
+        assert_eq!(nu_idx.find(Some(&p_other), None), None);
     }
 
     #[test]
