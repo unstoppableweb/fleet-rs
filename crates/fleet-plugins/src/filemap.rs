@@ -935,7 +935,7 @@ mod tests {
                 "{bad_pair:?}"
             );
         }
-        for bad in ["foo./bar.md", "dir/file.", "CON/a.md"] {
+        for bad in ["foo /bar.md", "dir/file ", "dir/a\x01b.md"] {
             assert!(
                 matches!(
                     check_map_structure_for(&map(&[bad]), &lim, true),

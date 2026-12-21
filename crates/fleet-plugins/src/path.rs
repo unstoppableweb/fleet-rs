@@ -12,12 +12,18 @@ use crate::error::PathError;
 /// Longest accepted relative path, in bytes.
 pub const MAX_PATH_BYTES: usize = 1024;
 
+const fn is_forbidden_component_char(c: char) -> bool {
+    matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+}
+
 /// A relative, `/`-separated, normalized path inside a plugin.
 ///
 /// Invariants (checked once in [`RelPath::new`]): non-empty, not absolute, no
-/// `.`/`..`/empty components, no NUL or backslash, at most [`MAX_PATH_BYTES`].
-/// Ordering is plain byte order of the string, which is what the canonical
-/// hash and `BTreeMap` iteration rely on.
+/// `.`/`..`/empty components, no NUL, backslash, or Windows-forbidden
+/// printable characters (`< > : " | ? *`), no trailing `.` on components, no
+/// Windows reserved device names, and at most [`MAX_PATH_BYTES`]. Ordering is
+/// plain byte order of the string, which is what the canonical hash and
+/// `BTreeMap` iteration rely on.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RelPath(String);
 
@@ -47,6 +53,16 @@ impl RelPath {
                 ".." => return Err(PathError::ParentComponent(path.to_owned())),
                 "" | "." => return Err(PathError::EmptyComponent(path.to_owned())),
                 _ => {}
+            }
+            // Non-reserved trailing spaces and non-NUL control characters are
+            // checked by FileMap validation so in-memory escaping tests can
+            // still construct those paths; reserved names still strip trailing
+            // spaces before matching.
+            if component.chars().any(is_forbidden_component_char)
+                || component.ends_with('.')
+                || fleet_core::slug::is_windows_reserved_name(component)
+            {
+                return Err(PathError::ForbiddenCharacter(path.to_owned()));
             }
         }
         Ok(())
@@ -198,6 +214,15 @@ mod tests {
             "a/b.md",
             ".claude-plugin/plugin.json",
             "skills/x/SKILL.md",
+            "con2",
+            "console/a.md",
+            "null.txt",
+            "com0.md",
+            "com10/SKILL.md",
+            "lpt10.txt",
+            "my-con/run.sh",
+            "aux_1.md",
+            ".con",
         ] {
             assert!(RelPath::new(ok).is_ok(), "{ok}");
         }
@@ -243,6 +268,40 @@ mod tests {
             RelPath::new("a".repeat(2000)),
             Err(PathError::TooLong(..))
         ));
+        for bad in [
+            "a<b",
+            "a>b",
+            "dir/a:b",
+            "a\"b",
+            "a|b",
+            "a?b",
+            "a*b",
+            "foo.",
+            "foo./bar.md",
+            "dir/file.",
+            "CON",
+            "CON/a.md",
+            "CON ",
+            "con.txt",
+            "NUL.tar.gz",
+            "prn .txt",
+            "skills/aux.tar.gz",
+            "skills/NUL/SKILL.md",
+            "COM1",
+            "com1.",
+            "aux ",
+            "lpt0",
+            "lpt9.md",
+            "CONIN$",
+            "conout$.txt",
+            "com\u{00B2}",
+            "lpt\u{00B3}.md",
+        ] {
+            assert!(
+                matches!(RelPath::new(bad), Err(PathError::ForbiddenCharacter(_))),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

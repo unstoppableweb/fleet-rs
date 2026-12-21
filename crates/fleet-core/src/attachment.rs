@@ -192,8 +192,9 @@ pub fn mime_for_name(name: &str) -> &'static str {
 /// The name a copy is stored under (Canopy's rule): the stem lower-cased with
 /// every run of characters outside `[a-z0-9]` turned into one `-`, and the
 /// extension kept when it is 1 to 16 ASCII letters or digits. An empty stem
-/// becomes `attachment`. The result is at most [`MAX_NAME_BYTES`] bytes and
-/// never contains a path separator, so it is safe to join to a directory.
+/// becomes `attachment`, and a Windows reserved DOS device stem gets a `file-`
+/// prefix. The result is at most [`MAX_NAME_BYTES`] bytes and never contains a
+/// path separator, so it is safe to join to a directory.
 ///
 /// `Screenshot 2026-11-04 at 10.00.00.png` → `screenshot-2026-11-04-at-10-00-00.png`.
 #[must_use]
@@ -219,6 +220,8 @@ pub fn disk_name(name: &str) -> String {
     let trimmed = out.trim_matches('-');
     let mut stem = if trimmed.is_empty() {
         "attachment".to_owned()
+    } else if crate::slug::is_windows_reserved_name(trimmed) {
+        format!("file-{trimmed}")
     } else {
         trimmed.to_owned()
     };
@@ -307,6 +310,44 @@ mod tests {
         for name in ["a/b", "a\\b", "..", "\0"] {
             let out = disk_name(name);
             assert!(!out.contains(['/', '\\', '\0']) && out != "..", "{out}");
+        }
+        assert_eq!(disk_name("CON.txt"), "file-con.txt");
+        assert_eq!(disk_name("nul.png"), "file-nul.png");
+        assert_eq!(disk_name("PRN"), "file-prn");
+        assert_eq!(disk_name("AUX."), "file-aux");
+        assert_eq!(disk_name("aux "), "file-aux");
+        assert_eq!(disk_name("COM1.dat"), "file-com1.dat");
+        assert_eq!(disk_name("LPT0"), "file-lpt0");
+        assert_eq!(disk_name("LPT9 .log"), "file-lpt9.log");
+        assert_eq!(disk_name("NUL.tar.gz"), "nul-tar.gz");
+        assert_eq!(disk_name("foo."), "foo");
+        assert_eq!(disk_name("foo ."), "foo");
+        for ok in [
+            "con2.txt",
+            "console.log",
+            "null.json",
+            "com0.txt",
+            "com10.dat",
+            "lpt10.txt",
+            "my-con.md",
+        ] {
+            assert_eq!(disk_name(ok), ok, "{ok}");
+        }
+        for reserved in [
+            "CON.txt",
+            "nul.png",
+            "PRN",
+            "AUX.",
+            "aux ",
+            "COM1.dat",
+            "LPT0",
+            "LPT9 .log",
+            "foo.",
+        ] {
+            let out = disk_name(reserved);
+            assert!(!crate::slug::is_windows_reserved_name(&out), "{out}");
+            assert!(!out.ends_with(['.', ' ']), "{out}");
+            assert_eq!(disk_name(&out), out, "idempotent for {out}");
         }
     }
 
