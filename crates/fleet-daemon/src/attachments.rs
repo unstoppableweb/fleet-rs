@@ -1117,6 +1117,29 @@ fn check_reference_for(
         .ok_or_else(refused_reference)
 }
 
+#[cfg(windows)]
+fn windows_claude_relative_literal(uri: &str) -> Option<PathBuf> {
+    let literal = fleet_core::attachment::paths::literal_reference(uri)?;
+    if !(literal == "." || literal.starts_with("./")) {
+        return None;
+    }
+    if literal.contains('\\') || literal.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let path = Path::new(literal);
+    if path.is_absolute()
+        || !path.components().all(|component| {
+            matches!(
+                component,
+                std::path::Component::CurDir | std::path::Component::Normal(_)
+            )
+        })
+    {
+        return None;
+    }
+    Some(path.to_path_buf())
+}
+
 fn reference_path(
     uri: &str,
     kind: fleet_core::model::HarnessKind,
@@ -1133,6 +1156,9 @@ fn reference_path(
             .get(..7)
             .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"))
     {
+        if let Some(relative) = windows_claude_relative_literal(uri) {
+            return Ok(relative);
+        }
         let parsed = fleet_core::file_uri::parse_local_file_uri(uri)
             .filter(|path| !path.starts_with(r"\\"))
             .ok_or_else(refused_reference)?;
@@ -2070,6 +2096,147 @@ fn main() {
                 {"type": "text", "text": "/compact"},
                 {"type": "text", "text": format!("@{expected_native}")}
             ])
+        );
+
+        kernel.deps.shutdown.cancel();
+        drop((kernel, lock));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_claude_cwd_relative_file_uri_binds_to_canonical_drive_uri() {
+        use fleet_core::model::HarnessKind;
+
+        let base = tempfile::tempdir().unwrap();
+        let home = base.path().join("fleet");
+        let work = base.path().join("work");
+        let sub = work.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let paths = Paths::new(&home);
+        let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
+        let kernel = crate::kernel::Kernel::open_after_sweep(
+            paths,
+            crate::config::DaemonConfig {
+                vault_keys: crate::secrets::sealed::VaultKeys::Ephemeral,
+                ..crate::config::DaemonConfig::default()
+            },
+            crate::DriverRegistry::new(),
+            fleet_proc::Supervisor::new(),
+            crate::endpoints::RoutingConfig::default(),
+            &fleet_proc::SweepReport::default(),
+            &lock,
+        )
+        .await
+        .unwrap();
+
+        let notes = work.join("notes.md");
+        let nested = sub.join("note#appendix.md");
+        let protected = home.join("daemon-state.txt");
+        fs::write(&notes, b"synthetic").unwrap();
+        fs::write(&nested, b"synthetic").unwrap();
+        fs::write(&protected, b"synthetic").unwrap();
+
+        let expected_notes = fleet_core::file_uri::try_path_to_literal_uri(
+            notes.canonicalize().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        let expected_nested = fleet_core::file_uri::try_path_to_literal_uri(
+            nested.canonicalize().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+
+        let attachments = Attachments::new(&kernel.deps.paths);
+        let work_receiver = Some((
+            Arc::clone(&kernel.worktrees),
+            ReferenceScope {
+                kind: HarnessKind::Claude,
+                owner: None,
+                cwd: work.clone(),
+            },
+        ));
+        let sub_receiver = Some((
+            Arc::clone(&kernel.worktrees),
+            ReferenceScope {
+                kind: HarnessKind::Claude,
+                owner: None,
+                cwd: sub.clone(),
+            },
+        ));
+        let protected_receiver = Some((
+            Arc::clone(&kernel.worktrees),
+            ReferenceScope {
+                kind: HarnessKind::Claude,
+                owner: None,
+                cwd: home.clone(),
+            },
+        ));
+
+        for (raw, receiver, expected) in [
+            ("file://./notes.md", work_receiver.clone(), &expected_notes),
+            (
+                "file://./sub/note#appendix.md",
+                work_receiver.clone(),
+                &expected_nested,
+            ),
+            (
+                "file://./note#appendix.md",
+                sub_receiver.clone(),
+                &expected_nested,
+            ),
+        ] {
+            let input = TurnInput::blocks(vec![ContentBlock::resource(raw)]);
+            let bound = attachments
+                .reference_blocks(&input, receiver, false)
+                .await
+                .unwrap_or_else(|err| panic!("expected cwd-relative literal {raw} to bind: {err}"));
+            assert_eq!(bound.len(), 1, "{raw}");
+            let (idx, ContentBlock::Resource { uri, .. }) = &bound[0] else {
+                panic!("expected bound resource block for {raw}");
+            };
+            assert_eq!(*idx, 0);
+            assert_eq!(uri, expected, "{raw}");
+            assert!(uri.starts_with("file:///"), "{uri}");
+            assert!(!uri.contains('\\'), "{uri}");
+        }
+
+        for bad in [
+            "file://server/share/notes.md",
+            "file:////server/share/notes.md",
+            r"file://.\notes.md",
+            r"file://./sub\note#appendix.md",
+            "file://../notes.md",
+            "file://./sub/../notes.md",
+            "file://../fleet/daemon-state.txt",
+            "file://./pipe/x",
+            "file://./missing.md",
+        ] {
+            let input = TurnInput::blocks(vec![ContentBlock::resource(bad)]);
+            assert!(
+                attachments
+                    .reference_blocks(&input, work_receiver.clone(), false)
+                    .await
+                    .is_err(),
+                "expected refusal for {bad}"
+            );
+        }
+
+        // Protected-store checks still apply to cwd-relative literals.
+        let protected_input =
+            TurnInput::blocks(vec![ContentBlock::resource("file://./daemon-state.txt")]);
+        assert!(
+            attachments
+                .reference_blocks(&protected_input, protected_receiver, false)
+                .await
+                .is_err()
+        );
+
+        // Without a cwd receiver, cwd-relative literals are refused.
+        let no_cwd = TurnInput::blocks(vec![ContentBlock::resource("file://./notes.md")]);
+        assert!(
+            attachments
+                .reference_blocks(&no_cwd, None, false)
+                .await
+                .is_err()
         );
 
         kernel.deps.shutdown.cancel();
