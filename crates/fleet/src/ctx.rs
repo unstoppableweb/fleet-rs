@@ -7,6 +7,14 @@ use fleet_protocol::ClientKind;
 
 use crate::cli::Cli;
 
+#[cfg(windows)]
+#[derive(Debug)]
+pub(crate) enum StatusOutcome {
+    Connected(Client),
+    Starting(u32),
+    NotRunning,
+}
+
 #[derive(Debug)]
 pub(crate) struct Ctx {
     pub(crate) paths: Paths,
@@ -68,14 +76,11 @@ impl Ctx {
         }
     }
 
-    /// Reads the startup marker without blocking the async runtime on Windows.
+    /// Reads the startup marker with a bounded deadline on Windows.
     #[cfg(windows)]
     pub(crate) async fn starting_pid_async(&self) -> Option<u32> {
-        let p = self.paths.clone();
-        tokio::task::spawn_blocking(move || p.starting_pid())
-            .await
-            .ok()
-            .flatten()
+        let dl = tokio::time::Instant::now() + fleet_core::win_ipc_acl::SHARING_RETRY_BUDGET;
+        self.paths.starting_pid_until(dl).await.ok().flatten()
     }
 
     /// Reads the startup marker without requiring an async state machine off Windows.
@@ -126,22 +131,38 @@ impl Ctx {
         budget: std::time::Duration,
     ) -> Result<Option<Client>> {
         let conn = fleet_client::Connector::new(self.paths.clone(), options.clone());
+        self.running_client_with_op(budget, move |dl| {
+            let conn = conn.clone();
+            async move { conn.connect_until(dl).await }
+        })
+        .await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn running_client_with_op<F>(
+        &self,
+        budget: std::time::Duration,
+        mut connect_op: impl FnMut(tokio::time::Instant) -> F,
+    ) -> Result<Option<Client>>
+    where
+        F: std::future::Future<Output = fleet_client::Result<Client>>,
+    {
         let (dl, mut delay) = (
             tokio::time::Instant::now() + budget,
             std::time::Duration::from_millis(10),
         );
+        let min_attempt = (budget / 8).min(std::time::Duration::from_millis(25));
         let timeout = || ClientError::Timeout {
             method: "connect",
             after: budget,
         };
         let mut last_retryable: Option<ClientError> = None;
         loop {
-            match tokio::time::timeout_at(dl, conn.connect_until(dl)).await {
+            match tokio::time::timeout_at(dl, connect_op(dl)).await {
                 Ok(Ok(client)) => return Ok(Some(client)),
                 Ok(Err(ClientError::NotRunning(_))) => {
                     if tokio::time::Instant::now() >= dl {
-                        let err = last_retryable.take().unwrap_or_else(timeout);
-                        return Err(err).context("could not connect to the fleet daemon");
+                        return Err(timeout()).context("could not connect to the fleet daemon");
                     }
                     return Ok(None);
                 }
@@ -152,29 +173,146 @@ impl Ctx {
                             ClientError::Io { source, .. } if source.raw_os_error() == Some(32)
                         ) =>
                 {
-                    if tokio::time::Instant::now() >= dl {
+                    if dl.saturating_duration_since(tokio::time::Instant::now()) <= min_attempt {
                         return Err(error).context("could not connect to the fleet daemon");
                     }
                     last_retryable = Some(error);
                     tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(dl)).await;
-                    if tokio::time::Instant::now() >= dl {
+                    if dl.saturating_duration_since(tokio::time::Instant::now()) <= min_attempt {
                         let err = last_retryable.take().unwrap_or_else(timeout);
                         return Err(err).context("could not connect to the fleet daemon");
                     }
                     delay = (delay * 2).min(std::time::Duration::from_millis(100));
                 }
-                Ok(Err(ClientError::Timeout { .. })) if tokio::time::Instant::now() >= dl => {
-                    let err = last_retryable.take().unwrap_or_else(timeout);
+                Ok(Err(ClientError::Timeout { .. })) | Err(_) => {
+                    let err = last_retryable
+                        .take()
+                        .filter(|e| {
+                            matches!(
+                                e,
+                                ClientError::Io { source, .. } if source.raw_os_error() == Some(32)
+                            )
+                        })
+                        .unwrap_or_else(timeout);
                     return Err(err).context("could not connect to the fleet daemon");
                 }
                 Ok(Err(error)) => {
                     return Err(error).context("could not connect to the fleet daemon");
                 }
-                Err(_) => {
-                    let err = last_retryable.take().unwrap_or_else(timeout);
-                    return Err(err).context("could not connect to the fleet daemon");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn probe_status_with(
+        &self,
+        options: &ConnectOptions,
+        budget: std::time::Duration,
+    ) -> Result<StatusOutcome> {
+        let conn = fleet_client::Connector::new(self.paths.clone(), options.clone());
+        let paths = self.paths.clone();
+        self.probe_status_with_ops(
+            budget,
+            move |dl| {
+                let conn = conn.clone();
+                async move { conn.probe_status_until(dl).await }
+            },
+            move |dl| {
+                let paths = paths.clone();
+                async move { paths.starting_pid_until(dl).await }
+            },
+        )
+        .await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn probe_status_with_ops<F, S>(
+        &self,
+        budget: std::time::Duration,
+        mut probe_op: impl FnMut(tokio::time::Instant) -> F,
+        mut starting_op: impl FnMut(tokio::time::Instant) -> S,
+    ) -> Result<StatusOutcome>
+    where
+        F: std::future::Future<Output = fleet_client::Result<(Option<Client>, bool)>>,
+        S: std::future::Future<Output = fleet_client::Result<Option<u32>>>,
+    {
+        let dl = tokio::time::Instant::now() + budget;
+        let timeout = || ClientError::Timeout {
+            method: "connect",
+            after: budget,
+        };
+        if budget.is_zero() {
+            return Err(timeout()).context("could not connect to the fleet daemon");
+        }
+        let fallback_reserve = (budget / 4).min(std::time::Duration::from_millis(500));
+        let retry_dl = dl.checked_sub(fallback_reserve).unwrap_or(dl);
+        let mut delay = std::time::Duration::from_millis(10);
+        let outdated = loop {
+            match tokio::time::timeout_at(dl, probe_op(dl)).await {
+                Ok(Ok((Some(client), _))) => return Ok(StatusOutcome::Connected(client)),
+                Ok(Ok((None, has_discovery))) => {
+                    if tokio::time::Instant::now() >= dl {
+                        return Err(timeout()).context("could not connect to the fleet daemon");
+                    }
+                    let starting = match tokio::time::timeout_at(dl, starting_op(dl)).await {
+                        Ok(res) => res.context("could not probe starting fleet daemon")?,
+                        Err(_) => {
+                            return Err(timeout()).context("could not connect to the fleet daemon");
+                        }
+                    };
+                    return match starting {
+                        Some(pid) => Ok(StatusOutcome::Starting(pid)),
+                        None if has_discovery => {
+                            Err(ClientError::NotRunning(self.paths.discovery.clone()))
+                                .context("discovery file does not match a running fleet daemon")
+                        }
+                        None => Ok(StatusOutcome::NotRunning),
+                    };
+                }
+                Ok(Err(error)) if error.is_outdated_discovery() => {
+                    if tokio::time::Instant::now() >= retry_dl {
+                        break error;
+                    }
+                    tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(retry_dl))
+                        .await;
+                    if tokio::time::Instant::now() >= retry_dl {
+                        break error;
+                    }
+                    delay = (delay * 2).min(std::time::Duration::from_millis(100));
+                }
+                Ok(Err(error))
+                    if matches!(
+                        &error,
+                        ClientError::Io { source, .. } if source.raw_os_error() == Some(32)
+                    ) =>
+                {
+                    if tokio::time::Instant::now() >= dl {
+                        return Err(error).context("could not connect to the fleet daemon");
+                    }
+                    tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(dl)).await;
+                    if tokio::time::Instant::now() >= dl {
+                        return Err(error).context("could not connect to the fleet daemon");
+                    }
+                    delay = (delay * 2).min(std::time::Duration::from_millis(100));
+                }
+                Ok(Err(ClientError::Timeout { .. })) | Err(_) => {
+                    return Err(timeout()).context("could not connect to the fleet daemon");
+                }
+                Ok(Err(error)) => {
+                    return Err(error).context("could not connect to the fleet daemon");
                 }
             }
+        };
+        if tokio::time::Instant::now() >= dl {
+            return Err(timeout()).context("could not connect to the fleet daemon");
+        }
+        let starting = match tokio::time::timeout_at(dl, starting_op(dl)).await {
+            Ok(res) => res.context("could not probe starting fleet daemon")?,
+            Err(_) => return Err(timeout()).context("could not connect to the fleet daemon"),
+        };
+        match starting {
+            Some(pid) => Ok(StatusOutcome::Starting(pid)),
+            None => Err(outdated).context("could not connect to the fleet daemon"),
         }
     }
 }
@@ -288,5 +426,112 @@ mod tests {
                 .is_err()
         );
         assert!(started.elapsed() < Duration::from_millis(150));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn later_probe_timeout_is_not_replaced_by_earlier_outdated_discovery() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let home = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(home.path());
+        let outdated = || ClientError::Io {
+            context: "verify discovery pid".into(),
+            source: fleet_core::win_ipc_acl::outdated_pipe_server_pid(1, 2),
+        };
+
+        let calls = AtomicUsize::new(0);
+        let err = ctx
+            .running_client_with_op(Duration::from_millis(120), |_| {
+                let n = calls.fetch_add(1, Ordering::AcqRel);
+                async move {
+                    if n == 0 {
+                        Err(outdated())
+                    } else {
+                        Err(ClientError::Timeout {
+                            method: "connect",
+                            after: Duration::ZERO,
+                        })
+                    }
+                }
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+        assert!(
+            matches!(
+                err.downcast_ref::<ClientError>(),
+                Some(ClientError::Timeout { .. })
+            ),
+            "{err:?}"
+        );
+        assert!(!Ctx::is_outdated_discovery_error(&err));
+
+        let probe_calls = AtomicUsize::new(0);
+        let start_calls = AtomicUsize::new(0);
+        let status_err = ctx
+            .probe_status_with_ops(
+                Duration::from_millis(120),
+                |_| {
+                    let n = probe_calls.fetch_add(1, Ordering::AcqRel);
+                    async move {
+                        if n == 0 {
+                            Err(outdated())
+                        } else {
+                            Err(ClientError::Timeout {
+                                method: "connect",
+                                after: Duration::ZERO,
+                            })
+                        }
+                    }
+                },
+                |_| {
+                    start_calls.fetch_add(1, Ordering::AcqRel);
+                    async { Ok(Some(std::process::id())) }
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(probe_calls.load(Ordering::Acquire), 2);
+        assert_eq!(start_calls.load(Ordering::Acquire), 0);
+        assert!(
+            matches!(
+                status_err.downcast_ref::<ClientError>(),
+                Some(ClientError::Timeout { .. })
+            ),
+            "{status_err:?}"
+        );
+
+        // A stalled second probe also ends in Timeout without running the starting fallback.
+        let stall_calls = AtomicUsize::new(0);
+        let stall_start_calls = AtomicUsize::new(0);
+        let stall_err = ctx
+            .probe_status_with_ops(
+                Duration::from_millis(60),
+                |_| {
+                    let n = stall_calls.fetch_add(1, Ordering::AcqRel);
+                    async move {
+                        if n == 0 {
+                            Err(outdated())
+                        } else {
+                            std::future::pending().await
+                        }
+                    }
+                },
+                |_| {
+                    stall_start_calls.fetch_add(1, Ordering::AcqRel);
+                    async { Ok(Some(std::process::id())) }
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(stall_calls.load(Ordering::Acquire), 2);
+        assert_eq!(stall_start_calls.load(Ordering::Acquire), 0);
+        assert!(
+            matches!(
+                stall_err.downcast_ref::<ClientError>(),
+                Some(ClientError::Timeout { .. })
+            ),
+            "{stall_err:?}"
+        );
     }
 }

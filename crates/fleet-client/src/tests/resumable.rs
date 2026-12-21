@@ -2038,7 +2038,10 @@ async fn windows_startup_lock_waiting_unsupported_format_diagnostic_and_pipe_rot
     std::fs::remove_file(&dm3.paths.discovery).unwrap();
     assert!(is_unsup(&dm3.connector().connect().await.unwrap_err()));
     write_test_file(&dm3.paths.discovery, b"{bad");
-    assert!(is_unsup(&dm3.connector().connect().await.unwrap_err()));
+    assert!(matches!(
+        dm3.connector().connect().await.unwrap_err(),
+        ClientError::Protocol(_)
+    ));
     std::fs::remove_file(&dm3.paths.discovery).unwrap();
     let (cn3, sp3, mut ch3, mut bd3) = (
         dm3.connector(),
@@ -2298,4 +2301,262 @@ async fn windows_starting_marker_sharing_violation_returns_timeout() {
             .await
             .unwrap()
     );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_lock_payload_error_33_and_permission_denied_keep_error_contract() {
+    use crate::paths::read_live_lock_holder_with_reader as read_r;
+    use std::io::{Error, ErrorKind};
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let dm = FakeDaemon::start_private();
+    let lp = dm.paths.run_dir.join("fleetd.lock");
+    let pid = std::process::id();
+    let ct = fleet_core::win_ipc_acl::current_process_creation_time().unwrap();
+    let holder = fleet_core::win_ipc_acl::LockHolder::new(
+        pid,
+        ct,
+        dm.pipe.0.to_string_lossy().into_owned(),
+        dm.instance_id.as_bytes(),
+    );
+
+    // Payload read returning OS error 33 propagates as error 33, not Unbound.
+    let err33 = read_r(
+        &lp,
+        &|| true,
+        |_, _| Err(Error::from_raw_os_error(33)),
+        || {},
+    )
+    .unwrap_err();
+    assert_eq!(err33.raw_os_error(), Some(33));
+
+    // Lock-holder probe normalizes payload OS error 33 to Timeout.
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    let normalized = dm
+        .paths
+        .read_live_lock_holder_until_with(dl, |p, a| {
+            read_r(p, a, |_, _| Err(Error::from_raw_os_error(33)), || {})
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            normalized,
+            ClientError::Timeout {
+                method: "connect",
+                ..
+            }
+        ),
+        "{normalized:?}"
+    );
+
+    // Fallback lock probe keeps Timeout for payload error 33 and never returns NotRunning.
+    let fb33 = crate::client::check_unsupported_lock_or_with(
+        &dm.paths,
+        dl,
+        ClientError::NotRunning(dm.paths.socket.clone()),
+        |p, a| read_r(p, a, |_, _| Err(Error::from_raw_os_error(33)), || {}),
+    )
+    .await;
+    assert!(
+        matches!(
+            fb33,
+            ClientError::Timeout {
+                method: "connect",
+                ..
+            }
+        ),
+        "{fb33:?}"
+    );
+
+    // Non-private lock file PermissionDenied propagates from fallback probe instead of NotRunning.
+    let tmp = tempfile::tempdir().unwrap();
+    let bad_paths = Paths::new(tmp.path());
+    std::fs::create_dir_all(&bad_paths.run_dir).unwrap();
+    std::fs::write(bad_paths.run_dir.join("fleetd.lock"), b"").unwrap();
+    let perm_err = crate::client::check_unsupported_lock_or(
+        &bad_paths,
+        dl,
+        ClientError::NotRunning(bad_paths.socket.clone()),
+    )
+    .await;
+    assert!(
+        matches!(
+            perm_err,
+            ClientError::Io { ref source, .. } if source.kind() == ErrorKind::PermissionDenied
+        ),
+        "{perm_err:?}"
+    );
+    let conn = crate::Connector::new(bad_paths.clone(), ConnectOptions::default());
+    let conn_perm = conn.connect().await.unwrap_err();
+    assert!(
+        matches!(
+            conn_perm,
+            ClientError::Io { ref source, .. } if source.kind() == ErrorKind::PermissionDenied
+        ),
+        "{conn_perm:?}"
+    );
+
+    // Pipe-mismatch lock re-probe normalizes contention (32, 33, WouldBlock) to Timeout
+    // and keeps PermissionDenied intact.
+    let lock_share = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(bad_paths.run_dir.join("fleetd.lock"))
+        .unwrap();
+    let pm_share = crate::client::pipe_mismatch_error(
+        &bad_paths,
+        tokio::time::Instant::now() + Duration::from_millis(80),
+        &holder,
+        "mismatch",
+        false,
+    )
+    .await;
+    drop(lock_share);
+    assert!(
+        matches!(
+            pm_share,
+            ClientError::Timeout {
+                method: "connect",
+                ..
+            }
+        ),
+        "{pm_share:?}"
+    );
+
+    for err_kind in [
+        Error::from_raw_os_error(33),
+        Error::from(ErrorKind::WouldBlock),
+    ] {
+        let raw = err_kind.raw_os_error();
+        let kind = err_kind.kind();
+        let pm = crate::client::pipe_mismatch_error_with(
+            &dm.paths,
+            dl,
+            &holder,
+            "mismatch",
+            false,
+            move |_, _| Err(raw.map_or_else(|| Error::from(kind), Error::from_raw_os_error)),
+        )
+        .await;
+        assert!(
+            matches!(
+                pm,
+                ClientError::Timeout {
+                    method: "connect",
+                    ..
+                }
+            ),
+            "{pm:?}"
+        );
+    }
+
+    let pm_perm = crate::client::pipe_mismatch_error_with(
+        &dm.paths,
+        dl,
+        &holder,
+        "mismatch",
+        false,
+        |_, _| Err(Error::from(ErrorKind::PermissionDenied)),
+    )
+    .await;
+    assert!(
+        matches!(
+            pm_perm,
+            ClientError::Io { ref source, .. } if source.kind() == ErrorKind::PermissionDenied
+        ),
+        "{pm_perm:?}"
+    );
+
+    // Non-private starting.json propagates PermissionDenied instead of Ok(false).
+    let marker = dm.paths.run_dir.join("starting.json");
+    std::fs::write(&marker, format!(r#"{{"pid":{pid},"state":"starting"}}"#)).unwrap();
+    let marker_perm = dm
+        .paths
+        .starting_marker_matches_holder_until(&holder, dl)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            marker_perm,
+            ClientError::Io { ref source, .. } if source.kind() == ErrorKind::PermissionDenied
+        ),
+        "{marker_perm:?}"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_async_starting_marker_enforces_4kib_read_bound() {
+    use crate::paths::{
+        MAX_STARTING_MARKER_BYTES, read_bounded_limit, read_starting_marker_bytes_checked,
+    };
+    use std::io::ErrorKind;
+
+    struct CountRd {
+        reads: usize,
+        bytes_read: usize,
+        remaining: usize,
+    }
+    impl std::io::Read for CountRd {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.remaining);
+            self.reads += 1;
+            self.bytes_read += n;
+            self.remaining -= n;
+            Ok(n)
+        }
+    }
+
+    // Stream growing past 4 KiB stops at 4097 bytes (4 KiB + 1) in a single read.
+    let mut rd = CountRd {
+        reads: 0,
+        bytes_read: 0,
+        remaining: 65_537,
+    };
+    let err = read_bounded_limit(16, MAX_STARTING_MARKER_BYTES, &mut rd, &|| true).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+    assert_eq!(rd.reads, 1);
+    assert_eq!(rd.bytes_read, 4097);
+
+    // Declared length > 4 KiB rejects before issuing any read.
+    let mut rd0 = CountRd {
+        reads: 0,
+        bytes_read: 0,
+        remaining: 5_000,
+    };
+    let err0 = read_bounded_limit(4097, MAX_STARTING_MARKER_BYTES, &mut rd0, &|| true).unwrap_err();
+    assert_eq!(err0.kind(), ErrorKind::InvalidData);
+    assert_eq!(rd0.reads, 0);
+
+    // Real 5 KiB private marker is rejected at read time (not after 64 KiB read).
+    let dm = FakeDaemon::start_private();
+    let pid = std::process::id();
+    let ct = fleet_core::win_ipc_acl::current_process_creation_time().unwrap();
+    let holder = fleet_core::win_ipc_acl::LockHolder::new(
+        pid,
+        ct,
+        dm.pipe.0.to_string_lossy().into_owned(),
+        dm.instance_id.as_bytes(),
+    );
+    let marker = dm.paths.run_dir.join("starting.json");
+    let mut oversized = format!(r#"{{"pid":{pid},"state":"starting"}}"#).into_bytes();
+    oversized.resize(5 * 1024, b' ');
+    write_test_file(&marker, &oversized);
+    assert_eq!(
+        read_starting_marker_bytes_checked(&marker, &|| true)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    assert!(
+        !dm.paths
+            .starting_marker_matches_holder_until(&holder, dl)
+            .await
+            .unwrap()
+    );
+    assert_eq!(dm.paths.starting_pid_until(dl).await.unwrap(), None);
 }

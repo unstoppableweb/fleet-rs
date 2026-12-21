@@ -126,10 +126,34 @@ impl Connector {
         budget: &mut AuthBudget,
         target: &ConnectTarget,
     ) -> Result<Client> {
-        match self.connect_once_until(deadline, budget, target).await {
+        match self
+            .connect_probe_with_target_until_detailed(deadline, budget, target)
+            .await?
+        {
+            ConnectProbe::Connected(client) => Ok(client),
+            ConnectProbe::MissingDiscovery => {
+                Err(ClientError::NotRunning(self.inner.paths.socket.clone()))
+            }
+            ConnectProbe::LeftoverDiscovery(sock) => Err(ClientError::NotRunning(sock)),
+        }
+    }
+
+    #[cfg(windows)]
+    async fn connect_probe_with_target_until_detailed(
+        &self,
+        deadline: tokio::time::Instant,
+        budget: &mut AuthBudget,
+        target: &ConnectTarget,
+    ) -> Result<ConnectProbe> {
+        match self
+            .connect_once_probe_until(deadline, budget, target)
+            .await
+        {
             Err(_) if budget.token_rotated && (budget.max == 0 || budget.retries < budget.max) => {
                 budget.retries += u8::from(budget.retries < budget.max);
-                let out = self.connect_once_until(deadline, budget, target).await;
+                let out = self
+                    .connect_once_probe_until(deadline, budget, target)
+                    .await;
                 budget.token_rotated = false;
                 out
             }
@@ -242,13 +266,35 @@ impl Connector {
             .await
     }
 
+    /// Probes daemon connectivity before `deadline`, returning `(Some(client), true)`
+    /// when connected, `(None, false)` when `run/daemon.json` is absent, and
+    /// `(None, true)` when `run/daemon.json` exists without a serving daemon.
     #[cfg(windows)]
-    async fn connect_once_until(
+    pub async fn probe_status_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(Option<Client>, bool)> {
+        match self
+            .connect_probe_with_target_until_detailed(
+                deadline,
+                &mut AuthBudget::new(0),
+                &ConnectTarget::LiveDaemon,
+            )
+            .await?
+        {
+            ConnectProbe::Connected(client) => Ok((Some(client), true)),
+            ConnectProbe::MissingDiscovery => Ok((None, false)),
+            ConnectProbe::LeftoverDiscovery(_) => Ok((None, true)),
+        }
+    }
+
+    #[cfg(windows)]
+    async fn connect_once_probe_until(
         &self,
         deadline: tokio::time::Instant,
         budget: &mut AuthBudget,
         target: &ConnectTarget,
-    ) -> Result<Client> {
+    ) -> Result<ConnectProbe> {
         use crate::paths::LiveLockHolder;
         use fleet_core::win_ipc_acl as acl;
         (budget.rejected, budget.token_rotated) = (false, false);
@@ -256,23 +302,18 @@ impl Connector {
         let discovery = match paths.read_discovery_until(deadline).await {
             Ok(Some(d)) => d,
             Ok(None) => {
-                return Err(check_unsupported_lock_or(
+                return match check_unsupported_lock_or(
                     paths,
                     deadline,
                     ClientError::NotRunning(paths.socket.clone()),
                 )
-                .await);
+                .await
+                {
+                    ClientError::NotRunning(_) => Ok(ConnectProbe::MissingDiscovery),
+                    err => Err(err),
+                };
             }
-            Err(err @ ClientError::Timeout { .. }) => return Err(err),
-            Err(err)
-                if matches!(
-                    &err,
-                    ClientError::Io { source, .. } if source.raw_os_error() == Some(32)
-                ) =>
-            {
-                return Err(err);
-            }
-            Err(err) => return Err(check_unsupported_lock_or(paths, deadline, err).await),
+            Err(err) => return Err(err),
         };
         if discovery.pid == 0 {
             return Err(check_unsupported_lock_or(
@@ -295,7 +336,7 @@ impl Connector {
             ConnectTarget::LiveDaemon | ConnectTarget::ExpectedPid(_) => {
                 match paths.read_live_lock_holder_until(deadline).await? {
                     LiveLockHolder::Unlocked => {
-                        return Err(ClientError::NotRunning(paths.socket.clone()));
+                        return Ok(ConnectProbe::LeftoverDiscovery(paths.socket.clone()));
                     }
                     LiveLockHolder::Starting => {
                         return Err(ClientError::io(
@@ -332,38 +373,62 @@ impl Connector {
             ));
         }
         let Some(pipe_name) = paths.read_pipe_name_until(deadline).await? else {
-            return Err(pipe_mismatch_error(
+            return match pipe_mismatch_error(
                 paths,
                 deadline,
                 &holder,
                 "missing persisted named pipe path in run/pipe-name",
                 false,
             )
-            .await);
+            .await
+            {
+                ClientError::NotRunning(sock) => Ok(ConnectProbe::LeftoverDiscovery(sock)),
+                err => Err(err),
+            };
         };
         if pipe_name != std::path::Path::new(&holder.pipe) {
-            return Err(pipe_mismatch_error(
+            return match pipe_mismatch_error(
                 paths,
                 deadline,
                 &holder,
                 "persisted named pipe path does not match daemon lock",
                 false,
             )
-            .await);
+            .await
+            {
+                ClientError::NotRunning(sock) => Ok(ConnectProbe::LeftoverDiscovery(sock)),
+                err => Err(err),
+            };
         }
         if discovery.socket != pipe_name {
-            return Err(pipe_mismatch_error(
+            return match pipe_mismatch_error(
                 paths,
                 deadline,
                 &holder,
                 "discovery pipe path does not match run/pipe-name",
                 true,
             )
-            .await);
+            .await
+            {
+                ClientError::NotRunning(sock) => Ok(ConnectProbe::LeftoverDiscovery(sock)),
+                err => Err(err),
+            };
         }
-        let token = self.resolve_token(paths.read_token_until(deadline).await)?;
+        let token = match self.resolve_token(paths.read_token_until(deadline).await) {
+            Ok(token) => token,
+            Err(ClientError::NotRunning(sock)) => {
+                return Ok(ConnectProbe::LeftoverDiscovery(sock));
+            }
+            Err(err) => return Err(err),
+        };
         let (stream, server_pid, server_handle) =
-            connect_named_pipe(&pipe_name, deadline, Some(holder.pid)).await?;
+            match connect_named_pipe(&pipe_name, deadline, Some(holder.pid)).await {
+                Ok(conn) => conn,
+                Err(ClientError::NotRunning(sock)) => {
+                    return Ok(ConnectProbe::LeftoverDiscovery(sock));
+                }
+                Err(err) => return Err(err),
+            };
         let ct = acl::process_creation_time(server_handle.as_handle()).map_err(|e| {
             ClientError::ServerIdentity(format!(
                 "could not read named pipe server creation time: {e}"
@@ -375,7 +440,7 @@ impl Connector {
             ));
         }
         let pipe = stream.as_handle().try_clone_to_owned().ok();
-        Client::start_detailed(
+        let client = Client::start_detailed(
             stream,
             token.as_deref(),
             &self.inner.options,
@@ -384,7 +449,8 @@ impl Connector {
             Some((server_pid, server_handle, pipe, Some(expected_inst))),
             budget,
         )
-        .await
+        .await?;
+        Ok(ConnectProbe::Connected(client))
     }
 
     /// Connects, starting `fleetd` first when none is running. See
@@ -426,20 +492,8 @@ pub(crate) async fn check_unsupported_lock_or_with(
         Ok(crate::paths::LiveLockHolder::UnsupportedFormat) => {
             crate::paths::unsupported_lock_format_error()
         }
-        Err(err @ ClientError::Timeout { .. }) => err,
-        Err(ClientError::Io { source, .. })
-            if matches!(source.raw_os_error(), Some(32 | 33))
-                || matches!(
-                    source.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-        {
-            ClientError::Timeout {
-                method: "connect",
-                after: Duration::ZERO,
-            }
-        }
-        _ => fallback,
+        Ok(_) => fallback,
+        Err(err) => err,
     }
 }
 
@@ -451,11 +505,40 @@ pub(crate) async fn pipe_mismatch_error(
     stable_msg: &str,
     discovery_mismatch: bool,
 ) -> ClientError {
+    pipe_mismatch_error_with(
+        paths,
+        deadline,
+        holder,
+        stable_msg,
+        discovery_mismatch,
+        crate::paths::read_live_lock_holder_checked,
+    )
+    .await
+}
+
+#[cfg(windows)]
+pub(crate) async fn pipe_mismatch_error_with(
+    paths: &Paths,
+    deadline: tokio::time::Instant,
+    holder: &fleet_core::win_ipc_acl::LockHolder,
+    stable_msg: &str,
+    discovery_mismatch: bool,
+    lock_op: impl Fn(
+        &std::path::Path,
+        &dyn Fn() -> bool,
+    ) -> std::io::Result<crate::paths::LiveLockHolder>
+    + Send
+    + Sync
+    + 'static,
+) -> ClientError {
     use crate::paths::{
         LiveLockHolder, unbound_lock_identity_error, unsupported_lock_format_error,
     };
     use fleet_core::win_ipc_acl as acl;
-    match paths.read_live_lock_holder_until(deadline).await {
+    match paths
+        .read_live_lock_holder_until_with(deadline, lock_op)
+        .await
+    {
         Ok(LiveLockHolder::Unlocked) => ClientError::NotRunning(paths.socket.clone()),
         Ok(LiveLockHolder::Starting) => ClientError::io(
             "daemon instance lock is updating",
@@ -495,6 +578,13 @@ pub(crate) async fn pipe_mismatch_error(
         }
         Err(err) => err,
     }
+}
+
+#[cfg(windows)]
+enum ConnectProbe {
+    Connected(Client),
+    MissingDiscovery,
+    LeftoverDiscovery(std::path::PathBuf),
 }
 
 #[cfg(windows)]

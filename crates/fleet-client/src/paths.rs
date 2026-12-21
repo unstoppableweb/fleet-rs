@@ -212,14 +212,75 @@ impl Paths {
         (holder.pid == pid && verify_live_holder_process(&holder)).then_some(pid)
     }
 
+    /// Verified PID of a starting daemon, bounded by `deadline`.
+    ///
+    /// Absent, oversized, invalid, or unmatched markers return `Ok(None)`.
+    /// Probe timeouts, contention, permission errors, and unsupported lock
+    /// formats return `Err`.
+    #[cfg(windows)]
+    pub async fn starting_pid_until(&self, deadline: tokio::time::Instant) -> Result<Option<u32>> {
+        self.starting_pid_until_with(
+            deadline,
+            read_starting_marker_bytes_checked,
+            read_live_lock_holder_checked,
+        )
+        .await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn starting_pid_until_with(
+        &self,
+        deadline: tokio::time::Instant,
+        marker_op: impl Fn(&Path, &dyn Fn() -> bool) -> io::Result<Vec<u8>> + Send + Sync + 'static,
+        lock_op: impl Fn(&Path, &dyn Fn() -> bool) -> io::Result<LiveLockHolder> + Send + Sync + 'static,
+    ) -> Result<Option<u32>> {
+        let marker = self.run_dir.join("starting.json");
+        let bytes = match run_runtime_op_with(&marker, deadline, marker_op).await {
+            Ok(bytes) => bytes,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) if is_contention_or_timeout(&e) => {
+                return Err(ClientError::Timeout {
+                    method: "connect",
+                    after: std::time::Duration::ZERO,
+                });
+            }
+            Err(e) => return Err(ClientError::io("read starting marker", e)),
+        };
+        let Some(pid) = Self::parse_starting_marker(&bytes) else {
+            return Ok(None);
+        };
+        match self
+            .read_live_lock_holder_until_with(deadline, lock_op)
+            .await?
+        {
+            LiveLockHolder::Bound(holder) => {
+                Ok((holder.pid == pid && verify_live_holder_process(&holder)).then_some(pid))
+            }
+            LiveLockHolder::Unlocked | LiveLockHolder::Starting => Ok(None),
+            LiveLockHolder::Unbound => Err(unbound_lock_identity_error()),
+            LiveLockHolder::UnsupportedFormat => Err(unsupported_lock_format_error()),
+        }
+    }
+
     #[cfg(windows)]
     pub(crate) async fn starting_marker_matches_holder_until(
         &self,
         holder: &fleet_core::win_ipc_acl::LockHolder,
         deadline: tokio::time::Instant,
     ) -> Result<bool> {
-        self.starting_marker_matches_holder_with(holder, deadline, |p, a| read_file_checked(p, a))
-            .await
+        self.starting_marker_matches_holder_with(
+            holder,
+            deadline,
+            read_starting_marker_bytes_checked,
+        )
+        .await
     }
 
     #[cfg(windows)]
@@ -241,16 +302,18 @@ impl Paths {
         {
             Ok(matched) => Ok(matched),
             Err(e)
-                if e.kind() == io::ErrorKind::TimedOut
-                    || matches!(e.raw_os_error(), Some(32 | 33))
-                    || e.kind() == io::ErrorKind::WouldBlock =>
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                ) =>
             {
-                Err(ClientError::Timeout {
-                    method: "connect",
-                    after: std::time::Duration::ZERO,
-                })
+                Ok(false)
             }
-            Err(_) => Ok(false),
+            Err(e) if is_contention_or_timeout(&e) => Err(ClientError::Timeout {
+                method: "connect",
+                after: std::time::Duration::ZERO,
+            }),
+            Err(e) => Err(ClientError::io("read starting marker", e)),
         }
     }
 
@@ -399,7 +462,7 @@ impl Paths {
     ) -> Result<LiveLockHolder> {
         let path = self.run_dir.join("fleetd.lock");
         match run_runtime_op_with(&path, deadline, read_op).await {
-            Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(ClientError::Timeout {
+            Err(e) if is_contention_or_timeout(&e) => Err(ClientError::Timeout {
                 method: "connect",
                 after: std::time::Duration::ZERO,
             }),
@@ -477,11 +540,26 @@ pub(crate) fn read_live_lock_holder_with_hook(
     active: &dyn Fn() -> bool,
     after_read: impl FnOnce(),
 ) -> io::Result<LiveLockHolder> {
+    read_live_lock_holder_with_reader(
+        p,
+        active,
+        fleet_core::win_ipc_acl::read_lock_holder_bytes_checked,
+        after_read,
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn read_live_lock_holder_with_reader(
+    p: &Path,
+    active: &dyn Fn() -> bool,
+    read_bytes: impl FnOnce(&std::fs::File, &dyn Fn() -> bool) -> io::Result<Option<Vec<u8>>>,
+    after_read: impl FnOnce(),
+) -> io::Result<LiveLockHolder> {
     use fleet_core::win_ipc_acl::{
         FULL_LOCK_PROBE_LEN, FULL_LOCK_PROBE_OFFSET, INSTANCE_MARKER_LEN, INSTANCE_MARKER_OFFSET,
         LOCK_HOLDER_LEN, LOCK_HOLDER_OFFSET, LOCK_MARKER_LEN, LOCK_MARKER_OFFSET, LockHolder,
         is_private_file_write_exclusive_checked, open_private_read_no_retry_checked,
-        read_lock_holder_bytes_checked, try_lock_range, unlock_range,
+        try_lock_range, unlock_range,
     };
     struct SharedLockGuard<'a>(&'a std::fs::File, u64, u64);
     impl Drop for SharedLockGuard<'_> {
@@ -537,11 +615,9 @@ pub(crate) fn read_live_lock_holder_with_hook(
         if let Some(snap) = check_markers(&file)? {
             snap
         } else {
-            let parsed = match read_lock_holder_bytes_checked(&file, active) {
-                Ok(bytes) => bytes.as_deref().and_then(LockHolder::parse),
-                Err(e) if e.raw_os_error() == Some(33) => None,
-                Err(e) => return Err(e),
-            };
+            let parsed = read_bytes(&file, active)?
+                .as_deref()
+                .and_then(LockHolder::parse);
             after_read();
             if let Some(snap) = check_markers(&file)? {
                 snap
@@ -565,6 +641,16 @@ pub(crate) fn read_live_lock_holder_with_hook(
 
 #[cfg(windows)]
 const MAX_RUNTIME_FILE_BYTES: u64 = 64 * 1024;
+#[cfg(windows)]
+pub(crate) const MAX_STARTING_MARKER_BYTES: u64 = 4096;
+
+#[cfg(windows)]
+fn is_contention_or_timeout(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) || matches!(err.raw_os_error(), Some(32 | 33))
+}
 
 #[cfg(windows)]
 fn runtime_read_timeout() -> io::Error {
@@ -573,13 +659,37 @@ fn runtime_read_timeout() -> io::Error {
 
 #[cfg(windows)]
 pub(crate) fn read_file_checked(p: &Path, active: &dyn Fn() -> bool) -> io::Result<Vec<u8>> {
+    read_file_checked_limit(p, MAX_RUNTIME_FILE_BYTES, active)
+}
+
+#[cfg(windows)]
+pub(crate) fn read_starting_marker_bytes_checked(
+    p: &Path,
+    active: &dyn Fn() -> bool,
+) -> io::Result<Vec<u8>> {
+    read_file_checked_limit(p, MAX_STARTING_MARKER_BYTES, active)
+}
+
+#[cfg(windows)]
+fn read_file_checked_limit(p: &Path, limit: u64, active: &dyn Fn() -> bool) -> io::Result<Vec<u8>> {
     let mut f = fleet_core::win_ipc_acl::open_private_read_no_retry_checked(p, active)?;
     active().then_some(()).ok_or_else(runtime_read_timeout)?;
-    read_bounded(f.metadata()?.len(), &mut f, active)
+    read_bounded_limit(f.metadata()?.len(), limit, &mut f, active)
 }
-#[cfg(windows)]
+
+#[cfg(all(windows, test))]
 pub(crate) fn read_bounded(
     len: u64,
+    f: &mut impl io::Read,
+    active: &dyn Fn() -> bool,
+) -> io::Result<Vec<u8>> {
+    read_bounded_limit(len, MAX_RUNTIME_FILE_BYTES, f, active)
+}
+
+#[cfg(windows)]
+pub(crate) fn read_bounded_limit(
+    len: u64,
+    limit: u64,
     f: &mut impl io::Read,
     active: &dyn Fn() -> bool,
 ) -> io::Result<Vec<u8>> {
@@ -590,19 +700,21 @@ pub(crate) fn read_bounded(
             "runtime file exceeds size limit",
         )
     };
-    if len > MAX_RUNTIME_FILE_BYTES {
+    if len > limit {
         return Err(too_big());
     }
     let cap = usize::try_from(len).unwrap_or(0);
     let (mut buf, mut chunk) = (Vec::with_capacity(cap), [0u8; 8192]);
     loop {
         check()?;
-        match f.read(&mut chunk)? {
+        let rem = limit
+            .saturating_add(1)
+            .saturating_sub(u64::try_from(buf.len()).unwrap_or(u64::MAX));
+        let take = usize::try_from(rem).unwrap_or(chunk.len()).min(chunk.len());
+        match f.read(&mut chunk[..take])? {
             0 => return Ok(buf),
             n => {
-                if u64::try_from(buf.len().saturating_add(n)).unwrap_or(u64::MAX)
-                    > MAX_RUNTIME_FILE_BYTES
-                {
+                if u64::try_from(buf.len().saturating_add(n)).unwrap_or(u64::MAX) > limit {
                     return Err(too_big());
                 }
                 buf.extend_from_slice(&chunk[..n]);
