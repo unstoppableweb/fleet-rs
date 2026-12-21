@@ -739,3 +739,48 @@ fn unix_non_utf8_dir_is_skipped_without_spending_budget() {
         RolloutLookup::Found(target)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn unix_non_utf8_entry_skips_file_type_and_returns_not_found() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let suffix = format!("-{ROLLOUT_V7_ID}.jsonl");
+    let expected_len = ROLLOUT_PREFIX.len() + ROLLOUT_STAMP_LEN + suffix.len();
+    let mut probed = false;
+    let action = classify_entry(
+        OsStr::from_bytes(b"bad-\xff"),
+        expected_len,
+        &suffix,
+        0,
+        || {
+            probed = true;
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        },
+    );
+    assert_eq!(action, EntryAction::Skip);
+    assert!(!probed);
+
+    let unreadable = classify_entry(OsStr::new("valid-entry"), expected_len, &suffix, 0, || {
+        Err(io::Error::from(io::ErrorKind::PermissionDenied))
+    });
+    assert_eq!(unreadable, EntryAction::Unreadable);
+
+    let home = tempfile::tempdir().unwrap();
+    let sessions = home.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let bad_entry = sessions.join(OsStr::from_bytes(b"bad-\xff"));
+    if std::fs::write(&bad_entry, "").is_ok() {
+        assert_eq!(
+            find_rollout_with(home.path(), ROLLOUT_V7_ID, 4, |_| {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            }),
+            RolloutLookup::NotFound
+        );
+        assert_eq!(
+            find_rollout(home.path(), ROLLOUT_V7_ID, 4),
+            RolloutLookup::NotFound
+        );
+    }
+}

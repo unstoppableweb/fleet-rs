@@ -293,8 +293,16 @@ pub fn codex_config(ep: &ResolvedEndpoint) -> CodexEndpoint {
 /// Environment variable Codex reads the endpoint credential from.
 pub const CODEX_KEY_ENV: &str = "FLEET_ENDPOINT_API_KEY";
 
-/// Fleet-owned and process-critical names that gateway credentials and the
-/// Codex removal policy must leave alone.
+/// Fleet-owned and process-critical names that gateway credentials and
+/// account-proxy keys cannot reference via `env:`.
+///
+/// On Unix, matching is exact and the Codex removal policy leaves every listed
+/// name alone. On Windows, matching folds with Unicode uppercase; exact listed
+/// spellings and case-folded essential names (`PATH`, `FLEET_SESSION_HOME`,
+/// `FLEET_SESSION_CREDENTIAL`, `FLEET_ENDPOINT_API_KEY`) stay protected from
+/// removal, while valid non-essential mixed-case names from rejected startup
+/// profiles are recorded and suppressed in Codex launches unless set by the
+/// session.
 pub const RESERVED_CODEX_ENV_NAMES: &[&str] = &[
     SESSION_HOME_ENV,
     SESSION_CREDENTIAL_ENV,
