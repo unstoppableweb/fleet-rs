@@ -822,6 +822,21 @@ impl Attachments {
 
     /// Removes `session`'s uploads that were never sent (it stopped).
     pub async fn discard_staged(&self, session: SessionId) {
+        let _ = self
+            .discard_staged_with(
+                session,
+                cleanup::STOP_LOCK_TIMEOUT,
+                cleanup::RETRY_TOTAL_TIMEOUT,
+            )
+            .await;
+    }
+
+    async fn discard_staged_with(
+        &self,
+        session: SessionId,
+        stop_timeout: Duration,
+        retry_timeout: Duration,
+    ) -> Option<tokio::task::JoinHandle<()>> {
         let store = self.clone();
         let folder = match tokio::task::spawn_blocking(move || {
             store.cleanup_root()?.folder(session)
@@ -831,11 +846,47 @@ impl Attachments {
             Ok(Ok(folder)) => folder,
             Ok(Err(error)) => {
                 let _ = cleanup_ok(Err(error));
-                return;
+                return None;
             }
-            Err(_) => return,
+            Err(_) => return None,
         };
-        let _ = cleanup_ok(folder.stop().await.map(|_| ()));
+        match folder.stop_within(stop_timeout).await {
+            Ok(cleanup::StopOutcome::Done(folder)) => {
+                drop(folder);
+                None
+            }
+            Ok(cleanup::StopOutcome::TimedOut(mut folder)) => {
+                let Ok((folder, snap_res)) = tokio::task::spawn_blocking(move || {
+                    let res = folder.snapshot_staged();
+                    (folder, res)
+                })
+                .await
+                else {
+                    return None;
+                };
+                let snapshot = match snap_res {
+                    Ok(Some(snapshot)) => snapshot,
+                    Ok(None) => return None,
+                    Err(error) => {
+                        let _ = cleanup_ok(Err(error));
+                        return None;
+                    }
+                };
+                tracing::warn!(
+                    %session,
+                    "staged attachment lock timed out on stop; scheduling bounded background cleanup"
+                );
+                Some(tokio::spawn(folder.retry_staged_snapshot(
+                    session,
+                    snapshot,
+                    retry_timeout,
+                )))
+            }
+            Err(error) => {
+                let _ = cleanup_ok(Err(error));
+                None
+            }
+        }
     }
 
     pub(crate) async fn staged_uploads(
@@ -985,22 +1036,60 @@ impl Attachments {
     where
         F: Fn(SessionId) -> bool + Send + 'static,
     {
-        tokio::task::spawn_blocking(move || {
+        Self::sweep_with_retry(folders, keep, cleanup::RETRY_TOTAL_TIMEOUT)
+            .await
+            .0
+    }
+
+    async fn sweep_with_retry<F>(
+        folders: SweepSnapshot,
+        keep: F,
+        retry_timeout: Duration,
+    ) -> (usize, Option<tokio::task::JoinHandle<()>>)
+    where
+        F: Fn(SessionId) -> bool + Send + 'static,
+    {
+        let (removed, busy_orphans) = tokio::task::spawn_blocking(move || {
             let cutoff = SystemTime::now().checked_sub(STAGED_MAX_AGE);
             let mut removed = 0;
-            for (id, (_reservation, mut folder)) in folders {
+            let mut busy_orphans = Vec::new();
+            for (id, (reservation, mut folder)) in folders {
                 if keep(id) {
                     if let Some(before) = cutoff {
                         cleanup_ok(folder.expire(before));
                     }
-                } else if cleanup_ok(folder.discard()) {
-                    removed += 1;
+                    drop(reservation);
+                } else {
+                    match folder.try_discard_before(None) {
+                        Ok(cleanup::DiscardOutcome::Done) => removed += 1,
+                        Ok(
+                            cleanup::DiscardOutcome::Busy(folder)
+                            | cleanup::DiscardOutcome::Expired(folder),
+                        ) => busy_orphans.push((id, folder)),
+                        Err(err) => {
+                            let _ = cleanup_ok(Err(err));
+                        }
+                    }
+                    drop(reservation);
                 }
             }
-            removed
+            (removed, busy_orphans)
         })
         .await
-        .unwrap_or(0)
+        .unwrap_or_default();
+        let retry = if busy_orphans.is_empty() {
+            None
+        } else {
+            tracing::warn!(
+                count = busy_orphans.len(),
+                "orphan attachment folder locked during sweep; scheduling bounded background cleanup"
+            );
+            Some(tokio::spawn(cleanup::Folder::retry_orphan_discards(
+                busy_orphans,
+                retry_timeout,
+            )))
+        };
+        (removed, retry)
     }
 }
 
@@ -1874,5 +1963,150 @@ mod tests {
         );
         let (session_hits, path_hits) = store.access_counts();
         assert!(session_hits > 0 && path_hits > 0);
+    }
+
+    #[tokio::test]
+    async fn discard_staged_retries_snapshotted_entries_after_lock_release() {
+        let base = tempfile::tempdir().unwrap();
+        let store = Attachments::new(&Paths::new(base.path()));
+
+        // 1. Pre-stop staged file and empty staged directory are removed once shared lock drops.
+        let sid_empty = SessionId::new();
+        let sess_empty = Directory::session(base.path(), sid_empty).unwrap();
+        let staged_empty = sess_empty.child(STAGED).unwrap();
+        let mut only = staged_empty.create("only.txt").unwrap();
+        only.write_all(b"only").unwrap();
+        let only_path = staged_empty.path.join("only.txt");
+        let staged_empty_path = staged_empty.path.clone();
+        drop((only, staged_empty));
+        let shared_empty = sess_empty.try_lock_staged_shared().unwrap();
+        let retry = store
+            .discard_staged_with(sid_empty, Duration::from_millis(20), Duration::from_secs(5))
+            .await
+            .expect("expected background retry task");
+        assert_eq!(std::fs::read(&only_path).unwrap(), b"only");
+        drop((shared_empty, sess_empty));
+        tokio::time::timeout(Duration::from_secs(5), retry)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!only_path.exists());
+        assert!(!staged_empty_path.exists());
+
+        // 2. Post-stop files and replaced tokens are untouched while pre-stop snapshot is removed.
+        let sid_keep = SessionId::new();
+        let sess_keep = Directory::session(base.path(), sid_keep).unwrap();
+        let staged_keep = sess_keep.child(STAGED).unwrap();
+        let mut before = staged_keep.create("before.txt").unwrap();
+        before.write_all(b"before").unwrap();
+        let mut reused = staged_keep.create("reused.txt").unwrap();
+        reused.write_all(b"v1").unwrap();
+        let before_path = staged_keep.path.join("before.txt");
+        let reused_path = staged_keep.path.join("reused.txt");
+        let after_path = staged_keep.path.join("after.txt");
+        drop((before, reused));
+        let shared_keep = sess_keep.try_lock_staged_shared().unwrap();
+        let retry_keep = store
+            .discard_staged_with(sid_keep, Duration::from_millis(20), Duration::from_secs(5))
+            .await
+            .expect("expected background retry task");
+        assert_eq!(std::fs::read(&before_path).unwrap(), b"before");
+        let mut after = staged_keep.create("after.txt").unwrap();
+        after.write_all(b"after").unwrap();
+        drop(after);
+        std::fs::remove_file(&reused_path).unwrap();
+        let mut reused_v2 = staged_keep.create("reused.txt").unwrap();
+        reused_v2.write_all(b"v2").unwrap();
+        drop((reused_v2, staged_keep, shared_keep, sess_keep));
+        tokio::time::timeout(Duration::from_secs(5), retry_keep)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!before_path.exists());
+        assert_eq!(std::fs::read(&after_path).unwrap(), b"after");
+        assert_eq!(std::fs::read(&reused_path).unwrap(), b"v2");
+
+        // 3. Replaced staged directory is left untouched by background retry.
+        let sid_swap = SessionId::new();
+        let sess_swap = Directory::session(base.path(), sid_swap).unwrap();
+        let staged_orig = sess_swap.child(STAGED).unwrap();
+        let mut orig = staged_orig.create("orig.txt").unwrap();
+        orig.write_all(b"orig").unwrap();
+        let orig_dir = staged_orig.path.clone();
+        let aside_dir = sess_swap.path.join("aside-staged");
+        drop((orig, staged_orig));
+        let shared_swap = sess_swap.try_lock_staged_shared().unwrap();
+        let retry_swap = store
+            .discard_staged_with(sid_swap, Duration::from_millis(20), Duration::from_secs(5))
+            .await
+            .expect("expected background retry task");
+        std::fs::rename(&orig_dir, &aside_dir).unwrap();
+        let replacement = sess_swap.child(STAGED).unwrap();
+        let mut keep = replacement.create("keep.txt").unwrap();
+        keep.write_all(b"replacement").unwrap();
+        let keep_path = replacement.path.join("keep.txt");
+        drop((keep, replacement, shared_swap, sess_swap));
+        tokio::time::timeout(Duration::from_secs(5), retry_swap)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(std::fs::read(&keep_path).unwrap(), b"replacement");
+    }
+
+    #[tokio::test]
+    async fn sweep_retries_busy_orphan_folders_after_lock_release() {
+        let base = tempfile::tempdir().unwrap();
+        let store = Attachments::new(&Paths::new(base.path()));
+
+        // 1. Busy orphan folder is skipped on initial pass and removed once lock releases.
+        let sid_busy = SessionId::new();
+        let sess_busy = Directory::session(base.path(), sid_busy).unwrap();
+        let busy_path = sess_busy.path.clone();
+        let staged_busy = sess_busy.child(STAGED).unwrap();
+        let mut old = staged_busy.create("old.txt").unwrap();
+        old.write_all(b"old").unwrap();
+        drop((old, staged_busy));
+        let shared_busy = sess_busy.try_lock_staged_shared().unwrap();
+        let snapshot = store.sweep_snapshot().await;
+        let (removed, retry) =
+            Attachments::sweep_with_retry(snapshot, |_| false, Duration::from_secs(5)).await;
+        assert_eq!(removed, 0);
+        let retry = retry.expect("expected orphan background retry task");
+        assert!(busy_path.exists());
+        drop((shared_busy, sess_busy));
+        tokio::time::timeout(Duration::from_secs(5), retry)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!busy_path.exists());
+
+        // 2. Orphan folder whose staged directory is replaced is left untouched by background retry.
+        let sid_swap = SessionId::new();
+        let sess_swap = Directory::session(base.path(), sid_swap).unwrap();
+        let swap_path = sess_swap.path.clone();
+        let staged_swap = sess_swap.child(STAGED).unwrap();
+        let orig_staged_path = staged_swap.path.clone();
+        let aside_staged_path = sess_swap.path.join("aside-staged");
+        let mut sfile = staged_swap.create("old.txt").unwrap();
+        sfile.write_all(b"old").unwrap();
+        drop((sfile, staged_swap));
+        let shared_swap = sess_swap.try_lock_staged_shared().unwrap();
+        let snap_swap = store.sweep_snapshot().await;
+        let (removed_swap, retry_swap) =
+            Attachments::sweep_with_retry(snap_swap, |_| false, Duration::from_secs(5)).await;
+        assert_eq!(removed_swap, 0);
+        let retry_swap = retry_swap.expect("expected orphan background retry task");
+        std::fs::rename(&orig_staged_path, &aside_staged_path).unwrap();
+        let fresh_staged = sess_swap.child(STAGED).unwrap();
+        let mut fresh_file = fresh_staged.create("fresh.txt").unwrap();
+        fresh_file.write_all(b"fresh").unwrap();
+        let fresh_path = fresh_staged.path.join("fresh.txt");
+        drop((fresh_file, fresh_staged, shared_swap, sess_swap));
+        tokio::time::timeout(Duration::from_secs(5), retry_swap)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(swap_path.exists());
+        assert_eq!(std::fs::read(&fresh_path).unwrap(), b"fresh");
     }
 }

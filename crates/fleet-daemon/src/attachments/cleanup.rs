@@ -1,17 +1,45 @@
+use std::ffi::OsString;
 use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use fleet_core::SessionId;
 use fleet_core::file_lock::FileLock;
 
-use super::{STAGED, directory::Directory};
+use super::{
+    STAGED,
+    directory::{Directory, EntryToken},
+};
 
-const STOP_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const STOP_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_LOCK_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
 const STOP_LOCK_MAX_BACKOFF: Duration = Duration::from_millis(10);
+pub(super) const RETRY_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
+const RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
+const RETRY_MAX_BACKOFF: Duration = Duration::from_secs(1);
+
+pub(super) enum StopOutcome {
+    Done(Folder),
+    TimedOut(Folder),
+}
+
+enum StopAttempt {
+    Done,
+    Contended,
+    Expired,
+}
+
+pub(super) enum DiscardOutcome {
+    Done,
+    Busy(Folder),
+    Expired(Folder),
+}
+
+pub(super) struct StagedSnapshot {
+    entries: Vec<(OsString, EntryToken)>,
+}
 
 pub(super) struct Root {
     home: Directory,
@@ -68,23 +96,33 @@ impl Folder {
         self.root.dir.verify_child(self.name.as_ref(), &self.dir)
     }
 
+    fn verify_staged_state(&mut self, allow_missing_staged: bool) -> io::Result<()> {
+        self.verify()?;
+        if let Some(staged) = &self.staged {
+            match self.dir.verify_child(STAGED.as_ref(), staged) {
+                Ok(()) => Ok(()),
+                Err(err) if allow_missing_staged && err.kind() == io::ErrorKind::NotFound => {
+                    self.staged = None;
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
+        } else {
+            if optional_staged_directory(&self.dir)?.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    "attachment directory changed",
+                ));
+            }
+            Ok(())
+        }
+    }
+
     fn acquire_exclusive(&mut self) -> io::Result<()> {
         if self.lock.is_none() {
             self.lock = Some(self.dir.try_lock_staged_exclusive()?);
         }
-        self.verify()?;
-        match &self.staged {
-            Some(staged) => self.dir.verify_child(STAGED.as_ref(), staged)?,
-            None => {
-                if optional_staged_directory(&self.dir)?.is_some() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::ResourceBusy,
-                        "attachment directory changed",
-                    ));
-                }
-            }
-        }
-        Ok(())
+        self.verify_staged_state(false)
     }
 
     pub(super) fn expire(&mut self, before: SystemTime) -> io::Result<()> {
@@ -118,105 +156,450 @@ impl Folder {
         clean_files(staged, &self.root.dir, eligible, bound)
     }
 
-    fn try_stop(&mut self) -> io::Result<bool> {
+    fn try_stop_before(
+        &mut self,
+        is_expired: &mut dyn FnMut() -> bool,
+        #[cfg(test)] after_lock: &dyn Fn(),
+    ) -> io::Result<StopAttempt> {
+        if is_expired() {
+            return Ok(StopAttempt::Expired);
+        }
         if self.staged.is_none() {
             if self.lock.is_none() {
                 match self.dir.try_lock_staged_exclusive_if_present() {
                     Ok(Some(lock)) => self.lock = Some(lock),
-                    Ok(None) => return Ok(true),
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                    Ok(None) => return Ok(StopAttempt::Done),
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        return Ok(StopAttempt::Contended);
+                    }
                     Err(err) => return Err(err),
                 }
             }
+            #[cfg(test)]
+            after_lock();
+            if is_expired() {
+                self.lock = None;
+                return Ok(StopAttempt::Expired);
+            }
             self.verify()?;
             let Some(staged) = optional_staged_directory(&self.dir)? else {
-                return Ok(true);
+                return Ok(StopAttempt::Done);
             };
             #[cfg(unix)]
             staged.require_private()?;
             clear_staged_dir(&self.dir, &self.root.dir, Some(staged), || self.verify())?;
-            return Ok(true);
+            return Ok(StopAttempt::Done);
         }
         if self.lock.is_none() {
             match self.dir.try_lock_staged_exclusive() {
                 Ok(lock) => self.lock = Some(lock),
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    return Ok(StopAttempt::Contended);
+                }
                 Err(err) => return Err(err),
             }
         }
+        #[cfg(test)]
+        after_lock();
+        if is_expired() {
+            self.lock = None;
+            return Ok(StopAttempt::Expired);
+        }
         self.verify()?;
         let Some(staged) = self.staged.take() else {
-            return Ok(true);
+            return Ok(StopAttempt::Done);
         };
         match self.dir.verify_child(STAGED.as_ref(), &staged) {
             Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(StopAttempt::Done),
             Err(err) => {
                 self.staged = Some(staged);
                 return Err(err);
             }
         }
         clear_staged_dir(&self.dir, &self.root.dir, Some(staged), || self.verify())?;
-        Ok(true)
+        Ok(StopAttempt::Done)
     }
 
-    pub(super) async fn stop(self) -> io::Result<Self> {
-        self.stop_within(
-            STOP_LOCK_TIMEOUT,
+    pub(super) async fn stop_within(self, timeout: Duration) -> io::Result<StopOutcome> {
+        self.stop_loop(
+            timeout,
             #[cfg(test)]
             || {},
+            #[cfg(test)]
+            Arc::new(|| {}),
+            #[cfg(test)]
+            None,
         )
         .await
     }
 
-    async fn stop_within(
+    async fn stop_loop(
         mut self,
         timeout: Duration,
         #[cfg(test)] mut on_contended: impl FnMut(),
-    ) -> io::Result<Self> {
+        #[cfg(test)] after_lock: Arc<dyn Fn() + Send + Sync>,
+        #[cfg(test)] forced_expired: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> io::Result<StopOutcome> {
         let deadline = tokio::time::Instant::now() + timeout;
+        let std_deadline = Instant::now() + timeout;
         let mut delay = STOP_LOCK_INITIAL_BACKOFF;
         loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(StopOutcome::TimedOut(self));
+            }
+            #[cfg(test)]
+            let hook = Arc::clone(&after_lock);
+            #[cfg(test)]
+            let expired_flag = forced_expired.clone();
             let (next, result) = tokio::task::spawn_blocking(move || {
-                let result = self.try_stop();
+                #[cfg(test)]
+                let mut is_expired = || {
+                    Instant::now() >= std_deadline
+                        || expired_flag
+                            .as_ref()
+                            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+                };
+                #[cfg(not(test))]
+                let mut is_expired = || Instant::now() >= std_deadline;
+                let result = self.try_stop_before(
+                    &mut is_expired,
+                    #[cfg(test)]
+                    hook.as_ref(),
+                );
                 (self, result)
             })
             .await
             .map_err(|err| io::Error::other(format!("attachment cleanup task: {err}")))?;
             self = next;
-            if result? {
-                return Ok(self);
+            match result? {
+                StopAttempt::Done => return Ok(StopOutcome::Done(self)),
+                StopAttempt::Expired => return Ok(StopOutcome::TimedOut(self)),
+                StopAttempt::Contended => {}
             }
             #[cfg(test)]
             on_contended();
             let now = tokio::time::Instant::now();
             if now >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "timed out waiting for staged attachment lock",
-                ));
+                return Ok(StopOutcome::TimedOut(self));
             }
             tokio::time::sleep(delay.min(deadline - now)).await;
             delay = (delay * 2).min(STOP_LOCK_MAX_BACKOFF);
         }
     }
 
-    pub(super) fn discard(mut self) -> io::Result<()> {
-        self.acquire_exclusive()?;
+    pub(super) fn snapshot_staged(&mut self) -> io::Result<Option<StagedSnapshot>> {
+        self.verify()?;
+        if self.staged.is_none() {
+            let Some(staged) = optional_staged_directory(&self.dir)? else {
+                return Ok(None);
+            };
+            #[cfg(unix)]
+            staged.require_private()?;
+            self.staged = Some(staged);
+        }
+        let Some(staged) = self.staged.as_ref() else {
+            return Ok(None);
+        };
+        match self.dir.verify_child(STAGED.as_ref(), staged) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.staged = None;
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        }
+        let mut entries = Vec::new();
+        for (name, ino) in staged.entries()? {
+            if !name.to_str().is_some_and(stored_name) {
+                continue;
+            }
+            let Ok(file) = staged.entry(&name) else {
+                continue;
+            };
+            if super::directory::file_ino(&file) != Some(ino) {
+                continue;
+            }
+            #[cfg(unix)]
+            let token = EntryToken::from_owned(file);
+            #[cfg(not(unix))]
+            let token = {
+                let token = EntryToken::from_file(&file)?;
+                drop(file);
+                token
+            };
+            entries.push((name, token));
+        }
+        Ok(Some(StagedSnapshot { entries }))
+    }
+
+    fn try_clean_snapshot_before(
+        &mut self,
+        snapshot: &StagedSnapshot,
+        deadline: Instant,
+    ) -> io::Result<StopAttempt> {
+        if Instant::now() >= deadline {
+            return Ok(StopAttempt::Expired);
+        }
+        if self.lock.is_none() {
+            match self.dir.try_lock_staged_exclusive() {
+                Ok(lock) => self.lock = Some(lock),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    return Ok(StopAttempt::Contended);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if Instant::now() >= deadline {
+            self.lock = None;
+            return Ok(StopAttempt::Expired);
+        }
+        self.verify()?;
+        let Some(staged) = self.staged.as_ref() else {
+            return Ok(StopAttempt::Done);
+        };
+        match self.dir.verify_child(STAGED.as_ref(), staged) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.staged = None;
+                return Ok(StopAttempt::Done);
+            }
+            Err(err) => return Err(err),
+        }
+        for (name, expected) in &snapshot.entries {
+            let file = match staged.entry(name) {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            let same = expected.matches(&file)?;
+            drop(file);
+            if !same {
+                continue;
+            }
+            self.verify()?;
+            self.dir.verify_child(STAGED.as_ref(), staged)?;
+            let claim_res = staged.claim_in(name, expected, self.root.dir.clone(), |claim| {
+                self.verify()?;
+                self.dir.verify_child(STAGED.as_ref(), staged)?;
+                let opened = claim.open_file()?;
+                let ok = expected.matches(&opened)?;
+                drop(opened);
+                if !ok {
+                    return Err(io::Error::other("attachment changed"));
+                }
+                claim.dispose(expected)
+            });
+            match claim_res {
+                Ok(()) => {}
+                Err(err)
+                    if err.kind() == io::ErrorKind::NotFound
+                        || err.to_string() == "attachment changed" => {}
+                Err(err) => return Err(err),
+            }
+        }
+        if staged.count()? == 0 {
+            #[cfg(unix)]
+            let staged_expected = EntryToken::from_arc(&staged.fd);
+            #[cfg(not(unix))]
+            let staged_expected = EntryToken::from_file(&staged.fd)?;
+            let _ = self.staged.take();
+            let res = self.dir.claim_in(
+                STAGED.as_ref(),
+                &staged_expected,
+                self.root.dir.clone(),
+                |claim| {
+                    self.verify()?;
+                    claim.dispose(&staged_expected)
+                },
+            );
+            match res {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => keep_nonempty(err)?,
+            }
+        }
+        Ok(StopAttempt::Done)
+    }
+
+    pub(super) async fn retry_staged_snapshot(
+        mut self,
+        session: SessionId,
+        snapshot: StagedSnapshot,
+        retry_timeout: Duration,
+    ) {
+        let snapshot = Arc::new(snapshot);
+        let deadline = tokio::time::Instant::now() + retry_timeout;
+        let std_deadline = Instant::now() + retry_timeout;
+        let mut delay = RETRY_INITIAL_BACKOFF;
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!(%session, "staged attachment cleanup retry budget exhausted");
+                return;
+            }
+            let snap = Arc::clone(&snapshot);
+            let Ok((next, attempt)) = tokio::task::spawn_blocking(move || {
+                let res = self.try_clean_snapshot_before(&snap, std_deadline);
+                (self, res)
+            })
+            .await
+            else {
+                return;
+            };
+            self = next;
+            match attempt {
+                Ok(StopAttempt::Done) => return,
+                Ok(StopAttempt::Expired) => {
+                    tracing::warn!(%session, "staged attachment cleanup retry budget exhausted");
+                    return;
+                }
+                Ok(StopAttempt::Contended) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+                Err(err) => {
+                    tracing::warn!(
+                        %session,
+                        kind = ?err.kind(),
+                        %err,
+                        "staged attachment background cleanup stopped"
+                    );
+                    return;
+                }
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                tracing::warn!(%session, "staged attachment cleanup retry budget exhausted");
+                return;
+            }
+            tokio::time::sleep(delay.min(deadline - now)).await;
+            delay = (delay * 2).min(RETRY_MAX_BACKOFF);
+        }
+    }
+
+    pub(super) fn try_discard_before(
+        mut self,
+        deadline: Option<Instant>,
+    ) -> io::Result<DiscardOutcome> {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Ok(DiscardOutcome::Expired(self));
+        }
+        if self.lock.is_none() {
+            match self.dir.try_lock_staged_exclusive() {
+                Ok(lock) => self.lock = Some(lock),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    return Ok(DiscardOutcome::Busy(self));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            self.lock = None;
+            return Ok(DiscardOutcome::Expired(self));
+        }
+        self.verify_staged_state(true)?;
+        self.discard_locked()?;
+        Ok(DiscardOutcome::Done)
+    }
+
+    pub(super) async fn retry_orphan_discards(
+        mut pending: Vec<(SessionId, Self)>,
+        retry_timeout: Duration,
+    ) {
+        let deadline = tokio::time::Instant::now() + retry_timeout;
+        let std_deadline = Instant::now() + retry_timeout;
+        let mut delay = RETRY_INITIAL_BACKOFF;
+        while !pending.is_empty() {
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!(
+                    remaining = pending.len(),
+                    "orphan attachment cleanup retry budget exhausted"
+                );
+                return;
+            }
+            let batch = std::mem::take(&mut pending);
+            let Ok((still_busy, expired)) = tokio::task::spawn_blocking(move || {
+                let mut still_busy = Vec::new();
+                let mut expired = 0usize;
+                for (id, folder) in batch {
+                    match folder.try_discard_before(Some(std_deadline)) {
+                        Ok(DiscardOutcome::Done) => {}
+                        Ok(DiscardOutcome::Busy(folder)) => still_busy.push((id, folder)),
+                        Ok(DiscardOutcome::Expired(_)) => expired += 1,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                %id,
+                                kind = ?err.kind(),
+                                %err,
+                                "orphan attachment background cleanup stopped"
+                            );
+                        }
+                    }
+                }
+                (still_busy, expired)
+            })
+            .await
+            else {
+                return;
+            };
+            if expired > 0 {
+                tracing::warn!(
+                    remaining = expired,
+                    "orphan attachment cleanup retry budget exhausted"
+                );
+            }
+            if still_busy.is_empty() {
+                return;
+            }
+            pending = still_busy;
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                tracing::warn!(
+                    remaining = pending.len(),
+                    "orphan attachment cleanup retry budget exhausted"
+                );
+                return;
+            }
+            tokio::time::sleep(delay.min(deadline - now)).await;
+            delay = (delay * 2).min(RETRY_MAX_BACKOFF);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn stop(self) -> io::Result<Self> {
+        match self.stop_within(STOP_LOCK_TIMEOUT).await? {
+            StopOutcome::Done(folder) => Ok(folder),
+            StopOutcome::TimedOut(_) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "timed out waiting for staged attachment lock",
+            )),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn discard(self) -> io::Result<()> {
+        match self.try_discard_before(None)? {
+            DiscardOutcome::Done => Ok(()),
+            DiscardOutcome::Busy(_) | DiscardOutcome::Expired(_) => {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+        }
+    }
+
+    fn discard_locked(mut self) -> io::Result<()> {
         #[cfg(unix)]
-        let expected = super::directory::EntryToken::from_arc(&self.dir.fd);
+        let expected = EntryToken::from_arc(&self.dir.fd);
         #[cfg(not(unix))]
-        let expected = super::directory::EntryToken::from_file(&self.dir.fd)?;
+        let expected = EntryToken::from_file(&self.dir.fd)?;
         #[cfg(unix)]
         let staged_expected = self
             .staged
             .take()
-            .map(|staged| super::directory::EntryToken::from_arc(&staged.fd));
+            .map(|staged| EntryToken::from_arc(&staged.fd));
         #[cfg(not(unix))]
         let staged_expected = self
             .staged
             .take()
-            .map(|staged| super::directory::EntryToken::from_file(&staged.fd))
+            .map(|staged| EntryToken::from_file(&staged.fd))
             .transpose()?;
         let Self {
             root,
@@ -284,9 +667,9 @@ fn clear_staged_dir(
     };
     parent.verify_child(STAGED.as_ref(), &staged)?;
     #[cfg(unix)]
-    let expected = super::directory::EntryToken::from_arc(&staged.fd);
+    let expected = EntryToken::from_arc(&staged.fd);
     #[cfg(not(unix))]
-    let expected = super::directory::EntryToken::from_file(&staged.fd)?;
+    let expected = EntryToken::from_file(&staged.fd)?;
     drop(staged);
     clear_staged_expected(parent, root_dir, &expected, bound)
 }
@@ -543,23 +926,34 @@ mod tests {
             let flag = Arc::clone(&seen);
             let worker = tokio::spawn(async move {
                 folder
-                    .stop_within(STOP_LOCK_TIMEOUT, move || {
-                        if !flag.swap(true, Ordering::SeqCst) {
-                            notify.notify_one();
-                        }
-                    })
+                    .stop_loop(
+                        STOP_LOCK_TIMEOUT,
+                        move || {
+                            if !flag.swap(true, Ordering::SeqCst) {
+                                notify.notify_one();
+                            }
+                        },
+                        Arc::new(|| {}),
+                        None,
+                    )
                     .await
             });
-            contended.notified().await;
+            tokio::time::timeout(Duration::from_secs(5), contended.notified())
+                .await
+                .expect("timed out waiting for lock contention");
             assert!(seen.load(Ordering::SeqCst));
             tokio::task::spawn_blocking(move || {
                 let mut f2 = staged.create("second.txt").unwrap();
                 std::io::Write::write_all(&mut f2, b"second").unwrap();
-                drop((f2, staged, shared, sess));
+                drop((f2, staged, sess));
             })
             .await
             .unwrap();
-            worker.await.unwrap().unwrap();
+            drop(shared);
+            assert!(matches!(
+                worker.await.unwrap().unwrap(),
+                StopOutcome::Done(_)
+            ));
             assert!(!first_path.exists());
             assert!(!second_path.exists());
             assert!(!staged_path.exists());
@@ -581,14 +975,21 @@ mod tests {
             let swap_flag = Arc::clone(&swap_seen);
             let swap_worker = tokio::spawn(async move {
                 folder_swap
-                    .stop_within(STOP_LOCK_TIMEOUT, move || {
-                        if !swap_flag.swap(true, Ordering::SeqCst) {
-                            swap_notify.notify_one();
-                        }
-                    })
+                    .stop_loop(
+                        STOP_LOCK_TIMEOUT,
+                        move || {
+                            if !swap_flag.swap(true, Ordering::SeqCst) {
+                                swap_notify.notify_one();
+                            }
+                        },
+                        Arc::new(|| {}),
+                        None,
+                    )
                     .await
             });
-            swap_contended.notified().await;
+            tokio::time::timeout(Duration::from_secs(5), swap_contended.notified())
+                .await
+                .expect("timed out waiting for lock contention");
             assert!(swap_seen.load(Ordering::SeqCst));
             let keep_path = tokio::task::spawn_blocking(move || {
                 std::fs::rename(&orig_path, &aside_path).unwrap();
@@ -596,11 +997,12 @@ mod tests {
                 let mut keep = replacement.create("keep.txt").unwrap();
                 std::io::Write::write_all(&mut keep, b"swapped").unwrap();
                 let keep_path = replacement.path.join("keep.txt");
-                drop((keep, replacement, shared_swap, sess_swap));
+                drop((keep, replacement, sess_swap));
                 keep_path
             })
             .await
             .unwrap();
+            drop(shared_swap);
             let swap_err = swap_worker.await.unwrap().map(|_| ()).unwrap_err();
             assert_eq!(swap_err.kind(), io::ErrorKind::Other);
             assert_eq!(swap_err.to_string(), "attachment directory changed");
@@ -618,14 +1020,21 @@ mod tests {
             let late_flag = Arc::clone(&late_seen);
             let late_worker = tokio::spawn(async move {
                 folder_late
-                    .stop_within(STOP_LOCK_TIMEOUT, move || {
-                        if !late_flag.swap(true, Ordering::SeqCst) {
-                            late_notify.notify_one();
-                        }
-                    })
+                    .stop_loop(
+                        STOP_LOCK_TIMEOUT,
+                        move || {
+                            if !late_flag.swap(true, Ordering::SeqCst) {
+                                late_notify.notify_one();
+                            }
+                        },
+                        Arc::new(|| {}),
+                        None,
+                    )
                     .await
             });
-            late_contended.notified().await;
+            tokio::time::timeout(Duration::from_secs(5), late_contended.notified())
+                .await
+                .expect("timed out waiting for lock contention");
             assert!(late_seen.load(Ordering::SeqCst));
             let (late_path, late_dir) = tokio::task::spawn_blocking(move || {
                 let late_staged = sess_late.child(STAGED).unwrap();
@@ -633,16 +1042,20 @@ mod tests {
                 let late_dir = late_staged.path.clone();
                 let mut late_file = late_staged.create("late.txt").unwrap();
                 std::io::Write::write_all(&mut late_file, b"late").unwrap();
-                drop((late_file, late_staged, shared_late, sess_late));
+                drop((late_file, late_staged, sess_late));
                 (late_path, late_dir)
             })
             .await
             .unwrap();
-            late_worker.await.unwrap().unwrap();
+            drop(shared_late);
+            assert!(matches!(
+                late_worker.await.unwrap().unwrap(),
+                StopOutcome::Done(_)
+            ));
             assert!(!late_path.exists());
             assert!(!late_dir.exists());
 
-            // 4. Bounded wait: returns WouldBlock when the shared lock does not release.
+            // 4. Bounded wait: returns TimedOut when the shared lock does not release.
             let sid_bound = SessionId::new();
             let sess_bound = Directory::session(base.path(), sid_bound).unwrap();
             let bound_staged = sess_bound.child(STAGED).unwrap();
@@ -654,20 +1067,84 @@ mod tests {
             let folder_bound = root.folder(sid_bound).unwrap();
             let attempts = Arc::new(AtomicUsize::new(0));
             let count = Arc::clone(&attempts);
-            let bound_err = folder_bound
-                .stop_within(Duration::from_millis(25), move || {
-                    count.fetch_add(1, Ordering::SeqCst);
-                })
+            let outcome = folder_bound
+                .stop_loop(
+                    Duration::from_millis(25),
+                    move || {
+                        count.fetch_add(1, Ordering::SeqCst);
+                    },
+                    Arc::new(|| {}),
+                    None,
+                )
                 .await
-                .map(|_| ())
-                .unwrap_err();
-            assert_eq!(bound_err.kind(), io::ErrorKind::WouldBlock);
-            assert_eq!(
-                bound_err.to_string(),
-                "timed out waiting for staged attachment lock"
-            );
+                .unwrap();
+            assert!(matches!(outcome, StopOutcome::TimedOut(_)));
             assert!(attempts.load(Ordering::SeqCst) >= 1);
             assert_eq!(std::fs::read(&bound_path).unwrap(), b"held");
         });
+    }
+
+    #[tokio::test]
+    async fn stop_within_enforces_deadline_before_spawn_and_after_lock_acquisition() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let base = tempfile::tempdir().unwrap();
+
+        // 1. Expired before spawn: returns TimedOut with zero lock attempts and zero deletes.
+        let sid_zero = SessionId::new();
+        let sess_zero = Directory::session(base.path(), sid_zero).unwrap();
+        let root = Arc::new(Root::open(base.path()).unwrap());
+        let staged_zero = sess_zero.child(STAGED).unwrap();
+        let mut f_zero = staged_zero.create("zero.txt").unwrap();
+        std::io::Write::write_all(&mut f_zero, b"zero").unwrap();
+        let zero_path = staged_zero.path.join("zero.txt");
+        drop((f_zero, staged_zero));
+        let lock_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&lock_calls);
+        let zero_outcome = root
+            .folder(sid_zero)
+            .unwrap()
+            .stop_loop(
+                Duration::ZERO,
+                || {},
+                Arc::new(move || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(zero_outcome, StopOutcome::TimedOut(_)));
+        assert_eq!(lock_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read(&zero_path).unwrap(), b"zero");
+
+        // 2. Late lock acquisition at deadline: drops exclusive lock immediately and leaves files intact.
+        let sid_late = SessionId::new();
+        let sess_late = Directory::session(base.path(), sid_late).unwrap();
+        let staged_late = sess_late.child(STAGED).unwrap();
+        let mut f_late = staged_late.create("kept.txt").unwrap();
+        std::io::Write::write_all(&mut f_late, b"kept").unwrap();
+        let late_path = staged_late.path.join("kept.txt");
+        drop((f_late, staged_late));
+        let expired = Arc::new(AtomicBool::new(false));
+        let flip = Arc::clone(&expired);
+        let late_outcome = root
+            .folder(sid_late)
+            .unwrap()
+            .stop_loop(
+                STOP_LOCK_TIMEOUT,
+                || {},
+                Arc::new(move || {
+                    flip.store(true, Ordering::SeqCst);
+                }),
+                Some(Arc::clone(&expired)),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(late_outcome, StopOutcome::TimedOut(_)));
+        assert!(expired.load(Ordering::SeqCst));
+        assert_eq!(std::fs::read(&late_path).unwrap(), b"kept");
+        let shared = sess_late.try_lock_staged_shared().unwrap();
+        drop(shared);
     }
 }
