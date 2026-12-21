@@ -11,7 +11,239 @@ use fleet_core::{ProjectId, WorktreeGroupId, WorktreeId};
 use fleet_git::{DiffBase, DiffCache};
 use fleet_protocol::response::WorktreeGroupEntry;
 
+use super::path_eq;
 use super::snapshot::Fingerprint;
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PathKey(PathBuf);
+
+#[cfg(not(windows))]
+impl PathKey {
+    fn from_path(path: &Path) -> Self {
+        Self(path.to_path_buf())
+    }
+}
+
+#[cfg(not(windows))]
+impl std::borrow::Borrow<Path> for PathKey {
+    fn borrow(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+pub(super) struct PathKey {
+    raw: PathBuf,
+}
+
+#[cfg(windows)]
+impl PathKey {
+    fn from_path(path: &Path) -> Self {
+        Self {
+            raw: path.to_path_buf(),
+        }
+    }
+
+    pub(super) fn hash_path<H: std::hash::Hasher>(path: &Path, state: &mut H) {
+        use std::hash::Hash as _;
+
+        let normalized = norm_sep_wide_for_hash(path);
+        let trimmed = trim_trailing_seps(&normalized);
+        trimmed.len().hash(state);
+        for &unit in trimmed {
+            let folded = u8::try_from(unit)
+                .ok()
+                .filter(u8::is_ascii)
+                .map_or(0xFFFF_u16, |b| u16::from(b.to_ascii_uppercase()));
+            folded.hash(state);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl PartialEq for PathKey {
+    fn eq(&self, other: &Self) -> bool {
+        path_eq(&self.raw, &other.raw)
+    }
+}
+
+#[cfg(windows)]
+impl Eq for PathKey {}
+
+#[cfg(windows)]
+impl std::hash::Hash for PathKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Self::hash_path(&self.raw, state);
+    }
+}
+
+#[cfg(windows)]
+fn eq_ascii_wide(slice: &[u16], literal: &[u8]) -> bool {
+    slice.len() == literal.len()
+        && slice
+            .iter()
+            .zip(literal)
+            .all(|(&unit, &byte)| u8::try_from(unit).is_ok_and(|c| c.eq_ignore_ascii_case(&byte)))
+}
+
+#[cfg(windows)]
+fn trim_trailing_seps(units: &[u16]) -> &[u16] {
+    let sep = u16::from(b'\\');
+    let mut end = units.len();
+    while end > 0 && units[end - 1] == sep {
+        end -= 1;
+    }
+    let trimmed = &units[..end];
+    if trimmed.is_empty() && units.first() == Some(&sep) {
+        return &units[..1];
+    }
+    let is_drive = trimmed.len() == 2
+        && u8::try_from(trimmed[0]).is_ok_and(|c| c.is_ascii_alphabetic())
+        && trimmed[1] == u16::from(b':');
+    if is_drive && units.len() > 2 {
+        &units[..3]
+    } else {
+        trimmed
+    }
+}
+
+#[cfg(windows)]
+fn norm_sep_wide_for_hash(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let slash = u16::from(b'/');
+    let backslash = u16::from(b'\\');
+    if raw.len() >= 4 && eq_ascii_wide(&raw[..4], br"\\?\") {
+        if raw.contains(&slash) {
+            return raw;
+        }
+        if raw.len() >= 8 && eq_ascii_wide(&raw[..8], br"\\?\UNC\") {
+            let mut out = Vec::with_capacity(raw.len() - 6);
+            out.push(backslash);
+            out.push(backslash);
+            out.extend_from_slice(&raw[8..]);
+            return out;
+        }
+        return raw[4..].to_vec();
+    }
+    let mut out = raw;
+    for unit in &mut out {
+        if *unit == slash {
+            *unit = backslash;
+        }
+    }
+    out
+}
+
+/// Path-keyed map with lossless Windows UTF-16 case, separator, and verbatim-prefix
+/// normalization while keeping Unix lookups allocation-free.
+#[derive(Debug)]
+pub(super) struct PathMap<V>(HashMap<PathKey, V>);
+
+impl<V> Default for PathMap<V> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+impl<V> PathMap<V> {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn get(&self, path: &Path) -> Option<&V> {
+        #[cfg(windows)]
+        {
+            self.0.get(&PathKey::from_path(path))
+        }
+        #[cfg(not(windows))]
+        {
+            self.0.get(path)
+        }
+    }
+
+    pub(super) fn get_mut(&mut self, path: &Path) -> Option<&mut V> {
+        #[cfg(windows)]
+        {
+            self.0.get_mut(&PathKey::from_path(path))
+        }
+        #[cfg(not(windows))]
+        {
+            self.0.get_mut(path)
+        }
+    }
+
+    pub(super) fn contains_key(&self, path: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            self.0.contains_key(&PathKey::from_path(path))
+        }
+        #[cfg(not(windows))]
+        {
+            self.0.contains_key(path)
+        }
+    }
+
+    pub(super) fn insert(&mut self, path: &Path, value: V) -> Option<V> {
+        self.0.insert(PathKey::from_path(path), value)
+    }
+
+    pub(super) fn remove(&mut self, path: &Path) -> Option<V> {
+        #[cfg(windows)]
+        {
+            self.0.remove(&PathKey::from_path(path))
+        }
+        #[cfg(not(windows))]
+        {
+            self.0.remove(path)
+        }
+    }
+
+    pub(super) fn entry_or_default(&mut self, path: &Path) -> &mut V
+    where
+        V: Default,
+    {
+        self.0.entry(PathKey::from_path(path)).or_default()
+    }
+
+    pub(super) fn entry_or_insert_with(
+        &mut self,
+        path: &Path,
+        default: impl FnOnce() -> V,
+    ) -> &mut V {
+        self.0
+            .entry(PathKey::from_path(path))
+            .or_insert_with(default)
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &V> {
+        self.0.values()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl<V> FromIterator<(PathBuf, V)> for PathMap<V> {
+    fn from_iter<T: IntoIterator<Item = (PathBuf, V)>>(iter: T) -> Self {
+        let mut map = Self::new();
+        for (path, value) in iter {
+            map.insert(&path, value);
+        }
+        map
+    }
+}
+
+#[derive(Debug)]
+struct UserAdmin {
+    common: PathBuf,
+    by_name: HashMap<CompactString, WorktreeId>,
+}
 
 /// Where an attached worktree keeps its git state in the user's repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,14 +421,14 @@ pub(super) struct Index {
     group_projects: HashMap<WorktreeGroupId, ProjectId>,
     worktree_groups: HashMap<WorktreeId, WorktreeGroupId>,
     /// Attached worktrees by canonical checkout path.
-    attached_paths: HashMap<PathBuf, WorktreeId>,
-    owned_paths: HashMap<PathBuf, WorktreeId>,
+    attached_paths: PathMap<WorktreeId>,
+    owned_paths: PathMap<WorktreeId>,
     /// Attached worktrees by (user repo common dir, admin name).
-    user_admin: HashMap<PathBuf, HashMap<CompactString, WorktreeId>>,
-    user_diff_bases: HashMap<PathBuf, HashMap<ProjectId, UserDiffBase>>,
+    user_admin: PathMap<UserAdmin>,
+    user_diff_bases: PathMap<HashMap<ProjectId, UserDiffBase>>,
     /// Only explicit local choices participate; ordinary commits stay O(1).
-    diff_dependencies: HashMap<PathBuf, HashMap<CompactString, HashSet<WorktreeId>>>,
-    diff_choices: HashMap<PathBuf, HashMap<CompactString, CachedDiffChoice>>,
+    diff_dependencies: PathMap<HashMap<CompactString, HashSet<WorktreeId>>>,
+    diff_choices: PathMap<HashMap<CompactString, CachedDiffChoice>>,
 }
 
 impl Index {
@@ -504,7 +736,7 @@ impl Index {
         if let Some(project) = owned.and_then(|id| self.projects.get_mut(&id)) {
             project.diff_repository = Some(repository.to_owned());
         }
-        self.diff_choices.insert(repository.to_owned(), choices);
+        self.diff_choices.insert(repository, choices);
     }
 
     fn clear_diff_dependency(&mut self, id: WorktreeId) {
@@ -538,7 +770,7 @@ impl Index {
             .by_id
             .get(&id)
             .and_then(|entry| entry.diff_dependency.as_ref());
-        if old.is_some_and(|(repo, old)| repo == repository && Some(old) == reference) {
+        if old.is_some_and(|(repo, old)| path_eq(repo, repository) && Some(old) == reference) {
             return;
         }
         self.clear_diff_dependency(id);
@@ -548,8 +780,7 @@ impl Index {
         };
         entry.diff_dependency = Some((repository.to_owned(), reference.clone()));
         self.diff_dependencies
-            .entry(repository.to_owned())
-            .or_default()
+            .entry_or_default(repository)
             .entry(reference.clone())
             .or_default()
             .insert(id);
@@ -591,7 +822,7 @@ impl Index {
         let id = row.id;
         self.set_worktree_group(row.project_id, id, row.group);
         if row.origin == WorktreeOrigin::Owned {
-            self.owned_paths.insert(row.path.clone(), id);
+            self.owned_paths.insert(&row.path, id);
         }
         let project = self.projects.entry(row.project_id).or_default();
         if project.members.insert(id) && row.origin == WorktreeOrigin::Owned {
@@ -601,7 +832,7 @@ impl Index {
             project.by_admin.insert(name.clone(), id);
         }
         if row.origin.is_attached() {
-            self.attached_paths.insert(row.path.clone(), id);
+            self.attached_paths.insert(&row.path, id);
         }
         self.by_id.insert(
             id,
@@ -719,11 +950,11 @@ impl Index {
     fn unbind_attachment(&mut self, entry: &Entry) {
         let Some(a) = &entry.attachment else { return };
         self.remove_user_base_member(&a.common, entry.row.project_id);
-        if let Some(names) = self.user_admin.get_mut(&a.common) {
-            if names.get(&a.admin) == Some(&entry.row.id) {
-                names.remove(&a.admin);
+        if let Some(repo) = self.user_admin.get_mut(&a.common) {
+            if repo.by_name.get(&a.admin) == Some(&entry.row.id) {
+                repo.by_name.remove(&a.admin);
             }
-            if names.is_empty() {
+            if repo.by_name.is_empty() {
                 self.user_admin.remove(&a.common);
                 self.user_diff_bases.remove(&a.common);
                 self.diff_choices.remove(&a.common);
@@ -737,7 +968,7 @@ impl Index {
             .by_id
             .get(&id)
             .and_then(|entry| entry.attachment.as_ref())
-            .is_some_and(|old| old.common != attachment.common)
+            .is_some_and(|old| !path_eq(&old.common, &attachment.common))
         {
             self.clear_diff_dependency(id);
         }
@@ -748,35 +979,38 @@ impl Index {
         let old = entry.attachment.replace(attachment.clone());
         if old
             .as_ref()
-            .is_none_or(|old| old.common != attachment.common)
+            .is_none_or(|old| !path_eq(&old.common, &attachment.common))
         {
             if let Some(old) = &old {
                 self.remove_user_base_member(&old.common, project);
             }
             self.user_diff_bases
-                .entry(attachment.common.clone())
-                .or_default()
+                .entry_or_default(&attachment.common)
                 .entry(project)
                 .or_default()
                 .members += 1;
         }
         if let Some(old) = old
-            && let Some(names) = self.user_admin.get_mut(&old.common)
+            && let Some(repo) = self.user_admin.get_mut(&old.common)
         {
-            if names.get(&old.admin) == Some(&id) {
-                names.remove(&old.admin);
+            if repo.by_name.get(&old.admin) == Some(&id) {
+                repo.by_name.remove(&old.admin);
             }
-            if names.is_empty() {
+            if repo.by_name.is_empty() {
                 self.user_admin.remove(&old.common);
-                if old.common != attachment.common {
+                if !path_eq(&old.common, &attachment.common) {
                     self.user_diff_bases.remove(&old.common);
                     self.diff_choices.remove(&old.common);
                 }
             }
         }
+        let common = attachment.common;
         self.user_admin
-            .entry(attachment.common)
-            .or_default()
+            .entry_or_insert_with(&common, || UserAdmin {
+                common: common.clone(),
+                by_name: HashMap::new(),
+            })
+            .by_name
             .insert(attachment.admin, id);
         self.inherit_diff_base(id);
     }
@@ -802,7 +1036,7 @@ impl Index {
 
     /// The attached worktree registered as `name` in the user repo `common`.
     pub(super) fn by_user_admin(&self, common: &Path, name: &str) -> Option<WorktreeId> {
-        self.user_admin.get(common)?.get(name).copied()
+        self.user_admin.get(common)?.by_name.get(name).copied()
     }
 
     /// Ids of the attached worktrees of the user repo `common`.
@@ -810,7 +1044,7 @@ impl Index {
         self.user_admin
             .get(common)
             .into_iter()
-            .flat_map(|m| m.values().copied())
+            .flat_map(|repo| repo.by_name.values().copied())
     }
 
     /// Which roots of the user repo `common`'s stream the attached worktrees
@@ -819,7 +1053,7 @@ impl Index {
         self.user_admin
             .get(common)
             .into_iter()
-            .flat_map(|m| m.keys())
+            .flat_map(|repo| repo.by_name.keys())
             .fold(fleet_git::Roots::NONE, |roots, name| {
                 roots
                     | if name.as_str() == fleet_git::MAIN_CHECKOUT {
@@ -832,7 +1066,7 @@ impl Index {
 
     /// The user repositories that have attached worktrees.
     pub(super) fn attached_commons(&self) -> impl Iterator<Item = &Path> + '_ {
-        self.user_admin.keys().map(PathBuf::as_path)
+        self.user_admin.values().map(|repo| repo.common.as_path())
     }
 
     /// Whether any attached worktree still lives in the user repo `common`.
@@ -1080,5 +1314,280 @@ mod tests {
         index.set_row(stale);
 
         assert_eq!(index.get(id).map(|entry| entry.row.rank), Some(Some(77)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_maps_match_case_verbatim_and_separators_losslessly() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt as _;
+
+        let mut owned = worktree();
+        owned.path = PathBuf::from(r"\\?\C:\Users\Alice\Worktrees\Alpha\One");
+        let owned_id = owned.id;
+
+        let mut attached = worktree();
+        attached.origin = WorktreeOrigin::Attached;
+        attached.base_branch = Some("release".into());
+        attached.path = PathBuf::from(r"C:\Users\Alice\Checkouts\Feat");
+        let attached_id = attached.id;
+
+        let common_verbatim = PathBuf::from(r"\\?\C:\Users\Alice\Repo\.git");
+        let common_plain_lower = Path::new(r"c:/users/alice/repo/.git/");
+        let common_mixed = Path::new(r"C:\USERS\ALICE\REPO\.GIT");
+
+        let mut index = Index::default();
+        index.insert(owned.clone(), None);
+        index.insert(attached.clone(), None);
+        index.set_attachment(
+            attached_id,
+            Attachment {
+                common: common_verbatim.clone(),
+                admin: "feat".into(),
+            },
+        );
+
+        // 1. owned_paths
+        assert_eq!(
+            index.owned_at_path(Path::new(r"c:/users/alice/worktrees/alpha/one/")),
+            Some(owned_id)
+        );
+        assert_eq!(
+            index.get(owned_id).map(|entry| entry.row.path.as_path()),
+            Some(owned.path.as_path())
+        );
+
+        // 2. attached_paths
+        assert_eq!(
+            index.by_attached_path(Path::new(r"\\?\c:\users\alice\checkouts\feat\")),
+            Some(attached_id)
+        );
+        assert_eq!(
+            index.by_attached_path(Path::new(r"C:/USERS/ALICE/CHECKOUTS/FEAT")),
+            Some(attached_id)
+        );
+
+        // 3. user_admin + raw common path retention
+        assert_eq!(
+            index.by_user_admin(common_plain_lower, "feat"),
+            Some(attached_id)
+        );
+        assert!(index.has_attached_in(common_mixed));
+        let commons: Vec<&Path> = index.attached_commons().collect();
+        assert_eq!(commons, vec![common_verbatim.as_path()]);
+
+        // 4. user_diff_bases + 5. diff_choices + 6. diff_dependencies
+        let release_ref = CompactString::from("refs/heads/release");
+        let base = DiffBase {
+            reference: "release".into(),
+            oid: "abc123".into(),
+        };
+        index.remember_user_diff_base(
+            common_plain_lower,
+            attached.project_id,
+            None,
+            Some(&"refs/heads/main".into()),
+        );
+        index.remember_diff_choices(
+            common_mixed,
+            None,
+            HashMap::from([(
+                CompactString::from("release"),
+                CachedDiffChoice {
+                    base: Some(base.clone()),
+                    local_ref: Some(release_ref.clone()),
+                    tracked_local_ref: Some((release_ref.clone(), Some(base.oid.clone()))),
+                },
+            )]),
+        );
+        index.inherit_diff_base(attached_id);
+        let entry = index.get(attached_id).expect("attached entry");
+        assert!(entry.diff_base_ready);
+        assert_eq!(entry.diff_base.as_ref(), Some(&base));
+        assert!(index.has_diff_dependency(common_plain_lower, std::slice::from_ref(&release_ref)));
+
+        // Re-setting attachment with alternate spelling of same common keeps bases and choices.
+        index.set_attachment(
+            attached_id,
+            Attachment {
+                common: common_plain_lower.to_path_buf(),
+                admin: "feat".into(),
+            },
+        );
+        assert!(index.has_diff_dependency(&common_verbatim, std::slice::from_ref(&release_ref)));
+
+        // Non-ASCII case folding, UNC verbatim equivalence, Volume GUID, and unpaired surrogates.
+        let mut map = PathMap::new();
+        map.insert(Path::new("C:\\Users\\\u{00C4}pfel\\Repo"), 1u32);
+        assert_eq!(
+            map.get(Path::new("\\\\?\\c:\\users\\\u{00E4}pfel\\repo")),
+            Some(&1)
+        );
+
+        map.insert(Path::new(r"\\?\UNC\Server\Share\Tree"), 2);
+        assert_eq!(map.get(Path::new(r"//server/share/tree/")), Some(&2));
+        assert_eq!(map.get(Path::new(r"\\?\unc\server\share\tree")), Some(&2));
+
+        map.insert(Path::new(r"\\?\Volume{1234}\Data"), 3);
+        assert!(path_eq(
+            Path::new(r"\\?\Volume{1234}\Data"),
+            Path::new(r"Volume{1234}\Data")
+        ));
+        assert_eq!(map.get(Path::new(r"Volume{1234}\Data")), Some(&3));
+        assert_eq!(map.get(Path::new(r"\\?\volume{1234}\data\")), Some(&3));
+
+        map.insert(Path::new(r"C:\"), 4);
+        assert_eq!(map.get(Path::new(r"\\?\c:\")), Some(&4));
+        assert_eq!(map.get(Path::new("c:/")), Some(&4));
+        assert_eq!(map.get(Path::new("C:")), None);
+
+        let mut bad_a: Vec<u16> = r"C:\Bad\".encode_utf16().collect();
+        bad_a.push(0xD800);
+        let mut bad_b: Vec<u16> = r"C:\Bad\".encode_utf16().collect();
+        bad_b.push(0xD801);
+        let path_a = PathBuf::from(OsString::from_wide(&bad_a));
+        let path_b = PathBuf::from(OsString::from_wide(&bad_b));
+        map.insert(&path_a, 10);
+        map.insert(&path_b, 11);
+        assert_eq!(map.get(&path_a), Some(&10));
+        assert_eq!(map.get(&path_b), Some(&11));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_key_matches_path_eq_ci_and_attached_scope_keys() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::ffi::OsString;
+        use std::hash::Hasher as _;
+        use std::os::windows::ffi::OsStringExt as _;
+
+        use super::super::resume::Scope;
+        use super::super::status::{TrackingScope, WatchKey};
+
+        fn hash_of<T: std::hash::Hash>(value: &T) -> u64 {
+            let mut h = DefaultHasher::new();
+            value.hash(&mut h);
+            h.finish()
+        }
+
+        // Multi-char and special Unicode fold pairs agree with `path_eq_ci`.
+        let sharp_s = Path::new("C:\\repo\\\u{00DF}\\.git");
+        let double_s = Path::new("C:\\repo\\ss\\.git");
+        assert!(!path_eq(sharp_s, double_s));
+
+        let mut map = PathMap::new();
+        map.insert(sharp_s, 1u32);
+        map.insert(double_s, 2u32);
+        assert_eq!(map.get(sharp_s), Some(&1));
+        assert_eq!(map.get(double_s), Some(&2));
+
+        for (a, b) in [
+            ("C:\\repo\\\u{0130}\\.git", "C:\\repo\\i\\.git"),
+            ("C:\\repo\\\u{FB01}\\.git", "C:\\repo\\fi\\.git"),
+            ("C:\\repo\\\u{212A}\\.git", "C:\\repo\\k\\.git"),
+            ("C:\\repo\\\u{017F}\\.git", "C:\\repo\\s\\.git"),
+            ("C:\\repo\\\u{0131}\\.git", "C:\\repo\\i\\.git"),
+        ] {
+            let (pa, pb) = (Path::new(a), Path::new(b));
+            let (ka, kb) = (PathKey::from_path(pa), PathKey::from_path(pb));
+            assert_eq!(ka == kb, path_eq(pa, pb), "{a} vs {b}");
+            if ka == kb {
+                assert_eq!(hash_of(&ka), hash_of(&kb));
+            }
+        }
+
+        // Index::set_attachment keeps both `C:\repo\u{00DF}\.git` and `C:\repo\ss\.git`.
+        let mut wt_sharp = worktree();
+        wt_sharp.origin = WorktreeOrigin::Attached;
+        wt_sharp.path = PathBuf::from("C:\\repo\\\u{00DF}\\wt");
+        let id_sharp = wt_sharp.id;
+
+        let mut wt_double = worktree();
+        wt_double.origin = WorktreeOrigin::Attached;
+        wt_double.path = PathBuf::from("C:\\repo\\ss\\wt");
+        let id_double = wt_double.id;
+
+        let mut index = Index::default();
+        index.insert(wt_sharp, None);
+        index.insert(wt_double, None);
+        index.set_attachment(
+            id_sharp,
+            Attachment {
+                common: sharp_s.to_path_buf(),
+                admin: "main".into(),
+            },
+        );
+        index.set_attachment(
+            id_double,
+            Attachment {
+                common: double_s.to_path_buf(),
+                admin: "main".into(),
+            },
+        );
+        assert_eq!(index.by_user_admin(sharp_s, "main"), Some(id_sharp));
+        assert_eq!(index.by_user_admin(double_s, "main"), Some(id_double));
+        assert_eq!(index.attached_commons().count(), 2);
+
+        // Live Windows soundness check: no non-ASCII BMP unit folds to an ASCII letter or dotless/long-s pair.
+        for ascii in *b"iks" {
+            let ascii_path = PathBuf::from(OsString::from_wide(&[u16::from(ascii)]));
+            for unit in 0x0080_u16..=0xFFFF_u16 {
+                let non_ascii = PathBuf::from(OsString::from_wide(&[unit]));
+                assert!(
+                    !path_eq(&ascii_path, &non_ascii),
+                    "U+{unit:04X} folded to ASCII 0x{ascii:02X}"
+                );
+            }
+        }
+        for unit in [
+            0x017F_u16, 0x212A_u16, 0x0131_u16, 0x00DF_u16, 0x0130_u16, 0xFB01_u16,
+        ] {
+            let non_ascii = PathBuf::from(OsString::from_wide(&[unit]));
+            for ascii in 0x00_u8..=0x7F_u8 {
+                let ascii_path = PathBuf::from(OsString::from_wide(&[u16::from(ascii)]));
+                assert!(
+                    !path_eq(&ascii_path, &non_ascii),
+                    "U+{unit:04X} folded to ASCII 0x{ascii:02X}"
+                );
+            }
+        }
+
+        // Scope::contains, Scope::Repo, TrackingScope::Attached, and WatchKey::Repo parity.
+        let common_a = PathBuf::from(r"\\?\C:\Users\Alice\Repo\.git");
+        let common_b = PathBuf::from(r"c:/USERS/alice/repo/.GIT/");
+        let mut wt_attached = worktree();
+        wt_attached.origin = WorktreeOrigin::Attached;
+        wt_attached.path = PathBuf::from(r"C:\Users\Alice\Repo\wt");
+        let attached_id = wt_attached.id;
+        index.insert(wt_attached, None);
+        index.set_attachment(
+            attached_id,
+            Attachment {
+                common: common_a.clone(),
+                admin: "feat".into(),
+            },
+        );
+        let entry = index.get(attached_id).expect("attached entry");
+        assert!(Scope::Repo(common_b.clone()).contains(entry));
+        assert!(!Scope::Repo(PathBuf::from(r"C:\Users\Alice\Other\.git")).contains(entry));
+
+        let scope_a = Scope::Repo(common_a.clone());
+        let scope_b = Scope::Repo(common_b.clone());
+        assert_eq!(scope_a, scope_b);
+        assert_eq!(hash_of(&scope_a), hash_of(&scope_b));
+
+        let track_a = TrackingScope::Attached {
+            common: common_a.clone(),
+        };
+        let track_b = TrackingScope::Attached {
+            common: common_b.clone(),
+        };
+        assert_eq!(track_a, track_b);
+        assert_eq!(hash_of(&track_a), hash_of(&track_b));
+
+        let watch_a = WatchKey::Repo(common_a);
+        let watch_b = WatchKey::Repo(common_b);
+        assert_eq!(watch_a, watch_b);
+        assert_eq!(hash_of(&watch_a), hash_of(&watch_b));
     }
 }

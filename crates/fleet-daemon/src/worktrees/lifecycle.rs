@@ -909,7 +909,10 @@ impl Inner {
         let root = tokio::fs::canonicalize(root)
             .await
             .unwrap_or_else(|_| root.clone());
-        row.path == root.join(project.slug.as_str()).join(row.slug.as_str())
+        super::path_eq(
+            &row.path,
+            &root.join(project.slug.as_str()).join(row.slug.as_str()),
+        )
     }
 
     /// Persists and announces `Failed{reason}`.
@@ -1150,5 +1153,80 @@ impl Inner {
             }
         }
         self.pruner.request(project.id, project.mirror_path.clone());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use fleet_core::model::{
+        Project, ProjectSource, ProjectState, Worktree, WorktreeOrigin, WorktreeReuse,
+        WorktreeState,
+    };
+    use fleet_core::{ProjectId, Slug, Timestamp, WorktreeId};
+
+    use super::super::windows_tests::{open_test_kernel, toggle_ascii_case, verbatim_form};
+
+    #[tokio::test]
+    async fn owns_dir_matches_case_and_verbatim_variants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel = open_test_kernel(tmp.path()).await;
+        let inner = &kernel.worktrees.inner;
+        let project_slug = Slug::parse("alpha").unwrap();
+        let wt_slug = Slug::parse("beta").unwrap();
+        let checkout = inner
+            .owned_root
+            .join(project_slug.as_str())
+            .join(wt_slug.as_str());
+        std::fs::create_dir_all(&checkout).unwrap();
+
+        let project = Project {
+            id: ProjectId::new(),
+            slug: project_slug,
+            name: "Alpha".into(),
+            source: ProjectSource::Local {
+                path: tmp.path().join("src"),
+            },
+            default_branch: "main".into(),
+            mirror_path: tmp.path().join("mirror.git"),
+            local_repo: None,
+            state: ProjectState::Ready,
+            created_at: Timestamp(1),
+            rank: None,
+            reuse: WorktreeReuse::default(),
+        };
+        let base_row = Worktree {
+            pinned: false,
+            base_branch: None,
+            id: WorktreeId::new(),
+            project_id: project.id,
+            slug: wt_slug,
+            branch: "fleet/beta".into(),
+            base_ref: "refs/heads/main".into(),
+            path: toggle_ascii_case(&checkout),
+            state: WorktreeState::Ready,
+            created_at: Timestamp(1),
+            origin: WorktreeOrigin::Owned,
+            label: None,
+            rank: None,
+            created_by: None,
+            recyclable_since: None,
+            group: None,
+        };
+
+        assert!(inner.owns_dir(&project, &base_row).await);
+
+        let verbatim_row = Worktree {
+            path: verbatim_form(&checkout),
+            ..base_row.clone()
+        };
+        assert!(inner.owns_dir(&project, &verbatim_row).await);
+
+        let outside_row = Worktree {
+            path: tmp.path().join("elsewhere"),
+            ..base_row
+        };
+        assert!(!inner.owns_dir(&project, &outside_row).await);
+
+        kernel.shutdown().await;
     }
 }

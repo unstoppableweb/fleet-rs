@@ -53,10 +53,41 @@ struct TrackingScan {
     branches: HashMap<CompactString, BranchTracking>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
+#[cfg_attr(not(windows), derive(PartialEq, Eq, Hash))]
 pub(super) enum TrackingScope {
     Owned(ProjectId),
     Attached { common: PathBuf },
+}
+
+#[cfg(windows)]
+impl PartialEq for TrackingScope {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Owned(a), Self::Owned(b)) => a == b,
+            (Self::Attached { common: a }, Self::Attached { common: b }) => super::path_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Eq for TrackingScope {}
+
+#[cfg(windows)]
+impl std::hash::Hash for TrackingScope {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Owned(project) => {
+                0_u8.hash(state);
+                project.hash(state);
+            }
+            Self::Attached { common } => {
+                1_u8.hash(state);
+                super::index::PathKey::hash_path(common, state);
+            }
+        }
+    }
 }
 
 /// How many watchers are being set up at once. Each blocks a thread for as
@@ -79,12 +110,43 @@ pub(super) enum WatchUrgency {
 }
 
 /// A watcher whose start is in flight.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
+#[cfg_attr(not(windows), derive(PartialEq, Eq, Hash))]
 pub(super) enum WatchKey {
     /// The mirror watcher of a project.
     Project(ProjectId),
     /// The watcher of a user repository (its common dir).
     Repo(PathBuf),
+}
+
+#[cfg(windows)]
+impl PartialEq for WatchKey {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Project(a), Self::Project(b)) => a == b,
+            (Self::Repo(a), Self::Repo(b)) => super::path_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Eq for WatchKey {}
+
+#[cfg(windows)]
+impl std::hash::Hash for WatchKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Project(project) => {
+                0_u8.hash(state);
+                project.hash(state);
+            }
+            Self::Repo(common) => {
+                1_u8.hash(state);
+                super::index::PathKey::hash_path(common, state);
+            }
+        }
+    }
 }
 
 /// Something to watch.
@@ -935,7 +997,7 @@ impl Inner {
     fn remember_tracking_bases(&self, repository: &Path, scan: &TrackingScan) {
         self.tracking_bases
             .lock()
-            .insert(repository.to_owned(), scan.base_refs.clone());
+            .insert(repository, scan.base_refs.clone());
     }
 
     async fn run_tracking_query(
@@ -1116,7 +1178,7 @@ impl Inner {
             Arc::clone(&handle),
         ));
         self.repo_watchers.lock().await.insert(
-            common.to_owned(),
+            common,
             Watch {
                 watcher: handle,
                 _task: AbortOnDrop(task),
@@ -1620,12 +1682,7 @@ impl Inner {
         let Some((project, attached, repository, probes)) = target else {
             return;
         };
-        let cache = Arc::clone(
-            self.packed_refs
-                .lock()
-                .entry(repository.clone())
-                .or_default(),
-        );
+        let cache = Arc::clone(self.packed_refs.lock().entry_or_default(&repository));
         let common = repository.clone();
         let current = tokio::task::spawn_blocking(move || {
             let mut cache = cache.lock();
@@ -1946,7 +2003,7 @@ fn tracking_scope_contains(scope: &TrackingScope, entry: &super::index::Entry) -
         TrackingScope::Attached { common } => entry
             .attachment
             .as_ref()
-            .is_some_and(|attachment| attachment.common == *common),
+            .is_some_and(|attachment| super::path_eq(&attachment.common, common)),
     }
 }
 

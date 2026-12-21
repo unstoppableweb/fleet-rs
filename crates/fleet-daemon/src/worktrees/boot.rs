@@ -13,7 +13,7 @@ use fleet_store::worktrees::GitAttachment;
 use fleet_store::{MAX_PAGE_LIMIT, Page, WriteCmd, kv, projects, worktrees};
 use futures::StreamExt as _;
 
-use super::index::{Attachment, Index};
+use super::index::{Attachment, Index, PathMap};
 use super::resume::Scope;
 use super::snapshot::{self, Fingerprint, Saved, Snapshot};
 use super::status::{WatchKey, WatchTarget, WatchUrgency};
@@ -36,7 +36,7 @@ enum TrackingTarget {
 /// One project with its rows and the admin directories found on disk.
 struct Loaded {
     project: Project,
-    admins: HashMap<PathBuf, CompactString>,
+    admins: PathMap<CompactString>,
     stale: Vec<Worktree>,
     has_owned: bool,
 }
@@ -139,7 +139,7 @@ pub(super) async fn boot(inner: Arc<Inner>) {
         let has_owned = rows.iter().any(|row| row.origin == WorktreeOrigin::Owned);
         // Registered checkouts straight from `<mirror>/worktrees/*/gitdir`:
         // one readdir, no git process. Only owned worktrees live there.
-        let admins: HashMap<PathBuf, CompactString> = if rows
+        let admins: PathMap<CompactString> = if rows
             .iter()
             .any(|r| r.origin == WorktreeOrigin::Owned)
         {
@@ -147,11 +147,11 @@ pub(super) async fn boot(inner: Arc<Inner>) {
                 Ok(list) => list.into_iter().map(|(name, path)| (path, name)).collect(),
                 Err(e) => {
                     tracing::warn!(project = %project.id, error = %e, "could not list admin dirs");
-                    HashMap::new()
+                    PathMap::new()
                 }
             }
         } else {
-            HashMap::new()
+            PathMap::new()
         };
         let mut git: HashMap<WorktreeId, Attachment> = attachments
             .into_iter()

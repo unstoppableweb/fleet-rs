@@ -13,7 +13,6 @@
 //! (where its git state lives) is written together with its row, so booting
 //! does not rediscover it (see `resume.rs`).
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -30,8 +29,8 @@ use fleet_protocol::response::{AttachOutcome, AttachResult, WorktreeEntry};
 use fleet_store::{StoreError, WriteCmd};
 use futures::StreamExt as _;
 
-use super::index::Attachment;
-use super::{Inner, map_git};
+use super::index::{Attachment, PathMap};
+use super::{Inner, map_git, path_eq, path_starts_with};
 use crate::error::{ServiceError, ServiceResult};
 
 /// Most candidates one discovery returns (a repository with more linked
@@ -239,7 +238,7 @@ impl Inner {
         let mut outcomes: Vec<Option<AttachOutcome>> = vec![None; items.len()];
         let mut work: Vec<(usize, NewCheckout, Option<Slug>)> = Vec::new();
         // The first request index naming each new checkout; later ones follow it.
-        let mut first: HashMap<PathBuf, usize> = HashMap::new();
+        let mut first: PathMap<usize> = PathMap::new();
         let mut followers: Vec<(usize, usize)> = Vec::new();
         for (i, (item, checked)) in items.iter().zip(checked).enumerate() {
             let new = match checked {
@@ -281,7 +280,7 @@ impl Inner {
                 followers.push((i, j));
                 continue;
             }
-            first.insert(new.canonical.clone(), i);
+            first.insert(&new.canonical, i);
             work.push((i, new, item.slug.clone()));
         }
 
@@ -295,7 +294,10 @@ impl Inner {
         for ((i, new, _), inserted) in work.iter().zip(inserted) {
             outcomes[*i] = Some(match inserted {
                 Ok(row) => {
-                    if !commons.contains(&new.probe.common_dir.as_path()) {
+                    if !commons
+                        .iter()
+                        .any(|common| path_eq(common, &new.probe.common_dir))
+                    {
                         commons.push(&new.probe.common_dir);
                     }
                     fresh.push((row.id, row.path.clone(), new.probe.common_dir.clone()));
@@ -434,7 +436,7 @@ impl Inner {
         path: &Path,
         probe: &Probe,
     ) -> ServiceResult<()> {
-        if local_common == Some(probe.common_dir.as_path()) {
+        if local_common.is_some_and(|local| path_eq(local, &probe.common_dir)) {
             return Ok(());
         }
         if let ProjectSource::Remote { url } = &project.source
@@ -619,5 +621,35 @@ impl Inner {
 }
 
 pub(super) fn inside_any(path: &Path, dirs: &[PathBuf]) -> bool {
-    dirs.iter().any(|d| path.starts_with(d))
+    dirs.iter().any(|d| path_starts_with(path, d))
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn inside_any_matches_case_separators_and_verbatim_prefixes() {
+        let fleet_dirs = vec![
+            PathBuf::from(r"\\?\C:\Users\Alice\.fleet"),
+            PathBuf::from(r"C:\Users\Alice\AppData\Local\Fleet\run"),
+        ];
+        assert!(inside_any(
+            Path::new(r"c:\users\alice\.fleet\worktrees\proj\wt"),
+            &fleet_dirs
+        ));
+        assert!(inside_any(Path::new(r"C:/USERS/ALICE/.FLEET"), &fleet_dirs));
+        assert!(inside_any(
+            Path::new(r"\\?\c:\users\alice\appdata\local\fleet\run\nested"),
+            &fleet_dirs
+        ));
+        assert!(!inside_any(
+            Path::new(r"C:\Users\Alice\.fleet-extra\repo"),
+            &fleet_dirs
+        ));
+        assert!(!inside_any(
+            Path::new(r"C:\Users\Alice\Projects\repo"),
+            &fleet_dirs
+        ));
+    }
 }

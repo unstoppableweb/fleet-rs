@@ -13,6 +13,7 @@ use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::time::{Instant, MissedTickBehavior, timeout_at};
 
 use super::Inner;
+use super::index::PathMap;
 use super::status::{TrackingScope, base_candidates};
 
 const MAX_RETRY: Duration = Duration::from_mins(5);
@@ -26,7 +27,7 @@ pub(super) type BaseProbes = HashMap<TrackingScope, Arc<BaseProbe>>;
 #[derive(Debug)]
 pub(super) struct RefChecks {
     slots: Arc<Semaphore>,
-    active: Mutex<HashMap<PathBuf, Option<u64>>>,
+    active: Mutex<PathMap<Option<u64>>>,
     capacity: Notify,
 }
 
@@ -75,7 +76,7 @@ impl RefChecks {
                             < MAX_CHECKS_PER_DEVICE
                     })
                 {
-                    active.insert(repository.to_owned(), device);
+                    active.insert(repository, device);
                     break ActiveCheck {
                         checks: Arc::clone(self),
                         repository: repository.to_owned(),
@@ -128,8 +129,42 @@ struct RefStamp {
     len: u64,
     #[cfg(unix)]
     identity: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    identity: (Option<fleet_core::win_fs::StableFileId>, u64, u64),
 }
 
+#[cfg(windows)]
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+#[cfg(windows)]
+fn open_stat_handle(path: &Path) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    std::fs::OpenOptions::new()
+        .access_mode(fleet_core::win_fs::FILE_READ_ATTRIBUTES)
+        .share_mode(fleet_core::win_fs::SHARE_ALL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()
+}
+
+#[cfg(windows)]
+fn stamp(path: &Path) -> Option<RefStamp> {
+    use std::os::windows::fs::MetadataExt as _;
+
+    let file = open_stat_handle(path)?;
+    let metadata = file.metadata().ok()?;
+    let id = fleet_core::win_fs::file_identity(&file)
+        .ok()
+        .and_then(|identity| identity.stable_id().ok());
+    Some(RefStamp {
+        modified: metadata.modified().ok(),
+        len: metadata.len(),
+        identity: (id, metadata.creation_time(), metadata.last_write_time()),
+    })
+}
+
+#[cfg(not(windows))]
 fn stamp(path: &Path) -> Option<RefStamp> {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt as _;
@@ -168,7 +203,7 @@ impl RefFiles {
                 paths.insert(repository.join(relative));
             }
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let root = repository.to_owned();
         checks
             .run(repository, device, move || {
@@ -177,7 +212,15 @@ impl RefFiles {
                     use std::os::unix::fs::MetadataExt as _;
                     Some(root.metadata().ok()?.dev())
                 };
-                #[cfg(not(unix))]
+                #[cfg(windows)]
+                let device = {
+                    let dir = open_stat_handle(&root)?;
+                    fleet_core::win_fs::file_identity(&dir)
+                        .ok()
+                        .map(|identity| identity.volume_serial)
+                        .filter(|&serial| serial != 0)
+                };
+                #[cfg(not(any(unix, windows)))]
                 let device = None;
                 Some(Self {
                     device,
@@ -341,4 +384,54 @@ fn due_probes(inner: &Inner) -> impl Stream<Item = (TrackingScope, Arc<BaseProbe
             .filter_map(future::ready)
             .boxed()
     }))
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ref_stamp_tracks_file_identity_and_capture_populates_volume_serial() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo.git");
+        std::fs::create_dir_all(&repo).unwrap();
+        let packed = repo.join("packed-refs");
+        std::fs::write(
+            &packed,
+            b"0000000000000000000000000000000000000000 refs/heads/main\n",
+        )
+        .unwrap();
+
+        let before = stamp(&packed).expect("initial ref stamp");
+        let (before_id, _, _) = before.identity;
+        assert!(before_id.is_some());
+
+        let checks = Arc::new(RefChecks::default());
+        let captured = RefFiles::capture(&checks, &repo, None, &[])
+            .await
+            .expect("capture ref files");
+        assert!(captured.device.is_some_and(|serial| serial != 0));
+
+        // Replace with a distinct file of identical length and equal mtime.
+        let replacement = repo.join("packed-refs.new");
+        std::fs::write(
+            &replacement,
+            b"1111111111111111111111111111111111111111 refs/heads/main\n",
+        )
+        .unwrap();
+        if let Some(mtime) = before.modified {
+            std::fs::File::options()
+                .write(true)
+                .open(&replacement)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        }
+        std::fs::rename(&replacement, &packed).unwrap();
+
+        let after = stamp(&packed).expect("replacement ref stamp");
+        assert_eq!(after.len, before.len);
+        assert_ne!(after.identity.0, before.identity.0);
+        assert_ne!(after, before);
+    }
 }

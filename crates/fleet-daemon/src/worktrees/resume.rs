@@ -126,7 +126,10 @@ fn stale((checkout, attachment): (PathBuf, Attachment)) -> Option<Stale> {
     match attach::resolve_link(&checkout) {
         CheckoutLink::Missing => Some(Stale::Gone),
         CheckoutLink::GitDir(dir)
-            if dir == attach::admin_dir(&attachment.common, &attachment.admin) =>
+            if super::path_eq(
+                &dir,
+                &attach::admin_dir(&attachment.common, &attachment.admin),
+            ) =>
         {
             None
         }
@@ -174,7 +177,8 @@ enum Unresolved {
 }
 
 /// Which worktrees a catch-up re-reads: a late watcher covers only its own.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
+#[cfg_attr(not(windows), derive(PartialEq, Eq, Hash))]
 pub(super) enum Scope {
     /// Every worktree (boot, once all watchers are up).
     All,
@@ -184,13 +188,48 @@ pub(super) enum Scope {
     Repo(PathBuf),
 }
 
+#[cfg(windows)]
+impl PartialEq for Scope {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::All, Self::All) => true,
+            (Self::Project(a), Self::Project(b)) => a == b,
+            (Self::Repo(a), Self::Repo(b)) => super::path_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Eq for Scope {}
+
+#[cfg(windows)]
+impl std::hash::Hash for Scope {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            Self::All => 0_u8.hash(state),
+            Self::Project(project) => {
+                1_u8.hash(state);
+                project.hash(state);
+            }
+            Self::Repo(common) => {
+                2_u8.hash(state);
+                super::index::PathKey::hash_path(common, state);
+            }
+        }
+    }
+}
+
 impl Scope {
     /// Whether the worktree is one this scope covers.
     pub(super) fn contains(&self, e: &super::index::Entry) -> bool {
         match self {
             Self::All => true,
             Self::Project(p) => e.row.project_id == *p && !e.row.origin.is_attached(),
-            Self::Repo(common) => e.attachment.as_ref().is_some_and(|a| a.common == *common),
+            Self::Repo(common) => e
+                .attachment
+                .as_ref()
+                .is_some_and(|a| super::path_eq(&a.common, common)),
         }
     }
 }
@@ -348,7 +387,10 @@ impl Inner {
         old: Option<&Attachment>,
     ) -> Result<Attachment, Refusal> {
         let canonical = tokio::fs::canonicalize(path).await.ok();
-        if canonical.as_deref() != Some(path) {
+        if !canonical
+            .as_deref()
+            .is_some_and(|real| super::path_eq(real, path))
+        {
             return Err(Refusal::NotCanonical(path.to_owned()));
         }
         for inside in [path, probe.common_dir.as_path()] {
@@ -356,7 +398,7 @@ impl Inner {
                 return Err(Refusal::InsideFleetDirs(inside.to_owned()));
             }
         }
-        let same_repository = old.is_some_and(|o| o.common == probe.common_dir);
+        let same_repository = old.is_some_and(|o| super::path_eq(&o.common, &probe.common_dir));
         if !same_repository
             && self
                 .check_belongs(&vetter.project, vetter.local_common.as_deref(), path, probe)
@@ -380,10 +422,10 @@ impl Inner {
             let path = st.get(id).map(|e| e.row.path.clone());
             path.map(|path| {
                 let claim = st.claim_attachment(id, new.clone());
-                if claim
-                    .as_ref()
-                    .is_ok_and(|old| old.as_ref().is_none_or(|old| old.common != new.common))
-                    && let Some(entry) = st.get_mut(id)
+                if claim.as_ref().is_ok_and(|old| {
+                    old.as_ref()
+                        .is_none_or(|old| !super::path_eq(&old.common, &new.common))
+                }) && let Some(entry) = st.get_mut(id)
                 {
                     // A cache key is meaningful only inside its repository.
                     // Keep the published diff until the next scan replaces it.
@@ -754,5 +796,86 @@ mod tests {
         std::fs::remove_file(checkout.join(".git")).unwrap();
         std::fs::create_dir_all(checkout.join(".git")).unwrap();
         assert_eq!(stale((checkout, record("feat"))), Some(Stale::Moved));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn vet_accepts_case_and_verbatim_variants_and_rejects_foreign_repo() {
+        use fleet_core::model::{Project, ProjectSource, ProjectState, WorktreeReuse};
+        use fleet_core::{ProjectId, Slug, Timestamp};
+
+        use super::super::windows_tests::{open_test_kernel, toggle_ascii_case, verbatim_form};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("fleet-home");
+        let kernel = open_test_kernel(&home).await;
+        let inner = &kernel.worktrees.inner;
+
+        let repo_root = tmp.path().join("user-repo");
+        let common = repo_root.join(".git");
+        let checkout = tmp.path().join("user-checkout");
+        let admin_dir = common.join("worktrees").join("feat");
+        std::fs::create_dir_all(&admin_dir).unwrap();
+        std::fs::create_dir_all(&checkout).unwrap();
+
+        let canonical_checkout = std::fs::canonicalize(&checkout).unwrap();
+        let canonical_common = std::fs::canonicalize(&common).unwrap();
+        let canonical_admin = std::fs::canonicalize(&admin_dir).unwrap();
+
+        let vetter = Vetter {
+            project: Project {
+                id: ProjectId::new(),
+                slug: Slug::parse("demo").unwrap(),
+                name: "Demo".into(),
+                source: ProjectSource::Local { path: repo_root },
+                default_branch: "main".into(),
+                mirror_path: home.join("mirrors/demo.git"),
+                local_repo: None,
+                state: ProjectState::Ready,
+                created_at: Timestamp(1),
+                rank: None,
+                reuse: WorktreeReuse::default(),
+            },
+            local_common: None,
+            fleet_dirs: vec![std::fs::canonicalize(&home).unwrap()],
+        };
+        let probe = Probe {
+            toplevel: canonical_checkout.clone(),
+            git_dir: canonical_admin,
+            common_dir: canonical_common.clone(),
+        };
+        let old = Attachment {
+            common: toggle_ascii_case(&canonical_common),
+            admin: "feat".into(),
+        };
+
+        let alt_checkout = toggle_ascii_case(&canonical_checkout);
+        let vetted = inner
+            .vet(&vetter, &alt_checkout, &probe, Some(&old))
+            .await
+            .expect("case and verbatim mismatch should still pass vet");
+        assert_eq!(vetted.admin.as_str(), "feat");
+        assert!(super::super::path_eq(&vetted.common, &canonical_common));
+
+        let foreign_probe = Probe {
+            common_dir: verbatim_form(&tmp.path().join("other-repo/.git")),
+            ..probe.clone()
+        };
+        assert!(matches!(
+            inner
+                .vet(&vetter, &alt_checkout, &foreign_probe, Some(&old))
+                .await,
+            Err(Refusal::ForeignRepository(_))
+        ));
+
+        let inside_home = home.join("inside-wt");
+        std::fs::create_dir_all(&inside_home).unwrap();
+        let inside_alt = toggle_ascii_case(&std::fs::canonicalize(&inside_home).unwrap());
+        assert!(matches!(
+            inner.vet(&vetter, &inside_alt, &probe, Some(&old)).await,
+            Err(Refusal::InsideFleetDirs(_))
+        ));
+
+        kernel.shutdown().await;
     }
 }

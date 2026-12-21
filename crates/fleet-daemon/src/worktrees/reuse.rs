@@ -561,60 +561,75 @@ impl Inner {
             || ServiceError::conflict("checkout ownership proof failed; directory left untouched");
         if row.origin != WorktreeOrigin::Owned
             || !self.owns_dir(project, row).await
-            || tokio::fs::canonicalize(&row.path)
-                .await
-                .map_err(|_| refuse())?
-                != row.path
+            || !super::path_eq(
+                &tokio::fs::canonicalize(&row.path)
+                    .await
+                    .map_err(|_| refuse())?,
+                &row.path,
+            )
             || Path::new(admin).components().count() != 1
         {
             return Err(refuse());
         }
         let dotgit = row.path.join(".git");
-        if !tokio::fs::symlink_metadata(&dotgit)
+        let dotgit_meta = tokio::fs::symlink_metadata(&dotgit)
             .await
-            .map_err(|_| refuse())?
-            .file_type()
-            .is_file()
-        {
+            .map_err(|_| refuse())?;
+        if !is_regular_non_reparse_file(&dotgit_meta) {
             return Err(refuse());
         }
         let mirror = tokio::fs::canonicalize(&project.mirror_path)
             .await
             .map_err(|_| refuse())?;
         let expected = mirror.join("worktrees").join(admin);
-        if tokio::fs::canonicalize(&expected)
-            .await
-            .map_err(|_| refuse())?
-            != expected
-        {
+        if !super::path_eq(
+            &tokio::fs::canonicalize(&expected)
+                .await
+                .map_err(|_| refuse())?,
+            &expected,
+        ) {
             return Err(refuse());
         }
         let path = row.path.clone();
         let link = tokio::task::spawn_blocking(move || fleet_git::attach::resolve_link(&path))
             .await
             .map_err(|_| refuse())?;
-        if link != fleet_git::attach::CheckoutLink::GitDir(expected.clone()) {
+        let fleet_git::attach::CheckoutLink::GitDir(resolved) = link else {
+            return Err(refuse());
+        };
+        if !super::path_eq(&resolved, &expected) {
             return Err(refuse());
         }
         let reverse = expected.join("gitdir");
-        if !tokio::fs::symlink_metadata(&reverse)
+        let reverse_meta = tokio::fs::symlink_metadata(&reverse)
             .await
-            .map_err(|_| refuse())?
-            .file_type()
-            .is_file()
-        {
+            .map_err(|_| refuse())?;
+        if !is_regular_non_reparse_file(&reverse_meta) {
             return Err(refuse());
         }
-        let mut options = tokio::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        options.custom_flags(
-            i32::try_from((rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW).bits())
-                .map_err(|_| refuse())?,
-        );
-        let file = options.open(reverse).await.map_err(|_| refuse())?;
+        #[cfg(windows)]
+        let file = {
+            let reverse_path = reverse.clone();
+            let std_file =
+                tokio::task::spawn_blocking(move || open_gitdir_no_follow(&reverse_path))
+                    .await
+                    .map_err(|_| refuse())?
+                    .map_err(|_| refuse())?;
+            tokio::fs::File::from_std(std_file)
+        };
+        #[cfg(not(windows))]
+        let file = {
+            let mut options = tokio::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            options.custom_flags(
+                i32::try_from((rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW).bits())
+                    .map_err(|_| refuse())?,
+            );
+            options.open(&reverse).await.map_err(|_| refuse())?
+        };
         let metadata = file.metadata().await.map_err(|_| refuse())?;
-        if !metadata.is_file() || metadata.len() >= 16 * 1024 {
+        if !is_regular_non_reparse_file(&metadata) || metadata.len() >= 16 * 1024 {
             return Err(refuse());
         }
         let mut bytes = Vec::new();
@@ -632,11 +647,12 @@ impl Inner {
         } else {
             expected.join(backlink)
         };
-        if tokio::fs::canonicalize(backlink)
-            .await
-            .map_err(|_| refuse())?
-            != dotgit
-        {
+        if !super::path_eq(
+            &tokio::fs::canonicalize(backlink)
+                .await
+                .map_err(|_| refuse())?,
+            &dotgit,
+        ) {
             return Err(refuse());
         }
         Ok(())
@@ -780,7 +796,7 @@ impl Inner {
             let intent: Intent = serde_json::from_value(op.data.clone())
                 .map_err(|_| ServiceError::conflict("reuse intent is invalid"))?;
             if intent.new != row.id
-                || intent.path != row.path
+                || !super::path_eq(&intent.path, &row.path)
                 || intent.branch != row.branch
                 || admin.as_ref().is_none_or(|admin| admin != intent.admin)
             {
@@ -982,4 +998,175 @@ fn hint_json_len(path: &Path) -> usize {
         None => path.as_os_str().len().saturating_mul(6),
     };
     escaped.saturating_add(2 + HINT_FIXED_JSON)
+}
+
+#[cfg(windows)]
+fn open_gitdir_no_follow(reverse: &Path) -> std::io::Result<std::fs::File> {
+    fleet_core::win_fs::open_file_walk_no_follow(
+        reverse,
+        fleet_core::win_fs::FILE_GENERIC_READ,
+        fleet_core::win_fs::SHARE_ALL,
+    )
+}
+
+fn is_regular_non_reparse_file(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if (meta.file_attributes() & fleet_core::win_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    meta.file_type().is_file()
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use fleet_core::model::{ProjectSource, ProjectState, WorktreeReuse};
+
+    use super::super::windows_tests::{open_test_kernel, toggle_ascii_case, verbatim_form};
+    use super::*;
+
+    fn test_project(home: &Path, project_id: ProjectId, slug: Slug) -> Project {
+        Project {
+            id: project_id,
+            slug,
+            name: "Alpha".into(),
+            source: ProjectSource::Local {
+                path: home.join("origin"),
+            },
+            default_branch: "main".into(),
+            mirror_path: home.join("mirrors").join(format!("{project_id}.git")),
+            local_repo: None,
+            state: ProjectState::Ready,
+            created_at: Timestamp(1),
+            rank: None,
+            reuse: WorktreeReuse::default(),
+        }
+    }
+
+    fn test_row(project_id: ProjectId, slug: Slug, path: PathBuf) -> Worktree {
+        Worktree {
+            pinned: false,
+            base_branch: None,
+            id: WorktreeId::new(),
+            project_id,
+            slug,
+            branch: "fleet/reuse".into(),
+            base_ref: "refs/heads/main".into(),
+            path,
+            state: WorktreeState::Ready,
+            created_at: Timestamp(1),
+            origin: WorktreeOrigin::Owned,
+            label: None,
+            rank: None,
+            created_by: None,
+            recyclable_since: None,
+            group: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn prove_reuse_ownership_matches_case_and_verbatim_and_rejects_junctions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("fleet-home");
+        let kernel = open_test_kernel(&home).await;
+        let inner = &kernel.worktrees.inner;
+
+        let project_id = ProjectId::new();
+        let project_slug = Slug::parse("alpha").unwrap();
+        let wt_slug = Slug::parse("beta").unwrap();
+        let project = test_project(&home, project_id, project_slug.clone());
+
+        let checkout = inner
+            .owned_root
+            .join(project_slug.as_str())
+            .join(wt_slug.as_str());
+        let admin_name = "beta-admin";
+        let admin_dir = project.mirror_path.join("worktrees").join(admin_name);
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::create_dir_all(&admin_dir).unwrap();
+
+        let plain_admin = fleet_core::win_fs::strip_verbatim(&admin_dir.to_string_lossy());
+        let plain_dotgit =
+            fleet_core::win_fs::strip_verbatim(&checkout.join(".git").to_string_lossy());
+        std::fs::write(
+            checkout.join(".git"),
+            format!("gitdir: {}\n", plain_admin.replace('\\', "/")),
+        )
+        .unwrap();
+        std::fs::write(
+            admin_dir.join("gitdir"),
+            format!("{}\n", plain_dotgit.replace('\\', "/")),
+        )
+        .unwrap();
+
+        let row_case = test_row(project_id, wt_slug.clone(), toggle_ascii_case(&checkout));
+        inner
+            .prove_reuse_ownership(&project, &row_case, admin_name)
+            .await
+            .expect("case and separator variant passes ownership proof");
+
+        let row_verbatim = test_row(project_id, wt_slug, verbatim_form(&checkout));
+        inner
+            .prove_reuse_ownership(&project, &row_verbatim, admin_name)
+            .await
+            .expect("verbatim variant passes ownership proof");
+
+        // Replace expected/gitdir with an NTFS junction: must be refused.
+        let outside = tmp.path().join("outside-target");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::remove_file(admin_dir.join("gitdir")).unwrap();
+        crate::win_fs::create_test_junction(&admin_dir.join("gitdir"), &outside);
+        assert!(
+            inner
+                .prove_reuse_ownership(&project, &row_case, admin_name)
+                .await
+                .is_err()
+        );
+        std::fs::remove_dir(admin_dir.join("gitdir")).unwrap();
+        std::fs::write(
+            admin_dir.join("gitdir"),
+            format!("{}\n", plain_dotgit.replace('\\', "/")),
+        )
+        .unwrap();
+
+        // Replace .git with an NTFS junction: must be refused.
+        std::fs::remove_file(checkout.join(".git")).unwrap();
+        crate::win_fs::create_test_junction(&checkout.join(".git"), &outside);
+        assert!(
+            inner
+                .prove_reuse_ownership(&project, &row_case, admin_name)
+                .await
+                .is_err()
+        );
+        std::fs::remove_dir(checkout.join(".git")).unwrap();
+
+        // Replace mirror/worktrees/<admin> with an NTFS junction pointing to a valid dir: refused.
+        std::fs::write(
+            checkout.join(".git"),
+            format!("gitdir: {}\n", plain_admin.replace('\\', "/")),
+        )
+        .unwrap();
+        std::fs::write(
+            outside.join("gitdir"),
+            format!("{}\n", plain_dotgit.replace('\\', "/")),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&admin_dir).unwrap();
+        crate::win_fs::create_test_junction(&admin_dir, &outside);
+        assert!(
+            inner
+                .prove_reuse_ownership(&project, &row_case, admin_name)
+                .await
+                .is_err()
+        );
+        // Direct no-follow open rejects traversing a junction ancestor even to a real file.
+        let direct_err = open_gitdir_no_follow(&admin_dir.join("gitdir")).unwrap_err();
+        assert_eq!(direct_err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(open_gitdir_no_follow(&outside.join("gitdir")).is_ok());
+        std::fs::remove_dir(&admin_dir).unwrap();
+
+        kernel.shutdown().await;
+    }
 }

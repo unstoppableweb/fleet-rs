@@ -130,8 +130,8 @@ pub(crate) fn creation_origin(ctx: &RequestCtx, kind: CreationKind) -> WorktreeC
     }
 }
 
-type TrackingBases = HashMap<std::path::PathBuf, HashMap<CompactString, Option<CompactString>>>;
-type PackedRefCaches = HashMap<std::path::PathBuf, Arc<Mutex<fleet_git::attach::PackedRefsCache>>>;
+type TrackingBases = index::PathMap<HashMap<CompactString, Option<CompactString>>>;
+type PackedRefCaches = index::PathMap<Arc<Mutex<fleet_git::attach::PackedRefsCache>>>;
 type DiffInputProvider = Arc<dyn Fn(&WorktreeId) -> Option<DiffInputs> + Send + Sync>;
 
 /// Aborts the wrapped task when dropped.
@@ -185,7 +185,7 @@ struct Inner {
     resolving_diff: coalesce::Coalescer<status::WatchKey>,
     watchers: tokio::sync::Mutex<HashMap<ProjectId, Watch>>,
     /// One watcher per user repository common dir (attached worktrees).
-    repo_watchers: tokio::sync::Mutex<HashMap<std::path::PathBuf, Watch>>,
+    repo_watchers: tokio::sync::Mutex<index::PathMap<Watch>>,
     /// Watchers whose start is in flight (one start per watcher at a time).
     watch_starting: Mutex<HashMap<status::WatchKey, watch::Receiver<bool>>>,
     /// Bounds how many watchers are being set up at once.
@@ -333,16 +333,16 @@ impl WorktreeService {
                 scheduler: StatusScheduler::with_diff_inputs(runner, concurrency, tx, diff_inputs),
                 status_rx: Mutex::new(Some(rx)),
                 git_ahead_behind: tokio::sync::OnceCell::new(),
-                tracking_bases: Mutex::new(HashMap::new()),
+                tracking_bases: Mutex::new(index::PathMap::new()),
                 base_probes: Mutex::new(HashMap::new()),
                 ref_checks: Arc::default(),
                 tracking_slots: tokio::sync::Semaphore::new(BASE_RESOLUTION_CONCURRENCY),
                 #[cfg(feature = "test-support")]
                 tracking_waiting: tokio::sync::Notify::new(),
-                packed_refs: Mutex::new(HashMap::new()),
+                packed_refs: Mutex::new(index::PathMap::new()),
                 resolving_diff: coalesce::Coalescer::new(),
                 watchers: tokio::sync::Mutex::new(HashMap::new()),
-                repo_watchers: tokio::sync::Mutex::new(HashMap::new()),
+                repo_watchers: tokio::sync::Mutex::new(index::PathMap::new()),
                 watch_starting: Mutex::new(HashMap::new()),
                 watch_slots: tokio::sync::Semaphore::new(status::WATCH_START_CONCURRENCY),
                 interactive_watch_slots: tokio::sync::Semaphore::new(
@@ -743,8 +743,11 @@ impl WorktreeService {
             let CheckoutLink::GitDir(dir) = resolve_link(path) else {
                 return None;
             };
-            let valid = *expected == dir
-                || (!attached && expected.canonicalize().is_ok_and(|real| real == dir));
+            let valid = path_eq(expected, &dir)
+                || (!attached
+                    && expected
+                        .canonicalize()
+                        .is_ok_and(|real| path_eq(&real, &dir)));
             valid.then_some(snapshot)
         };
         let result = tokio::task::spawn_blocking(check).await.ok().flatten();
@@ -795,7 +798,7 @@ impl WorktreeService {
     /// leasing it (the same two-component lookup as [`Self::lease_cwd`]).
     pub(crate) fn checkout_at(&self, cwd: &std::path::Path) -> Option<WorktreeId> {
         let root = &self.inner.owned_root;
-        let relative = cwd.strip_prefix(root).ok()?;
+        let relative = strip_path_prefix(cwd, root)?;
         let mut parts = relative.components();
         let (project, slug) = (parts.next()?, parts.next()?);
         self.inner
@@ -856,7 +859,7 @@ impl WorktreeService {
         cwd: &std::path::Path,
     ) -> ServiceResult<Option<WorktreeLease>> {
         let root = &self.inner.owned_root;
-        let Ok(relative) = cwd.strip_prefix(root) else {
+        let Some(relative) = strip_path_prefix(cwd, root) else {
             return Ok(None);
         };
         self.inner.ready().await?;
@@ -1280,5 +1283,171 @@ impl Inner {
             row.group = current.group;
         }
         Ok(())
+    }
+}
+
+pub(super) fn path_eq(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        fleet_core::win_fs::path_eq_ci(a, b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+pub(super) fn path_starts_with(path: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        fleet_core::win_fs::path_starts_with_ci(path, root)
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(root)
+    }
+}
+
+pub(super) fn strip_path_prefix(path: &Path, root: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        fleet_core::win_fs::strip_prefix_ci(path, root)
+    }
+    #[cfg(not(windows))]
+    {
+        path.strip_prefix(root).ok().map(Path::to_path_buf)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use fleet_core::Timestamp;
+    use fleet_core::model::{WorktreeOrigin, WorktreeState};
+
+    pub(super) async fn open_test_kernel(home: &Path) -> Arc<crate::Kernel> {
+        match crate::Kernel::open(
+            crate::Paths::new(home),
+            crate::config::DaemonConfig::default(),
+            crate::DriverRegistry::new(),
+            fleet_proc::Supervisor::new(),
+        )
+        .await
+        {
+            Ok(kernel) => kernel,
+            Err(err) => panic!("open daemon kernel: {err}"),
+        }
+    }
+
+    pub(super) fn toggle_ascii_case(path: &Path) -> PathBuf {
+        let raw = path.to_string_lossy();
+        let stripped = fleet_core::win_fs::strip_verbatim(&raw);
+        let toggled: String = stripped
+            .chars()
+            .map(|c| {
+                if c.is_ascii_lowercase() {
+                    c.to_ascii_uppercase()
+                } else if c.is_ascii_uppercase() {
+                    c.to_ascii_lowercase()
+                } else {
+                    c
+                }
+            })
+            .collect();
+        PathBuf::from(toggled)
+    }
+
+    pub(super) fn verbatim_form(path: &Path) -> PathBuf {
+        let stripped = fleet_core::win_fs::strip_verbatim(&path.to_string_lossy());
+        PathBuf::from(format!(r"\\?\{stripped}"))
+    }
+
+    #[tokio::test]
+    async fn checkout_at_lease_cwd_and_verify_match_case_and_verbatim_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel = open_test_kernel(tmp.path()).await;
+        let service = &kernel.worktrees;
+        service.inner.ready().await.unwrap();
+
+        let project_id = ProjectId::new();
+        let project_slug = Slug::parse("alpha").unwrap();
+        let wt_slug = Slug::parse("beta").unwrap();
+        let checkout = service
+            .inner
+            .owned_root
+            .join(project_slug.as_str())
+            .join(wt_slug.as_str());
+        std::fs::create_dir_all(checkout.join("nested")).unwrap();
+
+        let mirror = service.inner.deps.paths.mirror(project_id);
+        let admin_dir = fleet_git::worktree::admin_dir(&mirror, "beta-admin");
+        std::fs::create_dir_all(&admin_dir).unwrap();
+        let plain_admin = fleet_core::win_fs::strip_verbatim(&admin_dir.to_string_lossy());
+        std::fs::write(
+            checkout.join(".git"),
+            format!("gitdir: {}\n", plain_admin.replace('\\', "/")),
+        )
+        .unwrap();
+
+        let row = Worktree {
+            pinned: false,
+            base_branch: None,
+            id: WorktreeId::new(),
+            project_id,
+            slug: wt_slug,
+            branch: "fleet/beta".into(),
+            base_ref: "refs/heads/main".into(),
+            path: toggle_ascii_case(&checkout),
+            state: WorktreeState::Ready,
+            created_at: Timestamp(1),
+            origin: WorktreeOrigin::Owned,
+            label: None,
+            rank: None,
+            created_by: None,
+            recyclable_since: None,
+            group: None,
+        };
+        service
+            .inner
+            .state
+            .write()
+            .insert(row.clone(), Some("beta-admin".into()));
+
+        let nested_alt_case = toggle_ascii_case(&checkout.join("nested"));
+        let nested_verbatim = verbatim_form(&checkout.join("nested"));
+
+        assert_eq!(service.checkout_at(&nested_alt_case), Some(row.id));
+        assert_eq!(service.checkout_at(&nested_verbatim), Some(row.id));
+
+        let lease_a = service
+            .lease_cwd(&nested_alt_case)
+            .await
+            .unwrap()
+            .expect("lease via case-folded non-verbatim cwd");
+        assert_eq!(lease_a.id(), row.id);
+        drop(lease_a);
+
+        let lease_b = service
+            .lease_cwd(&nested_verbatim)
+            .await
+            .unwrap()
+            .expect("lease via verbatim cwd");
+        assert_eq!(lease_b.id(), row.id);
+        drop(lease_b);
+
+        let ref_file = nested_alt_case.join("note.txt");
+        let ref_owner = service
+            .reference_checkout(&ref_file, Some(row.id), &nested_verbatim)
+            .unwrap();
+        assert!(ref_owner.is_some());
+        assert!(
+            service
+                .reference_checkout(&ref_file, None, &nested_verbatim)
+                .is_err()
+        );
+
+        assert!(service.verify_checkout(row.id).await.is_some());
+
+        kernel.shutdown().await;
     }
 }
