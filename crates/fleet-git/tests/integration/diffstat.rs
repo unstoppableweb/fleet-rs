@@ -293,6 +293,35 @@ async fn restoring_untracked_permissions_invalidates_the_cached_lower_bound() ->
 
 #[cfg(unix)]
 #[tokio::test]
+async fn untracked_edit_during_scan_discards_the_count() -> Result<()> {
+    let fx = fixture().await?;
+    let wt = add_wt(&fx, "untracked-edit").await?;
+    std::fs::write(wt.join("README"), "hello\ntracked\n")?;
+    std::fs::create_dir(wt.join("notes"))?;
+    let file = wt.join("notes/file");
+    std::fs::write(&file, "one\n")?;
+    let wrapper = common::fake_git(
+        &fx.root,
+        r#"for arg do if [ "$arg" = diff ]; then echo two >> notes/file; fi; done
+exec git "$@""#,
+    )?;
+    let runner = common::test_runner_with(|config| config.git_bin = wrapper);
+    let (status, cache) = status_with_diff(&runner, &wt, P, DiffInputs::default()).await?;
+    assert_eq!(std::fs::read_to_string(file)?, "one\ntwo\n");
+    assert!(cache.uncommitted.is_none());
+    assert!(status.diff.context("partial diff")?.untracked_capped);
+    let inputs = DiffInputs {
+        cache,
+        ..DiffInputs::default()
+    };
+    let (next, cache) = status_with_diff(&fx.runner, &wt, P, inputs).await?;
+    assert_eq!(next.diff.context("stable diff")?.uncommitted.added, 3);
+    assert!(cache.uncommitted.is_some());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn partial_diff_failures_keep_fresh_committed_counts_and_retry_on_the_next_scan() -> Result<()>
 {
     use std::os::unix::fs::PermissionsExt as _;
