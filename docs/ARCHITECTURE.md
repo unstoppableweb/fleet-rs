@@ -5234,11 +5234,13 @@ updates instead:
   `(HEAD, base oid)`, uncommitted by a digest of the
   porcelain output and the listed paths' metadata (not while a collapsed
   untracked directory is listed, unless the complete `ls-files` listing is
-  unchanged). Reading an untracked file marks the uncommitted diff summary
-  uncacheable only on transient I/O errors (`WouldBlock`, `Interrupted`,
-  `TimedOut`, and Windows sharing or lock violations `32` and `33`);
-  non-transient read errors such as `PermissionDenied` and `NotFound` (as well
-  as intentional file, size, and line limits) remain cacheable with
+  unchanged). If the fingerprint changes or becomes unavailable during the
+  count, the scan discards the new uncommitted counts. Transient read errors
+  prevent reuse: `WouldBlock`, `Interrupted`, `TimedOut`, `ResourceBusy`
+  (including identity changes and growth past the size limit during a read),
+  Unix `EMFILE`, `ENFILE`, `ESTALE`, and Windows sharing or lock violations
+  `32` and `33`. Non-transient errors such as `PermissionDenied` and `NotFound`
+  and intentional file, size, and line limits remain cacheable with
   `untracked_capped` set so mode and metadata fingerprints stay active across
   rescans. On Windows, metadata fingerprints open each entry without following
   links and hash Win32 file identity, link count, attributes, and
