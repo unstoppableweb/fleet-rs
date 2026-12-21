@@ -115,10 +115,12 @@ fn canonicalize_path_or_missing_tail(path: &Path) -> io::Result<PathBuf> {
 /// comparison, and matching processes receive SIGTERM, up to two seconds to
 /// exit, then SIGKILL, returning [`ProcError::HoldersRemain`] if any remain.
 /// On Windows, this function detects same-user processes holding `path` by
-/// directory file identity without terminating them, returning
-/// [`ProcError::HoldersDetected`] with each holder's process ID and image name
-/// (Fleet-owned children inside Job Objects are stopped through their Job
-/// Object). The call fails if enumeration or ancestor verification fails.
+/// 128-bit directory file identity without terminating them (Windows processes
+/// may hold unrelated console or desktop state), returning
+/// [`ProcError::HoldersDetected`] with each holder's process ID and executable
+/// image name (Fleet-owned children inside Job Objects are stopped through
+/// their Job Object). The call fails if enumeration or ancestor verification
+/// fails.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub async fn sweep(path: &Path) -> crate::Result<()> {
     let path = path.to_path_buf();
@@ -1008,14 +1010,18 @@ mod platform {
     #[cfg(test)]
     use windows_sys::Win32::Security::{CreateWellKnownSid, SECURITY_MAX_SID_SIZE, WinWorldSid};
     use windows_sys::Win32::Security::{
-        EqualSid, GetTokenInformation, IsValidSid, PSID, TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER,
+        EqualSid, GetTokenInformation, IsValidSid, PSID, TOKEN_ELEVATION, TOKEN_LINKED_TOKEN,
+        TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER, TokenElevation, TokenLinkedToken,
         TokenStatistics, TokenUser,
     };
+    #[cfg(test)]
+    use windows_sys::Win32::Storage::FileSystem::FILE_ID_128;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
-        OPEN_EXISTING, SYNCHRONIZE,
+        FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo,
+        GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx, OPEN_EXISTING,
+        SYNCHRONIZE,
     };
     #[cfg(target_pointer_width = "64")]
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
@@ -1040,6 +1046,11 @@ mod platform {
     const ANCESTOR_WALK_DEPTH: usize = 64;
     const INITIAL_IMAGE_NAME_CAP: usize = 1024;
     const MAX_IMAGE_NAME_CAP: usize = 32_768;
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    #[cfg(test)]
+    const DRIVE_REMOTE: u32 = 4;
+    const DRIVE_RAMDISK: u32 = 6;
 
     #[cfg(target_pointer_width = "64")]
     const PROCESS_BASIC_INFORMATION_CLASS: u32 = 0;
@@ -1108,8 +1119,14 @@ mod platform {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub(super) struct FileId {
-        volume_serial: u32,
-        file_index: u64,
+        volume_serial: u64,
+        file_id: [u8; 16],
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum HolderDecision {
+        Detected,
+        Clear,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1162,6 +1179,7 @@ mod platform {
     pub(super) struct TokenIdentity {
         user_sid: UserSid,
         logon_id: LogonId,
+        linked_elevated_logon_id: Option<LogonId>,
     }
 
     enum CwdRead {
@@ -1210,10 +1228,81 @@ mod platform {
         Ok(excluded)
     }
 
-    fn file_info_for_path(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum LocalPathKind {
+        Drive(u8),
+        LocalHarddiskVolume,
+    }
+
+    const fn is_local_drive_type(drive_type: u32) -> bool {
+        matches!(drive_type, DRIVE_REMOVABLE | DRIVE_FIXED | DRIVE_RAMDISK)
+    }
+
+    fn starts_with_ascii_ignore_case(wide: &[u16], prefix: &[u8]) -> bool {
+        wide.len() >= prefix.len()
+            && wide.iter().zip(prefix.iter()).all(|(&unit, &byte)| {
+                u8::try_from(unit).is_ok_and(|b| b.eq_ignore_ascii_case(&byte))
+            })
+    }
+
+    /// Classifies a Windows path before any filesystem open: accepts local
+    /// drive-rooted paths (`C:\...`, `\\?\C:\...`) and local NT disk volume
+    /// paths (`\\?\GLOBALROOT\Device\HarddiskVolume<N>\...`), rejecting UNC,
+    /// `\\?\UNC\`, `\\.\`, `\\?\Volume{...}`, `\\?\GLOBALROOT\Device\Mup\`,
+    /// and non-drive-rooted paths.
+    fn local_path_kind(path: &Path) -> Option<LocalPathKind> {
+        const GLOBAL_HARDDISK: &[u8] = br"\\?\GLOBALROOT\Device\HarddiskVolume";
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if starts_with_ascii_ignore_case(&wide, GLOBAL_HARDDISK) {
+            let tail = &wide[GLOBAL_HARDDISK.len()..];
+            let digits = tail
+                .iter()
+                .take_while(|&&u| u8::try_from(u).is_ok_and(|b| b.is_ascii_digit()))
+                .count();
+            if digits > 0 && (digits == tail.len() || tail[digits] == u16::from(b'\\')) {
+                return Some(LocalPathKind::LocalHarddiskVolume);
+            }
+            return None;
+        }
+        let rest = if wide.len() >= 4
+            && wide[0] == u16::from(b'\\')
+            && wide[1] == u16::from(b'\\')
+            && wide[2] == u16::from(b'?')
+            && wide[3] == u16::from(b'\\')
+        {
+            &wide[4..]
+        } else if wide.len() >= 2
+            && matches!(wide[0], 0x5C | 0x2F)
+            && matches!(wide[1], 0x5C | 0x2F)
+        {
+            return None;
+        } else {
+            &wide[..]
+        };
+        if rest.len() < 3 {
+            return None;
+        }
+        let drive = u8::try_from(rest[0]).ok()?;
+        if drive.is_ascii_alphabetic()
+            && rest[1] == u16::from(b':')
+            && (rest[2] == u16::from(b'\\') || rest[2] == u16::from(b'/'))
+        {
+            Some(LocalPathKind::Drive(drive.to_ascii_uppercase()))
+        } else {
+            None
+        }
+    }
+
+    fn drive_type_for_letter(drive: u8) -> u32 {
+        let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+        // SAFETY: `root` is a null-terminated UTF-16 drive root path.
+        unsafe { GetDriveTypeW(root.as_ptr()) }
+    }
+
+    fn open_path_handle(
         path: &Path,
         open_reparse_point: bool,
-    ) -> std::result::Result<BY_HANDLE_FILE_INFORMATION, u32> {
+    ) -> std::result::Result<OwnedHandle, u32> {
         let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
         if wide.is_empty() || wide.contains(&0) {
             return Err(ERROR_INVALID_PARAMETER);
@@ -1242,33 +1331,45 @@ mod platform {
             return Err(unsafe { GetLastError() });
         }
         // SAFETY: `CreateFileW` succeeded and returned an owned kernel handle.
-        let handle = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
-        let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
-        // SAFETY: `handle` is a valid file/directory handle and `info` is writable.
-        let ok =
-            unsafe { GetFileInformationByHandle(handle.as_raw_handle().cast(), info.as_mut_ptr()) };
-        if ok == 0 {
-            // SAFETY: Reads the thread-local Win32 error set by `GetFileInformationByHandle`.
-            return Err(unsafe { GetLastError() });
-        }
-        // SAFETY: `GetFileInformationByHandle` succeeded and initialized `info`.
-        Ok(unsafe { info.assume_init() })
+        Ok(unsafe { OwnedHandle::from_raw_handle(raw.cast()) })
     }
 
-    fn file_id_from_info(info: &BY_HANDLE_FILE_INFORMATION) -> std::result::Result<FileId, u32> {
-        let file_index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-        if info.dwVolumeSerialNumber == 0 || file_index == 0 {
+    fn file_id_from_file_id_info(info: &FILE_ID_INFO) -> std::result::Result<FileId, u32> {
+        if info.VolumeSerialNumber == 0 || info.FileId.Identifier == [0u8; 16] {
             return Err(ERROR_INVALID_DATA);
         }
         Ok(FileId {
-            volume_serial: info.dwVolumeSerialNumber,
-            file_index,
+            volume_serial: info.VolumeSerialNumber,
+            file_id: info.FileId.Identifier,
         })
     }
 
+    fn file_id_for_handle(handle: BorrowedHandle<'_>) -> std::result::Result<FileId, u32> {
+        let mut info = MaybeUninit::<FILE_ID_INFO>::zeroed();
+        let Ok(len) = u32::try_from(size_of::<FILE_ID_INFO>()) else {
+            return Err(ERROR_INVALID_PARAMETER);
+        };
+        // SAFETY: `handle` is a valid open handle and `info` is writable `FILE_ID_INFO` storage.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle.as_raw_handle().cast(),
+                FileIdInfo,
+                info.as_mut_ptr().cast(),
+                len,
+            )
+        };
+        if ok == 0 {
+            // SAFETY: Reads the thread-local Win32 error set by `GetFileInformationByHandleEx`.
+            return Err(unsafe { GetLastError() });
+        }
+        // SAFETY: `GetFileInformationByHandleEx(FileIdInfo)` succeeded and initialized `info`.
+        let info = unsafe { info.assume_init() };
+        file_id_from_file_id_info(&info)
+    }
+
     fn file_id_for_path(path: &Path, open_reparse_point: bool) -> std::result::Result<FileId, u32> {
-        let info = file_info_for_path(path, open_reparse_point)?;
-        file_id_from_info(&info)
+        let handle = open_path_handle(path, open_reparse_point)?;
+        file_id_for_handle(handle.as_handle())
     }
 
     pub(super) fn checkout_file_id(path: &Path) -> Result<FileId> {
@@ -1276,10 +1377,24 @@ mod platform {
             context: "canonicalizing worktree checkout",
             source: io::Error::new(source.kind(), format!("{}: {source}", path.display())),
         })?;
-        let info = file_info_for_path(&canonical, true).map_err(|code| ProcError::Io {
+        let handle = open_path_handle(&canonical, true).map_err(|code| ProcError::Io {
             context: "querying checkout directory identity",
             source: io::Error::from_raw_os_error(code.cast_signed()),
         })?;
+        let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+        // SAFETY: `handle` is a valid open handle and `info` is writable storage.
+        let ok =
+            unsafe { GetFileInformationByHandle(handle.as_raw_handle().cast(), info.as_mut_ptr()) };
+        if ok == 0 {
+            // SAFETY: Reads the thread-local Win32 error set by `GetFileInformationByHandle`.
+            let code = unsafe { GetLastError() };
+            return Err(ProcError::Io {
+                context: "querying checkout directory identity",
+                source: io::Error::from_raw_os_error(code.cast_signed()),
+            });
+        }
+        // SAFETY: `GetFileInformationByHandle` succeeded and initialized `info`.
+        let info = unsafe { info.assume_init() };
         if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
             return Err(ProcError::Io {
                 context: "querying checkout directory identity",
@@ -1298,20 +1413,53 @@ mod platform {
                 ),
             });
         }
-        file_id_from_info(&info).map_err(|code| ProcError::Io {
+        file_id_for_handle(handle.as_handle()).map_err(|code| ProcError::Io {
             context: "querying checkout directory identity",
             source: io::Error::from_raw_os_error(code.cast_signed()),
         })
     }
 
     fn classify_path_against_checkout(path: &Path, checkout_id: FileId) -> Containment {
-        let Ok(resolved) = canonicalize_path_or_missing_tail(path) else {
+        classify_path_against_checkout_with(
+            path,
+            checkout_id,
+            drive_type_for_letter,
+            canonicalize_path_or_missing_tail,
+            file_id_for_path,
+        )
+    }
+
+    fn classify_path_against_checkout_with(
+        path: &Path,
+        checkout_id: FileId,
+        drive_type: impl Fn(u8) -> u32,
+        resolve: impl Fn(&Path) -> io::Result<PathBuf>,
+        open_id: impl Fn(&Path, bool) -> std::result::Result<FileId, u32>,
+    ) -> Containment {
+        let Some(kind) = local_path_kind(path) else {
             return Containment::Unknown;
         };
+        if let LocalPathKind::Drive(drive) = kind
+            && !is_local_drive_type(drive_type(drive))
+        {
+            return Containment::Unknown;
+        }
+        let Ok(resolved) = resolve(path) else {
+            return Containment::Unknown;
+        };
+        let Some(resolved_kind) = local_path_kind(&resolved) else {
+            return Containment::Unknown;
+        };
+        if let LocalPathKind::Drive(resolved_drive) = resolved_kind
+            && kind != LocalPathKind::Drive(resolved_drive)
+            && !is_local_drive_type(drive_type(resolved_drive))
+        {
+            return Containment::Unknown;
+        }
         let mut probe = resolved.as_path();
         let mut saw_existing = false;
         loop {
-            match file_id_for_path(probe, false) {
+            match open_id(probe, false) {
                 Ok(id) => {
                     if id == checkout_id {
                         return Containment::Inside;
@@ -1384,7 +1532,86 @@ mod platform {
         code == still_active
     }
 
-    fn query_token_identity(process: HANDLE) -> std::result::Result<TokenIdentity, u32> {
+    fn token_logon_id(token: BorrowedHandle<'_>) -> std::result::Result<LogonId, u32> {
+        let mut stats = MaybeUninit::<TOKEN_STATISTICS>::zeroed();
+        let stats_len =
+            u32::try_from(size_of::<TOKEN_STATISTICS>()).map_err(|_| ERROR_INVALID_DATA)?;
+        let mut stats_returned: u32 = 0;
+        // SAFETY: `token` is a valid `TOKEN_QUERY` handle and `stats` is writable
+        // for `stats_len` bytes.
+        let ok = unsafe {
+            GetTokenInformation(
+                token.as_raw_handle().cast(),
+                TokenStatistics,
+                stats.as_mut_ptr().cast(),
+                stats_len,
+                &raw mut stats_returned,
+            )
+        };
+        if ok == 0 {
+            // SAFETY: Reads the thread-local Win32 error set by `GetTokenInformation`.
+            return Err(unsafe { GetLastError() });
+        }
+        if usize::try_from(stats_returned).unwrap_or(0) < size_of::<TOKEN_STATISTICS>() {
+            return Err(ERROR_INVALID_DATA);
+        }
+        // SAFETY: `GetTokenInformation` succeeded and initialized `TOKEN_STATISTICS`.
+        let stats = unsafe { stats.assume_init() };
+        Ok(LogonId::from_luid(stats.AuthenticationId))
+    }
+
+    fn linked_elevated_logon_id(token: BorrowedHandle<'_>) -> Option<LogonId> {
+        let mut elev = MaybeUninit::<TOKEN_ELEVATION>::zeroed();
+        let elev_len = u32::try_from(size_of::<TOKEN_ELEVATION>()).ok()?;
+        let mut ret = 0u32;
+        // SAFETY: `token` is a valid `TOKEN_QUERY` handle and `elev` is writable.
+        let ok = unsafe {
+            GetTokenInformation(
+                token.as_raw_handle().cast(),
+                TokenElevation,
+                elev.as_mut_ptr().cast(),
+                elev_len,
+                &raw mut ret,
+            )
+        };
+        if ok == 0 || usize::try_from(ret).unwrap_or(0) < size_of::<TOKEN_ELEVATION>() {
+            return None;
+        }
+        // SAFETY: `GetTokenInformation(TokenElevation)` succeeded and initialized `elev`.
+        let elev = unsafe { elev.assume_init() };
+        if elev.TokenIsElevated != 0 {
+            return None;
+        }
+        let mut linked = MaybeUninit::<TOKEN_LINKED_TOKEN>::zeroed();
+        let linked_len = u32::try_from(size_of::<TOKEN_LINKED_TOKEN>()).ok()?;
+        let mut linked_ret = 0u32;
+        // SAFETY: `token` is a valid `TOKEN_QUERY` handle and `linked` is writable.
+        let ok = unsafe {
+            GetTokenInformation(
+                token.as_raw_handle().cast(),
+                TokenLinkedToken,
+                linked.as_mut_ptr().cast(),
+                linked_len,
+                &raw mut linked_ret,
+            )
+        };
+        if ok == 0 || usize::try_from(linked_ret).unwrap_or(0) < size_of::<TOKEN_LINKED_TOKEN>() {
+            return None;
+        }
+        // SAFETY: `GetTokenInformation(TokenLinkedToken)` succeeded and initialized `linked`.
+        let linked = unsafe { linked.assume_init() };
+        if linked.LinkedToken.is_null() {
+            return None;
+        }
+        // SAFETY: `TokenLinkedToken` returned a fresh owned token handle.
+        let linked_handle = unsafe { OwnedHandle::from_raw_handle(linked.LinkedToken.cast()) };
+        token_logon_id(linked_handle.as_handle()).ok()
+    }
+
+    fn query_token_identity(
+        process: HANDLE,
+        query_linked: bool,
+    ) -> std::result::Result<TokenIdentity, u32> {
         let mut raw_token: HANDLE = ptr::null_mut();
         // SAFETY: `process` is a valid process handle (or pseudo-handle) and
         // `raw_token` is a valid stack local receiving an owned token handle.
@@ -1446,41 +1673,24 @@ mod platform {
             return Err(ERROR_INVALID_DATA);
         }
 
-        let mut stats = MaybeUninit::<TOKEN_STATISTICS>::zeroed();
-        let stats_len =
-            u32::try_from(size_of::<TOKEN_STATISTICS>()).map_err(|_| ERROR_INVALID_DATA)?;
-        let mut stats_returned: u32 = 0;
-        // SAFETY: `token` is a valid `TOKEN_QUERY` handle and `stats` is writable
-        // for `stats_len` bytes.
-        let ok = unsafe {
-            GetTokenInformation(
-                token.as_raw_handle().cast(),
-                TokenStatistics,
-                stats.as_mut_ptr().cast(),
-                stats_len,
-                &raw mut stats_returned,
-            )
+        let logon_id = token_logon_id(token.as_handle())?;
+        let linked_elevated_logon_id = if query_linked {
+            linked_elevated_logon_id(token.as_handle())
+        } else {
+            None
         };
-        if ok == 0 {
-            // SAFETY: Reads the thread-local Win32 error set by `GetTokenInformation`.
-            return Err(unsafe { GetLastError() });
-        }
-        if usize::try_from(stats_returned).unwrap_or(0) < size_of::<TOKEN_STATISTICS>() {
-            return Err(ERROR_INVALID_DATA);
-        }
-        // SAFETY: `GetTokenInformation` succeeded and initialized `TOKEN_STATISTICS`.
-        let stats = unsafe { stats.assume_init() };
 
         Ok(TokenIdentity {
             user_sid: UserSid::Token(buf),
-            logon_id: LogonId::from_luid(stats.AuthenticationId),
+            logon_id,
+            linked_elevated_logon_id,
         })
     }
 
     pub(super) fn current_token_identity() -> Result<TokenIdentity> {
         // SAFETY: `GetCurrentProcess` returns the pseudo-handle for the current process.
         let current = unsafe { GetCurrentProcess() };
-        query_token_identity(current).map_err(|code| ProcError::Io {
+        query_token_identity(current, true).map_err(|code| ProcError::Io {
             context: "querying current Windows token identity",
             source: io::Error::from_raw_os_error(code.cast_signed()),
         })
@@ -1489,7 +1699,7 @@ mod platform {
     fn process_token_identity(
         handle: BorrowedHandle<'_>,
     ) -> std::result::Result<Option<TokenIdentity>, u32> {
-        match query_token_identity(handle.as_raw_handle().cast()) {
+        match query_token_identity(handle.as_raw_handle().cast(), false) {
             Ok(identity) => Ok(Some(identity)),
             Err(ERROR_ACCESS_DENIED | ERROR_INVALID_PARAMETER) => Ok(None),
             Err(code) => Err(code),
@@ -1879,6 +2089,43 @@ mod platform {
         Ok(CwdRead::Unverified)
     }
 
+    fn decide_cwd_holder(
+        pid: u32,
+        same_logon: bool,
+        linked_elevated: bool,
+        still_running_other_logon: bool,
+        read_cwd: impl FnOnce() -> Result<CwdRead>,
+        classify_cwd: impl FnOnce(&Path) -> Containment,
+    ) -> Result<HolderDecision> {
+        if !same_logon && !linked_elevated {
+            // A same-user process in another logon session (outside this
+            // process's own UAC linked elevated logon) cannot be cleared by
+            // reading its CWD and fails closed before attempting `PROCESS_VM_READ`.
+            return Ok(if still_running_other_logon {
+                HolderDecision::Detected
+            } else {
+                HolderDecision::Clear
+            });
+        }
+        match read_cwd()? {
+            CwdRead::Exited => Ok(HolderDecision::Clear),
+            CwdRead::AccessDenied => {
+                // A same-user process in the current logon session (or its
+                // UAC-linked elevated token) with a stricter DACL or higher
+                // integrity level denies `PROCESS_VM_READ`. Its executable was
+                // already checked above; refusing here would block every
+                // checkout reuse on a desktop workstation.
+                tracing::debug!(pid, "process CWD is not readable; skipped");
+                Ok(HolderDecision::Clear)
+            }
+            CwdRead::Unverified => Ok(HolderDecision::Detected),
+            CwdRead::Path(cwd) => Ok(match classify_cwd(&cwd) {
+                Containment::Inside | Containment::Unknown => HolderDecision::Detected,
+                Containment::Outside => HolderDecision::Clear,
+            }),
+        }
+    }
+
     pub(super) fn scan_holders(
         checkout_id: FileId,
         excluded: &HashSet<u32>,
@@ -1925,6 +2172,8 @@ mod platform {
             }
 
             let same_logon = proc_identity.logon_id == current_identity.logon_id;
+            let linked_elevated = !same_logon
+                && current_identity.linked_elevated_logon_id == Some(proc_identity.logon_id);
             let exe_path = query_process_image_path(handle.as_handle(), !same_logon);
             let image = exe_path
                 .as_deref()
@@ -1942,27 +2191,22 @@ mod platform {
                 continue;
             }
 
+            let still_running_other_logon = !same_logon
+                && !linked_elevated
+                && handle_is_running(handle.as_handle(), has_sync)
+                && win_job::process_creation_time(handle.as_handle()).ok() == Some(start_time);
             drop(handle);
 
-            match read_process_cwd(pid, start_time, current_identity)? {
-                CwdRead::Exited => {}
-                CwdRead::AccessDenied => {
-                    // A same-user process with a stricter DACL or higher
-                    // integrity level (such as UIAccess or elevated helpers)
-                    // denies `PROCESS_VM_READ`. Its executable was already
-                    // checked above; refusing here would make every checkout
-                    // reuse on a desktop workstation fail.
-                    tracing::debug!(pid, "process CWD is not readable; skipped");
-                }
-                CwdRead::Unverified => {
-                    holders.push(HolderProcess { pid, image });
-                }
-                CwdRead::Path(cwd) => match classify_path_against_checkout(&cwd, checkout_id) {
-                    Containment::Inside | Containment::Unknown => {
-                        holders.push(HolderProcess { pid, image });
-                    }
-                    Containment::Outside => {}
-                },
+            match decide_cwd_holder(
+                pid,
+                same_logon,
+                linked_elevated,
+                still_running_other_logon,
+                || read_process_cwd(pid, start_time, current_identity),
+                |cwd| classify_path_against_checkout(cwd, checkout_id),
+            )? {
+                HolderDecision::Detected => holders.push(HolderProcess { pid, image }),
+                HolderDecision::Clear => {}
             }
         }
         Ok(holders)
@@ -2099,27 +2343,34 @@ mod platform {
                 "regular file must not qualify as checkout directory"
             );
 
-            // SAFETY: Zeroed `BY_HANDLE_FILE_INFORMATION` is plain data representing a synthetic zero file ID.
-            let zero_info: BY_HANDLE_FILE_INFORMATION =
-                unsafe { MaybeUninit::zeroed().assume_init() };
-            assert_eq!(file_id_from_info(&zero_info), Err(ERROR_INVALID_DATA));
+            let zero_info = FILE_ID_INFO::default();
+            assert_eq!(
+                file_id_from_file_id_info(&zero_info),
+                Err(ERROR_INVALID_DATA)
+            );
 
             let mut zero_vol = zero_info;
-            zero_vol.nFileIndexLow = 1;
-            assert_eq!(file_id_from_info(&zero_vol), Err(ERROR_INVALID_DATA));
+            zero_vol.FileId.Identifier[0] = 1;
+            assert_eq!(
+                file_id_from_file_id_info(&zero_vol),
+                Err(ERROR_INVALID_DATA)
+            );
 
             let mut zero_index = zero_info;
-            zero_index.dwVolumeSerialNumber = 1;
-            assert_eq!(file_id_from_info(&zero_index), Err(ERROR_INVALID_DATA));
+            zero_index.VolumeSerialNumber = 1;
+            assert_eq!(
+                file_id_from_file_id_info(&zero_index),
+                Err(ERROR_INVALID_DATA)
+            );
 
             let mut valid_info = zero_info;
-            valid_info.dwVolumeSerialNumber = 1;
-            valid_info.nFileIndexLow = 1;
+            valid_info.VolumeSerialNumber = 1;
+            valid_info.FileId.Identifier[0] = 1;
             assert_eq!(
-                file_id_from_info(&valid_info),
+                file_id_from_file_id_info(&valid_info),
                 Ok(FileId {
                     volume_serial: 1,
-                    file_index: 1,
+                    file_id: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
                 })
             );
         }
@@ -2163,6 +2414,10 @@ mod platform {
             let wow64_pid = wow64_holder.as_ref().map(ChildGuard::id);
             let mut bystander = spawn_waiter(&findstr, outside_dir.path());
             let bystander_pid = bystander.id();
+            let mut wow64_bystander = wow64_path
+                .is_file()
+                .then(|| spawn_waiter(&wow64_path, outside_dir.path()));
+            let wow64_bystander_pid = wow64_bystander.as_ref().map(ChildGuard::id);
 
             let err = super::super::sweep(checkout_dir.path())
                 .await
@@ -2199,6 +2454,12 @@ mod platform {
                         holders.iter().all(|entry| entry.pid != bystander_pid),
                         "outside sibling {bystander_pid} must not be reported: {holders:?}"
                     );
+                    if let Some(pid) = wow64_bystander_pid {
+                        assert!(
+                            holders.iter().all(|entry| entry.pid != pid),
+                            "outside WOW64 bystander {pid} must not be reported: {holders:?}"
+                        );
+                    }
                 }
                 other => panic!("expected HoldersDetected, got {other:?}"),
             }
@@ -2225,6 +2486,12 @@ mod platform {
                 bystander.try_wait().expect("poll bystander").is_none(),
                 "outside sibling must stay alive"
             );
+            if let Some(wow64) = wow64_bystander.as_mut() {
+                assert!(
+                    wow64.try_wait().expect("poll WOW64 bystander").is_none(),
+                    "outside WOW64 bystander must stay alive"
+                );
+            }
 
             holder.stop();
             if let Some(mut wow64) = wow64_holder.take() {
@@ -2233,7 +2500,7 @@ mod platform {
 
             super::super::sweep(checkout_dir.path())
                 .await
-                .expect("sweep with only outside sibling must succeed");
+                .expect("sweep with only outside siblings must succeed");
             assert!(
                 bystander
                     .try_wait()
@@ -2241,6 +2508,173 @@ mod platform {
                     .is_none(),
                 "outside sibling must remain alive"
             );
+            if let Some(wow64) = wow64_bystander.as_mut() {
+                assert!(
+                    wow64
+                        .try_wait()
+                        .expect("poll WOW64 bystander after clear")
+                        .is_none(),
+                    "outside WOW64 bystander must remain alive"
+                );
+            }
+        }
+
+        #[test]
+        fn non_local_and_remote_paths_return_unknown_without_filesystem_open() {
+            let checkout_id = FileId {
+                volume_serial: 0x1122_3344_5566_7788,
+                file_id: [1; 16],
+            };
+            let panic_resolve = |p: &Path| -> io::Result<PathBuf> {
+                panic!(
+                    "canonicalize must not run on non-local path: {}",
+                    p.display()
+                )
+            };
+            let panic_open = |p: &Path, _: bool| -> std::result::Result<FileId, u32> {
+                panic!(
+                    "CreateFileW must not run on non-local path: {}",
+                    p.display()
+                )
+            };
+
+            for non_local in [
+                r"\\192.0.2.1\share\dir",
+                r"\\?\UNC\192.0.2.1\share\dir",
+                r"\\.\PhysicalDrive0",
+                r"\\?\Volume{00000000-0000-0000-0000-000000000000}\dir",
+                r"\\?\GLOBALROOT\Device\Mup\192.0.2.1\share\dir",
+                r"\\?\GLOBALROOT\Device\LanmanRedirector\192.0.2.1\share\dir",
+                r"\Device\HarddiskVolume1\dir",
+                "relative\\dir",
+            ] {
+                assert_eq!(
+                    classify_path_against_checkout_with(
+                        Path::new(non_local),
+                        checkout_id,
+                        |_| DRIVE_FIXED,
+                        panic_resolve,
+                        panic_open,
+                    ),
+                    Containment::Unknown,
+                    "{non_local}"
+                );
+            }
+
+            // A mapped network drive (`DRIVE_REMOTE`) is classified Unknown before
+            // canonicalize or CreateFileW is invoked.
+            assert_eq!(
+                classify_path_against_checkout_with(
+                    Path::new(r"Z:\mapped\dir"),
+                    checkout_id,
+                    |drive| {
+                        assert_eq!(drive, b'Z');
+                        DRIVE_REMOTE
+                    },
+                    panic_resolve,
+                    panic_open,
+                ),
+                Containment::Unknown
+            );
+            assert_eq!(
+                classify_path_against_checkout_with(
+                    Path::new(r"\\?\Z:\mapped\dir"),
+                    checkout_id,
+                    |_| DRIVE_REMOTE,
+                    panic_resolve,
+                    panic_open,
+                ),
+                Containment::Unknown
+            );
+        }
+
+        #[test]
+        fn cross_logon_process_fails_closed_before_vm_read_access_denied() {
+            let decision = decide_cwd_holder(
+                4242,
+                false,
+                false,
+                true,
+                || Ok(CwdRead::AccessDenied),
+                |_| Containment::Outside,
+            )
+            .unwrap();
+            assert_eq!(decision, HolderDecision::Detected);
+
+            let skipped_vm_read = decide_cwd_holder(
+                4242,
+                false,
+                false,
+                true,
+                || panic!("cross-logon holder must fail closed before PROCESS_VM_READ"),
+                |_| Containment::Outside,
+            )
+            .unwrap();
+            assert_eq!(skipped_vm_read, HolderDecision::Detected);
+
+            let exited = decide_cwd_holder(
+                4242,
+                false,
+                false,
+                false,
+                || panic!("exited cross-logon process must not attempt PROCESS_VM_READ"),
+                |_| Containment::Outside,
+            )
+            .unwrap();
+            assert_eq!(exited, HolderDecision::Clear);
+
+            let same_logon_denied = decide_cwd_holder(
+                4243,
+                true,
+                false,
+                false,
+                || Ok(CwdRead::AccessDenied),
+                |_| Containment::Outside,
+            )
+            .unwrap();
+            assert_eq!(same_logon_denied, HolderDecision::Clear);
+
+            let linked_elevated_denied = decide_cwd_holder(
+                4244,
+                false,
+                true,
+                false,
+                || Ok(CwdRead::AccessDenied),
+                |_| Containment::Outside,
+            )
+            .unwrap();
+            assert_eq!(linked_elevated_denied, HolderDecision::Clear);
+        }
+
+        #[test]
+        fn file_id_128_distinguishes_upper_64_bits_and_rejects_zero() {
+            let a = FILE_ID_INFO {
+                VolumeSerialNumber: 0xAABB_CCDD_EEFF_0011,
+                FileId: FILE_ID_128 {
+                    Identifier: [1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 1],
+                },
+            };
+
+            let mut b = a;
+            b.FileId.Identifier[15] = 2;
+
+            let id_a = file_id_from_file_id_info(&a).expect("valid 128-bit id A");
+            let id_b = file_id_from_file_id_info(&b).expect("valid 128-bit id B");
+            assert_ne!(
+                id_a, id_b,
+                "128-bit FileIdInfo values sharing the lower 64 bits must remain distinct"
+            );
+
+            let mut zero_vol = a;
+            zero_vol.VolumeSerialNumber = 0;
+            assert_eq!(
+                file_id_from_file_id_info(&zero_vol),
+                Err(ERROR_INVALID_DATA)
+            );
+
+            let mut zero_id = a;
+            zero_id.FileId.Identifier = [0u8; 16];
+            assert_eq!(file_id_from_file_id_info(&zero_id), Err(ERROR_INVALID_DATA));
         }
 
         #[tokio::test]
@@ -2307,6 +2741,7 @@ mod platform {
             let other_user = TokenIdentity {
                 user_sid: world_sid(),
                 logon_id: current.logon_id,
+                linked_elevated_logon_id: None,
             };
             let found_other_user =
                 scan_holders(checkout_id, &excluded, &other_user).expect("scan other SID");
@@ -2321,6 +2756,7 @@ mod platform {
                     low: current.logon_id.low.wrapping_add(1),
                     high: current.logon_id.high,
                 },
+                linked_elevated_logon_id: None,
             };
             let found_other_session = scan_holders(checkout_id, &excluded, &other_session)
                 .expect("scan mismatched logon session");

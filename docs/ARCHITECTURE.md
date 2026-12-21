@@ -5089,7 +5089,12 @@ updates instead:
      inside the checkout. If either points inside, reuse stops because
      the sweep cannot verify the process identity. Unexpected probe
      errors, other enumeration failures, and surviving holders also
-     stop reuse and leave the old row unchanged.
+     stop reuse and leave the old row unchanged. On Windows, the sweep detects
+     active same-user checkout holders (by executable path and process working
+     directory using 128-bit directory file identity), reports each holder's
+     PID and executable image name, and refuses removal without terminating
+     them because Windows processes may hold unrelated console or desktop
+     state.
   5. The new branch is created alone (`git branch -- <b> <oid>`, which proves
      ownership; never `switch -C`).
   6. One store batch writes the durable intent (an operation:
