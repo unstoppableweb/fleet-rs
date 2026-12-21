@@ -619,7 +619,7 @@ fn gitdir_to_checkout(bytes: &[u8]) -> Option<PathBuf> {
 async fn rename_for_trash(src: &Path, dst: &Path) -> io::Result<()> {
     #[cfg(not(windows))]
     {
-        tokio::fs::rename(src, dst).await
+        crate::reaper::rename_into_trash(src, dst).await
     }
     #[cfg(windows)]
     {

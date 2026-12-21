@@ -5063,7 +5063,8 @@ updates instead:
   or 4,096 pending paths on Windows. On Unix, `remove_dir_all_repairing`
   widens owner directory permissions (`0o700`) relative to open directory
   handles without following symlinks in the tree. The reaper resolves the
-  configured trash directory once for enqueue and scans. Both delete attempts
+  configured trash directory once on a blocking thread. Producers rename
+  into that handle. Enqueue and scans await it. Both delete attempts
   (up to 1,024 directories deep) and repair use this handle, or a pinned
   parent for a single removal, even if a link changes. If a readable
   directory refuses a mode change, the delete retry determines the result.

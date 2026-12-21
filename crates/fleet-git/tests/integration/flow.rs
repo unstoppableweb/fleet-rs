@@ -429,7 +429,7 @@ async fn remove_renames_prunes_and_reaper_deletes() -> Result<()> {
     );
 
     let reaper = Reaper::new(&trash, 2);
-    assert!(reaper.enqueue(entry.clone()));
+    assert!(reaper.enqueue(entry.clone()).await);
     reaper.wait_idle().await;
     assert!(!entry.exists());
     assert_eq!(std::fs::read_dir(&trash)?.count(), 0);

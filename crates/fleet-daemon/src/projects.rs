@@ -1619,9 +1619,9 @@ impl Inner {
             return;
         }
         let dest = trash.join(format!("{:x}-{id}.git", Timestamp::now().as_millis()));
-        match tokio::fs::rename(mirror_path, &dest).await {
+        match fleet_git::reaper::rename_into_trash(mirror_path, &dest).await {
             Ok(()) => {
-                self.reaper.enqueue(dest);
+                self.reaper.enqueue(dest).await;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
