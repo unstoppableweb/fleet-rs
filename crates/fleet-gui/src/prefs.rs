@@ -184,13 +184,63 @@ impl Prefs {
             path: path.to_owned(),
             source,
         })?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(io)?;
+        #[cfg(windows)]
+        {
+            save_atomic_windows(path, &json).map_err(io)
         }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json).map_err(io)?;
-        std::fs::rename(&tmp, path).map_err(io)
+        #[cfg(not(windows))]
+        {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(io)?;
+            }
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, json).map_err(io)?;
+            std::fs::rename(&tmp, path).map_err(io)
+        }
     }
+}
+
+#[cfg(windows)]
+fn save_atomic_windows(path: &Path, json: &[u8]) -> std::io::Result<()> {
+    use std::ffi::OsStr;
+    use std::io::Write as _;
+    use std::os::windows::ffi::OsStrExt as _;
+
+    if path
+        .as_os_str()
+        .encode_wide()
+        .last()
+        .is_some_and(|u| u == u16::from(b'\\') || u == u16::from(b'/'))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "preferences path has trailing separator",
+        ));
+    }
+    let abs = std::path::absolute(path)?;
+    let Some(parent_path) = abs.parent() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "preferences path has no parent",
+        ));
+    };
+    fleet_core::win_ipc_acl::ensure_private_dir(parent_path)?;
+    let (parent_pin, leaf) = fleet_core::win_fs::open_parent_and_leaf_no_follow(&abs)?;
+    let tmp_name = format!(".prefs-{}.tmp", uuid::Uuid::new_v4().simple());
+    let mut tmp = fleet_core::win_ipc_acl::create_private_file_new_in(
+        parent_pin.dir(),
+        OsStr::new(&tmp_name),
+    )?;
+    if let Err(err) = tmp.write_all(json).and_then(|()| tmp.sync_all()) {
+        return Err(fleet_core::win_fs::delete_handle_on_error(&tmp, err));
+    }
+    if let Err(err) = fleet_core::win_fs::retry_sharing_with(
+        || fleet_core::win_fs::rename_handle_to(&tmp, parent_pin.dir(), &leaf, true),
+        |_| {},
+    ) {
+        return Err(fleet_core::win_fs::delete_handle_on_error(&tmp, err));
+    }
+    Ok(())
 }
 
 /// What the launch flags and the environment fix, so a preference they
@@ -404,5 +454,71 @@ mod tests {
         assert_eq!(var("1"), Some(true));
         assert_eq!(var("0"), Some(false));
         assert_eq!(Locks::reduce_motion_from_env(None), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_save_replaces_existing_file_and_cleans_up_on_error() {
+        use std::io::Read as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nested = dir.path().join("nested").join("home");
+        let path = path_in(&nested);
+        let first = Prefs {
+            theme: Some(ThemePref::Dark),
+            ..Prefs::default()
+        };
+        first.save(&path).expect("initial save");
+        let file = std::fs::File::open(&path).expect("open saved file");
+        fleet_core::win_ipc_acl::verify_private_handle(&file, false).expect("private file DACL");
+
+        // Replacing while a reader holds the previous file open keeps the
+        // reader on the prior bytes while new reads see the updated file.
+        let second = Prefs {
+            theme: Some(ThemePref::Light),
+            reduce_motion: Some(true),
+            ..Prefs::default()
+        };
+        second.save(&path).expect("replace while open for reading");
+        assert_eq!(Prefs::load(&path).expect("reload updated"), second);
+        let mut prior = String::new();
+        let mut reader = file;
+        reader
+            .read_to_string(&mut prior)
+            .expect("read prior handle");
+        assert_eq!(
+            serde_json::from_str::<Prefs>(&prior).expect("parse prior"),
+            first
+        );
+        drop(reader);
+
+        let left_tmp = |parent: &Path| {
+            std::fs::read_dir(parent)
+                .expect("read dir")
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+                .count()
+        };
+        assert_eq!(left_tmp(&nested), 0, "no temp file remains after replace");
+
+        // When the target is an existing directory, save fails and removes its
+        // temporary file without leaving leftovers behind.
+        let dir_target = nested.join("as-dir.json");
+        std::fs::create_dir(&dir_target).expect("create blocking directory");
+        assert!(matches!(
+            second.save(&dir_target),
+            Err(PrefsError::Io { .. })
+        ));
+        assert_eq!(left_tmp(&nested), 0, "no temp file remains after error");
+
+        // Trailing-separator paths are refused before touching directory ACLs.
+        let trailing = PathBuf::from(format!("{}\\", dir.path().join("untouched").display()));
+        match second.save(&trailing) {
+            Err(PrefsError::Io { source, .. }) => {
+                assert_eq!(source.kind(), std::io::ErrorKind::InvalidInput);
+            }
+            other => panic!("expected invalid-input error, got {other:?}"),
+        }
+        assert!(!dir.path().join("untouched").exists());
     }
 }

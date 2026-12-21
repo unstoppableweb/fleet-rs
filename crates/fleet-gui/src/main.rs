@@ -1,5 +1,6 @@
 //! `fleet-gui` entry point.
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #![expect(
     clippy::print_stdout,
     clippy::print_stderr,

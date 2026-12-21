@@ -492,7 +492,11 @@ impl SourceForm {
                 if text.is_empty() {
                     return Err(SourceError::NoFolder);
                 }
-                let path = match (text.strip_prefix("~/"), home) {
+                #[cfg(windows)]
+                let rest = text.strip_prefix("~/").or_else(|| text.strip_prefix(r"~\"));
+                #[cfg(not(windows))]
+                let rest = text.strip_prefix("~/");
+                let path = match (rest, home) {
                     (Some(rest), Some(home)) => home.join(rest),
                     _ => PathBuf::from(text),
                 };
@@ -1097,7 +1101,10 @@ mod tests {
 
     #[test]
     fn a_folder_must_be_absolute_and_expands_a_leading_tilde() {
-        let home = Path::new("/home/me");
+        #[cfg(windows)]
+        let (home, picked) = (Path::new(r"C:\home\me"), Path::new(r"C:\picked"));
+        #[cfg(not(windows))]
+        let (home, picked) = (Path::new("/home/me"), Path::new("/picked"));
         let mut f = form(SourceKind::Folder);
         assert_eq!(f.source(Some(home)), Err(SourceError::NoFolder));
         assert!(
@@ -1111,20 +1118,31 @@ mod tests {
         assert_eq!(
             f.source(Some(home)),
             Ok(PluginSource::Path {
-                path: "/home/me/code/plugins".into(),
+                path: home.join("code/plugins"),
                 root: None,
             })
         );
+        #[cfg(windows)]
+        {
+            f.folder = r"  ~\code\plugins  ".into();
+            assert_eq!(
+                f.source(Some(home)),
+                Ok(PluginSource::Path {
+                    path: home.join(r"code\plugins"),
+                    root: None,
+                })
+            );
+        }
         assert_eq!(
             f.source(None),
             Err(SourceError::NotAbsolute),
             "no home to expand"
         );
-        f.set_folder(Path::new("/picked"));
+        f.set_folder(picked);
         assert_eq!(
             f.source(None),
             Ok(PluginSource::Path {
-                path: "/picked".into(),
+                path: picked.to_path_buf(),
                 root: None,
             })
         );
