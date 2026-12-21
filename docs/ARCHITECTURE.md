@@ -1823,9 +1823,10 @@ daemon restart without a persisted counter or deleted-child records.
   A create in another session does not wait for the sweep.
   A known refusal rolls back the copies. A successful or uncertain dispatch keeps them.
   On Windows, callers drop bound file handles before rollback; a rollback conflict
-  or interrupted claim leaves `.claim-*` entries in `.operations/`. The startup
-  sweep leaves a nonempty `.operations` claim directory untouched, and automatic
-  move recovery is not performed.
+  or interrupted claim leaves `.claim-*` entries in `.operations/`. While the
+  startup sweep tries to keep a nonempty `.operations` claim directory, it may
+  move that directory during cleanup, and automatic move recovery is not
+  performed.
   A message names
   files in `TurnInput.attachments` (`AttachmentRequest{path, name?}`, paths on
   the daemon's machine). Before the turn reaches the harness the daemon checks

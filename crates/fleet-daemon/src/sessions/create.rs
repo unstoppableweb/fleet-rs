@@ -1184,7 +1184,7 @@ impl Env {
                     )
                     .await?;
                 let (input, undo) = resolved.into_parts();
-                initial_copies = crate::attachments::InitialCopies::arm(undo, &self.attachments);
+                initial_copies = crate::attachments::InitialCopies::arm(undo);
                 Some(input)
             } else {
                 None

@@ -1574,7 +1574,6 @@ impl Server {
                 "requests still running at exit"
             );
         }
-        shared.kernel.attachments.drain_rollbacks(grace).await;
         tracing::info!(
             accepted = shared.metrics.accepted.load(Ordering::Relaxed),
             requests = shared.metrics.requests.load(Ordering::Relaxed),
