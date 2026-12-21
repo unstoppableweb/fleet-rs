@@ -1757,8 +1757,15 @@ daemon restart without a persisted counter or deleted-child records.
   only an excerpt.
 - **Attachments** (`fleet_core::attachment`, `fleet-daemon::attachments`;
   Canopy's pattern). The initial prompt uses the same attachment and local
-  reference checks as a later turn, before the provider opens. Fleet checks
-  the Linux filesystem of the open descriptor before reading attachment bytes.
+  reference checks as a later turn, before the provider opens. On Linux, Fleet
+  checks the filesystem of the open descriptor before reading attachment bytes.
+  On Windows, the core path layer walks components without following reparse
+  points, refuses named alternate data streams and invalid verbatim forward
+  slashes, verifies the opened regular file against the admitted 128-bit file
+  identity, and holds a non-delete verification guard with post-read
+  revalidation of parent, leaf identity, link count, stream, canonical paths,
+  and size across prepared-copy prefix reads. Windows daemon attachment copy-in
+  and delivery stay separate from the core path primitives.
   Fleet prepares stored files relative to the receiving session’s open attachment
   directory. Claude and ACP sessions read an inline image from the bytes that Fleet prepared.
   They use the descriptor carried with the turn and refuse the send if the session
@@ -1766,7 +1773,7 @@ daemon restart without a persisted counter or deleted-child records.
   instead of inline delivery. Codex has no byte input, so a Codex session receives
   an image attachment by file path. A file that is swapped after the check can be read.
   This is a known limit. Revisit it when Codex accepts image bytes.
-  Fleet accepts known data filesystems. It refuses process, device, kernel
+  On Linux, Fleet accepts known data filesystems. It refuses process, device, kernel
   and unidentified filesystems. Supported data filesystems include eCryptfs,
   vboxsf, virtiofs and 9p. A refused filesystem type is reported without a path.
   The descriptor's mount ID distinguishes device
@@ -1775,7 +1782,9 @@ daemon restart without a persisted counter or deleted-child records.
   type on the open descriptor suffices. An ambiguous or unknown numeric type
   appears in the refusal, without the file path.
   External files and local file references exclude Fleet and board data,
-  provider stores (including `~/.claude.json`), OS keychains, SSH, AWS, GitHub
+  provider stores (including `~/.claude.json`), OS keychains, Windows
+  application-data credential stores (`Microsoft\Credentials`,
+  `Microsoft\Protect`, `GitHub CLI`, `gcloud`, `agy`), SSH, AWS, GitHub
   CLI, netrc, Docker credentials and Kubernetes configuration. The list also covers GPG, Git credentials, Google Cloud, Azure, Cargo and npm credentials, including configured store locations. Fleet refuses protected sources before reporting file details. Cleanup warnings report the error kind, not the path. File attachments and references require a single link for regular files. An external attachment cannot come from another registered checkout. A local file
   reference may name the receiving session’s checkout, but not another registered
   checkout or Fleet-private state. Fleet checks the spelling the selected adapter
@@ -1815,7 +1824,9 @@ daemon restart without a persisted counter or deleted-child records.
   mime, size}}` and empties the list. Fleet gives the agent the prepared copy
   or its path, not the person's source path. Refused with `InvalidRequest` and the reason,
   nothing left behind: a relative path, a folder or other non-regular file
-  (links are followed once, like Canopy's `copyFile`), a file over 32 MiB,
+  (on Unix, source resolution follows links once while open refuses replacement
+  links; on Windows, source resolution and open both refuse reparse points and
+  verify the opened handle against the admitted file identity), a file over 32 MiB,
   more than 10 files or 64 MiB in one message, anything inside `$FLEET_HOME`
   other than this session's own copies, and attachment metadata a client put
   in `content` itself (only the daemon sets it). `kind` is `image` only for
