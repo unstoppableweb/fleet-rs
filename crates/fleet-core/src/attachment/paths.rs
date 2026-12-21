@@ -52,474 +52,6 @@ fn configured_with(
         .map(PathBuf::from)
 }
 
-/// Validates an absolute attachment or reference path without reading file contents.
-///
-/// # Errors
-/// Refuses an unresolved path or home, and any path into a protected store.
-pub fn checked_path(path: &Path, fleet_home: &Path) -> io::Result<PathBuf> {
-    let home = std::env::home_dir().ok_or_else(|| io::Error::other("user home unavailable"))?;
-    check_in_home(path, fleet_home, &home, None)
-}
-
-/// Checks a reference for the checkout selected by the session registry.
-///
-/// # Errors
-/// Returns an error for unresolved paths, protected stores, and unsupported mounts.
-pub fn checked_reference(
-    path: &Path,
-    fleet_home: &Path,
-    checkout: Option<&Path>,
-) -> io::Result<PathBuf> {
-    #[cfg(windows)]
-    {
-        let budget = ProbeBudget::system();
-        SourceLocation::resolve_with_budget(path, &budget)?
-            .admit_reference_with_budget(fleet_home, checkout, &budget)?
-            .map(AdmittedSource::into_path)
-            .ok_or_else(|| io::ErrorKind::NotFound.into())
-    }
-    #[cfg(not(windows))]
-    {
-        SourceLocation::resolve(path)?
-            .reference(fleet_home, checkout)?
-            .ok_or_else(|| io::ErrorKind::NotFound.into())
-    }
-}
-
-#[cfg_attr(
-    not(unix),
-    expect(
-        clippy::unnecessary_wraps,
-        reason = "matches the Unix signature while non-Unix mount checks are unimplemented"
-    )
-)]
-fn reference_mount(real: &Path) -> io::Result<()> {
-    #[cfg(not(unix))]
-    let _ = real;
-    #[cfg(unix)]
-    if ["/dev", "/proc", "/sys"]
-        .iter()
-        .any(|root| real.starts_with(root))
-    {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let name = rustix::fs::statfs(real)?
-            .f_fstypename
-            .map(|byte| byte.to_ne_bytes()[0]);
-        if matches!(
-            name.split(|byte| *byte == 0).next(),
-            Some(b"devfs" | b"fdesc" | b"procfs" | b"kernfs")
-        ) {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        use rustix::fs::OFlags;
-        let file = open_without_links(real, OFlags::PATH)?;
-        if file.metadata()?.file_type().is_symlink() {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        check_filesystem(&file)?;
-    }
-    Ok(())
-}
-
-fn check_in_home(
-    path: &Path,
-    fleet_home: &Path,
-    home: &Path,
-    checkout: Option<&Path>,
-) -> io::Result<PathBuf> {
-    #[cfg(windows)]
-    {
-        let budget = ProbeBudget::system();
-        let location = SourceLocation::resolve_with_budget(path, &budget)?;
-        source_policy_with_budget(
-            &location,
-            fleet_home,
-            home,
-            checkout,
-            None,
-            &PolicyOps::system(),
-            &budget,
-        )?;
-        location.verify_existing_with_budget(&budget)
-    }
-    #[cfg(not(windows))]
-    {
-        let location = SourceLocation::resolve(path)?;
-        source_policy(&location, fleet_home, home, checkout, None)?;
-        location.verify_existing()
-    }
-}
-
-/// A policy-admitted attachment or reference source retaining Windows handle identity.
-#[derive(Debug)]
-pub struct AdmittedSource {
-    path: PathBuf,
-    #[cfg(windows)]
-    _handle: fs::File,
-    #[cfg(windows)]
-    id: crate::win_fs::StableFileId,
-}
-
-impl AdmittedSource {
-    /// The canonical path admitted by source policy.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Consumes the admitted source and returns its canonical path.
-    #[must_use]
-    pub fn into_path(self) -> PathBuf {
-        self.path
-    }
-
-    /// Verifies that an opened handle matches the admitted Windows file identity.
-    ///
-    /// # Errors
-    /// Returns an error if the handle no longer matches the admitted file identity.
-    pub fn verify_file(&self, file: &fs::File) -> io::Result<()> {
-        #[cfg(windows)]
-        {
-            self.verify_file_with_budget(file, &ProbeBudget::system())
-        }
-        #[cfg(not(windows))]
-        {
-            if !self.path.is_absolute() {
-                return Err(io::ErrorKind::InvalidInput.into());
-            }
-            let _ = file;
-            Ok(())
-        }
-    }
-
-    #[cfg(windows)]
-    fn verify_file_with_budget(&self, file: &fs::File, budget: &ProbeBudget<'_>) -> io::Result<()> {
-        if !self.path.is_absolute() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let opened_id = bounded_file_identity(file, &self.path, budget)?
-            .stable_id()
-            .map_err(|_| io::Error::other("attachment changed before it was opened"))?;
-        if opened_id != self.id {
-            return Err(io::Error::other("attachment changed before it was opened"));
-        }
-        Ok(())
-    }
-
-    /// Opens the admitted regular file and verifies its identity before returning.
-    ///
-    /// # Errors
-    /// Returns an error for links, non-regular files, identity changes, or OS errors.
-    pub fn open_regular(&self) -> io::Result<fs::File> {
-        #[cfg(windows)]
-        {
-            let budget = ProbeBudget::system();
-            self.open_regular_with_budget(&budget)
-        }
-        #[cfg(not(windows))]
-        {
-            let file = open_regular(&self.path)?;
-            self.verify_file(&file)?;
-            Ok(file)
-        }
-    }
-
-    #[cfg(windows)]
-    fn open_regular_with_budget(&self, budget: &ProbeBudget<'_>) -> io::Result<fs::File> {
-        let file = open_regular_with_budget(&self.path, budget)?;
-        self.verify_file_with_budget(&file, budget)?;
-        Ok(file)
-    }
-}
-
-/// A candidate location for attachment source policy.
-#[derive(Debug)]
-pub struct SourceLocation<'a> {
-    original: &'a Path,
-    real: PathBuf,
-    missing: Option<(PathBuf, io::Error)>,
-    #[cfg(windows)]
-    handle: Option<fs::File>,
-    #[cfg(windows)]
-    deferred_error: Option<io::Error>,
-}
-
-impl<'a> SourceLocation<'a> {
-    /// Resolves a name or its existing prefix.
-    ///
-    /// # Errors
-    /// Returns an error if the location is uncertain.
-    pub fn resolve(path: &'a Path) -> io::Result<Self> {
-        #[cfg(windows)]
-        {
-            Self::resolve_with_budget(path, &ProbeBudget::system())
-        }
-        #[cfg(not(windows))]
-        {
-            if !path.is_absolute() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "the path must be absolute",
-                ));
-            }
-            let (real, missing) = match path.canonicalize() {
-                Ok(real) => (real, None),
-                Err(error) if unresolved(&error) => {
-                    let (base, name) =
-                        missing_location(path, is_loop(&error)).map_err(|_| protected())?;
-                    (name, Some((base, error)))
-                }
-                Err(error) => return Err(error),
-            };
-            Ok(Self {
-                original: path,
-                real,
-                missing,
-            })
-        }
-    }
-
-    #[cfg(windows)]
-    fn resolve_with_budget(path: &'a Path, budget: &ProbeBudget<'_>) -> io::Result<Self> {
-        if !path.is_absolute() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the path must be absolute",
-            ));
-        }
-        let (mut handle, mut deferred_error) = (None, None);
-        let resolved =
-            open_source_for_location_bounded(path, budget).map(|(file, real, deferred)| {
-                handle = Some(file);
-                deferred_error = deferred;
-                real
-            });
-        let (real, missing) = match resolved {
-            Ok(real) => (real, None),
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => return Err(probe_timed_out()),
-            Err(error) if unresolved(&error) => {
-                let (base, name) =
-                    missing_location_windows_bounded(path, budget).map_err(|err| {
-                        if err.kind() == io::ErrorKind::TimedOut {
-                            probe_timed_out()
-                        } else {
-                            protected()
-                        }
-                    })?;
-                (name, Some((base, error)))
-            }
-            Err(error) => return Err(error),
-        };
-        Ok(Self {
-            original: path,
-            real,
-            missing,
-            handle,
-            deferred_error,
-        })
-    }
-
-    /// The candidate for receiving-checkout selection.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.real
-    }
-
-    #[cfg(not(windows))]
-    fn into_admitted(self, check_single_link: bool) -> io::Result<AdmittedSource> {
-        if let Some((_, error)) = self.missing {
-            return Err(error);
-        }
-        if check_single_link {
-            check_link_count_path(&self.real)?;
-        }
-        Ok(AdmittedSource { path: self.real })
-    }
-
-    #[cfg(windows)]
-    fn into_admitted_with_budget(
-        self,
-        check_single_link: bool,
-        budget: &ProbeBudget<'_>,
-    ) -> io::Result<AdmittedSource> {
-        if let Some(error) = self.deferred_error {
-            return Err(error);
-        }
-        if let Some((_, error)) = self.missing {
-            return Err(error);
-        }
-        let handle = self.handle.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::PermissionDenied, "missing source handle")
-        })?;
-        let real = self.real;
-        let lane = classify_no_follow_lane(&real);
-        let (handle, id, real) = budget.run_bounded_in(lane, move || {
-            check_handle_identity(&handle, check_single_link)?;
-            if !is_unnamed_source_stream(&handle, &real)? {
-                return Err(protected());
-            }
-            let id = crate::win_fs::file_identity(&handle)?.stable_id()?;
-            Ok((handle, id, real))
-        })?;
-        Ok(AdmittedSource {
-            path: real,
-            _handle: handle,
-            id,
-        })
-    }
-
-    #[cfg(windows)]
-    fn verify_existing_with_budget(self, budget: &ProbeBudget<'_>) -> io::Result<PathBuf> {
-        self.into_admitted_with_budget(true, budget)
-            .map(AdmittedSource::into_path)
-    }
-
-    #[cfg(any(not(windows), test))]
-    fn verify_existing(self) -> io::Result<PathBuf> {
-        #[cfg(windows)]
-        {
-            self.verify_existing_with_budget(&ProbeBudget::system())
-        }
-        #[cfg(not(windows))]
-        {
-            self.into_admitted(true).map(AdmittedSource::into_path)
-        }
-    }
-
-    /// Applies source policy for an attachment request and retains handle identity.
-    ///
-    /// # Errors
-    /// Returns an error if the source cannot be admitted.
-    pub fn admit_attachment(
-        self,
-        fleet_home: &Path,
-        session: crate::SessionId,
-    ) -> io::Result<AdmittedSource> {
-        let home = std::env::home_dir().ok_or_else(protected)?;
-        self.admit_attachment_in(fleet_home, &home, session, &PolicyOps::system())
-    }
-
-    fn admit_attachment_in(
-        self,
-        fleet_home: &Path,
-        home: &Path,
-        session: crate::SessionId,
-        ops: &PolicyOps<'_>,
-    ) -> io::Result<AdmittedSource> {
-        #[cfg(windows)]
-        {
-            let budget = ProbeBudget::from_ops(ops);
-            let policy = source_policy_with_budget(
-                &self,
-                fleet_home,
-                home,
-                None,
-                Some(session),
-                ops,
-                &budget,
-            );
-            map_attachment_policy_error(policy, true)?;
-            self.into_admitted_with_budget(false, &budget)
-        }
-        #[cfg(not(windows))]
-        {
-            let policy = source_policy_with(&self, fleet_home, home, None, Some(session), ops);
-            map_attachment_policy_error(policy, false)?;
-            self.into_admitted(false)
-        }
-    }
-
-    /// Applies source policy for an attachment request.
-    ///
-    /// # Errors
-    /// Returns an error if the source cannot be admitted.
-    pub fn attachment(self, fleet_home: &Path, session: crate::SessionId) -> io::Result<PathBuf> {
-        self.admit_attachment(fleet_home, session)
-            .map(AdmittedSource::into_path)
-    }
-
-    /// Returns the admitted reference retaining handle identity, or none for an authorized literal.
-    ///
-    /// # Errors
-    /// Returns an error when source policy refuses the location.
-    pub fn admit_reference(
-        self,
-        fleet_home: &Path,
-        checkout: Option<&Path>,
-    ) -> io::Result<Option<AdmittedSource>> {
-        #[cfg(windows)]
-        {
-            self.admit_reference_with_budget(fleet_home, checkout, &ProbeBudget::system())
-        }
-        #[cfg(not(windows))]
-        {
-            let home = std::env::home_dir().ok_or_else(protected)?;
-            source_policy(&self, fleet_home, &home, checkout, None)?;
-            if let Some((base, _)) = &self.missing {
-                reference_mount(base)?;
-                return Ok(None);
-            }
-            let admitted = self.into_admitted(true)?;
-            reference_mount(admitted.path())?;
-            Ok(Some(admitted))
-        }
-    }
-
-    #[cfg(windows)]
-    fn admit_reference_with_budget(
-        self,
-        fleet_home: &Path,
-        checkout: Option<&Path>,
-        budget: &ProbeBudget<'_>,
-    ) -> io::Result<Option<AdmittedSource>> {
-        let home = std::env::home_dir().ok_or_else(protected)?;
-        source_policy_with_budget(
-            &self,
-            fleet_home,
-            &home,
-            checkout,
-            None,
-            &PolicyOps::system(),
-            budget,
-        )?;
-        if let Some((base, _)) = &self.missing {
-            reference_mount(base)?;
-            return Ok(None);
-        }
-        let admitted = self.into_admitted_with_budget(true, budget)?;
-        reference_mount(admitted.path())?;
-        Ok(Some(admitted))
-    }
-
-    /// Returns the admitted reference or none for an authorized literal.
-    ///
-    /// # Errors
-    /// Returns an error when source policy refuses the location.
-    pub fn reference(
-        self,
-        fleet_home: &Path,
-        checkout: Option<&Path>,
-    ) -> io::Result<Option<PathBuf>> {
-        Ok(self
-            .admit_reference(fleet_home, checkout)?
-            .map(AdmittedSource::into_path))
-    }
-}
-
-fn map_attachment_policy_error(result: io::Result<()>, keep_native: bool) -> io::Result<()> {
-    if keep_native {
-        result
-    } else {
-        result.map_err(|_| protected())
-    }
-}
-
 #[cfg(windows)]
 const WINDOWS_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -1169,6 +701,474 @@ fn windows_lookup_ancestors_probe(
     run_bounded_probe_until(lane, active_probe_deadline(), move || {
         windows_lookup_ancestors(&owned, cloned.as_ref())
     })
+}
+
+/// Validates an absolute attachment or reference path without reading file contents.
+///
+/// # Errors
+/// Refuses an unresolved path or home, and any path into a protected store.
+pub fn checked_path(path: &Path, fleet_home: &Path) -> io::Result<PathBuf> {
+    let home = std::env::home_dir().ok_or_else(|| io::Error::other("user home unavailable"))?;
+    check_in_home(path, fleet_home, &home, None)
+}
+
+/// Checks a reference for the checkout selected by the session registry.
+///
+/// # Errors
+/// Returns an error for unresolved paths, protected stores, and unsupported mounts.
+pub fn checked_reference(
+    path: &Path,
+    fleet_home: &Path,
+    checkout: Option<&Path>,
+) -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        let budget = ProbeBudget::system();
+        SourceLocation::resolve_with_budget(path, &budget)?
+            .admit_reference_with_budget(fleet_home, checkout, &budget)?
+            .map(AdmittedSource::into_path)
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+    #[cfg(not(windows))]
+    {
+        SourceLocation::resolve(path)?
+            .reference(fleet_home, checkout)?
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+}
+
+#[cfg_attr(
+    not(unix),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "matches the Unix signature while non-Unix mount checks are unimplemented"
+    )
+)]
+fn reference_mount(real: &Path) -> io::Result<()> {
+    #[cfg(not(unix))]
+    let _ = real;
+    #[cfg(unix)]
+    if ["/dev", "/proc", "/sys"]
+        .iter()
+        .any(|root| real.starts_with(root))
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let name = rustix::fs::statfs(real)?
+            .f_fstypename
+            .map(|byte| byte.to_ne_bytes()[0]);
+        if matches!(
+            name.split(|byte| *byte == 0).next(),
+            Some(b"devfs" | b"fdesc" | b"procfs" | b"kernfs")
+        ) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::OFlags;
+        let file = open_without_links(real, OFlags::PATH)?;
+        if file.metadata()?.file_type().is_symlink() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        check_filesystem(&file)?;
+    }
+    Ok(())
+}
+
+fn check_in_home(
+    path: &Path,
+    fleet_home: &Path,
+    home: &Path,
+    checkout: Option<&Path>,
+) -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        let budget = ProbeBudget::system();
+        let location = SourceLocation::resolve_with_budget(path, &budget)?;
+        source_policy_with_budget(
+            &location,
+            fleet_home,
+            home,
+            checkout,
+            None,
+            &PolicyOps::system(),
+            &budget,
+        )?;
+        location.verify_existing_with_budget(&budget)
+    }
+    #[cfg(not(windows))]
+    {
+        let location = SourceLocation::resolve(path)?;
+        source_policy(&location, fleet_home, home, checkout, None)?;
+        location.verify_existing()
+    }
+}
+
+/// A policy-admitted attachment or reference source retaining Windows handle identity.
+#[derive(Debug)]
+pub struct AdmittedSource {
+    path: PathBuf,
+    #[cfg(windows)]
+    _handle: fs::File,
+    #[cfg(windows)]
+    id: crate::win_fs::StableFileId,
+}
+
+impl AdmittedSource {
+    /// The canonical path admitted by source policy.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Consumes the admitted source and returns its canonical path.
+    #[must_use]
+    pub fn into_path(self) -> PathBuf {
+        self.path
+    }
+
+    /// Verifies that an opened handle matches the admitted Windows file identity.
+    ///
+    /// # Errors
+    /// Returns an error if the handle no longer matches the admitted file identity.
+    pub fn verify_file(&self, file: &fs::File) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            self.verify_file_with_budget(file, &ProbeBudget::system())
+        }
+        #[cfg(not(windows))]
+        {
+            if !self.path.is_absolute() {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let _ = file;
+            Ok(())
+        }
+    }
+
+    #[cfg(windows)]
+    fn verify_file_with_budget(&self, file: &fs::File, budget: &ProbeBudget<'_>) -> io::Result<()> {
+        if !self.path.is_absolute() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let opened_id = bounded_file_identity(file, &self.path, budget)?
+            .stable_id()
+            .map_err(|_| io::Error::other("attachment changed before it was opened"))?;
+        if opened_id != self.id {
+            return Err(io::Error::other("attachment changed before it was opened"));
+        }
+        Ok(())
+    }
+
+    /// Opens the admitted regular file and verifies its identity before returning.
+    ///
+    /// # Errors
+    /// Returns an error for links, non-regular files, identity changes, or OS errors.
+    pub fn open_regular(&self) -> io::Result<fs::File> {
+        #[cfg(windows)]
+        {
+            let budget = ProbeBudget::system();
+            self.open_regular_with_budget(&budget)
+        }
+        #[cfg(not(windows))]
+        {
+            let file = open_regular(&self.path)?;
+            self.verify_file(&file)?;
+            Ok(file)
+        }
+    }
+
+    #[cfg(windows)]
+    fn open_regular_with_budget(&self, budget: &ProbeBudget<'_>) -> io::Result<fs::File> {
+        let file = open_regular_with_budget(&self.path, budget)?;
+        self.verify_file_with_budget(&file, budget)?;
+        Ok(file)
+    }
+}
+
+/// A candidate location for attachment source policy.
+#[derive(Debug)]
+pub struct SourceLocation<'a> {
+    original: &'a Path,
+    real: PathBuf,
+    missing: Option<(PathBuf, io::Error)>,
+    #[cfg(windows)]
+    handle: Option<fs::File>,
+    #[cfg(windows)]
+    deferred_error: Option<io::Error>,
+}
+
+impl<'a> SourceLocation<'a> {
+    /// Resolves a name or its existing prefix.
+    ///
+    /// # Errors
+    /// Returns an error if the location is uncertain.
+    pub fn resolve(path: &'a Path) -> io::Result<Self> {
+        #[cfg(windows)]
+        {
+            Self::resolve_with_budget(path, &ProbeBudget::system())
+        }
+        #[cfg(not(windows))]
+        {
+            if !path.is_absolute() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the path must be absolute",
+                ));
+            }
+            let (real, missing) = match path.canonicalize() {
+                Ok(real) => (real, None),
+                Err(error) if unresolved(&error) => {
+                    let (base, name) =
+                        missing_location(path, is_loop(&error)).map_err(|_| protected())?;
+                    (name, Some((base, error)))
+                }
+                Err(error) => return Err(error),
+            };
+            Ok(Self {
+                original: path,
+                real,
+                missing,
+            })
+        }
+    }
+
+    #[cfg(windows)]
+    fn resolve_with_budget(path: &'a Path, budget: &ProbeBudget<'_>) -> io::Result<Self> {
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the path must be absolute",
+            ));
+        }
+        let (mut handle, mut deferred_error) = (None, None);
+        let resolved =
+            open_source_for_location_bounded(path, budget).map(|(file, real, deferred)| {
+                handle = Some(file);
+                deferred_error = deferred;
+                real
+            });
+        let (real, missing) = match resolved {
+            Ok(real) => (real, None),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => return Err(probe_timed_out()),
+            Err(error) if unresolved(&error) => {
+                let (base, name) =
+                    missing_location_windows_bounded(path, budget).map_err(|err| {
+                        if err.kind() == io::ErrorKind::TimedOut {
+                            probe_timed_out()
+                        } else {
+                            protected()
+                        }
+                    })?;
+                (name, Some((base, error)))
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            original: path,
+            real,
+            missing,
+            handle,
+            deferred_error,
+        })
+    }
+
+    /// The candidate for receiving-checkout selection.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.real
+    }
+
+    #[cfg(not(windows))]
+    fn into_admitted(self, check_single_link: bool) -> io::Result<AdmittedSource> {
+        if let Some((_, error)) = self.missing {
+            return Err(error);
+        }
+        if check_single_link {
+            check_link_count_path(&self.real)?;
+        }
+        Ok(AdmittedSource { path: self.real })
+    }
+
+    #[cfg(windows)]
+    fn into_admitted_with_budget(
+        self,
+        check_single_link: bool,
+        budget: &ProbeBudget<'_>,
+    ) -> io::Result<AdmittedSource> {
+        if let Some(error) = self.deferred_error {
+            return Err(error);
+        }
+        if let Some((_, error)) = self.missing {
+            return Err(error);
+        }
+        let handle = self.handle.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::PermissionDenied, "missing source handle")
+        })?;
+        let real = self.real;
+        let lane = classify_no_follow_lane(&real);
+        let (handle, id, real) = budget.run_bounded_in(lane, move || {
+            check_handle_identity(&handle, check_single_link)?;
+            if !is_unnamed_source_stream(&handle, &real)? {
+                return Err(protected());
+            }
+            let id = crate::win_fs::file_identity(&handle)?.stable_id()?;
+            Ok((handle, id, real))
+        })?;
+        Ok(AdmittedSource {
+            path: real,
+            _handle: handle,
+            id,
+        })
+    }
+
+    #[cfg(windows)]
+    fn verify_existing_with_budget(self, budget: &ProbeBudget<'_>) -> io::Result<PathBuf> {
+        self.into_admitted_with_budget(true, budget)
+            .map(AdmittedSource::into_path)
+    }
+
+    #[cfg(any(not(windows), test))]
+    fn verify_existing(self) -> io::Result<PathBuf> {
+        #[cfg(windows)]
+        {
+            self.verify_existing_with_budget(&ProbeBudget::system())
+        }
+        #[cfg(not(windows))]
+        {
+            self.into_admitted(true).map(AdmittedSource::into_path)
+        }
+    }
+
+    /// Applies source policy for an attachment request and retains handle identity.
+    ///
+    /// # Errors
+    /// Returns an error if the source cannot be admitted.
+    pub fn admit_attachment(
+        self,
+        fleet_home: &Path,
+        session: crate::SessionId,
+    ) -> io::Result<AdmittedSource> {
+        let home = std::env::home_dir().ok_or_else(protected)?;
+        self.admit_attachment_in(fleet_home, &home, session, &PolicyOps::system())
+    }
+
+    fn admit_attachment_in(
+        self,
+        fleet_home: &Path,
+        home: &Path,
+        session: crate::SessionId,
+        ops: &PolicyOps<'_>,
+    ) -> io::Result<AdmittedSource> {
+        #[cfg(windows)]
+        {
+            let budget = ProbeBudget::from_ops(ops);
+            let policy = source_policy_with_budget(
+                &self,
+                fleet_home,
+                home,
+                None,
+                Some(session),
+                ops,
+                &budget,
+            );
+            map_attachment_policy_error(policy, true)?;
+            self.into_admitted_with_budget(false, &budget)
+        }
+        #[cfg(not(windows))]
+        {
+            let policy = source_policy_with(&self, fleet_home, home, None, Some(session), ops);
+            map_attachment_policy_error(policy, false)?;
+            self.into_admitted(false)
+        }
+    }
+
+    /// Applies source policy for an attachment request.
+    ///
+    /// # Errors
+    /// Returns an error if the source cannot be admitted.
+    pub fn attachment(self, fleet_home: &Path, session: crate::SessionId) -> io::Result<PathBuf> {
+        self.admit_attachment(fleet_home, session)
+            .map(AdmittedSource::into_path)
+    }
+
+    /// Returns the admitted reference retaining handle identity, or none for an authorized literal.
+    ///
+    /// # Errors
+    /// Returns an error when source policy refuses the location.
+    pub fn admit_reference(
+        self,
+        fleet_home: &Path,
+        checkout: Option<&Path>,
+    ) -> io::Result<Option<AdmittedSource>> {
+        #[cfg(windows)]
+        {
+            self.admit_reference_with_budget(fleet_home, checkout, &ProbeBudget::system())
+        }
+        #[cfg(not(windows))]
+        {
+            let home = std::env::home_dir().ok_or_else(protected)?;
+            source_policy(&self, fleet_home, &home, checkout, None)?;
+            if let Some((base, _)) = &self.missing {
+                reference_mount(base)?;
+                return Ok(None);
+            }
+            let admitted = self.into_admitted(true)?;
+            reference_mount(admitted.path())?;
+            Ok(Some(admitted))
+        }
+    }
+
+    #[cfg(windows)]
+    fn admit_reference_with_budget(
+        self,
+        fleet_home: &Path,
+        checkout: Option<&Path>,
+        budget: &ProbeBudget<'_>,
+    ) -> io::Result<Option<AdmittedSource>> {
+        let home = std::env::home_dir().ok_or_else(protected)?;
+        source_policy_with_budget(
+            &self,
+            fleet_home,
+            &home,
+            checkout,
+            None,
+            &PolicyOps::system(),
+            budget,
+        )?;
+        if let Some((base, _)) = &self.missing {
+            reference_mount(base)?;
+            return Ok(None);
+        }
+        let admitted = self.into_admitted_with_budget(true, budget)?;
+        reference_mount(admitted.path())?;
+        Ok(Some(admitted))
+    }
+
+    /// Returns the admitted reference or none for an authorized literal.
+    ///
+    /// # Errors
+    /// Returns an error when source policy refuses the location.
+    pub fn reference(
+        self,
+        fleet_home: &Path,
+        checkout: Option<&Path>,
+    ) -> io::Result<Option<PathBuf>> {
+        Ok(self
+            .admit_reference(fleet_home, checkout)?
+            .map(AdmittedSource::into_path))
+    }
+}
+
+fn map_attachment_policy_error(result: io::Result<()>, keep_native: bool) -> io::Result<()> {
+    if keep_native {
+        result
+    } else {
+        result.map_err(|_| protected())
+    }
 }
 
 #[cfg(windows)]
