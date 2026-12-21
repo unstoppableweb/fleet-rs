@@ -73,6 +73,7 @@
 //! and flushed by a timer task (trailing-edge debounce capped by `max_wait`)
 //! as at most three messages per batch.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -232,13 +233,13 @@ enum Hit {
 /// Files inside an admin dir whose change marks the worktree dirty.
 const WATCHED_ADMIN_FILES: &[&str] = &["HEAD", "index", "ORIG_HEAD", "MERGE_HEAD"];
 
-fn strip_mirror_prefix(mirror: &Path, path: &Path) -> Option<PathBuf> {
+fn strip_mirror_prefix<'a>(mirror: &Path, path: &'a Path) -> Option<Cow<'a, Path>> {
     if let Ok(rel) = path.strip_prefix(mirror) {
-        return Some(rel.to_path_buf());
+        return Some(Cow::Borrowed(rel));
     }
     #[cfg(windows)]
     {
-        fleet_core::win_fs::strip_prefix_ci(path, mirror)
+        fleet_core::win_fs::strip_prefix_ci(path, mirror).map(Cow::Owned)
     }
     #[cfg(not(windows))]
     {
@@ -246,8 +247,13 @@ fn strip_mirror_prefix(mirror: &Path, path: &Path) -> Option<PathBuf> {
     }
 }
 
+#[cfg(test)]
 fn classify(mirror: &Path, path: &Path, layout: Layout) -> Option<Hit> {
     let rel = strip_mirror_prefix(mirror, path)?;
+    classify_rel(&rel, layout)
+}
+
+fn classify_rel(rel: &Path, layout: Layout) -> Option<Hit> {
     let mut comps = rel.components().map(|c| c.as_os_str().to_str());
     match comps.next()?? {
         // The main checkout's git state lives in the common directory itself.
@@ -276,7 +282,7 @@ fn classify(mirror: &Path, path: &Path, layout: Layout) -> Option<Hit> {
             }
         }
         // Local commits only wake explicit comparison-base dependents.
-        "refs" if path.extension().is_some_and(|e| e == "lock") => None,
+        "refs" if rel.extension().is_some_and(|e| e == "lock") => None,
         "refs" if matches!(comps.next(), Some(Some("remotes"))) => Some(Hit::Refs),
         "refs" => {
             let raw = rel.to_str()?;
@@ -602,16 +608,17 @@ impl Shared {
                             }
                             continue;
                         }
-                        if let Some(rel) = strip_mirror_prefix(&self.mirror, path) {
-                            let root = Roots::of(&rel).0;
-                            let previous = self.delivered.fetch_or(root, Ordering::Release);
-                            let first_delivery = previous & root == 0;
-                            if first_delivery && previous & RESCAN_ON_FIRST_DELIVERY != 0 {
-                                p.overflow = true;
-                                touched = true;
-                            }
+                        let Some(rel) = strip_mirror_prefix(&self.mirror, path) else {
+                            continue;
+                        };
+                        let root = Roots::of(&rel).0;
+                        let previous = self.delivered.fetch_or(root, Ordering::Release);
+                        let first_delivery = previous & root == 0;
+                        if first_delivery && previous & RESCAN_ON_FIRST_DELIVERY != 0 {
+                            p.overflow = true;
+                            touched = true;
                         }
-                        match classify(&self.mirror, path, self.layout) {
+                        match classify_rel(&rel, self.layout) {
                             Some(Hit::Worktree(name)) => {
                                 p.dirty.insert(name);
                                 touched = true;
@@ -1690,5 +1697,31 @@ mod tests {
         }
         assert!(saw_wt1, "expected WorktreesDirty([\"wt1\"]) past MAX_PATH");
         drop(watcher);
+    }
+
+    #[test]
+    fn strip_mirror_prefix_borrows_ordinary_paths_and_normalizes_windows_fallback() {
+        let mirror = Path::new("/m/p.git");
+        let exact = Path::new("/m/p.git/worktrees/wt1/HEAD");
+        assert!(matches!(
+            strip_mirror_prefix(mirror, exact),
+            Some(Cow::Borrowed(rel)) if rel == Path::new("worktrees/wt1/HEAD")
+        ));
+        assert!(strip_mirror_prefix(mirror, Path::new("/other/worktrees/wt1/HEAD")).is_none());
+
+        #[cfg(windows)]
+        {
+            let win_mirror = Path::new(r"\\?\C:\Fleet\Mirror.git");
+            let win_exact = Path::new(r"\\?\C:\Fleet\Mirror.git\worktrees\wt1\HEAD");
+            assert!(matches!(
+                strip_mirror_prefix(win_mirror, win_exact),
+                Some(Cow::Borrowed(rel)) if rel == Path::new(r"worktrees\wt1\HEAD")
+            ));
+            let win_fallback = Path::new(r"c:\fleet\mirror.git\worktrees\wt1\HEAD");
+            assert!(matches!(
+                strip_mirror_prefix(win_mirror, win_fallback),
+                Some(Cow::Owned(ref rel)) if rel == Path::new(r"worktrees\wt1\HEAD")
+            ));
+        }
     }
 }

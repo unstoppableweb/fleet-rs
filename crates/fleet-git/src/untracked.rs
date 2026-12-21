@@ -25,6 +25,7 @@ const MAX_UNTRACKED_LINES: u32 = 100_000;
 pub(crate) struct UntrackedSummary {
     pub(crate) delta: LineDelta,
     pub(crate) capped: bool,
+    pub(crate) cacheable: bool,
 }
 
 /// Returns `None` when the raw status paths are too broad, a collapsed
@@ -211,6 +212,7 @@ pub(crate) fn count_untracked(worktree: &Path, paths: &[u8]) -> UntrackedSummary
     let mut summary = UntrackedSummary {
         delta: LineDelta::default(),
         capped: false,
+        cacheable: true,
     };
     let mut paths = paths
         .split(|&byte| byte == 0)
@@ -220,6 +222,7 @@ pub(crate) fn count_untracked(worktree: &Path, paths: &[u8]) -> UntrackedSummary
         let file = count_file(&worktree.join(relative));
         summary.delta.files = summary.delta.files.saturating_add(file.delta.files);
         summary.capped |= file.capped;
+        summary.cacheable &= file.cacheable;
         let lines = file.delta.added;
         let remaining = MAX_UNTRACKED_LINES.saturating_sub(summary.delta.added);
         if lines >= remaining {
@@ -236,21 +239,38 @@ pub(crate) fn count_untracked(worktree: &Path, paths: &[u8]) -> UntrackedSummary
 }
 
 fn count_file(path: &Path) -> UntrackedSummary {
-    let before = fs::symlink_metadata(path).ok();
-    let regular = before.as_ref().is_some_and(fs::Metadata::is_file);
+    let Ok(before) = fs::symlink_metadata(path) else {
+        return UntrackedSummary {
+            delta: LineDelta::default(),
+            capped: true,
+            cacheable: false,
+        };
+    };
+    if !before.is_file() {
+        return UntrackedSummary {
+            delta: LineDelta::default(),
+            capped: true,
+            cacheable: true,
+        };
+    }
     let mut summary = UntrackedSummary {
         delta: LineDelta {
-            files: u32::from(regular),
+            files: 1,
             ..LineDelta::default()
         },
         capped: true,
+        cacheable: true,
     };
-    if let Some(before) =
-        before.filter(|metadata| regular && metadata.len() <= MAX_UNTRACKED_FILE_SIZE)
-        && let Ok(lines) = read_regular_file(path, &before)
-    {
-        summary.delta.added = lines;
-        summary.capped = false;
+    if before.len() <= MAX_UNTRACKED_FILE_SIZE {
+        match read_regular_file(path, &before) {
+            Ok(lines) => {
+                summary.delta.added = lines;
+                summary.capped = false;
+            }
+            Err(_) => {
+                summary.cacheable = false;
+            }
+        }
     }
     summary
 }
@@ -588,6 +608,98 @@ mod tests {
                 .is_none()
         );
         fs::remove_dir(&junc)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_sharing_violation_does_not_cache_partial_untracked_count()
+    -> std::io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let tmp = tempfile::tempdir()?;
+        let git = |args: &[&str]| -> std::io::Result<()> {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(tmp.path())
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()?;
+            assert!(status.success(), "git {args:?} failed");
+            Ok(())
+        };
+        git(&["init"])?;
+        git(&["commit", "--allow-empty", "-m", "init"])?;
+
+        let path = tmp.path().join("note.txt");
+        fs::write(&path, b"a\nb\nc")?;
+
+        let runner = crate::GitRunner::new(crate::RunnerConfig::default());
+        let exclusive = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&path)?;
+
+        // Metadata fingerprint succeeds via FILE_READ_ATTRIBUTES while content open hits sharing violation.
+        assert!(
+            fingerprint(tmp.path(), None, b"? note.txt\0", None)
+                .expect("valid porcelain")
+                .is_some()
+        );
+        let (first, cache1) = crate::status::status_with_diff(
+            &runner,
+            tmp.path(),
+            crate::Priority::Interactive,
+            crate::diffstat::DiffInputs {
+                base: None,
+                previous_diff: None,
+                cache: crate::diffstat::DiffCache::default(),
+            },
+        )
+        .await
+        .expect("first scan");
+        let first_diff = first.diff.expect("first diff");
+        assert_eq!(first_diff.uncommitted.added, 0);
+        assert!(first_diff.untracked_capped);
+        assert!(cache1.uncommitted.is_none());
+
+        drop(exclusive);
+
+        let (second, cache2) = crate::status::status_with_diff(
+            &runner,
+            tmp.path(),
+            crate::Priority::Interactive,
+            crate::diffstat::DiffInputs {
+                base: None,
+                previous_diff: Some(first_diff),
+                cache: cache1,
+            },
+        )
+        .await
+        .expect("second scan");
+        let second_diff = second.diff.expect("second diff");
+        assert_eq!(second_diff.uncommitted.added, 3);
+        assert!(!second_diff.untracked_capped);
+        assert!(cache2.uncommitted.is_some());
+
+        // Intentional size limits remain capped and cacheable.
+        let big = tmp.path().join("big.bin");
+        fs::write(
+            &big,
+            vec![b'x'; usize::try_from(MAX_UNTRACKED_FILE_SIZE).unwrap() + 1],
+        )?;
+        let big_summary = count_untracked(tmp.path(), b"big.bin\0");
+        assert!(big_summary.capped);
+        assert!(big_summary.cacheable);
         Ok(())
     }
 }
