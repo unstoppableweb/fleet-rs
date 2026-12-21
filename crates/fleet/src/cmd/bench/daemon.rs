@@ -190,32 +190,74 @@ pub(super) fn connect_options(name: &str) -> ConnectOptions {
         .request_timeout(Some(Duration::from_secs(120)))
 }
 
+/// Prepares a new or empty benchmark data root and writes `config.toml`.
+#[allow(
+    clippy::disallowed_types,
+    reason = "standalone fleet bench is not a test fixture"
+)]
+fn prepare_bench_home(opts: &DaemonOpts) -> Result<(Option<TempDir>, PathBuf)> {
+    let (tmp, home) = if let Some(dir) = &opts.dir {
+        // The bench writes `config.toml` and its run files here: never
+        // into a directory that already holds something (a real
+        // `$FLEET_HOME`, say).
+        if std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some()) {
+            bail!(
+                "--dir {} is not empty; pass an empty or new directory",
+                dir.display()
+            );
+        }
+        #[cfg(windows)]
+        fleet_core::win_ipc_acl::ensure_private_empty_dir(dir)
+            .with_context(|| format!("prepare private benchmark directory {}", dir.display()))?;
+        #[cfg(not(windows))]
+        std::fs::create_dir_all(dir)?;
+        (None, dir.clone())
+    } else {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "standalone fleet bench is not a test fixture"
+        )]
+        let tmp = tempfile::Builder::new().prefix("flb").tempdir()?;
+        let home = tmp.path().to_owned();
+        #[cfg(windows)]
+        fleet_core::win_ipc_acl::ensure_private_empty_dir(&home)
+            .with_context(|| format!("prepare private benchmark directory {}", home.display()))?;
+        (Some(tmp), home)
+    };
+    #[cfg(windows)]
+    {
+        use std::io::Write as _;
+
+        let mut cfg = fleet_core::win_ipc_acl::create_private_file_new(&home.join("config.toml"))
+            .context("create benchmark config.toml")?;
+        cfg.write_all(opts.config_toml().as_bytes())
+            .context("write benchmark config.toml")?;
+    }
+    #[cfg(not(windows))]
+    std::fs::write(home.join("config.toml"), opts.config_toml())?;
+    Ok((tmp, home))
+}
+
+fn create_daemon_stderr(home: &Path) -> Result<std::fs::File> {
+    #[cfg(windows)]
+    {
+        let file = fleet_core::win_ipc_acl::open_private_file(&home.join("fleetd.stderr"), true)
+            .context("create the daemon's stderr file")?;
+        file.set_len(0)
+            .context("truncate the daemon's stderr file")?;
+        Ok(file)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::File::create(home.join("fleetd.stderr")).context("create the daemon's stderr file")
+    }
+}
+
 impl BenchDaemon {
     /// Writes the config, starts `fleetd` and waits until it answers.
     /// Returns the daemon and how long the start took (spawn to first ping).
     pub(super) async fn start(opts: DaemonOpts) -> Result<(Self, Duration)> {
-        let (tmp, home) = if let Some(dir) = &opts.dir {
-            // The bench writes `config.toml` and its run files here: never
-            // into a directory that already holds something (a real
-            // `$FLEET_HOME`, say).
-            if std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some()) {
-                bail!(
-                    "--dir {} is not empty; pass an empty or new directory",
-                    dir.display()
-                );
-            }
-            std::fs::create_dir_all(dir)?;
-            (None, dir.clone())
-        } else {
-            #[allow(
-                clippy::disallowed_methods,
-                reason = "standalone fleet bench is not a test fixture"
-            )]
-            let tmp = tempfile::Builder::new().prefix("flb").tempdir()?;
-            let home = tmp.path().to_owned();
-            (Some(tmp), home)
-        };
-        std::fs::write(home.join("config.toml"), opts.config_toml())?;
+        let (tmp, home) = prepare_bench_home(&opts)?;
         let fleetd = resolve_fleetd(opts.fleetd.as_deref())?;
         // macOS verifies a binary the first time it runs (about a second for
         // a fresh build); that is not the daemon's startup time.
@@ -241,8 +283,7 @@ impl BenchDaemon {
     }
 
     async fn spawn(&mut self) -> Result<Duration> {
-        let stderr = std::fs::File::create(self.paths.home.join("fleetd.stderr"))
-            .context("create the daemon's stderr file")?;
+        let stderr = create_daemon_stderr(&self.paths.home)?;
         let mut cmd = Command::new(&self.fleetd);
         cmd.arg("--home")
             .arg(&self.paths.home)
@@ -645,7 +686,9 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn stop_blocking_terminates_a_running_child() {
-        let mut child = Command::new("findstr.exe")
+        let findstr =
+            fleet_core::win_fs::system_executable("findstr.exe").expect("resolve findstr.exe");
+        let mut child = Command::new(findstr)
             .arg("$^")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -672,14 +715,16 @@ mod tests {
             .spawn()
             .expect("spawn sleep");
         #[cfg(windows)]
-        let mut orphan = std::process::Command::new("findstr.exe")
-            .arg("$^")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .expect("spawn findstr");
+        let mut orphan = std::process::Command::new(
+            fleet_core::win_fs::system_executable("findstr.exe").expect("resolve findstr.exe"),
+        )
+        .arg("$^")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .expect("spawn findstr");
         let pid = orphan.id();
         let registry = OrphanRegistry::in_run_dir(run_dir.path()).expect("registry");
         registry.record(OrphanRecord::for_pid(pid, pid, "bench-test"));
@@ -833,5 +878,68 @@ mod tests {
         assert_eq!(SHUTDOWN_TO_EXIT_LABEL, "RPC shutdown to exit");
         assert!(SHUTDOWN_TO_EXIT_PARKS_LABEL.starts_with("RPC shutdown to exit"));
         assert!(SHUTDOWN_TO_EXIT_FLUSH_LABEL.starts_with("RPC shutdown to exit"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_bench_dir_prepares_private_root_before_writing_files() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let shared_parent = base.path().join("shared_parent");
+        std::fs::create_dir(&shared_parent).expect("create shared parent");
+        let owner_sid =
+            fleet_core::win_ipc_acl::current_user_sid_string().expect("current user sid");
+        let icacls =
+            fleet_core::win_fs::system_executable("icacls.exe").expect("resolve icacls.exe");
+        let grant_owner = format!("*{owner_sid}:(OI)(CI)F");
+        let out = std::process::Command::new(&icacls)
+            .arg(&shared_parent)
+            .args([
+                "/inheritance:r",
+                "/grant:r",
+                &grant_owner,
+                "*S-1-1-0:(OI)(CI)R",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .expect("run icacls");
+        assert!(
+            out.status.success(),
+            "icacls failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Control: writing files before securing the inherited foreign-read dir causes
+        // fleetd's private data-root check to refuse it.
+        let unsecured = shared_parent.join("unsecured");
+        std::fs::create_dir(&unsecured).expect("create unsecured dir");
+        std::fs::write(unsecured.join("config.toml"), "[claude]\nenabled = false\n")
+            .expect("write unsecured config");
+        let control_err = fleet_daemon::config::Paths::new(&unsecured)
+            .create_private_dirs()
+            .expect_err("unsecured non-empty dir with foreign read must be refused by fleetd");
+        assert_eq!(control_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // Target: preparing the empty inherited dir first secures it before config.toml
+        // and fleetd.stderr are created, so fleetd's private data-root setup succeeds.
+        let bench_dir = shared_parent.join("bench_home");
+        std::fs::create_dir(&bench_dir).expect("create empty bench dir");
+        let opts = DaemonOpts {
+            dir: Some(bench_dir.clone()),
+            ..DaemonOpts::default()
+        };
+        let (tmp, home) = prepare_bench_home(&opts).expect("prepare bench home");
+        assert!(tmp.is_none());
+        assert_eq!(home, bench_dir);
+        let stderr = create_daemon_stderr(&home).expect("create daemon stderr");
+        drop(stderr);
+        assert!(home.join("config.toml").is_file());
+        assert!(home.join("fleetd.stderr").is_file());
+
+        fleet_daemon::config::Paths::new(&home)
+            .create_private_dirs()
+            .expect("fleetd accepts prepared bench data root");
     }
 }

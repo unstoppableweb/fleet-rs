@@ -572,7 +572,7 @@ impl HarnessDriver for FakeDriver {
                     "cat",
                 );
                 #[cfg(windows)]
-                let (spawn_spec, program_name) = windows_fake_child_spec(spec.session, policy);
+                let (spawn_spec, program_name) = windows_fake_child_spec(spec.session, policy)?;
                 #[cfg(not(any(target_os = "macos", windows)))]
                 let (spawn_spec, program_name) = (
                     SpawnSpec::new("cat")
@@ -647,16 +647,24 @@ impl HarnessDriver for FakeDriver {
 }
 
 #[cfg(windows)]
-fn windows_fake_child_spec(session: SessionId, policy: EnvPolicy) -> (SpawnSpec, &'static str) {
+fn windows_fake_child_spec(
+    session: SessionId,
+    policy: EnvPolicy,
+) -> Result<(SpawnSpec, &'static str), HarnessError> {
+    let findstr =
+        fleet_core::win_fs::system_executable("findstr.exe").map_err(|e| HarnessError::Launch {
+            program: "findstr.exe".into(),
+            message: e.to_string(),
+        })?;
     // `findstr.exe $^` waits quietly on piped stdin without spawning a
     // console and exits as soon as stdin closes.
-    (
-        SpawnSpec::new("findstr.exe")
+    Ok((
+        SpawnSpec::new(findstr)
             .arg("$^")
             .env(policy)
             .label(format!("fake-{session}")),
         "findstr.exe",
-    )
+    ))
 }
 
 #[cfg(target_os = "macos")]
@@ -2565,18 +2573,14 @@ mod tests {
     #[tokio::test]
     async fn windows_proc_child_exits_when_stdin_closes() {
         let sup = Supervisor::new();
-        let system32 = std::path::PathBuf::from(
-            std::env::var_os("SYSTEMROOT").expect("SYSTEMROOT is set on Windows"),
-        )
-        .join("System32");
         let policy = EnvPolicy::allowlist(
             fleet_proc::SAFE_ENV_ALLOWLIST
                 .iter()
                 .copied()
                 .chain(["SYSTEMROOT", "WINDIR"]),
         )
-        .set("PATH", &system32);
-        let (spawn_spec, program) = windows_fake_child_spec(SessionId::new(), policy);
+        .remove("PATH");
+        let (spawn_spec, program) = windows_fake_child_spec(SessionId::new(), policy).unwrap();
         assert_eq!(program, "findstr.exe");
         let mut child = sup.spawn(spawn_spec).unwrap();
         assert_eq!(sup.live_count(), 1);

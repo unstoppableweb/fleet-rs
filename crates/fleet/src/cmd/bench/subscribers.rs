@@ -384,6 +384,13 @@ async fn read_private_bytes_until(
     path: &std::path::Path,
     deadline: tokio::time::Instant,
 ) -> io::Result<Vec<u8>> {
+    struct CancelOnDrop(Arc<AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     const ERROR_SHARING_VIOLATION: i32 = 32;
     let timeout = || io::Error::new(io::ErrorKind::TimedOut, "runtime file read timed out");
     let mut delay = Duration::from_millis(2);
@@ -394,14 +401,22 @@ async fn read_private_bytes_until(
         }
         let std_dl = Instant::now() + deadline.saturating_duration_since(now);
         let owned = path.to_path_buf();
-        let read_fut = tokio::task::spawn_blocking(move || {
-            let active = || Instant::now() < std_dl;
-            read_private_bytes_checked(&owned, &active)
-        });
-        let Ok(joined) = tokio::time::timeout_at(deadline, read_fut).await else {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let _cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("bench-runtime-read".into())
+            .spawn(move || {
+                let active =
+                    || !worker_cancelled.load(Ordering::Acquire) && Instant::now() < std_dl;
+                let _ = tx.send(read_private_bytes_checked(&owned, &active));
+            })?;
+        let Ok(received) = tokio::time::timeout_at(deadline, rx).await else {
             return Err(timeout());
         };
-        let res = joined.map_err(|e| io::Error::other(format!("runtime file reader task: {e}")))?;
+        let res = received
+            .map_err(|_| io::Error::other("runtime file reader thread exited unexpectedly"))?;
         match res {
             Err(err)
                 if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
