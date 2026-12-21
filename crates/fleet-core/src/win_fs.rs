@@ -1424,18 +1424,48 @@ pub fn strip_verbatim(path: &str) -> String {
     }
 }
 
-fn eq_wide_ci(a: &[u16], b: &[u16]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    if a.is_empty() {
-        return true;
-    }
-    let Ok(n) = i32::try_from(a.len()) else {
-        return false;
+fn compare_wide_ordinal_ci(a: &[u16], b: &[u16]) -> i32 {
+    let (Ok(la), Ok(lb)) = (i32::try_from(a.len()), i32::try_from(b.len())) else {
+        return 0;
     };
-    // SAFETY: `a` and `b` both hold `n` valid UTF-16 code units; `CSTR_EQUAL` is `2`.
-    unsafe { CompareStringOrdinal(a.as_ptr(), n, b.as_ptr(), n, 1) == 2 }
+    // SAFETY: `a` and `b` hold `la` and `lb` valid UTF-16 code units; `CompareStringOrdinal`
+    // returns `1` (`CSTR_LESS_THAN`), `2` (`CSTR_EQUAL`), or `3` (`CSTR_GREATER_THAN`).
+    unsafe { CompareStringOrdinal(a.as_ptr(), la, b.as_ptr(), lb, 1) }
+}
+
+fn cmp_wide_ci_with(
+    a: &[u16],
+    b: &[u16],
+    max_len: usize,
+    compare: impl FnOnce(&[u16], &[u16]) -> i32,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if a.is_empty() || b.is_empty() {
+        return a.len().cmp(&b.len());
+    }
+    if a.len() > max_len || b.len() > max_len {
+        return a.cmp(b);
+    }
+    match compare(a, b) {
+        1 => Ordering::Less,
+        2 => Ordering::Equal,
+        3 => Ordering::Greater,
+        _ => a.cmp(b),
+    }
+}
+
+fn eq_wide_ci_with(
+    a: &[u16],
+    b: &[u16],
+    max_len: usize,
+    compare: impl FnOnce(&[u16], &[u16]) -> i32,
+) -> bool {
+    a.len() == b.len() && cmp_wide_ci_with(a, b, max_len, compare).is_eq()
+}
+
+fn eq_wide_ci(a: &[u16], b: &[u16]) -> bool {
+    let limit = usize::try_from(i32::MAX).unwrap_or(usize::MAX);
+    eq_wide_ci_with(a, b, limit, compare_wide_ordinal_ci)
 }
 fn eq_wide_ci_checked(a: &[u16], b: &[u16], chk: Step<'_>) -> io::Result<bool> {
     if a.len() == b.len() && !a.is_empty() && i32::try_from(a.len()).is_ok() {
@@ -1745,21 +1775,8 @@ pub fn path_cmp_ci(a: &Path, b: &Path) -> std::cmp::Ordering {
 }
 
 fn cmp_wide_ci(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    if a.is_empty() || b.is_empty() {
-        return a.len().cmp(&b.len());
-    }
-    let (Ok(la), Ok(lb)) = (i32::try_from(a.len()), i32::try_from(b.len())) else {
-        return a.cmp(b);
-    };
-    // SAFETY: `a` and `b` hold `la` and `lb` valid UTF-16 code units; `CompareStringOrdinal`
-    // returns `1` (`CSTR_LESS_THAN`), `2` (`CSTR_EQUAL`), or `3` (`CSTR_GREATER_THAN`).
-    match unsafe { CompareStringOrdinal(a.as_ptr(), la, b.as_ptr(), lb, 1) } {
-        1 => Ordering::Less,
-        2 => Ordering::Equal,
-        3 => Ordering::Greater,
-        _ => a.cmp(b),
-    }
+    let limit = usize::try_from(i32::MAX).unwrap_or(usize::MAX);
+    cmp_wide_ci_with(a, b, limit, compare_wide_ordinal_ci)
 }
 
 #[cfg(test)]
@@ -2902,6 +2919,43 @@ pub(crate) mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+    }
+
+    #[test]
+    fn eq_wide_ci_agrees_with_cmp_wide_ci_on_fallback() {
+        use std::cmp::Ordering;
+
+        let empty: &[u16] = &[];
+        let upper = [u16::from(b'A'), u16::from(b'b'), u16::from(b'c')];
+        let lower = [u16::from(b'a'), u16::from(b'b'), u16::from(b'c')];
+        let short = [u16::from(b'A'), u16::from(b'b')];
+        let samples: [&[u16]; 4] = [empty, &short, &upper, &lower];
+
+        // Compare error (`0`) and unexpected codes fall back to exact code-unit order for both.
+        for code in [0i32, 99] {
+            for a in samples {
+                for b in samples {
+                    let ord = cmp_wide_ci_with(a, b, 16, |_, _| code);
+                    let eq = eq_wide_ci_with(a, b, 16, |_, _| code);
+                    assert_eq!(ord, a.cmp(b));
+                    assert_eq!(eq, ord == Ordering::Equal);
+                }
+            }
+        }
+        assert!(eq_wide_ci_with(&upper, &upper, 16, |_, _| 0));
+        assert!(!eq_wide_ci_with(&upper, &lower, 16, |_, _| 0));
+
+        // Length above the ordinal compare limit falls back without invoking the OS comparator.
+        let never = |_: &[u16], _: &[u16]| -> i32 { panic!("comparator must not run above limit") };
+        assert_eq!(cmp_wide_ci_with(&upper, &upper, 2, never), Ordering::Equal);
+        assert!(eq_wide_ci_with(&upper, &upper, 2, never));
+        assert_eq!(cmp_wide_ci_with(&upper, &lower, 2, never), Ordering::Less);
+        assert!(!eq_wide_ci_with(&upper, &lower, 2, never));
+        assert_eq!(cmp_wide_ci_with(&short, &upper, 2, never), Ordering::Less);
+        assert!(!eq_wide_ci_with(&short, &upper, 2, never));
+
+        // Differing lengths short-circuit equality without calling the comparator.
+        assert!(!eq_wide_ci_with(&short, &upper, 16, never));
     }
 
     #[test]

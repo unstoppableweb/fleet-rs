@@ -25,6 +25,12 @@ pub(crate) async fn run(ctx: &Ctx, command: ImportCommand) -> Result<ExitCode> {
 
 async fn canopy(ctx: &Ctx, args: ImportCanopyArgs) -> Result<ExitCode> {
     let selection = Selection::from_args(&args);
+    #[cfg(windows)]
+    if let Some(dir) = args.from.as_deref()
+        && open_verified_local_dir(dir).is_err()
+    {
+        bail!("{} does not look like Canopy data", dir.display());
+    }
     let client = ctx.client().await?;
     let extra = args.from.iter().cloned().collect();
     let installs = client
@@ -115,14 +121,71 @@ enum Chosen<'a> {
     None,
 }
 
+#[cfg(windows)]
+#[derive(Debug)]
+struct VerifiedLocalDir {
+    id: fleet_core::win_fs::StableFileId,
+    final_path: std::path::PathBuf,
+}
+
+#[cfg(windows)]
+fn open_verified_local_dir(path: &Path) -> std::io::Result<VerifiedLocalDir> {
+    use std::path::{Component, Prefix};
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path must be an absolute local drive path",
+        )
+    };
+    if !path.is_absolute() {
+        return Err(invalid());
+    }
+    let drive = match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive,
+            _ => return Err(invalid()),
+        },
+        _ => return Err(invalid()),
+    };
+    fleet_core::win_fs::ensure_local_drive_letter(drive)?;
+    let dir = fleet_core::win_fs::open_dir_walk_no_follow(path)?;
+    fleet_core::win_fs::ensure_handle_on_local_disk(&dir)?;
+    let id = fleet_core::win_fs::file_identity(&dir)?.stable_id()?;
+    let final_path = fleet_core::win_fs::handle_final_path(&dir)?;
+    Ok(VerifiedLocalDir { id, final_path })
+}
+
+#[cfg(windows)]
+fn same_verified_local_dir(wanted: &VerifiedLocalDir, candidate: &Path) -> bool {
+    let Ok(other) = open_verified_local_dir(candidate) else {
+        return false;
+    };
+    other.id == wanted.id && fleet_core::win_fs::path_eq_ci(&other.final_path, &wanted.final_path)
+}
+
 /// The install to read: the one `--from` names, else the only one found.
 fn choose_install<'a>(installs: &'a [ImportInstall], from: Option<&Path>) -> Chosen<'a> {
     if let Some(from) = from {
-        let wanted = std::fs::canonicalize(from).unwrap_or_else(|_| from.to_path_buf());
-        return installs
-            .iter()
-            .find(|i| std::fs::canonicalize(&i.root).unwrap_or_else(|_| i.root.clone()) == wanted)
-            .map_or(Chosen::None, Chosen::One);
+        #[cfg(windows)]
+        {
+            let Ok(wanted) = open_verified_local_dir(from) else {
+                return Chosen::None;
+            };
+            return installs
+                .iter()
+                .find(|i| same_verified_local_dir(&wanted, &i.root))
+                .map_or(Chosen::None, Chosen::One);
+        }
+        #[cfg(not(windows))]
+        {
+            let wanted = std::fs::canonicalize(from).unwrap_or_else(|_| from.to_path_buf());
+            return installs
+                .iter()
+                .find(|i| {
+                    std::fs::canonicalize(&i.root).unwrap_or_else(|_| i.root.clone()) == wanted
+                })
+                .map_or(Chosen::None, Chosen::One);
+        }
     }
     match installs {
         [] => Chosen::None,
@@ -566,26 +629,169 @@ mod tests {
 
     #[test]
     fn choosing_the_install() {
-        let make = |root: &str| ImportInstall {
+        #[cfg(not(windows))]
+        {
+            let make = |root: &str| ImportInstall {
+                source: SOURCE,
+                root: root.into(),
+                label: "Canopy".into(),
+                counts: ImportCounts::default(),
+                notes: vec![],
+            };
+            let one = [make("/a")];
+            let two = [make("/a"), make("/b")];
+            assert!(matches!(choose_install(&[], None), Chosen::None));
+            assert!(matches!(choose_install(&one, None), Chosen::One(_)));
+            assert!(matches!(choose_install(&two, None), Chosen::Several));
+            assert!(matches!(
+                choose_install(&two, Some(Path::new("/b"))),
+                Chosen::One(i) if i.root == Path::new("/b")
+            ));
+            assert!(matches!(
+                choose_install(&two, Some(Path::new("/c"))),
+                Chosen::None
+            ));
+        }
+        #[cfg(windows)]
+        {
+            let tmp = fleet_test_tempdir::tempdir().unwrap();
+            let dir_a = tmp.path().join("CanopyA");
+            let dir_b = tmp.path().join("CanopyB");
+            let dir_c = tmp.path().join("CanopyC");
+            std::fs::create_dir(&dir_a).unwrap();
+            std::fs::create_dir(&dir_b).unwrap();
+            std::fs::create_dir(&dir_c).unwrap();
+            let make = |root: &Path| ImportInstall {
+                source: SOURCE,
+                root: root.to_path_buf(),
+                label: "Canopy".into(),
+                counts: ImportCounts::default(),
+                notes: vec![],
+            };
+            let one = [make(&dir_a)];
+            let two = [make(&dir_a), make(&dir_b)];
+            assert!(matches!(choose_install(&[], None), Chosen::None));
+            assert!(matches!(choose_install(&one, None), Chosen::One(_)));
+            assert!(matches!(choose_install(&two, None), Chosen::Several));
+            assert!(matches!(
+                choose_install(&two, Some(&dir_b)),
+                Chosen::One(i) if i.root == dir_b
+            ));
+            assert!(matches!(choose_install(&two, Some(&dir_c)), Chosen::None));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn choose_install_matches_local_aliases_and_refuses_unc_device_and_junctions() {
+        use std::os::windows::process::CommandExt as _;
+        use std::path::PathBuf;
+        use std::process::{Command, Stdio};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let create_junction = |link: &Path, target: &Path| {
+            let status = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "New-Item -ItemType Junction -Path $env:FLEET_TEST_LINK -Target $env:FLEET_TEST_TARGET | Out-Null",
+                ])
+                .env("FLEET_TEST_LINK", link)
+                .env("FLEET_TEST_TARGET", target)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .unwrap();
+            assert!(status.success(), "junction creation failed: {status}");
+        };
+
+        let tmp = fleet_test_tempdir::tempdir().unwrap();
+        let parent = tmp.path().join("Parent");
+        let dir_a = parent.join("CanopyA");
+        let dir_b = parent.join("CanopyB");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let make = |root: &Path| ImportInstall {
             source: SOURCE,
-            root: root.into(),
+            root: root.to_path_buf(),
             label: "Canopy".into(),
             counts: ImportCounts::default(),
             notes: vec![],
         };
-        let one = [make("/a")];
-        let two = [make("/a"), make("/b")];
-        assert!(matches!(choose_install(&[], None), Chosen::None));
-        assert!(matches!(choose_install(&one, None), Chosen::One(_)));
-        assert!(matches!(choose_install(&two, None), Chosen::Several));
-        assert!(matches!(
-            choose_install(&two, Some(Path::new("/b"))),
-            Chosen::One(i) if i.root == Path::new("/b")
+        let two = [make(&dir_a), make(&dir_b)];
+
+        // Case, slash, trailing separator, and verbatim aliases match the local install.
+        let lower_slash = PathBuf::from(dir_b.to_string_lossy().to_lowercase().replace('\\', "/"));
+        let upper_trail = PathBuf::from(format!("{}\\", dir_b.to_string_lossy().to_uppercase()));
+        let verbatim = PathBuf::from(format!(
+            r"\\?\{}",
+            fleet_core::win_fs::strip_verbatim(&dir_b.to_string_lossy())
         ));
+        for alias in [&lower_slash, &upper_trail, &verbatim] {
+            assert!(
+                matches!(choose_install(&two, Some(alias)), Chosen::One(i) if i.root == dir_b),
+                "expected local alias to match: {}",
+                alias.display()
+            );
+        }
+
+        // Direct and ancestor junctions are refused without following.
+        let junc_b = tmp.path().join("JuncB");
+        let junc_parent = tmp.path().join("JuncParent");
+        create_junction(&junc_b, &dir_b);
+        create_junction(&junc_parent, &parent);
+        assert_eq!(
+            open_verified_local_dir(&junc_b).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(matches!(choose_install(&two, Some(&junc_b)), Chosen::None));
         assert!(matches!(
-            choose_install(&two, Some(Path::new("/c"))),
+            choose_install(&two, Some(&junc_parent.join("CanopyB"))),
             Chosen::None
         ));
+        let junc_installs = [make(&junc_b)];
+        assert!(matches!(
+            choose_install(&junc_installs, Some(&dir_b)),
+            Chosen::None
+        ));
+
+        // UNC, device, and relative paths are refused before touching the filesystem.
+        for rejected in [
+            Path::new(r"\\server\share\canopy"),
+            Path::new("//server/share/canopy"),
+            Path::new(r"\\?\UNC\server\share\canopy"),
+            Path::new(r"\\.\C:\canopy"),
+            Path::new(r"relative\canopy"),
+            Path::new("/nonexistent-canopy"),
+        ] {
+            assert_eq!(
+                open_verified_local_dir(rejected).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput,
+                "{}",
+                rejected.display()
+            );
+            assert!(matches!(choose_install(&two, Some(rejected)), Chosen::None));
+        }
+
+        if let Some(unused_drive) = (b'A'..=b'Z')
+            .rev()
+            .find(|&d| fleet_core::win_fs::ensure_local_drive_letter(d).is_err())
+        {
+            let non_local = PathBuf::from(format!("{}:\\canopy", char::from(unused_drive)));
+            assert_eq!(
+                open_verified_local_dir(&non_local).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            assert!(matches!(
+                choose_install(&two, Some(&non_local)),
+                Chosen::None
+            ));
+        }
     }
 
     #[test]

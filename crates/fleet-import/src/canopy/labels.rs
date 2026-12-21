@@ -11,13 +11,24 @@
 //! has a `stat`-only fingerprint to say whether the answer changed.
 
 use std::collections::hash_map::DefaultHasher;
+#[cfg(not(windows))]
 use std::fs;
+#[cfg(windows)]
+use std::fs::File;
 use std::hash::{Hash as _, Hasher as _};
+#[cfg(windows)]
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use fleet_core::WorktreeLabel;
+#[cfg(windows)]
+use serde::de::DeserializeOwned;
+#[cfg(windows)]
+use serde_json::Value;
 
-use super::files::{Loaded, Notes, is_safe_segment, read_versioned};
+use super::files::is_safe_segment;
+#[cfg(not(windows))]
+use super::files::{Loaded, Notes, read_versioned};
 use super::model::{WorkspaceConfig, WorkspaceIndex, WorkspaceKind, WorktreeRow, WorktreesFile};
 use crate::source::WorktreeLabels;
 
@@ -26,6 +37,7 @@ use crate::source::WorktreeLabels;
 /// A row's checkout is `<root>/workspaces/<ws>/worktrees/<wt>` (and, for a
 /// multi-repo workspace, `.../<wt>/repos/<repo>` for each repository), plus
 /// whatever checkout paths the row recorded when it was created.
+#[cfg(not(windows))]
 pub(super) fn read(root: &Path) -> WorktreeLabels {
     // Problems are not reported here: this is a best-effort lookup, and a scan
     // is where a damaged file gets a note.
@@ -89,7 +101,221 @@ pub(super) fn read(root: &Path) -> WorktreeLabels {
     out
 }
 
+/// Every labelled worktree of the Canopy install at `root`, read through open
+/// no-follow directory handles on Windows.
+#[cfg(windows)]
+pub(super) fn read(root: &Path) -> WorktreeLabels {
+    let Ok(root_handle) = super::files::open_dir_no_follow(root) else {
+        return WorktreeLabels::default();
+    };
+    let Ok(ws_handle) = super::files::open_child_dir_no_follow(&root_handle, "workspaces") else {
+        return WorktreeLabels::default();
+    };
+    read_from_workspaces_handle(root, &ws_handle)
+}
+
+#[cfg(windows)]
+fn read_from_workspaces_handle(root: &Path, ws_handle: &File) -> WorktreeLabels {
+    let Some(index): Option<WorkspaceIndex> = read_versioned_child(ws_handle, "index.json", &[1])
+    else {
+        return WorktreeLabels::default();
+    };
+    let mut out = WorktreeLabels::default();
+    for entry in &index.workspaces {
+        if !matches!(
+            entry.kind,
+            WorkspaceKind::SingleRepo | WorkspaceKind::MultiRepo
+        ) || !is_safe_segment(&entry.id)
+        {
+            continue;
+        }
+        let Ok(entry_handle) = super::files::open_child_dir_no_follow(ws_handle, &entry.id) else {
+            continue;
+        };
+        let Some(file): Option<WorktreesFile> =
+            read_versioned_child(&entry_handle, "worktrees.json", &[1])
+        else {
+            continue;
+        };
+        let labelled: Vec<(WorktreeRow, WorktreeLabel)> = file
+            .worktrees
+            .into_iter()
+            .filter(|row| is_safe_segment(&row.id))
+            .filter_map(|row| {
+                let label = row.label.as_deref().and_then(WorktreeLabel::fit)?;
+                Some((row, label))
+            })
+            .collect();
+        if labelled.is_empty() {
+            continue;
+        }
+        let repos = repo_ids_from_handle(&entry_handle, entry.kind);
+        insert_workspace_checkouts_windows(
+            root,
+            &entry.id,
+            &entry_handle,
+            &repos,
+            &labelled,
+            &mut out,
+        );
+        for (row, label) in labelled {
+            for checkout in row
+                .creation
+                .iter()
+                .flat_map(|c| &c.checkouts)
+                .filter_map(|c| c.checkout_path.as_deref())
+                .map(PathBuf::from)
+                .filter(|p| crate::is_valid_local_root(p))
+            {
+                if let Some(key) = checkout_key_windows(checkout) {
+                    out.insert(key, label.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn insert_workspace_checkouts_windows(
+    root: &Path,
+    entry_id: &str,
+    entry_handle: &File,
+    repos: &[String],
+    labelled: &[(WorktreeRow, WorktreeLabel)],
+    out: &mut WorktreeLabels,
+) {
+    let fallback_entry = || root.join("workspaces").join(entry_id);
+    match super::files::open_child_dir_no_follow(entry_handle, "worktrees") {
+        Ok(wt_root) => {
+            let wt_root_base = fleet_core::win_fs::handle_final_path(&wt_root)
+                .unwrap_or_else(|_| fallback_entry().join("worktrees"));
+            for (row, label) in labelled {
+                match super::files::open_child_dir_no_follow(&wt_root, &row.id) {
+                    Ok(wt_dir) => {
+                        let wt_path = fleet_core::win_fs::handle_final_path(&wt_dir)
+                            .unwrap_or_else(|_| wt_root_base.join(&row.id));
+                        out.insert(wt_path.clone(), label.clone());
+                        if !repos.is_empty() {
+                            insert_repo_checkouts_windows(&wt_dir, &wt_path, repos, label, out);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        let dir = wt_root_base.join(&row.id);
+                        out.insert(dir.clone(), label.clone());
+                        for repo in repos {
+                            out.insert(dir.join("repos").join(repo), label.clone());
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let wt_base = fleet_core::win_fs::handle_final_path(entry_handle)
+                .unwrap_or_else(|_| fallback_entry())
+                .join("worktrees");
+            for (row, label) in labelled {
+                let dir = wt_base.join(&row.id);
+                out.insert(dir.clone(), label.clone());
+                for repo in repos {
+                    out.insert(dir.join("repos").join(repo), label.clone());
+                }
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+#[cfg(windows)]
+fn insert_repo_checkouts_windows(
+    wt_dir: &File,
+    wt_path: &Path,
+    repos: &[String],
+    label: &WorktreeLabel,
+    out: &mut WorktreeLabels,
+) {
+    match super::files::open_child_dir_no_follow(wt_dir, "repos") {
+        Ok(repos_dir) => {
+            let repos_base = fleet_core::win_fs::handle_final_path(&repos_dir)
+                .unwrap_or_else(|_| wt_path.join("repos"));
+            for repo in repos {
+                match super::files::open_child_dir_no_follow(&repos_dir, repo) {
+                    Ok(repo_dir) => {
+                        let key = fleet_core::win_fs::handle_final_path(&repo_dir)
+                            .unwrap_or_else(|_| repos_base.join(repo));
+                        out.insert(key, label.clone());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        out.insert(repos_base.join(repo), label.clone());
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            for repo in repos {
+                out.insert(wt_path.join("repos").join(repo), label.clone());
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+#[cfg(windows)]
+fn read_versioned_child<T: DeserializeOwned>(
+    dir: &File,
+    name: &str,
+    supported: &[u64],
+) -> Option<T> {
+    let mut file = super::files::open_child_file_no_follow(dir, name).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > super::files::MAX_JSON_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    file.by_ref()
+        .take(super::files::MAX_JSON_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let version = value.get("version").and_then(Value::as_u64)?;
+    if !supported.contains(&version) {
+        return None;
+    }
+    serde_json::from_value(value).ok()
+}
+
+#[cfg(windows)]
+fn repo_ids_from_handle(entry_handle: &File, kind: WorkspaceKind) -> Vec<String> {
+    if kind != WorkspaceKind::MultiRepo {
+        return Vec::new();
+    }
+    match read_versioned_child::<WorkspaceConfig>(entry_handle, "workspace.json", &[1]) {
+        Some(config) => config
+            .repos
+            .into_iter()
+            .map(|repo| repo.id)
+            .filter(|id| is_safe_segment(id))
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+#[cfg(windows)]
+fn checkout_key_windows(checkout: PathBuf) -> Option<PathBuf> {
+    if !crate::is_valid_local_root(&checkout) {
+        return None;
+    }
+    match super::files::open_dir_no_follow(&checkout) {
+        Ok(dir) => Some(fleet_core::win_fs::handle_final_path(&dir).unwrap_or(checkout)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(checkout),
+        Err(_) => None,
+    }
+}
+
 /// The repository ids of a multi-repo workspace (none for a single-repo one).
+#[cfg(not(windows))]
 fn repo_ids(root: &Path, workspace: &str, kind: WorkspaceKind, notes: &mut Notes) -> Vec<String> {
     if kind != WorkspaceKind::MultiRepo {
         return Vec::new();
@@ -110,33 +336,15 @@ fn repo_ids(root: &Path, workspace: &str, kind: WorkspaceKind, notes: &mut Notes
 /// of the workspace index and of every workspace's `worktrees.json` (and
 /// `workspace.json`, which names a multi-repo workspace's repositories). One
 /// directory listing and a `stat` per workspace.
+#[cfg(not(windows))]
 pub(super) fn stamp(root: &Path) -> Option<u64> {
-    #[cfg(windows)]
-    let _root_handle = super::files::open_dir_no_follow(root).ok()?;
     let workspaces = root.join("workspaces");
-    #[cfg(windows)]
-    let _ws_handle = super::files::open_dir_no_follow(&workspaces).ok()?;
     let mut names: Vec<_> = fs::read_dir(&workspaces)
         .ok()?
         .filter_map(|e| e.ok().map(|e| e.file_name()))
         .collect();
     names.sort();
     let mut hasher = DefaultHasher::new();
-    #[cfg(windows)]
-    let mut add = |path: &Path| -> Option<()> {
-        path.hash(&mut hasher);
-        match super::files::open_regular_no_follow(path) {
-            Ok(file) => {
-                let meta = file.metadata().ok()?;
-                meta.len().hash(&mut hasher);
-                meta.modified().ok().hash(&mut hasher);
-                Some(())
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(()),
-            Err(_) => None,
-        }
-    };
-    #[cfg(not(windows))]
     let mut add = |path: &Path| -> Option<()> {
         path.hash(&mut hasher);
         if let Ok(meta) = fs::metadata(path) {
@@ -148,9 +356,82 @@ pub(super) fn stamp(root: &Path) -> Option<u64> {
     add(&workspaces.join("index.json"))?;
     for name in names {
         let dir = workspaces.join(name);
-        #[cfg(windows)]
-        match super::files::open_dir_no_follow(&dir) {
-            Ok(_) => {}
+        add(&dir.join("worktrees.json"))?;
+        add(&dir.join("workspace.json"))?;
+    }
+    Some(hasher.finish())
+}
+
+/// A fingerprint of the files [`read`] depends on, enumerated and queried
+/// directly through open no-follow directory handles on Windows.
+#[cfg(windows)]
+pub(super) fn stamp(root: &Path) -> Option<u64> {
+    let root_handle = super::files::open_dir_no_follow(root).ok()?;
+    let ws_handle = super::files::open_child_dir_no_follow(&root_handle, "workspaces").ok()?;
+    stamp_from_workspaces_handle(&root.join("workspaces"), &ws_handle)
+}
+
+#[cfg(windows)]
+fn hash_child_file(dir: &File, key: &Path, name: &str, hasher: &mut DefaultHasher) -> Option<()> {
+    key.hash(hasher);
+    match super::files::open_child_file_no_follow(dir, name) {
+        Ok(file) => {
+            let meta = file.metadata().ok()?;
+            meta.len().hash(hasher);
+            meta.modified().ok().hash(hasher);
+            Some(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(()),
+        Err(_) => None,
+    }
+}
+
+#[cfg(windows)]
+fn stamp_from_workspaces_handle(workspaces: &Path, ws_handle: &File) -> Option<u64> {
+    use fleet_core::win_fs::{
+        ChildDisposition, ChildKind, DIR_READ_ACCESS, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, SHARE_ALL, ensure_handle_on_local_disk, open_child_no_follow,
+        visit_dir_entries,
+    };
+
+    let mut names = Vec::new();
+    let mut saw_reparse = false;
+    visit_dir_entries(ws_handle, |name, attrs| {
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            saw_reparse = true;
+            return false;
+        }
+        if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            names.push(name);
+        }
+        true
+    })
+    .ok()?;
+    if saw_reparse {
+        return None;
+    }
+    names.sort();
+
+    let mut hasher = DefaultHasher::new();
+    hash_child_file(
+        ws_handle,
+        &workspaces.join("index.json"),
+        "index.json",
+        &mut hasher,
+    )?;
+    for name in names {
+        let child_dir = match open_child_no_follow(
+            ws_handle,
+            &name,
+            DIR_READ_ACCESS,
+            SHARE_ALL,
+            ChildDisposition::OpenExisting,
+            ChildKind::Directory,
+        ) {
+            Ok(dir) => {
+                ensure_handle_on_local_disk(&dir).ok()?;
+                dir
+            }
             Err(e)
                 if matches!(
                     e.kind(),
@@ -160,9 +441,203 @@ pub(super) fn stamp(root: &Path) -> Option<u64> {
                 continue;
             }
             Err(_) => return None,
-        }
-        add(&dir.join("worktrees.json"))?;
-        add(&dir.join("workspace.json"))?;
+        };
+        let dir_key = workspaces.join(&name);
+        hash_child_file(
+            &child_dir,
+            &dir_key.join("worktrees.json"),
+            "worktrees.json",
+            &mut hasher,
+        )?;
+        hash_child_file(
+            &child_dir,
+            &dir_key.join("workspace.json"),
+            "workspace.json",
+            &mut hasher,
+        )?;
     }
     Some(hasher.finish())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::fs;
+    use std::os::windows::process::CommandExt as _;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    use super::*;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    fn create_junction(link: &Path, target: &Path) -> std::io::Result<()> {
+        let status = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "New-Item -ItemType Junction -Path $env:FLEET_TEST_LINK -Target $env:FLEET_TEST_TARGET | Out-Null",
+            ])
+            .env("FLEET_TEST_LINK", link)
+            .env("FLEET_TEST_TARGET", target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()?;
+        assert!(status.success(), "junction creation failed: {status}");
+        Ok(())
+    }
+
+    #[test]
+    fn stamp_and_read_stay_bound_to_verified_workspaces_handle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("canopy");
+        let ws = root.join("workspaces");
+        let alpha = ws.join("alpha");
+        let alpha_wt1 = alpha.join("worktrees/wt1");
+        let external_ok = tmp.path().join("external-ok");
+        let external_target = tmp.path().join("external-target");
+        let external_junc = tmp.path().join("external-junc");
+        fs::create_dir_all(&alpha_wt1).unwrap();
+        fs::create_dir_all(&external_ok).unwrap();
+        fs::create_dir_all(&external_target).unwrap();
+        create_junction(&external_junc, &external_target).unwrap();
+
+        let ok_json = serde_json::to_string(&external_ok).unwrap();
+        let junc_json = serde_json::to_string(&external_junc).unwrap();
+        fs::write(
+            ws.join("index.json"),
+            r#"{"version":1,"workspaces":[{"id":"alpha","type":"single-repo"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            alpha.join("worktrees.json"),
+            format!(
+                r#"{{"version":1,"worktrees":[{{"id":"wt1","label":"Original Label","creation":{{"checkouts":[{{"checkoutPath":{ok_json}}},{{"checkoutPath":{junc_json}}},{{"checkoutPath":"\\\\server\\share\\wt"}}]}}}}]}}"#
+            ),
+        )
+        .unwrap();
+
+        let before_stamp = stamp(&root).unwrap();
+        let labels = read(&root);
+        assert_eq!(
+            labels.get(&alpha_wt1).map(WorktreeLabel::as_str),
+            Some("Original Label")
+        );
+        assert_eq!(
+            labels.get(&external_ok).map(WorktreeLabel::as_str),
+            Some("Original Label")
+        );
+        assert_eq!(labels.get(&external_junc), None);
+        assert_eq!(labels.get(&external_target), None);
+        assert_eq!(labels.get(Path::new(r"\\server\share\wt")), None);
+
+        // Hold the verified workspaces handle, then swap the path with a decoy directory.
+        let root_h = super::super::files::open_dir_no_follow(&root).unwrap();
+        let ws_h = super::super::files::open_child_dir_no_follow(&root_h, "workspaces").unwrap();
+        let moved = root.join("workspaces-moved");
+        fs::rename(&ws, &moved).unwrap();
+        let moved_wt1 = moved.join("alpha/worktrees/wt1");
+
+        let decoy_beta = ws.join("beta");
+        let decoy_alpha_wt1 = ws.join("alpha/worktrees/wt1");
+        fs::create_dir_all(&decoy_beta).unwrap();
+        fs::create_dir_all(&decoy_alpha_wt1).unwrap();
+        fs::write(
+            ws.join("index.json"),
+            r#"{"version":1,"workspaces":[{"id":"beta","type":"single-repo"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            decoy_beta.join("worktrees.json"),
+            format!(
+                r#"{{"version":1,"worktrees":[{{"id":"wt1","label":"Decoy Label","creation":{{"checkouts":[{{"checkoutPath":{ok_json}}}]}}}}]}}"#
+            ),
+        )
+        .unwrap();
+
+        // Both stamp and read must stay bound to `ws_h` and ignore the decoy at `ws`.
+        assert_eq!(stamp_from_workspaces_handle(&ws, &ws_h), Some(before_stamp));
+        let bound_labels = read_from_workspaces_handle(&root, &ws_h);
+        assert_eq!(
+            bound_labels.get(&moved_wt1).map(WorktreeLabel::as_str),
+            Some("Original Label")
+        );
+        assert_eq!(bound_labels.get(&decoy_alpha_wt1), None);
+        assert_eq!(
+            bound_labels.get(&external_ok).map(WorktreeLabel::as_str),
+            Some("Original Label")
+        );
+    }
+
+    #[test]
+    fn stamp_and_read_refuse_junction_workspaces_and_reparse_children() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_ws = tmp.path().join("real-workspaces");
+        let real_alpha = real_ws.join("alpha");
+        fs::create_dir_all(&real_alpha).unwrap();
+        fs::write(
+            real_ws.join("index.json"),
+            r#"{"version":1,"workspaces":[{"id":"alpha","type":"single-repo"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            real_alpha.join("worktrees.json"),
+            r#"{"version":1,"worktrees":[{"id":"wt1","label":"Real"}]}"#,
+        )
+        .unwrap();
+
+        // Junction at `<root>/workspaces` is refused.
+        let root_junc_ws = tmp.path().join("root-junc-ws");
+        fs::create_dir_all(&root_junc_ws).unwrap();
+        create_junction(&root_junc_ws.join("workspaces"), &real_ws).unwrap();
+        assert_eq!(stamp(&root_junc_ws), None);
+        assert!(read(&root_junc_ws).is_empty());
+
+        // Junction child inside `<root>/workspaces/<linked>` is refused.
+        let root_junc_child = tmp.path().join("root-junc-child");
+        let ws_child = root_junc_child.join("workspaces");
+        fs::create_dir_all(&ws_child).unwrap();
+        fs::write(
+            ws_child.join("index.json"),
+            r#"{"version":1,"workspaces":[{"id":"linked","type":"single-repo"}]}"#,
+        )
+        .unwrap();
+        create_junction(&ws_child.join("linked"), &real_alpha).unwrap();
+        assert_eq!(stamp(&root_junc_child), None);
+        assert!(read(&root_junc_child).is_empty());
+
+        // Reparse point in place of `worktrees.json` is refused.
+        let root_junc_file = tmp.path().join("root-junc-file");
+        let alpha_junc_file = root_junc_file.join("workspaces/alpha");
+        fs::create_dir_all(&alpha_junc_file).unwrap();
+        fs::write(
+            root_junc_file.join("workspaces/index.json"),
+            r#"{"version":1,"workspaces":[{"id":"alpha","type":"single-repo"}]}"#,
+        )
+        .unwrap();
+        create_junction(&alpha_junc_file.join("worktrees.json"), &real_alpha).unwrap();
+        assert_eq!(stamp(&root_junc_file), None);
+        assert!(read(&root_junc_file).is_empty());
+
+        // Junction at `<root>/workspaces/<ws>/worktrees` omits workspace-owned checkouts.
+        let ext_wt_root = tmp.path().join("external-wt-root");
+        fs::create_dir_all(ext_wt_root.join("wt1")).unwrap();
+        let root_junc_wt = tmp.path().join("root-junc-wt");
+        let alpha_junc_wt = root_junc_wt.join("workspaces/alpha");
+        fs::create_dir_all(&alpha_junc_wt).unwrap();
+        fs::write(
+            root_junc_wt.join("workspaces/index.json"),
+            r#"{"version":1,"workspaces":[{"id":"alpha","type":"single-repo"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            alpha_junc_wt.join("worktrees.json"),
+            r#"{"version":1,"worktrees":[{"id":"wt1","label":"Real"}]}"#,
+        )
+        .unwrap();
+        create_junction(&alpha_junc_wt.join("worktrees"), &ext_wt_root).unwrap();
+        assert!(read(&root_junc_wt).is_empty());
+    }
 }
