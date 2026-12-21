@@ -44,14 +44,21 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
 - **One daemon per data root** (`$FLEET_HOME`, default `~/.fleet`). The
   advisory lock `run/fleetd.lock` is the single-instance lock, acquired before
   orphan recovery and store opening. The socket binds only after initialization.
-- **Startup visibility.** The instance-lock owner atomically publishes mode-0600
-  `run/starting.json` (`{"pid": <pid>, "state": "starting"}`), including while
+- **Startup visibility.** The instance-lock owner publishes mode-0600
+  `run/starting.json` (`{"pid": <pid>, "state": "starting"}`), atomically on
+  Unix and via a two-rename move-aside sequence on Windows (replace-publish on
+  Windows is not atomic, so the target name is briefly absent between the two
+  renames, including during `run/pipe-name` rotation), including while
   opening/backing up/migrating the store on a blocking worker. This advisory
   marker is removed after discovery is published and on lock-owner drop; a crash
   may leave it behind, so clients ignore it unless its PID is live and
-  `fleetd.lock` is held. It is
+  `fleetd.lock` is held (on Windows, clients require a verified live `Bound`
+  lock holder in `fleetd.lock` whose PID matches `run/starting.json` and whose
+  64-bit `creation_time` matches the live same-user process). It is
   progress only: only a regular, non-symlink file of at most 4 KiB is read,
-  using a nonblocking open and a bounded read. Unreadable, oversized, invalid
+  using a nonblocking open and a bounded read; on Windows, lock-holder reads
+  stay strictly within `[0, 4096)` and never read at byte `4096` (where
+  range-lock markers sit). Unreadable, oversized, invalid
   or special-file metadata is ignored, and readiness still
   requires an authenticated socket connection. Progress publication failures warn and cannot cancel
   a healthy start; real discovery/token/socket errors still propagate.
@@ -67,8 +74,9 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
   The bounded default budget is five minutes,
   overridden by `FLEET_SPAWN_TIMEOUT` whole seconds (1–86400). CLI progress goes
   to stderr (including JSON mode); `daemon status` reports `state: starting`
-  and the marker PID until ready. A timed-out start leaves the daemon working;
-  another attempt waits without relaunching it.
+  and the marker PID until ready (including on Windows during a pipe rotation
+  while a verified `run/starting.json` marker is present). A timed-out start
+  leaves the daemon working; another attempt waits without relaunching it.
 - Agents survive client disconnects by default.
 
 ## 2. Workspace layout (crates)

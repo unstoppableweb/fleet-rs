@@ -873,8 +873,9 @@ mod tests {
             lp.clone(),
         );
         let handle = std::thread::spawn(move || {
-            while !st.load(Ordering::Acquire) {
-                let dl = std::time::Instant::now() + SHARING_RETRY_BUDGET;
+            let worker_deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while !st.load(Ordering::Acquire) && std::time::Instant::now() < worker_deadline {
+                let dl = worker_deadline.min(std::time::Instant::now() + SHARING_RETRY_BUDGET);
                 if let Ok(f) = open_private_read_until(&p_lp, dl)
                     && let Ok(true) = try_lock_range(&f, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, false)
                 {
@@ -891,6 +892,9 @@ mod tests {
                     }
                     let _ = unlock_range(&f, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN);
                     drop(f);
+                    if st.load(Ordering::Acquire) || std::time::Instant::now() >= worker_deadline {
+                        break;
+                    }
                     if !ready && is_private_file_write_exclusive_checked(&p_lp, None).is_ok() {
                         rw_cnt.fetch_add(1, Ordering::Release);
                     }
@@ -920,9 +924,14 @@ mod tests {
             }
             tokio::task::yield_now().await;
         }
+        let loop_deadline = std::time::Instant::now() + Duration::from_secs(20);
         for _ in 0..5 {
-            let lock = InstanceLock::acquire(&paths)
+            let remaining = loop_deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("acquire loop timed out");
+            let lock = tokio::time::timeout(remaining, InstanceLock::acquire(&paths))
                 .await
+                .expect("InstanceLock::acquire timed out under contention")
                 .expect("client shared probes must not trigger AlreadyRunning");
             // `run/pipe-name` stays pinned against overwrite and delete while running.
             assert_eq!(

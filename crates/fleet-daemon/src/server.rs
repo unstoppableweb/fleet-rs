@@ -2178,7 +2178,33 @@ mod win_tests {
     async fn pending_pipe_rotation_holds_payload_lock_through_commit_and_rollback() {
         use fleet_core::win_ipc_acl as acl;
         use std::io::{Read as _, Seek as _, SeekFrom};
-        use std::sync::mpsc::sync_channel;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc::sync_channel,
+        };
+
+        struct PollerGuard {
+            stop: Arc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<Option<Vec<u8>>>>,
+        }
+        impl PollerGuard {
+            fn join(mut self) -> Option<Vec<u8>> {
+                self.handle
+                    .take()
+                    .expect("poller handle present")
+                    .join()
+                    .unwrap()
+            }
+        }
+        impl Drop for PollerGuard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(handle) = self.handle.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
 
         let d1 = crate::test_tempdir::tempdir().unwrap();
         let p1 = crate::config::Paths::new(d1.path());
@@ -2247,11 +2273,16 @@ mod win_tests {
         .unwrap();
         let lock_path2 = p2.run_dir.join("fleetd.lock");
         let (poller_active_tx, poller_active_rx) = sync_channel(1);
+        let poller_stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&poller_stop);
         let probe_path = lock_path2.clone();
         let poller = std::thread::spawn(move || {
             let probe = acl::open_private_read(&probe_path).unwrap();
             let mut active_tx = Some(poller_active_tx);
-            loop {
+            let worker_deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !worker_stop.load(Ordering::Acquire)
+                && std::time::Instant::now() < worker_deadline
+            {
                 if acl::try_lock_range(&probe, acl::LOCK_HOLDER_OFFSET, acl::LOCK_HOLDER_LEN, false)
                     .unwrap()
                 {
@@ -2260,14 +2291,19 @@ mod win_tests {
                     (&probe).read_to_end(&mut bytes).unwrap();
                     let _ =
                         acl::unlock_range(&probe, acl::LOCK_HOLDER_OFFSET, acl::LOCK_HOLDER_LEN);
-                    return bytes;
+                    return Some(bytes);
                 }
                 if let Some(tx) = active_tx.take() {
                     let _ = tx.send(());
                 }
                 std::thread::yield_now();
             }
+            None
         });
+        let poller_guard = PollerGuard {
+            stop: poller_stop,
+            handle: Some(poller),
+        };
 
         poller_active_rx
             .recv_timeout(Duration::from_secs(5))
@@ -2277,7 +2313,9 @@ mod win_tests {
             .await
             .unwrap()
             .unwrap();
-        let observed = poller.join().unwrap();
+        let observed = poller_guard
+            .join()
+            .expect("status poller acquired payload lock before deadline");
         assert!(
             observed.is_empty(),
             "rollback must truncate fleetd.lock before releasing payload lock, saw {} bytes",
