@@ -92,6 +92,11 @@ impl ClaudeSession {
         let _ = tokio::time::timeout(patience, self.link.wait_finished()).await;
     }
 
+    #[cfg(windows)]
+    pub(crate) async fn abort_and_wait(self) {
+        self.link.abort_and_wait().await;
+    }
+
     fn ensure_open(&self) -> Result<(), HarnessError> {
         if self.link.shared.closed.load(Ordering::Acquire) {
             Err(HarnessError::Closed)
