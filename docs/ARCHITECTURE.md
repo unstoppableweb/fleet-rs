@@ -44,14 +44,21 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
 - **One daemon per data root** (`$FLEET_HOME`, default `~/.fleet`). The
   advisory lock `run/fleetd.lock` is the single-instance lock, acquired before
   orphan recovery and store opening. The socket binds only after initialization.
-- **Startup visibility.** The instance-lock owner atomically publishes mode-0600
-  `run/starting.json` (`{"pid": <pid>, "state": "starting"}`), including while
+- **Startup visibility.** The instance-lock owner publishes mode-0600
+  `run/starting.json` (`{"pid": <pid>, "state": "starting"}`), atomically on
+  Unix and via a two-rename move-aside sequence on Windows (replace-publish on
+  Windows is not atomic, so the target name is briefly absent between the two
+  renames, including during `run/pipe-name` rotation), including while
   opening/backing up/migrating the store on a blocking worker. This advisory
   marker is removed after discovery is published and on lock-owner drop; a crash
   may leave it behind, so clients ignore it unless its PID is live and
-  `fleetd.lock` is held. It is
+  `fleetd.lock` is held (on Windows, clients require a verified live `Bound`
+  lock holder in `fleetd.lock` whose PID matches `run/starting.json` and whose
+  64-bit `creation_time` matches the live same-user process). It is
   progress only: only a regular, non-symlink file of at most 4 KiB is read,
-  using a nonblocking open and a bounded read. Unreadable, oversized, invalid
+  using a nonblocking open and a bounded read; on Windows, lock-holder reads
+  stay strictly within `[0, 4096)` and never read at byte `4096` (where
+  range-lock markers sit). Unreadable, oversized, invalid
   or special-file metadata is ignored, and readiness still
   requires an authenticated socket connection. Progress publication failures warn and cannot cancel
   a healthy start; real discovery/token/socket errors still propagate.
@@ -67,8 +74,9 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
   The bounded default budget is five minutes,
   overridden by `FLEET_SPAWN_TIMEOUT` whole seconds (1–86400). CLI progress goes
   to stderr (including JSON mode); `daemon status` reports `state: starting`
-  and the marker PID until ready. A timed-out start leaves the daemon working;
-  another attempt waits without relaunching it.
+  and the marker PID until ready (including on Windows during a pipe rotation
+  while a verified `run/starting.json` marker is present). A timed-out start
+  leaves the daemon working; another attempt waits without relaunching it.
 - Agents survive client disconnects by default.
 
 ## 2. Workspace layout (crates)
@@ -1757,8 +1765,15 @@ daemon restart without a persisted counter or deleted-child records.
   only an excerpt.
 - **Attachments** (`fleet_core::attachment`, `fleet-daemon::attachments`;
   Canopy's pattern). The initial prompt uses the same attachment and local
-  reference checks as a later turn, before the provider opens. Fleet checks
-  the Linux filesystem of the open descriptor before reading attachment bytes.
+  reference checks as a later turn, before the provider opens. On Linux, Fleet
+  checks the filesystem of the open descriptor before reading attachment bytes.
+  On Windows, the core path layer walks components without following reparse
+  points, refuses named alternate data streams and invalid verbatim forward
+  slashes, verifies the opened regular file against the admitted 128-bit file
+  identity, and holds a non-delete verification guard with post-read
+  revalidation of parent, leaf identity, link count, stream, canonical paths,
+  and size across prepared-copy prefix reads. Windows daemon attachment copy-in
+  and delivery stay separate from the core path primitives.
   Fleet prepares stored files relative to the receiving session’s open attachment
   directory. Claude and ACP sessions read an inline image from the bytes that Fleet prepared.
   They use the descriptor carried with the turn and refuse the send if the session
@@ -1766,7 +1781,7 @@ daemon restart without a persisted counter or deleted-child records.
   instead of inline delivery. Codex has no byte input, so a Codex session receives
   an image attachment by file path. A file that is swapped after the check can be read.
   This is a known limit. Revisit it when Codex accepts image bytes.
-  Fleet accepts known data filesystems. It refuses process, device, kernel
+  On Linux, Fleet accepts known data filesystems. It refuses process, device, kernel
   and unidentified filesystems. Supported data filesystems include eCryptfs,
   vboxsf, virtiofs and 9p. A refused filesystem type is reported without a path.
   The descriptor's mount ID distinguishes device
@@ -1775,7 +1790,9 @@ daemon restart without a persisted counter or deleted-child records.
   type on the open descriptor suffices. An ambiguous or unknown numeric type
   appears in the refusal, without the file path.
   External files and local file references exclude Fleet and board data,
-  provider stores (including `~/.claude.json`), OS keychains, SSH, AWS, GitHub
+  provider stores (including `~/.claude.json`), OS keychains, Windows
+  application-data credential stores (`Microsoft\Credentials`,
+  `Microsoft\Protect`, `GitHub CLI`, `gcloud`, `agy`), SSH, AWS, GitHub
   CLI, netrc, Docker credentials and Kubernetes configuration. The list also covers GPG, Git credentials, Google Cloud, Azure, Cargo and npm credentials, including configured store locations. Fleet refuses protected sources before reporting file details. Cleanup warnings report the error kind, not the path. File attachments and references require a single link for regular files. An external attachment cannot come from another registered checkout. A local file
   reference may name the receiving session’s checkout, but not another registered
   checkout or Fleet-private state. Fleet checks the spelling the selected adapter
@@ -1815,10 +1832,14 @@ daemon restart without a persisted counter or deleted-child records.
   mime, size}}` and empties the list. Fleet gives the agent the prepared copy
   or its path, not the person's source path. Refused with `InvalidRequest` and the reason,
   nothing left behind: a relative path, a folder or other non-regular file
-  (links are followed once, like Canopy's `copyFile`), a file over 32 MiB,
+  (on Unix, source resolution follows links once while open refuses replacement
+  links; on Windows, source resolution and open both refuse reparse points and
+  verify the opened handle against the admitted file identity), a file over 32 MiB,
   more than 10 files or 64 MiB in one message, anything inside `$FLEET_HOME`
   other than this session's own copies, and attachment metadata a client put
-  in `content` itself (only the daemon sets it). `kind` is `image` only for
+  in `content` itself (only the daemon sets it). On Windows, requests with
+  non-empty `attachments` return `Unsupported` before client-supplied metadata
+  validation because attachment delivery is disabled on Windows. `kind` is `image` only for
   PNG, JPEG, GIF and WebP recognised by content; everything else is `file`
   with a media type from the extension. Bytes with no path (a pasted
   screenshot) are uploaded first with `stage_attachment` (at most 6 MiB, one
@@ -4803,14 +4824,49 @@ updates instead:
 - **GitRunner**: all git invocations go through one runner with a global
   semaphore (default `min(8, cpus)`), per-mirror mutex for mutating ops (not
   `fetch`: it can run for minutes and relies on git's own ref locking, so it
-  never queues `worktree add`/`prune`), and
-  priority classes (`Interactive > Visible > Background`). Env:
-  `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`, `core.hooksPath=/dev/null`
-  for fleet-driven checkouts' maintenance ops. Every spawn is counted (metric).
+  never queues `worktree add`/`prune`; Windows normalizes lock keys by
+  stripping verbatim prefixes, normalizing separators and trailing slashes, and
+  folding case), and priority classes (`Interactive > Visible > Background`).
+  Env and config: `GIT_OPTIONAL_LOCKS=0` on read-only calls,
+  `GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`, `core.hooksPath=/dev/null`
+  on Unix (`core.hooksPath=nul` on Windows, where Git for Windows expects
+  lowercase `nul`), and `-c core.longpaths=true` on Windows. Isolated mode
+  (`isolate_config`) sets `GIT_CONFIG_NOSYSTEM=1` with
+  `GIT_CONFIG_GLOBAL=/dev/null` on Unix and `GIT_CONFIG_GLOBAL=nul` on Windows.
+  On Windows, `attach.rs`, `worktree.rs`, and `watch.rs` keep canonical
+  verbatim (`\\?\`) paths for ownership checks, protected-root comparisons,
+  and filesystem watching so repository and worktree roots past `MAX_PATH`
+  work end to end, stripping `\\?\` only for Git CLI options such as
+  `--git-dir` and `GIT_CEILING_DIRECTORIES`. Every spawn is counted (metric).
   Quick calls default to 60 s; checkout, clone, fetch, and local mirror seeding
   use a one-hour budget (`RunnerConfig::long_timeout`): their cost grows with
   repository size, and a multi-GiB pack under load is not a quick operation.
-  Timeouts kill the whole process group and reap the leader.
+  On Unix, each child leads its own process group (`process_group(0)`), and
+  timeouts, cancellations, pipe errors, bounded-output stops, or dropped
+  futures kill the whole process group. The runner keeps the leader unreaped
+  until pipe handling ends. It checks ownership before each group signal
+  because the system can reuse the group ID after the reap.
+  On Windows, each `git` child spawns
+  suspended (`CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`)
+  and is assigned to a per-invocation Job Object
+  (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) before its primary thread resumes (a
+  failed attach or resume terminates the job and kills and reaps the child);
+  timeouts, cancellations, pipe errors, bounded-output stops, and dropped
+  futures call `TerminateJobObject` and reap the child. At normal exit the Job
+  Object handle closes on `GroupGuard` drop and terminates surviving descendant
+  helpers in the job via `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+  The runner flushes stdin after it writes the input. It reports write and
+  flush errors unless the pipe broke after git exited. A read error stops
+  the call without waiting for the other pipe. When a NUL listing exceeds
+  its byte limit, the runner stops git and returns the complete records
+  that fit, even if the reap stalls.
+  After a timeout, cancellation, pipe error, or NUL listing stop, the runner
+  waits up to 500 ms for the killed child. If the reap stalls, the runner
+  logs one warning and a background task waits without the concurrency
+  permit or repository lock. Each call reserves one of 64 process-wide
+  reap slots before spawn. If all slots are in use, the call fails with
+  `WouldBlock`. A background reap keeps its slot until the wait ends,
+  including on error.
 - **Project add**: `git clone --bare -c remote.origin.fetch=<mirror refspec>
   -c core.logAllRefUpdates=true <source> <mirror>`, the default branch read
   from the fresh `HEAD` file, and the clone's `refs/heads/*` moved to
@@ -4827,7 +4883,7 @@ updates instead:
   Every transition is persisted and announced; removing a preparing project
   cancels its clone (after the removal has succeeded, so a refused removal
   leaves the preparation running; the cancelled git call takes its whole
-  process group with it, `GroupGuard` in `fleet-git::runner`, so
+  process group or Job Object with it, `GroupGuard` in `fleet-git::runner`, so
   `git-remote-https` and `index-pack` do not outlive it); a preparation whose
   progress cannot be saved settles the project `Failed` instead of leaving it
   `Preparing` with nothing preparing it; two adds of the same repository (same
@@ -4877,6 +4933,9 @@ updates instead:
   the default branch (what `origin/HEAD` names, else `main`, `master`, the
   first by name), and `remote.origin.url` set to the **URL**, so the first
   fetch updates from upstream and nothing in the mirror points at the seed.
+  A failed seed removes the partial mirror with `remove_dir_all_repairing` on
+  every platform so read-only objects and directories are cleaned up without
+  clearing read-only attributes on surviving hard links in the seed.
   The seed's own branches and files are never imported or touched (a test
   fingerprints its refs, status and config before and after). Never shallow
   (`--depth` would break ahead/behind, merge-base and worktree bases): a
@@ -4969,14 +5028,19 @@ updates instead:
   transaction too: if it fails before checkout starts, rollback obtains the
   owned branch's target from its ref listing under the same lock.
   Checkout uses the long git
-  budget, and the CLI waits for it. Cancellation kills and reaps git before
-  rollback; a task retains the mirror lock through rollback even if its caller
-  drops the reply. Before removing a checkout or registration, rollback checks
-  for a deliberate lock: cancellation before git starts must preserve an older
-  protected registration. Failed/timed-out/cancelled checkouts remove their partial
-  directory, remove that registration's initialization lock, prune with
-  `--expire=now`, and compare-delete only the branch this call created at its
-  recorded OID, provided no checkout or symbolic ref uses it. Existing branches
+  budget, and the CLI waits for it. Cancellation kills git and waits at most
+  500 ms for exit before rollback. If the runner cannot confirm that git
+  exited, it reports incomplete rollback and leaves the checkout,
+  registration, and branch intact so cleanup cannot race git. Otherwise,
+  a task retains the mirror lock through rollback even if its caller drops
+  the reply. Before removing a checkout or
+  registration, rollback checks for a deliberate lock. Cancellation before
+  git starts must preserve an older protected registration.
+  Failed/timed-out/cancelled checkouts remove their
+  partial directory with `remove_dir_all_repairing` (on every platform), remove
+  that registration's initialization lock, prune with `--expire=now`, and
+  compare-delete only the branch this call created at its recorded OID,
+  provided no checkout or symbolic ref uses it. Existing branches
   survive failed reattachment; rollback failures are reported explicitly.
   A retry of a missing checkout path or its branch recovers stale registrations
   (including Git's temporary `initializing` lock) and reattaches the branch.
@@ -5015,7 +5079,18 @@ updates instead:
   `$FLEET_HOME/trash/` → `git worktree prune` on the mirror (debounced per
   mirror; `create` flushes a pending prune only when it reuses a chosen slug or
   branch) → one shared background reaper per trash directory deletes with
-  bounded concurrency. Sessions hold a **lease** on their worktree
+  bounded concurrency using `remove_dir_all_repairing` (also used for failed
+  seed cleanup in `seed.rs` and failed checkout cleanup in `worktree.rs` on
+  every platform). When a delete is refused, `remove_dir_all_repairing` widens
+  owner directory permissions (`0o700`) inside the tree on Unix; on Windows it
+  retries transient sharing or lock violations (`32`/`33`), skips symlinks and
+  reparse points, unlinks multiply-linked read-only regular files via
+  `FileDispositionInfoEx` (`DELETE | POSIX_SEMANTICS |
+  IGNORE_READONLY_ATTRIBUTE`) so surviving hard links stay read-only, and
+  clears `readonly` on single-link files and directories before retrying.
+  On Windows, renaming a checkout into the trash directory also retries
+  transient sharing or access errors (`32`/`5`). Sessions hold a **lease** on
+  their worktree
   (`WorktreeService::lease`), taken *before* the cwd is resolved or admission
   is awaited and kept until the harness is gone (queued, opening and live
   sessions all count); `remove` marks the worktree *draining* (no new leases)
@@ -5184,7 +5259,18 @@ updates instead:
   `(HEAD, base oid)`, uncommitted by a digest of the
   porcelain output and the listed paths' metadata (not while a collapsed
   untracked directory is listed, unless the complete `ls-files` listing is
-  unchanged). The untracked listing is read with a per-call output cap (about
+  unchanged). Reading an untracked file marks the uncommitted diff summary
+  uncacheable only on transient I/O errors (`WouldBlock`, `Interrupted`,
+  `TimedOut`, and Windows sharing or lock violations `32` and `33`);
+  non-transient read errors such as `PermissionDenied` and `NotFound` (as well
+  as intentional file, size, and line limits) remain cacheable with
+  `untracked_capped` set so mode and metadata fingerprints stay active across
+  rescans. On Windows, metadata fingerprints open each entry without following
+  links and hash Win32 file identity, link count, attributes, and
+  `FILE_BASIC_INFO` (including non-zero `change_time`); if identity, change
+  time, or reparse checks are unavailable, or if an entry is a reparse point,
+  the fingerprint returns `None` and the scan is not cached. The untracked
+  listing is read with a per-call output cap (about
   800 KB, ~200 paths' worth): past it git is stopped, the complete entries read
   so far are used and `untracked_capped` is set, so an un-ignored
   `node_modules` costs one bounded read, never a failure. The tracking pass
@@ -8865,7 +8951,9 @@ key structure is Canopy's daemon-native vault's (ADR 7), as record format
   Storage`, account `vault-key-<hash of the canonical vault path>`), read
   through `security-framework`. On Linux it is an item in the Secret Service
   default collection with the same `application` and `account` attributes,
-  read through `secret-service`. Other platforms have no keychain (below).
+  read through `secret-service`. On Windows it is a Credential Manager
+  generic credential (`fleet Safe Storage/<account>`, below). Other platforms
+  have no keychain.
 - *The header* (`vault-header`) is
   `fleet-vault-header:v2:<vault id>:<base64url nonce‖wrapped data key‖tag>`.
   The vault id is minted once (32 lower-case hex digits, so it fits Canopy's
@@ -8987,19 +9075,23 @@ key structure is Canopy's daemon-native vault's (ADR 7), as record format
   a sealed record as a credential. A value it signs in or sets again is
   written in plaintext (`mcp-oauth/` or `mcp/`), and the next upgrade seals or
   moves it again.
-- *Windows* (specified, not built; §13). The slot will be a
-  Credential Manager generic credential (`CredReadW`/`CredWriteW`/
-  `CredDeleteW`, `CRED_TYPE_GENERIC`, `CRED_PERSIST_LOCAL_MACHINE`, scoped to
-  the user) with target `fleet Safe Storage/vault-<vault id>`, through
-  `windows-sys` (`Win32_Security_Credentials`) behind `cfg(windows)`, as
-  Canopy's `credential_slots_win32.c:61-94`. Until fleet builds for Windows,
-  `OsKeychain` answers "no OS keychain on this platform" there.
-- *Tests.* Tests never use the real keychain. Daemon tests get an in-memory
-  key store: `MemoryKeyStore`, which the test-support kernel openers force.
-  Real daemons started by tests get `FLEET_VAULT_KEYS=ephemeral`, whose sealed
-  entries do not survive a restart. Its key lives only in the process, so its
-  header (`vault-header.ephemeral`) left by an earlier process is a lost key,
-  never a corrupt header: the first write after a restart starts a new one.
+- *Windows* (section 13). The slot is a Windows Credential Manager generic
+  credential (`CredReadW`/`CredWriteW`/`CredDeleteW`/`CredFree`,
+  `CRED_TYPE_GENERIC`, `CRED_PERSIST_LOCAL_MACHINE`, scoped to the user) with
+  target `fleet Safe Storage/<account>` (`fleet Safe Storage/vault-key-<hash>`),
+  through `windows-sys` (`Win32_Security_Credentials`) behind `cfg(windows)`.
+  `keychain:SERVICE/ACCOUNT` user secret references remain macOS-only
+  (`SecretError::Unsupported`).
+- *Tests.* Default tests never use the real keychain. Daemon tests get an
+  in-memory key store: `MemoryKeyStore`, which the test-support kernel openers
+  force. Real daemons started by tests get `FLEET_VAULT_KEYS=ephemeral`, whose
+  sealed entries do not survive a restart. Its key lives only in the process,
+  so its header (`vault-header.ephemeral`) left by an earlier process is a lost
+  key, never a corrupt header: the first write after a restart starts a new
+  one. The one opt-in exception is the Windows Credential Manager round-trip
+  unit test (`windows_credential_manager_round_trips_and_cleans_up`), which
+  compiles only with `--features live`, is marked `#[ignore]`, and returns
+  early unless `FLEET_LIVE_TESTS=1` is set.
 - *What the person sees.* On macOS, the Keychain item is created by `fleetd`
   itself, so its default access list trusts that binary and reads do not
   prompt. After `fleetd` is rebuilt or upgraded (an unsigned binary's identity
@@ -10873,7 +10965,11 @@ apply**:
    (Canopy: `~/.canopy`, `-rc`, `-dev`, `-internal` and the `.unstoppable-code*` names,
    `$CANOPY_DATA_DIR`, plus any root the caller names), each with approximate
    counts from index files. A root is an install only if it holds one of
-   Canopy's own files. Electron's `Application Support` directory and the
+   Canopy's own files. On Windows, discovery checks both `HOME` and
+   `USERPROFILE` (for `.canopy*` and `.unstoppable-code*` channels) as well as
+   `APPDATA` and `LOCALAPPDATA`, deduplicating base folders and installs by
+   directory identity and ignoring non-local, UNC, device, and symlinked or
+   junctioned roots. Electron's `Application Support` directory and the
    `*-secure` directories (encrypted secrets, MCP OAuth tokens) are never read.
 2. *Scan* (`ScanImport`): a synchronous, read-only reader (`ImportSource`)
    turns a root into `SourceItem`s, each with a stable id, facts and notes for
@@ -10937,7 +11033,12 @@ content**: nothing refers to the other tool's files afterwards.
   that cannot be read (a symbolic link, whether the skill folder, the folder
   above it or a file inside, or a file over the plugin size caps) fails
   alone; the reader lists a linked skill as unavailable and the staging step
-  refuses it again.
+  refuses it again. On Windows, fleet does not traverse directory reparse
+  points: a symlinked or junctioned top-level `skills/` directory is skipped
+  with no items or warning, a symlinked or junctioned direct child folder under
+  `skills/` emits a single warning note instead of per-skill unavailable rows,
+  and a linked skill subfolder inside a real source directory or a linked
+  `SKILL.md` is listed as unavailable.
 * A name already in the catalog that the importer did not create is a
   **conflict**: the item is skipped with a reason and the plugin is never
   replaced. "Already imported" needs the ledger and the catalog entry.
@@ -12639,13 +12740,31 @@ classification. Windows `FileVault` and daemon runtime file writes use
 `StagedPrivateFile` and handle-relative no-reparse checks. `fleet-daemon`
 implements the Windows NTFS attachment directory workspace and cleanup sweeps,
 while public upload staging and attachment delivery remain unsupported on
-Windows until `fleet-core` Windows delivery preparation lands; git worktrees,
+Windows until `fleet-core` Windows delivery preparation lands. `fleet-git` and
+`fleet-github` run on Windows: `GitRunner` spawns `git.exe` suspended
+(`CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`), assigns
+each invocation to an anonymous `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object
+before resuming its primary thread (terminating surviving helpers when the job
+handle closes at normal exit as well as on timeout, cancellation, or drop),
+passes `core.hooksPath=nul`, `GIT_CONFIG_GLOBAL=nul` (when isolated), and
+`core.longpaths=true`, and keeps canonical verbatim (`\\?\`) paths in
+`attach.rs`, `worktree.rs`, and `watch.rs` for roots past `MAX_PATH`.
+Untracked diff-stat caching skips caching only on transient read errors
+(`WouldBlock`, `Interrupted`, `TimedOut`, and sharing/lock errors `32`/`33`) or
+unavailable Windows identity, change-time, or reparse checks, while
+non-transient errors such as `PermissionDenied` and `NotFound` remain
+cacheable. Seed, checkout, and trash cleanup use `remove_dir_all_repairing` on
+every platform (widening owner directory permissions on Unix; retrying sharing
+errors and unlinking multiply-linked read-only files via
+`FileDispositionInfoEx` `IGNORE_READONLY_ATTRIBUTE` on Windows). `fleet-github`
+suppresses console creation for its `gh` helper. Daemon worktree wiring,
 harness adapters, and the GUI follow in later changes.
 
 **Secure storage needs an OS keychain** (owner decision, 2026-11-10).
-- The vault's key-encryption key lives in the macOS login Keychain or the
-  Linux Secret Service (§8, "Sealed vault records"), and every vault entry is
-  sealed: MCP sign-ins and stored MCP values alike.
+- The vault's key-encryption key lives in the macOS login Keychain, the Linux
+  Secret Service, or the Windows Credential Manager (section 8, "Sealed vault
+  records"), and every vault entry is sealed: MCP sign-ins and stored MCP
+  values alike.
 - A host without a usable one (a Mac over SSH with no GUI session, Linux
   without an unlocked Secret Service) refuses every sealed secret, and never
   falls back to plaintext. That is a supported configuration with fewer
@@ -12653,5 +12772,6 @@ harness adapters, and the GUI follow in later changes.
 - Every feature that stores a secret names that reason in its status output,
   and is listed in the README's "Secure storage and the OS keychain". That
   section is the user-facing record of this limitation.
-- Windows gets a Credential Manager backend with the Windows port, specified
-  in §8 ("Sealed vault records", *Windows*) and not built yet.
+- Windows uses Credential Manager for the sealed-vault slot (`OsKeychain`,
+  specified in section 8 "Sealed vault records", *Windows*); user
+  `keychain:SERVICE/ACCOUNT` secret references remain macOS-only.

@@ -1960,6 +1960,31 @@ async fn windows_startup_lock_waiting_unsupported_format_diagnostic_and_pipe_rot
         assert!(lock_r(f, MO, ML, true).unwrap());
         unlock_r(f, HO, HL).unwrap();
     }
+    // Same-PID discovery with old pipe is retryable while verified starting.json is present,
+    // and becomes fatal ServerIdentity once startup completes without updating discovery.
+    write_discovery_atomic(&dm2.paths.discovery, pid, dm2.pipe.0.clone());
+    let start_marker = dm2.paths.run_dir.join("starting.json");
+    write_test_file(
+        &start_marker,
+        format!(r#"{{"pid":{pid},"state":"starting"}}"#).as_bytes(),
+    );
+    let rot_fresh = dm2.connector().connect().await.unwrap_err();
+    assert!(rot_fresh.is_outdated_discovery() && rot_fresh.is_retryable_connect());
+    assert!(matches!(
+        dm2.paths
+            .starting_marker_matches_holder_until(&new_holder, tokio::time::Instant::now())
+            .await,
+        Err(ClientError::Timeout {
+            method: "connect",
+            ..
+        })
+    ));
+    std::fs::remove_file(&start_marker).unwrap();
+    assert!(matches!(
+        dm2.connector().connect().await.unwrap_err(),
+        ClientError::ServerIdentity(_)
+    ));
+    write_discovery_atomic(&dm2.paths.discovery, pid, rotated_pipe.clone());
     let rot_err = dial_old(&cn2, &old_holder, t3).await;
     assert!(rot_err.is_outdated_discovery() && rot_err.is_retryable_connect());
 
@@ -2011,6 +2036,10 @@ async fn windows_startup_lock_waiting_unsupported_format_diagnostic_and_pipe_rot
     whole.try_lock().unwrap();
     assert!(is_unsup(&dm3.connector().connect().await.unwrap_err()));
     std::fs::remove_file(&dm3.paths.discovery).unwrap();
+    assert!(is_unsup(&dm3.connector().connect().await.unwrap_err()));
+    write_test_file(&dm3.paths.discovery, b"{bad");
+    assert!(is_unsup(&dm3.connector().connect().await.unwrap_err()));
+    std::fs::remove_file(&dm3.paths.discovery).unwrap();
     let (cn3, sp3, mut ch3, mut bd3) = (
         dm3.connector(),
         crate::SpawnOptions::with_bin(dm3.paths.home.join("missing-fleetd")),
@@ -2029,4 +2058,244 @@ async fn windows_startup_lock_waiting_unsupported_format_diagnostic_and_pipe_rot
     .unwrap_err();
     assert!(is_unsup(&err_wait) && ch3.is_none());
     drop(whole);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_fallback_lock_probe_propagates_timeout_over_not_running() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let dm = FakeDaemon::start_private();
+    std::fs::remove_file(&dm.paths.discovery).unwrap();
+    let err = crate::client::check_unsupported_lock_or(
+        &dm.paths,
+        tokio::time::Instant::now(),
+        ClientError::NotRunning(dm.paths.socket.clone()),
+    )
+    .await;
+    assert!(
+        matches!(
+            err,
+            ClientError::Timeout {
+                method: "connect",
+                ..
+            }
+        ),
+        "expected Timeout on expired fallback lock probe, got {err:?}"
+    );
+
+    // Sharing violation on fleetd.lock while daemon.json is absent returns Timeout, not NotRunning.
+    let tmp = tempfile::tempdir().unwrap();
+    let held_paths = Paths::new(tmp.path());
+    std::fs::create_dir_all(&held_paths.run_dir).unwrap();
+    let lock_path = held_paths.run_dir.join("fleetd.lock");
+    let exclusive = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(&lock_path)
+        .unwrap();
+    let sharing_hits = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&sharing_hits);
+    let share_err = crate::client::check_unsupported_lock_or_with(
+        &held_paths,
+        tokio::time::Instant::now() + Duration::from_millis(250),
+        ClientError::NotRunning(held_paths.socket.clone()),
+        move |p, a| {
+            let res = crate::paths::read_live_lock_holder_checked(p, a);
+            if res.as_ref().is_err_and(|e| e.raw_os_error() == Some(32)) {
+                hits.fetch_add(1, Ordering::AcqRel);
+            }
+            res
+        },
+    )
+    .await;
+    assert!(
+        sharing_hits.load(Ordering::Acquire) >= 2,
+        "expected at least two sharing violation error 32 attempts before deadline"
+    );
+    assert!(
+        matches!(
+            share_err,
+            ClientError::Timeout {
+                method: "connect",
+                ..
+            }
+        ),
+        "expected Timeout on locked fleetd.lock sharing violation, got {share_err:?}"
+    );
+    let lock_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let lock_violation_err = crate::client::check_unsupported_lock_or_with(
+        &held_paths,
+        lock_deadline,
+        ClientError::NotRunning(held_paths.socket.clone()),
+        |_, _| Err(std::io::Error::from_raw_os_error(33)),
+    )
+    .await;
+    assert!(
+        tokio::time::Instant::now() < lock_deadline,
+        "lock violation check must complete before deadline"
+    );
+    assert!(
+        matches!(
+            lock_violation_err,
+            ClientError::Timeout {
+                method: "connect",
+                ..
+            }
+        ),
+        "expected Timeout on non-expiring lock violation error 33, got {lock_violation_err:?}"
+    );
+    let conn = crate::Connector::new(
+        held_paths.clone(),
+        crate::ConnectOptions {
+            handshake_timeout: Duration::from_millis(250),
+            ..crate::ConnectOptions::default()
+        },
+    );
+    let conn_err = conn.connect().await.unwrap_err();
+    assert!(
+        matches!(
+            conn_err,
+            ClientError::Timeout {
+                method: "connect",
+                ..
+            }
+        ),
+        "expected Timeout from connect on locked fleetd.lock, got {conn_err:?}"
+    );
+    drop(exclusive);
+
+    let fallback = crate::client::check_unsupported_lock_or(
+        &dm.paths,
+        tokio::time::Instant::now() + Duration::from_secs(3),
+        ClientError::NotRunning(dm.paths.socket.clone()),
+    )
+    .await;
+    assert!(
+        matches!(fallback, ClientError::NotRunning(_)),
+        "{fallback:?}"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_starting_marker_sharing_violation_returns_timeout() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let dm = FakeDaemon::start_private();
+    let pid = std::process::id();
+    let ct = fleet_core::win_ipc_acl::current_process_creation_time().unwrap();
+    let holder = fleet_core::win_ipc_acl::LockHolder::new(
+        pid,
+        ct,
+        dm.pipe.0.to_string_lossy().into_owned(),
+        dm.instance_id.as_bytes(),
+    );
+    let marker = dm.paths.run_dir.join("starting.json");
+    write_test_file(
+        &marker,
+        format!(r#"{{"pid":{pid},"state":"starting"}}"#).as_bytes(),
+    );
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&marker)
+        .unwrap();
+    let sharing_hits = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&sharing_hits);
+    let marker_err = dm
+        .paths
+        .starting_marker_matches_holder_with(
+            &holder,
+            tokio::time::Instant::now() + Duration::from_millis(250),
+            move |p, a| {
+                let res = crate::paths::read_file_checked(p, a);
+                if res.as_ref().is_err_and(|e| e.raw_os_error() == Some(32)) {
+                    hits.fetch_add(1, Ordering::AcqRel);
+                }
+                res
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        sharing_hits.load(Ordering::Acquire) >= 2,
+        "expected at least two sharing violation error 32 attempts before deadline"
+    );
+    assert!(
+        matches!(
+            marker_err,
+            ClientError::Timeout {
+                method: "connect",
+                ..
+            }
+        ),
+        "expected Timeout on sharing violation, got {marker_err:?}"
+    );
+    let lock_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let marker_lock_err = dm
+        .paths
+        .starting_marker_matches_holder_with(&holder, lock_deadline, |_, _| {
+            Err(std::io::Error::from_raw_os_error(33))
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        tokio::time::Instant::now() < lock_deadline,
+        "marker lock violation check must complete before deadline"
+    );
+    assert!(
+        matches!(
+            marker_lock_err,
+            ClientError::Timeout {
+                method: "connect",
+                ..
+            }
+        ),
+        "expected Timeout on non-expiring marker lock violation error 33, got {marker_lock_err:?}"
+    );
+    let mismatch_err = crate::client::pipe_mismatch_error(
+        &dm.paths,
+        tokio::time::Instant::now() + Duration::from_millis(250),
+        &holder,
+        "mismatched discovery",
+        true,
+    )
+    .await;
+    assert!(
+        matches!(
+            mismatch_err,
+            ClientError::Timeout {
+                method: "connect",
+                ..
+            }
+        ),
+        "expected Timeout from pipe_mismatch_error on locked starting.json, got {mismatch_err:?}"
+    );
+    drop(held);
+
+    // Corrupt and absent starting.json still return Ok(false).
+    write_test_file(&marker, b"{bad");
+    assert!(
+        !dm.paths
+            .starting_marker_matches_holder_until(
+                &holder,
+                tokio::time::Instant::now() + Duration::from_secs(3)
+            )
+            .await
+            .unwrap()
+    );
+    std::fs::remove_file(&marker).unwrap();
+    assert!(
+        !dm.paths
+            .starting_marker_matches_holder_until(
+                &holder,
+                tokio::time::Instant::now() + Duration::from_secs(3)
+            )
+            .await
+            .unwrap()
+    );
 }

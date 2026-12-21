@@ -763,7 +763,12 @@ async fn conflict_marker_edits_are_counted_while_unmerged() -> Result<()> {
     git(&wt, &["commit", "-q", "-m", "main"])?;
     // The shared helper's identity: without one a runner with no global git
     // config refuses the merge before it can conflict.
-    let merge = Command::new("git")
+    #[cfg(windows)]
+    let null_cfg = "nul";
+    #[cfg(not(windows))]
+    let null_cfg = "/dev/null";
+    let mut merge_cmd = Command::new("git");
+    merge_cmd
         .args([
             "-c",
             "user.name=t",
@@ -776,9 +781,14 @@ async fn conflict_marker_edits_are_counted_while_unmerged() -> Result<()> {
             "topic",
         ])
         .current_dir(&wt)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .output()?;
+        .env("GIT_CONFIG_GLOBAL", null_cfg)
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        merge_cmd.creation_flags(0x0800_0000);
+    }
+    let merge = merge_cmd.output()?;
     assert!(!merge.status.success());
     anyhow::ensure!(
         wt.join(".git").exists() && git(&wt, &["ls-files", "-u"])?.contains("README"),
@@ -1173,7 +1183,7 @@ async fn an_unborn_branch_measures_the_work_tree_against_the_empty_tree() -> Res
     // Staged, then deleted from the work tree: it is not in the work tree,
     // so it adds nothing (summing --cached and the unstaged diff gave +2/-2).
     std::fs::remove_file(repo.join("gone.txt"))?;
-    let repo = repo.canonicalize()?;
+    let repo = common::canon(&repo)?;
     let (st, _) = status_with_diff(&fx.runner, &repo, P, inputs(None)).await?;
     let diff = st.diff.context("diff")?;
     assert_eq!(

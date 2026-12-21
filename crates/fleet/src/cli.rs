@@ -1369,7 +1369,8 @@ fn limit(key: LimitKey) -> impl Fn(&str) -> Result<LimitSetting, String> + Clone
 pub(crate) enum ProjectCommand {
     /// Register a repository (a local path or a git URL).
     Add {
-        /// Path to a local repository, or a git URL.
+        /// Local path or remote Git URL. Fleet mirrors a local repository directly.
+        /// The mirror's origin is the local path, not the checkout's own origin.
         source: String,
         /// Display name (default: derived from the source).
         #[arg(long)]
@@ -1382,10 +1383,10 @@ pub(crate) enum ProjectCommand {
         /// state). Without it the command waits for the mirror.
         #[arg(long)]
         background: bool,
-        /// Build the mirror from this local clone of the repository instead
-        /// of downloading it (only with a URL): its objects are hard-linked,
-        /// its upstream branches become the mirror's, and the first fetch from
-        /// the URL brings it up to date. The clone is only read, and becomes
+        /// Git URLs only (including file://): build the mirror from a local clone
+        /// instead of downloading it. The URL remains the mirror's origin. Fleet
+        /// hard-links the clone's objects and uses its upstream branches. The first
+        /// fetch brings the mirror up to date. The clone is only read, and becomes
         /// the project's local repository. If it cannot be used (another
         /// repository, shallow, missing) the mirror is cloned from the URL
         /// and the command says so.

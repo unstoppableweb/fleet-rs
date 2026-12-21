@@ -3,7 +3,7 @@
 //! * a global concurrency budget with priority classes,
 //! * a per-repository lock for mutating operations,
 //! * a fixed, non-interactive environment,
-//! * per-call timeouts that kill the whole process group,
+//! * per-call timeouts that kill the process group or Job Object,
 //! * counters ([`GitStats`]).
 
 use std::collections::HashMap;
@@ -52,13 +52,14 @@ pub struct RunnerConfig {
     /// Allow git's filesystem monitor (`core.fsmonitor`). Off by default so
     /// a thousand status calls never spawn a thousand fsmonitor daemons.
     pub fsmonitor: bool,
-    /// Pass `-c core.hooksPath=/dev/null`: fleet-driven git operations never
-    /// run repository hooks.
+    /// Pass `-c core.hooksPath=/dev/null` on Unix or `-c core.hooksPath=nul`
+    /// on Windows: fleet-driven git operations never run repository hooks.
     pub disable_hooks: bool,
-    /// Ignore the system and global git configuration (`GIT_CONFIG_NOSYSTEM`,
-    /// `GIT_CONFIG_GLOBAL=/dev/null`). Off by default because credential
-    /// helpers, `url.<x>.insteadOf` and proxy/CA settings live there and
-    /// fetches need them; tests and hermetic deployments turn it on.
+    /// Ignore the system and global git configuration (`GIT_CONFIG_NOSYSTEM=1`,
+    /// `GIT_CONFIG_GLOBAL=/dev/null` on Unix or `GIT_CONFIG_GLOBAL=nul` on
+    /// Windows). Off by default because credential helpers,
+    /// `url.<x>.insteadOf` and proxy/CA settings live there and fetches need
+    /// them; tests and hermetic deployments turn it on.
     pub isolate_config: bool,
     /// Extra environment for every spawn (applied last).
     pub extra_env: Vec<(OsString, OsString)>,
@@ -326,14 +327,19 @@ impl RepoGuard {
         self.runner.config().long_timeout
     }
 
-    /// Cancellation kills and reaps git before returning, so rollback can run
-    /// under the same repository lock without racing a live checkout.
+    /// Cancellation kills git and waits up to 500 ms for the reap before
+    /// rollback under the same repository lock. If the reap stalls after
+    /// SIGKILL, a background task waits without the lock. The caller must
+    /// skip rollback when `reap_pending` is set.
     pub(crate) async fn run_until(
         &self,
         call: GitCall,
         cancelled: impl Future<Output = ()>,
+        reap_pending: &mut bool,
     ) -> Result<GitOutput, GitError> {
-        self.runner.exec_until(call, true, cancelled).await
+        self.runner
+            .exec_until(call, true, cancelled, reap_pending)
+            .await
     }
 
     /// Runs a mutating call while holding the repository lock.
@@ -378,8 +384,10 @@ impl GitRunner {
     }
 
     /// Runs a mutating call, serialised with every other mutating call on
-    /// the same `repo` (the mirror path as the caller spells it; callers
-    /// must use one spelling per mirror).
+    /// the same `repo`. On Windows the lock key normalises verbatim prefixes,
+    /// separators, trailing slashes and case; on other platforms it uses the
+    /// path as the caller spells it, so callers must use one spelling per
+    /// mirror.
     pub async fn run_mut(&self, repo: &Path, call: GitCall) -> Result<GitOutput, GitError> {
         let guard = self.lock_repo(repo).await;
         guard.run(call).await
@@ -398,13 +406,14 @@ impl GitRunner {
     /// critical section. The lock is taken *before* a global permit, so a
     /// call queued behind a busy repo never occupies budget.
     pub async fn lock_repo(&self, repo: &Path) -> RepoGuard {
+        let key = repo_lock_key(repo);
         let lock = {
             let mut locks = self.inner.repo_locks.lock();
-            if let Some(l) = locks.get(repo) {
+            if let Some(l) = locks.get(&key) {
                 Arc::clone(l)
             } else {
                 let l = Arc::new(tokio::sync::Mutex::new(()));
-                locks.insert(repo.to_owned(), Arc::clone(&l));
+                locks.insert(key, Arc::clone(&l));
                 l
             }
         };
@@ -438,7 +447,7 @@ impl GitRunner {
     }
 
     async fn exec(&self, call: GitCall, mutating: bool) -> Result<GitOutput, GitError> {
-        self.exec_until(call, mutating, std::future::pending())
+        self.exec_until(call, mutating, std::future::pending(), &mut false)
             .await
     }
 
@@ -447,10 +456,11 @@ impl GitRunner {
         call: GitCall,
         mutating: bool,
         cancelled: impl Future<Output = ()>,
+        reap_pending: &mut bool,
     ) -> Result<GitOutput, GitError> {
         // Process execution is cold; keep its buffers/select state out of
         // every caller's future (notably daemon initialization).
-        let result = Box::pin(self.exec_inner(&call, mutating, cancelled)).await;
+        let result = Box::pin(self.exec_inner(&call, mutating, cancelled, reap_pending)).await;
         if result.is_err() {
             self.inner.counters.failed.fetch_add(1, Ordering::Relaxed);
         }
@@ -476,10 +486,20 @@ impl GitRunner {
             cmd.arg("-c").arg("core.fsmonitor=false");
         }
         if cfg.disable_hooks {
+            // Git for Windows recognizes lowercase `nul` (uppercase `NUL` fails
+            // with EINVAL in config/hook path checks); Unix uses `/dev/null`.
+            #[cfg(windows)]
+            cmd.arg("-c").arg("core.hooksPath=nul");
+            #[cfg(not(windows))]
             cmd.arg("-c").arg("core.hooksPath=/dev/null");
         }
+        #[cfg(windows)]
+        cmd.arg("-c").arg("core.longpaths=true");
         if let Some(dir) = &call.git_dir {
             let mut arg = OsString::from("--git-dir=");
+            #[cfg(windows)]
+            arg.push(crate::strip_verbatim_path(dir));
+            #[cfg(not(windows))]
             arg.push(dir);
             cmd.arg(arg);
         }
@@ -499,8 +519,12 @@ impl GitRunner {
             cmd.env("GIT_OPTIONAL_LOCKS", "0");
         }
         if cfg.isolate_config {
+            #[cfg(windows)]
+            let null_cfg = "nul";
+            #[cfg(not(windows))]
+            let null_cfg = "/dev/null";
             cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null");
+                .env("GIT_CONFIG_GLOBAL", null_cfg);
         }
         for (k, v) in &call.env {
             cmd.env(k, v);
@@ -518,6 +542,13 @@ impl GitRunner {
         .kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
+        #[cfg(windows)]
+        {
+            const CREATE_SUSPENDED: u32 = 0x0000_0004;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            cmd.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        }
         cmd
     }
 
@@ -541,6 +572,7 @@ impl GitRunner {
         call: &GitCall,
         mutating: bool,
         cancelled: impl Future<Output = ()>,
+        reap_pending: &mut bool,
     ) -> Result<GitOutput, GitError> {
         let cfg = &self.inner.cfg;
         let c = &self.inner.counters;
@@ -555,6 +587,15 @@ impl GitRunner {
             permit = self.acquire(call.priority) => permit,
         };
 
+        let slots = &REAP_SLOTS;
+        #[cfg(all(test, unix))]
+        let slots = tests::REAP_BUDGET.try_with(|slots| *slots).unwrap_or(slots);
+        let slot = slots.try_acquire().map_err(|_| {
+            GitError::io(
+                "git reap capacity exhausted; retry later",
+                std::io::ErrorKind::WouldBlock.into(),
+            )
+        })?;
         let mut child = self
             .command(call, mutating)
             .spawn()
@@ -566,11 +607,17 @@ impl GitRunner {
         let now = c.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
         c.peak.fetch_max(now, Ordering::Relaxed);
         let _in_flight = InFlight(c);
-        let pid = child.id();
-        // Declared after `child`, so it drops first: a caller that gives up
-        // (a cancelled clone, a dropped request) takes the whole process
-        // group down, not just git.
-        let mut group = GroupGuard::new(pid);
+        // Declare the guard after the child so cancellation drops the process
+        // group or attached Job Object first.
+        #[cfg(windows)]
+        let mut group = GroupGuard::attach_and_resume(&mut child)
+            .await
+            .map_err(|source| GitError::Spawn {
+                argv: Self::argv(call),
+                source,
+            })?;
+        #[cfg(not(windows))]
+        let mut group = GroupGuard::new(&child);
 
         let stdout_limit = call
             .stdout_limit
@@ -579,27 +626,24 @@ impl GitRunner {
         let driven = tokio::select! {
             biased;
             () = &mut cancelled => {
-                let _ = kill_tree(&mut child, pid).await;
-                group.disarm();
+                group.kill_tree(child, slot, reap_pending).await;
                 return Err(cancellation_error());
             }
             driven = tokio::time::timeout(
             timeout,
             drive(
                 &mut child,
-                pid,
+                &group,
                 stdout_limit,
                 call.stdout_overflow,
                 call.stdin.as_deref(),
             ),
         ) => driven,
         };
-        // Past this point the outcome is handled explicitly below.
-        group.disarm();
         let driven = match driven {
             Ok(r) => r,
             Err(_elapsed) => {
-                let _ = kill_tree(&mut child, pid).await;
+                group.kill_tree(child, slot, reap_pending).await;
                 c.timed_out.fetch_add(1, Ordering::Relaxed);
                 let argv = Self::argv(call);
                 tracing::warn!(?timeout, "git call timed out; killed");
@@ -610,30 +654,36 @@ impl GitRunner {
         let driven = match driven {
             Ok(d) => d,
             Err(source) => {
-                let _ = kill_tree(&mut child, pid).await;
+                group.kill_tree(child, slot, reap_pending).await;
                 return Err(GitError::Pipe {
                     argv: Self::argv(call),
                     source,
                 });
             }
         };
+        let Some(status) = driven.status else {
+            group.kill_tree(child, slot, reap_pending).await;
+            return Ok(GitOutput {
+                code: 0,
+                stdout: driven.stdout,
+                stderr: driven.stderr,
+                stdout_capped: true,
+            });
+        };
+        group.disarm();
         if driven.stdout_overflow && call.stdout_overflow == StdoutOverflow::Error {
             return Err(GitError::OutputTooLarge {
                 argv: Self::argv(call),
                 limit: stdout_limit,
             });
         }
-        let code = driven.status.code();
-        if driven.status.success() || driven.stdout_capped || (!call.check && code.is_some()) {
+        let code = status.code();
+        if status.success() || (!call.check && code.is_some()) {
             return Ok(GitOutput {
-                code: if driven.stdout_capped {
-                    0
-                } else {
-                    code.unwrap_or(0)
-                },
+                code: code.unwrap_or(0),
                 stdout: driven.stdout,
                 stderr: driven.stderr,
-                stdout_capped: driven.stdout_capped,
+                stdout_capped: false,
             });
         }
         Err(GitError::Failed {
@@ -644,40 +694,165 @@ impl GitRunner {
     }
 }
 
-/// Kills git's process group when dropped while still armed.
+fn repo_lock_key(repo: &Path) -> PathBuf {
+    crate::path_key(repo)
+}
+
+/// Contains each git invocation's process tree and terminates it on timeout,
+/// cancellation, bounded-output stop, or dropped future.
 ///
-/// `kill_on_drop` reaches only git's own pid, so the helpers it started
+/// `kill_on_drop` reaches only git's own pid, so helpers it started
 /// (`git-remote-https`, `index-pack`, ssh, hooks) would outlive a cancelled
-/// call. Armed from spawn until the call has run to a result; dropped armed
-/// means the future was dropped mid-call. The leader has not been reaped
-/// then, so its pid (the group id) cannot have been reused.
+/// call. On Unix the child leads its own process group (`process_group(0)`):
+/// dropping while armed sends `SIGKILL` to that group before the leader is
+/// reaped (so its pid cannot be reused), and `disarm` clears `pgid` on normal
+/// exit. On Windows the child spawns suspended (`CREATE_SUSPENDED |
+/// CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`) and is assigned to a
+/// per-invocation Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) before
+/// its primary thread resumes; dropping while armed calls
+/// `TerminateJobObject` explicitly, and `disarm` skips that explicit call,
+/// while closing the owned Job Object handle on drop at normal exit still
+/// terminates any surviving helper processes left in the job.
 struct GroupGuard {
     #[cfg(unix)]
     pgid: Option<rustix::process::Pid>,
+    #[cfg(windows)]
+    job: crate::win_job::WinJob,
+    #[cfg(windows)]
+    armed: bool,
 }
 
 impl GroupGuard {
-    fn new(pid: Option<u32>) -> Self {
+    #[cfg(not(windows))]
+    fn new(child: &Child) -> Self {
         #[cfg(unix)]
         {
             Self {
-                pgid: pid
+                pgid: child
+                    .id()
                     .and_then(|p| i32::try_from(p).ok())
                     .and_then(rustix::process::Pid::from_raw),
             }
         }
         #[cfg(not(unix))]
         {
-            let _ = pid;
+            let _ = child;
             Self {}
         }
     }
 
+    #[cfg(windows)]
+    async fn attach_and_resume(child: &mut Child) -> std::io::Result<Self> {
+        Self::attach_and_resume_with(
+            child,
+            crate::win_job::WinJob::attach,
+            crate::win_job::resume_suspended_process,
+        )
+        .await
+    }
+
+    #[cfg(windows)]
+    async fn attach_and_resume_with(
+        child: &mut Child,
+        attach: impl FnOnce(*mut std::ffi::c_void) -> std::io::Result<crate::win_job::WinJob>,
+        resume: impl FnOnce(u32) -> std::io::Result<()>,
+    ) -> std::io::Result<Self> {
+        let setup = (|| -> std::io::Result<crate::win_job::WinJob> {
+            let handle = child
+                .raw_handle()
+                .ok_or_else(|| std::io::Error::other("git child missing process handle"))?;
+            let pid = child
+                .id()
+                .ok_or_else(|| std::io::Error::other("git child missing pid"))?;
+            let job = attach(handle)?;
+            if let Err(err) = resume(pid) {
+                job.terminate();
+                return Err(err);
+            }
+            Ok(job)
+        })();
+        match setup {
+            Ok(job) => Ok(Self { job, armed: true }),
+            Err(err) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                Err(err)
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn leader_exited(&self) -> Option<bool> {
+        use rustix::process::{WaitId, WaitIdOptions, waitid};
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        loop {
+            return match waitid(WaitId::Pid(self.pgid?), options) {
+                Err(rustix::io::Errno::INTR) => continue,
+                result => result.ok().map(|status| status.is_some()),
+            };
+        }
+    }
+
+    fn terminate_group(&self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid
+            && self.leader_exited().is_some()
+        {
+            #[cfg(test)]
+            let _ = tests::STOP_TIME.try_with(|start| {
+                if start.get().is_none() {
+                    tokio::time::pause();
+                    start.set(Some(tokio::time::Instant::now()));
+                }
+            });
+            #[cfg(test)]
+            if tests::RECORD_SIGNAL.try_with(|sent| sent.set(true)).is_ok() {
+                return;
+            }
+            // The child leads its own group (`process_group(0)`), so this takes
+            // out ssh / remote helpers / hooks it started too. Failure means the
+            // group is already gone.
+            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+        }
+        #[cfg(windows)]
+        self.job.terminate();
+    }
+
+    /// Terminates the process group or Job Object, then kills the child and
+    /// waits up to 500 ms to reap it. A background task finishes a stalled
+    /// reap with only the reap slot, not the call permit or repository lock.
+    async fn kill_tree(
+        mut self,
+        mut child: Child,
+        slot: tokio::sync::SemaphorePermit<'static>,
+        reap_pending: &mut bool,
+    ) {
+        let deadline = tokio::time::Instant::now() + REAP_LIMIT;
+        self.terminate_group();
+        self.disarm();
+        let _ = child.start_kill();
+        let reap = async {
+            #[cfg(all(test, unix))]
+            if tests::STALL_REAP.try_with(|()| ()).is_ok() {
+                std::future::pending::<()>().await;
+            }
+            child.wait().await
+        };
+        if !matches!(tokio::time::timeout_at(deadline, reap).await, Ok(Ok(_))) {
+            *reap_pending = true;
+            tracing::warn!(pid = ?child.id(), "git child not reaped, waiting in background");
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+                drop(slot);
+            });
+        }
+    }
+
     #[cfg_attr(
-        not(unix),
+        not(any(unix, windows)),
         expect(
             clippy::unused_self,
-            reason = "matches the Unix signature; process-group guards are Unix-only"
+            reason = "matches the Unix/Windows signature; process-group guards are platform-specific"
         )
     )]
     fn disarm(&mut self) {
@@ -685,67 +860,76 @@ impl GroupGuard {
         {
             self.pgid = None;
         }
+        #[cfg(windows)]
+        {
+            self.armed = false;
+        }
     }
 }
 
 impl Drop for GroupGuard {
     fn drop(&mut self) {
         #[cfg(unix)]
-        if let Some(pgid) = self.pgid {
-            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+        self.terminate_group();
+        #[cfg(windows)]
+        if self.armed {
+            self.job.terminate();
         }
     }
 }
 
 struct Driven {
-    status: std::process::ExitStatus,
+    status: Option<std::process::ExitStatus>,
     stdout: Vec<u8>,
     stdout_overflow: bool,
-    stdout_capped: bool,
     stderr: Vec<u8>,
 }
 
 const STDERR_CAP: usize = 1024 * 1024;
+const REAP_LIMIT: Duration = Duration::from_millis(500);
+static REAP_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
 
 /// Keeps at most `cap` bytes, reading to EOF unless a bounded-record call
 /// signals that the process group must stop.
 async fn read_capped<R: AsyncRead + Unpin>(
     mut r: R,
     cap: usize,
-    kill_on_overflow: Option<tokio::sync::oneshot::Sender<()>>,
-) -> std::io::Result<(Vec<u8>, bool, bool)> {
-    let mut buf = Vec::with_capacity(cap.min(8 * 1024));
+    stop_on_overflow: bool,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    #[cfg(all(test, unix))]
+    if cap != STDERR_CAP && tests::FAIL_READ.try_with(|()| ()).is_ok() {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    buf.reserve(cap.min(8 * 1024));
     let mut chunk = vec![0u8; 16 * 1024]; // heap: keeps the future small
     let mut overflow = false;
-    let mut kill_on_overflow = kill_on_overflow;
     loop {
         let n = r.read(&mut chunk).await?;
         if n == 0 {
-            return Ok((buf, overflow, false));
+            return Ok(overflow);
         }
         let room = cap.saturating_sub(buf.len());
         if n > room {
             overflow = true;
         }
         buf.extend_from_slice(&chunk[..n.min(room)]);
-        if overflow && kill_on_overflow.is_some() {
+        if overflow && stop_on_overflow {
             if let Some(end) = buf.iter().rposition(|&byte| byte == 0).map(|i| i + 1) {
                 buf.truncate(end);
             } else {
                 buf.clear();
             }
-            if let Some(kill) = kill_on_overflow.take() {
-                let _ = kill.send(());
-            }
-            return Ok((buf, true, true));
+            return Ok(true);
         }
     }
 }
 
-/// Collects stdout, stderr and the exit status concurrently.
+/// Drain the pipes before the reap. At the record cap, return the prefix
+/// without reaping so the caller can stop the group under one deadline.
 async fn drive(
     child: &mut Child,
-    pid: Option<u32>,
+    group: &GroupGuard,
     max_stdout: usize,
     stdout_overflow: StdoutOverflow,
     input: Option<&[u8]>,
@@ -754,78 +938,292 @@ async fn drive(
         return Err(std::io::Error::other("git pipes were not captured"));
     };
     let mut stdin = child.stdin.take();
-    let (kill_tx, kill_rx) = tokio::sync::oneshot::channel();
-    let kill_rx = (stdout_overflow == StdoutOverflow::NulRecords).then_some(kill_rx);
-    let feed = async {
-        if let (Some(mut pipe), Some(bytes)) = (stdin.take(), input) {
-            // A git that exits early closes the pipe; its status tells the story.
-            let _ = pipe.write_all(bytes).await;
-        }
+    #[cfg(all(test, unix))]
+    let mut stdin: Option<Box<dyn tokio::io::AsyncWrite + Send + Unpin>> = if let Ok(capacity) =
+        tests::HOLD_STDIN.try_with(|(hold, capacity)| {
+            hold.set(stdin.take());
+            *capacity
+        }) {
+        let writer = tokio::io::BufWriter::with_capacity(capacity, tokio::io::duplex(1).0);
+        Some(Box::new(writer))
+    } else {
+        stdin.map(|pipe| Box::new(pipe) as _)
     };
-    let wait = async {
-        if let Some(mut kill_rx) = kill_rx {
-            tokio::select! {
-                status = child.wait() => {
-                    let status = status?;
-                    match kill_rx.await {
-                        Ok(()) => kill_tree(child, pid).await.map(|_| status),
-                        Err(_) => Ok(status),
-                    }
-                },
-                kill = &mut kill_rx => {
-                    if kill.is_ok() {
-                        kill_tree(child, pid).await
-                    } else {
-                        child.wait().await
-                    }
-                },
+    #[cfg(not(unix))]
+    let _ = group;
+    let mut output = Vec::new();
+    let mut errors = Vec::new();
+    let stop_on_overflow = stdout_overflow == StdoutOverflow::NulRecords;
+    let overflow = {
+        let feed = async {
+            if let (Some(mut pipe), Some(bytes)) = (stdin.take(), input)
+                && let Err(error) = async {
+                    pipe.write_all(bytes).await?;
+                    pipe.flush().await
+                }
+                .await
+            {
+                if error.kind() != std::io::ErrorKind::BrokenPipe {
+                    return Err(error);
+                }
+                #[cfg(unix)]
+                let exited = group.leader_exited() == Some(true);
+                #[cfg(not(unix))]
+                let exited = child.try_wait()?.is_some();
+                if !exited {
+                    return Err(error);
+                }
             }
-        } else {
-            child.wait().await
+            Ok(())
+        };
+        let read = read_capped(stdout, max_stdout, stop_on_overflow, &mut output);
+        let other =
+            async { tokio::try_join!(read_capped(stderr, STDERR_CAP, false, &mut errors), feed) };
+        tokio::pin!(read, other);
+        tokio::select! {
+            result = &mut read => {
+                let overflow = result?;
+                if !overflow || !stop_on_overflow {
+                    other.await?;
+                }
+                overflow
+            }
+            result = &mut other => {
+                result?;
+                read.await?
+            }
         }
     };
-    let (out, err, status, ()) = tokio::join!(
-        read_capped(
-            stdout,
-            max_stdout,
-            (stdout_overflow == StdoutOverflow::NulRecords).then_some(kill_tx),
-        ),
-        read_capped(stderr, STDERR_CAP, None),
-        wait,
-        feed
-    );
-    let (stdout, stdout_overflow, stdout_capped) = out?;
-    let (stderr, _, _) = err?;
     Ok(Driven {
-        status: status?,
-        stdout,
-        stdout_overflow,
-        stdout_capped,
-        stderr,
+        status: if overflow && stop_on_overflow {
+            None
+        } else {
+            Some(child.wait().await?)
+        },
+        stdout: output,
+        stdout_overflow: overflow,
+        stderr: errors,
     })
 }
 
-/// Kills git and everything in its process group, then reaps it.
-async fn kill_tree(
-    child: &mut Child,
-    pid: Option<u32>,
-) -> std::io::Result<std::process::ExitStatus> {
-    kill_process_group(pid);
-    let _ = child.start_kill();
-    child.wait().await
+#[cfg(all(test, unix))]
+pub(crate) mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::io::ErrorKind;
+    use tokio::time::timeout;
+
+    tokio::task_local! {
+        pub(crate) static STALL_REAP: ();
+        pub(super) static REAP_BUDGET: &'static tokio::sync::Semaphore;
+        pub(super) static RECORD_SIGNAL: Cell<bool>;
+        pub(super) static STOP_TIME: Cell<Option<tokio::time::Instant>>;
+        pub(super) static HOLD_STDIN: (Cell<Option<tokio::process::ChildStdin>>, usize);
+        pub(crate) static FAIL_READ: ();
+    }
+
+    fn shell() -> GitRunner {
+        GitRunner::new(RunnerConfig {
+            git_bin: "/bin/sh".into(),
+            max_concurrency: 1,
+            fsmonitor: true,
+            disable_hooks: false,
+            ..RunnerConfig::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn capped_listing_keeps_records_with_one_reap_limit() {
+        let call = GitCall::new(["-c", "printf 'one\\0two\\0partial'; kill -STOP $$"])
+            .stdout_nul_records(10);
+        STOP_TIME
+            .scope(Cell::new(None), async {
+                let result = RECORD_SIGNAL
+                    .scope(Cell::new(false), STALL_REAP.scope((), shell().run(call)))
+                    .await;
+                let elapsed = STOP_TIME.with(Cell::get).unwrap().elapsed();
+                assert!(
+                    elapsed <= REAP_LIMIT + Duration::from_millis(5),
+                    "{elapsed:?}"
+                );
+                let output = result.unwrap();
+                assert!(output.stdout_capped);
+                assert_eq!(output.code, 0);
+                assert_eq!(output.stdout, b"one\0two\0");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn detached_reap_holds_capacity_until_completion() {
+        static ONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let runner = shell();
+        let call = || GitCall::new(["-c", "exit 0"]);
+        REAP_BUDGET
+            .scope(&ONE, async {
+                tokio::time::pause();
+                let result = STALL_REAP
+                    .scope((), FAIL_READ.scope((), runner.run(call())))
+                    .await;
+                tokio::time::resume();
+                assert!(matches!(result, Err(GitError::Pipe { .. })));
+                let denied = runner.run(call()).await;
+                assert!(
+                    matches!(denied, Err(GitError::Io { source, .. }) if source.kind() == ErrorKind::WouldBlock)
+                );
+                assert_eq!(runner.stats().spawned_total, 1);
+                let slot = timeout(Duration::from_secs(5), ONE.acquire()).await.unwrap().unwrap();
+                drop(slot);
+                runner.run(call()).await.unwrap();
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn stalled_reap_releases_repo_and_permit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let runner = shell();
+        let guard = runner.lock_repo(repo).await;
+        let call = GitCall::new(["-c", "trap '' TERM; : > ready; kill -STOP $$"]).cwd(repo);
+        let cancel = async {
+            while !repo.join("ready").exists() {
+                tokio::task::yield_now().await;
+            }
+        };
+        let result = timeout(
+            Duration::from_secs(5),
+            STALL_REAP.scope((), guard.run_until(call, cancel, &mut false)),
+        )
+        .await
+        .expect("cleanup must not wait indefinitely");
+        assert!(
+            matches!(result, Err(GitError::Io { source, .. }) if source.kind() == ErrorKind::Interrupted)
+        );
+        drop(guard);
+        timeout(
+            Duration::from_secs(5),
+            runner.run_mut(repo, GitCall::new(["-c", "exit 0"])),
+        )
+        .await
+        .expect("the next call needs both the lock and the permit")
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_group_signal_after_reap() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut group = GroupGuard::new(&child);
+        child.wait().await.unwrap();
+        let sent = RECORD_SIGNAL
+            .scope(Cell::new(false), async {
+                group.terminate_group();
+                RECORD_SIGNAL.with(Cell::get)
+            })
+            .await;
+        group.disarm();
+        assert!(!sent);
+    }
+
+    #[tokio::test]
+    async fn closed_stdin_of_live_child_is_an_error() {
+        let result = run_with_held_stdin(0).await.unwrap();
+        assert!(is_broken_pipe(&result));
+    }
+
+    #[tokio::test]
+    async fn stdin_flush_error_of_live_child_is_reported() {
+        let result = run_with_held_stdin(8).await.unwrap();
+        assert!(is_broken_pipe(&result));
+    }
+
+    async fn run_with_held_stdin(
+        buffer_capacity: usize,
+    ) -> Result<Result<GitOutput, GitError>, tokio::time::error::Elapsed> {
+        let call = GitCall::new(["-c", "read -r line"]).stdin(vec![1]);
+        timeout(
+            Duration::from_secs(5),
+            HOLD_STDIN.scope((Cell::new(None), buffer_capacity), shell().run(call)),
+        )
+        .await
+    }
+
+    fn is_broken_pipe(result: &Result<GitOutput, GitError>) -> bool {
+        matches!(result, Err(GitError::Pipe { source, .. }) if source.kind() == ErrorKind::BrokenPipe)
+    }
+
+    #[tokio::test]
+    async fn read_error_does_not_wait_for_stderr() {
+        let call = GitCall::new(["-c", "kill -STOP $$"]);
+        let result = timeout(
+            Duration::from_secs(5),
+            FAIL_READ.scope((), shell().run(call)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, Err(GitError::Pipe { source, .. }) if source.kind() == ErrorKind::InvalidData)
+        );
+    }
 }
 
-fn kill_process_group(pid: Option<u32>) {
-    #[cfg(unix)]
-    if let Some(pgid) = pid
-        .and_then(|p| i32::try_from(p).ok())
-        .and_then(rustix::process::Pid::from_raw)
-    {
-        // The child leads its own group (`process_group(0)`), so this takes
-        // out ssh / remote helpers / hooks it started too. Failure means the
-        // group is already gone.
-        let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    #[tokio::test]
+    async fn attach_or_resume_failure_terminates_and_reaps_suspended_child() {
+        let spawn_suspended = || {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--list"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+            cmd.spawn().unwrap()
+        };
+
+        // 1. Job assignment failure terminates and reaps the suspended child
+        //    without calling resume.
+        let mut child = spawn_suspended();
+        let mut resume_called = false;
+        let err = GroupGuard::attach_and_resume_with(
+            &mut child,
+            |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "attach failed",
+                ))
+            },
+            |_| {
+                resume_called = true;
+                Ok(())
+            },
+        )
+        .await
+        .err()
+        .expect("attach failure must return Err");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!resume_called);
+        assert!(child.try_wait().unwrap().is_some());
+
+        // 2. Resume failure terminates and reaps the suspended child after job attach.
+        let mut child2 = spawn_suspended();
+        let err2 =
+            GroupGuard::attach_and_resume_with(&mut child2, crate::win_job::WinJob::attach, |_| {
+                Err(std::io::Error::other("resume failed"))
+            })
+            .await
+            .err()
+            .expect("resume failure must return Err");
+        assert_eq!(err2.kind(), std::io::ErrorKind::Other);
+        assert!(child2.try_wait().unwrap().is_some());
     }
-    #[cfg(not(unix))]
-    let _ = pid;
 }
