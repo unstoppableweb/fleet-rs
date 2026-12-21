@@ -647,6 +647,15 @@ impl GitRunner {
                 });
             }
         };
+        let Some(status) = driven.status else {
+            group.kill_tree(child).await;
+            return Ok(GitOutput {
+                code: 0,
+                stdout: driven.stdout,
+                stderr: driven.stderr,
+                stdout_capped: true,
+            });
+        };
         group.disarm();
         if driven.stdout_overflow && call.stdout_overflow == StdoutOverflow::Error {
             return Err(GitError::OutputTooLarge {
@@ -654,17 +663,13 @@ impl GitRunner {
                 limit: stdout_limit,
             });
         }
-        let code = driven.status.code();
-        if driven.status.success() || driven.stdout_capped || (!call.check && code.is_some()) {
+        let code = status.code();
+        if status.success() || (!call.check && code.is_some()) {
             return Ok(GitOutput {
-                code: if driven.stdout_capped {
-                    0
-                } else {
-                    code.unwrap_or(0)
-                },
+                code: code.unwrap_or(0),
                 stdout: driven.stdout,
                 stderr: driven.stderr,
-                stdout_capped: driven.stdout_capped,
+                stdout_capped: false,
             });
         }
         Err(GitError::Failed {
@@ -780,6 +785,13 @@ impl GroupGuard {
             && self.leader_exited().is_some()
         {
             #[cfg(test)]
+            let _ = tests::STOP_TIME.try_with(|start| {
+                if start.get().is_none() {
+                    tokio::time::pause();
+                    start.set(Some(tokio::time::Instant::now()));
+                }
+            });
+            #[cfg(test)]
             if tests::RECORD_SIGNAL.try_with(|sent| sent.set(true)).is_ok() {
                 return;
             }
@@ -796,6 +808,7 @@ impl GroupGuard {
     /// waits up to 500 ms to reap it. A background task finishes a stalled
     /// reap without the permit or the repository lock.
     async fn kill_tree(mut self, mut child: Child) {
+        let deadline = tokio::time::Instant::now() + REAP_LIMIT;
         self.terminate_group();
         self.disarm();
         let _ = child.start_kill();
@@ -806,7 +819,7 @@ impl GroupGuard {
             }
             child.wait().await
         };
-        if !matches!(tokio::time::timeout(REAP_LIMIT, reap).await, Ok(Ok(_))) {
+        if !matches!(tokio::time::timeout_at(deadline, reap).await, Ok(Ok(_))) {
             tracing::warn!(pid = ?child.id(), "git child not reaped, waiting in background");
             tokio::spawn(async move {
                 let _ = child.wait().await;
@@ -845,10 +858,9 @@ impl Drop for GroupGuard {
 }
 
 struct Driven {
-    status: std::process::ExitStatus,
+    status: Option<std::process::ExitStatus>,
     stdout: Vec<u8>,
     stdout_overflow: bool,
-    stdout_capped: bool,
     stderr: Vec<u8>,
 }
 
@@ -860,42 +872,39 @@ const REAP_LIMIT: Duration = Duration::from_millis(500);
 async fn read_capped<R: AsyncRead + Unpin>(
     mut r: R,
     cap: usize,
-    kill_on_overflow: Option<(&GroupGuard, tokio::sync::oneshot::Sender<()>)>,
-) -> std::io::Result<(Vec<u8>, bool, bool)> {
+    stop_on_overflow: bool,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<bool> {
     #[cfg(all(test, unix))]
     if cap != STDERR_CAP && tests::FAIL_READ.try_with(|()| ()).is_ok() {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
-    let mut buf = Vec::with_capacity(cap.min(8 * 1024));
+    buf.reserve(cap.min(8 * 1024));
     let mut chunk = vec![0u8; 16 * 1024]; // heap: keeps the future small
     let mut overflow = false;
-    let mut kill_on_overflow = kill_on_overflow;
     loop {
         let n = r.read(&mut chunk).await?;
         if n == 0 {
-            return Ok((buf, overflow, false));
+            return Ok(overflow);
         }
         let room = cap.saturating_sub(buf.len());
         if n > room {
             overflow = true;
         }
         buf.extend_from_slice(&chunk[..n.min(room)]);
-        if overflow && kill_on_overflow.is_some() {
+        if overflow && stop_on_overflow {
             if let Some(end) = buf.iter().rposition(|&byte| byte == 0).map(|i| i + 1) {
                 buf.truncate(end);
             } else {
                 buf.clear();
             }
-            if let Some((group, kill)) = kill_on_overflow.take() {
-                group.terminate_group();
-                let _ = kill.send(());
-            }
-            return Ok((buf, true, true));
+            return Ok(true);
         }
     }
 }
 
-/// Drain the pipes before the reap so the leader still owns the group ID.
+/// Drain the pipes before the reap. At the record cap, return the prefix
+/// without reaping so the caller can stop the group under one deadline.
 async fn drive(
     child: &mut Child,
     group: &GroupGuard,
@@ -916,8 +925,12 @@ async fn drive(
     } else {
         stdin.map(|pipe| Box::new(pipe) as _)
     };
-    let (kill_tx, kill_rx) = tokio::sync::oneshot::channel();
-    let collect = async {
+    #[cfg(not(unix))]
+    let _ = group;
+    let mut output = Vec::new();
+    let mut errors = Vec::new();
+    let stop_on_overflow = stdout_overflow == StdoutOverflow::NulRecords;
+    let overflow = {
         let feed = async {
             if let (Some(mut pipe), Some(bytes)) = (stdin.take(), input)
                 && let Err(error) = pipe.write_all(bytes).await
@@ -935,25 +948,34 @@ async fn drive(
             }
             Ok(())
         };
-        let kill = (stdout_overflow == StdoutOverflow::NulRecords).then_some((group, kill_tx));
-        let ((stdout, stdout_overflow, stdout_capped), (stderr, _, _), ()) = tokio::try_join!(
-            read_capped(stdout, max_stdout, kill),
-            read_capped(stderr, STDERR_CAP, None),
-            feed,
-        )?;
-        Ok(Driven {
-            status: child.wait().await?,
-            stdout,
-            stdout_overflow,
-            stdout_capped,
-            stderr,
-        })
+        let read = read_capped(stdout, max_stdout, stop_on_overflow, &mut output);
+        let other =
+            async { tokio::try_join!(read_capped(stderr, STDERR_CAP, false, &mut errors), feed) };
+        tokio::pin!(read, other);
+        tokio::select! {
+            result = &mut read => {
+                let overflow = result?;
+                if !overflow || !stop_on_overflow {
+                    other.await?;
+                }
+                overflow
+            }
+            result = &mut other => {
+                result?;
+                read.await?
+            }
+        }
     };
-    tokio::pin!(collect);
-    tokio::select! {
-        result = &mut collect => result,
-        Ok(()) = kill_rx => tokio::time::timeout(REAP_LIMIT, collect).await?,
-    }
+    Ok(Driven {
+        status: if overflow && stop_on_overflow {
+            None
+        } else {
+            Some(child.wait().await?)
+        },
+        stdout: output,
+        stdout_overflow: overflow,
+        stderr: errors,
+    })
 }
 
 #[cfg(all(test, unix))]
@@ -966,6 +988,7 @@ mod tests {
     tokio::task_local! {
         pub(super) static STALL_REAP: ();
         pub(super) static RECORD_SIGNAL: Cell<bool>;
+        pub(super) static STOP_TIME: Cell<Option<tokio::time::Instant>>;
         pub(super) static HOLD_STDIN: Cell<Option<tokio::process::ChildStdin>>;
         pub(super) static FAIL_READ: ();
     }
@@ -978,6 +1001,28 @@ mod tests {
             disable_hooks: false,
             ..RunnerConfig::default()
         })
+    }
+
+    #[tokio::test]
+    async fn capped_listing_keeps_records_with_one_reap_limit() {
+        let call = GitCall::new(["-c", "printf 'one\\0two\\0partial'; kill -STOP $$"])
+            .stdout_nul_records(10);
+        STOP_TIME
+            .scope(Cell::new(None), async {
+                let result = RECORD_SIGNAL
+                    .scope(Cell::new(false), STALL_REAP.scope((), shell().run(call)))
+                    .await;
+                let elapsed = STOP_TIME.with(Cell::get).unwrap().elapsed();
+                assert!(
+                    elapsed <= REAP_LIMIT + Duration::from_millis(5),
+                    "{elapsed:?}"
+                );
+                let output = result.unwrap();
+                assert!(output.stdout_capped);
+                assert_eq!(output.code, 0);
+                assert_eq!(output.stdout, b"one\0two\0");
+            })
+            .await;
     }
 
     #[tokio::test]
