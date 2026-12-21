@@ -419,9 +419,11 @@ fn entry_is_reparse(entry: &std::fs::DirEntry) -> bool {
     entry.metadata().is_ok_and(|meta| is_link_meta(&meta))
 }
 
+fn is_utf8_dir_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some()
+}
+
 fn should_descend_dir(entry: &std::fs::DirEntry, kind: std::fs::FileType, depth: u8) -> bool {
-    #[cfg(not(windows))]
-    let _ = entry;
     if !kind.is_dir() || depth >= 4 {
         return false;
     }
@@ -429,7 +431,7 @@ fn should_descend_dir(entry: &std::fs::DirEntry, kind: std::fs::FileType, depth:
     if entry_is_reparse(entry) {
         return false;
     }
-    true
+    is_utf8_dir_name(&entry.file_name())
 }
 
 /// Check exact paths before the bounded search.

@@ -678,3 +678,64 @@ fn the_plugin_marker_round_trips_and_keeps_other_keys() {
         Value::Null
     );
 }
+
+#[test]
+fn should_descend_dir_checks_depth_type_and_utf8_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("2026");
+    std::fs::create_dir(&sub).unwrap();
+    let file = dir.path().join("note.txt");
+    std::fs::write(&file, "").unwrap();
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        if entry.path() == sub {
+            assert!(should_descend_dir(&entry, kind, 3));
+            assert!(!should_descend_dir(&entry, kind, 4));
+        } else {
+            assert!(!should_descend_dir(&entry, kind, 0));
+        }
+    }
+    assert!(is_utf8_dir_name(std::ffi::OsStr::new("2026")));
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt as _;
+
+        let non_utf8 = OsString::from_wide(&[u16::from(b'z'), 0xD800]);
+        assert!(!is_utf8_dir_name(&non_utf8));
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        assert!(!is_utf8_dir_name(OsStr::from_bytes(b"zzz-\xff")));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_non_utf8_dir_is_skipped_without_spending_budget() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let home = tempfile::tempdir().unwrap();
+    let sessions = home.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let bad_dir = sessions.join(OsStr::from_bytes(b"zzz-\xff"));
+    if std::fs::create_dir(&bad_dir).is_err() {
+        return;
+    }
+    for i in 0..16 {
+        std::fs::write(bad_dir.join(format!("f{i:02}")), "").unwrap();
+    }
+    let real_dir = sessions.join("2026/11/02");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    let target = real_dir.join(format!("rollout-2026-11-02T10-00-00-{ROLLOUT_V7_ID}.jsonl"));
+    std::fs::write(&target, "").unwrap();
+    assert_eq!(
+        find_rollout(home.path(), ROLLOUT_V7_ID, 6),
+        RolloutLookup::Found(target)
+    );
+}

@@ -1,6 +1,6 @@
 //! Spawning real `codex app-server` processes through `fleet-proc`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::sync::Arc;
@@ -295,18 +295,32 @@ impl SpawnProfile {
 
     pub(crate) fn with_env_removals(mut self, names: &BTreeSet<String>) -> Self {
         if !names.is_empty() {
+            #[cfg(windows)]
+            let protected: HashSet<WinEnvKey> = RESERVED_CODEX_ENV_NAMES
+                .iter()
+                .copied()
+                .chain(self.session_assignments.iter().map(String::as_str))
+                .map(WinEnvKey::from_str)
+                .collect();
+            #[cfg(not(windows))]
+            let protected: HashSet<&str> = RESERVED_CODEX_ENV_NAMES
+                .iter()
+                .copied()
+                .chain(self.session_assignments.iter().map(String::as_str))
+                .collect();
             self.env = canonicalize_env(
                 self.env.into_iter().chain(
                     names
                         .iter()
                         .filter(|name| {
-                            !RESERVED_CODEX_ENV_NAMES
-                                .iter()
-                                .any(|reserved| env_name_eq(reserved, name))
-                                && !self
-                                    .session_assignments
-                                    .iter()
-                                    .any(|assigned| env_name_eq(assigned, name))
+                            #[cfg(windows)]
+                            {
+                                !protected.contains(&WinEnvKey::from_str(name))
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                !protected.contains(name.as_str())
+                            }
                         })
                         .map(|name| (name.clone(), None)),
                 ),
@@ -317,7 +331,7 @@ impl SpawnProfile {
 }
 
 #[cfg(windows)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct WinEnvKey(Vec<u16>);
 
 #[cfg(windows)]
@@ -350,17 +364,6 @@ impl WinEnvKey {
 
     fn starts_with(&self, prefix: &Self) -> bool {
         self.0.starts_with(&prefix.0)
-    }
-}
-
-fn env_name_eq(a: &str, b: &str) -> bool {
-    #[cfg(windows)]
-    {
-        WinEnvKey::from_str(a) == WinEnvKey::from_str(b)
-    }
-    #[cfg(not(windows))]
-    {
-        a == b
     }
 }
 
@@ -1230,5 +1233,47 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(launch, CodexError::Launch { .. }), "{launch:?}");
         }
+    }
+
+    #[test]
+    fn env_removals_keep_protected_and_drop_unprotected_batch() {
+        let mut removals: BTreeSet<String> = (0..128).map(|i| format!("GATEWAY_VAR_{i}")).collect();
+        for &reserved in RESERVED_CODEX_ENV_NAMES {
+            removals.insert(reserved.to_owned());
+        }
+        removals.insert("APP_\u{00E9}".to_owned());
+        #[cfg(windows)]
+        removals.insert("app_\u{00C9}".to_owned());
+
+        let profile = SpawnProfile::new(
+            "codex",
+            PermissionMode::Ask,
+            [],
+            [("GATEWAY_VAR_0".to_owned(), Some("old".to_owned()))],
+        )
+        .with_session_env(vec![("APP_\u{00E9}".to_owned(), Some("kept".to_owned()))]);
+
+        let updated = profile.with_env_removals(&removals);
+        assert!(
+            updated
+                .env()
+                .iter()
+                .any(|(k, v)| k == "APP_\u{00E9}" && v.as_deref() == Some("kept"))
+        );
+        for &reserved in RESERVED_CODEX_ENV_NAMES {
+            assert!(
+                !updated
+                    .env()
+                    .iter()
+                    .any(|(k, v)| k == reserved && v.is_none()),
+                "{reserved} must stay protected"
+            );
+        }
+        let dropped = updated
+            .env()
+            .iter()
+            .filter(|(k, v)| k.starts_with("GATEWAY_VAR_") && v.is_none())
+            .count();
+        assert_eq!(dropped, 128);
     }
 }
