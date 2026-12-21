@@ -3,7 +3,7 @@
 //! * a global concurrency budget with priority classes,
 //! * a per-repository lock for mutating operations,
 //! * a fixed, non-interactive environment,
-//! * per-call timeouts that kill the whole process group,
+//! * per-call timeouts that kill the process group or Job Object,
 //! * counters ([`GitStats`]).
 
 use std::collections::HashMap;
@@ -52,13 +52,14 @@ pub struct RunnerConfig {
     /// Allow git's filesystem monitor (`core.fsmonitor`). Off by default so
     /// a thousand status calls never spawn a thousand fsmonitor daemons.
     pub fsmonitor: bool,
-    /// Pass `-c core.hooksPath=/dev/null`: fleet-driven git operations never
-    /// run repository hooks.
+    /// Pass `-c core.hooksPath=/dev/null` on Unix or `-c core.hooksPath=nul`
+    /// on Windows: fleet-driven git operations never run repository hooks.
     pub disable_hooks: bool,
-    /// Ignore the system and global git configuration (`GIT_CONFIG_NOSYSTEM`,
-    /// `GIT_CONFIG_GLOBAL=/dev/null`). Off by default because credential
-    /// helpers, `url.<x>.insteadOf` and proxy/CA settings live there and
-    /// fetches need them; tests and hermetic deployments turn it on.
+    /// Ignore the system and global git configuration (`GIT_CONFIG_NOSYSTEM=1`,
+    /// `GIT_CONFIG_GLOBAL=/dev/null` on Unix or `GIT_CONFIG_GLOBAL=nul` on
+    /// Windows). Off by default because credential helpers,
+    /// `url.<x>.insteadOf` and proxy/CA settings live there and fetches need
+    /// them; tests and hermetic deployments turn it on.
     pub isolate_config: bool,
     /// Extra environment for every spawn (applied last).
     pub extra_env: Vec<(OsString, OsString)>,
@@ -378,8 +379,10 @@ impl GitRunner {
     }
 
     /// Runs a mutating call, serialised with every other mutating call on
-    /// the same `repo` (the mirror path as the caller spells it; callers
-    /// must use one spelling per mirror).
+    /// the same `repo`. On Windows the lock key normalises verbatim prefixes,
+    /// separators, trailing slashes and case; on other platforms it uses the
+    /// path as the caller spells it, so callers must use one spelling per
+    /// mirror.
     pub async fn run_mut(&self, repo: &Path, call: GitCall) -> Result<GitOutput, GitError> {
         let guard = self.lock_repo(repo).await;
         guard.run(call).await
@@ -398,13 +401,14 @@ impl GitRunner {
     /// critical section. The lock is taken *before* a global permit, so a
     /// call queued behind a busy repo never occupies budget.
     pub async fn lock_repo(&self, repo: &Path) -> RepoGuard {
+        let key = repo_lock_key(repo);
         let lock = {
             let mut locks = self.inner.repo_locks.lock();
-            if let Some(l) = locks.get(repo) {
+            if let Some(l) = locks.get(&key) {
                 Arc::clone(l)
             } else {
                 let l = Arc::new(tokio::sync::Mutex::new(()));
-                locks.insert(repo.to_owned(), Arc::clone(&l));
+                locks.insert(key, Arc::clone(&l));
                 l
             }
         };
@@ -476,10 +480,20 @@ impl GitRunner {
             cmd.arg("-c").arg("core.fsmonitor=false");
         }
         if cfg.disable_hooks {
+            // Git for Windows recognizes lowercase `nul` (uppercase `NUL` fails
+            // with EINVAL in config/hook path checks); Unix uses `/dev/null`.
+            #[cfg(windows)]
+            cmd.arg("-c").arg("core.hooksPath=nul");
+            #[cfg(not(windows))]
             cmd.arg("-c").arg("core.hooksPath=/dev/null");
         }
+        #[cfg(windows)]
+        cmd.arg("-c").arg("core.longpaths=true");
         if let Some(dir) = &call.git_dir {
             let mut arg = OsString::from("--git-dir=");
+            #[cfg(windows)]
+            arg.push(crate::strip_verbatim_path(dir));
+            #[cfg(not(windows))]
             arg.push(dir);
             cmd.arg(arg);
         }
@@ -499,8 +513,12 @@ impl GitRunner {
             cmd.env("GIT_OPTIONAL_LOCKS", "0");
         }
         if cfg.isolate_config {
+            #[cfg(windows)]
+            let null_cfg = "nul";
+            #[cfg(not(windows))]
+            let null_cfg = "/dev/null";
             cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null");
+                .env("GIT_CONFIG_GLOBAL", null_cfg);
         }
         for (k, v) in &call.env {
             cmd.env(k, v);
@@ -518,6 +536,13 @@ impl GitRunner {
         .kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
+        #[cfg(windows)]
+        {
+            const CREATE_SUSPENDED: u32 = 0x0000_0004;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            cmd.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        }
         cmd
     }
 
@@ -566,11 +591,17 @@ impl GitRunner {
         let now = c.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
         c.peak.fetch_max(now, Ordering::Relaxed);
         let _in_flight = InFlight(c);
-        let pid = child.id();
-        // Declared after `child`, so it drops first: a caller that gives up
-        // (a cancelled clone, a dropped request) takes the whole process
-        // group down, not just git.
-        let mut group = GroupGuard::new(pid);
+        // Declare the guard after the child so cancellation drops the process
+        // group or attached Job Object first.
+        #[cfg(windows)]
+        let mut group = GroupGuard::attach_and_resume(&mut child)
+            .await
+            .map_err(|source| GitError::Spawn {
+                argv: Self::argv(call),
+                source,
+            })?;
+        #[cfg(not(windows))]
+        let mut group = GroupGuard::new(&child);
 
         let stdout_limit = call
             .stdout_limit
@@ -579,7 +610,7 @@ impl GitRunner {
         let driven = tokio::select! {
             biased;
             () = &mut cancelled => {
-                let _ = kill_tree(&mut child, pid).await;
+                let _ = group.kill_tree(&mut child).await;
                 group.disarm();
                 return Err(cancellation_error());
             }
@@ -587,19 +618,18 @@ impl GitRunner {
             timeout,
             drive(
                 &mut child,
-                pid,
+                &group,
                 stdout_limit,
                 call.stdout_overflow,
                 call.stdin.as_deref(),
             ),
         ) => driven,
         };
-        // Past this point the outcome is handled explicitly below.
-        group.disarm();
         let driven = match driven {
             Ok(r) => r,
             Err(_elapsed) => {
-                let _ = kill_tree(&mut child, pid).await;
+                let _ = group.kill_tree(&mut child).await;
+                group.disarm();
                 c.timed_out.fetch_add(1, Ordering::Relaxed);
                 let argv = Self::argv(call);
                 tracing::warn!(?timeout, "git call timed out; killed");
@@ -610,13 +640,15 @@ impl GitRunner {
         let driven = match driven {
             Ok(d) => d,
             Err(source) => {
-                let _ = kill_tree(&mut child, pid).await;
+                let _ = group.kill_tree(&mut child).await;
+                group.disarm();
                 return Err(GitError::Pipe {
                     argv: Self::argv(call),
                     source,
                 });
             }
         };
+        group.disarm();
         if driven.stdout_overflow && call.stdout_overflow == StdoutOverflow::Error {
             return Err(GitError::OutputTooLarge {
                 argv: Self::argv(call),
@@ -644,46 +676,128 @@ impl GitRunner {
     }
 }
 
-/// Kills git's process group when dropped while still armed.
+fn repo_lock_key(repo: &Path) -> PathBuf {
+    crate::path_key(repo)
+}
+
+/// Contains each git invocation's process tree and terminates it on timeout,
+/// cancellation, bounded-output stop, or dropped future.
 ///
-/// `kill_on_drop` reaches only git's own pid, so the helpers it started
+/// `kill_on_drop` reaches only git's own pid, so helpers it started
 /// (`git-remote-https`, `index-pack`, ssh, hooks) would outlive a cancelled
-/// call. Armed from spawn until the call has run to a result; dropped armed
-/// means the future was dropped mid-call. The leader has not been reaped
-/// then, so its pid (the group id) cannot have been reused.
+/// call. On Unix the child leads its own process group (`process_group(0)`):
+/// dropping while armed sends `SIGKILL` to that group before the leader is
+/// reaped (so its pid cannot be reused), and `disarm` clears `pgid` on normal
+/// exit. On Windows the child spawns suspended (`CREATE_SUSPENDED |
+/// CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`) and is assigned to a
+/// per-invocation Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) before
+/// its primary thread resumes; dropping while armed calls
+/// `TerminateJobObject` explicitly, and `disarm` skips that explicit call,
+/// while closing the owned Job Object handle on drop at normal exit still
+/// terminates any surviving helper processes left in the job.
 struct GroupGuard {
     #[cfg(unix)]
     pgid: Option<rustix::process::Pid>,
+    #[cfg(windows)]
+    job: crate::win_job::WinJob,
+    #[cfg(windows)]
+    armed: bool,
 }
 
 impl GroupGuard {
-    fn new(pid: Option<u32>) -> Self {
+    #[cfg(not(windows))]
+    fn new(child: &Child) -> Self {
         #[cfg(unix)]
         {
             Self {
-                pgid: pid
+                pgid: child
+                    .id()
                     .and_then(|p| i32::try_from(p).ok())
                     .and_then(rustix::process::Pid::from_raw),
             }
         }
         #[cfg(not(unix))]
         {
-            let _ = pid;
+            let _ = child;
             Self {}
         }
     }
 
+    #[cfg(windows)]
+    async fn attach_and_resume(child: &mut Child) -> std::io::Result<Self> {
+        Self::attach_and_resume_with(
+            child,
+            crate::win_job::WinJob::attach,
+            crate::win_job::resume_suspended_process,
+        )
+        .await
+    }
+
+    #[cfg(windows)]
+    async fn attach_and_resume_with(
+        child: &mut Child,
+        attach: impl FnOnce(*mut std::ffi::c_void) -> std::io::Result<crate::win_job::WinJob>,
+        resume: impl FnOnce(u32) -> std::io::Result<()>,
+    ) -> std::io::Result<Self> {
+        let setup = (|| -> std::io::Result<crate::win_job::WinJob> {
+            let handle = child
+                .raw_handle()
+                .ok_or_else(|| std::io::Error::other("git child missing process handle"))?;
+            let pid = child
+                .id()
+                .ok_or_else(|| std::io::Error::other("git child missing pid"))?;
+            let job = attach(handle)?;
+            if let Err(err) = resume(pid) {
+                job.terminate();
+                return Err(err);
+            }
+            Ok(job)
+        })();
+        match setup {
+            Ok(job) => Ok(Self { job, armed: true }),
+            Err(err) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                Err(err)
+            }
+        }
+    }
+
+    fn terminate_group(&self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            // The child leads its own group (`process_group(0)`), so this takes
+            // out ssh / remote helpers / hooks it started too. Failure means the
+            // group is already gone.
+            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+        }
+        #[cfg(windows)]
+        self.job.terminate();
+    }
+
+    /// Terminates the process group or attached Job Object, then terminates and
+    /// reaps the Git child.
+    async fn kill_tree(&self, child: &mut Child) -> std::io::Result<std::process::ExitStatus> {
+        self.terminate_group();
+        let _ = child.start_kill();
+        child.wait().await
+    }
+
     #[cfg_attr(
-        not(unix),
+        not(any(unix, windows)),
         expect(
             clippy::unused_self,
-            reason = "matches the Unix signature; process-group guards are Unix-only"
+            reason = "matches the Unix/Windows signature; process-group guards are platform-specific"
         )
     )]
     fn disarm(&mut self) {
         #[cfg(unix)]
         {
             self.pgid = None;
+        }
+        #[cfg(windows)]
+        {
+            self.armed = false;
         }
     }
 }
@@ -693,6 +807,10 @@ impl Drop for GroupGuard {
         #[cfg(unix)]
         if let Some(pgid) = self.pgid {
             let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+        }
+        #[cfg(windows)]
+        if self.armed {
+            self.job.terminate();
         }
     }
 }
@@ -745,7 +863,7 @@ async fn read_capped<R: AsyncRead + Unpin>(
 /// Collects stdout, stderr and the exit status concurrently.
 async fn drive(
     child: &mut Child,
-    pid: Option<u32>,
+    group: &GroupGuard,
     max_stdout: usize,
     stdout_overflow: StdoutOverflow,
     input: Option<&[u8]>,
@@ -768,13 +886,13 @@ async fn drive(
                 status = child.wait() => {
                     let status = status?;
                     match kill_rx.await {
-                        Ok(()) => kill_tree(child, pid).await.map(|_| status),
+                        Ok(()) => group.kill_tree(child).await.map(|_| status),
                         Err(_) => Ok(status),
                     }
                 },
                 kill = &mut kill_rx => {
                     if kill.is_ok() {
-                        kill_tree(child, pid).await
+                        group.kill_tree(child).await
                     } else {
                         child.wait().await
                     }
@@ -805,27 +923,59 @@ async fn drive(
     })
 }
 
-/// Kills git and everything in its process group, then reaps it.
-async fn kill_tree(
-    child: &mut Child,
-    pid: Option<u32>,
-) -> std::io::Result<std::process::ExitStatus> {
-    kill_process_group(pid);
-    let _ = child.start_kill();
-    child.wait().await
-}
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
 
-fn kill_process_group(pid: Option<u32>) {
-    #[cfg(unix)]
-    if let Some(pgid) = pid
-        .and_then(|p| i32::try_from(p).ok())
-        .and_then(rustix::process::Pid::from_raw)
-    {
-        // The child leads its own group (`process_group(0)`), so this takes
-        // out ssh / remote helpers / hooks it started too. Failure means the
-        // group is already gone.
-        let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    #[tokio::test]
+    async fn attach_or_resume_failure_terminates_and_reaps_suspended_child() {
+        let spawn_suspended = || {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--list"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+            cmd.spawn().unwrap()
+        };
+
+        // 1. Job assignment failure terminates and reaps the suspended child
+        //    without calling resume.
+        let mut child = spawn_suspended();
+        let mut resume_called = false;
+        let err = GroupGuard::attach_and_resume_with(
+            &mut child,
+            |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "attach failed",
+                ))
+            },
+            |_| {
+                resume_called = true;
+                Ok(())
+            },
+        )
+        .await
+        .err()
+        .expect("attach failure must return Err");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!resume_called);
+        assert!(child.try_wait().unwrap().is_some());
+
+        // 2. Resume failure terminates and reaps the suspended child after job attach.
+        let mut child2 = spawn_suspended();
+        let err2 =
+            GroupGuard::attach_and_resume_with(&mut child2, crate::win_job::WinJob::attach, |_| {
+                Err(std::io::Error::other("resume failed"))
+            })
+            .await
+            .err()
+            .expect("resume failure must return Err");
+        assert_eq!(err2.kind(), std::io::ErrorKind::Other);
+        assert!(child2.try_wait().unwrap().is_some());
     }
-    #[cfg(not(unix))]
-    let _ = pid;
 }

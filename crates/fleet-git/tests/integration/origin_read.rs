@@ -21,7 +21,7 @@ async fn both(checkout: &Path) -> Result<(OriginRead, Option<String>)> {
 #[tokio::test]
 async fn the_reader_agrees_with_git_wherever_it_decides() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let root = tmp.path().canonicalize()?;
+    let root = common::canon(tmp.path())?;
 
     // A main checkout with an origin.
     let main = root.join("main");
@@ -53,8 +53,16 @@ async fn the_reader_agrees_with_git_wherever_it_decides() -> Result<()> {
     assert_eq!(slow.as_deref(), Some("https://h.test/o/r.git"));
 
     // A checkout whose git dir lives elsewhere (`.git` is a file).
+    // Use forward slashes on Windows so `git clone` writes a plain (unescaped)
+    // `remote.origin.url` that the fast config reader can parse directly; backslashed
+    // Windows paths are escaped in git config and intentionally fall back to `NeedsGit`.
     let separate = root.join("separate");
     let gitdir = root.join("separate-git-dir");
+    let main_source = if cfg!(windows) {
+        main.to_string_lossy().replace('\\', "/")
+    } else {
+        main.to_str().unwrap_or_default().to_owned()
+    };
     git(
         &root,
         &[
@@ -62,16 +70,13 @@ async fn the_reader_agrees_with_git_wherever_it_decides() -> Result<()> {
             "-q",
             "--separate-git-dir",
             gitdir.to_str().unwrap_or_default(),
-            main.to_str().unwrap_or_default(),
+            &main_source,
             "separate",
         ],
     )?;
     let (fast, slow) = both(&separate).await?;
-    assert_eq!(slow.as_deref(), Some(main.to_str().unwrap_or_default()));
-    assert_eq!(
-        fast,
-        OriginRead::Url(main.to_str().unwrap_or_default().into())
-    );
+    assert_eq!(slow.as_deref(), Some(main_source.as_str()));
+    assert_eq!(fast, OriginRead::Url(main_source));
 
     // No origin at all.
     let bare_remote = root.join("lonely");

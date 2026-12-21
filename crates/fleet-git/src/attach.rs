@@ -33,7 +33,11 @@ impl Probe {
     /// the admin directory name, or [`MAIN_CHECKOUT`] for the main checkout.
     #[must_use]
     pub fn admin_name(&self) -> CompactString {
-        if self.git_dir == self.common_dir {
+        #[cfg(windows)]
+        let is_main = fleet_core::win_fs::path_eq_ci(&self.git_dir, &self.common_dir);
+        #[cfg(not(windows))]
+        let is_main = self.git_dir == self.common_dir;
+        if is_main {
             return CompactString::from(MAIN_CHECKOUT);
         }
         self.git_dir.file_name().map_or_else(
@@ -73,9 +77,14 @@ struct PackedRefsStamp {
     inode: u64,
     #[cfg(unix)]
     device: u64,
+    #[cfg(windows)]
+    volume_serial: u64,
+    #[cfg(windows)]
+    file_id: u128,
 }
 
 impl PackedRefsStamp {
+    #[cfg(not(windows))]
     fn read(metadata: &std::fs::Metadata) -> Option<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt as _;
@@ -91,6 +100,24 @@ impl PackedRefsStamp {
             inode: metadata.ino(),
             #[cfg(unix)]
             device: metadata.dev(),
+        })
+    }
+
+    #[cfg(windows)]
+    fn read_file(file: &std::fs::File) -> Option<Self> {
+        let metadata = file.metadata().ok()?;
+        let id = fleet_core::win_fs::file_identity(file).ok()?;
+        let (volume_serial, file_id) = id.stable_id().ok()?;
+        (!id.is_dir() && !id.is_reparse_point()).then_some(Self {
+            mtime_ns: metadata
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_nanos(),
+            size: id.size,
+            volume_serial,
+            file_id,
         })
     }
 }
@@ -121,33 +148,58 @@ pub fn read_local_ref_oid(
         Err(_) => return None,
     }
     let packed = common.join("packed-refs");
-    let metadata = match std::fs::metadata(&packed) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            cache.stamp = None;
-            cache.refs.clear();
-            return None;
+    #[cfg(not(windows))]
+    {
+        let metadata = match std::fs::metadata(&packed) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                cache.stamp = None;
+                cache.refs.clear();
+                return None;
+            }
+            Err(_) => return None,
+        };
+        let stamp = PackedRefsStamp::read(&metadata)?;
+        if cache.stamp.as_ref() != Some(&stamp) {
+            #[cfg(test)]
+            {
+                cache.parses += 1;
+            }
+            let refs = read_packed_local_refs(&packed, &stamp)?;
+            cache.refs = refs;
+            cache.stamp = Some(stamp);
         }
-        Err(_) => return None,
-    };
-    let stamp = PackedRefsStamp::read(&metadata)?;
-    if cache.stamp.as_ref() != Some(&stamp) {
-        #[cfg(test)]
-        {
-            cache.parses += 1;
+    }
+    #[cfg(windows)]
+    {
+        let file = match std::fs::File::open(&packed) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                cache.stamp = None;
+                cache.refs.clear();
+                return None;
+            }
+            Err(_) => return None,
+        };
+        let stamp = PackedRefsStamp::read_file(&file)?;
+        if cache.stamp.as_ref() != Some(&stamp) {
+            #[cfg(test)]
+            {
+                cache.parses += 1;
+            }
+            let refs = read_packed_local_refs_file(file, &stamp)?;
+            cache.refs = refs;
+            cache.stamp = Some(stamp);
         }
-        let refs = read_packed_local_refs(&packed, &stamp)?;
-        cache.refs = refs;
-        cache.stamp = Some(stamp);
     }
     cache.refs.get(reference).cloned()
 }
 
+#[cfg(not(windows))]
 fn read_packed_local_refs(
     path: &Path,
     stamp: &PackedRefsStamp,
 ) -> Option<HashMap<CompactString, CompactString>> {
-    use std::io::{BufRead as _, Read as _};
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -159,6 +211,22 @@ fn read_packed_local_refs(
     if PackedRefsStamp::read(&packed.metadata().ok()?).as_ref() != Some(stamp) {
         return None;
     }
+    read_packed_local_refs_inner(packed, stamp)
+}
+
+#[cfg(windows)]
+fn read_packed_local_refs_file(
+    packed: std::fs::File,
+    stamp: &PackedRefsStamp,
+) -> Option<HashMap<CompactString, CompactString>> {
+    read_packed_local_refs_inner(packed, stamp)
+}
+
+fn read_packed_local_refs_inner(
+    packed: std::fs::File,
+    stamp: &PackedRefsStamp,
+) -> Option<HashMap<CompactString, CompactString>> {
+    use std::io::{BufRead as _, Read as _};
     let mut reader = std::io::BufReader::new(packed);
     let mut refs = HashMap::new();
     let mut line = Vec::new();
@@ -182,8 +250,12 @@ fn read_packed_local_refs(
             refs.insert(CompactString::from(reference), oid);
         }
     }
-    (PackedRefsStamp::read(&reader.get_ref().metadata().ok()?).as_ref() == Some(stamp))
-        .then_some(refs)
+    #[cfg(not(windows))]
+    let still_matches =
+        PackedRefsStamp::read(&reader.get_ref().metadata().ok()?).as_ref() == Some(stamp);
+    #[cfg(windows)]
+    let still_matches = PackedRefsStamp::read_file(reader.get_ref()).as_ref() == Some(stamp);
+    still_matches.then_some(refs)
 }
 
 fn parse_ref_oid(bytes: &[u8]) -> Option<CompactString> {
@@ -251,7 +323,7 @@ pub fn resolve_link(checkout: &Path) -> CheckoutLink {
     } else {
         return CheckoutLink::Broken;
     };
-    std::fs::canonicalize(target).map_or(CheckoutLink::Broken, CheckoutLink::GitDir)
+    std::fs::canonicalize(&target).map_or(CheckoutLink::Broken, CheckoutLink::GitDir)
 }
 
 /// The path named by the first line of the `.git` file at `path`
@@ -295,9 +367,21 @@ pub(crate) fn read_small_file(path: &Path) -> Option<Vec<u8>> {
 }
 
 async fn canon(path: &str, what: &str) -> Result<PathBuf, GitError> {
-    tokio::fs::canonicalize(path)
+    tokio::fs::canonicalize(Path::new(path))
         .await
         .map_err(|e| GitError::io(format!("canonicalize {what} {path}"), e))
+}
+
+fn ceiling_dir(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    #[cfg(windows)]
+    {
+        Some(crate::strip_verbatim_path(parent))
+    }
+    #[cfg(not(windows))]
+    {
+        Some(parent.to_owned())
+    }
 }
 
 /// Resolves the checkout rooted at `path` (which must be the root of a work
@@ -318,7 +402,7 @@ pub async fn probe(runner: &GitRunner, path: &Path, priority: Priority) -> Resul
     .cwd(path)
     .priority(priority)
     .check(false);
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = ceiling_dir(path) {
         call = call.env("GIT_CEILING_DIRECTORIES", parent);
     }
     let out = runner.run(call).await?;
@@ -342,7 +426,11 @@ pub async fn probe(runner: &GitRunner, path: &Path, priority: Priority) -> Resul
     let want = tokio::fs::canonicalize(path)
         .await
         .map_err(|e| GitError::io(format!("canonicalize {}", path.display()), e))?;
-    if toplevel != want {
+    #[cfg(windows)]
+    let matches = fleet_core::win_fs::path_eq_ci(&toplevel, &want);
+    #[cfg(not(windows))]
+    let matches = toplevel == want;
+    if !matches {
         return Err(not_a_worktree());
     }
     Ok(Probe {
@@ -366,7 +454,7 @@ pub async fn list(
     let mut call = GitCall::new(["worktree", "list", "--porcelain", "-z"])
         .cwd(repo)
         .priority(priority);
-    if let Some(parent) = repo.parent() {
+    if let Some(parent) = ceiling_dir(repo) {
         call = call.env("GIT_CEILING_DIRECTORIES", parent);
     }
     let out = runner.run(call).await?;
@@ -387,7 +475,7 @@ pub async fn common_dir(
     let mut call = GitCall::new(["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .cwd(repo)
         .priority(priority);
-    if let Some(parent) = repo.parent() {
+    if let Some(parent) = ceiling_dir(repo) {
         call = call.env("GIT_CEILING_DIRECTORIES", parent);
     }
     let out = runner.run(call).await?;
@@ -640,7 +728,9 @@ mod tests {
         let modified = std::fs::metadata(&packed)?.modified()?;
         let replacement = common.join("replacement");
         std::fs::write(&replacement, contents.replace(&first, &second))?;
-        std::fs::File::open(&replacement)?
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement)?
             .set_times(std::fs::FileTimes::new().set_modified(modified))?;
         std::fs::rename(&replacement, &packed)?;
         assert_eq!(
@@ -723,12 +813,16 @@ mod tests {
     fn checkout_links_resolve_without_git() {
         let tmp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(tmp.path()).unwrap();
-        let admin = root.join("repo/.git/worktrees/feat");
+        let admin = root
+            .join("repo")
+            .join(".git")
+            .join("worktrees")
+            .join("feat");
         std::fs::create_dir_all(&admin).unwrap();
         // A main checkout: `.git` is a directory.
         assert_eq!(
             resolve_link(&root.join("repo")),
-            CheckoutLink::GitDir(root.join("repo/.git"))
+            CheckoutLink::GitDir(root.join("repo").join(".git"))
         );
         // A linked worktree: `.git` is a file naming the admin dir.
         let linked = root.join("feat");
@@ -766,7 +860,11 @@ mod tests {
         let limit = std::time::Duration::from_secs(5);
         let tmp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(tmp.path()).unwrap();
-        let admin = root.join("repo/.git/worktrees/feat");
+        let admin = root
+            .join("repo")
+            .join(".git")
+            .join("worktrees")
+            .join("feat");
         std::fs::create_dir_all(&admin).unwrap();
         let checkout = root.join("feat");
         std::fs::create_dir_all(&checkout).unwrap();
@@ -843,5 +941,66 @@ mod tests {
             common_dir: "/r/.git".into(),
         };
         assert_eq!(linked.admin_name(), "feat2");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_link_matches_canonical_verbatim_admin_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mirror = tmp.path().join("mirror.git");
+        let admin_plain = mirror.join("worktrees").join("wt1");
+        let foreign_admin = tmp.path().join("other.git").join("worktrees").join("wt1");
+        let linked = tmp.path().join("wt1");
+        let foreign = tmp.path().join("foreign");
+        std::fs::create_dir_all(&admin_plain).unwrap();
+        std::fs::create_dir_all(&foreign_admin).unwrap();
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::create_dir_all(&foreign).unwrap();
+
+        let expected = std::fs::canonicalize(&mirror)
+            .unwrap()
+            .join("worktrees")
+            .join("wt1");
+        assert!(expected.to_string_lossy().starts_with(r"\\?\"));
+
+        let stripped_admin = crate::strip_verbatim_path(&expected);
+        std::fs::write(
+            linked.join(".git"),
+            format!("gitdir: {}\n", stripped_admin.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_link(&linked),
+            CheckoutLink::GitDir(expected.clone())
+        );
+
+        std::fs::write(
+            foreign.join(".git"),
+            format!("gitdir: {}\n", foreign_admin.display()),
+        )
+        .unwrap();
+        assert_ne!(resolve_link(&foreign), CheckoutLink::GitDir(expected));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn probe_keeps_canonical_verbatim_common_dir_matching_protected_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fleet_home = tmp.path().join("fleet-home");
+        let repo = fleet_home.join("worktrees").join("internal");
+        std::fs::create_dir_all(&repo).unwrap();
+        let runner = GitRunner::new(crate::RunnerConfig::default());
+        runner
+            .run(GitCall::new(["init", "-q"]).cwd(&repo))
+            .await
+            .unwrap();
+
+        let protected_root = std::fs::canonicalize(&fleet_home).unwrap();
+        assert!(protected_root.to_string_lossy().starts_with(r"\\?\"));
+
+        let probed = probe(&runner, &repo, Priority::Interactive).await.unwrap();
+        assert!(probed.common_dir.to_string_lossy().starts_with(r"\\?\"));
+        assert!(probed.common_dir.starts_with(&protected_root));
+        assert!(fleet_core::win_fs::strip_prefix_ci(&probed.common_dir, &protected_root).is_some());
     }
 }
