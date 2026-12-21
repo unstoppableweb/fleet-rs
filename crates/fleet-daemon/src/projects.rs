@@ -1482,9 +1482,11 @@ impl Inner {
             let parent = candidate
                 .parent()
                 .ok_or_else(|| ServiceError::invalid("missing Git file parent"))?;
-            let resolved = canonicalize_path(&parent.join(target))
-                .await
-                .map_err(|e| source_path_error(&e))?;
+            let resolved = match canonicalize_path(&parent.join(target)).await {
+                Ok(resolved) => resolved,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(source_path_error(&err)),
+            };
             Self::refuse_fleet_dirs(&resolved, dirs).await?;
             git_path_for(&resolved)
                 .await
@@ -1516,10 +1518,11 @@ impl Inner {
         let common = read_git_pointer(&pointer, b"")
             .await?
             .ok_or_else(|| ServiceError::invalid("invalid Git common directory"))?;
-        let common = canonicalize_path(&git_dir.join(common))
-            .await
-            .map_err(|e| source_path_error(&e))?;
-        Self::refuse_fleet_dirs(&common, dirs).await
+        match canonicalize_path(&git_dir.join(common)).await {
+            Ok(resolved) => Self::refuse_fleet_dirs(&resolved, dirs).await,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(source_path_error(&err)),
+        }
     }
 
     /// Canonicalises `path` and checks that it is a checkout of the

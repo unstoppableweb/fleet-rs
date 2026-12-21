@@ -3279,6 +3279,31 @@ async fn retry_uses_the_seed_when_the_file_origin_is_missing() -> TestResult {
 }
 
 #[tokio::test]
+async fn retry_uses_the_seed_when_a_file_origin_points_to_a_missing_git_directory() -> TestResult {
+    for missing_common in [false, true] {
+        let env = Env::new().await?;
+        let seeded = env.seeded()?;
+        let source = ProjectSource::Remote { url: seeded.url };
+        let ready = retry_after_change(&env, source, Some(seeded.seed.clone()), |_| {
+            std::fs::rename(&seeded.remote, env.root.join("offline"))?;
+            std::fs::create_dir(&seeded.remote)?;
+            std::fs::write(seeded.remote.join(".git"), "gitdir: ../admin\n")?;
+            if missing_common {
+                let admin = env.root.join("admin");
+                std::fs::create_dir(&admin)?;
+                std::fs::write(admin.join("HEAD"), "ref: refs/heads/main\n")?;
+                std::fs::write(admin.join("commondir"), "../missing\n")?;
+            }
+            Ok(())
+        })
+        .await?;
+        assert!(ready.is_ready(), "{:?}", ready.state);
+        assert_eq!(ready.local_repo, Some(seeded.seed));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_retry_can_correct_the_default_branch_a_background_add_was_given() -> TestResult {
     let env = Env::new().await?;
     let src = env.source("repo", 2)?;
