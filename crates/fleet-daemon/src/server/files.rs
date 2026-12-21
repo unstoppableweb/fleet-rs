@@ -897,11 +897,27 @@ mod tests {
                 }
             }
         });
-        let _guard = ProberGuard {
+        let guard = ProberGuard {
             stop: Arc::clone(&stop),
             handle: Some(handle),
         };
+        let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
         while locked_probes.load(Ordering::Acquire) == 0 || rw_probes.load(Ordering::Acquire) == 0 {
+            if std::time::Instant::now() >= ready_deadline {
+                let locked = locked_probes.load(Ordering::Acquire);
+                let rw = rw_probes.load(Ordering::Acquire);
+                let missing = match (locked == 0, rw == 0) {
+                    (true, true) => "locked_probes and rw_probes",
+                    (true, false) => "locked_probes",
+                    (false, true) => "rw_probes",
+                    (false, false) => "none",
+                };
+                drop(guard);
+                panic!(
+                    "prober readiness timed out waiting for {missing} \
+                     (locked_probes={locked}, rw_probes={rw})"
+                );
+            }
             tokio::task::yield_now().await;
         }
         for _ in 0..5 {
@@ -941,5 +957,6 @@ mod tests {
             );
             drop((rd, lock));
         }
+        drop(guard);
     }
 }
