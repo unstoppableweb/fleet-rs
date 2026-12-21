@@ -539,6 +539,7 @@ thread_local! {
     static FAIL_STAGE_IO: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static FAIL_OW_LOCKED_SEC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_RESTORE_DACL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_AFTER_FILE_ASIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static POST_RENAME_BACK: std::cell::RefCell<Option<PostRenameBackHook>> =
         const { std::cell::RefCell::new(None) };
     static AFTER_PUBLISH_RENAME: std::cell::RefCell<Option<PostRenameBackHook>> =
@@ -1424,6 +1425,7 @@ pub struct StagedPrivateFile {
     published: bool,
     failed: Option<StagedIoError>,
     synced: bool,
+    temp_source: Option<(StableFileId, String)>,
 }
 
 impl StagedPrivateFile {
@@ -1467,6 +1469,7 @@ impl StagedPrivateFile {
             published: false,
             failed: None,
             synced: false,
+            temp_source: None,
         })
     }
     /// Creates a new staged private file inside `dir` with `O:{sid}D:P(A;;FR;;;OW)`.
@@ -1478,13 +1481,15 @@ impl StagedPrivateFile {
     /// Creates a new staged private file inside `dir` under an internal `.fleet-stage-*` name.
     pub fn create_temp_in(dir: &File) -> io::Result<Self> {
         let name = format!(".fleet-stage-{:032x}", rand::random::<u128>());
-        Self::create_in_with(
+        let mut staged = Self::create_in_with(
             dir,
             OsStr::new(&name),
             |_| Ok(()),
             |_| Ok(()),
             apply_protected_dacl,
-        )
+        )?;
+        staged.temp_source = Some((file_identity(dir)?.stable_id()?, name));
+        Ok(staged)
     }
     /// Deletes the staged file handle without publishing it.
     pub fn abort(mut self) -> io::Result<()> {
@@ -1579,6 +1584,8 @@ impl StagedPrivateFile {
             self.published = true;
             return Err(delete_handle_on_error(&self.file, err));
         }
+        #[cfg(test)]
+        let mut keep_staged_on_err = false;
         let res = (|| {
             if !permit_reserved {
                 reject_reserved_prefix(name)?;
@@ -1628,9 +1635,20 @@ impl StagedPrivateFile {
                 return Err(release_oplock_err(op, err));
             }
             op.release()?;
+            let record_fresh = if vault_class.is_none()
+                && !name.eq_ignore_ascii_case("shared-session")
+                && let Some((src_dir, fname)) = self.temp_source.as_ref()
+                && *src_dir == file_identity(dst)?.stable_id()?
+            {
+                Some((fname.clone(), file_identity(&self.file)?.stable_id()?))
+            } else {
+                None
+            };
             retry_publish_rename(|attempt| {
                 #[cfg(test)]
-                notify_retry(attempt);
+                if !permit_reserved {
+                    notify_retry(attempt);
+                }
                 if attempt > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     verify_private_handle(dst, true, true)
@@ -1689,11 +1707,45 @@ impl StagedPrivateFile {
                         rand::random::<u128>()
                     )
                 };
-                rename_handle_to(&existing, dst, OsStr::new(&aside), false)
-                    .map_err(|e| with_step("move existing target", e))?;
+                let rec = match record_fresh.as_ref() {
+                    Some((fname, fid)) => Some(
+                        write_move_recover_record(
+                            dst,
+                            &MoveRecoverRecord {
+                                kind: MoveKind::File,
+                                live_name_w: std::os::windows::ffi::OsStrExt::encode_wide(name)
+                                    .collect(),
+                                backup_name: aside.clone(),
+                                backup_vol: exp.0,
+                                backup_id: exp.1,
+                                fresh_name: fname.clone(),
+                                fresh_vol: fid.0,
+                                fresh_id: fid.1,
+                            },
+                        )
+                        .map_err(|e| with_step("write move recovery record", e))?,
+                    ),
+                    None => None,
+                };
+                if let Err(e) = rename_handle_to(&existing, dst, OsStr::new(&aside), false) {
+                    if let Some((rn, rid)) = &rec {
+                        let _ = unlink_child_verified(dst, rn, false, *rid);
+                    }
+                    return Err(with_step("move existing target", e));
+                }
+                #[cfg(test)]
+                if FAIL_AFTER_FILE_ASIDE.with(|f| f.replace(false)) {
+                    keep_staged_on_err = true;
+                    return Err(io::Error::other("simulated interrupt"));
+                }
                 if let Err(err) = rename_handle_to(&self.file, dst, name, false) {
                     return Err(match rename_handle_to(&existing, dst, name, false) {
-                        Ok(()) => err,
+                        Ok(()) => {
+                            if let Some((rn, rid)) = &rec {
+                                let _ = unlink_child_verified(dst, rn, false, *rid);
+                            }
+                            err
+                        }
                         Err(rb) => {
                             chain_err(err.kind(), "target move-back failed".into(), err, Some(rb))
                         }
@@ -1703,16 +1755,26 @@ impl StagedPrivateFile {
                 if let Err(err) = delete_handle(&existing) {
                     tracing::warn!(error = %err, "failed to unlink moved target");
                 }
+                if let Some((rn, rid)) = &rec
+                    && let Err(err) = unlink_child_verified(dst, rn, false, *rid)
+                {
+                    tracing::warn!(error = %err, "failed to unlink move recovery record");
+                }
                 Ok(())
             })?;
             Ok(())
         })();
         self.published = true;
         if let Err(err) = res {
+            #[cfg(test)]
+            if keep_staged_on_err {
+                return Err(err);
+            }
             return Err(delete_handle_on_error(&self.file, err));
         }
         #[cfg(test)]
-        if let Some(hook) = AFTER_PUBLISH_RENAME.with(|h| h.borrow_mut().take()) {
+        if !permit_reserved && let Some(hook) = AFTER_PUBLISH_RENAME.with(|h| h.borrow_mut().take())
+        {
             hook();
         }
         Ok(())
@@ -2950,10 +3012,18 @@ fn copy_ow_locked_tree(src_dir: &File, dst_dir: &File, depth: usize) -> io::Resu
     Ok(())
 }
 
-const DIR_RECOVER_REC_PREFIX: &str = ".fleet-move-dir-recover-";
+const MOVE_RECOVER_REC_PREFIX: &str = ".fleet-move-recover-";
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum MoveKind {
+    File,
+    Dir,
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct DirRecoverRecord {
+#[serde(deny_unknown_fields)]
+struct MoveRecoverRecord {
+    kind: MoveKind,
     live_name_w: Vec<u16>,
     backup_name: String,
     backup_vol: u64,
@@ -2963,12 +3033,12 @@ struct DirRecoverRecord {
     fresh_id: u128,
 }
 
-fn write_dir_recover_record(
+fn write_move_recover_record(
     dir: &File,
-    rec: &DirRecoverRecord,
+    rec: &MoveRecoverRecord,
 ) -> io::Result<(OsString, StableFileId)> {
     let rec_name = OsString::from(format!(
-        "{DIR_RECOVER_REC_PREFIX}{:032x}",
+        "{MOVE_RECOVER_REC_PREFIX}{:032x}",
         rand::random::<u128>()
     ));
     let bytes = serde_json::to_vec(rec).map_err(io::Error::other)?;
@@ -2979,25 +3049,42 @@ fn write_dir_recover_record(
     Ok((rec_name, rec_id))
 }
 
-fn sweep_dir_verified_id(dir: &File, name: &OsStr, expected: StableFileId) -> io::Result<()> {
-    let acc = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | DELETE | SYNCHRONIZE;
+fn sweep_entry_verified_id(
+    dir: &File,
+    name: &OsStr,
+    expected: StableFileId,
+    is_dir: bool,
+) -> io::Result<()> {
+    let acc = if is_dir {
+        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | DELETE | SYNCHRONIZE
+    } else {
+        FILE_READ_ATTRIBUTES | READ_CONTROL | DELETE | SYNCHRONIZE
+    };
     let h = match open_child_no_follow(
         dir,
         name,
         acc,
         SHARE_NO_DELETE,
         ChildDisposition::OpenExisting,
-        ChildKind::Directory,
+        ChildKind::Any,
     ) {
         Ok(h) => h,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err),
     };
-    if file_identity(&h)?.stable_id()? != expected {
+    let meta = file_identity(&h)?;
+    if meta.is_reparse_point() || meta.is_dir() != is_dir || meta.stable_id()? != expected {
         return Err(denied("recovery target identity mismatch"));
     }
-    drop(h);
-    sweep_entry_recursive(dir, name, FILE_ATTRIBUTE_DIRECTORY, 0)
+    if is_dir {
+        drop(h);
+        sweep_entry_recursive(dir, name, FILE_ATTRIBUTE_DIRECTORY, 0)
+    } else {
+        if meta.links != 1 {
+            return Err(denied("hard-linked recovery target"));
+        }
+        delete_handle(&h)
+    }
 }
 
 fn is_hex_reserved(s: &str, prefix: &str) -> bool {
@@ -3005,147 +3092,204 @@ fn is_hex_reserved(s: &str, prefix: &str) -> bool {
         .is_some_and(|rest| rest.len() == 32 && rest.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn valid_dir_recover_record(rec: &DirRecoverRecord) -> io::Result<OsString> {
-    if rec.live_name_w.is_empty()
+fn valid_move_recover_record(rec: &MoveRecoverRecord, dir_vol: u64) -> io::Result<OsString> {
+    let backup_prefix = match rec.kind {
+        MoveKind::File => ".fleet-move-old-",
+        MoveKind::Dir => ".fleet-move-",
+    };
+    if rec.backup_vol != dir_vol
+        || rec.fresh_vol != dir_vol
+        || rec.backup_id == 0
+        || rec.fresh_id == 0
+        || rec.backup_id == rec.fresh_id
+        || rec.live_name_w.is_empty()
         || rec.live_name_w.iter().any(|&u| {
             u == 0 || u == u16::from(b'\\') || u == u16::from(b'/') || u == u16::from(b':')
         })
-        || !is_hex_reserved(&rec.backup_name, ".fleet-move-")
+        || !is_hex_reserved(&rec.backup_name, backup_prefix)
         || !is_hex_reserved(&rec.fresh_name, ".fleet-stage-")
     {
-        return Err(denied("invalid directory recovery record"));
+        return Err(denied("invalid move recovery record"));
     }
     let live = OsString::from_wide(&rec.live_name_w);
-    if live == OsStr::new(".") || live == OsStr::new("..") || is_reserved_prefix(&live) {
-        return Err(denied("reserved live directory in recovery record"));
+    let live_s = live.to_string_lossy();
+    if live == OsStr::new(".")
+        || live == OsStr::new("..")
+        || live_s.ends_with('.')
+        || live_s.ends_with(' ')
+        || fleet_core::win_fs::is_reserved_device_name(&live_s)
+        || is_reserved_prefix(&live)
+    {
+        return Err(denied("reserved live entry in recovery record"));
     }
     Ok(live)
 }
 
-fn reconcile_dir_recover_records_in(dir: &File) -> io::Result<usize> {
-    let prefix = DIR_RECOVER_REC_PREFIX.as_bytes();
+fn verify_private_or_ow_locked(h: &File, is_dir: bool) -> io::Result<()> {
+    if verify_private_handle(h, is_dir, true).is_err() {
+        verify_ow_locked_handle(h, is_dir, FILE_GENERIC_READ)?;
+    }
+    Ok(())
+}
+
+fn reconcile_one_move_record(dir: &File, dir_vol: u64, rec_name: &OsStr) -> io::Result<usize> {
+    let disp = ChildDisposition::OpenExisting;
+    let rec_f = open_child_no_follow(
+        dir,
+        rec_name,
+        FILE_GENERIC_READ | READ_CONTROL | SYNCHRONIZE,
+        SHARE_NO_DELETE,
+        disp,
+        ChildKind::File,
+    )?;
+    verify_private_handle(&rec_f, false, true)?;
+    let rec_id = file_identity(&rec_f)?.stable_id()?;
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut io::Read::take(&rec_f, 4097), &mut buf)?;
+    drop(rec_f);
+    if buf.len() > 4096 {
+        return Err(denied("oversized move recovery record"));
+    }
+    let rec: MoveRecoverRecord =
+        serde_json::from_slice(&buf).map_err(|_| denied("invalid move recovery record"))?;
+    let live_name = valid_move_recover_record(&rec, dir_vol)?;
+    let is_dir = rec.kind == MoveKind::Dir;
+    let probe_acc = if is_dir {
+        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE
+    } else {
+        FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE
+    };
+    let move_acc = probe_acc | DELETE;
+    let backup_id = (rec.backup_vol, rec.backup_id);
+    let fresh_id = (rec.fresh_vol, rec.fresh_id);
+    match open_child_no_follow(
+        dir,
+        &live_name,
+        probe_acc,
+        SHARE_NO_DELETE,
+        disp,
+        ChildKind::Any,
+    ) {
+        Ok(live_h) => {
+            let live_leaf = long_leaf_name_from_handle(&live_h)?;
+            check_existing_leaf(&live_name, &live_leaf)?;
+            let live_meta = file_identity(&live_h)?;
+            if live_meta.is_reparse_point() || live_meta.is_dir() != is_dir {
+                return Err(denied("live entry kind mismatch during recovery"));
+            }
+            let live_id = live_meta.stable_id()?;
+            if live_id == fresh_id {
+                verify_private_handle(&live_h, is_dir, true)?;
+                drop(live_h);
+                sweep_entry_verified_id(dir, OsStr::new(&rec.backup_name), backup_id, is_dir)?;
+                unlink_child_verified(dir, rec_name, false, rec_id)?;
+                Ok(1)
+            } else if live_id == backup_id {
+                verify_private_or_ow_locked(&live_h, is_dir)?;
+                drop(live_h);
+                sweep_entry_verified_id(dir, OsStr::new(&rec.fresh_name), fresh_id, is_dir)?;
+                unlink_child_verified(dir, rec_name, false, rec_id)?;
+                Ok(0)
+            } else {
+                Err(denied("live entry identity mismatch during recovery"))
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            match open_child_no_follow(
+                dir,
+                OsStr::new(&rec.fresh_name),
+                move_acc,
+                SHARE_NO_DELETE,
+                disp,
+                ChildKind::Any,
+            ) {
+                Ok(fresh_h) => {
+                    let fresh_meta = file_identity(&fresh_h)?;
+                    if fresh_meta.is_reparse_point()
+                        || fresh_meta.is_dir() != is_dir
+                        || fresh_meta.stable_id()? != fresh_id
+                    {
+                        return Err(denied("staged entry identity mismatch during recovery"));
+                    }
+                    verify_private_handle(&fresh_h, is_dir, true)?;
+                    rename_handle_to(&fresh_h, dir, &live_name, false)?;
+                    verify_private_handle(&fresh_h, is_dir, true)?;
+                    drop(fresh_h);
+                    let live_h = open_child_no_follow(
+                        dir,
+                        &live_name,
+                        probe_acc,
+                        SHARE_NO_DELETE,
+                        disp,
+                        ChildKind::Any,
+                    )?;
+                    let live_meta = file_identity(&live_h)?;
+                    if live_meta.is_reparse_point()
+                        || live_meta.is_dir() != is_dir
+                        || live_meta.stable_id()? != fresh_id
+                    {
+                        return Err(denied("published entry identity mismatch"));
+                    }
+                    verify_private_handle(&live_h, is_dir, true)?;
+                    drop(live_h);
+                    sweep_entry_verified_id(dir, OsStr::new(&rec.backup_name), backup_id, is_dir)?;
+                    unlink_child_verified(dir, rec_name, false, rec_id)?;
+                    Ok(1)
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    let backup_h = open_child_no_follow(
+                        dir,
+                        OsStr::new(&rec.backup_name),
+                        move_acc,
+                        SHARE_NO_DELETE,
+                        disp,
+                        ChildKind::Any,
+                    )?;
+                    let backup_meta = file_identity(&backup_h)?;
+                    if backup_meta.is_reparse_point()
+                        || backup_meta.is_dir() != is_dir
+                        || backup_meta.stable_id()? != backup_id
+                    {
+                        return Err(denied("backup entry identity mismatch"));
+                    }
+                    verify_private_or_ow_locked(&backup_h, is_dir)?;
+                    rename_handle_to(&backup_h, dir, &live_name, false)?;
+                    drop(backup_h);
+                    unlink_child_verified(dir, rec_name, false, rec_id)?;
+                    Ok(0)
+                }
+                Err(err) => Err(err),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Reconciles identity-checked file and directory move recovery records inside `dir`
+/// without allocating new copies.
+pub(crate) fn reconcile_move_recover_records_in(dir: &File) -> io::Result<usize> {
+    verify_private_handle(dir, true, true)?;
+    let dir_vol = file_identity(dir)?.volume_serial;
+    let prefix = MOVE_RECOVER_REC_PREFIX.as_bytes();
     let mut records = Vec::new();
     for (name, attrs) in enumerate_dir_children(dir)? {
         let b = name.as_encoded_bytes();
         if b.get(..prefix.len())
             .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
         {
-            if (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 {
-                return Err(denied("invalid directory recovery record entry"));
+            if (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0
+                || !name
+                    .to_str()
+                    .is_some_and(|s| is_hex_reserved(s, MOVE_RECOVER_REC_PREFIX))
+            {
+                return Err(denied("invalid move recovery record entry"));
             }
             records.push(name);
         }
     }
-    let disp = ChildDisposition::OpenExisting;
-    let dir_acc = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | DELETE | SYNCHRONIZE;
-    let probe_acc = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
     let mut recovered = 0usize;
     for rec_name in records {
-        let rec_f = open_child_no_follow(
-            dir,
-            &rec_name,
-            FILE_GENERIC_READ | READ_CONTROL | SYNCHRONIZE,
-            SHARE_NO_DELETE,
-            disp,
-            ChildKind::File,
-        )?;
-        if verify_private_handle(&rec_f, false, true).is_err() {
-            verify_ow_locked_handle(&rec_f, false, FILE_GENERIC_READ)?;
-        }
-        let rec_id = file_identity(&rec_f)?.stable_id()?;
-        let mut buf = Vec::new();
-        std::io::Read::read_to_end(&mut io::Read::take(&rec_f, 4097), &mut buf)?;
-        drop(rec_f);
-        if buf.len() > 4096 {
-            return Err(denied("oversized directory recovery record"));
-        }
-        let rec: DirRecoverRecord = serde_json::from_slice(&buf)
-            .map_err(|_| denied("invalid directory recovery record"))?;
-        let live_name = valid_dir_recover_record(&rec)?;
-        let backup_id = (rec.backup_vol, rec.backup_id);
-        let fresh_id = (rec.fresh_vol, rec.fresh_id);
-        match open_child_no_follow(
-            dir,
-            &live_name,
-            probe_acc,
-            SHARE_NO_DELETE,
-            disp,
-            ChildKind::Directory,
-        ) {
-            Ok(live_h) => {
-                let live_id = file_identity(&live_h)?.stable_id()?;
-                if live_id == fresh_id {
-                    verify_private_handle(&live_h, true, true)?;
-                    drop(live_h);
-                    sweep_dir_verified_id(dir, OsStr::new(&rec.backup_name), backup_id)?;
-                    unlink_child_verified(dir, &rec_name, false, rec_id)?;
-                    recovered += 1;
-                } else if live_id == backup_id {
-                    drop(live_h);
-                    sweep_dir_verified_id(dir, OsStr::new(&rec.fresh_name), fresh_id)?;
-                    unlink_child_verified(dir, &rec_name, false, rec_id)?;
-                } else {
-                    return Err(denied("live directory identity mismatch during recovery"));
-                }
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                let published = match open_child_no_follow(
-                    dir,
-                    OsStr::new(&rec.fresh_name),
-                    dir_acc,
-                    SHARE_NO_DELETE,
-                    disp,
-                    ChildKind::Directory,
-                ) {
-                    Ok(fresh_h)
-                        if file_identity(&fresh_h)?.stable_id()? == fresh_id
-                            && verify_private_handle(&fresh_h, true, true).is_ok() =>
-                    {
-                        rename_handle_to(&fresh_h, dir, &live_name, false)?;
-                        verify_private_handle(&fresh_h, true, true)?;
-                        drop(fresh_h);
-                        let live_h = open_child_no_follow(
-                            dir,
-                            &live_name,
-                            probe_acc,
-                            SHARE_NO_DELETE,
-                            disp,
-                            ChildKind::Directory,
-                        )?;
-                        if file_identity(&live_h)?.stable_id()? != fresh_id {
-                            return Err(denied("published directory identity mismatch"));
-                        }
-                        verify_private_handle(&live_h, true, true)?;
-                        drop(live_h);
-                        sweep_dir_verified_id(dir, OsStr::new(&rec.backup_name), backup_id)?;
-                        unlink_child_verified(dir, &rec_name, false, rec_id)?;
-                        recovered += 1;
-                        true
-                    }
-                    Ok(_) => false,
-                    Err(err) if err.kind() == ErrorKind::NotFound => false,
-                    Err(err) => return Err(err),
-                };
-                if !published {
-                    let backup_h = open_child_no_follow(
-                        dir,
-                        OsStr::new(&rec.backup_name),
-                        dir_acc,
-                        SHARE_NO_DELETE,
-                        disp,
-                        ChildKind::Directory,
-                    )?;
-                    if file_identity(&backup_h)?.stable_id()? != backup_id {
-                        return Err(denied("backup directory identity mismatch"));
-                    }
-                    rename_handle_to(&backup_h, dir, &live_name, false)?;
-                    drop(backup_h);
-                    let _ = sweep_dir_verified_id(dir, OsStr::new(&rec.fresh_name), fresh_id);
-                    unlink_child_verified(dir, &rec_name, false, rec_id)?;
-                }
-            }
-            Err(err) => return Err(err),
-        }
+        recovered += reconcile_one_move_record(dir, dir_vol, &rec_name)?;
     }
     Ok(recovered)
 }
@@ -3189,7 +3333,8 @@ fn recover_ow_locked_dir_with_hook(
         return Err(err);
     }
     let aside = format!(".fleet-move-{:032x}", rand::random::<u128>());
-    let rec = DirRecoverRecord {
+    let rec = MoveRecoverRecord {
+        kind: MoveKind::Dir,
         live_name_w: std::os::windows::ffi::OsStrExt::encode_wide(name).collect(),
         backup_name: aside.clone(),
         backup_vol: src_id.0,
@@ -3198,7 +3343,7 @@ fn recover_ow_locked_dir_with_hook(
         fresh_vol: fresh_id.0,
         fresh_id: fresh_id.1,
     };
-    let (rec_name, rec_id) = match write_dir_recover_record(dir, &rec) {
+    let (rec_name, rec_id) = match write_move_recover_record(dir, &rec) {
         Ok(pair) => pair,
         Err(err) => {
             drop(fresh);
@@ -3223,16 +3368,16 @@ fn recover_ow_locked_dir_with_hook(
     }
     verify_private_handle(&fresh, true, true)?;
     drop((src, fresh));
-    sweep_dir_verified_id(dir, OsStr::new(&aside), src_id)?;
+    sweep_entry_verified_id(dir, OsStr::new(&aside), src_id, true)?;
     unlink_child_verified(dir, &rec_name, false, rec_id)?;
     Ok(true)
 }
 
-/// Recovers direct children left with the step-1 read-only owner move-lock DACL after an
-/// interrupted private move to strict owner-only DACLs.
-pub(crate) fn restore_interrupted_move_dacl_in(dir: &File) -> io::Result<usize> {
+fn recover_ow_locked_entries_with_hook(
+    dir: &File,
+    mut before_copy: impl FnMut(&File) -> io::Result<()>,
+) -> io::Result<usize> {
     verify_private_handle(dir, true, true)?;
-    let mut recovered = reconcile_dir_recover_records_in(dir)?;
     let probe_acc = FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
     let disp = ChildDisposition::OpenExisting;
     let mut locked = Vec::new();
@@ -3265,7 +3410,9 @@ pub(crate) fn restore_interrupted_move_dacl_in(dir: &File) -> io::Result<usize> 
         }
         Ok(std::ops::ControlFlow::Continue(()))
     })?;
+    let mut recovered = 0usize;
     for (name, is_dir, enum_id) in locked {
+        before_copy(dir)?;
         let done = if is_dir {
             recover_ow_locked_dir(dir, &name, enum_id)?
         } else {
@@ -3278,13 +3425,35 @@ pub(crate) fn restore_interrupted_move_dacl_in(dir: &File) -> io::Result<usize> 
     Ok(recovered)
 }
 
+/// Copy-recovers direct children left with the step-1 read-only owner move-lock DACL
+/// to strict owner-only DACLs.
+pub(crate) fn recover_ow_locked_entries_in(dir: &File) -> io::Result<usize> {
+    recover_ow_locked_entries_with_hook(dir, |_| Ok(()))
+}
+
+#[cfg(test)]
+fn restore_interrupted_move_dacl_in_with_hook(
+    dir: &File,
+    before_copy: impl FnMut(&File) -> io::Result<()>,
+) -> io::Result<usize> {
+    let mut recovered = reconcile_move_recover_records_in(dir)?;
+    let _ = sweep_private_staging_leftovers_in(dir)?;
+    recovered += recover_ow_locked_entries_with_hook(dir, before_copy)?;
+    Ok(recovered)
+}
+
+#[cfg(test)]
+fn restore_interrupted_move_dacl_in(dir: &File) -> io::Result<usize> {
+    restore_interrupted_move_dacl_in_with_hook(dir, |_| Ok(()))
+}
+
 /// Sweeps `.fleet-stage-*` and `.fleet-move-*` leftovers inside an open strict private directory.
 pub(crate) fn sweep_private_staging_leftovers_in(dir: &File) -> io::Result<bool> {
     verify_private_handle(dir, true, true)?;
     let (mut swept, tag) = (false, b".fleet-move-old-shared-session-".as_slice());
     let vtag = b".fleet-move-old-vault-".as_slice();
     let dtag = b".fleet-delete-vault-".as_slice();
-    let rtag = DIR_RECOVER_REC_PREFIX.as_bytes();
+    let rtag = MOVE_RECOVER_REC_PREFIX.as_bytes();
     let children = enumerate_dir_children(dir)?;
     for (name, _) in &children {
         if is_reserved_prefix(name) {
@@ -4732,6 +4901,7 @@ mod tests {
             published: false,
             failed: None,
             synced: true,
+            temp_source: None,
         };
         let us_f = mk_stg(create_private_file_new_in(&pdir_h, os("u.bin")).unwrap());
         pd(us_f.publish_into(&pdir_h, live_f, true).unwrap_err());
@@ -5252,6 +5422,7 @@ mod tests {
             published: false,
             failed: None,
             synced: false,
+            temp_source: None,
         };
         FAIL_STAGE_IO.with(|f| f.set(wf::ERROR_DISK_FULL));
         assert_eq!(
@@ -5618,6 +5789,7 @@ mod tests {
             published: false,
             failed: None,
             synced: false,
+            temp_source: None,
         };
         FAIL_STAGE_IO.with(|f| f.set(wf::ERROR_DISK_FULL));
         let both_e = s_both_stg
@@ -5806,6 +5978,7 @@ mod tests {
             published: false,
             failed: None,
             synced: true,
+            temp_source: None,
         };
         let rb_err = stg_rb
             .publish_into(&dh, os("rb_keep.bin"), true)
@@ -6713,5 +6886,243 @@ mod tests {
                 .iter()
                 .any(|(n, _)| is_reserved_prefix(n))
         );
+    }
+
+    #[test]
+    fn file_recovery_survives_interrupted_replace_and_rejects_forged_record() {
+        let root = tempfile::tempdir().unwrap();
+        let pdir = root.path().join("priv");
+        let ph = create_private_dir(&pdir).unwrap();
+        let acc = FILE_READ_ATTRIBUTES | READ_CONTROL;
+
+        // 1. OW-locked file interrupted after move-aside: roll-forward publishes fresh replacement.
+        std::fs::write(pdir.join("file.bin"), b"keep-file").unwrap();
+        test_apply_sddl(&pdir.join("file.bin"), "D:P(A;;FR;;;OW)", false);
+        let enum_id = enumerate_dir_children_ids(&ph)
+            .unwrap()
+            .into_iter()
+            .find(|(n, _, _)| n == OsStr::new("file.bin"))
+            .unwrap()
+            .2;
+        FAIL_AFTER_FILE_ASIDE.with(|f| f.set(true));
+        let intr = recover_ow_locked_file(&ph, OsStr::new("file.bin"), enum_id);
+        FAIL_AFTER_FILE_ASIDE.with(|f| f.set(false));
+        assert!(intr.is_err());
+        assert!(!pdir.join("file.bin").exists());
+        assert_eq!(
+            sweep_private_staging_leftovers_in(&ph).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(restore_interrupted_move_dacl_in(&ph).unwrap(), 1);
+        assert_eq!(std::fs::read(pdir.join("file.bin")).unwrap(), b"keep-file");
+        let rec = open_child_no_follow(
+            &ph,
+            OsStr::new("file.bin"),
+            acc,
+            SHARE_ALL,
+            ChildDisposition::OpenExisting,
+            ChildKind::File,
+        )
+        .unwrap();
+        verify_private_handle(&rec, false, true).unwrap();
+        drop(rec);
+        assert!(
+            !enumerate_dir_children(&ph)
+                .unwrap()
+                .iter()
+                .any(|(n, _)| is_reserved_prefix(n))
+        );
+
+        // 2. OW-locked file interrupted with replacement missing: roll-back returns original and recovers it.
+        std::fs::write(pdir.join("file2.bin"), b"from-file-backup").unwrap();
+        test_apply_sddl(&pdir.join("file2.bin"), "D:P(A;;FR;;;OW)", false);
+        let enum_id2 = enumerate_dir_children_ids(&ph)
+            .unwrap()
+            .into_iter()
+            .find(|(n, _, _)| n == OsStr::new("file2.bin"))
+            .unwrap()
+            .2;
+        FAIL_AFTER_FILE_ASIDE.with(|f| f.set(true));
+        let intr2 = recover_ow_locked_file(&ph, OsStr::new("file2.bin"), enum_id2);
+        FAIL_AFTER_FILE_ASIDE.with(|f| f.set(false));
+        assert!(intr2.is_err());
+        let stage_file = enumerate_dir_children(&ph)
+            .unwrap()
+            .into_iter()
+            .find(|(n, _)| {
+                n.as_encoded_bytes()
+                    .get(..13)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(b".fleet-stage-"))
+            })
+            .unwrap()
+            .0;
+        sweep_entry_recursive(&ph, &stage_file, 0, 0).unwrap();
+        assert_eq!(restore_interrupted_move_dacl_in(&ph).unwrap(), 1);
+        assert_eq!(
+            std::fs::read(pdir.join("file2.bin")).unwrap(),
+            b"from-file-backup"
+        );
+        let rec2 = open_child_no_follow(
+            &ph,
+            OsStr::new("file2.bin"),
+            acc,
+            SHARE_ALL,
+            ChildDisposition::OpenExisting,
+            ChildKind::File,
+        )
+        .unwrap();
+        verify_private_handle(&rec2, false, true).unwrap();
+        drop(rec2);
+
+        // 3. Runtime ReplaceMode::Any overwrite interrupted after move-aside reconciles cleanly.
+        let mut init = StagedPrivateFile::create_temp_in(&ph).unwrap();
+        std::io::Write::write_all(&mut init, b"old-runtime").unwrap();
+        init.publish_into(&ph, OsStr::new("live.json"), true)
+            .unwrap();
+        let mut next = StagedPrivateFile::create_temp_in(&ph).unwrap();
+        std::io::Write::write_all(&mut next, b"new-runtime").unwrap();
+        FAIL_AFTER_FILE_ASIDE.with(|f| f.set(true));
+        let intr3 = next.publish_into(&ph, OsStr::new("live.json"), true);
+        FAIL_AFTER_FILE_ASIDE.with(|f| f.set(false));
+        assert!(intr3.is_err());
+        assert!(!pdir.join("live.json").exists());
+        assert_eq!(
+            sweep_private_staging_leftovers_in(&ph).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(reconcile_move_recover_records_in(&ph).unwrap(), 1);
+        let _ = sweep_private_staging_leftovers_in(&ph).unwrap();
+        assert_eq!(
+            std::fs::read(pdir.join("live.json")).unwrap(),
+            b"new-runtime"
+        );
+
+        // 4. Failed backup unlink after publish still unlinks the recovery record so later overwrites
+        //    do not fail startup reconciliation.
+        let ro_path = pdir.join("readonly-live.json");
+        let mut ro1 = StagedPrivateFile::create_temp_in(&ph).unwrap();
+        std::io::Write::write_all(&mut ro1, b"v1").unwrap();
+        ro1.publish_into(&ph, OsStr::new("readonly-live.json"), true)
+            .unwrap();
+        let writable_perms = std::fs::metadata(&ro_path).unwrap().permissions();
+        let mut perms = writable_perms.clone();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro_path, perms).unwrap();
+
+        let mut ro2 = StagedPrivateFile::create_temp_in(&ph).unwrap();
+        std::io::Write::write_all(&mut ro2, b"v2").unwrap();
+        ro2.publish_into(&ph, OsStr::new("readonly-live.json"), true)
+            .unwrap();
+        let rec_prefix = MOVE_RECOVER_REC_PREFIX.as_bytes();
+        let mut saw_backup = false;
+        for (name, _) in enumerate_dir_children(&ph).unwrap() {
+            assert!(
+                !name
+                    .as_encoded_bytes()
+                    .get(..rec_prefix.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(rec_prefix)),
+                "recovery record remained after publish: {}",
+                name.to_string_lossy()
+            );
+            if name
+                .as_encoded_bytes()
+                .get(..16)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b".fleet-move-old-"))
+            {
+                saw_backup = true;
+            }
+        }
+        assert!(saw_backup, "expected read-only moved target to remain");
+        let mut ro3 = StagedPrivateFile::create_temp_in(&ph).unwrap();
+        std::io::Write::write_all(&mut ro3, b"v3").unwrap();
+        ro3.publish_into(&ph, OsStr::new("readonly-live.json"), true)
+            .unwrap();
+        for (name, _) in enumerate_dir_children(&ph).unwrap() {
+            if name
+                .as_encoded_bytes()
+                .get(..16)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b".fleet-move-old-"))
+            {
+                let old_path = pdir.join(&name);
+                std::fs::set_permissions(&old_path, writable_perms.clone()).unwrap();
+            }
+        }
+        assert_eq!(reconcile_move_recover_records_in(&ph).unwrap(), 0);
+        let _ = sweep_private_staging_leftovers_in(&ph).unwrap();
+        assert_eq!(std::fs::read(&ro_path).unwrap(), b"v3");
+
+        // 5. Forged record referencing a foreign volume fails closed in reconciliation and sweep.
+        let dir_vol = file_identity(&ph).unwrap().volume_serial;
+        let forged = MoveRecoverRecord {
+            kind: MoveKind::File,
+            live_name_w: std::os::windows::ffi::OsStrExt::encode_wide(OsStr::new("forged.bin"))
+                .collect(),
+            backup_name: format!(".fleet-move-old-{:032x}", 1u128),
+            backup_vol: dir_vol.wrapping_add(1),
+            backup_id: 1,
+            fresh_name: format!(".fleet-stage-{:032x}", 2u128),
+            fresh_vol: dir_vol,
+            fresh_id: 2,
+        };
+        let _ = write_move_recover_record(&ph, &forged).unwrap();
+        assert_eq!(
+            reconcile_move_recover_records_in(&ph).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            sweep_private_staging_leftovers_in(&ph).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn startup_recovery_sweeps_abandoned_staging_before_ow_locked_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let pdir = root.path().join("priv");
+        let ph = create_private_dir(&pdir).unwrap();
+
+        let (abandoned_name, abandoned_dir) = create_private_temp_dir_in(&ph).unwrap();
+        let mut abandoned =
+            create_private_file_new_in(&abandoned_dir, OsStr::new("abandoned.bin")).unwrap();
+        std::io::Write::write_all(&mut abandoned, b"abandoned-bytes").unwrap();
+        drop((abandoned, abandoned_dir));
+
+        let sub = create_private_intermediate_dir(&ph, OsStr::new("target")).unwrap();
+        let mut f = create_private_file_new_in(&sub, OsStr::new("data.txt")).unwrap();
+        std::io::Write::write_all(&mut f, b"kept-data").unwrap();
+        drop((f, sub));
+        test_apply_sddl(&pdir.join("target"), "D:P(A;;FR;;;OW)", true);
+
+        let mut called = false;
+        let mut abandoned_seen_before_copy = false;
+        let recovered = restore_interrupted_move_dacl_in_with_hook(&ph, |dir| {
+            called = true;
+            abandoned_seen_before_copy |= enumerate_dir_children(dir)?
+                .iter()
+                .any(|(n, _)| n == &abandoned_name);
+            Ok(())
+        })
+        .unwrap();
+        assert!(called);
+        assert!(
+            !abandoned_seen_before_copy,
+            "abandoned staging directory remained present before OW-locked copy allocation"
+        );
+        assert_eq!(recovered, 1);
+        assert!(!pdir.join(&abandoned_name).exists());
+        assert_eq!(
+            std::fs::read(pdir.join("target").join("data.txt")).unwrap(),
+            b"kept-data"
+        );
+        let rec = open_child_no_follow(
+            &ph,
+            OsStr::new("target"),
+            FILE_READ_ATTRIBUTES | READ_CONTROL,
+            SHARE_ALL,
+            ChildDisposition::OpenExisting,
+            ChildKind::Directory,
+        )
+        .unwrap();
+        verify_private_handle(&rec, true, true).unwrap();
     }
 }

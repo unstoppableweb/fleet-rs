@@ -737,6 +737,8 @@ impl InstanceLock {
                     },
                     None => (win_pipe::generate_pipe_path(), true),
                 };
+                let _ = crate::win_fs::reconcile_move_recover_records_in(&run_dir_h)
+                    .map_err(|e| ServerError::io("reconcile run dir", &run_dir, e))?;
                 let swept_shared_session =
                     crate::win_fs::sweep_private_staging_leftovers_in(&run_dir_h)
                         .map_err(|e| ServerError::io("sweep run dir", &run_dir, e))?;

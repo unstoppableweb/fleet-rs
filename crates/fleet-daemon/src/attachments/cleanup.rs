@@ -328,8 +328,9 @@ fn stored_name(name: &str) -> bool {
 
 #[cfg(windows)]
 fn recover_dir_leftovers(dir: &Directory) -> io::Result<usize> {
-    let restored = crate::win_fs::restore_interrupted_move_dacl_in(&dir.fd)?;
+    let mut restored = crate::win_fs::reconcile_move_recover_records_in(&dir.fd)?;
     let _ = crate::win_fs::sweep_private_staging_leftovers_in(&dir.fd)?;
+    restored += crate::win_fs::recover_ow_locked_entries_in(&dir.fd)?;
     Ok(restored)
 }
 

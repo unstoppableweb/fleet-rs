@@ -199,6 +199,45 @@ enum Step {
     },
 }
 
+struct UndoOnDrop {
+    undo: Option<Undo>,
+    #[cfg(test)]
+    probes: Option<Arc<AccessProbes>>,
+}
+
+impl UndoOnDrop {
+    fn run(mut self) -> ServiceResult<()> {
+        let res = match self.undo.take() {
+            Some(undo) if !undo.0.is_empty() => undo.apply(),
+            _ => Ok(()),
+        };
+        #[cfg(test)]
+        self.notify_done();
+        res
+    }
+
+    #[cfg(test)]
+    fn notify_done(&mut self) {
+        if let Some(probes) = self.probes.take()
+            && let Some(tx) = probes.cancel_undo_done.lock().take()
+        {
+            let _ = tx.send(std::thread::current().id());
+        }
+    }
+}
+
+impl Drop for UndoOnDrop {
+    fn drop(&mut self) {
+        if let Some(undo) = self.undo.take()
+            && !undo.0.is_empty()
+        {
+            let _ = undo.apply();
+        }
+        #[cfg(test)]
+        self.notify_done();
+    }
+}
+
 struct PendingResolve {
     inner: Option<(TurnInput, Vec<ContentBlock>, Undo)>,
     #[cfg(test)]
@@ -210,21 +249,17 @@ impl Drop for PendingResolve {
         if let Some((input, _blocks, undo)) = self.inner.take() {
             // Release bound file handles before rollback (required on Windows).
             drop(input);
-            #[cfg(test)]
-            let probes = Arc::clone(&self.probes);
-            let finish = move || {
-                if !undo.0.is_empty() {
-                    let _ = undo.apply();
-                }
+            let guard = UndoOnDrop {
+                undo: Some(undo),
                 #[cfg(test)]
-                if let Some(tx) = probes.cancel_undo_done.lock().take() {
-                    let _ = tx.send(std::thread::current().id());
-                }
+                probes: Some(Arc::clone(&self.probes)),
             };
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn_blocking(finish);
+                handle.spawn_blocking(move || {
+                    let _ = guard.run();
+                });
             } else {
-                finish();
+                let _ = guard.run();
             }
         }
     }
@@ -562,7 +597,12 @@ impl Attachments {
         if undo.0.is_empty() {
             return Ok(());
         }
-        tokio::task::spawn_blocking(move || undo.apply())
+        let guard = UndoOnDrop {
+            undo: Some(undo),
+            #[cfg(test)]
+            probes: None,
+        };
+        tokio::task::spawn_blocking(move || guard.run())
             .await
             .map_err(|_| ServiceError::internal("could not finish attachment rollback"))?
     }
@@ -2048,6 +2088,64 @@ mod tests {
         assert_eq!(
             directory::file_ino(&File::open(&up2.path).unwrap()).unwrap(),
             orig_id2
+        );
+    }
+
+    #[test]
+    fn cancel_resolve_rolls_back_when_runtime_is_shut_down() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+        let (base, ext, session) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            SessionId::new(),
+        );
+        let store = Attachments::new(&Paths::new(base.path()));
+        let ext_path = ext.path().join("shut-ext.txt");
+        fs::write(&ext_path, b"ext-body").unwrap();
+
+        let (up, orig_id, input, undo) = rt.block_on(async {
+            let up = store
+                .stage_local(session, "shut-up.txt".into(), b"staged-body".to_vec())
+                .await
+                .unwrap();
+            let orig_id = directory::file_ino(&File::open(&up.path).unwrap()).unwrap();
+            let resolved = store
+                .resolve_local(
+                    session,
+                    TurnInput::text("s").with_attachments(vec![
+                        AttachmentRequest::new(&up.path),
+                        AttachmentRequest::new(&ext_path),
+                    ]),
+                    false,
+                    None,
+                )
+                .await
+                .unwrap();
+            let (input, undo) = resolved.into_parts();
+            (up, orig_id, input, undo)
+        });
+        assert!(!up.path.exists());
+        assert!(store.session_dir(session).join("shut-up.txt").exists());
+        assert!(store.session_dir(session).join("shut-ext.txt").exists());
+
+        rt.shutdown_timeout(std::time::Duration::ZERO);
+        let _entered = handle.enter();
+        let pending = PendingResolve {
+            inner: Some((input, Vec::new(), undo)),
+            probes: Arc::clone(&store.access_probes),
+        };
+        drop(pending);
+
+        assert!(!store.session_dir(session).join("shut-up.txt").exists());
+        assert!(!store.session_dir(session).join("shut-ext.txt").exists());
+        assert_eq!(fs::read(&up.path).unwrap(), b"staged-body");
+        assert_eq!(
+            directory::file_ino(&File::open(&up.path).unwrap()).unwrap(),
+            orig_id
         );
     }
 
