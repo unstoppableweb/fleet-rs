@@ -917,11 +917,13 @@ async fn drive(
     };
     let mut stdin = child.stdin.take();
     #[cfg(all(test, unix))]
-    let mut stdin: Option<Box<dyn tokio::io::AsyncWrite + Send + Unpin>> = if tests::HOLD_STDIN
-        .try_with(|hold| hold.set(stdin.take()))
-        .is_ok()
-    {
-        Some(Box::new(tokio::io::duplex(1).0))
+    let mut stdin: Option<Box<dyn tokio::io::AsyncWrite + Send + Unpin>> = if let Ok(capacity) =
+        tests::HOLD_STDIN.try_with(|(hold, capacity)| {
+            hold.set(stdin.take());
+            *capacity
+        }) {
+        let writer = tokio::io::BufWriter::with_capacity(capacity, tokio::io::duplex(1).0);
+        Some(Box::new(writer))
     } else {
         stdin.map(|pipe| Box::new(pipe) as _)
     };
@@ -933,7 +935,11 @@ async fn drive(
     let overflow = {
         let feed = async {
             if let (Some(mut pipe), Some(bytes)) = (stdin.take(), input)
-                && let Err(error) = pipe.write_all(bytes).await
+                && let Err(error) = async {
+                    pipe.write_all(bytes).await?;
+                    pipe.flush().await
+                }
+                .await
             {
                 if error.kind() != std::io::ErrorKind::BrokenPipe {
                     return Err(error);
@@ -989,7 +995,7 @@ mod tests {
         pub(super) static STALL_REAP: ();
         pub(super) static RECORD_SIGNAL: Cell<bool>;
         pub(super) static STOP_TIME: Cell<Option<tokio::time::Instant>>;
-        pub(super) static HOLD_STDIN: Cell<Option<tokio::process::ChildStdin>>;
+        pub(super) static HOLD_STDIN: (Cell<Option<tokio::process::ChildStdin>>, usize);
         pub(super) static FAIL_READ: ();
     }
 
@@ -1077,16 +1083,29 @@ mod tests {
 
     #[tokio::test]
     async fn closed_stdin_of_live_child_is_an_error() {
+        let result = run_with_held_stdin(0).await.unwrap();
+        assert!(is_broken_pipe(&result));
+    }
+
+    #[tokio::test]
+    async fn stdin_flush_error_of_live_child_is_reported() {
+        let result = run_with_held_stdin(8).await.unwrap();
+        assert!(is_broken_pipe(&result));
+    }
+
+    async fn run_with_held_stdin(
+        buffer_capacity: usize,
+    ) -> Result<Result<GitOutput, GitError>, tokio::time::error::Elapsed> {
         let call = GitCall::new(["-c", "read -r line"]).stdin(vec![1]);
-        let result = timeout(
+        timeout(
             Duration::from_secs(5),
-            HOLD_STDIN.scope(Cell::new(None), shell().run(call)),
+            HOLD_STDIN.scope((Cell::new(None), buffer_capacity), shell().run(call)),
         )
         .await
-        .unwrap();
-        assert!(
-            matches!(result, Err(GitError::Pipe { source, .. }) if source.kind() == ErrorKind::BrokenPipe)
-        );
+    }
+
+    fn is_broken_pipe(result: &Result<GitOutput, GitError>) -> bool {
+        matches!(result, Err(GitError::Pipe { source, .. }) if source.kind() == ErrorKind::BrokenPipe)
     }
 
     #[tokio::test]
