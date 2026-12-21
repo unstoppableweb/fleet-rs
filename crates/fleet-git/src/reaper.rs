@@ -5,7 +5,11 @@
 //! concurrency, and [`Reaper::sweep_existing`] resumes after a crash.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(unix)]
+use std::ffi::OsStr;
 use std::io;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
@@ -40,17 +44,16 @@ struct State {
 }
 
 #[cfg(unix)]
-#[derive(Debug)]
-struct TrashRoot {
-    path: PathBuf,
-    dir: std::fs::File,
-}
+type Scan = (Arc<Mutex<rustix::fs::Dir>>, VecDeque<rustix::fs::DirEntry>);
+
+#[cfg(not(unix))]
+type Scan = tokio::fs::ReadDir;
 
 #[derive(Debug)]
 struct Inner {
     trash_dir: PathBuf,
     #[cfg(unix)]
-    root: Mutex<Option<Arc<TrashRoot>>>,
+    root: Mutex<Option<Arc<std::fs::File>>>,
     concurrency: usize,
     state: Mutex<State>,
     idle: Notify,
@@ -140,10 +143,18 @@ impl Reaper {
             tracing::warn!("refusing to reap a path outside the trash directory");
             return Ok(false);
         }
+        #[cfg(unix)]
+        if let Err(error) = self.inner.root() {
+            tracing::warn!(kind = ?error.kind(), "could not open trash directory");
+            return Ok(false);
+        }
         let spawn_worker = {
             let mut st = self.inner.state.lock();
             let key = crate::path_key(&entry);
             if st.known.len() >= MAX_ENTRIES && !st.known.contains(&key) {
+                static WARN: std::sync::Once = std::sync::Once::new();
+                drop(st);
+                WARN.call_once(|| tracing::warn!("trash queue full; background sweep will retry"));
                 return Err(entry);
             }
             if !st.known.insert(key) {
@@ -163,17 +174,59 @@ impl Reaper {
         Ok(true)
     }
 
+    async fn scan(&self) -> io::Result<Scan> {
+        #[cfg(not(unix))]
+        {
+            tokio::fs::read_dir(self.trash_dir()).await
+        }
+        #[cfg(unix)]
+        {
+            let inner = Arc::clone(&self.inner);
+            tokio::task::spawn_blocking(move || {
+                let dir = rustix::fs::Dir::read_from(inner.root()?.as_ref())?;
+                Ok((Arc::new(Mutex::new(dir)), VecDeque::new()))
+            })
+            .await?
+        }
+    }
+
+    async fn next_path(&self, scan: &mut Scan) -> io::Result<Option<PathBuf>> {
+        #[cfg(not(unix))]
+        {
+            let entry = scan.next_entry().await?;
+            Ok(entry.map(|entry| self.trash_dir().join(entry.file_name())))
+        }
+        #[cfg(unix)]
+        loop {
+            let (cursor, entries) = scan;
+            if entries.is_empty() {
+                let dir = Arc::clone(cursor);
+                *entries = tokio::task::spawn_blocking(move || -> rustix::io::Result<_> {
+                    dir.lock().by_ref().take(32).collect()
+                })
+                .await??;
+            }
+            let Some(entry) = entries.pop_front() else {
+                return Ok(None);
+            };
+            let name = entry.file_name().to_bytes();
+            if !matches!(name, b"." | b"..") {
+                return Ok(Some(self.trash_dir().join(OsStr::from_bytes(name))));
+            }
+        }
+    }
+
     /// Queues existing trash entries up to capacity (crash recovery).
     /// Returns how many entries were newly queued.
     pub async fn sweep_existing(&self) -> io::Result<usize> {
-        let mut dir = match tokio::fs::read_dir(&self.inner.trash_dir).await {
+        let mut dir = match self.scan().await {
             Ok(d) => d,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
             Err(e) => return Err(e),
         };
         let mut queued = 0;
-        while let Some(entry) = dir.next_entry().await? {
-            match self.try_enqueue(entry.path()) {
+        while let Some(entry) = self.next_path(&mut dir).await? {
+            match self.try_enqueue(entry) {
                 Ok(added) => queued += usize::from(added),
                 Err(path) => {
                     self.defer_sweep(Some((dir, path)));
@@ -184,7 +237,7 @@ impl Reaper {
         Ok(queued)
     }
 
-    fn defer_sweep(&self, mut cursor: Option<(tokio::fs::ReadDir, PathBuf)>) {
+    fn defer_sweep(&self, mut cursor: Option<(Scan, PathBuf)>) {
         let mut state = self.inner.state.lock();
         if state.sweeping {
             state.rescan = true;
@@ -213,16 +266,16 @@ impl Reaper {
         });
     }
 
-    async fn refill(&self, cursor: Option<(tokio::fs::ReadDir, PathBuf)>) -> io::Result<()> {
+    async fn refill(&self, cursor: Option<(Scan, PathBuf)>) -> io::Result<()> {
         let mut dir = match cursor {
             Some((dir, path)) => {
                 self.queue_when_ready(path).await;
                 dir
             }
-            None => tokio::fs::read_dir(self.trash_dir()).await?,
+            None => self.scan().await?,
         };
-        while let Some(entry) = dir.next_entry().await? {
-            self.queue_when_ready(entry.path()).await;
+        while let Some(entry) = self.next_path(&mut dir).await? {
+            self.queue_when_ready(entry).await;
         }
         Ok(())
     }
@@ -316,38 +369,40 @@ async fn worker(inner: Arc<Inner>) {
 #[cfg(unix)]
 fn remove_trash_entry(inner: &Inner, entry: &Path) -> io::Result<()> {
     let name = entry.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    let root = {
-        let mut slot = inner.root.lock();
-        if let Some(root) = slot.as_ref() {
+    remove_at(inner.root()?.as_ref(), name)
+}
+
+#[cfg(unix)]
+fn pin_root(path: &Path) -> io::Result<std::fs::File> {
+    fleet_core::attachment::paths::open_directory(&path.canonicalize()?)
+}
+
+#[cfg(unix)]
+impl Inner {
+    fn root(&self) -> io::Result<Arc<std::fs::File>> {
+        let mut slot = self.root.lock();
+        Ok(if let Some(root) = slot.as_ref() {
             Arc::clone(root)
         } else {
-            let path = match inner.trash_dir.canonicalize() {
-                Ok(path) => path,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(error) => return Err(error),
-            };
-            let dir = fleet_core::attachment::paths::open_directory(&path)?;
-            Arc::clone(slot.insert(Arc::new(TrashRoot { path, dir })))
-        }
-    };
-    remove_with_repair(&root.path.join(name), || repair_at(&root.dir, name))
+            let dir = pin_root(&self.trash_dir)?;
+            Arc::clone(slot.insert(Arc::new(dir)))
+        })
+    }
 }
 
 /// `remove_dir_all` that, on `PermissionDenied`, updates owner permissions on
 /// the tree and retries (plus bounded Windows sharing-violation retries). A
 /// missing path counts as success.
+#[cfg(not(unix))]
 pub(crate) fn remove_dir_all_repairing(path: &Path) -> io::Result<()> {
     remove_with_repair(path, || make_tree_writable(path))
 }
 
+#[cfg(not(unix))]
 fn remove_with_repair(path: &Path, repair: impl Fn() -> io::Result<()>) -> io::Result<()> {
     #[cfg(not(windows))]
     {
-        #[cfg(all(test, unix))]
-        let remove = tests::first_delete;
-        #[cfg(not(all(test, unix)))]
-        let remove = std::fs::remove_dir_all;
-        match remove(path) {
+        match std::fs::remove_dir_all(path) {
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                 repair()?;
                 std::fs::remove_dir_all(path)
@@ -390,12 +445,16 @@ fn remove_with_repair(path: &Path, repair: impl Fn() -> io::Result<()>) -> io::R
 }
 
 #[cfg(unix)]
-fn repair_directory(
+fn open_directory(
     parent: std::os::fd::BorrowedFd<'_>,
     name: &std::ffi::OsStr,
+    repair: bool,
 ) -> rustix::io::Result<rustix::fs::Dir> {
     use rustix::fs::{Dir, Mode, OFlags, fchmod, fstat, openat};
     let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY;
+    if !repair {
+        return Dir::new(openat(parent, name, flags, Mode::empty())?);
+    }
     let fd = match openat(parent, name, flags, Mode::empty()) {
         #[cfg(target_os = "linux")]
         Err(rustix::io::Errno::ACCESS) => {
@@ -439,30 +498,63 @@ fn repair_directory(
 }
 
 #[cfg(unix)]
-fn make_tree_writable(root: &Path) -> io::Result<()> {
-    use rustix::fs::{Mode, OFlags, open};
-
+pub(crate) fn remove_dir_all_repairing(root: &Path) -> io::Result<()> {
     let name = root.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     let parent = root
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY;
-    let parent = std::fs::File::from(open(parent, flags, Mode::empty())?);
-    repair_at(&parent, name)
+    match pin_root(parent) {
+        Ok(dir) => remove_at(&dir, name),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(unix)]
-fn repair_at(parent: &std::fs::File, name: &std::ffi::OsStr) -> io::Result<()> {
+fn remove_at(parent: &std::fs::File, name: &OsStr) -> io::Result<()> {
+    let delete = || walk_at(parent, name, false);
+    #[cfg(test)]
+    let first = tests::first_delete(name).and_then(|()| delete());
+    #[cfg(not(test))]
+    let first = delete();
+    match first {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            walk_at(parent, name, true)?;
+            delete()
+        }
+        other => other,
+    }
+}
+
+#[cfg(unix)]
+fn walk_at(parent: &std::fs::File, name: &OsStr, repair: bool) -> io::Result<()> {
+    use rustix::fs::{AtFlags, FileType, statat, unlinkat};
     use rustix::io::Errno;
     use std::os::fd::AsFd as _;
-    use std::os::unix::ffi::OsStrExt as _;
-    let mut stack = vec![repair_directory(parent.as_fd(), name)?];
+    let stat = match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => return Ok(()),
+        result => result?,
+    };
+    if !repair && FileType::from_raw_mode(stat.st_mode) == FileType::Symlink {
+        return unlinkat(parent, name, AtFlags::empty()).map_err(Into::into);
+    }
+    let root = open_directory(parent.as_fd(), name, repair)?;
+    let limit = if repair { 128 } else { 1024 };
+    let mut stack = vec![(root, name.to_owned())];
     while !stack.is_empty() {
         let depth = stack.len();
-        let dir = &mut stack[depth - 1];
+        let dir = &mut stack[depth - 1].0;
         let Some(entry) = dir.next() else {
-            stack.pop();
+            if let Some((_, child)) = stack.pop()
+                && !repair
+            {
+                let base = match stack.last() {
+                    Some((dir, _)) => dir.fd()?,
+                    None => parent.as_fd(),
+                };
+                unlinkat(base, &child, AtFlags::REMOVEDIR)?;
+            }
             continue;
         };
         let entry = entry?;
@@ -471,19 +563,26 @@ fn repair_at(parent: &std::fs::File, name: &std::ffi::OsStr) -> io::Result<()> {
             entry.file_type(),
             rustix::fs::FileType::Directory | rustix::fs::FileType::Unknown
         ) {
+            if !repair {
+                unlinkat(dir.fd()?, entry.file_name(), AtFlags::empty())?;
+            }
             continue;
         }
         let name = entry.file_name().to_bytes();
         if matches!(name, b"." | b"..") {
             continue;
         }
-        if depth >= 128 {
-            return Err(io::Error::other("directory repair depth exceeded"));
+        if depth >= limit {
+            return Err(io::Error::other("directory cleanup depth exceeded"));
         }
-        match repair_directory(dir.fd()?, std::ffi::OsStr::from_bytes(name)) {
+        let name = OsStr::from_bytes(name);
+        match open_directory(dir.fd()?, name, repair) {
+            Err(Errno::NOTDIR | Errno::LOOP) if !repair => {
+                unlinkat(dir.fd()?, name, AtFlags::empty())?;
+            }
             Err(Errno::NOTDIR | Errno::LOOP | Errno::NOENT) => {}
             Err(error) => return Err(error.into()),
-            Ok(child) => stack.push(child),
+            Ok(child) => stack.push((child, name.to_owned())),
         }
     }
     Ok(())
@@ -571,11 +670,11 @@ mod tests {
     }
 
     #[cfg(unix)]
-    pub(super) fn first_delete(path: &Path) -> io::Result<()> {
-        if path.file_name().is_some_and(|name| name == "force-repair") {
+    pub(super) fn first_delete(name: &OsStr) -> io::Result<()> {
+        if name == "force-repair" {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        std::fs::remove_dir_all(path)
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -600,7 +699,7 @@ mod tests {
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
         }
         SWAP.set(Some((entry.clone(), outside.clone())));
-        let _ = make_tree_writable(&entry);
+        let _ = walk_at(&pin_root(tmp.path()).unwrap(), OsStr::new("entry"), true);
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         let after = (mode(&outside), mode(&nested));
         std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -643,6 +742,46 @@ mod tests {
         remove_dir_all_repairing(&entry).unwrap();
         assert!(!DENY_CHMOD.take());
         assert!(!entry.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removes_partial_mirror_under_linked_repos() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repos = tmp.path().join("repos");
+        let target = tmp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &repos).unwrap();
+        let mirror = repos.join("force-repair");
+        build_tree(&mirror);
+        std::fs::set_permissions(&mirror, std::fs::Permissions::from_mode(0o500)).unwrap();
+        remove_dir_all_repairing(&mirror).unwrap();
+        assert!(repos.is_symlink());
+        assert!(!target.join("force-repair").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn enqueue_and_sweep_keep_the_original_trash_handle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let trash = tmp.path().join("trash");
+        let target = tmp.path().join("target");
+        let moved = tmp.path().join("moved");
+        build_tree(&target.join("force-repair"));
+        build_tree(&target.join("swept"));
+        std::os::unix::fs::symlink(&target, &trash).unwrap();
+        let reaper = Reaper::new(&trash, 1);
+        assert!(reaper.enqueue(trash.join("force-repair")));
+        std::fs::rename(&target, &moved).unwrap();
+        build_tree(&target.join("force-repair"));
+        build_tree(&target.join("other"));
+        reaper.wait_idle().await;
+        assert!(!moved.join("force-repair").exists());
+        assert_eq!(reaper.sweep_existing().await.unwrap(), 1);
+        reaper.wait_idle().await;
+        assert!(!moved.join("swept").exists());
+        assert!(target.join("force-repair/g").is_file());
+        assert!(target.join("other/g").is_file());
     }
 
     #[cfg(unix)]

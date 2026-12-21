@@ -5054,7 +5054,7 @@ updates instead:
   `$FLEET_HOME/trash/` → `git worktree prune` on the mirror (debounced per
   mirror; `create` flushes a pending prune only when it reuses a chosen slug or
   branch) → one shared background reaper per trash directory deletes with
-  bounded concurrency using `remove_dir_all_repairing` (also used for failed
+  bounded concurrency (the same cleanup logic applies to failed
   seed cleanup in `seed.rs` and failed checkout cleanup in `worktree.rs` on
   every platform). Each reaper tracks at most 4,096 queued and active entries
   in total. When capacity returns, one background sweep resumes from its
@@ -5063,7 +5063,9 @@ updates instead:
   or 4,096 pending paths on Windows. On Unix, `remove_dir_all_repairing`
   widens owner directory permissions (`0o700`) relative to open directory
   handles without following symlinks in the tree. The reaper resolves the
-  configured trash directory once and keeps its handle open. If a readable
+  configured trash directory once for enqueue and scans. Both delete attempts
+  (up to 1,024 directories deep) and repair use this handle, or a pinned
+  parent for a single removal, even if a link changes. If a readable
   directory refuses a mode change, the delete retry determines the result.
   On Windows it retries transient sharing or lock violations (`32`/`33`),
   skips symlinks and
