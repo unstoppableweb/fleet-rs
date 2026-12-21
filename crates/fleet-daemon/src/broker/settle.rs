@@ -103,6 +103,11 @@ pub(super) async fn consume(inner: Weak<Inner>, mut rx: mpsc::UnboundedReceiver<
             } => {
                 inner.on_uncharged_release(session, turn, wake);
             }
+            HookEvent::BackgroundReclaimed {
+                child,
+                parent,
+                processes,
+            } => inner.queue_reclaim(child, parent, processes).await,
             HookEvent::End {
                 event,
                 scope,
@@ -448,7 +453,7 @@ impl Inner {
             tracing::debug!(session = %child, turn = %ev.turn, "end_unconfirmed");
             return;
         }
-        let mut outcome = if ev.report_wait_close {
+        let mut outcome = if ev.report_wait_close && ev.source != TurnEndSource::ReportPark {
             Outcome::new(DelegationStatus::Failed, Some("resume_failed".into()))
         } else {
             outcome_of(&ev.outcome)
@@ -562,7 +567,7 @@ impl Inner {
                 || st.kids_of(child) > 0
                 || Self::report_work(&st, child)
                 || st.has_waiting_person_send(root, child));
-        if !waiting && !retry_turn {
+        if !waiting && !retry_turn && ev.source != TurnEndSource::ReportPark {
             if eligible && capacity.is_some() {
                 outcome.capacity_exhausted = true;
                 if let Some(reason) = &mut outcome.reason {
@@ -607,6 +612,7 @@ impl Inner {
         }
         let Some(revision) = proof.key.revision.checked_add(1) else {
             if let Some(run) = st.runs.get_mut(&child) {
+                run.report_park_pending = false;
                 self.release_install(run, proof);
             }
             tracing::error!(session = %child, "owner_epoch_exhausted");
@@ -664,6 +670,7 @@ impl Inner {
                         && run.observed_turn() == Some(stamp)
                     {
                         run.settling = false;
+                        run.report_park_pending = false;
                         inner.release_install(run, proof);
                         if run
                             .retry_wait
@@ -698,6 +705,7 @@ impl Inner {
                     return;
                 };
                 run.settling = false;
+                run.report_park_pending = false;
                 run.turn = Some(stamp);
                 run.submitting = None;
                 run.wait_completion = Some((stamp, outcome));
@@ -1330,6 +1338,7 @@ impl Inner {
         if !ended {
             return scope;
         }
+        st.terminal_epoch = st.terminal_epoch.wrapping_add(1);
         if delivery {
             st.senders.remove(&ev.session);
             st.cancel_waiting_person_sends(ev.session);
@@ -1589,6 +1598,7 @@ impl Inner {
             .flatten()
         });
         run.settling = true;
+        run.report_park_pending = false;
         run.settlement_pending = true;
         if let Some(end) = run.installing {
             self.release_install(run, end);
@@ -2620,6 +2630,7 @@ impl Inner {
     /// after it has room and its harness opened (for a row-only reopen, before
     /// the row changes). An authority refusal must not remove `ends` or change
     /// notice generations here.
+    /// Keep the previous turn until a pending report park releases its slot.
     pub(super) async fn hold_undelivered(self: &Arc<Self>, parent: SessionId, reopen: Reopen) {
         let durable = self.delivery.get().is_some();
         let load = {
@@ -2631,7 +2642,9 @@ impl Inner {
             // Reopened (with its harness, or as a parked row by a tree
             // resume): an end recorded for it is over, and it takes messages
             // again.
-            if !(durable && reopen.was_stopped) {
+            let current = st.runs.get(&parent);
+            let pending = current.is_some_and(|run| run.report_park_pending);
+            if !(durable && (reopen.was_stopped || pending)) {
                 st.ends.remove(&parent);
                 if let Some(run) = st.runs.get_mut(&parent) {
                     run.reset_turns(run.pending_end.is_none());

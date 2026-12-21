@@ -68,6 +68,7 @@ use fleet_core::model::{HarnessRef, PermissionMode, Session};
 use fleet_core::{Change, EndpointId, SessionId};
 use fleet_harness::HarnessDriver;
 use parking_lot::Mutex;
+use tokio::time::Instant;
 
 use super::env::Env;
 use super::tabs::{RowPatch, ValidatedSettings};
@@ -435,6 +436,13 @@ pub(super) async fn check_speed(
     Ok(())
 }
 
+async fn check_by<T>(at: Option<Instant>, check: impl Future<Output = T>) -> ServiceResult<T> {
+    let Some(at) = at else { return Ok(check.await) };
+    tokio::time::timeout_at(at, check)
+        .await
+        .map_err(|_| ServiceError::conflict("settings restore timed out"))
+}
+
 impl Env {
     /// Whether `harness` can run `effort` with `model` (`None` = the harness
     /// default), by the rules `create_session` applies: a sane value, a
@@ -508,6 +516,7 @@ impl Env {
             guard,
             (by_person, crate::ctx::OpenOrigin::Internal),
             None,
+            None,
         )
         .await
     }
@@ -526,6 +535,7 @@ impl Env {
         guard: Option<crate::reach::SendGuard>,
         (by_person, origin): (bool, crate::ctx::OpenOrigin),
         expected_pair: Option<super::SettingsCapture>,
+        deadline: Option<Instant>,
     ) -> ServiceResult<Session> {
         self.check_open()?;
         let (model, reasoning_effort) = (tidy(model), tidy(reasoning_effort));
@@ -544,7 +554,8 @@ impl Env {
         if let Some(e) = reasoning_effort.value() {
             check_setting("reasoning effort", e)?;
         }
-        let row = self.get_session(id).await?;
+        let row = check_by(deadline, self.get_session(id)).await??;
+        let followup = expected_pair.is_some();
         let mut patch = RowPatch {
             model,
             reasoning_effort,
@@ -585,7 +596,8 @@ impl Env {
         let edits_model_or_reasoning_effort = !model.is_keep() || !reasoning_effort.is_keep();
         let mut effort_after = row.reasoning_effort.clone();
         reasoning_effort.apply_to(&mut effort_after);
-        if edits_model_or_reasoning_effort && let Some(effort) = effort_after.as_deref() {
+        let check_level = !reasoning_effort.is_keep() || followup && !model.is_keep();
+        if check_level && let Some(effort) = effort_after.as_deref() {
             // Against the model the session will run: the new one, else the
             // one it has; none = the harness default.
             let model_after = match &model {
@@ -594,7 +606,8 @@ impl Env {
                 Change::Keep => row.model.as_deref(),
             };
             let driver = self.driver_for(row.harness.kind)?;
-            check_effort(&*driver, &row.harness, row.endpoint, model_after, effort).await?;
+            let check = check_effort(&*driver, &row.harness, row.endpoint, model_after, effort);
+            check_by(deadline, check).await??;
         }
         let model_after = match &model {
             Change::Set(m) => Some(m.as_str()),
@@ -608,18 +621,18 @@ impl Env {
             || (!model.is_keep() && speed_after == fleet_core::SessionSpeed::Ultrafast)
         {
             let driver = self.driver_for(row.harness.kind)?;
-            check_speed(
+            let check = check_speed(
                 &*driver,
                 &self.deps.config.agent_build,
                 &row.harness,
                 model_after,
                 row.endpoint.is_some(),
                 speed_after,
-            )
-            .await?;
+            );
+            check_by(deadline, check).await??;
         }
         let validated_settings = (edits_model_or_reasoning_effort || speed.is_some())
-            .then(|| ValidatedSettings::from_row(&row));
+            .then(|| ValidatedSettings::from_row(&row, deadline));
         // A cheap first check here; the binding one runs where the row is
         // changed (`edit_row_guarded`), after any wait for the actor or slot.
         if let Some(guard) = &guard {

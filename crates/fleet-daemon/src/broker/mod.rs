@@ -179,6 +179,11 @@ impl FollowupDispatch {
 /// An event the session hooks hand to the consumer task.
 enum HookEvent {
     Started(SessionId),
+    BackgroundReclaimed {
+        child: SessionId,
+        parent: SessionId,
+        processes: crate::reach::Grant,
+    },
     BackgroundExpired {
         child: SessionId,
         generation: u32,
@@ -331,6 +336,7 @@ pub(crate) struct Gates {
     /// A `fleet_delegate_message` to this delegate, right after it read the
     /// delegate's session row.
     pub(crate) message: crate::test_gate::Gate,
+    pub(crate) retune_checked: crate::test_gate::Gate,
     pub(crate) peer_sending: crate::test_gate::Gate,
     pub(crate) person_wake_claimed: crate::test_gate::Gate,
     pub(crate) peer_conflict_read: crate::test_gate::Gate,
@@ -803,6 +809,18 @@ impl SessionHooks for Hooks {
         }
     }
 
+    fn background_reclaimed(&self, child: SessionId, parent: SessionId, cap: crate::reach::Grant) {
+        if let Some(inner) = self.0.upgrade()
+            && !inner.closing()
+        {
+            let _ = inner.events.send(HookEvent::BackgroundReclaimed {
+                child,
+                parent,
+                processes: cap,
+            });
+        }
+    }
+
     fn session_ended(&self, event: SessionEnd) {
         if let Some(inner) = self.0.upgrade() {
             // Synchronously: the harness is gone, so its token must stop
@@ -826,11 +844,18 @@ impl SessionHooks for Hooks {
         }
     }
 
-    fn report_wait_exit_unconfirmed(&self, session: SessionId) {
+    fn report_wait_exit(&self, session: SessionId, parked: bool) {
         if let Some(inner) = self.0.upgrade() {
             inner.routes.revoke(session);
             let mut st = inner.state.lock();
             st.senders.remove(&session);
+            if parked {
+                if let Some(run) = st.runs.get_mut(&session) {
+                    run.report_park_pending = run.reservation.is_some();
+                }
+                st.park_mail(session);
+                return;
+            }
             st.away.insert(session, state::Away::Stopped);
             st.drop_batch(session);
             st.take_mail(session);

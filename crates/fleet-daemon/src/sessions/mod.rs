@@ -115,6 +115,7 @@ use fleet_protocol::page::{Page, PageRequest};
 use fleet_protocol::request::{CreateSession, SessionFilter, StopScope};
 use fleet_store::Store;
 use fleet_store::broker_delivery::{WaitExpiryState, wait_expiry_state};
+use tokio::time::Instant;
 
 use crate::credentials::{ToolBusy, ToolRetry};
 use crate::ctx::{Caller, OpenOrigin, RequestCtx};
@@ -142,8 +143,22 @@ pub use turn_signal::{
 };
 
 pub(crate) type ModelEffort = (Option<CompactString>, Option<CompactString>);
-type SettingsCapture = Arc<std::sync::OnceLock<ModelEffort>>;
+type SettingsCapture = Arc<FollowupSettings>;
 type RetryRoute = (Option<u64>, Option<CompactString>);
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FollowupSettings {
+    pair: std::sync::OnceLock<ModelEffort>,
+    broker_effort: Option<CompactString>,
+}
+
+#[cfg(test)]
+pub(crate) static BEFORE_RESTORE_APPLY: std::sync::LazyLock<crate::test_gate::Gate> =
+    std::sync::LazyLock::new(crate::test_gate::Gate::default);
+
+#[cfg(test)]
+pub(crate) static BEFORE_EDIT_REPLY: std::sync::LazyLock<crate::test_gate::Gate> =
+    std::sync::LazyLock::new(crate::test_gate::Gate::default);
 
 #[cfg(test)]
 pub(crate) static FAIL_WAIT_EXPIRY_READ: std::sync::LazyLock<crate::test_gate::FailOnce> =
@@ -2019,6 +2034,7 @@ impl SessionManager {
                 Change::of(old)
             }
         };
+        let deadline = Instant::now() + tabs::EDIT_WAIT;
         let mut retries = 3;
         loop {
             let edit = self.env.update_settings_from(
@@ -2029,10 +2045,14 @@ impl SessionManager {
                 None,
                 None,
                 (false, crate::ctx::OpenOrigin::Internal),
-                Some(Arc::new(expected.clone().into())),
+                Some(Arc::new(FollowupSettings {
+                    pair: expected.clone().into(),
+                    ..Default::default()
+                })),
+                Some(deadline),
             );
             match edit.await {
-                Err(error) if retries > 0 && error.code == fleet_protocol::ErrorCode::Conflict => {
+                Err(err) if retries > 0 && err.stale_settings && Instant::now() < deadline => {
                     retries -= 1;
                 }
                 result => return result,
@@ -2083,6 +2103,7 @@ impl SessionManager {
                 speed,
                 None,
                 (caller.is_person(), caller.open_origin()),
+                None,
                 None,
             )
             .await
@@ -2171,19 +2192,25 @@ impl SessionManager {
     /// the change is stored, so a refusal changes nothing.
     pub(crate) async fn update_settings_guarded(
         &self,
-        id: SessionId,
+        row: &Session,
         model: Change<CompactString>,
         reasoning_effort: Change<CompactString>,
         guard: Option<crate::reach::SendGuard>,
     ) -> ServiceResult<(Session, Option<ModelEffort>)> {
-        let capture = SettingsCapture::default();
+        let id = row.id;
+        let capture = Arc::new(FollowupSettings {
+            broker_effort: row.reasoning_effort.clone(),
+            ..Default::default()
+        });
         let origin = (false, crate::ctx::OpenOrigin::Internal);
         let pair = Some(capture.clone());
+        let effort = reasoning_effort;
         let row = self
             .env
-            .update_settings_from(id, model, reasoning_effort, None, None, guard, origin, pair)
+            .update_settings_from(id, model, effort, None, None, guard, origin, pair, None)
             .await?;
         let old = capture
+            .pair
             .get()
             .filter(|(name, level)| name != &row.model || level != &row.reasoning_effort);
         Ok((row, old.cloned()))

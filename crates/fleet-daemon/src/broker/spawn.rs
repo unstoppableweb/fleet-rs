@@ -184,7 +184,7 @@ impl Inner {
         path: &str,
         max: usize,
     ) -> Result<String, ToolError> {
-        use fleet_core::attachment::paths::{SourceLocation, open_regular};
+        use fleet_core::attachment::paths::SourceLocation;
 
         let unreadable = || ToolError::invalid("prompt_file_unreadable");
         let path = PathBuf::from(path);
@@ -212,8 +212,11 @@ impl Inner {
                 return None;
             }
             let allowed = index.reference_checkout(real, owner, &cwd).ok()?;
-            let real = location.reference(&home, allowed.as_deref()).ok()??;
-            let file = open_regular(&real).ok()?;
+            let file = location
+                .admit_reference(&home, allowed.as_deref())
+                .ok()??
+                .open_regular()
+                .ok()?;
             let mut text = String::new();
             file.take(max as u64 + 1).read_to_string(&mut text).ok()?;
             (text.len() <= max && !text.trim().is_empty()).then_some(text)
@@ -418,8 +421,9 @@ impl Inner {
         });
         if plan.permission_lowered {
             view["permission_note"] = json!(
-                "permission_mode was lowered to the most cautious one you may grant (ask) because the \
-                 delegate works in a different checkout than yours; it will ask before acting"
+                "permission_mode was lowered because you named a different checkout that may contain \
+                 someone else's work. The maximum there is `ask`. Use `new` or `reuse` for a fresh \
+                 branch with the selected mode."
             );
         }
         let planned_settings = (plan.model, plan.reasoning_effort);
@@ -806,7 +810,8 @@ impl Inner {
                     .ok_or_else(|| {
                         ToolError::new(
                             "capability_unavailable",
-                            "that agent supports no permission_mode as cautious as `ask`, which is required to work in a worktree other than yours",
+                            "that agent supports neither `ask` nor `plan`. Naming a different existing \
+                             worktree requires one of those modes. Use `new` or `reuse` for a fresh branch.",
                         )
                     })?
             };

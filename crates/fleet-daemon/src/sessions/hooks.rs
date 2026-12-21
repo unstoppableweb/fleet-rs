@@ -58,6 +58,7 @@ pub struct OpenGrant {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnEndSource {
     Provider,
+    ReportPark,
     AdapterLocal,
     DefinitelyUnsent,
 }
@@ -154,6 +155,10 @@ pub trait TurnClaim: Send {
     fn commit(self: Box<Self>);
     /// The turn did not start: hand the held input back.
     fn undo(self: Box<Self>);
+    /// The provider refused this prompt. Hold restored mail for a new send.
+    fn provider_refused(self: Box<Self>);
+    /// Retire the mail prefix when the provider may have received it.
+    fn retire_unknown_mail(self: Box<Self>, wake_tail: bool);
     /// The dispatch result is unknown: hand input back without replaying the mail wake.
     fn restore_after_unknown_dispatch(self: Box<Self>) {
         self.undo();
@@ -205,21 +210,18 @@ impl PendingTurnClaim {
             fleet_store::broker_delivery::InputOwner,
             fleet_store::broker_delivery::InputConditions,
         )>,
-    ) -> crate::error::ServiceResult<Option<Box<dyn TurnClaim>>> {
+    ) -> crate::error::ServiceResult<(Option<Box<dyn TurnClaim>>, bool)> {
         let claim = self.state.claim.lock().take();
         let Some(mut claim) = claim else {
             return Err(crate::error::ServiceError::conflict(
                 "turn input no longer belongs to this attempt",
             ));
         };
-        if claim
+        let committed = claim
             .accept_before_dispatch(turn, input, &self.cancel, attempt, deadline, owner)
-            .await?
-        {
-            Ok(None)
-        } else {
-            Ok(Some(claim))
-        }
+            .await?;
+        let pending = !committed || claim.mail_claim().is_some();
+        Ok((pending.then_some(claim), committed))
     }
 
     pub(super) fn reservation(&self) -> Option<crate::broker::ResumeAttempt> {
@@ -431,11 +433,15 @@ pub trait SessionHooks: Send + Sync + 'static {
 
     fn session_hidden(&self, _session: SessionId) {}
 
+    fn background_reclaimed(&self, child: SessionId, parent: SessionId, _: crate::reach::Grant) {
+        let _ = (child, parent);
+    }
+
     /// A session ended.
     fn session_ended(&self, event: SessionEnd);
 
-    /// A report-wait actor retired without proof that its turn ended.
-    fn report_wait_exit_unconfirmed(&self, session: SessionId) {
+    /// Revoke the report route without releasing the turn.
+    fn report_wait_exit(&self, session: SessionId, _parked: bool) {
         let _ = session;
     }
 

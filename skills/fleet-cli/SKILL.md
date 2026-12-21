@@ -516,7 +516,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 | Goal | Command |
 |---|---|
 | Is the daemon up? | `fleet daemon status` (exit 3 when down), `fleet status` |
-| Daemon is an old build | `fleet status` warns on stderr; `fleet daemon restart` |
+| Daemon is an old build | `fleet status` warns on stderr; `fleet daemon restart` (on Windows with an unsupported lock format, stop it with its matching `fleet` binary or end the `fleetd` process before starting the new version) |
 | GitHub PR polling status | `fleet status` (daemon-wide auth, tracked branches and quota; without a token, run `gh auth login`) |
 | Agent limits (depth, concurrency, ...) | `fleet daemon limits`; `fleet daemon limits set --max-tree-concurrency 32` |
 | Interrupted-session policy | `fleet daemon settings`; `fleet daemon settings set --on-restart manual` |
@@ -1181,6 +1181,12 @@ fleet session approve <ses> <req> <option> --effect allow-once   # journal no lo
   MCP server, or arguments for automatic approval. Fleet selects `allow_once` for the
   first request of a live tool with unambiguous turn ownership. It cancels other
   permission requests without a card. This includes requests with no `allow_once` option.
+  Fleet tracks up to 8,192 distinct tool IDs per open session. Fleet counts every
+  tool call the agent starts, even if the agent never asks for permission. The count
+  resets when you park and reopen the session. When the history is full, Fleet
+  cancels permission requests for untracked IDs. Fleet reports the error
+  `permission_history_full` only if such a request reaches the automatic approval check.
+  When the session is idle, run `fleet session park <ses>`. Send a new message to retry.
   Actual question forms still need the person. Other modes keep their approval behavior.
   A running delegate keeps its mode after its parent is downgraded.
 
@@ -1509,10 +1515,16 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
 - `fleet session set <ses> --model M --effort E` (at least one; `default` resets). It
   applies **before the next turn**; a running turn is never touched. Some harnesses
   restart the agent process to switch, and the session stays resumable. Check valid
-  values with `fleet harnesses`. An effort the harness or the model does not list is
-  refused at once, naming the accepted levels. Model ids are advisory: a model the
-  catalog does not list is accepted and passed through (behind an endpoint, through its
-  model map).
+  values with `fleet harnesses`. If you specify an unsupported effort, Fleet
+  rejects it and lists the accepted levels. A model-only session edit keeps the
+  current effort without a new check. A delegate retune or restore that changes
+  the model checks the retained effort against that model.
+  Fleet refuses the retune if that effort changes after the broker checks it.
+  For a `delegate_retry_wait` restore, Fleet makes one initial attempt.
+  Fleet retries at most three times, only for a stale snapshot, never for a permanent conflict.
+  All attempts share one 30-second deadline to start the write. Provider capacity retries use a separate schedule.
+  Model ids are advisory. Fleet accepts unlisted models and passes them through
+  the endpoint's model map when applicable.
   For a custom ACP agent, an update that names a model requires `model_select = true`
   in its `[[acp.custom]]` entry. The setting defaults to false. `require_model`
   still controls confirmation before each prompt.
@@ -1525,6 +1537,8 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   for an explicitly selected model. A resumed thread can retain a different model
   than the catalog default, so choose `--model` before using ultrafast (or give
   `--model` and `--speed ultrafast` together). Normal and fast work with Default.
+  If the harness or model changes during a speed-only edit, Fleet returns
+  `conflict`. Check the new settings before you retry.
   Missing metadata does not enable ultrafast;
   custom endpoints and account proxies cannot use a native account's entitlement.
   The daemon refuses unavailable choices rather than silently downgrading them.
@@ -1687,6 +1701,11 @@ Every live session gets eleven tools injected by the daemon (`fleet_delegate`,
 `fleet_set_base_branch`, `fleet_session_usage`, `fleet_send_focused_response`; see the `fleet-mcp`
 skill). The `fleet_delegate` tool takes `prompt` or `prompt_file`, not both.
 Use `expect_prompt_sha256` to check the prompt before launch. These arguments apply only to MCP.
+Naming your own worktree id acts like `inherit`. Any other id must name a Fleet-created
+worktree in your project. It may hold another task's work, so even an explicit mode is
+capped at `ask`. Check the receipt's `permission_mode` and any `permission_note`.
+Use `new` or `reuse` for a fresh branch without that extra cap.
+
 The CLI is how a human or supervising agent *observes* that:
 
 Fleet retries a Codex delegate up to five times if the selected model is at capacity.

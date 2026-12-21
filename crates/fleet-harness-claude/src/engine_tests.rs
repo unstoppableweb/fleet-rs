@@ -226,6 +226,7 @@ fn tag(e: &HarnessEvent) -> String {
         HarnessEvent::CapacityHint { turn } => format!("capacity_hint:{turn}"),
         HarnessEvent::SteerEcho { .. } => "steer_echo".into(),
         HarnessEvent::InputSettled { item, .. } => format!("settled:{}", item.is_some()),
+        HarnessEvent::InputDeliveryUnknown { .. } => "input_delivery_unknown".into(),
         HarnessEvent::HistoryTurnClosed(_) => "history_turn_closed".into(),
         HarnessEvent::ToolApprovalDisplay(_) | HarnessEvent::ToolWithApprovalDisplay { .. } => {
             "tool_approval_display".into()

@@ -22,13 +22,13 @@
 //! listed session before it writes anything.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use tokio::time::Instant;
 
 use compact_str::CompactString;
-use fleet_core::model::{PermissionMode, Session};
+use fleet_core::model::{HarnessRef, PermissionMode, Session};
 use fleet_core::{Change, SessionId, Timestamp, WorktreeId};
 use fleet_protocol::request::MAX_REORDER_TABS;
 use fleet_store::{WriteCmd, sessions};
@@ -45,7 +45,7 @@ use fleet_protocol::event::EventBody;
 pub(super) const MAX_TITLE_CHARS: usize = 200;
 /// Longest an edit waits for a session that is starting, resuming or ending
 /// before it gives up with `Conflict` (the caller may retry).
-const EDIT_WAIT: Duration = Duration::from_secs(30);
+pub(super) const EDIT_WAIT: Duration = Duration::from_secs(30);
 /// Tab edits of one `reorder_tabs` in flight at once.
 const REORDER_CONCURRENCY: usize = 8;
 
@@ -93,26 +93,73 @@ pub(super) struct RowPatch {
 /// invalidate the model/speed pair that was admitted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ValidatedSettings {
+    restore: Option<Arc<Restore>>,
+    harness: HarnessRef,
     model: Option<CompactString>,
     reasoning_effort: Option<CompactString>,
     speed: fleet_core::SessionSpeed,
     endpoint: Option<fleet_core::EndpointId>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Restore {
+    deadline: Instant,
+    admitted: OnceLock<bool>,
+}
+
 impl ValidatedSettings {
-    pub(super) fn from_row(row: &Session) -> Self {
+    pub(super) fn from_row(row: &Session, restore_deadline: Option<Instant>) -> Self {
         Self {
+            restore: restore_deadline.map(|deadline| {
+                Arc::new(Restore {
+                    deadline,
+                    admitted: OnceLock::new(),
+                })
+            }),
+            harness: row.harness.clone(),
             model: row.model.clone(),
             reasoning_effort: row.reasoning_effort.clone(),
             speed: row.speed,
             endpoint: row.endpoint,
         }
     }
+
+    fn stale(&self, row: &Session, patch: &RowPatch) -> bool {
+        let restore = self.restore.is_some();
+        let uses_model = patch.model.is_keep()
+            && (patch.reasoning_effort.value().is_some() || patch.speed.is_some());
+        let retained = patch
+            .expected_pair
+            .as_ref()
+            .filter(|_| patch.reasoning_effort.is_keep());
+        self.harness != row.harness
+            || self.endpoint != row.endpoint
+            || (restore || uses_model) && self.model != row.model
+            || (restore || !patch.model.is_keep()) && self.speed != row.speed
+            || (restore || retained.is_some()) && self.reasoning_effort != row.reasoning_effort
+            || retained.is_some_and(|capture| capture.broker_effort != row.reasoning_effort)
+    }
 }
 
 impl RowPatch {
+    fn restore(&self) -> Option<&Restore> {
+        self.validated_settings.as_ref()?.restore.as_deref()
+    }
+
+    pub(super) fn begin_restore(&self) -> ServiceResult<()> {
+        if let Some(restore) = self.restore()
+            && !*restore
+                .admitted
+                .get_or_init(|| Instant::now() < restore.deadline)
+        {
+            return Err(ServiceError::conflict("settings restore timed out"));
+        }
+        Ok(())
+    }
+
     pub(super) fn narrow_restore(&mut self, row: &Session) -> bool {
-        let Some((model, effort)) = self.expected_pair.as_ref().and_then(|pair| pair.get()) else {
+        let Some((model, effort)) = self.expected_pair.as_ref().and_then(|edit| edit.pair.get())
+        else {
             return false;
         };
         if !self.model.is_keep() && model != &row.model {
@@ -146,11 +193,11 @@ impl RowPatch {
         if self
             .validated_settings
             .as_ref()
-            .is_some_and(|expected| *expected != ValidatedSettings::from_row(row))
+            .is_some_and(|expected| expected.stale(row, self))
         {
-            return Err(ServiceError::conflict(
-                "session settings changed while validation ran; retry",
-            ));
+            let mut error = ServiceError::conflict("session settings changed during validation");
+            error.stale_settings = true;
+            return Err(error);
         }
         if let Some(handoff) = &self.handoff {
             handoff.check(row, truncated)?;
@@ -194,8 +241,9 @@ impl RowPatch {
             }
             None => {}
         }
-        if let Some(pair) = &self.expected_pair {
-            pair.get_or_init(|| (row.model.clone(), row.reasoning_effort.clone()));
+        if let Some(edit) = &self.expected_pair {
+            edit.pair
+                .get_or_init(|| (row.model.clone(), row.reasoning_effort.clone()));
         }
         changed |= self.model.apply_to(&mut row.model);
         changed |= self.reasoning_effort.apply_to(&mut row.reasoning_effort);
@@ -515,8 +563,35 @@ impl Env {
         guard: Option<crate::reach::SendGuard>,
         origin: Option<crate::ctx::OpenOrigin>,
     ) -> ServiceResult<Session> {
-        let deadline = Instant::now() + EDIT_WAIT;
+        let restore = patch.restore();
+        let deadline = restore.map_or_else(|| Instant::now() + EDIT_WAIT, |set| set.deadline);
+        let edit = self.edit_row_until(id, patch, guard, origin, deadline);
+        let Some(restore) = restore else {
+            return edit.await;
+        };
+        tokio::pin!(edit);
+        match tokio::time::timeout_at(deadline, &mut edit).await {
+            Ok(result) => result,
+            Err(_) if *restore.admitted.get_or_init(|| false) => edit.await,
+            Err(_) => Err(ServiceError::conflict("settings restore timed out")),
+        }
+    }
+
+    async fn edit_row_until(
+        self: &Arc<Self>,
+        id: SessionId,
+        patch: &RowPatch,
+        guard: Option<crate::reach::SendGuard>,
+        origin: Option<crate::ctx::OpenOrigin>,
+        deadline: Instant,
+    ) -> ServiceResult<Session> {
         loop {
+            if patch.restore().is_some() {
+                self.check_open()?;
+                if Instant::now() >= deadline {
+                    return Err(ServiceError::conflict("settings restore timed out"));
+                }
+            }
             // Listen before looking, so a slot change in between wakes us.
             let changed = self.index.slot_changed();
             tokio::pin!(changed);
@@ -598,6 +673,9 @@ impl Env {
         }
         let recorded = super::actor::kept_record(&row);
         let before = row.permission_mode;
+        #[cfg(test)]
+        super::BEFORE_RESTORE_APPLY.pause(id).await;
+        patch.begin_restore()?;
         let changed = patch.apply(&mut row);
         // A set value with a wanted model is the person's choice, confirmed
         // at the next open; a reset is never one (nothing to confirm).
