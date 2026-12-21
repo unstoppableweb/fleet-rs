@@ -800,8 +800,10 @@ fleet project set app --source https://github.com/me/app.git  # keep worktrees, 
 fleet project rm app
 ```
 
-- Local source paths and `file://` URLs must resolve outside Fleet's home and run
-  directories. Fleet checks them on add and again on retry or restart.
+- A remote source can also be a plain absolute filesystem path. Local paths,
+  `file://` URLs and plain absolute paths must resolve outside Fleet's home and
+  run directories. Fleet checks Git's implicit `.git` paths too, on add and
+  again on retry or restart. A seed can supply a mirror if the origin is missing.
 - Adding a URL clones a mirror and waits for it. `--background` returns as soon as the
   project is registered; poll `fleet project list` until its state is `ready` (or
   `failed`, then `fleet project retry`). Sessions and worktrees need `ready`. If it

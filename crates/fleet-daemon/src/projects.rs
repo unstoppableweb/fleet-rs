@@ -1429,11 +1429,9 @@ impl Inner {
         Ok(project)
     }
 
-    /// A file URL or a plain absolute path still names a local repository,
-    /// so vet its canonical path just like a seed (including links). File
-    /// URLs with percent encoding are refused rather than letting git decode
-    /// a different, unvetted path. A missing plain path is allowed: an
-    /// import's seed can build the mirror without its origin.
+    /// Check each local path Git can open. A seed can supply the mirror
+    /// when the origin is missing. Refuse encoded file URLs so Git cannot
+    /// decode them to a different path.
     async fn validate_source_url(url: &str, dirs: [&Path; 2]) -> ServiceResult<()> {
         let cf = |p: PathBuf| async move { canonicalize_path(&p).await };
         Self::validate_source_url_against_with(url, dirs, cf).await
@@ -1442,25 +1440,28 @@ impl Inner {
     async fn validate_source_url_against_with<Fut>(
         url: &str,
         dirs: [&Path; 2],
-        canon_fn: impl FnOnce(PathBuf) -> Fut,
+        canon_fn: impl Fn(PathBuf) -> Fut,
     ) -> ServiceResult<()>
     where
         Fut: std::future::Future<Output = std::io::Result<PathBuf>>,
     {
-        let plain = Path::new(url);
-        let (path, allow_missing) = if let Some(path) = parse_remote_file_url(url)? {
-            (path, false)
-        } else if plain.is_absolute() {
-            require_local_path(plain, "source path")?;
-            (plain.to_owned(), true)
-        } else {
+        let file = parse_remote_file_url(url)?;
+        let path = file.as_deref().unwrap_or_else(|| Path::new(url));
+        if !path.is_absolute() {
             return Ok(());
-        };
-        match canon_fn(path).await {
-            Ok(canon) => Self::refuse_fleet_dirs(&canon, dirs).await,
-            Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(ServiceError::invalid(format!("source path: {err}"))),
         }
+        require_local_path(path, "source path")?;
+        let path = path
+            .to_str()
+            .ok_or_else(|| ServiceError::invalid("source path is not valid UTF-8"))?;
+        for candidate in git_source_candidates(path, file.is_none()) {
+            match canon_fn(candidate).await {
+                Ok(canon) => Self::refuse_fleet_dirs(&canon, dirs).await?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(ServiceError::invalid(format!("source path: {err}"))),
+            }
+        }
+        Ok(())
     }
 
     /// Canonicalises `path` and checks that it is a checkout of the
@@ -1919,6 +1920,26 @@ struct Prepared {
     adopt_seed: bool,
 }
 
+fn git_source_candidates(path: &str, plain: bool) -> impl Iterator<Item = PathBuf> {
+    let trimmed = path.trim_end_matches(std::path::is_separator);
+    let base = if Path::new(trimmed).is_absolute() {
+        trimmed
+    } else {
+        path
+    };
+    let root = Path::new(base);
+    let suffixed = PathBuf::from(format!("{base}.git"));
+    [
+        root.join(".git"),
+        root.to_owned(),
+        suffixed.join(".git"),
+        suffixed,
+    ]
+    .into_iter()
+    .chain((plain && path != base).then(|| root.join(".git").join(".git")))
+    .chain(plain.then(|| PathBuf::from(format!("{path}.bundle"))))
+}
+
 fn parse_remote_file_url(url: &str) -> ServiceResult<Option<PathBuf>> {
     if let Some((scheme, _)) = url.split_once("://")
         && scheme.eq_ignore_ascii_case("file")
@@ -2263,13 +2284,6 @@ async fn prepare(source: ProjectSource, dirs: [&Path; 2]) -> ServiceResult<Prepa
                 ServiceError::invalid(format!("source path {}: {e}", path.display()))
             })?;
             Inner::refuse_fleet_dirs(&canon, dirs).await?;
-            let is_dir = tokio::fs::metadata(&canon).await.is_ok_and(|m| m.is_dir());
-            if !is_dir || !looks_like_git_repo(&canon).await {
-                return Err(ServiceError::invalid(format!(
-                    "{} is not a git repository",
-                    canon.display()
-                )));
-            }
             let git_path = git_path_for(&canon).await.map_err(|e| {
                 ServiceError::invalid(format!("source path {}: {e}", path.display()))
             })?;
@@ -2277,6 +2291,14 @@ async fn prepare(source: ProjectSource, dirs: [&Path; 2]) -> ServiceResult<Prepa
                 .to_str()
                 .ok_or_else(|| ServiceError::invalid("source path is not valid UTF-8"))?
                 .to_owned();
+            Inner::validate_source_url(&clone_source, dirs).await?;
+            let is_dir = tokio::fs::metadata(&canon).await.is_ok_and(|m| m.is_dir());
+            if !is_dir || !looks_like_git_repo(&canon).await {
+                return Err(ServiceError::invalid(format!(
+                    "{} is not a git repository",
+                    canon.display()
+                )));
+            }
             let default_name = git_path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -2854,7 +2876,7 @@ mod tests {
         ));
         assert!(is_local_windows_path_with(Path::new(r"C:\repo"), is_local));
         assert!(is_local_windows_path(&git_repo));
-        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called = std::sync::atomic::AtomicBool::new(false);
         let non_local = (b'D'..=b'Z')
             .rev()
             .find(|&d| fleet_core::win_fs::ensure_local_drive_letter(d).is_err())
@@ -2865,9 +2887,8 @@ mod tests {
             "file://localhost/c$/repo",
             non_local_url.as_str(),
         ] {
-            let hit = Arc::clone(&called);
-            let res = Inner::validate_source_url_against_with(url, dirs, move |_| async move {
-                hit.store(true, std::sync::atomic::Ordering::Release);
+            let res = Inner::validate_source_url_against_with(url, dirs, |_| async {
+                called.store(true, std::sync::atomic::Ordering::Release);
                 Err(std::io::Error::other("unexpected"))
             })
             .await;

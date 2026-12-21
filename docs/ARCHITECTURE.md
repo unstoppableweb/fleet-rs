@@ -4838,10 +4838,13 @@ updates instead:
   synchronous call (no `background`) keeps its old contract: no row until the
   clone succeeded. A link can change between registration and a retry or
   restart. On add and before it prepares a registered project, the daemon
-  checks local sources, `file://` URLs and absolute paths in remote URLs.
-  It refuses paths that resolve into Fleet's home or run directory. Only a
-  plain absolute remote path can be missing: an import can build the mirror
-  from a seed without access to its origin. Other path errors stop preparation.
+  checks local sources and remote sources that use a `file://` URL or a plain
+  absolute path. For a path `P`, Git's `enter_repo` tries `P/.git`, `P`,
+  `P.git/.git` and `P.git` after it removes trailing slashes. For plain paths,
+  `git clone` also checks the original spelling and `P.bundle`. The daemon
+  refuses any candidate that resolves into Fleet's home or run directory.
+  A seed can supply the mirror even if the remote origin is missing. Other
+  path errors stop preparation.
   **Why a clone takes the time it does**
   (`docs/perf/worktrees.md`, "Adding a project"): a local source is cloned with
   git's hardlink fast path, which costs one `link` per object *file*, so a

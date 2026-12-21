@@ -264,7 +264,7 @@ impl Env {
         // A clone Canopy keeps in its own data directory, with a remote.
         let beta = home.join(".canopy/repos/beta-service");
         make_repo(&beta, &[]);
-        std::fs::create_dir_all(remotes.join("svc-b-gone.git")).unwrap();
+        std::fs::create_dir_all(&remotes).unwrap();
         git(
             &remotes,
             &[

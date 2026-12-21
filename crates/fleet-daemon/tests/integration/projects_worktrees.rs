@@ -459,6 +459,39 @@ async fn add_refuses_a_plain_remote_path_into_fleet_home_before_clone() -> TestR
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn add_refuses_an_implicit_git_path_inside_fleet_home_before_clone() -> TestResult {
+    let logdir = tempfile::tempdir()?;
+    let log = common::GitLog::install(logdir.path())?;
+    let env = Env::with_config(DaemonConfig {
+        git_bin: Some(log.wrapper.clone()),
+        ..DaemonConfig::default()
+    })
+    .await?;
+    let inside = env.paths.home.join("repo");
+    git(&env.paths.home, &["init", "--bare", "repo.git"])?;
+    assert!(!inside.exists());
+    let outside = env.root.join("external");
+    std::fs::create_dir(&outside)?;
+    std::os::unix::fs::symlink(inside.with_extension("git"), outside.with_extension("git"))?;
+    for url in [
+        inside.display().to_string(),
+        format!("file://{}/", outside.display()),
+    ] {
+        let result = env
+            .kernel
+            .projects
+            .add(&Env::ctx(None), None, ProjectSource::Remote { url }, None)
+            .await;
+        assert_eq!(log.count("clone"), 0);
+        let err = result.unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
+        assert!(err.message.contains("inside fleet's own data directory"));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn add_project_rejects_bad_sources_without_residue() -> TestResult {
     let env = Env::new().await?;
@@ -496,7 +529,7 @@ async fn add_project_rejects_bad_sources_without_residue() -> TestResult {
             &Env::ctx(None),
             None,
             ProjectSource::Remote {
-                url: format!("file://{}", env.root.join("plain").display()),
+                url: format!("file://{}", env.root.join("no-such-repo.git").display()),
             },
             None,
         )
@@ -2993,7 +3026,6 @@ async fn a_background_add_reports_its_steps_in_order() -> TestResult {
 async fn a_background_add_that_cannot_clone_is_failed_and_a_retry_recovers() -> TestResult {
     let env = Env::new().await?;
     let remote = env.root.join("late.git");
-    std::fs::create_dir(&remote)?;
     let url = format!("file://{}", remote.display());
     let mut sub = env.subscribe()?;
 
@@ -3081,6 +3113,21 @@ async fn retry_after_redirect_to_fleet_home(
     source: ProjectSource,
     seed: Option<PathBuf>,
 ) -> TestResult<Project> {
+    retry_after_change(env, source, seed, |path| {
+        let inside = env.paths.home.join("moved");
+        std::fs::rename(path, &inside)?;
+        std::os::unix::fs::symlink(&inside, path)?;
+        Ok(())
+    })
+    .await
+}
+
+async fn retry_after_change(
+    env: &Env,
+    source: ProjectSource,
+    seed: Option<PathBuf>,
+    change: impl FnOnce(&Path) -> TestResult,
+) -> TestResult<Project> {
     let mut sub = env.subscribe()?;
     let project = env
         .kernel
@@ -3104,9 +3151,7 @@ async fn retry_after_redirect_to_fleet_home(
         .local_repo
         .as_ref()
         .ok_or("missing local repository")?;
-    let inside = env.paths.home.join("moved");
-    std::fs::rename(path, &inside)?;
-    std::os::unix::fs::symlink(&inside, path)?;
+    change(path)?;
     env.kernel
         .projects
         .retry_with(project.id, Some("main".into()))
@@ -3154,6 +3199,21 @@ async fn retry_clones_the_url_when_the_seed_points_into_fleet_home() -> TestResu
         &project.mirror_path,
         &["rev-parse", "--verify", "refs/remotes/origin/after-seed"],
     )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_uses_the_seed_when_the_file_origin_is_missing() -> TestResult {
+    let env = Env::new().await?;
+    let seeded = env.seeded()?;
+    let source = ProjectSource::Remote { url: seeded.url };
+    let ready = retry_after_change(&env, source, Some(seeded.seed.clone()), |_| {
+        std::fs::rename(&seeded.remote, env.root.join("offline"))?;
+        Ok(())
+    })
+    .await?;
+    assert!(ready.is_ready(), "{:?}", ready.state);
+    assert_eq!(ready.local_repo, Some(seeded.seed));
     Ok(())
 }
 
@@ -3318,7 +3378,7 @@ async fn removing_a_preparing_project_stops_the_clone_and_leaves_nothing() -> Te
 async fn a_failed_project_can_be_removed() -> TestResult {
     let env = Env::new().await?;
     let mut sub = env.subscribe()?;
-    let url = format!("file://{}", env.root.display());
+    let url = format!("file://{}", env.root.join("never.git").display());
     let project = env
         .add_in_background(ProjectSource::Remote { url }, None)
         .await?;
@@ -3599,7 +3659,8 @@ async fn a_seeded_add_builds_the_mirror_from_the_local_clone_with_no_network() -
     let env = Env::new().await?;
     let s = env.seeded()?;
     let before = git(&s.seed, &["for-each-ref"])?;
-    std::fs::rename(s.remote.join("HEAD"), s.remote.join("offline"))?;
+    // The remote is gone: only the seed can make this mirror.
+    std::fs::remove_dir_all(&s.remote)?;
     let mut sub = env.subscribe()?;
 
     let project = env.add_seeded(&s.url, &s.seed, true).await?;
@@ -3756,7 +3817,7 @@ async fn seeds_that_must_not_be_used_are_refused() -> TestResult {
 async fn a_seeded_project_left_preparing_by_a_restart_is_seeded_again() -> TestResult {
     let env = Env::new().await?;
     let s = env.seeded()?;
-    std::fs::rename(s.remote.join("HEAD"), s.remote.join("offline"))?;
+    std::fs::remove_dir_all(&s.remote)?;
     let id = ProjectId::new();
     let mirror = env.paths.mirror(id);
     std::fs::create_dir_all(&mirror)?;
