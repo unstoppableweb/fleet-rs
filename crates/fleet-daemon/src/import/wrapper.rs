@@ -211,6 +211,7 @@ fn read_ledger_in_open_dir(wrapper: &fs::File) -> io::Result<Vec<u8>> {
     read_regular_file_bounded(file, MAX_LEDGER_BYTES)
 }
 
+#[cfg(any(test, not(any(unix, windows))))]
 fn read_ledger_bytes(wrapper: &Path) -> io::Result<Vec<u8>> {
     #[cfg(any(unix, windows))]
     {
@@ -235,6 +236,95 @@ fn read_ledger_bytes(wrapper: &Path) -> io::Result<Vec<u8>> {
         }
         read_regular_file_bounded(fs::File::open(&path)?, MAX_LEDGER_BYTES)
     }
+}
+
+fn is_single_normal_component(name: &str) -> bool {
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    ) && !name.contains(['/', '\\', '\0'])
+}
+
+#[cfg(any(unix, windows))]
+fn open_optional_child_dir_no_follow(dir: &fs::File, name: &str) -> io::Result<Option<fs::File>> {
+    match open_child_dir_no_follow(dir, name) {
+        Ok(child) => Ok(Some(child)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Walks `<home>/imports/<source>/<plugin>` without following links or reparse
+/// points and returns the opened wrapper directory when it already exists.
+#[cfg(any(unix, windows))]
+fn open_existing_wrapper_no_follow(
+    home: &Path,
+    source: &str,
+    plugin: &str,
+) -> io::Result<Option<fs::File>> {
+    if !is_single_normal_component(source) || !is_single_normal_component(plugin) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid staging path component",
+        ));
+    }
+    let home_dir = match open_dir_no_follow(home) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let Some(imports_dir) = open_optional_child_dir_no_follow(&home_dir, IMPORTS)? else {
+        return Ok(None);
+    };
+    let Some(source_dir) = open_optional_child_dir_no_follow(&imports_dir, source)? else {
+        return Ok(None);
+    };
+    let Some(wrapper_dir) = open_optional_child_dir_no_follow(&source_dir, plugin)? else {
+        return Ok(None);
+    };
+    let _ = open_optional_child_dir_no_follow(&wrapper_dir, TREE)?;
+    Ok(Some(wrapper_dir))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn validate_existing_wrapper_no_follow(
+    home: &Path,
+    source: &str,
+    plugin: &str,
+) -> io::Result<bool> {
+    if !is_single_normal_component(source) || !is_single_normal_component(plugin) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid staging path component",
+        ));
+    }
+    let mut current = home.to_path_buf();
+    let mut wrapper_exists = false;
+    for (idx, part) in [None, Some(IMPORTS), Some(source), Some(plugin), Some(TREE)]
+        .into_iter()
+        .enumerate()
+    {
+        if let Some(name) = part {
+            current = current.join(name);
+        }
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "staging path component is not a directory",
+                ));
+            }
+            Ok(_) => {
+                if idx == 3 {
+                    wrapper_exists = true;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(wrapper_exists),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(wrapper_exists)
 }
 
 #[cfg(any(unix, windows))]
@@ -354,25 +444,45 @@ pub(super) struct Staged {
     pub(super) results: Vec<Result<(), String>>,
 }
 
-/// Puts `skills` into the wrapper plugin `plugin`, creating it if need be and
-/// keeping the skills that are already there. A skill that cannot be read
-/// (a symbolic link, a file over the size cap) fails alone. `seed` is the
-/// catalog's copy of the plugin, used only when the tree is gone.
+/// Puts `skills` into the wrapper plugin `plugin` under `<home>/imports/<source>`,
+/// creating it if need be and keeping the skills that are already there. A skill
+/// that cannot be read (a symbolic link, a file over the size cap) fails alone.
+/// `seed` is the catalog's copy of the plugin, used only when the tree is gone.
 pub(super) fn stage_skills(
-    source_dir: &Path,
+    home: &Path,
+    source: &str,
     plugin: &str,
     description: &str,
     skills: &[SkillInput],
     seed: Option<FileMap>,
 ) -> Result<Staged, String> {
-    let wrapper = source_dir.join(plugin);
-    let tree = wrapper.join(TREE);
-    let mut ledger = read_ledger(&wrapper).map_err(io_text("reading the ledger"))?;
+    #[cfg(any(unix, windows))]
+    let mut ledger = {
+        let existing = open_existing_wrapper_no_follow(home, source, plugin)
+            .map_err(io_text("validating the staging path"))?;
+        read_ledger_from_open_wrapper(existing.as_ref()).map_err(io_text("reading the ledger"))?
+    };
+    #[cfg(not(any(unix, windows)))]
+    let mut ledger = {
+        let exists = validate_existing_wrapper_no_follow(home, source, plugin)
+            .map_err(io_text("validating the staging path"))?;
+        if exists {
+            read_ledger(&source_dir(home, source).join(plugin))
+                .map_err(io_text("reading the ledger"))?
+        } else {
+            empty_ledger()
+        }
+    };
+    let prepared: Vec<Result<FileMap, String>> = skills.iter().map(read_skill).collect();
     let mut projected = ledger.clone();
-    for skill in skills {
-        projected.items.insert(skill.item.clone());
+    for (skill, read) in skills.iter().zip(&prepared) {
+        if read.is_ok() {
+            projected.items.insert(skill.item.clone());
+        }
     }
     serialize_ledger(&projected).map_err(io_text("writing the ledger"))?;
+    let wrapper = source_dir(home, source).join(plugin);
+    let tree = wrapper.join(TREE);
     fs::create_dir_all(&wrapper).map_err(io_text("creating the wrapper directory"))?;
     sweep_scratch(&wrapper);
     if !tree.is_dir()
@@ -382,8 +492,11 @@ pub(super) fn stage_skills(
     }
     write_manifest(&tree, plugin, description).map_err(io_text("writing the manifest"))?;
     let mut results = Vec::with_capacity(skills.len());
-    for skill in skills {
-        let outcome = copy_skill(&wrapper, &tree, skill);
+    for (skill, read) in skills.iter().zip(prepared) {
+        let outcome = match read {
+            Ok(files) => write_skill(&wrapper, &tree, &skill.skill, &files),
+            Err(message) => Err(message),
+        };
         if outcome.is_ok() {
             ledger.items.insert(skill.item.clone());
         }
@@ -413,8 +526,8 @@ fn write_manifest(tree: &Path, plugin: &str, description: &str) -> io::Result<()
     fs::write(dir.join("plugin.json"), manifest_json(plugin, description))
 }
 
-/// Copies one skill directory into `tree/skills/<skill>`, replacing it.
-fn copy_skill(wrapper: &Path, tree: &Path, skill: &SkillInput) -> Result<(), String> {
+/// Reads and validates one skill directory without modifying staging files.
+fn read_skill(skill: &SkillInput) -> Result<FileMap, String> {
     // The folder itself must not be a link either (links inside it are
     // refused by the reader), or the copy would follow it out of the source.
     if fs::symlink_metadata(&skill.dir).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -425,16 +538,21 @@ fn copy_skill(wrapper: &Path, tree: &Path, skill: &SkillInput) -> Result<(), Str
     if !files.keys().any(|p| p.as_str() == "SKILL.md") {
         return Err("the folder has no SKILL.md".to_owned());
     }
+    Ok(files)
+}
+
+/// Writes one validated skill directory into `tree/skills/<skill>`, replacing it.
+fn write_skill(wrapper: &Path, tree: &Path, skill: &str, files: &FileMap) -> Result<(), String> {
     let scratch = wrapper.join(format!("{SCRATCH}{}", uuid::Uuid::now_v7()));
     let result = (|| {
-        for (rel, bytes) in &files {
+        for (rel, bytes) in files {
             let target = scratch.join(rel.as_str());
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
             fs::write(&target, bytes)?;
         }
-        let dest = tree.join("skills").join(&skill.skill);
+        let dest = tree.join("skills").join(skill);
         fs::create_dir_all(tree.join("skills"))?;
         remove_if_present(&dest)?;
         fs::rename(&scratch, &dest)
@@ -487,20 +605,45 @@ fn sweep_scratch(wrapper: &Path) {
     }
 }
 
-fn read_ledger(wrapper: &Path) -> io::Result<Ledger> {
-    let mut ledger = match read_ledger_bytes(wrapper) {
-        Ok(bytes) => serde_json::from_slice::<Ledger>(&bytes).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid staging ledger: {e}"),
-            )
-        })?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ledger::default(),
-        Err(e) => return Err(e),
-    };
+fn empty_ledger() -> Ledger {
+    Ledger {
+        version: 1,
+        source: "canopy".to_owned(),
+        items: BTreeSet::new(),
+    }
+}
+
+fn parse_ledger(bytes: &[u8]) -> io::Result<Ledger> {
+    let mut ledger = serde_json::from_slice::<Ledger>(bytes).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid staging ledger: {e}"),
+        )
+    })?;
     ledger.version = 1;
     "canopy".clone_into(&mut ledger.source);
     Ok(ledger)
+}
+
+#[cfg(any(unix, windows))]
+fn read_ledger_from_open_wrapper(wrapper: Option<&fs::File>) -> io::Result<Ledger> {
+    let Some(dir) = wrapper else {
+        return Ok(empty_ledger());
+    };
+    match read_ledger_in_open_dir(dir) {
+        Ok(bytes) => parse_ledger(&bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(empty_ledger()),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(any(test, not(any(unix, windows))))]
+fn read_ledger(wrapper: &Path) -> io::Result<Ledger> {
+    match read_ledger_bytes(wrapper) {
+        Ok(bytes) => parse_ledger(&bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(empty_ledger()),
+        Err(e) => Err(e),
+    }
 }
 
 fn serialize_ledger(ledger: &Ledger) -> io::Result<Vec<u8>> {
@@ -577,10 +720,25 @@ mod tests {
         );
         let b = skill_dir(tmp.path(), "b", &[("SKILL.md", "---\nname: b\n---\n")]);
 
-        let first = stage_skills(&sources, "wrap", "d", &[input(a.clone(), "a")], None).unwrap();
+        let first = stage_skills(
+            tmp.path(),
+            "canopy",
+            "wrap",
+            "d",
+            &[input(a.clone(), "a")],
+            None,
+        )
+        .unwrap();
         assert!(first.results[0].is_ok());
-        let second =
-            stage_skills(&sources, "wrap", "d", &[input(b, "b"), input(a, "a")], None).unwrap();
+        let second = stage_skills(
+            tmp.path(),
+            "canopy",
+            "wrap",
+            "d",
+            &[input(b, "b"), input(a, "a")],
+            None,
+        )
+        .unwrap();
         assert!(second.results.iter().all(Result::is_ok));
         assert_eq!(
             staged_skill_names(&second.tree).keys().collect::<Vec<_>>(),
@@ -612,7 +770,8 @@ mod tests {
         let empty = skill_dir(tmp.path(), "empty", &[("notes.md", "no skill file")]);
         let missing = tmp.path().join("src/missing");
         let staged = stage_skills(
-            &sources,
+            tmp.path(),
+            "canopy",
             "wrap",
             "d",
             &[
@@ -645,7 +804,8 @@ mod tests {
         let dir = skill_dir(tmp.path(), "linked", &[("SKILL.md", "ok")]);
         std::os::unix::fs::symlink("/etc/hosts", dir.join("hosts")).unwrap();
         let staged = stage_skills(
-            &source_dir(tmp.path(), "canopy"),
+            tmp.path(),
+            "canopy",
             "wrap",
             "d",
             &[input(dir, "linked")],
@@ -663,7 +823,8 @@ mod tests {
         let link = tmp.path().join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let staged = stage_skills(
-            &source_dir(tmp.path(), "canopy"),
+            tmp.path(),
+            "canopy",
             "wrap",
             "d",
             &[input(link, "link")],
@@ -681,14 +842,21 @@ mod tests {
     #[test]
     fn a_lost_tree_is_restored_from_the_catalog_copy() {
         let tmp = tempfile::tempdir().unwrap();
-        let sources = source_dir(tmp.path(), "canopy");
         let mut seed = FileMap::new();
         seed.insert(
             fleet_plugins::RelPath::new("skills/kept/SKILL.md").unwrap(),
             "kept".into(),
         );
         let dir = skill_dir(tmp.path(), "new", &[("SKILL.md", "new")]);
-        let staged = stage_skills(&sources, "wrap", "d", &[input(dir, "new")], Some(seed)).unwrap();
+        let staged = stage_skills(
+            tmp.path(),
+            "canopy",
+            "wrap",
+            "d",
+            &[input(dir, "new")],
+            Some(seed),
+        )
+        .unwrap();
         assert_eq!(
             staged_skill_names(&staged.tree).keys().collect::<Vec<_>>(),
             ["kept", "new"]
@@ -813,7 +981,8 @@ mod tests {
 
         let existing = skill_dir(tmp.path(), "existing", &[("SKILL.md", "original")]);
         stage_skills(
-            &sources,
+            tmp.path(),
+            "canopy",
             "wrap",
             "initial-desc",
             &[input(existing, "existing")],
@@ -830,7 +999,8 @@ mod tests {
         let updated = skill_dir(tmp.path(), "existing-v2", &[("SKILL.md", "updated")]);
         let added = skill_dir(tmp.path(), "added", &[("SKILL.md", "added")]);
         let err = stage_skills(
-            &sources,
+            tmp.path(),
+            "canopy",
             "wrap",
             "new-desc",
             &[input(updated, "existing"), input(added.clone(), "added")],
@@ -855,7 +1025,8 @@ mod tests {
             "kept".into(),
         );
         let err = stage_skills(
-            &sources,
+            tmp.path(),
+            "canopy",
             "seeded",
             "desc",
             &[input(added.clone(), "added")],
@@ -874,7 +1045,8 @@ mod tests {
         fs::write(malformed_wrap.join(LEDGER), b"{not-json").unwrap();
         let malformed_before = snapshot_tree(&malformed_wrap);
         let err = stage_skills(
-            &sources,
+            tmp.path(),
+            "canopy",
             "malformed",
             "desc",
             &[input(added, "added")],
@@ -896,7 +1068,8 @@ mod tests {
 
         let kept = skill_dir(tmp.path(), "kept", &[("SKILL.md", "kept")]);
         stage_skills(
-            &sources,
+            tmp.path(),
+            "canopy",
             "wrap",
             "initial-desc",
             &[input(kept.clone(), "kept")],
@@ -910,7 +1083,8 @@ mod tests {
         write_ledger(&wrapper, &near_cap).unwrap();
         let merged = skill_dir(tmp.path(), "fit", &[("SKILL.md", "fit")]);
         let staged = stage_skills(
-            &sources,
+            tmp.path(),
+            "canopy",
             "wrap",
             "merged-desc",
             &[input(merged, "fit")],
@@ -927,8 +1101,15 @@ mod tests {
         write_ledger(&wrapper, &exact).unwrap();
         let exact_bytes = fs::read(wrapper.join(LEDGER)).unwrap();
         assert_eq!(exact_bytes.len(), cap);
-        let restaged =
-            stage_skills(&sources, "wrap", "exact-desc", &[input(kept, "kept")], None).unwrap();
+        let restaged = stage_skills(
+            tmp.path(),
+            "canopy",
+            "wrap",
+            "exact-desc",
+            &[input(kept, "kept")],
+            None,
+        )
+        .unwrap();
         assert!(restaged.results[0].is_ok());
         assert_eq!(fs::read(wrapper.join(LEDGER)).unwrap(), exact_bytes);
 
@@ -946,7 +1127,8 @@ mod tests {
         let before = snapshot_tree(&wrapper);
         let overflow = skill_dir(tmp.path(), "overflow", &[("SKILL.md", "overflow")]);
         let err = stage_skills(
-            &sources,
+            tmp.path(),
+            "canopy",
             "wrap",
             "overflow-desc",
             &[input(overflow, "overflow")],
@@ -959,6 +1141,154 @@ mod tests {
         );
         assert!(err.contains("size limit"), "unexpected error: {err}");
         assert_eq!(snapshot_tree(&wrapper), before);
+    }
+
+    #[test]
+    fn stage_skills_stages_valid_sibling_when_unreadable_sibling_would_exceed_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sources = source_dir(tmp.path(), "canopy");
+        let cap = usize::try_from(MAX_LEDGER_BYTES).unwrap();
+
+        let kept = skill_dir(tmp.path(), "kept", &[("SKILL.md", "kept")]);
+        stage_skills(
+            tmp.path(),
+            "canopy",
+            "wrap",
+            "initial-desc",
+            &[input(kept, "kept")],
+            None,
+        )
+        .unwrap();
+        let wrapper = sources.join("wrap");
+
+        // Leave enough room for the readable sibling, but not for the unreadable sibling's long id.
+        let near_cap = ledger_with_serialized_len(&["skill:custom:app/kept"], cap - 64);
+        write_ledger(&wrapper, &near_cap).unwrap();
+
+        let valid_fit = skill_dir(tmp.path(), "fit", &[("SKILL.md", "fit")]);
+        let unreadable_missing = SkillInput {
+            item: format!("skill:custom:app/{}", "x".repeat(120)),
+            skill: "missing".to_owned(),
+            dir: tmp.path().join("src/missing"),
+        };
+        let unreadable_empty = SkillInput {
+            item: format!("skill:custom:app/{}", "y".repeat(120)),
+            skill: "empty".to_owned(),
+            dir: skill_dir(tmp.path(), "empty", &[("notes.md", "no skill")]),
+        };
+
+        let staged = stage_skills(
+            tmp.path(),
+            "canopy",
+            "wrap",
+            "merged-desc",
+            &[
+                unreadable_missing.clone(),
+                input(valid_fit, "fit"),
+                unreadable_empty.clone(),
+            ],
+            None,
+        )
+        .unwrap();
+        assert!(staged.results[0].is_err());
+        assert!(staged.results[1].is_ok());
+        assert!(
+            staged.results[2]
+                .as_ref()
+                .unwrap_err()
+                .contains("no SKILL.md")
+        );
+        assert!(staged.tree.join("skills/fit/SKILL.md").is_file());
+        let ledger = read_ledger(&wrapper).unwrap();
+        assert!(ledger.items.contains("skill:custom:app/kept"));
+        assert!(ledger.items.contains("skill:custom:app/fit"));
+        assert!(!ledger.items.contains(&unreadable_missing.item));
+        assert!(!ledger.items.contains(&unreadable_empty.item));
+        assert!(fs::read(wrapper.join(LEDGER)).unwrap().len() <= cap);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_skills_refuses_symlink_at_staging_ancestors_without_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skill = skill_dir(tmp.path(), "demo", &[("SKILL.md", "demo")]);
+
+        // Symlink at <home>/imports.
+        let home_a = tmp.path().join("home-a");
+        let outside_a = tmp.path().join("outside-a");
+        fs::create_dir_all(&home_a).unwrap();
+        fs::create_dir_all(&outside_a).unwrap();
+        std::os::unix::fs::symlink(&outside_a, home_a.join(IMPORTS)).unwrap();
+        let before_a = snapshot_tree(&outside_a);
+        let err = stage_skills(
+            &home_a,
+            "canopy",
+            "wrap",
+            "d",
+            &[input(skill.clone(), "demo")],
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("validating the staging path"), "{err}");
+        assert_eq!(snapshot_tree(&outside_a), before_a);
+
+        // Symlink at <home>/imports/canopy.
+        let home_b = tmp.path().join("home-b");
+        let outside_b = tmp.path().join("outside-b");
+        fs::create_dir_all(home_b.join(IMPORTS)).unwrap();
+        fs::create_dir_all(&outside_b).unwrap();
+        std::os::unix::fs::symlink(&outside_b, source_dir(&home_b, "canopy")).unwrap();
+        let before_b = snapshot_tree(&outside_b);
+        let err = stage_skills(
+            &home_b,
+            "canopy",
+            "wrap",
+            "d",
+            &[input(skill.clone(), "demo")],
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("validating the staging path"), "{err}");
+        assert_eq!(snapshot_tree(&outside_b), before_b);
+
+        // Symlink at <home>/imports/canopy/wrap.
+        let home_c = tmp.path().join("home-c");
+        let outside_c = tmp.path().join("outside-c");
+        fs::create_dir_all(source_dir(&home_c, "canopy")).unwrap();
+        fs::create_dir_all(&outside_c).unwrap();
+        std::os::unix::fs::symlink(&outside_c, source_dir(&home_c, "canopy").join("wrap")).unwrap();
+        let before_c = snapshot_tree(&outside_c);
+        let err = stage_skills(
+            &home_c,
+            "canopy",
+            "wrap",
+            "d",
+            &[input(skill.clone(), "demo")],
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("validating the staging path"), "{err}");
+        assert_eq!(snapshot_tree(&outside_c), before_c);
+
+        // Symlink at <home>/imports/canopy/wrap/plugin.
+        let home_d = tmp.path().join("home-d");
+        let outside_d = tmp.path().join("outside-d");
+        let wrap_d = source_dir(&home_d, "canopy").join("wrap");
+        fs::create_dir_all(&wrap_d).unwrap();
+        fs::create_dir_all(&outside_d).unwrap();
+        std::os::unix::fs::symlink(&outside_d, wrap_d.join(TREE)).unwrap();
+        let before_d = snapshot_tree(&outside_d);
+        let err = stage_skills(
+            &home_d,
+            "canopy",
+            "wrap",
+            "d",
+            &[input(skill, "demo")],
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("validating the staging path"), "{err}");
+        assert_eq!(snapshot_tree(&outside_d), before_d);
     }
 
     #[cfg(unix)]
@@ -1008,23 +1338,24 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn create_junction(link: &Path, target: &Path) {
+        let status = std::os::windows::process::CommandExt::creation_flags(
+            std::process::Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+            0x0800_0000,
+        )
+        .status()
+        .unwrap();
+        assert!(status.success());
+    }
+
+    #[cfg(windows)]
     #[test]
     fn staging_ledger_refuses_junctions_and_reparse_points() {
-        fn create_junction(link: &Path, target: &Path) {
-            let status = std::os::windows::process::CommandExt::creation_flags(
-                std::process::Command::new("cmd.exe")
-                    .args(["/C", "mklink", "/J"])
-                    .arg(link)
-                    .arg(target)
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null()),
-                0x0800_0000,
-            )
-            .status()
-            .unwrap();
-            assert!(status.success());
-        }
-
         let tmp = tempfile::tempdir().unwrap();
         let outside = tmp.path().join("outside");
         fs::create_dir_all(outside.join("ext-wrap")).unwrap();
@@ -1077,5 +1408,89 @@ mod tests {
             assert!(read_ledger(&wrap_e).is_err());
             assert!(read_ledgers_in_home(&home_e, "canopy").is_empty());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stage_skills_refuses_junction_at_staging_ancestors_without_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skill = skill_dir(tmp.path(), "demo", &[("SKILL.md", "demo")]);
+
+        // Junction at <home>/imports.
+        let home_a = tmp.path().join("home-a");
+        let outside_a = tmp.path().join("outside-a");
+        fs::create_dir_all(&home_a).unwrap();
+        fs::create_dir_all(&outside_a).unwrap();
+        create_junction(&home_a.join(IMPORTS), &outside_a);
+        let before_a = snapshot_tree(&outside_a);
+        let err = stage_skills(
+            &home_a,
+            "canopy",
+            "wrap",
+            "d",
+            &[input(skill.clone(), "demo")],
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("validating the staging path"), "{err}");
+        assert_eq!(snapshot_tree(&outside_a), before_a);
+
+        // Junction at <home>/imports/canopy.
+        let home_b = tmp.path().join("home-b");
+        let outside_b = tmp.path().join("outside-b");
+        fs::create_dir_all(home_b.join(IMPORTS)).unwrap();
+        fs::create_dir_all(&outside_b).unwrap();
+        create_junction(&source_dir(&home_b, "canopy"), &outside_b);
+        let before_b = snapshot_tree(&outside_b);
+        let err = stage_skills(
+            &home_b,
+            "canopy",
+            "wrap",
+            "d",
+            &[input(skill.clone(), "demo")],
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("validating the staging path"), "{err}");
+        assert_eq!(snapshot_tree(&outside_b), before_b);
+
+        // Junction at <home>/imports/canopy/wrap.
+        let home_c = tmp.path().join("home-c");
+        let outside_c = tmp.path().join("outside-c");
+        fs::create_dir_all(source_dir(&home_c, "canopy")).unwrap();
+        fs::create_dir_all(&outside_c).unwrap();
+        create_junction(&source_dir(&home_c, "canopy").join("wrap"), &outside_c);
+        let before_c = snapshot_tree(&outside_c);
+        let err = stage_skills(
+            &home_c,
+            "canopy",
+            "wrap",
+            "d",
+            &[input(skill.clone(), "demo")],
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("validating the staging path"), "{err}");
+        assert_eq!(snapshot_tree(&outside_c), before_c);
+
+        // Junction at <home>/imports/canopy/wrap/plugin.
+        let home_d = tmp.path().join("home-d");
+        let outside_d = tmp.path().join("outside-d");
+        let wrap_d = source_dir(&home_d, "canopy").join("wrap");
+        fs::create_dir_all(&wrap_d).unwrap();
+        fs::create_dir_all(&outside_d).unwrap();
+        create_junction(&wrap_d.join(TREE), &outside_d);
+        let before_d = snapshot_tree(&outside_d);
+        let err = stage_skills(
+            &home_d,
+            "canopy",
+            "wrap",
+            "d",
+            &[input(skill, "demo")],
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("validating the staging path"), "{err}");
+        assert_eq!(snapshot_tree(&outside_d), before_d);
     }
 }

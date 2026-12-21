@@ -81,6 +81,10 @@ struct CachedScan {
 pub(super) struct RunCtx {
     /// Identifies the data root in idempotency keys.
     pub(super) root_key: String,
+    /// Canonical `$FLEET_HOME` root used to validate staging components.
+    pub(super) home: PathBuf,
+    /// Source directory name under `$FLEET_HOME/imports`.
+    pub(super) source: &'static str,
     /// Where this source's wrapper plugins are staged.
     pub(super) staging: PathBuf,
     /// The scan used for this plan/apply. MCP migration facts are recomputed
@@ -218,6 +222,8 @@ impl ImportService {
             judged.iter().map(|j| (j.item.id.as_str(), j)).collect();
         let run = RunCtx {
             root_key: format!("{kind}:{}", root.display()),
+            home: view.home.clone(),
+            source: kind.as_str(),
             staging: view.staging.clone(),
             scan: Arc::clone(&scan),
             attach_worktrees: options.attach_worktrees,
@@ -431,9 +437,7 @@ impl ImportService {
             .await
             .unwrap_or_else(|_| home.clone());
         let configured_staging = self.staging_dir(kind);
-        let staging = tokio::fs::canonicalize(&configured_staging)
-            .await
-            .unwrap_or_else(|_| configured_staging.clone());
+        let staging = wrapper::source_dir(&canonical_home, kind.as_str());
         let ledger_home = canonical_home.clone();
         let source = kind.as_str();
         let ledgers = tokio::task::spawn_blocking(move || {
@@ -519,9 +523,8 @@ pub(crate) fn short_hash(text: &str) -> String {
     HEXLOWER.encode(&Sha256::digest(text.as_bytes())[..4])
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
-    use fleet_core::import::{ImportCounts, ImportInstall};
     use fleet_proc::Supervisor;
 
     use super::*;
@@ -531,15 +534,15 @@ mod tests {
     use crate::kernel::Kernel;
     use crate::secrets::sealed::VaultKeys;
 
-    #[tokio::test]
-    async fn windows_read_source_rejects_unc_before_cache_or_stamp() {
-        let base = crate::test_tempdir::tempdir().unwrap();
-        let paths = Paths::new(base.path());
+    async fn open_test_kernel(home: &Path) -> (Arc<Kernel>, crate::server::InstanceLock) {
+        std::fs::create_dir_all(home).unwrap();
+        let paths = Paths::new(home);
         let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
         let kernel = Kernel::open_after_sweep(
             paths,
             DaemonConfig {
                 vault_keys: VaultKeys::Ephemeral,
+                canopy_roots: Some(Vec::new()),
                 ..DaemonConfig::default()
             },
             DriverRegistry::new(),
@@ -550,6 +553,37 @@ mod tests {
         )
         .await
         .unwrap();
+        (kernel, lock)
+    }
+
+    #[cfg(unix)]
+    fn create_dir_link(link: &Path, target: &Path) {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn create_dir_link(link: &Path, target: &Path) {
+        let status = std::os::windows::process::CommandExt::creation_flags(
+            std::process::Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+            0x0800_0000,
+        )
+        .status()
+        .unwrap();
+        assert!(status.success());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_read_source_rejects_unc_before_cache_or_stamp() {
+        use fleet_core::import::{ImportCounts, ImportInstall};
+
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let (kernel, lock) = open_test_kernel(base.path()).await;
 
         let unc = PathBuf::from(r"\\192.0.2.1\share\canopy");
         let cached = Arc::new(SourceScan {
@@ -581,6 +615,98 @@ mod tests {
             err.message.contains("local drive path"),
             "unexpected error: {err}"
         );
+        kernel.deps.shutdown.cancel();
+        drop((kernel, lock));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn apply_refuses_linked_staging_ancestor_without_writing_target() {
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let home = base.path().join("fleet");
+        let canopy = base.path().join("canopy");
+        let skill_dir = canopy.join("skills/custom%3Aapp/demo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            canopy.join("skills/skills-lock.json"),
+            r#"{"version":2,"skills":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(skill_dir.join("SKILL.md"), "---\nname: demo\n---\nbody\n").unwrap();
+
+        let (kernel, lock) = open_test_kernel(&home).await;
+        let id = ImportItemId::from("skill:custom:app/demo");
+
+        // Initial apply ingests the wrapper plugin into the catalog.
+        let initial = kernel
+            .imports
+            .apply(
+                &RequestCtx::internal(),
+                ImportSourceKind::Canopy,
+                &canopy,
+                vec![id.clone()],
+                ImportOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(initial.results.len(), 1);
+        assert_eq!(initial.results[0].outcome, ImportOutcome::Imported);
+
+        // Replace <home>/imports with a link to an outside directory and retry apply.
+        let imports_dir = home.join("imports");
+        std::fs::remove_dir_all(&imports_dir).unwrap();
+        let outside_imports = base.path().join("outside-imports");
+        std::fs::create_dir_all(&outside_imports).unwrap();
+        create_dir_link(&imports_dir, &outside_imports);
+
+        let view = kernel.imports.view(ImportSourceKind::Canopy).await.unwrap();
+        assert_eq!(view.staging, view.home.join("imports").join("canopy"));
+        assert!(view.ledgers.is_empty());
+
+        let report = kernel
+            .imports
+            .apply(
+                &RequestCtx::internal(),
+                ImportSourceKind::Canopy,
+                &canopy,
+                vec![id.clone()],
+                ImportOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.results.len(), 1);
+        assert_eq!(report.results[0].outcome, ImportOutcome::Failed);
+        assert_eq!(std::fs::read_dir(&outside_imports).unwrap().count(), 0);
+
+        // Replace <home>/imports/canopy with a link to another outside directory and retry apply.
+        let _ = std::fs::remove_dir(&imports_dir).or_else(|_| std::fs::remove_file(&imports_dir));
+        std::fs::create_dir_all(&imports_dir).unwrap();
+        let outside_source = base.path().join("outside-source");
+        std::fs::create_dir_all(&outside_source).unwrap();
+        let canopy_staging = imports_dir.join("canopy");
+        create_dir_link(&canopy_staging, &outside_source);
+
+        let view = kernel.imports.view(ImportSourceKind::Canopy).await.unwrap();
+        assert_eq!(view.staging, view.home.join("imports").join("canopy"));
+        assert!(view.ledgers.is_empty());
+
+        let report = kernel
+            .imports
+            .apply(
+                &RequestCtx::internal(),
+                ImportSourceKind::Canopy,
+                &canopy,
+                vec![id],
+                ImportOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.results.len(), 1);
+        assert_eq!(report.results[0].outcome, ImportOutcome::Failed);
+        assert_eq!(std::fs::read_dir(&outside_source).unwrap().count(), 0);
+
+        let _ =
+            std::fs::remove_dir(&canopy_staging).or_else(|_| std::fs::remove_file(&canopy_staging));
         kernel.deps.shutdown.cancel();
         drop((kernel, lock));
     }
