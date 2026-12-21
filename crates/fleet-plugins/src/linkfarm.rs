@@ -169,23 +169,39 @@ fn link_name(name: &str) -> String {
             }
         })
         .collect();
-    let clean = clean.trim_start_matches('.').trim_end_matches(['.', ' ']);
-    if clean == name && !clean.is_empty() && !fleet_core::slug::is_windows_reserved_name(clean) {
-        return clean.to_owned();
+    #[cfg(windows)]
+    {
+        let clean = clean.trim_start_matches('.').trim_end_matches(['.', ' ']);
+        if clean == name && !clean.is_empty() && !fleet_core::slug::is_windows_reserved_name(clean)
+        {
+            return clean.to_owned();
+        }
+        // Sanitizing changed the name or matched a Windows reserved device stem:
+        // keep distinct names distinct and rewrite dotted reserved stems such as
+        // `aux.ext`.
+        let digest = Sha256::digest(name.as_bytes());
+        let suffix = HEXLOWER.encode(&digest[..4]);
+        let base = if clean.is_empty() {
+            "plugin".to_owned()
+        } else if fleet_core::slug::is_windows_reserved_name(clean) {
+            clean.replace('.', "_")
+        } else {
+            clean.to_owned()
+        };
+        format!("{base}-{suffix}")
     }
-    // Sanitizing changed the name or matched a Windows reserved device stem:
-    // keep distinct names distinct and rewrite dotted reserved stems such as
-    // `aux.ext`.
-    let digest = Sha256::digest(name.as_bytes());
-    let suffix = HEXLOWER.encode(&digest[..4]);
-    let base = if clean.is_empty() {
-        "plugin".to_owned()
-    } else if fleet_core::slug::is_windows_reserved_name(clean) {
-        clean.replace('.', "_")
-    } else {
-        clean.to_owned()
-    };
-    format!("{base}-{suffix}")
+    #[cfg(not(windows))]
+    {
+        let clean = clean.trim_start_matches('.');
+        if clean == name {
+            return clean.to_owned();
+        }
+        // Sanitizing changed the name: keep distinct names distinct.
+        let digest = Sha256::digest(name.as_bytes());
+        let suffix = HEXLOWER.encode(&digest[..4]);
+        let clean = if clean.is_empty() { "plugin" } else { clean };
+        format!("{clean}-{suffix}")
+    }
 }
 
 fn unique() -> u64 {
@@ -249,41 +265,47 @@ mod tests {
         ] {
             assert_eq!(link_name(ok), ok, "{ok}");
         }
-        for bad in [
-            "",
-            "CON",
-            "aux.ext",
-            "NUL.",
-            "NUL.tar.gz",
-            "com1",
-            "com1.",
-            "aux ",
-            "prn .txt",
-            "lpt0",
-            "lpt9.md",
-            "CONIN$",
-            "com\u{00B2}",
-            "foo.",
-            "foo ",
-        ] {
-            let out = link_name(bad);
-            assert!(!out.is_empty(), "{bad} -> {out}");
-            assert!(
-                !fleet_core::slug::is_windows_reserved_name(&out),
-                "{bad} -> {out}"
-            );
-            assert!(!out.ends_with(['.', ' ']), "{bad} -> {out}");
-            assert_ne!(out, bad, "{bad}");
+        #[cfg(not(windows))]
+        assert_eq!(link_name("aux"), "aux");
+        #[cfg(windows)]
+        {
+            assert_eq!(link_name("aux"), "aux-321f6814");
+            for bad in [
+                "",
+                "CON",
+                "aux.ext",
+                "NUL.",
+                "NUL.tar.gz",
+                "com1",
+                "com1.",
+                "aux ",
+                "prn .txt",
+                "lpt0",
+                "lpt9.md",
+                "CONIN$",
+                "com\u{00B2}",
+                "foo.",
+                "foo ",
+            ] {
+                let out = link_name(bad);
+                assert!(!out.is_empty(), "{bad} -> {out}");
+                assert!(
+                    !fleet_core::slug::is_windows_reserved_name(&out),
+                    "{bad} -> {out}"
+                );
+                assert!(!out.ends_with(['.', ' ']), "{bad} -> {out}");
+                assert_ne!(out, bad, "{bad}");
+            }
+            assert_ne!(link_name("foo."), link_name("foo"));
+            assert_ne!(link_name("CON"), link_name("con"));
+            assert_ne!(link_name("aux.ext"), link_name("aux_ext"));
+            assert_ne!(link_name(""), link_name(".."));
         }
-        assert_ne!(link_name("foo."), link_name("foo"));
-        assert_ne!(link_name("CON"), link_name("con"));
-        assert_ne!(link_name("aux.ext"), link_name("aux_ext"));
-        assert_ne!(link_name(""), link_name(".."));
     }
 
     #[test]
     fn colliding_link_names_are_rejected_without_overwriting() {
-        let raw = "CON";
+        let raw = "A/B";
         let exact = link_name(raw);
         let lower = exact.to_ascii_lowercase();
         assert_ne!(raw, exact);

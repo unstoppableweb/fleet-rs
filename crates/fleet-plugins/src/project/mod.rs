@@ -16,8 +16,11 @@ use crate::layout::Layout;
 use crate::mcp::strip_mcp;
 use crate::source::SourceDefaults;
 
+#[cfg(windows)]
+pub(crate) use common::is_windows_reserved_skill_name;
+
 /// Bump when any projection rule changes output; part of [`projection_key`].
-pub const PROJECTION_VERSION: u32 = 6;
+pub const PROJECTION_VERSION: u32 = 7;
 
 /// What to do with MCP declarations while projecting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

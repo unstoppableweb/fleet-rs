@@ -341,11 +341,8 @@ pub struct CreateSession {
 fn optional_valid_slug<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Slug>, D::Error> {
     let raw: Option<CompactString> = Option::deserialize(d)?;
     raw.map(|s| {
-        Slug::parse(&s).ok_or_else(|| {
-            serde::de::Error::custom(
-                "invalid slug: expected 1-64 chars of [a-z0-9-] not starting or ending with `-`",
-            )
-        })
+        Slug::parse_reason(&s)
+            .map_err(|reason| serde::de::Error::custom(format!("invalid slug: {reason}")))
     })
     .transpose()
 }
@@ -2163,4 +2160,36 @@ pub enum HandoffChange {
     },
     /// Drop the pending handoff.
     Cancel,
+}
+
+#[cfg(test)]
+mod slug_tests {
+    use super::*;
+
+    #[test]
+    fn create_worktree_slug_reports_rejection_reason() {
+        let project = ProjectId::new();
+        let syntax_json = format!(
+            r#"{{"method":"create_worktree","params":{{"project":"{project}","slug":"BAD"}}}}"#
+        );
+        let syntax_err = serde_json::from_str::<RequestBody>(&syntax_json)
+            .unwrap_err()
+            .to_string();
+        assert!(syntax_err.contains("1-64 chars"), "{syntax_err}");
+
+        let reserved_json = format!(
+            r#"{{"method":"create_worktree","params":{{"project":"{project}","slug":"con"}}}}"#
+        );
+        #[cfg(windows)]
+        {
+            let err = serde_json::from_str::<RequestBody>(&reserved_json)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("Windows reserved device name"), "{err}");
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(serde_json::from_str::<RequestBody>(&reserved_json).is_ok());
+        }
+    }
 }

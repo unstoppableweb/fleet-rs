@@ -815,7 +815,8 @@ fleet project rm app
 ## Worktrees: create vs. scan vs. attach
 
 `fleet wt new <project>` makes a fresh **owned** worktree under `$FLEET_HOME/worktrees`
-on a new branch (`fleet/<slug>` by default) and waits until the checkout is ready
+on a new branch (`fleet/<slug>` by default; `--slug` uses 1-64 chars of `[a-z0-9-]`
+without leading or trailing `-`, and on Windows rejects reserved DOS device names) and waits until the checkout is ready
 (`--no-wait` returns once registered). Checkout, clone, fetch, and local mirror
 seeding have a one-hour git budget; quick git calls keep their 60-second bound.
 A failed, timed-out, or cancelled checkout removes its partial directory and

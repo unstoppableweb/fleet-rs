@@ -72,7 +72,8 @@ fn with_counter_suffix(candidate: &str, counter: usize) -> String {
     )
 }
 
-fn normalize_skill_base(source: &str) -> (String, String) {
+/// Deterministic, collision-free skill name for a generated command/agent skill.
+pub fn generated_skill_name(source: &str, used: &mut BTreeSet<String>) -> String {
     let sanitized = sanitize_kebab(source);
     let base = if sanitized.is_empty() {
         "skill".to_owned()
@@ -80,60 +81,17 @@ fn normalize_skill_base(source: &str) -> (String, String) {
         sanitized
     };
     let truncated: String = base.chars().take(MAX_SKILL_NAME).collect();
-    let mut initial = truncated.trim_end_matches('-').to_owned();
-    if initial.is_empty() {
-        "skill".clone_into(&mut initial);
+    let mut resolved = truncated.trim_end_matches('-').to_owned();
+    if resolved.is_empty() {
+        "skill".clone_into(&mut resolved);
     }
-    (base, initial)
-}
-
-/// Deterministic two-pass collision-free skill names for a batch of generated
-/// command/agent skills or output directories.
-///
-/// Pass 1 claims stable, non-reserved base names first so fallback suffixes do
-/// not displace an explicitly named sibling. Pass 2 assigns `-2`, `-3`, ...
-/// fallbacks for reserved or colliding entries.
-pub fn allocate_skill_names<'a, I>(sources: I, used: &mut BTreeSet<String>) -> Vec<String>
-where
-    I: IntoIterator<Item = &'a str>,
-{
-    let normalized: Vec<(String, String)> = sources.into_iter().map(normalize_skill_base).collect();
-    let mut used_lower: BTreeSet<String> = used.iter().map(|s| s.to_ascii_lowercase()).collect();
-    let mut out: Vec<Option<String>> = vec![None; normalized.len()];
-
-    for (slot, (_, initial)) in out.iter_mut().zip(&normalized) {
-        if !crate::slug::is_windows_reserved_name(initial) && !used_lower.contains(initial) {
-            used_lower.insert(initial.clone());
-            used.insert(initial.clone());
-            *slot = Some(initial.clone());
-        }
+    let mut counter = 2;
+    while used.contains(&resolved) {
+        resolved = with_counter_suffix(&base, counter);
+        counter += 1;
     }
-
-    for (slot, (base, _)) in out.iter_mut().zip(&normalized) {
-        if slot.is_some() {
-            continue;
-        }
-        let mut counter = 2;
-        let mut resolved = with_counter_suffix(base, counter);
-        while used_lower.contains(&resolved) || crate::slug::is_windows_reserved_name(&resolved) {
-            counter += 1;
-            resolved = with_counter_suffix(base, counter);
-        }
-        used_lower.insert(resolved.clone());
-        used.insert(resolved.clone());
-        *slot = Some(resolved);
-    }
-
-    out.into_iter()
-        .map(|name| name.unwrap_or_else(|| "skill".to_owned()))
-        .collect()
-}
-
-/// Deterministic, collision-free skill name for a generated command/agent skill.
-pub fn generated_skill_name(source: &str, used: &mut BTreeSet<String>) -> String {
-    allocate_skill_names([source], used)
-        .pop()
-        .unwrap_or_else(|| "skill".to_owned())
+    used.insert(resolved.clone());
+    resolved
 }
 
 /// Where a catalog plugin was read from.

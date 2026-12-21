@@ -136,6 +136,35 @@ fn build(
 
     let stripped = strip_mcp_with_exclusions(&files, from, exclusions.as_ref())?;
     warnings.extend(stripped.warnings);
+    #[cfg(windows)]
+    if target == Layout::Codex {
+        let projects_commands = matches!(from, Layout::Claude | Layout::Source)
+            || (from == Layout::Codex && !parsed.commands.is_empty());
+        if projects_commands {
+            for command in &parsed.commands {
+                if !disabled.contains(&command.name)
+                    && crate::project::is_windows_reserved_skill_name(&command.name)
+                {
+                    warnings.push(format!(
+                        "command `{}` was skipped on Windows because its name is a Windows reserved device name",
+                        command.name
+                    ));
+                }
+            }
+        }
+        if matches!(from, Layout::Claude | Layout::Source) {
+            for agent in &parsed.agents {
+                if !disabled.contains(&agent.name)
+                    && crate::project::is_windows_reserved_skill_name(&agent.name)
+                {
+                    warnings.push(format!(
+                        "agent `{}` was skipped on Windows because its name is a Windows reserved device name",
+                        agent.name
+                    ));
+                }
+            }
+        }
+    }
     let projected = project(
         &stripped.files,
         from,
@@ -684,5 +713,52 @@ mod tests {
         let built = build_effective(&store, &source, Layout::Claude, &disabled).unwrap();
         let files = store.read_root(&built.plugin).unwrap();
         assert!(crate::agents_dir(&[files]).files.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_effective_codex_skips_reserved_members_with_warning() {
+        let (_dir, store) = store();
+        let mut claude = FileMap::new();
+        claude
+            .insert_text(
+                ".claude-plugin/plugin.json",
+                r#"{"name":"p","version":"1.0.0"}"#,
+            )
+            .unwrap();
+        claude
+            .insert_text("commands/_aux_.md", "---\ndescription: Aux\n---\nbody\n")
+            .unwrap();
+        claude
+            .insert_text(
+                "agents/helper.md",
+                "---\nname: con\ndescription: Con\n---\nbody\n",
+            )
+            .unwrap();
+        claude
+            .insert_text("commands/ok.md", "---\ndescription: Ok\n---\nbody\n")
+            .unwrap();
+        let source = store.ingest_map(&claude).unwrap();
+        let built = build_effective(&store, &source, Layout::Codex, &BTreeSet::new()).unwrap();
+        let files = store.read_root(&built.plugin).unwrap();
+        assert!(files.contains_key("skills/ok/SKILL.md"));
+        assert!(!files.contains_key("skills/aux/SKILL.md"));
+        assert!(!files.contains_key("skills/con/SKILL.md"));
+        assert!(
+            built
+                .warnings
+                .iter()
+                .any(|w| w.contains("command `_aux_` was skipped on Windows")),
+            "{:?}",
+            built.warnings
+        );
+        assert!(
+            built
+                .warnings
+                .iter()
+                .any(|w| w.contains("agent `con` was skipped on Windows")),
+            "{:?}",
+            built.warnings
+        );
     }
 }

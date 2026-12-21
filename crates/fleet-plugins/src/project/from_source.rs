@@ -7,8 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::Bytes;
 
 use super::common::{
-    CodexInterface, CodexManifest, is_excluded, is_markdown, is_openai_yaml, json_pretty,
-    policy_yaml,
+    CodexInterface, CodexManifest, is_excluded, is_markdown, json_pretty, policy_yaml,
 };
 use super::{McpPolicy, ProjectOptions};
 use crate::error::ProjectionError;
@@ -16,9 +15,9 @@ use crate::filemap::{FileMap, FileMapExt, below};
 use crate::frontmatter;
 use crate::layout::Layout;
 use crate::markdown::{
-    AgentRef, Dialect, Target, allocate_skill_names, normalize_generated, render_conditionals,
-    rewrite_agent_refs, rewrite_codex_invocations, rewrite_command_links, rewrite_qualified,
-    rewrite_relative_links, set_ref, sort_refs, title_case_kebab,
+    AgentRef, Dialect, Target, generated_skill_name, normalize_generated, render_conditionals,
+    rewrite_agent_refs, rewrite_command_links, rewrite_qualified, rewrite_relative_links, set_ref,
+    sort_refs, title_case_kebab,
 };
 use crate::path::RelPath;
 use crate::plugin::{Member, Plugin};
@@ -129,23 +128,15 @@ const DIALECT: Dialect = Dialect::AgentPlugins;
 struct Plan {
     plugin_name: String,
     command_names: BTreeMap<String, String>,
-    command_dirs: BTreeMap<String, String>,
     agent_names: BTreeMap<String, String>,
-    agent_dirs: BTreeMap<String, String>,
     refs: Vec<(String, String)>,
-    renamed: Vec<(String, String)>,
 }
 
 impl Plan {
     fn build(plugin: &Plugin, extra: &[(String, String)]) -> Self {
-        let mut used: BTreeSet<String> = plugin
-            .skills
-            .iter()
-            .map(|s| s.name.to_ascii_lowercase())
-            .collect();
+        let mut used: BTreeSet<String> = plugin.skills.iter().map(|s| s.name.clone()).collect();
         let name = &plugin.manifest.name;
         let mut refs = Vec::new();
-        let mut renamed = Vec::new();
         for skill in &plugin.skills {
             set_ref(
                 &mut refs,
@@ -153,68 +144,33 @@ impl Plan {
                 format!("${}", skill.name),
             );
         }
-        let command_generated = allocate_skill_names(
-            plugin.commands.iter().map(|command| command.name.as_str()),
-            &mut used,
-        );
-        let agent_generated = allocate_skill_names(
-            plugin.agents.iter().map(|agent| agent.name.as_str()),
-            &mut used,
-        );
-        let mut occupied: BTreeSet<String> = plugin
-            .skills
-            .iter()
-            .map(|skill| skill.dir_name().to_ascii_lowercase())
-            .collect();
-        let generated_dirs = allocate_skill_names(
-            command_generated
-                .iter()
-                .chain(&agent_generated)
-                .map(String::as_str),
-            &mut occupied,
-        );
-        let (cmd_dirs, ag_dirs) = generated_dirs.split_at(plugin.commands.len());
         let mut command_names = BTreeMap::new();
-        let mut command_dirs = BTreeMap::new();
-        for (command, (generated, dir)) in plugin
-            .commands
-            .iter()
-            .zip(command_generated.iter().zip(cmd_dirs))
-        {
+        for command in &plugin.commands {
+            #[cfg(windows)]
+            if super::common::is_windows_reserved_skill_name(&command.name) {
+                continue;
+            }
+            let generated = generated_skill_name(&command.name, &mut used);
             set_ref(
                 &mut refs,
                 format!("{name}:{}", command.name),
                 format!("${name}:{generated}"),
             );
-            if command.name != *generated {
-                renamed.push((
-                    format!("{name}:{}", command.name),
-                    format!("{name}:{generated}"),
-                ));
-            }
-            command_names.insert(command.name.clone(), generated.clone());
-            command_dirs.insert(command.name.clone(), dir.clone());
+            command_names.insert(command.name.clone(), generated);
         }
         let mut agent_names = BTreeMap::new();
-        let mut agent_dirs = BTreeMap::new();
-        for (agent, (generated, dir)) in plugin
-            .agents
-            .iter()
-            .zip(agent_generated.iter().zip(ag_dirs))
-        {
+        for agent in &plugin.agents {
+            #[cfg(windows)]
+            if super::common::is_windows_reserved_skill_name(&agent.name) {
+                continue;
+            }
+            let generated = generated_skill_name(&agent.name, &mut used);
             set_ref(
                 &mut refs,
                 format!("{name}:{}", agent.name),
                 format!("${name}:{generated}"),
             );
-            if agent.name != *generated {
-                renamed.push((
-                    format!("{name}:{}", agent.name),
-                    format!("{name}:{generated}"),
-                ));
-            }
-            agent_names.insert(agent.name.clone(), generated.clone());
-            agent_dirs.insert(agent.name.clone(), dir.clone());
+            agent_names.insert(agent.name.clone(), generated);
         }
         // Own entries win over same-key extras (the reference map is keyed).
         let own: BTreeSet<String> = refs.iter().map(|(k, _)| k.clone()).collect();
@@ -223,11 +179,8 @@ impl Plan {
         Self {
             plugin_name: name.clone(),
             command_names,
-            command_dirs,
             agent_names,
-            agent_dirs,
             refs,
-            renamed,
         }
     }
 
@@ -260,8 +213,7 @@ impl Plan {
         if let Some((src, dst)) = relink {
             text = rewrite_relative_links(&text, src, dst);
         }
-        text = rewrite_command_links(&text, &|n| self.command_dirs.get(n).cloned(), DIALECT);
-        text = rewrite_codex_invocations(&text, &self.renamed);
+        text = rewrite_command_links(&text, &|n| self.command_names.get(n).cloned(), DIALECT);
         let agents: Vec<AgentRef<'_>> = self
             .agent_names
             .iter()
@@ -289,9 +241,6 @@ impl Plan {
             let data = match std::str::from_utf8(bytes) {
                 Ok(text) if transform_markdown && is_markdown(path) => {
                     Bytes::from(self.transform(text, path, None)?)
-                }
-                Ok(text) if transform_markdown && is_openai_yaml(path) => {
-                    Bytes::from(rewrite_codex_invocations(text, &self.renamed))
                 }
                 _ => bytes.clone(),
             };
@@ -386,14 +335,25 @@ pub(super) fn to_codex(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap
         }
     }
 
+    let mut dirs = opts.discover_commands.then(|| {
+        let mut dirs = super::common::occupied_dirs(&out, "skills");
+        dirs.extend(plan.agent_names.values().cloned());
+        dirs
+    });
     for command in &plugin.commands {
-        let generated = &plan.command_names[&command.name];
-        let dir = format!("skills/{}", plan.command_dirs[&command.name]);
+        let Some(generated) = plan.command_names.get(&command.name) else {
+            notes.push(format!(
+                "Source command `{}` was skipped on Windows because its name is a Windows reserved device name.",
+                command.name
+            ));
+            continue;
+        };
         projected.push((generated.clone(), "command", command.name.clone()));
-        let dest = format!("{dir}/SKILL.md");
+        let dest = format!("skills/{generated}/SKILL.md");
         let (meta, body, path) = member_body(files, command, Target::Codex)?;
         let rewritten = plan.transform(&body, &path, Some((&command.path, &dest)))?;
-        if opts.discover_commands {
+        if let Some(dirs) = &mut dirs {
+            let dir = format!("skills/{}", generated_skill_name(generated, dirs));
             super::common::write_command_skill(
                 &mut out, &dir, generated, command, &meta, &rewritten,
             )?;
@@ -426,14 +386,19 @@ pub(super) fn to_codex(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap
             Some(&command.description),
             EmitStyle::YamlLib,
         ) {
-            out.insert_text(&format!("{dir}/agents/openai.yaml"), yaml)?;
+            out.insert_text(&format!("skills/{generated}/agents/openai.yaml"), yaml)?;
         }
     }
 
     // Agents -> explicit-only skills.
     for agent in &plugin.agents {
-        let generated = &plan.agent_names[&agent.name];
-        let dir = format!("skills/{}", plan.agent_dirs[&agent.name]);
+        let Some(generated) = plan.agent_names.get(&agent.name) else {
+            notes.push(format!(
+                "Source agent `{}` was skipped on Windows because its name is a Windows reserved device name.",
+                agent.name
+            ));
+            continue;
+        };
         let invocation = format!("${name}:{generated}");
         let (_, body, path) = member_body(files, agent, Target::Codex)?;
         let rewritten = plan.transform(&body, &path, None)?;
@@ -449,7 +414,7 @@ pub(super) fn to_codex(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap
             format!("Invoke it with `{invocation}`. Codex will not auto-invoke it."),
         ];
         out.insert_text(
-            &format!("{dir}/SKILL.md"),
+            &format!("skills/{generated}/SKILL.md"),
             generated_skill(
                 generated,
                 &format!("{} Agent", title_case_kebab(&agent.name, DIALECT)),
@@ -464,7 +429,7 @@ pub(super) fn to_codex(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap
             Some(&agent.description),
             EmitStyle::YamlLib,
         ) {
-            out.insert_text(&format!("{dir}/agents/openai.yaml"), yaml)?;
+            out.insert_text(&format!("skills/{generated}/agents/openai.yaml"), yaml)?;
         }
         notes.push(format!(
             "Source agent `{}` is emitted as explicit skill `{generated}` because current Codex plugin packaging supports skills, not packaged custom subagents.",
@@ -487,10 +452,7 @@ pub(super) fn to_codex(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap
         repository: config.repository.clone(),
         license: config.license.clone(),
         keywords: Some(config.keywords.clone()),
-        skills: (!plugin.skills.is_empty()
-            || !plugin.commands.is_empty()
-            || !plugin.agents.is_empty())
-        .then_some("./skills/"),
+        skills: (!projected.is_empty()).then_some("./skills/"),
         mcp_servers: has_mcp.then_some("./.mcp.json"),
         apps: app_source.map(|_| "./.app.json"),
         interface: CodexInterface {
@@ -511,7 +473,7 @@ pub(super) fn to_codex(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap
             &projected,
             notes,
             has_hooks,
-            !plugin.agents.is_empty(),
+            !plan.agent_names.is_empty(),
         ),
     )?;
     Ok(out)
@@ -586,40 +548,46 @@ fn readme(
     lines.join("\n")
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(all(test, windows))]
+mod windows_tests {
     use super::*;
 
     #[test]
-    fn source_to_codex_separates_generated_agent_dir_from_authored_skill_dir() {
+    fn windows_skips_reserved_command_and_agent_with_note() {
         let mut map = FileMap::new();
         map.insert_text("plugin.yaml", "name: p\ndescription: Demo\n")
             .unwrap();
         map.insert_text(
-            "skills/aux-2/SKILL.md",
-            "---\nname: custom-helper\ndescription: Authored\n---\nAuthored $p:aux body.\n",
+            "commands/_aux_.md",
+            "---\ndescription: Reserved command\n---\nBody.\n",
         )
         .unwrap();
         map.insert_text(
-            "skills/aux-2/agents/openai.yaml",
-            "interface:\n  default_prompt: \"Run $p:aux\"\n",
+            "agents/helper.md",
+            "---\nname: con\ndescription: Reserved agent\n---\nBody.\n",
         )
         .unwrap();
         map.insert_text(
-            "agents/aux.md",
-            "---\ndescription: Aux agent\n---\nAgent body.\n",
+            "commands/ok.md",
+            "---\ndescription: Normal command\n---\nKeep /p:_aux_ untouched.\n",
         )
         .unwrap();
 
         let out = to_codex(&map, &ProjectOptions::default()).unwrap();
-        let authored = out.text("skills/aux-2/SKILL.md").unwrap();
-        assert!(authored.contains("name: custom-helper"), "{authored}");
-        assert!(authored.contains("Authored $p:aux-2 body."), "{authored}");
-        let authored_yaml = out.text("skills/aux-2/agents/openai.yaml").unwrap();
-        assert!(authored_yaml.contains("Run $p:aux-2"), "{authored_yaml}");
-        let agent = out.text("skills/aux-2-2/SKILL.md").unwrap();
-        assert!(agent.contains("name: aux-2\n"), "{agent}");
-        assert!(agent.contains("Agent body."), "{agent}");
-        assert!(out.contains_key("skills/aux-2-2/agents/openai.yaml"));
+        assert!(!out.contains_key("skills/aux/SKILL.md"));
+        assert!(!out.contains_key("skills/aux-2/SKILL.md"));
+        assert!(!out.contains_key("skills/con/SKILL.md"));
+        assert!(!out.contains_key("skills/con-2/SKILL.md"));
+        let ok = out.text("skills/ok/SKILL.md").unwrap();
+        assert!(ok.contains("Keep /p:_aux_ untouched."), "{ok}");
+        let readme = out.text("README.md").unwrap();
+        assert!(
+            readme.contains("Source command `_aux_` was skipped on Windows"),
+            "{readme}"
+        );
+        assert!(
+            readme.contains("Source agent `con` was skipped on Windows"),
+            "{readme}"
+        );
     }
 }

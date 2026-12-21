@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
-pub(crate) use fleet_core::plugins::{allocate_skill_names, sanitize_kebab};
+pub(crate) use fleet_core::plugins::{generated_skill_name, sanitize_kebab};
 use regex::{Captures, Regex};
 
 use crate::path::{relative_between, resolve_within};
@@ -379,51 +379,6 @@ pub(crate) fn rewrite_qualified(content: &str, refs: &[(String, String)]) -> Str
     text
 }
 
-/// Rewrites `$plugin:original` Codex invocations whose projected skill name
-/// differs from `original` in a single left-to-right pass.
-pub(crate) fn rewrite_codex_invocations(content: &str, renamed: &[(String, String)]) -> String {
-    let mut pairs: Vec<(String, String)> = renamed
-        .iter()
-        .filter(|(orig, proj)| orig != proj)
-        .cloned()
-        .collect();
-    if pairs.is_empty() || !content.contains('$') {
-        return content.to_owned();
-    }
-    sort_refs(&mut pairs);
-    let mut out = String::with_capacity(content.len());
-    let mut last = 0;
-    let mut pos = 0;
-    while let Some(offset) = content[pos..].find('$') {
-        let start = pos + offset;
-        let before_ok = content[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !(is_name_char(c) || c == '$'));
-        let after_dollar = &content[start + 1..];
-        let matched = if before_ok {
-            pairs.iter().find_map(|(orig, proj)| {
-                let tail = after_dollar.strip_prefix(orig.as_str())?;
-                let after_ok = tail.chars().next().is_none_or(|c| !is_name_char(c));
-                after_ok.then_some((start + 1 + orig.len(), proj.as_str()))
-            })
-        } else {
-            None
-        };
-        if let Some((end, proj)) = matched {
-            out.push_str(&content[last..start]);
-            out.push('$');
-            out.push_str(proj);
-            last = end;
-            pos = end;
-        } else {
-            pos = start + 1;
-        }
-    }
-    out.push_str(&content[last..]);
-    out
-}
-
 /// Inserts into an insertion-ordered map: a repeated key keeps its original
 /// position and takes the new value (JavaScript `Map.set` semantics).
 pub(crate) fn set_ref(refs: &mut Vec<(String, String)>, key: String, value: String) {
@@ -533,8 +488,6 @@ pub(crate) fn title_case_kebab(value: &str, dialect: Dialect) -> String {
 
 #[cfg(test)]
 mod tests {
-    use fleet_core::plugins::generated_skill_name;
-
     use super::*;
 
     #[test]

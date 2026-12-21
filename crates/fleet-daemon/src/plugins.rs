@@ -1329,6 +1329,11 @@ impl PluginService {
         {
             return Ok(());
         }
+        if !selection.enabled.is_empty() {
+            LinkFarm::validate_names(selection.enabled.iter().map(CompactString::as_str)).map_err(
+                |e| ServiceError::invalid(format!("conflicting plugin link names: {e}")),
+            )?;
+        }
         if !selection.enabled.is_empty() || !selection.disabled_skills.is_empty() {
             let catalog: HashMap<CompactString, PluginEntry> = self
                 .list()
@@ -3269,7 +3274,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retired_link_collision_requests_restart_while_active_collision_is_invalid() {
+    async fn retired_link_collision_requests_restart_and_active_collision_is_refused_before_save() {
         let base = crate::test_tempdir::tempdir().unwrap();
         let paths = crate::config::Paths::new(base.path());
         let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
@@ -3306,39 +3311,118 @@ mod tests {
             dir
         };
         let service = &kernel.deps.plugins;
-        let colliding = format!("aux-{}", HEXLOWER.encode(&Sha256::digest(b"aux")[..4]));
-        service
+        let first_name = ".demo";
+        let colliding = format!(
+            "demo-{}",
+            HEXLOWER.encode(&Sha256::digest(first_name.as_bytes())[..4])
+        );
+        for (dir_name, plugin_name, skill_name) in [
+            ("loaded", "loaded", "loaded-skill"),
+            ("second", colliding.as_str(), "demo-second"),
+        ] {
+            service
+                .add(PluginSource::Path {
+                    path: make_plugin(dir_name, plugin_name, skill_name),
+                    root: None,
+                })
+                .await
+                .unwrap();
+        }
+        // Seed a stored catalog entry whose leading dot is stripped and hashed by
+        // `link_name` on every platform, colliding with `colliding`.
+        let (mut first_entry, _) = service
             .add(PluginSource::Path {
-                path: make_plugin("first", "aux", "aux-first"),
+                path: make_plugin("first-seed", "demo-seed", "demo-first"),
                 root: None,
             })
             .await
             .unwrap();
-        service
-            .add(PluginSource::Path {
-                path: make_plugin("second", &colliding, "aux-second"),
-                root: None,
-            })
+        let first_dir = make_plugin("first", first_name, "demo-first");
+        let first_files =
+            fleet_plugins::read_dir(&first_dir, &fleet_plugins::ReadDirOptions::default()).unwrap();
+        let first_root = service
+            .store()
+            .ingest_map_pinned(&first_files, &format!("catalog:{first_name}"))
+            .unwrap();
+        first_entry.name = first_name.into();
+        first_entry.root = first_root.id().to_hex();
+        first_entry.source = PluginSource::Path {
+            path: first_dir,
+            root: None,
+        };
+        kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::DeletePlugin("demo-seed".into()))
+            .await
+            .unwrap();
+        kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::UpsertPlugin(first_entry))
             .await
             .unwrap();
 
+        // Active-link collision is refused before saving on session and project selections.
+        let sid = SessionId::new();
+        let initial = SelectionRecord {
+            selection: PluginSelection::of(["loaded"]),
+            generation: 0,
+        };
+        service
+            .put_session_selection(sid, initial.clone())
+            .await
+            .unwrap();
+        let patch_err = service
+            .change_session_selection(
+                sid,
+                SelectionChange::Patch(PluginPatch {
+                    disable: vec!["loaded".into()],
+                    enable: vec![first_name.into(), colliding.as_str().into()],
+                    ..PluginPatch::default()
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(patch_err.code, fleet_protocol::ErrorCode::InvalidRequest);
+        assert!(
+            patch_err.message.contains("conflicting plugin link names"),
+            "{}",
+            patch_err.message
+        );
+        assert_eq!(service.session_selection(sid).await.unwrap(), Some(initial));
+
+        let pid = ProjectId::new();
+        let proj_err = service
+            .change_project_selection(
+                pid,
+                SelectionChange::Replace(PluginSelection::of([first_name, colliding.as_str()])),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(proj_err.code, fleet_protocol::ErrorCode::InvalidRequest);
+        assert_eq!(
+            service.project_selection(pid).await.unwrap(),
+            SelectionRecord::default()
+        );
+
         let target = Target::for_kind(HarnessKind::Claude);
-        let lease = PluginLease::new(service, SessionId::new());
+        let lease = PluginLease::new(service, sid);
         lease
             .state
             .lock()
             .linked
-            .insert("aux".to_owned(), PathBuf::from("retired-aux"));
+            .insert(first_name.to_owned(), PathBuf::from("retired-demo"));
 
         let swap = PluginSelection::of([colliding.as_str()]);
         let materialized = service.materialize(&lease, target, &swap).await.unwrap();
         assert!(materialized.restart_required);
         assert_eq!(materialized.change.pins.len(), 0);
         assert_eq!(materialized.change.links.len(), 0);
-        assert!(lease.state.lock().linked.contains_key("aux"));
+        assert!(lease.state.lock().linked.contains_key(first_name));
         assert!(!lease.state.lock().linked.contains_key(&colliding));
 
-        let both = PluginSelection::of(["aux", colliding.as_str()]);
+        let both = PluginSelection::of([first_name, colliding.as_str()]);
         let err = service
             .materialize(&lease, target, &both)
             .await

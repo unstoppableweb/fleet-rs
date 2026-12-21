@@ -83,12 +83,24 @@ impl Slug {
     }
 
     /// Accepts a caller-provided slug if it is safe as a path segment and git
-    /// branch component: 1–64 chars of `[a-z0-9-]`, not starting or ending
-    /// with `-`, and not a Windows reserved device name.
+    /// branch component: 1-64 chars of `[a-z0-9-]`, not starting or ending
+    /// with `-` (and on Windows, not a reserved DOS device name).
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
-        (is_valid_slug_syntax(s) && !is_windows_reserved_name(s))
-            .then(|| Self(CompactString::from(s)))
+        Self::parse_reason(s).ok()
+    }
+
+    /// Validates a caller-provided slug and returns a diagnostic reason on
+    /// rejection.
+    pub fn parse_reason(s: &str) -> Result<Self, &'static str> {
+        if !is_valid_slug_syntax(s) {
+            return Err("expected 1-64 chars of [a-z0-9-], not starting or ending with `-`");
+        }
+        #[cfg(windows)]
+        if is_windows_reserved_name(s) {
+            return Err("name is a Windows reserved device name");
+        }
+        Ok(Self(CompactString::from(s)))
     }
 
     /// The slug text.
@@ -139,26 +151,31 @@ mod tests {
 
     #[test]
     fn parse_rejects_unsafe_input() {
-        for bad in [
-            "",
-            "-a",
-            "a-",
-            "A",
-            "a/b",
-            "a b",
-            "..",
-            &"a".repeat(65),
-            "con",
-            "prn",
-            "aux",
-            "nul",
-            "com1",
-            "com9",
-            "lpt0",
-            "lpt1",
-            "lpt9",
-        ] {
+        for bad in ["", "-a", "a-", "A", "a/b", "a b", "..", &"a".repeat(65)] {
             assert_eq!(Slug::parse(bad), None, "{bad:?}");
+            let reason = Slug::parse_reason(bad).unwrap_err();
+            assert!(reason.contains("1-64 chars"), "{bad:?}: {reason}");
+        }
+        for reserved in [
+            "con", "prn", "aux", "nul", "com1", "com9", "lpt0", "lpt1", "lpt9",
+        ] {
+            #[cfg(windows)]
+            {
+                assert_eq!(Slug::parse(reserved), None, "{reserved:?}");
+                let reason = Slug::parse_reason(reserved).unwrap_err();
+                assert!(
+                    reason.contains("Windows reserved device name"),
+                    "{reserved:?}: {reason}"
+                );
+            }
+            #[cfg(not(windows))]
+            {
+                assert_eq!(
+                    Slug::parse(reserved).as_ref().map(Slug::as_str),
+                    Some(reserved),
+                    "{reserved:?}"
+                );
+            }
         }
         for ok in [
             "feature-42",
@@ -241,7 +258,10 @@ mod tests {
             "ok-1"
         );
         for existing in ["aux", "con", "com1", "lpt0"] {
+            #[cfg(windows)]
             assert_eq!(Slug::parse(existing), None, "{existing}");
+            #[cfg(not(windows))]
+            assert!(Slug::parse(existing).is_some(), "{existing}");
             let decoded: Slug = serde_json::from_str(&format!("\"{existing}\"")).unwrap();
             assert_eq!(decoded.as_str(), existing);
         }

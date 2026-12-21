@@ -9,8 +9,7 @@ use bytes::Bytes;
 use serde_json::Value;
 
 use super::common::{
-    CodexInterface, CodexManifest, is_canopy_text, is_markdown, is_openai_yaml, json_pretty,
-    policy_yaml,
+    CodexInterface, CodexManifest, is_canopy_text, is_markdown, json_pretty, policy_yaml,
 };
 use super::{McpPolicy, ProjectOptions};
 use crate::error::ProjectionError;
@@ -19,9 +18,9 @@ use crate::filemap::{FileMap, FileMapExt, below};
 use crate::frontmatter;
 use crate::layout::Layout;
 use crate::markdown::{
-    AgentRef, Dialect, allocate_skill_names, normalize_generated, rewrite_agent_refs,
-    rewrite_codex_invocations, rewrite_command_links, rewrite_qualified, rewrite_relative_links,
-    set_ref, sort_refs, title_case_kebab,
+    AgentRef, Dialect, generated_skill_name, normalize_generated, rewrite_agent_refs,
+    rewrite_command_links, rewrite_qualified, rewrite_relative_links, set_ref, sort_refs,
+    title_case_kebab,
 };
 use crate::mcp::{codex_mcp_config, render_codex_mcp_json};
 use crate::path::RelPath;
@@ -37,11 +36,8 @@ struct Ctx<'a> {
     plugin: &'a Plugin,
     root: &'a str,
     command_names: BTreeMap<String, String>,
-    command_dirs: BTreeMap<String, String>,
     agent_names: BTreeMap<String, String>,
-    agent_dirs: BTreeMap<String, String>,
     refs: Vec<(String, String)>,
-    renamed: Vec<(String, String)>,
 }
 
 impl Ctx<'_> {
@@ -55,8 +51,7 @@ impl Ctx<'_> {
         if let Some((src, dst)) = relink {
             text = rewrite_relative_links(&text, src, dst);
         }
-        text = rewrite_command_links(&text, &|n| self.command_dirs.get(n).cloned(), DIALECT);
-        text = rewrite_codex_invocations(&text, &self.renamed);
+        text = rewrite_command_links(&text, &|n| self.command_names.get(n).cloned(), DIALECT);
         let agents: Vec<AgentRef<'_>> = self
             .agent_names
             .iter()
@@ -101,10 +96,6 @@ impl Ctx<'_> {
             Ok(text) if is_markdown(src) => {
                 Bytes::from(self.markdown(text, Some((src.as_str(), dest))))
             }
-            Ok(text) if is_openai_yaml(src) => {
-                let text = self.replace_root(text);
-                Bytes::from(rewrite_codex_invocations(&text, &self.renamed))
-            }
             Ok(text) if is_canopy_text(src) => Bytes::from(self.replace_root(text)),
             _ => bytes.clone(),
         }
@@ -126,13 +117,8 @@ pub(super) fn project(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap,
     let name = plugin.manifest.name.as_str();
 
     // Names: skills keep theirs; commands then agents get deterministic generated names.
-    let mut used: BTreeSet<String> = plugin
-        .skills
-        .iter()
-        .map(|s| s.name.to_ascii_lowercase())
-        .collect();
+    let mut used: BTreeSet<String> = plugin.skills.iter().map(|s| s.name.clone()).collect();
     let mut refs: Vec<(String, String)> = Vec::new();
-    let mut renamed: Vec<(String, String)> = Vec::new();
     for skill in &plugin.skills {
         set_ref(
             &mut refs,
@@ -140,75 +126,33 @@ pub(super) fn project(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap,
             format!("${name}:{}", skill.name),
         );
     }
-    let command_generated = allocate_skill_names(
-        plugin.commands.iter().map(|command| command.name.as_str()),
-        &mut used,
-    );
-    let agent_generated = allocate_skill_names(
-        plugin.agents.iter().map(|agent| agent.name.as_str()),
-        &mut used,
-    );
-    let mut occupied: BTreeSet<String> = plugin
-        .skills
-        .iter()
-        .map(|skill| {
-            let dir_name = if skill.dir.is_empty() {
-                name
-            } else {
-                skill.dir_name()
-            };
-            dir_name.to_ascii_lowercase()
-        })
-        .collect();
-    let generated_dirs = allocate_skill_names(
-        command_generated
-            .iter()
-            .chain(&agent_generated)
-            .map(String::as_str),
-        &mut occupied,
-    );
-    let (cmd_dirs, ag_dirs) = generated_dirs.split_at(plugin.commands.len());
     let mut command_names = BTreeMap::new();
-    let mut command_dirs = BTreeMap::new();
-    for (command, (generated, dir)) in plugin
-        .commands
-        .iter()
-        .zip(command_generated.iter().zip(cmd_dirs))
-    {
+    for command in &plugin.commands {
+        #[cfg(windows)]
+        if super::common::is_windows_reserved_skill_name(&command.name) {
+            continue;
+        }
+        let generated = generated_skill_name(&command.name, &mut used);
         set_ref(
             &mut refs,
             format!("{name}:{}", command.name),
             format!("${name}:{generated}"),
         );
-        if command.name != *generated {
-            renamed.push((
-                format!("{name}:{}", command.name),
-                format!("{name}:{generated}"),
-            ));
-        }
-        command_names.insert(command.name.clone(), generated.clone());
-        command_dirs.insert(command.name.clone(), dir.clone());
+        command_names.insert(command.name.clone(), generated);
     }
     let mut agent_names = BTreeMap::new();
-    let mut agent_dirs = BTreeMap::new();
-    for (agent, (generated, dir)) in plugin
-        .agents
-        .iter()
-        .zip(agent_generated.iter().zip(ag_dirs))
-    {
+    for agent in &plugin.agents {
+        #[cfg(windows)]
+        if super::common::is_windows_reserved_skill_name(&agent.name) {
+            continue;
+        }
+        let generated = generated_skill_name(&agent.name, &mut used);
         set_ref(
             &mut refs,
             format!("{name}:{}", agent.name),
             format!("${name}:{generated}"),
         );
-        if agent.name != *generated {
-            renamed.push((
-                format!("{name}:{}", agent.name),
-                format!("{name}:{generated}"),
-            ));
-        }
-        agent_names.insert(agent.name.clone(), generated.clone());
-        agent_dirs.insert(agent.name.clone(), dir.clone());
+        agent_names.insert(agent.name.clone(), generated);
     }
     let own: BTreeSet<String> = refs.iter().map(|(k, _)| k.clone()).collect();
     refs.extend(
@@ -222,11 +166,8 @@ pub(super) fn project(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap,
         plugin: &plugin,
         root: &opts.plugin_root,
         command_names,
-        command_dirs,
         agent_names,
-        agent_dirs,
         refs,
-        renamed,
     };
 
     let mut out = FileMap::new();
@@ -260,15 +201,26 @@ pub(super) fn project(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap,
         }
     }
 
+    let mut dirs = opts.discover_commands.then(|| {
+        let mut dirs = super::common::occupied_dirs(&out, "skills");
+        dirs.extend(ctx.agent_names.values().cloned());
+        dirs
+    });
     for command in &plugin.commands {
         consumed.insert(command.path.as_str());
-        let generated = &ctx.command_names[&command.name];
-        let dir = format!("skills/{}", ctx.command_dirs[&command.name]);
+        let Some(generated) = ctx.command_names.get(&command.name) else {
+            notes.push(format!(
+                "Command \"{}\" was skipped on Windows because its name is a Windows reserved device name.",
+                command.name
+            ));
+            continue;
+        };
         projected.push(generated.clone());
-        let dest = format!("{dir}/SKILL.md");
+        let dest = format!("skills/{generated}/SKILL.md");
         let (meta, raw) = frontmatter::parse(files.text(&command.path).unwrap_or_default());
         let body = ctx.markdown(raw, Some((&command.path, &dest)));
-        if opts.discover_commands {
+        if let Some(dirs) = &mut dirs {
+            let dir = format!("skills/{}", generated_skill_name(generated, dirs));
             super::common::write_command_skill(&mut out, &dir, generated, command, &meta, &body)?;
             continue;
         }
@@ -301,14 +253,19 @@ pub(super) fn project(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap,
             Some(&command.description),
             YAML_STYLE,
         ) {
-            out.insert_text(&format!("{dir}/agents/openai.yaml"), yaml)?;
+            out.insert_text(&format!("skills/{generated}/agents/openai.yaml"), yaml)?;
         }
     }
 
     for agent in &plugin.agents {
         consumed.insert(agent.path.as_str());
-        let generated = &ctx.agent_names[&agent.name];
-        let dir = format!("skills/{}", ctx.agent_dirs[&agent.name]);
+        let Some(generated) = ctx.agent_names.get(&agent.name) else {
+            notes.push(format!(
+                "Agent \"{}\" was skipped on Windows because its name is a Windows reserved device name.",
+                agent.name
+            ));
+            continue;
+        };
         let invocation = format!("${name}:{generated}");
         let body = ctx.markdown(member_body(files, agent), None);
         let skill_body = format!(
@@ -325,7 +282,7 @@ pub(super) fn project(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap,
             }
         );
         out.insert_text(
-            &format!("{dir}/SKILL.md"),
+            &format!("skills/{generated}/SKILL.md"),
             frontmatter::render(
                 &[("name", generated), ("description", &description)],
                 &skill_body,
@@ -338,7 +295,7 @@ pub(super) fn project(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap,
             Some(&agent.description),
             YAML_STYLE,
         ) {
-            out.insert_text(&format!("{dir}/agents/openai.yaml"), yaml)?;
+            out.insert_text(&format!("skills/{generated}/agents/openai.yaml"), yaml)?;
         }
         notes.push(format!(
             "Agent \"{}\" is emitted as explicit skill \"{generated}\" because Codex plugin packaging is skill-based.",
@@ -677,30 +634,6 @@ mod tests {
     }
 
     #[test]
-    fn generated_names_avoid_windows_reserved_names() {
-        let map = files(&[
-            (".claude-plugin/plugin.json", r#"{"name":"p"}"#),
-            (
-                "commands/helper.md",
-                "---\nname: aux\ndescription: Auxiliary helper\n---\nUse /p:aux now.",
-            ),
-            ("references/r.md", "Invoke /p:aux when ready."),
-        ]);
-        let out = project(&map, &ProjectOptions::default()).unwrap();
-        assert!(!out.contains_key("skills/aux/SKILL.md"));
-        assert!(out.contains_key("skills/aux-2/SKILL.md"));
-        assert!(out.contains_key("skills/aux-2/agents/openai.yaml"));
-        let skill = out.text("skills/aux-2/SKILL.md").unwrap();
-        assert!(skill.contains("name: aux-2\n"), "{skill}");
-        assert!(skill.contains("$p:aux-2"), "{skill}");
-        assert!(!skill.contains("$p:aux "), "{skill}");
-        assert_eq!(
-            out.text("references/r.md"),
-            Some("Invoke $p:aux-2 when ready.")
-        );
-    }
-
-    #[test]
     fn extra_references_cover_other_plugins() {
         let map = files(&[
             (".claude-plugin/plugin.json", r#"{"name":"p"}"#),
@@ -716,152 +649,41 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
-    fn generated_agent_does_not_overwrite_authored_skill_dir_with_different_frontmatter_name() {
+    fn windows_skips_reserved_command_and_agent_with_note_and_no_rewrite() {
         let map = files(&[
             (".claude-plugin/plugin.json", r#"{"name":"p"}"#),
             (
-                "skills/aux-2/SKILL.md",
-                "---\nname: custom-helper\ndescription: Authored\n---\nAuthored skill body.\n",
+                "commands/_aux_.md",
+                "---\ndescription: Reserved cmd\n---\ncmd",
             ),
             (
-                "agents/aux.md",
-                "---\ndescription: Aux agent\n---\nAgent body.\n",
+                "agents/helper.md",
+                "---\nname: con\ndescription: Reserved agent\n---\nagent",
+            ),
+            (
+                "commands/ok.md",
+                "---\ndescription: Normal\n---\nMention /p:_aux_ and $p:aux.",
             ),
         ]);
-        for discover_commands in [false, true] {
-            let opts = ProjectOptions {
-                discover_commands,
-                ..ProjectOptions::default()
-            };
-            let out = project(&map, &opts).unwrap();
-            let authored = out.text("skills/aux-2/SKILL.md").unwrap();
-            assert!(authored.contains("name: custom-helper"), "{authored}");
-            assert!(authored.contains("Authored skill body."), "{authored}");
-            let generated = out.text("skills/aux-2-2/SKILL.md").unwrap();
-            assert!(generated.contains("name: aux-2\n"), "{generated}");
-            assert!(generated.contains("Agent body."), "{generated}");
-            assert!(out.contains_key("skills/aux-2-2/agents/openai.yaml"));
-        }
-    }
-
-    #[test]
-    fn reserved_command_does_not_displace_explicit_sibling_and_matches_dollar_menu() {
-        use fleet_core::commands::{CommandReport, CommandSyntax};
-        use fleet_core::plugins::{
-            PluginEntry, PluginInventory, PluginMember, PluginSelection, PluginSource,
-        };
-        use fleet_core::time::Timestamp;
-
-        let map = files(&[
-            (".claude-plugin/plugin.json", r#"{"name":"p"}"#),
-            (
-                "commands/aux.md",
-                "---\ndescription: Auxiliary\n---\nCall /p:aux and $p:aux and $p:aux-2 and $$p:aux.\n",
-            ),
-            (
-                "commands/aux-2.md",
-                "---\ndescription: Explicit two\n---\nBody two.\n",
-            ),
-            (
-                "references/r.md",
-                "See [aux](commands/aux.md) and $p:aux and $p:aux-2 and $$p:aux.",
-            ),
-        ]);
-        let opts = ProjectOptions {
-            discover_commands: true,
-            ..ProjectOptions::default()
-        };
-        let out = project(&map, &opts).unwrap();
+        let out = project(&map, &ProjectOptions::default()).unwrap();
         assert!(!out.contains_key("skills/aux/SKILL.md"));
-        let explicit = out.text("skills/aux-2/SKILL.md").unwrap();
-        assert!(explicit.contains("name: aux-2\n"), "{explicit}");
-        assert!(explicit.contains("Body two."), "{explicit}");
-        let fallback = out.text("skills/aux-3/SKILL.md").unwrap();
-        assert!(fallback.contains("name: aux-3\n"), "{fallback}");
+        assert!(!out.contains_key("skills/aux-2/SKILL.md"));
+        assert!(!out.contains_key("skills/con/SKILL.md"));
+        assert!(!out.contains_key("skills/con-2/SKILL.md"));
+        assert!(!out.contains_key("commands/_aux_.md"));
+        assert!(!out.contains_key("agents/helper.md"));
+        let ok = out.text("skills/ok/SKILL.md").unwrap();
+        assert!(ok.contains("Mention /p:_aux_ and $p:aux."), "{ok}");
+        let readme = out.text("README.md").unwrap();
         assert!(
-            fallback.contains("Call $p:aux-3 and $p:aux-3 and $p:aux-2 and $$p:aux."),
-            "{fallback}"
+            readme.contains("Command \"_aux_\" was skipped on Windows"),
+            "{readme}"
         );
-        assert_eq!(
-            out.text("references/r.md"),
-            Some("See [aux](skills/aux-3/SKILL.md) and $p:aux-3 and $p:aux-2 and $$p:aux.")
-        );
-
-        let entry = PluginEntry {
-            builtin: false,
-            name: "p".into(),
-            description: None,
-            version: None,
-            source: PluginSource::Path {
-                path: std::path::PathBuf::from("/p"),
-                root: None,
-            },
-            root: String::new(),
-            layouts: Vec::new(),
-            agy_layout: false,
-            warnings: Vec::new(),
-            added_at: Timestamp(0),
-            inventory: PluginInventory {
-                commands: vec![
-                    PluginMember {
-                        name: "aux".into(),
-                        description: "Auxiliary".into(),
-                    },
-                    PluginMember {
-                        name: "aux-2".into(),
-                        description: "Explicit two".into(),
-                    },
-                ],
-                ..PluginInventory::default()
-            },
-        };
-        let menu = CommandReport::new(CommandSyntax::Dollar, [])
-            .through_plugins(&PluginSelection::of(["p"]), &[entry]);
-        let menu_names: Vec<&str> = menu.commands.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(menu_names, vec!["p:aux-2", "p:aux-3"]);
-    }
-
-    #[test]
-    fn invocation_rewrites_are_single_pass_across_chained_renames_and_openai_yaml() {
-        let map = files(&[
-            (".claude-plugin/plugin.json", r#"{"name":"p"}"#),
-            ("commands/aux.md", "---\ndescription: Aux\n---\nAux body.\n"),
-            (
-                "agents/aux-2.md",
-                "---\ndescription: Aux two agent\n---\nAgent body.\n",
-            ),
-            (
-                "commands/a--b.md",
-                "---\ndescription: Double dash\n---\nDash body.\n",
-            ),
-            (
-                "agents/a-b.md",
-                "---\ndescription: Single dash agent\n---\nSingle body.\n",
-            ),
-            (
-                "skills/helper/SKILL.md",
-                "---\nname: helper\ndescription: Helper\n---\nCall /p:aux, $p:aux, $p:aux-2, $$p:aux, $p:a--b, and $p:a-b.\n",
-            ),
-            (
-                "skills/helper/agents/openai.yaml",
-                "interface:\n  default_prompt: \"Use $p:aux, $p:aux-2, $p:a--b, $p:a-b from ${CLAUDE_PLUGIN_ROOT}\"\n",
-            ),
-        ]);
-        let opts = ProjectOptions {
-            plugin_root: "/root".into(),
-            ..ProjectOptions::default()
-        };
-        let out = project(&map, &opts).unwrap();
-        let helper = out.text("skills/helper/SKILL.md").unwrap();
         assert!(
-            helper.contains("Call $p:aux-2, $p:aux-2, $p:aux-2-2, $$p:aux, $p:a-b, and $p:a-b-2."),
-            "{helper}"
-        );
-        let yaml = out.text("skills/helper/agents/openai.yaml").unwrap();
-        assert!(
-            yaml.contains("Use $p:aux-2, $p:aux-2-2, $p:a-b, $p:a-b-2 from /root"),
-            "{yaml}"
+            readme.contains("Agent \"con\" was skipped on Windows"),
+            "{readme}"
         );
     }
 }
