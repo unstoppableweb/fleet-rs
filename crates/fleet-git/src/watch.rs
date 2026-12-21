@@ -247,13 +247,53 @@ fn strip_mirror_prefix<'a>(mirror: &Path, path: &'a Path) -> Option<Cow<'a, Path
     }
 }
 
+#[cfg(windows)]
+fn is_verbatim_path(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt as _;
+    let mut units = path.as_os_str().encode_wide();
+    matches!(
+        (units.next(), units.next(), units.next(), units.next()),
+        (Some(0x5C), Some(0x5C), Some(0x3F), Some(0x5C))
+    )
+}
+
+#[cfg(windows)]
+fn is_ref_lock_file(rel: &Path, verbatim: bool) -> bool {
+    let Some(raw) = rel.to_str() else {
+        return rel
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("lock"));
+    };
+    let leaf = if verbatim {
+        raw.rsplit('\\').next().unwrap_or("")
+    } else {
+        rel.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .trim_end_matches(['.', ' '])
+    };
+    leaf.rsplit_once('.')
+        .is_some_and(|(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case("lock"))
+}
+
+#[cfg(not(windows))]
+fn is_ref_lock_file(rel: &Path) -> bool {
+    rel.extension().is_some_and(|e| e == "lock")
+}
+
 #[cfg(test)]
 fn classify(mirror: &Path, path: &Path, layout: Layout) -> Option<Hit> {
     let rel = strip_mirror_prefix(mirror, path)?;
-    classify_rel(&rel, layout)
+    classify_rel(
+        &rel,
+        layout,
+        #[cfg(windows)]
+        is_verbatim_path(path),
+    )
 }
 
-fn classify_rel(rel: &Path, layout: Layout) -> Option<Hit> {
+fn classify_rel(rel: &Path, layout: Layout, #[cfg(windows)] verbatim: bool) -> Option<Hit> {
     let mut comps = rel.components().map(|c| c.as_os_str().to_str());
     match comps.next()?? {
         // The main checkout's git state lives in the common directory itself.
@@ -282,7 +322,15 @@ fn classify_rel(rel: &Path, layout: Layout) -> Option<Hit> {
             }
         }
         // Local commits only wake explicit comparison-base dependents.
-        "refs" if rel.extension().is_some_and(|e| e == "lock") => None,
+        "refs"
+            if is_ref_lock_file(
+                rel,
+                #[cfg(windows)]
+                verbatim,
+            ) =>
+        {
+            None
+        }
         "refs" if matches!(comps.next(), Some(Some("remotes"))) => Some(Hit::Refs),
         "refs" => {
             let raw = rel.to_str()?;
@@ -618,7 +666,12 @@ impl Shared {
                             p.overflow = true;
                             touched = true;
                         }
-                        match classify_rel(&rel, self.layout) {
+                        match classify_rel(
+                            &rel,
+                            self.layout,
+                            #[cfg(windows)]
+                            is_verbatim_path(path),
+                        ) {
                             Some(Hit::Worktree(name)) => {
                                 p.dirty.insert(name);
                                 touched = true;
@@ -1723,5 +1776,106 @@ mod tests {
                 Some(Cow::Owned(ref rel)) if rel == Path::new(r"worktrees\wt1\HEAD")
             ));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ref_lock_classification_matches_ntfs_verbatim_and_win32_rules() {
+        let mirror = Path::new(r"\\?\C:\m\p.git");
+        let lref = |s: &str| Some(Hit::LocalRef(CompactString::from(s)));
+
+        // Standard and uppercase .lock extensions are ignored on both verbatim and Win32 paths.
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"\\?\C:\m\p.git\refs\heads\main.lock"),
+                Layout::Mirror
+            ),
+            None
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"\\?\C:\m\p.git\refs\heads\main.LOCK"),
+                Layout::Mirror
+            ),
+            None
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"\\?\C:\m\p.git\refs\remotes\origin\main.LOCK"),
+                Layout::Mirror
+            ),
+            None
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"c:\m\p.git\refs\heads\main.LOCK"),
+                Layout::Mirror
+            ),
+            None
+        );
+
+        // Non-verbatim Win32 paths trim trailing dots and spaces, aliasing `.lock`.
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"c:\m\p.git\refs\heads\main.lock."),
+                Layout::Mirror
+            ),
+            None
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"c:\m\p.git\refs\heads\main.lock "),
+                Layout::Mirror
+            ),
+            None
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"c:\m\p.git\refs\remotes\origin\main.lock."),
+                Layout::Mirror
+            ),
+            None
+        );
+
+        // Verbatim paths keep literal trailing dots under NTFS rules.
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"\\?\C:\m\p.git\refs\heads\main.lock."),
+                Layout::Mirror
+            ),
+            lref("refs/heads/main.lock.")
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"\\?\C:\m\p.git\refs\heads\foo."),
+                Layout::Mirror
+            ),
+            lref("refs/heads/foo.")
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"\\?\C:\m\p.git\refs\heads\main.lock\."),
+                Layout::Mirror
+            ),
+            lref("refs/heads/main.lock/.")
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"c:\m\p.git\refs\heads\foo."),
+                Layout::Mirror
+            ),
+            lref("refs/heads/foo.")
+        );
     }
 }

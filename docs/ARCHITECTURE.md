@@ -4846,15 +4846,19 @@ updates instead:
   futures kill the whole process group. The runner keeps the leader unreaped
   until pipe handling ends. It checks ownership before each group signal
   because the system can reuse the group ID after the reap.
-  On Windows, each `git` child spawns
-  suspended (`CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`)
-  and is assigned to a per-invocation Job Object
-  (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) before its primary thread resumes (a
-  failed attach or resume terminates the job and kills and reaps the child);
-  timeouts, cancellations, pipe errors, bounded-output stops, and dropped
-  futures call `TerminateJobObject` and reap the child. At normal exit the Job
-  Object handle closes on `GroupGuard` drop and terminates surviving descendant
-  helpers in the job via `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+  On Windows, each `git` child spawns suspended (`CREATE_SUSPENDED |
+  CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`) on a blocking worker, is
+  assigned to a per-invocation Job Object
+  (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), and its primary thread is resumed
+  through the owned process handle only after assignment succeeds, verifying
+  that the suspend count reaches zero (a failed attach or resume terminates the
+  job and kills and reaps the child under the bounded reap limit); timeouts,
+  cancellations, pipe errors, bounded-output stops, and dropped futures
+  terminate the job and reap the child. At normal exit, closing the
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object handle on `GroupGuard` drop
+  intentionally ends any surviving descendant helper processes so background
+  helpers cannot hold checkout directory or repository file locks open on
+  Windows.
   The runner flushes stdin after it writes the input. It reports write and
   flush errors unless the pipe broke after git exited. A read error stops
   the call without waiting for the other pipe. When a NUL listing exceeds

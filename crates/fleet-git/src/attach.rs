@@ -71,12 +71,17 @@ pub struct PackedRefsCache {
 
 #[derive(Debug, PartialEq, Eq)]
 struct PackedRefsStamp {
+    #[cfg(not(windows))]
     mtime_ns: u128,
     size: u64,
     #[cfg(unix)]
     inode: u64,
     #[cfg(unix)]
     device: u64,
+    #[cfg(windows)]
+    last_write_time: i64,
+    #[cfg(windows)]
+    change_time: i64,
     #[cfg(windows)]
     volume_serial: u64,
     #[cfg(windows)]
@@ -105,21 +110,29 @@ impl PackedRefsStamp {
 
     #[cfg(windows)]
     fn read_file(file: &std::fs::File) -> Option<Self> {
-        let metadata = file.metadata().ok()?;
+        let basic = crate::win_job::file_basic_info(file).ok()?;
         let id = fleet_core::win_fs::file_identity(file).ok()?;
         let (volume_serial, file_id) = id.stable_id().ok()?;
-        (!id.is_dir() && !id.is_reparse_point()).then_some(Self {
-            mtime_ns: metadata
-                .modified()
-                .ok()?
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()?
-                .as_nanos(),
+        let reparse = id.is_reparse_point()
+            || (basic.file_attributes & fleet_core::win_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        (!id.is_dir() && !reparse).then_some(Self {
             size: id.size,
+            last_write_time: basic.last_write_time,
+            change_time: basic.change_time,
             volume_serial,
             file_id,
         })
     }
+}
+
+#[cfg(windows)]
+fn open_packed_refs_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
 }
 
 /// Reads a local branch's oid without starting git. A loose ref is checked
@@ -172,7 +185,7 @@ pub fn read_local_ref_oid(
     }
     #[cfg(windows)]
     {
-        let file = match std::fs::File::open(&packed) {
+        let file = match open_packed_refs_no_follow(&packed) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 cache.stamp = None;
@@ -990,17 +1003,111 @@ mod tests {
         let repo = fleet_home.join("worktrees").join("internal");
         std::fs::create_dir_all(&repo).unwrap();
         let runner = GitRunner::new(crate::RunnerConfig::default());
-        runner
-            .run(GitCall::new(["init", "-q"]).cwd(&repo))
-            .await
-            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            runner.run(GitCall::new(["init", "-q"]).cwd(&repo)),
+        )
+        .await
+        .expect("git init timed out")
+        .unwrap();
 
         let protected_root = std::fs::canonicalize(&fleet_home).unwrap();
         assert!(protected_root.to_string_lossy().starts_with(r"\\?\"));
 
-        let probed = probe(&runner, &repo, Priority::Interactive).await.unwrap();
+        let probed = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            probe(&runner, &repo, Priority::Interactive),
+        )
+        .await
+        .expect("probe timed out")
+        .unwrap();
         assert!(probed.common_dir.to_string_lossy().starts_with(r"\\?\"));
         assert!(probed.common_dir.starts_with(&protected_root));
         assert!(fleet_core::win_fs::strip_prefix_ci(&probed.common_dir, &protected_root).is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn packed_refs_rejects_reparse_point_without_following() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let common = tmp.path().join("common");
+        std::fs::create_dir_all(&common)?;
+        let target = tmp.path().join("external-packed-refs");
+        let oid = "c".repeat(40);
+        std::fs::write(&target, format!("{oid} refs/heads/main\n"))?;
+        let packed = common.join("packed-refs");
+        match std::os::windows::fs::symlink_file(&target, &packed) {
+            Ok(()) => {}
+            Err(err) if err.raw_os_error() == Some(1314) => {
+                eprintln!("skipping packed-refs symlink check: OS error 1314 (privilege not held)");
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        }
+
+        let mut cache = PackedRefsCache::default();
+        assert_eq!(
+            read_local_ref_oid(&common, "refs/heads/main", &mut cache),
+            None
+        );
+        assert_eq!(cache.parses, 0);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn packed_refs_change_time_invalidates_same_file_id_and_mtime() -> std::io::Result<()> {
+        use std::io::Write as _;
+
+        let tmp = tempfile::tempdir()?;
+        let common = tmp.path();
+        let packed = common.join("packed-refs");
+        let first = "a".repeat(40);
+        let second = "b".repeat(40);
+        std::fs::write(&packed, format!("{first} refs/heads/main\n"))?;
+
+        let orig_file = open_packed_refs_no_follow(&packed)?;
+        let orig_id = fleet_core::win_fs::file_identity(&orig_file)?;
+        let orig_basic = crate::win_job::file_basic_info(&orig_file)?;
+        drop(orig_file);
+
+        let mut cache = PackedRefsCache::default();
+        assert_eq!(
+            read_local_ref_oid(common, "refs/heads/main", &mut cache).as_deref(),
+            Some(first.as_str())
+        );
+        assert_eq!(cache.parses, 1);
+
+        // Overwrite in place with identical byte length, keeping the same FileId
+        // and keeping LastWriteTime equal while advancing ChangeTime.
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&packed)?;
+        writer.write_all(format!("{second} refs/heads/main\n").as_bytes())?;
+        writer.flush()?;
+        let updated_basic = crate::win_job::FileBasicInfo {
+            last_write_time: orig_basic.last_write_time,
+            change_time: orig_basic.change_time.saturating_add(10_000_000),
+            ..orig_basic
+        };
+        crate::win_job::set_file_basic_info(&writer, &updated_basic)?;
+        drop(writer);
+
+        let after_file = open_packed_refs_no_follow(&packed)?;
+        let after_id = fleet_core::win_fs::file_identity(&after_file)?;
+        let after_basic = crate::win_job::file_basic_info(&after_file)?;
+        drop(after_file);
+        assert_eq!(after_id.stable_id()?, orig_id.stable_id()?);
+        assert_eq!(after_id.size, orig_id.size);
+        assert_eq!(after_basic.last_write_time, orig_basic.last_write_time);
+        assert_ne!(after_basic.change_time, orig_basic.change_time);
+
+        assert_eq!(
+            read_local_ref_oid(common, "refs/heads/main", &mut cache).as_deref(),
+            Some(second.as_str())
+        );
+        assert_eq!(cache.parses, 2);
+        Ok(())
     }
 }
