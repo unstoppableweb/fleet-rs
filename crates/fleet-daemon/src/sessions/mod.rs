@@ -143,8 +143,14 @@ pub use turn_signal::{
 };
 
 pub(crate) type ModelEffort = (Option<CompactString>, Option<CompactString>);
-type SettingsCapture = Arc<std::sync::OnceLock<ModelEffort>>;
+type SettingsCapture = Arc<FollowupSettings>;
 type RetryRoute = (Option<u64>, Option<CompactString>);
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FollowupSettings {
+    pair: std::sync::OnceLock<ModelEffort>,
+    broker_effort: Option<CompactString>,
+}
 
 #[cfg(test)]
 pub(crate) static BEFORE_RESTORE_APPLY: std::sync::LazyLock<crate::test_gate::Gate> =
@@ -2039,7 +2045,10 @@ impl SessionManager {
                 None,
                 None,
                 (false, crate::ctx::OpenOrigin::Internal),
-                Some(Arc::new(expected.clone().into())),
+                Some(Arc::new(FollowupSettings {
+                    pair: expected.clone().into(),
+                    ..Default::default()
+                })),
                 Some(deadline),
             );
             match edit.await {
@@ -2183,12 +2192,16 @@ impl SessionManager {
     /// the change is stored, so a refusal changes nothing.
     pub(crate) async fn update_settings_guarded(
         &self,
-        id: SessionId,
+        row: &Session,
         model: Change<CompactString>,
         reasoning_effort: Change<CompactString>,
         guard: Option<crate::reach::SendGuard>,
     ) -> ServiceResult<(Session, Option<ModelEffort>)> {
-        let capture = SettingsCapture::default();
+        let id = row.id;
+        let capture = Arc::new(FollowupSettings {
+            broker_effort: row.reasoning_effort.clone(),
+            ..Default::default()
+        });
         let origin = (false, crate::ctx::OpenOrigin::Internal);
         let pair = Some(capture.clone());
         let effort = reasoning_effort;
@@ -2197,6 +2210,7 @@ impl SessionManager {
             .update_settings_from(id, model, effort, None, None, guard, origin, pair, None)
             .await?;
         let old = capture
+            .pair
             .get()
             .filter(|(name, level)| name != &row.model || level != &row.reasoning_effort);
         Ok((row, old.cloned()))

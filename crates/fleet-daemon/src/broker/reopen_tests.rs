@@ -18069,7 +18069,17 @@ async fn capacity_retry_keeps_settings_after_refusal() {
 
 #[tokio::test]
 async fn delegate_model_change_refuses_a_concurrent_incompatible_effort() {
-    use fleet_core::Change::{Keep, Set};
+    check_concurrent_effort(Some("low"), "max", "invalid_request").await;
+}
+
+#[tokio::test]
+async fn delegate_model_change_refuses_a_concurrent_compatible_effort() {
+    check_concurrent_effort(Some("low"), "high", "conflict").await;
+    check_concurrent_effort(None, "high", "conflict").await;
+}
+
+async fn check_concurrent_effort(initial: Option<&str>, replacement: &str, broker_code: &str) {
+    use fleet_core::Change::{self, Keep, Set};
 
     let rig = Rig::new().await;
     *rig.probe.advertise_speed.lock() = true;
@@ -18077,12 +18087,12 @@ async fn delegate_model_change_refuses_a_concurrent_incompatible_effort() {
     let child = rig.delegate(parent, "fake:chunks=1,steer=1", "!wait").await;
     let host = rig.kernel.broker.tool_host(parent);
     let sessions = &rig.kernel.sessions;
-    let set = |effort| sessions.update_settings(child, Keep, Set(effort), None, None);
+    let set = |effort| sessions.update_settings(child, Keep, effort, None, None);
     for (gate, code) in [
-        (&rig.inner().gates.retune_checked, "invalid_request"),
+        (&rig.inner().gates.retune_checked, broker_code),
         (sessions.before_settings_edit(), "conflict"),
     ] {
-        let before = set("low".into()).await.unwrap();
+        let before = set(Change::of(initial.map(Into::into))).await.unwrap();
         let (ready, resume) = gate.arm(child);
         let args = json!({"delegate": child, "message": "continue", "model": "fake-deep"});
         let followup = host.call(ToolCallCtx::default(), "fleet_delegate_message", args);
@@ -18091,7 +18101,7 @@ async fn delegate_model_change_refuses_a_concurrent_incompatible_effort() {
             result = tokio::time::timeout(WAIT, ready) => result.unwrap().unwrap(),
             _ = &mut followup => panic!("follow-up missed the gate for {code}"),
         }
-        set("max".into()).await.unwrap();
+        set(Set(replacement.into())).await.unwrap();
         resume.send(()).unwrap();
         let reply = followup.await;
         assert!(reply.is_error);
@@ -18099,7 +18109,7 @@ async fn delegate_model_change_refuses_a_concurrent_incompatible_effort() {
         assert_eq!(out["error"]["code"], code);
         let row = stored_session(&rig, child).await;
         assert_eq!(row.model, before.model);
-        assert_eq!(row.reasoning_effort.as_deref(), Some("max"));
+        assert_eq!(row.reasoning_effort.as_deref(), Some(replacement));
     }
     rig.kernel.shutdown().await;
 }

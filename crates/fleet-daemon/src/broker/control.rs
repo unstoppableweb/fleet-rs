@@ -762,7 +762,9 @@ impl Inner {
                         e.message
                     ))
                 })?;
-            #[cfg(test)]
+        }
+        #[cfg(test)]
+        if model.is_some() && effort.is_none() {
             self.gates.retune_checked.pause(row.id).await;
         }
         // A delegating agent never changes a delegate's autonomy.
@@ -770,7 +772,7 @@ impl Inner {
         let effort = effort.map_or(Change::Keep, Change::Set);
         let (updated, previous) = self
             .sessions
-            .update_settings_guarded(row.id, model, effort, guard)
+            .update_settings_guarded(row, model, effort, guard)
             .await?;
         Ok(Applied {
             previous,

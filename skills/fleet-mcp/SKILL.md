@@ -794,6 +794,10 @@ well: `fleet_delegate {model?, reasoning_effort?}` (alias `effort`) and
 effort, Fleet rejects it and lists the accepted levels. A model-only `fleet_session_set`
 keeps the current effort without a new check. A delegate retune or restore that changes
 the model checks the retained effort against that model.
+Fleet refuses the retune if that effort changes after the broker checks it.
+For a `delegate_retry_wait` restore, Fleet makes one initial attempt.
+Fleet retries at most three times, only for a stale snapshot, never for a permanent conflict.
+All attempts share one 30-second deadline to start the write. Provider capacity retries use a separate schedule.
 
 For `fleet_delegate`, supply exactly one of `prompt` or `prompt_file`.
 Use an absolute file path in your checkout or the system temp folder. Without a

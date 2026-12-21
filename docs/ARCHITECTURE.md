@@ -5653,8 +5653,9 @@ the `efforts` of a model the catalog lists with levels (the new model, else the
 row's, else the default one); an unlisted model or a listed one without levels
 gets no verdict. An ordinary model-only session edit keeps the current effort
 without a new check. A delegate retune or restore that changes the model checks
-the retained effort against that model. If the effort changes after validation,
-the serialized write returns `Conflict` instead of storing an unchecked pair.
+the retained effort against that model. The serialized retune checks the effort
+against both the broker and session snapshots, including an unset effort.
+A mismatch returns `Conflict` even if the new effort fits the model.
 
 `update_session_settings{id, model?, reasoning_effort?}` (null resets one)
 writes the row at once, through the same actor edit as a rename, and answers
@@ -9547,9 +9548,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     With `model` unset, Fleet retries on the harness default and cannot detect upstream default model changes.
     Fleet defers child reports and refuses parent follow-ups while the capacity retry is pending.
     On `delegate_retry_wait`, Fleet restores only the model and effort fields that the refused follow-up changed and that still have the applied value. Fleet does this only if the resulting pair passes validation. Other fields do not change.
-    Validation, retries and the wait for the actor share a 30-second deadline.
+    Fleet makes one restore attempt and retries at most three times, only for a stale settings snapshot.
+    Fleet never retries permanent conflicts. All attempts, including validation and the wait for the actor, share one 30-second deadline.
     Fleet starts no restore after that deadline. It waits for the result of a write that already started.
-    It waits 60, 120, 300, 600 and 600 s, plus less than 30 s each time.
+    For provider capacity retries, Fleet waits 60, 120, 300, 600 and 600 s, plus less than 30 s each time.
     Each retry adds a child notice. Fleet attempts the best-effort parent notice once per failed turn stamp
     and drops it on transcript write error: `Delegate <id> generation <n>: Capacity: retry <k>/5 in <seconds> s`.
     Fleet logs write errors. Notices do not wake the parent or affect retries. The parent gets one final result on completion or exhaustion

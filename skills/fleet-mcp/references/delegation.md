@@ -217,6 +217,7 @@ against that model. If the agent or model rejects the effort, `fleet_delegate_me
 returns `invalid_request` and sends or changes nothing. The delegate keeps values you
 omit and uses the new settings for later runs. The result echoes the effective `model`
 and `reasoning_effort` when you pass either.
+Fleet refuses a model-only retune if the retained effort changes after the broker checks it.
 
 By default, Fleet retries a failed Codex delegate turn if the provider message is exactly:
 `Selected model is at capacity. Please try a different model.` This does not apply to Claude or ACP.
@@ -234,7 +235,9 @@ The separate HTTP switch, `[daemon].delegate_retries`, defaults to `false`.
 
 While a delegate waits to retry, Fleet refuses new parent follow-ups with the retryable error `delegate_retry_wait`. Fleet leaves the follow-up unsent. You can send it again after the wait ends.
 On `delegate_retry_wait`, Fleet restores only the model and effort fields that the refused follow-up changed and that still have the applied value. Fleet does this only if the resulting pair passes validation. Other fields do not change.
-Fleet has 30 seconds to start the restore write, including validation and retries.
+Fleet makes one restore attempt and retries at most three times, only for a stale settings snapshot.
+Fleet never retries permanent conflicts. All attempts, including validation, share one 30-second deadline to start the write.
+Fleet does not use the provider capacity schedule for a restore.
 It waits for the result of a write that already started.
 During the wait, Fleet reports plain peer messages as accepted and queued.
 These messages and all previously queued peer mail stay queued after the wait ends.

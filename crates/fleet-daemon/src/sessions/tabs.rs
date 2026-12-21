@@ -128,12 +128,16 @@ impl ValidatedSettings {
         let restore = self.restore.is_some();
         let uses_model = patch.model.is_keep()
             && (patch.reasoning_effort.value().is_some() || patch.speed.is_some());
-        let uses_effort = patch.expected_pair.is_some() && patch.reasoning_effort.is_keep();
+        let retained = patch
+            .expected_pair
+            .as_ref()
+            .filter(|_| patch.reasoning_effort.is_keep());
         self.harness != row.harness
             || self.endpoint != row.endpoint
             || (restore || uses_model) && self.model != row.model
             || (restore || !patch.model.is_keep()) && self.speed != row.speed
-            || (restore || uses_effort) && self.reasoning_effort != row.reasoning_effort
+            || (restore || retained.is_some()) && self.reasoning_effort != row.reasoning_effort
+            || retained.is_some_and(|capture| capture.broker_effort != row.reasoning_effort)
     }
 }
 
@@ -154,7 +158,8 @@ impl RowPatch {
     }
 
     pub(super) fn narrow_restore(&mut self, row: &Session) -> bool {
-        let Some((model, effort)) = self.expected_pair.as_ref().and_then(|pair| pair.get()) else {
+        let Some((model, effort)) = self.expected_pair.as_ref().and_then(|edit| edit.pair.get())
+        else {
             return false;
         };
         if !self.model.is_keep() && model != &row.model {
@@ -236,8 +241,9 @@ impl RowPatch {
             }
             None => {}
         }
-        if let Some(pair) = &self.expected_pair {
-            pair.get_or_init(|| (row.model.clone(), row.reasoning_effort.clone()));
+        if let Some(edit) = &self.expected_pair {
+            edit.pair
+                .get_or_init(|| (row.model.clone(), row.reasoning_effort.clone()));
         }
         changed |= self.model.apply_to(&mut row.model);
         changed |= self.reasoning_effort.apply_to(&mut row.reasoning_effort);
