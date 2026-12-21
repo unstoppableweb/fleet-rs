@@ -6059,11 +6059,27 @@ mod tests {
             weak_before
         );
 
+        let us = current_user_sid_string().unwrap();
+        let junc_sd = sd_from_sddl(&format!("O:{us}D:P(A;OICI;FA;;;{us})")).unwrap();
         let junc = pdir.join("junc");
         create_test_junction(&junc, outside.path());
-        let junc_h = open_child_metadata_allow_reparse(&ph, OsStr::new("junc")).unwrap();
+        let junc_h = open_child_no_follow_raw(
+            &ph,
+            OsStr::new("junc"),
+            (
+                wfs::WRITE_DAC | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+                SHARE_ALL,
+                ChildDisposition::OpenExisting,
+                ChildKind::Directory,
+            ),
+        )
+        .unwrap();
+        apply_protected_dacl(junc_h.as_handle(), junc_sd.0).unwrap();
+        let (jsd, jowner, jdacl, jg) = query_security(&junc_h).unwrap();
+        verify_strict_owner_sid(jowner).unwrap();
+        verify_private_secinfo((jsd, jowner, jdacl), true, true).unwrap();
         let junc_before = test_sd_snapshot(&junc_h);
-        drop(junc_h);
+        drop((jg, junc_h));
         let j_err = move_private_child_into_with(
             (&ph, OsStr::new("junc"), None),
             (&ph, OsStr::new("junc_dst")),
@@ -6087,7 +6103,6 @@ mod tests {
         drop(junc_after);
         std::fs::remove_dir(&junc).unwrap();
 
-        let us = current_user_sid_string().unwrap();
         let nc = sd_from_sddl(&format!("O:{us}D:P(A;;FR;;;{us})(A;;FA;;;{us})")).unwrap();
         let priv_f = create_private_file_new_in(&ph, OsStr::new("keep_acl.bin")).unwrap();
         let priv_id = sid_of(&priv_f);
