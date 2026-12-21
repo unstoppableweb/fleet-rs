@@ -6,17 +6,15 @@ use std::collections::HashSet;
 use std::io;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::path::{Component, Path, PathBuf};
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-use std::time::Duration;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+use crate::error::HolderProcess;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use crate::error::ProcError;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::identity;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-use crate::identity::StartTime;
+use crate::identity::{self, StartTime};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::sys::{self, Sig};
 
@@ -24,12 +22,12 @@ use crate::sys::{self, Sig};
 const TERM_GRACE: Duration = Duration::from_secs(2);
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const TERM_POLL_INTERVAL: Duration = Duration::from_millis(50);
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const KILL_EXIT_GRACE: Duration = Duration::from_millis(500);
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const KILL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug, Clone, Copy)]
 struct ProcessIdentity {
     pid: u32,
@@ -110,16 +108,17 @@ fn canonicalize_path_or_missing_tail(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// Stop same-user processes whose cwd or executable is inside `path`.
+/// Check for or stop same-user processes whose cwd or executable is inside `path`.
 ///
-/// The checkout and each process path are canonicalized before component-wise
-/// comparison. The caller's process, its ancestors, and on Unix its process
-/// group are excluded. On Unix, matching processes receive SIGTERM, up to two
-/// seconds to exit, then SIGKILL. On Windows, matching same-SID processes are
-/// terminated after handle-verified creation-time and SID checks and waited
-/// under a shared exit grace deadline. Every termination is guarded by a fresh
-/// identity check, and the sweep fails if enumeration fails or any holder
-/// remains afterward.
+/// The caller's process, its verified ancestors, and on Unix its process group
+/// are excluded. On Unix, paths are canonicalized before component-wise
+/// comparison, and matching processes receive SIGTERM, up to two seconds to
+/// exit, then SIGKILL, returning [`ProcError::HoldersRemain`] if any remain.
+/// On Windows, this function detects same-user processes holding `path` by
+/// directory file identity without terminating them, returning
+/// [`ProcError::HoldersDetected`] with each holder's process ID and image name
+/// (Fleet-owned children inside Job Objects are stopped through their Job
+/// Object). The call fails if enumeration or ancestor verification fails.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub async fn sweep(path: &Path) -> crate::Result<()> {
     let path = path.to_path_buf();
@@ -143,44 +142,26 @@ pub async fn sweep(_path: &std::path::Path) -> crate::Result<()> {
 
 #[cfg(windows)]
 fn sweep_blocking(path: &Path) -> crate::Result<()> {
-    let checkout = std::fs::canonicalize(path).map_err(|source| ProcError::Io {
-        context: "canonicalizing worktree checkout",
-        source: io::Error::new(source.kind(), format!("{}: {source}", path.display())),
-    })?;
+    let checkout_id = platform::checkout_file_id(path)?;
     let excluded = platform::excluded_pids()?;
-    let current_user = platform::current_user_sid()?;
-    sweep_windows_with(
-        || platform::scan_holders(&checkout, &excluded, &current_user),
-        |process| platform::terminate_if_same(process, &current_user),
-        |handles| platform::wait_handles_shared_deadline(handles, KILL_EXIT_GRACE),
-    )
+    let current_identity = platform::current_token_identity()?;
+    sweep_windows_with(|| platform::scan_holders(checkout_id, &excluded, &current_identity))
 }
 
 #[cfg(windows)]
-fn sweep_windows_with<H>(
-    mut scan: impl FnMut() -> crate::Result<Vec<ProcessIdentity>>,
-    mut terminate: impl FnMut(&ProcessIdentity) -> Option<H>,
-    mut wait: impl FnMut(&[H]),
+fn sweep_windows_with(
+    mut scan: impl FnMut() -> crate::Result<Vec<HolderProcess>>,
 ) -> crate::Result<()> {
-    let initial = scan()?;
-    if !initial.is_empty() {
-        let mut terminated = Vec::with_capacity(initial.len());
-        for process in &initial {
-            if let Some(handle) = terminate(process) {
-                terminated.push(handle);
-            }
-        }
-        if !terminated.is_empty() {
-            wait(&terminated);
-        }
-    }
-
-    let remaining = scan()?;
-    if !remaining.is_empty() {
-        let mut pids: Vec<_> = remaining.into_iter().map(|process| process.pid).collect();
-        pids.sort_unstable();
-        pids.dedup();
-        return Err(ProcError::HoldersRemain { pids });
+    let mut holders = scan()?;
+    if !holders.is_empty() {
+        holders.sort_by(|a, b| {
+            a.pid
+                .cmp(&b.pid)
+                .then_with(|| a.image.is_none().cmp(&b.image.is_none()))
+                .then_with(|| a.image.cmp(&b.image))
+        });
+        holders.dedup_by_key(|holder| holder.pid);
+        return Err(ProcError::HoldersDetected { holders });
     }
     Ok(())
 }
@@ -1018,19 +999,24 @@ mod platform {
     };
     use std::path::{Path, PathBuf};
     use std::ptr;
-    use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
-        ERROR_NO_MORE_FILES, GetLastError, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+        ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DATA,
+        ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, GetLastError, HANDLE,
+        INVALID_HANDLE_VALUE, LUID, STILL_ACTIVE,
     };
-    use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
     #[cfg(test)]
     use windows_sys::Win32::Security::{CreateWellKnownSid, SECURITY_MAX_SID_SIZE, WinWorldSid};
     use windows_sys::Win32::Security::{
-        EqualSid, GetTokenInformation, IsValidSid, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        EqualSid, GetTokenInformation, IsValidSid, PSID, TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER,
+        TokenStatistics, TokenUser,
     };
-    use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+        OPEN_EXISTING, SYNCHRONIZE,
+    };
     #[cfg(target_pointer_width = "64")]
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -1040,16 +1026,15 @@ mod platform {
     #[cfg(target_pointer_width = "64")]
     use windows_sys::Win32::System::Threading::PROCESS_VM_READ;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW,
-        TerminateProcess, WaitForSingleObject,
+        GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_NATIVE,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
 
-    use crate::error::{ProcError, Result};
-    use crate::identity::{self, ParentChain, StartTime};
+    use crate::error::{HolderProcess, ProcError, Result};
+    use crate::identity::{self, ParentChain, ParentChainStop, StartTime};
     use crate::win_job;
 
-    use super::{ProcessIdentity, canonicalize_path_or_missing_tail};
+    use super::canonicalize_path_or_missing_tail;
 
     const SYSTEM_PID: u32 = 4;
     const ANCESTOR_WALK_DEPTH: usize = 64;
@@ -1121,7 +1106,35 @@ mod platform {
         ) -> i32;
     }
 
-    pub(super) enum UserSid {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub(super) struct FileId {
+        volume_serial: u32,
+        file_index: u64,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Containment {
+        Inside,
+        Outside,
+        Unknown,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct LogonId {
+        low: u32,
+        high: i32,
+    }
+
+    impl LogonId {
+        fn from_luid(luid: LUID) -> Self {
+            Self {
+                low: luid.LowPart,
+                high: luid.HighPart,
+            }
+        }
+    }
+
+    enum UserSid {
         // Backing buffer aligned for `TOKEN_USER`; `User.Sid` points inside it.
         Token(Vec<usize>),
         #[cfg(test)]
@@ -1146,6 +1159,18 @@ mod platform {
         }
     }
 
+    pub(super) struct TokenIdentity {
+        user_sid: UserSid,
+        logon_id: LogonId,
+    }
+
+    enum CwdRead {
+        Path(PathBuf),
+        Exited,
+        AccessDenied,
+        Unverified,
+    }
+
     pub(super) fn excluded_pids() -> Result<HashSet<u32>> {
         excluded_pids_from(
             std::process::id(),
@@ -1163,6 +1188,18 @@ mod platform {
                 source: io::Error::other("current process ancestor chain unavailable"),
             });
         };
+        if !matches!(
+            chain.stop,
+            ParentChainStop::Root | ParentChainStop::ParentGone
+        ) {
+            return Err(ProcError::Io {
+                context: "walking Windows ancestor chain",
+                source: io::Error::other(format!(
+                    "current process ancestor chain incomplete ({:?})",
+                    chain.stop
+                )),
+            });
+        }
         let mut excluded = HashSet::with_capacity(chain.chain.len() + 3);
         excluded.insert(0);
         excluded.insert(SYSTEM_PID);
@@ -1173,99 +1210,135 @@ mod platform {
         Ok(excluded)
     }
 
-    fn eq_wide_ci(a: &[u16], b: &[u16]) -> bool {
-        if a.len() != b.len() {
-            return false;
+    fn file_info_for_path(
+        path: &Path,
+        open_reparse_point: bool,
+    ) -> std::result::Result<BY_HANDLE_FILE_INFORMATION, u32> {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.is_empty() || wide.contains(&0) {
+            return Err(ERROR_INVALID_PARAMETER);
         }
-        if a.is_empty() {
-            return true;
+        wide.push(0);
+        let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+        if open_reparse_point {
+            flags |= FILE_FLAG_OPEN_REPARSE_POINT;
         }
-        let Ok(len) = i32::try_from(a.len()) else {
-            return false;
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        // SAFETY: `wide` is null-terminated UTF-16 alive for this call; access
+        // `0` requests metadata-only handle open with no data sharing lock.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0,
+                share,
+                ptr::null(),
+                OPEN_EXISTING,
+                flags,
+                ptr::null_mut(),
+            )
         };
-        // SAFETY: `a` and `b` both hold `len` valid UTF-16 code units for this call.
-        unsafe { CompareStringOrdinal(a.as_ptr(), len, b.as_ptr(), len, 1) == CSTR_EQUAL }
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            // SAFETY: Reads the thread-local Win32 error set by `CreateFileW`.
+            return Err(unsafe { GetLastError() });
+        }
+        // SAFETY: `CreateFileW` succeeded and returned an owned kernel handle.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
+        let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+        // SAFETY: `handle` is a valid file/directory handle and `info` is writable.
+        let ok =
+            unsafe { GetFileInformationByHandle(handle.as_raw_handle().cast(), info.as_mut_ptr()) };
+        if ok == 0 {
+            // SAFETY: Reads the thread-local Win32 error set by `GetFileInformationByHandle`.
+            return Err(unsafe { GetLastError() });
+        }
+        // SAFETY: `GetFileInformationByHandle` succeeded and initialized `info`.
+        Ok(unsafe { info.assume_init() })
     }
 
-    fn normalize_windows_wide(path: &Path) -> Vec<u16> {
-        let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
-        let sep = u16::from(b'\\');
-        let is_sep = |u: u16| u == sep || u == u16::from(b'/');
-        let eq_ascii = |slice: &[u16], lit: &[u8]| {
-            slice.len() == lit.len()
-                && slice
-                    .iter()
-                    .zip(lit)
-                    .all(|(&w, &b)| u8::try_from(w).is_ok_and(|c| c.eq_ignore_ascii_case(&b)))
-        };
-        let is_drive = |slice: &[u16]| {
-            slice.len() >= 2
-                && u8::try_from(slice[0]).is_ok_and(|c| c.is_ascii_alphabetic())
-                && slice[1] == u16::from(b':')
-        };
-
-        let mut wide = if raw.len() >= 8 && eq_ascii(&raw[..8], br"\\?\UNC\") {
-            let mut out = Vec::with_capacity(raw.len() - 6);
-            out.extend_from_slice(&[sep, sep]);
-            out.extend_from_slice(&raw[8..]);
-            out
-        } else if raw.len() >= 7
-            && eq_ascii(&raw[..4], br"\\?\")
-            && is_drive(&raw[4..])
-            && is_sep(raw[6])
-        {
-            raw[4..].to_vec()
-        } else {
-            raw
-        };
-
-        for unit in &mut wide {
-            if *unit == u16::from(b'/') {
-                *unit = sep;
-            }
+    fn file_id_from_info(info: &BY_HANDLE_FILE_INFORMATION) -> std::result::Result<FileId, u32> {
+        let file_index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        if info.dwVolumeSerialNumber == 0 || file_index == 0 {
+            return Err(ERROR_INVALID_DATA);
         }
-
-        // Collapse duplicate internal separators while keeping a leading `\\` UNC prefix.
-        let mut collapsed = Vec::with_capacity(wide.len());
-        let is_unc = wide.len() >= 2 && wide[0] == sep && wide[1] == sep;
-        let start = if is_unc {
-            collapsed.push(sep);
-            collapsed.push(sep);
-            2
-        } else {
-            0
-        };
-        for &unit in &wide[start..] {
-            if unit == sep && collapsed.last() == Some(&sep) {
-                continue;
-            }
-            collapsed.push(unit);
-        }
-
-        let keep_trailing_sep = |s: &[u16]| {
-            (s.len() == 3 && is_drive(s) && s[2] == sep) || (s.len() == 1 && s[0] == sep)
-        };
-        while collapsed.len() > 1
-            && collapsed.last() == Some(&sep)
-            && !keep_trailing_sep(&collapsed)
-        {
-            collapsed.pop();
-        }
-        collapsed
+        Ok(FileId {
+            volume_serial: info.dwVolumeSerialNumber,
+            file_index,
+        })
     }
 
-    pub(super) fn path_is_inside_checkout(path: &Path, checkout: &Path) -> bool {
-        let candidate = normalize_windows_wide(path);
-        let root = normalize_windows_wide(checkout);
-        if root.is_empty() || candidate.len() < root.len() {
-            return false;
+    fn file_id_for_path(path: &Path, open_reparse_point: bool) -> std::result::Result<FileId, u32> {
+        let info = file_info_for_path(path, open_reparse_point)?;
+        file_id_from_info(&info)
+    }
+
+    pub(super) fn checkout_file_id(path: &Path) -> Result<FileId> {
+        let canonical = std::fs::canonicalize(path).map_err(|source| ProcError::Io {
+            context: "canonicalizing worktree checkout",
+            source: io::Error::new(source.kind(), format!("{}: {source}", path.display())),
+        })?;
+        let info = file_info_for_path(&canonical, true).map_err(|code| ProcError::Io {
+            context: "querying checkout directory identity",
+            source: io::Error::from_raw_os_error(code.cast_signed()),
+        })?;
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            return Err(ProcError::Io {
+                context: "querying checkout directory identity",
+                source: io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{}: not a directory", path.display()),
+                ),
+            });
         }
-        let sep = u16::from(b'\\');
-        if root.last() == Some(&sep) {
-            return eq_wide_ci(&candidate[..root.len()], &root);
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(ProcError::Io {
+                context: "querying checkout directory identity",
+                source: io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{}: checkout path is a reparse point", path.display()),
+                ),
+            });
         }
-        eq_wide_ci(&candidate[..root.len()], &root)
-            && (candidate.len() == root.len() || candidate[root.len()] == sep)
+        file_id_from_info(&info).map_err(|code| ProcError::Io {
+            context: "querying checkout directory identity",
+            source: io::Error::from_raw_os_error(code.cast_signed()),
+        })
+    }
+
+    fn classify_path_against_checkout(path: &Path, checkout_id: FileId) -> Containment {
+        let Ok(resolved) = canonicalize_path_or_missing_tail(path) else {
+            return Containment::Unknown;
+        };
+        let mut probe = resolved.as_path();
+        let mut saw_existing = false;
+        loop {
+            match file_id_for_path(probe, false) {
+                Ok(id) => {
+                    if id == checkout_id {
+                        return Containment::Inside;
+                    }
+                    saw_existing = true;
+                }
+                Err(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) if !saw_existing => {}
+                Err(ERROR_ACCESS_DENIED) if saw_existing => {
+                    // `resolved` is canonical and `checkout_id` was opened
+                    // successfully by this process, so an unreadable ancestor
+                    // above an already-opened node cannot equal `checkout_id`.
+                }
+                Err(_) => return Containment::Unknown,
+            }
+            let Some(parent) = probe.parent() else {
+                break;
+            };
+            if parent == probe {
+                break;
+            }
+            probe = parent;
+        }
+        if saw_existing {
+            Containment::Outside
+        } else {
+            Containment::Unknown
+        }
     }
 
     fn open_process_raw(pid: u32, access: u32) -> std::result::Result<OwnedHandle, u32> {
@@ -1297,8 +1370,8 @@ mod platform {
     }
 
     fn handle_is_running(handle: BorrowedHandle<'_>, has_sync: bool) -> bool {
-        if has_sync {
-            return identity::handle_is_alive(handle);
+        if has_sync && !identity::handle_is_alive(handle) {
+            return false;
         }
         let mut code: u32 = 0;
         // SAFETY: `handle` is a valid process handle with
@@ -1311,7 +1384,7 @@ mod platform {
         code == still_active
     }
 
-    fn query_token_user_sid(process: HANDLE) -> std::result::Result<UserSid, u32> {
+    fn query_token_identity(process: HANDLE) -> std::result::Result<TokenIdentity, u32> {
         let mut raw_token: HANDLE = ptr::null_mut();
         // SAFETY: `process` is a valid process handle (or pseudo-handle) and
         // `raw_token` is a valid stack local receiving an owned token handle.
@@ -1335,16 +1408,17 @@ mod platform {
             )
         };
         if probe != 0 {
-            return Err(ERROR_INVALID_PARAMETER);
+            return Err(ERROR_INVALID_DATA);
         }
         // SAFETY: Reads the thread-local Win32 error set by `GetTokenInformation`.
         let err = unsafe { GetLastError() };
-        if err != ERROR_INSUFFICIENT_BUFFER
-            || usize::try_from(needed).unwrap_or(0) < size_of::<TOKEN_USER>()
-        {
+        if err != ERROR_INSUFFICIENT_BUFFER {
             return Err(err);
         }
-        let needed_usize = usize::try_from(needed).map_err(|_| ERROR_INVALID_PARAMETER)?;
+        if usize::try_from(needed).unwrap_or(0) < size_of::<TOKEN_USER>() {
+            return Err(ERROR_INVALID_DATA);
+        }
+        let needed_usize = usize::try_from(needed).map_err(|_| ERROR_INVALID_DATA)?;
         let words = needed_usize.div_ceil(size_of::<usize>());
         let mut buf = vec![0usize; words];
         let mut returned: u32 = 0;
@@ -1363,35 +1437,86 @@ mod platform {
             return Err(unsafe { GetLastError() });
         }
         if usize::try_from(returned).unwrap_or(0) < size_of::<TOKEN_USER>() {
-            return Err(ERROR_INVALID_PARAMETER);
+            return Err(ERROR_INVALID_DATA);
         }
         // SAFETY: `GetTokenInformation` succeeded and initialized `TOKEN_USER` at `buf`.
         let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
         // SAFETY: `sid` points into `buf` (or is null, which is rejected first).
         if sid.is_null() || unsafe { IsValidSid(sid) == 0 } {
-            return Err(ERROR_INVALID_PARAMETER);
+            return Err(ERROR_INVALID_DATA);
         }
-        Ok(UserSid::Token(buf))
+
+        let mut stats = MaybeUninit::<TOKEN_STATISTICS>::zeroed();
+        let stats_len =
+            u32::try_from(size_of::<TOKEN_STATISTICS>()).map_err(|_| ERROR_INVALID_DATA)?;
+        let mut stats_returned: u32 = 0;
+        // SAFETY: `token` is a valid `TOKEN_QUERY` handle and `stats` is writable
+        // for `stats_len` bytes.
+        let ok = unsafe {
+            GetTokenInformation(
+                token.as_raw_handle().cast(),
+                TokenStatistics,
+                stats.as_mut_ptr().cast(),
+                stats_len,
+                &raw mut stats_returned,
+            )
+        };
+        if ok == 0 {
+            // SAFETY: Reads the thread-local Win32 error set by `GetTokenInformation`.
+            return Err(unsafe { GetLastError() });
+        }
+        if usize::try_from(stats_returned).unwrap_or(0) < size_of::<TOKEN_STATISTICS>() {
+            return Err(ERROR_INVALID_DATA);
+        }
+        // SAFETY: `GetTokenInformation` succeeded and initialized `TOKEN_STATISTICS`.
+        let stats = unsafe { stats.assume_init() };
+
+        Ok(TokenIdentity {
+            user_sid: UserSid::Token(buf),
+            logon_id: LogonId::from_luid(stats.AuthenticationId),
+        })
     }
 
-    pub(super) fn current_user_sid() -> Result<UserSid> {
+    pub(super) fn current_token_identity() -> Result<TokenIdentity> {
         // SAFETY: `GetCurrentProcess` returns the pseudo-handle for the current process.
         let current = unsafe { GetCurrentProcess() };
-        query_token_user_sid(current).map_err(|code| ProcError::Io {
-            context: "querying current Windows user SID",
+        query_token_identity(current).map_err(|code| ProcError::Io {
+            context: "querying current Windows token identity",
             source: io::Error::from_raw_os_error(code.cast_signed()),
         })
     }
 
-    fn process_user_sid(handle: BorrowedHandle<'_>) -> std::result::Result<Option<UserSid>, u32> {
-        match query_token_user_sid(handle.as_raw_handle().cast()) {
-            Ok(sid) => Ok(Some(sid)),
+    fn process_token_identity(
+        handle: BorrowedHandle<'_>,
+    ) -> std::result::Result<Option<TokenIdentity>, u32> {
+        match query_token_identity(handle.as_raw_handle().cast()) {
+            Ok(identity) => Ok(Some(identity)),
             Err(ERROR_ACCESS_DENIED | ERROR_INVALID_PARAMETER) => Ok(None),
             Err(code) => Err(code),
         }
     }
 
-    fn snapshot_pids() -> Result<Vec<u32>> {
+    fn image_basename(path: &Path) -> Option<String> {
+        let name = path.file_name()?.to_string_lossy();
+        (!name.is_empty()).then(|| name.into_owned())
+    }
+
+    fn snapshot_image_name(entry: &PROCESSENTRY32W) -> Option<String> {
+        let end = entry
+            .szExeFile
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(entry.szExeFile.len());
+        if end == 0 {
+            return None;
+        }
+        let name = OsString::from_wide(&entry.szExeFile[..end])
+            .to_string_lossy()
+            .into_owned();
+        (!name.is_empty()).then_some(name)
+    }
+
+    fn snapshot_processes() -> Result<Vec<(u32, Option<String>)>> {
         // SAFETY: `CreateToolhelp32Snapshot` accepts integer flags and returns
         // either null, `INVALID_HANDLE_VALUE`, or a fresh owned snapshot handle.
         let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
@@ -1427,11 +1552,11 @@ mod platform {
             });
         }
 
-        let mut pids = Vec::new();
+        let mut processes = Vec::new();
         let mut seen = HashSet::new();
         loop {
             if seen.insert(entry.th32ProcessID) {
-                pids.push(entry.th32ProcessID);
+                processes.push((entry.th32ProcessID, snapshot_image_name(&entry)));
             }
             entry.dwSize = struct_size;
             // SAFETY: `snap` and `entry` remain valid for the iteration.
@@ -1448,10 +1573,11 @@ mod platform {
                 });
             }
         }
-        Ok(pids)
+        Ok(processes)
     }
 
-    fn query_process_image_path(handle: BorrowedHandle<'_>) -> Option<PathBuf> {
+    fn query_process_image_path(handle: BorrowedHandle<'_>, native: bool) -> Option<PathBuf> {
+        let flags = if native { PROCESS_NAME_NATIVE } else { 0 };
         let mut cap = INITIAL_IMAGE_NAME_CAP;
         while cap <= MAX_IMAGE_NAME_CAP {
             let mut buf = vec![0u16; cap];
@@ -1462,7 +1588,7 @@ mod platform {
             let ok = unsafe {
                 QueryFullProcessImageNameW(
                     handle.as_raw_handle().cast(),
-                    0,
+                    flags,
                     buf.as_mut_ptr(),
                     &raw mut len,
                 )
@@ -1472,7 +1598,13 @@ mod platform {
                 if written == 0 || written > buf.len() {
                     return None;
                 }
-                return Some(PathBuf::from(OsString::from_wide(&buf[..written])));
+                let raw = OsString::from_wide(&buf[..written]);
+                if native {
+                    let mut global = OsString::from(r"\\?\GLOBALROOT");
+                    global.push(raw);
+                    return Some(PathBuf::from(global));
+                }
+                return Some(PathBuf::from(raw));
             }
             // SAFETY: Reads the thread-local Win32 error set by `QueryFullProcessImageNameW`.
             let err = unsafe { GetLastError() };
@@ -1550,30 +1682,67 @@ mod platform {
     }
 
     #[cfg(target_pointer_width = "64")]
-    fn read_wow64_peb_cwd(handle: BorrowedHandle<'_>, peb32: usize) -> Option<PathBuf> {
-        let params_addr = peb32.checked_add(PEB32_PROCESS_PARAMETERS_OFFSET)?;
-        let params_ptr = usize::try_from(read_remote_u32(handle, params_addr)?).ok()?;
-        if params_ptr == 0 {
-            return None;
+    #[derive(Debug, PartialEq, Eq)]
+    enum Wow64CwdRead {
+        Path(PathBuf),
+        NotBootstrapped,
+        Unverified,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn resolve_wow64_cwd(
+        wow64_read: Wow64CwdRead,
+        read_peb64: impl FnOnce() -> Option<PathBuf>,
+    ) -> Option<PathBuf> {
+        match wow64_read {
+            Wow64CwdRead::Path(path) => Some(path),
+            Wow64CwdRead::NotBootstrapped => read_peb64(),
+            Wow64CwdRead::Unverified => None,
         }
-        let flags = read_remote_u32(handle, params_ptr.checked_add(PARAMS_FLAGS_OFFSET)?)?;
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn read_wow64_peb_cwd(handle: BorrowedHandle<'_>, peb32: usize) -> Wow64CwdRead {
+        let Some(params_addr) = peb32.checked_add(PEB32_PROCESS_PARAMETERS_OFFSET) else {
+            return Wow64CwdRead::Unverified;
+        };
+        let Some(raw_params_ptr) = read_remote_u32(handle, params_addr) else {
+            return Wow64CwdRead::Unverified;
+        };
+        let Ok(params_ptr) = usize::try_from(raw_params_ptr) else {
+            return Wow64CwdRead::Unverified;
+        };
+        if params_ptr == 0 {
+            return Wow64CwdRead::NotBootstrapped;
+        }
+        let Some(flags_addr) = params_ptr.checked_add(PARAMS_FLAGS_OFFSET) else {
+            return Wow64CwdRead::Unverified;
+        };
+        let Some(flags) = read_remote_u32(handle, flags_addr) else {
+            return Wow64CwdRead::Unverified;
+        };
         if (flags & RTL_USER_PROC_PARAMS_NORMALIZED) == 0 {
-            return None;
+            return Wow64CwdRead::Unverified;
         }
         let mut us_bytes = [0u8; size_of::<UnicodeString32>()];
-        let dos_path_addr = params_ptr.checked_add(PARAMS32_CURRENT_DIRECTORY_DOS_PATH_OFFSET)?;
+        let Some(dos_path_addr) =
+            params_ptr.checked_add(PARAMS32_CURRENT_DIRECTORY_DOS_PATH_OFFSET)
+        else {
+            return Wow64CwdRead::Unverified;
+        };
         if !read_remote_bytes(handle, dos_path_addr, &mut us_bytes) {
-            return None;
+            return Wow64CwdRead::Unverified;
         }
         let length = u16::from_ne_bytes([us_bytes[0], us_bytes[1]]);
         let maximum_length = u16::from_ne_bytes([us_bytes[2], us_bytes[3]]);
         let buffer = u32::from_ne_bytes([us_bytes[4], us_bytes[5], us_bytes[6], us_bytes[7]]);
-        read_remote_wide_string(
-            handle,
-            length,
-            maximum_length,
-            usize::try_from(buffer).ok()?,
-        )
+        let Ok(buffer_addr) = usize::try_from(buffer) else {
+            return Wow64CwdRead::Unverified;
+        };
+        match read_remote_wide_string(handle, length, maximum_length, buffer_addr) {
+            Some(path) => Wow64CwdRead::Path(path),
+            None => Wow64CwdRead::Unverified,
+        }
     }
 
     #[cfg(target_pointer_width = "64")]
@@ -1626,24 +1795,47 @@ mod platform {
     fn read_process_cwd(
         pid: u32,
         expected_start: StartTime,
-        current_user: &UserSid,
-    ) -> Option<PathBuf> {
+        current_identity: &TokenIdentity,
+    ) -> Result<CwdRead> {
         let base_access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ;
-        let (handle, has_sync) = open_process_with_sync_fallback(pid, base_access).ok()?;
-        if !handle_is_running(handle.as_handle(), has_sync) {
-            return None;
+        let (handle, has_sync) = match open_process_with_sync_fallback(pid, base_access) {
+            Ok(opened) => opened,
+            Err(ERROR_INVALID_PARAMETER) => return Ok(CwdRead::Exited),
+            Err(ERROR_ACCESS_DENIED) => return Ok(CwdRead::AccessDenied),
+            Err(code) => {
+                return Err(ProcError::Io {
+                    context: "opening Windows process for CWD inspection",
+                    source: io::Error::from_raw_os_error(code.cast_signed()),
+                });
+            }
+        };
+        if !handle_is_running(handle.as_handle(), has_sync)
+            || win_job::process_creation_time(handle.as_handle()).ok() != Some(expected_start)
+        {
+            return Ok(CwdRead::Exited);
         }
-        if win_job::process_creation_time(handle.as_handle()).ok() != Some(expected_start) {
-            return None;
+        let proc_identity = match process_token_identity(handle.as_handle()) {
+            Ok(Some(identity)) => identity,
+            Ok(None) => return Ok(CwdRead::AccessDenied),
+            Err(code) => {
+                return Err(ProcError::Io {
+                    context: "querying Windows process token identity",
+                    source: io::Error::from_raw_os_error(code.cast_signed()),
+                });
+            }
+        };
+        if !proc_identity.user_sid.equals(&current_identity.user_sid) {
+            return Ok(CwdRead::Exited);
         }
-        let sid = process_user_sid(handle.as_handle()).ok().flatten()?;
-        if !sid.equals(current_user) {
-            return None;
+        if proc_identity.logon_id != current_identity.logon_id {
+            return Ok(CwdRead::Unverified);
         }
 
         let mut wow64_peb: usize = 0;
         let mut ret_len = 0u32;
-        let wow64_len = u32::try_from(size_of::<usize>()).ok()?;
+        let Ok(wow64_len) = u32::try_from(size_of::<usize>()) else {
+            return Ok(CwdRead::Unverified);
+        };
         // SAFETY: `handle` is a valid process handle, class 26 is
         // `ProcessWow64Information`, and `wow64_peb` is a valid writable `usize`.
         let wow64_status = unsafe {
@@ -1655,45 +1847,46 @@ mod platform {
                 &raw mut ret_len,
             )
         };
-        if wow64_status < 0 {
-            return None;
-        }
-        let cwd = if wow64_peb != 0 {
-            read_wow64_peb_cwd(handle.as_handle(), wow64_peb)?
+        let cwd = if wow64_status < 0 || usize::try_from(ret_len).ok() != Some(size_of::<usize>()) {
+            None
+        } else if wow64_peb != 0 {
+            // Fall back to `PEB64` only while `PEB32` has not yet populated
+            // `ProcessParameters` during early WOW64 startup.
+            resolve_wow64_cwd(read_wow64_peb_cwd(handle.as_handle(), wow64_peb), || {
+                read_native64_peb_cwd(handle.as_handle())
+            })
         } else {
-            read_native64_peb_cwd(handle.as_handle())?
+            read_native64_peb_cwd(handle.as_handle())
         };
 
-        if !handle_is_running(handle.as_handle(), has_sync) {
-            return None;
+        if !handle_is_running(handle.as_handle(), has_sync)
+            || win_job::process_creation_time(handle.as_handle()).ok() != Some(expected_start)
+        {
+            return Ok(CwdRead::Exited);
         }
-        if win_job::process_creation_time(handle.as_handle()).ok() != Some(expected_start) {
-            return None;
-        }
-        Some(cwd)
+        Ok(match cwd {
+            Some(path) => CwdRead::Path(path),
+            None => CwdRead::Unverified,
+        })
     }
 
     #[cfg(not(target_pointer_width = "64"))]
     fn read_process_cwd(
         _pid: u32,
         _expected_start: StartTime,
-        _current_user: &UserSid,
-    ) -> Option<PathBuf> {
-        None
-    }
-
-    fn canonicalize_candidate_path(path: PathBuf) -> PathBuf {
-        canonicalize_path_or_missing_tail(&path).unwrap_or(path)
+        _current_identity: &TokenIdentity,
+    ) -> Result<CwdRead> {
+        Ok(CwdRead::Unverified)
     }
 
     pub(super) fn scan_holders(
-        checkout: &Path,
+        checkout_id: FileId,
         excluded: &HashSet<u32>,
-        current_user: &UserSid,
-    ) -> Result<Vec<ProcessIdentity>> {
-        let pids = snapshot_pids()?;
+        current_identity: &TokenIdentity,
+    ) -> Result<Vec<HolderProcess>> {
+        let processes = snapshot_processes()?;
         let mut holders = Vec::new();
-        for pid in pids {
+        for (pid, snapshot_image) in processes {
             if excluded.contains(&pid) {
                 continue;
             }
@@ -1717,70 +1910,62 @@ mod platform {
             if start_time == 0 {
                 continue;
             }
-            let Ok(Some(proc_sid)) = process_user_sid(handle.as_handle()) else {
-                continue;
+            let proc_identity = match process_token_identity(handle.as_handle()) {
+                Ok(Some(identity)) => identity,
+                Ok(None) => continue,
+                Err(code) => {
+                    return Err(ProcError::Io {
+                        context: "querying Windows process token identity",
+                        source: io::Error::from_raw_os_error(code.cast_signed()),
+                    });
+                }
             };
-            if !proc_sid.equals(current_user) {
+            if !proc_identity.user_sid.equals(&current_identity.user_sid) {
                 continue;
             }
 
-            let exe_matches = query_process_image_path(handle.as_handle())
-                .map(canonicalize_candidate_path)
-                .is_some_and(|exe| path_is_inside_checkout(&exe, checkout));
-            if exe_matches {
+            let same_logon = proc_identity.logon_id == current_identity.logon_id;
+            let exe_path = query_process_image_path(handle.as_handle(), !same_logon);
+            let image = exe_path
+                .as_deref()
+                .and_then(image_basename)
+                .or(snapshot_image);
+            let exe_state = exe_path.as_deref().map_or(Containment::Unknown, |exe| {
+                classify_path_against_checkout(exe, checkout_id)
+            });
+            if matches!(exe_state, Containment::Inside | Containment::Unknown) {
                 if handle_is_running(handle.as_handle(), has_sync)
                     && win_job::process_creation_time(handle.as_handle()).ok() == Some(start_time)
                 {
-                    holders.push(ProcessIdentity { pid, start_time });
+                    holders.push(HolderProcess { pid, image });
                 }
                 continue;
             }
 
             drop(handle);
 
-            let cwd_matches = read_process_cwd(pid, start_time, current_user)
-                .map(canonicalize_candidate_path)
-                .is_some_and(|cwd| path_is_inside_checkout(&cwd, checkout));
-            if cwd_matches {
-                holders.push(ProcessIdentity { pid, start_time });
+            match read_process_cwd(pid, start_time, current_identity)? {
+                CwdRead::Exited => {}
+                CwdRead::AccessDenied => {
+                    // A same-user process with a stricter DACL or higher
+                    // integrity level (such as UIAccess or elevated helpers)
+                    // denies `PROCESS_VM_READ`. Its executable was already
+                    // checked above; refusing here would make every checkout
+                    // reuse on a desktop workstation fail.
+                    tracing::debug!(pid, "process CWD is not readable; skipped");
+                }
+                CwdRead::Unverified => {
+                    holders.push(HolderProcess { pid, image });
+                }
+                CwdRead::Path(cwd) => match classify_path_against_checkout(&cwd, checkout_id) {
+                    Containment::Inside | Containment::Unknown => {
+                        holders.push(HolderProcess { pid, image });
+                    }
+                    Containment::Outside => {}
+                },
             }
         }
         Ok(holders)
-    }
-
-    pub(super) fn terminate_if_same(
-        process: &ProcessIdentity,
-        current_user: &UserSid,
-    ) -> Option<OwnedHandle> {
-        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE;
-        let handle = open_process_raw(process.pid, access).ok()?;
-        if !identity::handle_is_alive(handle.as_handle()) {
-            return None;
-        }
-        if win_job::process_creation_time(handle.as_handle()).ok() != Some(process.start_time) {
-            return None;
-        }
-        let sid = process_user_sid(handle.as_handle()).ok().flatten()?;
-        if !sid.equals(current_user) {
-            return None;
-        }
-        // SAFETY: `handle` is an owned process handle with `PROCESS_TERMINATE`
-        // verified for liveness, creation time, and user SID immediately above.
-        let _ = unsafe { TerminateProcess(handle.as_raw_handle().cast(), 1) };
-        Some(handle)
-    }
-
-    pub(super) fn wait_handles_shared_deadline(handles: &[OwnedHandle], grace: Duration) {
-        let deadline = Instant::now() + grace;
-        for handle in handles {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            let timeout_ms = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX);
-            // SAFETY: `handle` is a valid owned process handle opened with `SYNCHRONIZE`.
-            let _ = unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), timeout_ms) };
-        }
     }
 
     #[cfg(test)]
@@ -1788,7 +1973,7 @@ mod platform {
         use super::*;
         use std::os::windows::process::CommandExt as _;
         use std::process::{Child, Command, Stdio};
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
 
         struct ChildGuard(Option<Child>);
 
@@ -1805,17 +1990,17 @@ mod platform {
                 self.0.as_mut().expect("child present").try_wait()
             }
 
-            fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
-                self.0.as_mut().expect("child present").wait()
+            fn stop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
             }
         }
 
         impl Drop for ChildGuard {
             fn drop(&mut self) {
-                if let Some(mut child) = self.0.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
+                self.stop();
             }
         }
 
@@ -1825,16 +2010,22 @@ mod platform {
             root.join("System32").join("findstr.exe")
         }
 
-        fn spawn_blocker(program: &Path, cwd: &Path) -> ChildGuard {
+        fn syswow64_findstr_path() -> PathBuf {
+            let root = std::env::var_os("SystemRoot")
+                .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+            root.join("SysWOW64").join("findstr.exe")
+        }
+
+        fn spawn_waiter(program: &Path, cwd: &Path) -> ChildGuard {
             let child = Command::new(program)
                 .arg("$^")
                 .current_dir(cwd)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
+                .creation_flags(DETACHED_PROCESS)
                 .spawn()
-                .expect("spawn blocking helper");
+                .expect("spawn waiting helper");
             ChildGuard::new(child)
         }
 
@@ -1856,259 +2047,419 @@ mod platform {
         }
 
         #[test]
-        fn windows_path_containment_matrix() {
-            let checkout = Path::new("\\\\?\\C:\\Work\\Caf\u{00e9}\\wt");
-            assert!(path_is_inside_checkout(
-                Path::new("C:\\Work\\Caf\u{00e9}\\wt"),
-                checkout
-            ));
-            assert!(path_is_inside_checkout(
-                Path::new("c:/WORK/CAF\u{00c9}/WT/sub/file.exe"),
-                checkout
-            ));
-            assert!(path_is_inside_checkout(
-                Path::new("\\\\?\\c:\\work\\caf\u{00c9}\\wt\\"),
-                checkout
-            ));
-            assert!(!path_is_inside_checkout(
-                Path::new("C:\\Work\\Caf\u{00e9}\\wt2"),
-                checkout
-            ));
-            assert!(!path_is_inside_checkout(
-                Path::new("C:\\Work\\Caf\u{00e9}\\wt2\\sub"),
-                checkout
-            ));
+        fn windows_file_id_containment_distinguishes_siblings_and_follows_ancestors() {
+            let parent = tempfile::tempdir().expect("parent tempdir");
+            let checkout = parent.path().join("wt");
+            let nested = checkout.join("sub").join("deep");
+            let sibling = parent.path().join("wt2");
+            let sibling_nested = sibling.join("sub");
+            std::fs::create_dir_all(&nested).expect("create nested dir");
+            std::fs::create_dir_all(&sibling_nested).expect("create sibling dir");
 
-            let drive_root = Path::new(r"\\?\C:\");
-            assert!(path_is_inside_checkout(Path::new(r"c:\"), drive_root));
-            assert!(path_is_inside_checkout(
-                Path::new(r"C:\any\sub"),
-                drive_root
-            ));
-            assert!(!path_is_inside_checkout(Path::new(r"D:\any"), drive_root));
+            let checkout_id = checkout_file_id(&checkout).expect("checkout file id");
+            let sibling_id = checkout_file_id(&sibling).expect("sibling file id");
+            assert_ne!(checkout_id, sibling_id);
 
-            let unc_checkout = Path::new(r"\\?\UNC\server\share\wt");
-            assert!(path_is_inside_checkout(
-                Path::new(r"\\SERVER\SHARE\WT\nested"),
-                unc_checkout
-            ));
-            assert!(!path_is_inside_checkout(
-                Path::new(r"\\SERVER\SHARE\WT2\nested"),
-                unc_checkout
-            ));
-            assert!(path_is_inside_checkout(
-                Path::new(r"\\SERVER\SHARE\nested"),
-                Path::new(r"\\?\UNC\server\share\")
-            ));
-            assert!(path_is_inside_checkout(
-                Path::new(r"\\server\share"),
-                Path::new(r"\\?\UNC\server\share\")
-            ));
-            assert!(path_is_inside_checkout(
-                Path::new(r"\\?\UNC\server\share\"),
-                Path::new(r"\\server\share")
-            ));
-            assert!(!path_is_inside_checkout(
-                Path::new(r"\\SERVER\SHARE2\nested"),
-                Path::new(r"\\?\UNC\server\share\")
-            ));
-            assert!(!path_is_inside_checkout(
-                Path::new(r"\\server\share2\nested"),
-                Path::new(r"\\server\share")
-            ));
+            assert_eq!(
+                classify_path_against_checkout(&checkout, checkout_id),
+                Containment::Inside
+            );
+            assert_eq!(
+                classify_path_against_checkout(&nested, checkout_id),
+                Containment::Inside
+            );
+            assert_eq!(
+                classify_path_against_checkout(
+                    &checkout.join("deleted_sub").join("nested"),
+                    checkout_id
+                ),
+                Containment::Inside
+            );
+            assert_eq!(
+                classify_path_against_checkout(&sibling, checkout_id),
+                Containment::Outside
+            );
+            assert_eq!(
+                classify_path_against_checkout(&sibling_nested, checkout_id),
+                Containment::Outside
+            );
+            assert_eq!(
+                classify_path_against_checkout(parent.path(), checkout_id),
+                Containment::Outside
+            );
+            assert_eq!(
+                classify_path_against_checkout(Path::new("relative_nonexistent_path"), checkout_id),
+                Containment::Unknown
+            );
 
-            // Canonicalizing a path whose tail no longer exists keeps containment.
-            let dir = tempfile::tempdir().expect("tempdir");
-            let canon_root = dir.path().canonicalize().expect("canonicalize tempdir");
-            let missing_tail = dir.path().join("deleted_sub").join("nested");
-            let resolved =
-                canonicalize_path_or_missing_tail(&missing_tail).expect("resolve missing tail");
-            assert!(path_is_inside_checkout(&resolved, &canon_root));
+            let regular_file = parent.path().join("marker.txt");
+            std::fs::write(&regular_file, b"x").expect("write marker file");
+            assert!(
+                checkout_file_id(&regular_file).is_err(),
+                "regular file must not qualify as checkout directory"
+            );
+
+            // SAFETY: Zeroed `BY_HANDLE_FILE_INFORMATION` is plain data representing a synthetic zero file ID.
+            let zero_info: BY_HANDLE_FILE_INFORMATION =
+                unsafe { MaybeUninit::zeroed().assume_init() };
+            assert_eq!(file_id_from_info(&zero_info), Err(ERROR_INVALID_DATA));
+
+            let mut zero_vol = zero_info;
+            zero_vol.nFileIndexLow = 1;
+            assert_eq!(file_id_from_info(&zero_vol), Err(ERROR_INVALID_DATA));
+
+            let mut zero_index = zero_info;
+            zero_index.dwVolumeSerialNumber = 1;
+            assert_eq!(file_id_from_info(&zero_index), Err(ERROR_INVALID_DATA));
+
+            let mut valid_info = zero_info;
+            valid_info.dwVolumeSerialNumber = 1;
+            valid_info.nFileIndexLow = 1;
+            assert_eq!(
+                file_id_from_info(&valid_info),
+                Ok(FileId {
+                    volume_serial: 1,
+                    file_index: 1,
+                })
+            );
         }
 
-        fn syswow64_findstr_path() -> PathBuf {
-            let root = std::env::var_os("SystemRoot")
-                .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-            root.join("SysWOW64").join("findstr.exe")
+        #[cfg(target_pointer_width = "64")]
+        #[test]
+        fn windows_wow64_cwd_fallback_only_before_peb32_bootstrap() {
+            let peb32_path = PathBuf::from(r"C:\work\peb32");
+            let peb64_path = PathBuf::from(r"C:\work\peb64");
+
+            assert_eq!(
+                resolve_wow64_cwd(Wow64CwdRead::Path(peb32_path.clone()), || {
+                    panic!("PEB64 fallback must not run when PEB32 returned a path")
+                }),
+                Some(peb32_path)
+            );
+            assert_eq!(
+                resolve_wow64_cwd(Wow64CwdRead::NotBootstrapped, || Some(peb64_path.clone())),
+                Some(peb64_path)
+            );
+            assert_eq!(
+                resolve_wow64_cwd(Wow64CwdRead::Unverified, || {
+                    panic!("PEB64 fallback must not run after PEB32 bootstrap fails")
+                }),
+                None
+            );
         }
 
         #[tokio::test]
-        async fn windows_cwd_holder_sweep_stops_holder_and_keeps_outside_sibling() {
+        async fn windows_cwd_holder_detect_refuses_without_terminating_and_names_pid_and_image() {
             let checkout_dir = tempfile::tempdir().expect("checkout tempdir");
             let outside_dir = tempfile::tempdir().expect("outside tempdir");
             let findstr = system_findstr_path();
 
-            let mut holder = spawn_blocker(&findstr, checkout_dir.path());
+            let mut holder = spawn_waiter(&findstr, checkout_dir.path());
+            let holder_pid = holder.id();
             let wow64_path = syswow64_findstr_path();
             let mut wow64_holder = wow64_path
                 .is_file()
-                .then(|| spawn_blocker(&wow64_path, checkout_dir.path()));
-            let mut bystander = spawn_blocker(&findstr, outside_dir.path());
+                .then(|| spawn_waiter(&wow64_path, checkout_dir.path()));
+            let wow64_pid = wow64_holder.as_ref().map(ChildGuard::id);
+            let mut bystander = spawn_waiter(&findstr, outside_dir.path());
+            let bystander_pid = bystander.id();
 
-            super::super::sweep(checkout_dir.path())
+            let err = super::super::sweep(checkout_dir.path())
                 .await
-                .expect("sweep checkout");
+                .expect_err("active holders must refuse removal");
+            let rendered = err.to_string();
+            match &err {
+                ProcError::HoldersDetected { holders } => {
+                    assert!(
+                        holders.iter().any(|entry| {
+                            entry.pid == holder_pid
+                                && entry
+                                    .image
+                                    .as_deref()
+                                    .is_some_and(|name| name.eq_ignore_ascii_case("findstr.exe"))
+                        }),
+                        "missing 64-bit holder {holder_pid} in {holders:?}"
+                    );
+                    if let Some(pid) = wow64_pid {
+                        assert!(
+                            holders.iter().any(|entry| {
+                                entry.pid == pid
+                                    && entry.image.as_deref().is_some_and(|name| {
+                                        name.eq_ignore_ascii_case("findstr.exe")
+                                    })
+                            }),
+                            "missing WOW64 holder {pid} in {holders:?}"
+                        );
+                        assert!(
+                            rendered.contains(&pid.to_string()),
+                            "rendered error missing WOW64 pid {pid}: {rendered}"
+                        );
+                    }
+                    assert!(
+                        holders.iter().all(|entry| entry.pid != bystander_pid),
+                        "outside sibling {bystander_pid} must not be reported: {holders:?}"
+                    );
+                }
+                other => panic!("expected HoldersDetected, got {other:?}"),
+            }
+            assert!(
+                rendered.contains(&holder_pid.to_string()),
+                "rendered error missing holder pid {holder_pid}: {rendered}"
+            );
+            assert!(
+                rendered.to_ascii_lowercase().contains("findstr.exe"),
+                "rendered error missing image name: {rendered}"
+            );
 
-            let holder_status = holder.wait().expect("wait terminated holder");
-            assert!(!holder_status.success());
-            if let Some(mut wow64) = wow64_holder.take() {
-                let wow64_status = wow64.wait().expect("wait terminated WOW64 holder");
-                assert!(!wow64_status.success());
+            assert!(
+                holder.try_wait().expect("poll 64-bit holder").is_none(),
+                "64-bit holder must stay alive after detect-and-refuse"
+            );
+            if let Some(wow64) = wow64_holder.as_mut() {
+                assert!(
+                    wow64.try_wait().expect("poll WOW64 holder").is_none(),
+                    "WOW64 holder must stay alive after detect-and-refuse"
+                );
             }
             assert!(
                 bystander.try_wait().expect("poll bystander").is_none(),
                 "outside sibling must stay alive"
             );
+
+            holder.stop();
+            if let Some(mut wow64) = wow64_holder.take() {
+                wow64.stop();
+            }
+
+            super::super::sweep(checkout_dir.path())
+                .await
+                .expect("sweep with only outside sibling must succeed");
+            assert!(
+                bystander
+                    .try_wait()
+                    .expect("poll bystander after clear")
+                    .is_none(),
+                "outside sibling must remain alive"
+            );
         }
 
         #[tokio::test]
-        async fn windows_executable_inside_checkout_holder_sweep() {
+        async fn windows_executable_inside_checkout_refuses_without_terminating() {
             let checkout_dir = tempfile::tempdir().expect("checkout tempdir");
             let outside_dir = tempfile::tempdir().expect("outside tempdir");
             let copied_exe = checkout_dir.path().join("findstr.exe");
             std::fs::copy(system_findstr_path(), &copied_exe).expect("copy findstr.exe");
 
-            let mut exe_holder = spawn_blocker(&copied_exe, outside_dir.path());
-            let mut bystander = spawn_blocker(&system_findstr_path(), outside_dir.path());
+            let mut exe_holder = spawn_waiter(&copied_exe, outside_dir.path());
+            let exe_pid = exe_holder.id();
+            let mut bystander = spawn_waiter(&system_findstr_path(), outside_dir.path());
+            let bystander_pid = bystander.id();
 
-            super::super::sweep(checkout_dir.path())
+            let err = super::super::sweep(checkout_dir.path())
                 .await
-                .expect("sweep exe holder");
-
-            let status = exe_holder.wait().expect("wait terminated exe holder");
-            assert!(!status.success());
+                .expect_err("executable inside checkout must refuse removal");
+            match &err {
+                ProcError::HoldersDetected { holders } => {
+                    assert!(
+                        holders.iter().any(|entry| {
+                            entry.pid == exe_pid
+                                && entry
+                                    .image
+                                    .as_deref()
+                                    .is_some_and(|name| name.eq_ignore_ascii_case("findstr.exe"))
+                        }),
+                        "missing executable holder {exe_pid} in {holders:?}"
+                    );
+                    assert!(
+                        holders.iter().all(|entry| entry.pid != bystander_pid),
+                        "outside bystander {bystander_pid} must not be reported: {holders:?}"
+                    );
+                }
+                other => panic!("expected HoldersDetected, got {other:?}"),
+            }
+            assert!(
+                exe_holder.try_wait().expect("poll exe holder").is_none(),
+                "executable holder must stay alive after detect-and-refuse"
+            );
             assert!(
                 bystander.try_wait().expect("poll bystander").is_none(),
                 "outside bystander must stay alive"
             );
+
+            exe_holder.stop();
+            super::super::sweep(checkout_dir.path())
+                .await
+                .expect("sweep after stopping exe holder must succeed");
         }
 
         #[test]
-        fn windows_mismatched_sid_never_discovers_or_terminates_child() {
+        fn windows_mismatched_sid_ignored_and_mismatched_logon_session_fails_closed() {
             let checkout_dir = tempfile::tempdir().expect("checkout tempdir");
-            let checkout = checkout_dir.path().canonicalize().expect("canonicalize");
-            let mut child = spawn_blocker(&system_findstr_path(), checkout_dir.path());
-            let pid = child.id();
-            let start_time = identity::process_start_time(pid).expect("child start time");
+            let outside_dir = tempfile::tempdir().expect("outside tempdir");
+            let checkout_id = checkout_file_id(checkout_dir.path()).expect("checkout file id");
+            let mut holder = spawn_waiter(&system_findstr_path(), checkout_dir.path());
+            let mut outside = spawn_waiter(&system_findstr_path(), outside_dir.path());
+            let holder_pid = holder.id();
+            let outside_pid = outside.id();
             let excluded = excluded_pids().expect("excluded pids");
-            let other_sid = world_sid();
+            let current = current_token_identity().expect("current token identity");
 
-            let found =
-                scan_holders(&checkout, &excluded, &other_sid).expect("scan with mismatched SID");
+            let other_user = TokenIdentity {
+                user_sid: world_sid(),
+                logon_id: current.logon_id,
+            };
+            let found_other_user =
+                scan_holders(checkout_id, &excluded, &other_user).expect("scan other SID");
             assert!(
-                found.iter().all(|proc| proc.pid != pid),
-                "mismatched SID must not discover owned child"
+                found_other_user.iter().all(|entry| entry.pid != holder_pid),
+                "mismatched SID must not report holder"
+            );
+
+            let other_session = TokenIdentity {
+                user_sid: current.user_sid,
+                logon_id: LogonId {
+                    low: current.logon_id.low.wrapping_add(1),
+                    high: current.logon_id.high,
+                },
+            };
+            let found_other_session = scan_holders(checkout_id, &excluded, &other_session)
+                .expect("scan mismatched logon session");
+            assert!(
+                found_other_session.iter().any(|entry| {
+                    entry.pid == outside_pid
+                        && entry
+                            .image
+                            .as_deref()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("findstr.exe"))
+                }),
+                "same-user different-logon process {outside_pid} must fail closed: {found_other_session:?}"
+            );
+
+            assert!(
+                holder.try_wait().expect("poll holder").is_none(),
+                "holder must remain alive"
             );
             assert!(
-                terminate_if_same(&ProcessIdentity { pid, start_time }, &other_sid).is_none(),
-                "mismatched SID must refuse termination"
-            );
-            assert!(
-                child.try_wait().expect("poll child").is_none(),
-                "child must remain alive after mismatched-SID check"
+                outside.try_wait().expect("poll outside").is_none(),
+                "outside child must remain alive"
             );
         }
 
         #[test]
-        fn windows_reused_pid_creation_time_mismatch_refuses_and_match_terminates() {
-            let checkout_dir = tempfile::tempdir().expect("checkout tempdir");
-            let mut child = spawn_blocker(&system_findstr_path(), checkout_dir.path());
-            let pid = child.id();
-            let real_start = identity::process_start_time(pid).expect("child start time");
-            let current_user = current_user_sid().expect("current user SID");
+        fn windows_caller_and_ancestors_excluded_and_incomplete_chain_fails_closed() {
+            let self_pid = std::process::id();
+            let err_none = excluded_pids_from(self_pid, None).unwrap_err();
+            assert!(matches!(err_none, ProcError::Io { .. }), "{err_none:?}");
 
-            let wrong_identity = ProcessIdentity {
-                pid,
-                start_time: real_start.wrapping_add(1),
-            };
+            let err_incomplete = excluded_pids_from(
+                self_pid,
+                Some((
+                    1,
+                    ParentChain {
+                        chain: vec![(10, 1)],
+                        stop: ParentChainStop::Incomplete,
+                    },
+                )),
+            )
+            .unwrap_err();
             assert!(
-                terminate_if_same(&wrong_identity, &current_user).is_none(),
-                "creation-time mismatch must refuse termination"
-            );
-            assert!(
-                child
-                    .try_wait()
-                    .expect("poll child after mismatch")
-                    .is_none(),
-                "child must remain alive after creation-time mismatch"
+                matches!(err_incomplete, ProcError::Io { .. }),
+                "{err_incomplete:?}"
             );
 
-            let right_identity = ProcessIdentity {
-                pid,
-                start_time: real_start,
-            };
-            let handle = terminate_if_same(&right_identity, &current_user)
-                .expect("matching identity must terminate child");
-            wait_handles_shared_deadline(&[handle], super::super::KILL_EXIT_GRACE);
-            let status = child.wait().expect("wait terminated child");
-            assert!(!status.success());
-        }
+            let err_denied = excluded_pids_from(
+                self_pid,
+                Some((
+                    1,
+                    ParentChain {
+                        chain: vec![(10, 1)],
+                        stop: ParentChainStop::AccessDenied,
+                    },
+                )),
+            )
+            .unwrap_err();
+            assert!(matches!(err_denied, ProcError::Io { .. }), "{err_denied:?}");
 
-        #[test]
-        fn windows_caller_and_ancestors_excluded_and_missing_chain_fails_closed() {
-            let err = excluded_pids_from(std::process::id(), None).unwrap_err();
-            assert!(matches!(err, ProcError::Io { .. }), "{err:?}");
+            let complete = excluded_pids_from(
+                self_pid,
+                Some((
+                    1,
+                    ParentChain {
+                        chain: vec![(10, 1)],
+                        stop: ParentChainStop::Root,
+                    },
+                )),
+            )
+            .expect("root-terminated chain must succeed");
+            assert!(complete.contains(&0));
+            assert!(complete.contains(&SYSTEM_PID));
+            assert!(complete.contains(&self_pid));
+            assert!(complete.contains(&10));
 
             let walked = identity::walk_parent_chain_current(ANCESTOR_WALK_DEPTH)
                 .expect("walk current parent chain");
             let excluded = excluded_pids().expect("excluded pids");
             assert!(excluded.contains(&0));
             assert!(excluded.contains(&SYSTEM_PID));
-            assert!(excluded.contains(&std::process::id()));
+            assert!(excluded.contains(&self_pid));
             for (ancestor_pid, _) in walked.1.chain {
                 assert!(excluded.contains(&ancestor_pid));
             }
 
             let cwd = std::env::current_dir().expect("current dir");
-            let checkout = cwd.canonicalize().expect("canonicalize cwd");
-            let current_user = current_user_sid().expect("current user SID");
-            let holders = scan_holders(&checkout, &excluded, &current_user).expect("scan cwd");
+            let checkout_id = checkout_file_id(&cwd).expect("checkout file id");
+            let current = current_token_identity().expect("current token identity");
+            let holders = scan_holders(checkout_id, &excluded, &current).expect("scan cwd");
             assert!(
-                holders.iter().all(|proc| !excluded.contains(&proc.pid)),
+                holders.iter().all(|entry| !excluded.contains(&entry.pid)),
                 "excluded caller or ancestor appeared in scan"
             );
         }
 
         #[test]
-        fn windows_holders_remain_returns_sorted_deduped_pids() {
+        fn windows_holders_detected_returns_sorted_deduped_holders_with_names() {
             let mut scans = 0usize;
-            let mut terminated_pids = Vec::new();
-            let mut waited_count = 0usize;
-
-            let err = super::super::sweep_windows_with(
-                || {
-                    scans += 1;
-                    Ok(vec![
-                        ProcessIdentity {
-                            pid: 420,
-                            start_time: 10,
-                        },
-                        ProcessIdentity {
-                            pid: 105,
-                            start_time: 20,
-                        },
-                        ProcessIdentity {
-                            pid: 420,
-                            start_time: 10,
-                        },
-                    ])
-                },
-                |process| {
-                    terminated_pids.push(process.pid);
-                    Some(process.pid)
-                },
-                |handles| {
-                    waited_count = handles.len();
-                },
-            )
+            let err = super::super::sweep_windows_with(|| {
+                scans += 1;
+                Ok(vec![
+                    HolderProcess {
+                        pid: 420,
+                        image: None,
+                    },
+                    HolderProcess {
+                        pid: 105,
+                        image: None,
+                    },
+                    HolderProcess {
+                        pid: 420,
+                        image: Some("tool.exe".to_owned()),
+                    },
+                ])
+            })
             .unwrap_err();
 
-            assert_eq!(scans, 2);
-            assert_eq!(terminated_pids, vec![420, 105, 420]);
-            assert_eq!(waited_count, 3);
+            assert_eq!(scans, 1);
+            assert_eq!(
+                err.to_string(),
+                "worktree has active process holders: 105 (unknown), 420 (tool.exe)"
+            );
             match err {
-                ProcError::HoldersRemain { pids } => assert_eq!(pids, vec![105, 420]),
-                other => panic!("expected HoldersRemain, got {other:?}"),
+                ProcError::HoldersDetected { holders } => {
+                    assert_eq!(
+                        holders,
+                        vec![
+                            HolderProcess {
+                                pid: 105,
+                                image: None,
+                            },
+                            HolderProcess {
+                                pid: 420,
+                                image: Some("tool.exe".to_owned()),
+                            },
+                        ]
+                    );
+                }
+                other => panic!("expected HoldersDetected, got {other:?}"),
             }
         }
     }
