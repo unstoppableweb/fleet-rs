@@ -5090,11 +5090,15 @@ updates instead:
      the sweep cannot verify the process identity. Unexpected probe
      errors, other enumeration failures, and surviving holders also
      stop reuse and leave the old row unchanged. On Windows, the sweep detects
-     active same-user checkout holders (by executable path and process working
-     directory using 128-bit directory file identity), reports each holder's
-     PID and executable image name, and refuses removal without terminating
-     them because Windows processes may hold unrelated console or desktop
-     state.
+     active or unverifiable same-user checkout holders (walking local disk paths
+     component by component without following remote reparse targets and
+     matching 128-bit directory file identity), reports each PID and executable
+     image name, and returns conflict without terminating processes. Elevated,
+     cross-logon, or otherwise unreadable same-user processes are treated as
+     unverifiable and refuse reuse; the sole exception skips a non-elevated,
+     same-logon OS helper whose executable is verified outside the checkout and
+     whose kernel protection (`ProcessProtectionInformation`) or `TokenUIAccess`
+     prevents `PROCESS_VM_READ`.
   5. The new branch is created alone (`git branch -- <b> <oid>`, which proves
      ownership; never `switch -C`).
   6. One store batch writes the durable intent (an operation:

@@ -1027,12 +1027,11 @@ fleet wt recycle app/fix-x --undo                            # take the mark bac
   changes. A named reuse never falls back to a new worktree. Give the project
   before `--reuse`, since `--reuse` takes an optional worktree after it. `--slug` and `--no-wait`
   cannot be combined with `--reuse`.
-- Before the reset on Unix, every process whose working directory or executable is inside the
-  checkout is stopped (TERM, then KILL): a shell `cd`'d there, a dev server, or an older
-  `fleetd` from `target/`. On Windows, reuse detects active checkout holders, reports each
-  holder's PID and executable image name, and refuses removal without terminating them because
-  Windows processes may hold unrelated console or desktop state. Leave the directory before
-  recycling.
+- On Unix, every process whose working directory or executable is inside the checkout is stopped
+  (TERM, then KILL) before the reset: a shell `cd`'d there, a dev server, or an older `fleetd`
+  from `target/`. On Windows, reuse detects active or unverifiable same-user checkout holders,
+  reports each PID and executable image name, and returns conflict without terminating
+  processes. Leave the directory before recycling.
 - The reset discards tracked changes and deletes untracked and ignored files, except `target/`
   and the project's `reuse.keep` paths (which must not be tracked by git, in any letter case).
   It also clears per-worktree git config and a sparse checkout. Commit or push what you need
