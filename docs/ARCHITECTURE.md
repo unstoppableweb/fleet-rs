@@ -4836,7 +4836,11 @@ updates instead:
   default branch; a `Preparing` row found at start-up is prepared again; a
   project that is not `Ready` is neither fetched nor given worktrees. The
   synchronous call (no `background`) keeps its old contract: no row until the
-  clone succeeded. **Why a clone takes the time it does**
+  clone succeeded. The daemon resolves local sources and `file://` URLs on add
+  and again before it prepares a registered project. It refuses paths that do
+  not resolve or that point into Fleet's home or run directory. A link can
+  change between registration and a retry or restart.
+  **Why a clone takes the time it does**
   (`docs/perf/worktrees.md`, "Adding a project"): a local source is cloned with
   git's hardlink fast path, which costs one `link` per object *file*, so a
   repository that was never garbage collected (thousands of loose objects) is
@@ -4877,8 +4881,10 @@ updates instead:
   project's `preparing` state carries a `note` saying why (shown by the GUI and
   CLI; it ends with the project `Ready`). The seed is stored as the project's
   `local_repo` (it *is* the user's own checkout of the repository, which makes
-  its worktrees attachable), so a retry or a restart seeds again; a seed that
-  was not used clears it. (An import from another tool is the exception:
+  its worktrees attachable). Before it uses a stored seed, the daemon checks
+  the path again. If the path no longer resolves or points into Fleet's home
+  or run directory, it clones from the URL instead. An unused seed clears
+  `local_repo`. (An import from another tool is the exception:
   `ProjectService::add_imported` uses the seed to build the mirror and then
   forgets it, because the clone is the other tool's, not the user's; see
   section 10.) The hard-link clone raises the link count (and so the ctime)

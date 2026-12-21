@@ -800,6 +800,8 @@ fleet project set app --source https://github.com/me/app.git  # keep worktrees, 
 fleet project rm app
 ```
 
+- Local source paths and `file://` URLs must resolve outside Fleet's home and run
+  directories. Fleet checks them on add and again on retry or restart.
 - Adding a URL clones a mirror and waits for it. `--background` returns as soon as the
   project is registered; poll `fleet project list` until its state is `ready` (or
   `failed`, then `fleet project retry`). Sessions and worktrees need `ready`. If it

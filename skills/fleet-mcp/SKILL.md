@@ -303,6 +303,7 @@ Losing authentication clears cached PRs until the daemon can fetch them again.
 Create and change things:
 
 - `fleet_project_add` - register a repository by absolute `path` or git `url`.
+  Local paths and `file://` URLs must resolve outside Fleet's home and run directories.
 - `fleet_worktree_create` - a new owned worktree (waits until ready by default).
   Optional `group` puts it in a group by id or label; an unknown label creates the group.
   Checkout uses the one-hour git budget shared with clone/fetch/mirror seeding.

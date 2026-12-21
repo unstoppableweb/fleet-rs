@@ -546,10 +546,12 @@ impl Inner {
                 ))
             })
         };
-        let mut prepared = prepare(source).await?;
+        let mut prepared = prepare(source, self.fleet_dirs()).await?;
         // After the idempotency replay above, which must still answer.
         let claim = self.claim(&prepared.source)?;
-        prepared.seeding = self.resolve_seed(&prepared.source, seed_from).await?;
+        prepared.seeding = self
+            .resolve_seed(&prepared.source, seed_from.as_deref())
+            .await?;
         prepared.adopt_seed = adopt_seed;
         let seed_offered = !matches!(prepared.seeding, Seeding::Off);
         let mirror_path = self.deps.paths.mirror(id);
@@ -738,6 +740,10 @@ impl Inner {
         })
     }
 
+    fn fleet_dirs(&self) -> [&Path; 2] {
+        [&self.deps.paths.home, &self.deps.paths.run_dir]
+    }
+
     /// Reads `seed_from` as far as is cheap, before anything is registered.
     ///
     /// What is refused outright: a seed for a local source, a relative path,
@@ -748,18 +754,14 @@ impl Inner {
     async fn resolve_seed(
         &self,
         source: &ProjectSource,
-        seed_from: Option<PathBuf>,
+        seed_from: Option<&Path>,
     ) -> ServiceResult<Seeding> {
-        let dirs = [
-            self.deps.paths.home.as_path(),
-            self.deps.paths.run_dir.as_path(),
-        ];
-        Self::resolve_seed_against(source, seed_from, dirs).await
+        Self::resolve_seed_against(source, seed_from, self.fleet_dirs()).await
     }
 
     async fn resolve_seed_against(
         source: &ProjectSource,
-        seed_from: Option<PathBuf>,
+        seed_from: Option<&Path>,
         dirs: [&Path; 2],
     ) -> ServiceResult<Seeding> {
         let Some(path) = seed_from else {
@@ -770,14 +772,14 @@ impl Inner {
                 "seed_from only applies to a project from a URL; a local repository is mirrored directly",
             ));
         }
-        require_local_path(&path, "seed path")?;
-        let Ok(canon) = canonicalize_path(&path).await else {
+        require_local_path(path, "seed path")?;
+        let Ok(canon) = canonicalize_path(path).await else {
             return Ok(Seeding::Missing(format!(
                 "The local clone at {} does not exist; cloning from the network instead.",
                 path.display()
             )));
         };
-        Self::refuse_dirs(&canon, dirs).await?;
+        Self::refuse_fleet_dirs(&canon, dirs).await?;
         match git_path_for(&canon).await {
             Ok(_) => Ok(Seeding::Use(canon)),
             Err(e) => Ok(Seeding::Missing(format!(
@@ -790,18 +792,7 @@ impl Inner {
     /// Fleet's own data is never "the user's checkout" (the same rule as
     /// `AttachWorktree`): its mirrors and trash would be offered for
     /// attaching and `git worktree list` run inside them.
-    async fn refuse_fleet_dirs(&self, canon: &Path) -> ServiceResult<()> {
-        Self::refuse_dirs(
-            canon,
-            [
-                self.deps.paths.home.as_path(),
-                self.deps.paths.run_dir.as_path(),
-            ],
-        )
-        .await
-    }
-
-    async fn refuse_dirs(canon: &Path, dirs: [&Path; 2]) -> ServiceResult<()> {
+    async fn refuse_fleet_dirs(canon: &Path, dirs: [&Path; 2]) -> ServiceResult<()> {
         for dir in dirs {
             #[cfg(windows)]
             let inside = {
@@ -1106,22 +1097,30 @@ impl Inner {
             .ok_or_else(|| ServiceError::not_found(id))?;
         // The source is checked again: it may have moved since the row was
         // made (a retry, or a start-up that resumes a clone).
-        let Prepared { clone_source, .. } = prepare(project.source.clone()).await?;
+        let Prepared { clone_source, .. } =
+            prepare(project.source.clone(), self.fleet_dirs()).await?;
         remove_dir_blocking(mirror_path).await;
-        let (cloned, origin) = match seed_of(&project) {
-            Some(seed) => match self.try_seed(&clone_source, seed, mirror_path).await {
-                SeedTry::Seeded(cloned) => (cloned, Origin::Seeded),
-                SeedTry::Fallback(note) => {
-                    tracing::warn!(project = %id, "{note}");
-                    // The network clone runs for a while: say why it is one.
-                    self.set_step(id, PrepareStep::Cloning, Change::Set(note))
-                        .await;
-                    (
-                        self.clone_from_url(&clone_source, mirror_path).await?,
-                        Origin::FellBack,
-                    )
-                }
-            },
+        let seed = self.resolve_seed(&project.source, seed_of(&project)).await;
+        let attempt = match seed {
+            Ok(Seeding::Off) => None,
+            Ok(Seeding::Use(path)) => Some(self.try_seed(&clone_source, &path, mirror_path).await),
+            Ok(Seeding::Missing(note)) => Some(SeedTry::Fallback(note)),
+            Err(err) => Some(SeedTry::Fallback(format!(
+                "The stored seed cannot be used ({}). Cloning from the URL instead.",
+                err.message
+            ))),
+        };
+        let (cloned, origin) = match attempt {
+            Some(SeedTry::Seeded(cloned)) => (cloned, Origin::Seeded),
+            Some(SeedTry::Fallback(note)) => {
+                tracing::warn!(project = %id, "{note}");
+                self.set_step(id, PrepareStep::Cloning, Change::Set(note))
+                    .await;
+                (
+                    self.clone_from_url(&clone_source, mirror_path).await?,
+                    Origin::FellBack,
+                )
+            }
             None => (
                 self.clone_from_url(&clone_source, mirror_path).await?,
                 Origin::Cloned,
@@ -1323,7 +1322,7 @@ impl Inner {
                 }
                 return self.update_fields(id, local_repo, reuse).await;
             }
-            self.validate_source_url(&url).await?;
+            Self::validate_source_url(&url, self.fleet_dirs()).await?;
             let mirror = self.deps.paths.mirror(id);
             let guard = self.deps.git.lock_repo(&mirror).await;
             let scratch = self
@@ -1432,18 +1431,7 @@ impl Inner {
 
     /// This operation accepts URLs only. A file URL still names a local
     /// repository, so vet its canonical path just like a seed (including links).
-    async fn validate_source_url(&self, url: &str) -> ServiceResult<()> {
-        Self::validate_source_url_against(
-            url,
-            [
-                self.deps.paths.home.as_path(),
-                self.deps.paths.run_dir.as_path(),
-            ],
-        )
-        .await
-    }
-
-    async fn validate_source_url_against(url: &str, dirs: [&Path; 2]) -> ServiceResult<()> {
+    async fn validate_source_url(url: &str, dirs: [&Path; 2]) -> ServiceResult<()> {
         let cf = |p: PathBuf| async move { canonicalize_path(&p).await };
         Self::validate_source_url_against_with(url, dirs, cf).await
     }
@@ -1462,7 +1450,7 @@ impl Inner {
             let canon = canon_fn(path)
                 .await
                 .map_err(|e| ServiceError::invalid(format!("source path: {e}")))?;
-            Self::refuse_dirs(&canon, dirs).await?;
+            Self::refuse_fleet_dirs(&canon, dirs).await?;
         }
         Ok(())
     }
@@ -1475,7 +1463,7 @@ impl Inner {
         let canon = canonicalize_path(path)
             .await
             .map_err(|e| ServiceError::invalid(format!("{}: {e}", path.display())))?;
-        self.refuse_fleet_dirs(&canon).await?;
+        Self::refuse_fleet_dirs(&canon, self.fleet_dirs()).await?;
         let git_path = git_path_for(&canon)
             .await
             .map_err(|e| ServiceError::invalid(format!("{}: {e}", path.display())))?;
@@ -2259,13 +2247,14 @@ async fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
     tokio::fs::canonicalize(path).await
 }
 
-async fn prepare(source: ProjectSource) -> ServiceResult<Prepared> {
+async fn prepare(source: ProjectSource, dirs: [&Path; 2]) -> ServiceResult<Prepared> {
     match source {
         ProjectSource::Local { path } => {
             require_local_path(&path, "source path")?;
             let canon = canonicalize_path(&path).await.map_err(|e| {
                 ServiceError::invalid(format!("source path {}: {e}", path.display()))
             })?;
+            Inner::refuse_fleet_dirs(&canon, dirs).await?;
             let is_dir = tokio::fs::metadata(&canon).await.is_ok_and(|m| m.is_dir());
             if !is_dir || !looks_like_git_repo(&canon).await {
                 return Err(ServiceError::invalid(format!(
@@ -2299,7 +2288,7 @@ async fn prepare(source: ProjectSource) -> ServiceResult<Prepared> {
             if url.is_empty() || url.starts_with('-') || url.chars().any(char::is_control) {
                 return Err(ServiceError::invalid("invalid repository URL"));
             }
-            let _ = parse_remote_file_url(&url)?;
+            Inner::validate_source_url(&url, dirs).await?;
             let default_name = url
                 .trim_end_matches('/')
                 .rsplit(['/', ':'])
@@ -2734,22 +2723,22 @@ mod tests {
         let miss_dotdot = home.join(r"..\MissingFleetHome");
         let lo = PathBuf::from(miss.to_string_lossy().to_ascii_lowercase()).join("sub");
         assert!(
-            Inner::refuse_dirs(&up, [home.as_path(), run.as_path()])
+            Inner::refuse_fleet_dirs(&up, [home.as_path(), run.as_path()])
                 .await
                 .is_err()
         );
         assert!(
-            Inner::refuse_dirs(&lo, [miss.as_path(), run.as_path()])
+            Inner::refuse_fleet_dirs(&lo, [miss.as_path(), run.as_path()])
                 .await
                 .is_err()
         );
         assert!(
-            Inner::refuse_dirs(&lo, [miss_dotdot.as_path(), run.as_path()])
+            Inner::refuse_fleet_dirs(&lo, [miss_dotdot.as_path(), run.as_path()])
                 .await
                 .is_err()
         );
         assert!(
-            Inner::refuse_dirs(
+            Inner::refuse_fleet_dirs(
                 &root.join(r"FleetHomeOther\repo"),
                 [home.as_path(), run.as_path()]
             )
@@ -2789,7 +2778,10 @@ mod tests {
             path_stable_id(&git_repo).unwrap()
         );
         std::fs::create_dir_all(repo.join(".git")).unwrap();
-        let prep = prepare(ProjectSource::Local { path: repo }).await.unwrap();
+        let dirs = [home.as_path(), run.as_path()];
+        let prep = prepare(ProjectSource::Local { path: repo }, dirs)
+            .await
+            .unwrap();
         assert_eq!(prep.source, ProjectSource::Local { path: canon_repo });
         assert_eq!(prep.clone_source, git_repo.to_str().unwrap());
 
@@ -2801,7 +2793,6 @@ mod tests {
             .to_string_lossy()
             .to_ascii_uppercase()
             .replace('\\', "/");
-        let dirs = [home.as_path(), run.as_path()];
 
         for ok_url in [
             format!("file:///{repo_slash}"),
@@ -2809,9 +2800,7 @@ mod tests {
             "https://host/repo.git".to_owned(),
         ] {
             assert!(
-                Inner::validate_source_url_against(&ok_url, dirs)
-                    .await
-                    .is_ok(),
+                Inner::validate_source_url(&ok_url, dirs).await.is_ok(),
                 "{ok_url}"
             );
         }
@@ -2826,9 +2815,7 @@ mod tests {
             "file://localhost//server/share".to_owned(),
         ] {
             assert!(
-                Inner::validate_source_url_against(&bad_url, dirs)
-                    .await
-                    .is_err(),
+                Inner::validate_source_url(&bad_url, dirs).await.is_err(),
                 "{bad_url}"
             );
         }
@@ -2878,7 +2865,7 @@ mod tests {
             .await;
             assert!(res.is_err() && !called.load(std::sync::atomic::Ordering::Acquire));
             assert!(
-                prepare(ProjectSource::Remote { url: url.into() })
+                prepare(ProjectSource::Remote { url: url.into() }, dirs)
                     .await
                     .is_err()
             );
@@ -2894,8 +2881,8 @@ mod tests {
             non_local_path.as_str(),
         ] {
             let p = PathBuf::from(unc);
-            let prep = prepare(ProjectSource::Local { path: p.clone() }).await;
-            let sd = Inner::resolve_seed_against(&remote, Some(p.clone()), dirs).await;
+            let prep = prepare(ProjectSource::Local { path: p.clone() }, dirs).await;
+            let sd = Inner::resolve_seed_against(&remote, Some(&p), dirs).await;
             let cn = canonicalize_path(&p).await.unwrap_err().kind();
             assert!(prep.is_err() && sd.is_err() && cn == std::io::ErrorKind::InvalidInput);
         }
@@ -2941,12 +2928,12 @@ mod tests {
         std::fs::create_dir_all(&run).unwrap();
         let dirs = [home.as_path(), run.as_path()];
         assert!(
-            Inner::resolve_seed_against(&remote, Some(run.clone()), dirs)
+            Inner::resolve_seed_against(&remote, Some(&run), dirs)
                 .await
                 .is_err()
         );
         assert!(matches!(
-            Inner::resolve_seed_against(&remote, Some(dot.clone()), dirs).await,
+            Inner::resolve_seed_against(&remote, Some(&dot), dirs).await,
             Ok(Seeding::Missing(note)) if note.contains("cloning from the network instead")
         ));
     }

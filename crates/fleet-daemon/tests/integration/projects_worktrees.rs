@@ -407,6 +407,27 @@ async fn add_project_from_local_path() -> TestResult {
 }
 
 #[tokio::test]
+async fn add_refuses_sources_inside_fleet_home() -> TestResult {
+    let env = Env::new().await?;
+    let inside = env.paths.home.join("repo");
+    make_source(&inside, 1)?;
+    for source in [
+        ProjectSource::Local {
+            path: inside.clone(),
+        },
+        ProjectSource::Remote {
+            url: format!("file://{}", inside.display()),
+        },
+    ] {
+        let err = env.add_in_background(source, None).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
+        assert!(err.message.contains("inside fleet's own data directory"));
+    }
+    assert_eq!(count_projects(&env).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn add_project_rejects_bad_sources_without_residue() -> TestResult {
     let env = Env::new().await?;
     let plain = env.root.join("plain");
@@ -443,7 +464,7 @@ async fn add_project_rejects_bad_sources_without_residue() -> TestResult {
             &Env::ctx(None),
             None,
             ProjectSource::Remote {
-                url: format!("file://{}", env.root.join("no-such-repo.git").display()),
+                url: format!("file://{}", env.root.join("plain").display()),
             },
             None,
         )
@@ -2940,6 +2961,7 @@ async fn a_background_add_reports_its_steps_in_order() -> TestResult {
 async fn a_background_add_that_cannot_clone_is_failed_and_a_retry_recovers() -> TestResult {
     let env = Env::new().await?;
     let remote = env.root.join("late.git");
+    std::fs::create_dir(&remote)?;
     let url = format!("file://{}", remote.display());
     let mut sub = env.subscribe()?;
 
@@ -3018,6 +3040,88 @@ async fn only_a_failed_project_can_be_retried() -> TestResult {
         code(env.kernel.projects.retry(ProjectId::new()).await),
         ErrorCode::NotFound
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn retry_after_redirect_to_fleet_home(
+    env: &Env,
+    source: ProjectSource,
+    seed: Option<PathBuf>,
+) -> TestResult<Project> {
+    let mut sub = env.subscribe()?;
+    let project = env
+        .kernel
+        .projects
+        .add_with(
+            &Env::ctx(None),
+            None,
+            source,
+            Some("no-such-branch".into()),
+            true,
+            seed,
+        )
+        .await?;
+    expect(&mut sub, "the missing branch", |event| {
+        matches!(event, EventBody::ProjectUpserted(row) if row.id == project.id
+            && matches!(&row.state, ProjectState::Failed { reason } if reason.contains("no-such-branch")))
+    })
+    .await?;
+
+    let path = project
+        .local_repo
+        .as_ref()
+        .ok_or("missing local repository")?;
+    let inside = env.paths.home.join("moved");
+    std::fs::rename(path, &inside)?;
+    std::os::unix::fs::symlink(&inside, path)?;
+    env.kernel
+        .projects
+        .retry_with(project.id, Some("main".into()))
+        .await?;
+    expect(&mut sub, "the retry result", |event| {
+        matches!(event, EventBody::ProjectUpserted(row) if row.id == project.id
+            && !matches!(row.state, ProjectState::Preparing { .. }))
+    })
+    .await?;
+    Ok(env.kernel.projects.get(project.id).await?)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn retry_refuses_a_source_redirected_into_fleet_home_before_clone() -> TestResult {
+    let logdir = tempfile::tempdir()?;
+    let log = common::GitLog::install(logdir.path())?;
+    let env = Env::with_config(DaemonConfig {
+        git_bin: Some(log.wrapper.clone()),
+        ..DaemonConfig::default()
+    })
+    .await?;
+    let source = ProjectSource::Local {
+        path: env.source("repo", 1)?,
+    };
+    let project = retry_after_redirect_to_fleet_home(&env, source, None).await?;
+    assert_eq!(log.count("clone"), 1, "only the initial add may clone");
+    assert!(matches!(project.state, ProjectState::Failed { reason }
+        if reason.contains("inside fleet's own data directory")));
+    assert!(!project.mirror_path.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn retry_clones_the_url_when_the_seed_points_into_fleet_home() -> TestResult {
+    let env = Env::new().await?;
+    let seeded = env.seeded()?;
+    git(&seeded.remote, &["branch", "after-seed", "main"])?;
+    let source = ProjectSource::Remote { url: seeded.url };
+    let project = retry_after_redirect_to_fleet_home(&env, source, Some(seeded.seed)).await?;
+    assert!(project.is_ready(), "{:?}", project.state);
+    assert_eq!(project.local_repo, None);
+    git(
+        &project.mirror_path,
+        &["rev-parse", "--verify", "refs/remotes/origin/after-seed"],
+    )?;
     Ok(())
 }
 
@@ -3182,7 +3286,7 @@ async fn removing_a_preparing_project_stops_the_clone_and_leaves_nothing() -> Te
 async fn a_failed_project_can_be_removed() -> TestResult {
     let env = Env::new().await?;
     let mut sub = env.subscribe()?;
-    let url = format!("file://{}", env.root.join("never.git").display());
+    let url = format!("file://{}", env.root.display());
     let project = env
         .add_in_background(ProjectSource::Remote { url }, None)
         .await?;
@@ -3463,8 +3567,7 @@ async fn a_seeded_add_builds_the_mirror_from_the_local_clone_with_no_network() -
     let env = Env::new().await?;
     let s = env.seeded()?;
     let before = git(&s.seed, &["for-each-ref"])?;
-    // The remote is gone: only the seed can make this mirror.
-    std::fs::remove_dir_all(&s.remote)?;
+    std::fs::rename(s.remote.join("HEAD"), s.remote.join("offline"))?;
     let mut sub = env.subscribe()?;
 
     let project = env.add_seeded(&s.url, &s.seed, true).await?;
@@ -3621,7 +3724,7 @@ async fn seeds_that_must_not_be_used_are_refused() -> TestResult {
 async fn a_seeded_project_left_preparing_by_a_restart_is_seeded_again() -> TestResult {
     let env = Env::new().await?;
     let s = env.seeded()?;
-    std::fs::remove_dir_all(&s.remote)?;
+    std::fs::rename(s.remote.join("HEAD"), s.remote.join("offline"))?;
     let id = ProjectId::new();
     let mirror = env.paths.mirror(id);
     std::fs::create_dir_all(&mirror)?;
