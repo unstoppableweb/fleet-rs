@@ -1141,19 +1141,19 @@ fn open_private_existing_checked(
     Ok(file)
 }
 
-/// Atomically creates a new file with an owner-only protected DACL (`O:{sid}D:P(A;;FA;;;{sid})`).
-pub fn create_private_file_new(path: &Path) -> io::Result<File> {
-    let deadline = std::time::Instant::now() + SHARING_RETRY_BUDGET;
-    let abs = resolve_walk_path(path)?;
-    let (parent, leaf) =
-        retry_sharing_until(deadline, || win_fs::open_parent_and_leaf_no_follow(&abs))?;
-    verify_trusted_parent_dir(parent.dir())?;
+/// Atomically creates a new file inside `parent` with an owner-only protected DACL
+/// (`O:{sid}D:P(A;;FA;;;{sid})`) after verifying `parent` is a trusted private directory.
+///
+/// # Errors
+/// Fails if `parent` is untrusted, `leaf` is invalid or already exists, or OS creation fails.
+pub fn create_private_file_new_in(parent: &File, leaf: &OsStr) -> io::Result<File> {
+    verify_trusted_parent_dir(parent)?;
     let sd = OwnerOnlySd::for_user_ace("A;;FA")?;
     // SAFETY: `sd.raw_descriptor()` is a valid self-relative SD alive for the call.
     let file = unsafe {
         win_fs::open_child_no_follow_sd(
-            parent.dir(),
-            &leaf,
+            parent,
+            leaf,
             PRIVATE_CREATE_ACCESS | win_fs::DELETE,
             0,
             win_fs::ChildDisposition::CreateNew,
@@ -1164,6 +1164,16 @@ pub fn create_private_file_new(path: &Path) -> io::Result<File> {
     if let Err(err) = verify_private_handle(&file, false) {
         return Err(win_fs::delete_handle_on_error(&file, err));
     }
+    Ok(file)
+}
+
+/// Atomically creates a new file with an owner-only protected DACL (`O:{sid}D:P(A;;FA;;;{sid})`).
+pub fn create_private_file_new(path: &Path) -> io::Result<File> {
+    let deadline = std::time::Instant::now() + SHARING_RETRY_BUDGET;
+    let abs = resolve_walk_path(path)?;
+    let (parent, leaf) =
+        retry_sharing_until(deadline, || win_fs::open_parent_and_leaf_no_follow(&abs))?;
+    let file = create_private_file_new_in(parent.dir(), &leaf)?;
     drop(parent);
     Ok(file)
 }
@@ -2201,6 +2211,19 @@ mod tests {
         assert!(read_lock_holder_bytes(&rd).unwrap().is_none());
         unlock_range(&lk, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN).unwrap();
         unlock_range(&lk, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN).unwrap();
+    }
+
+    #[test]
+    fn create_private_file_new_in_uses_pinned_parent_and_rejects_existing() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("pinned");
+        ensure_private_dir(&dir).unwrap();
+        let target = dir.join("entry.dat");
+        let (parent, leaf) = win_fs::open_parent_and_leaf_no_follow(&target).unwrap();
+        let file = create_private_file_new_in(parent.dir(), &leaf).unwrap();
+        verify_private_handle(&file, false).unwrap();
+        let dup = create_private_file_new_in(parent.dir(), &leaf).unwrap_err();
+        assert_eq!(dup.kind(), io::ErrorKind::AlreadyExists);
     }
 
     fn create_file_with_sddl(path: &Path, sddl: &str) {

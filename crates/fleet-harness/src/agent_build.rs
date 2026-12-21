@@ -30,8 +30,7 @@ pub const OWNER_VARS: &[&str] = &[
     "FERRIC_KACHE",
 ];
 
-/// Names owned by the build environment, not available as gateway secrets.
-pub fn reserved_var(name: &str) -> bool {
+fn is_reserved_var_exact(name: &str) -> bool {
     name.starts_with(OLD_SLOT_PREFIX)
         || STALE_VARS.contains(&name)
         || OWNER_VARS.contains(&name)
@@ -39,6 +38,19 @@ pub fn reserved_var(name: &str) -> bool {
             name,
             "PATH" | "FERRIC_HOME" | "CLAUDE_ENV_FILE" | "CARGO_BUILD_JOBS" | "CARGO_INCREMENTAL"
         )
+}
+
+/// Names owned by the build environment, not available as gateway secrets.
+pub fn reserved_var(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let upper: String = name.chars().flat_map(char::to_uppercase).collect();
+        is_reserved_var_exact(&upper)
+    }
+    #[cfg(not(windows))]
+    {
+        is_reserved_var_exact(name)
+    }
 }
 
 /// Whether the entry names Fleet's former shim directory.
@@ -70,4 +82,26 @@ pub fn valid_path_entry(entry: &Path) -> bool {
         && entry
             .to_str()
             .is_some_and(|entry| !entry.chars().any(char::is_control))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_reserved_build_vars_fold_case_and_unicode() {
+        for reserved in [
+            "Ferric_Home",
+            "fleet_build_slot_x",
+            "path",
+            "ferric_real_cargo",
+            "Cargo_Build_Jobs",
+            "FLEET_BUILD_\u{017f}LOT_1",
+        ] {
+            assert!(reserved_var(reserved), "{reserved}");
+        }
+        for allowed in ["CUSTOM_GATEWAY_TOKEN", "FERRIC_EXTRA", "PATH_CUSTOM"] {
+            assert!(!reserved_var(allowed), "{allowed}");
+        }
+    }
 }

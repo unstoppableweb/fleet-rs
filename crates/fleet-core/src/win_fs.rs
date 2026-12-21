@@ -745,8 +745,15 @@ fn check_component_long_name_checked(
         .ok_or_else(|| err_k(ErrorKind::InvalidInput, "short filename alias"))
 }
 
-fn walk_dirs_pinned(rw: &[u16], ds: &[OsString], a: u32, s: u32, oa: u32) -> io::Result<Vec<File>> {
-    walk_dirs_chk(rw, ds, a, s, oa, &|| Ok(()))
+fn walk_dirs_pinned(
+    rw: &[u16],
+    ds: &[OsString],
+    a: u32,
+    s: u32,
+    oa: u32,
+    reject_short_alias: bool,
+) -> io::Result<Vec<File>> {
+    walk_dirs_chk(rw, ds, a, s, oa, reject_short_alias, &|| Ok(()))
 }
 fn walk_dirs_chk(
     root_w: &[u16],
@@ -754,6 +761,7 @@ fn walk_dirs_chk(
     leaf_acc: u32,
     leaf_share: u32,
     oa: u32,
+    reject_short_alias: bool,
     chk: Step<'_>,
 ) -> io::Result<Vec<File>> {
     let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
@@ -774,7 +782,9 @@ fn walk_dirs_chk(
         };
         let cur = pinned.last().ok_or_else(|| io::Error::other("no root"))?;
         let next = open_rel_checked(cur, Some(comp), (acc, share, dk, ci), chk)?;
-        check_component_long_name_checked(&next, comp, ci, chk)?;
+        if reject_short_alias {
+            check_component_long_name_checked(&next, comp, ci, chk)?;
+        }
         pinned.push(next);
     }
     Ok(pinned)
@@ -791,7 +801,7 @@ pub fn open_dir_walk_no_follow(path: &Path) -> io::Result<File> {
 pub(crate) fn open_dir_walk_no_follow_checked(path: &Path, chk: Step<'_>) -> io::Result<File> {
     let (root_w, parts) = parse_walk_path(path)?;
     let (a, s, oa) = (DIR_READ_ACCESS, SHARE_ALL, OBJ_CASE_INSENSITIVE);
-    walk_dirs_chk(&root_w, &parts, a, s, oa, chk)?
+    walk_dirs_chk(&root_w, &parts, a, s, oa, true, chk)?
         .pop()
         .ok_or_else(|| io::Error::other("no root"))
 }
@@ -801,7 +811,27 @@ pub fn open_dir_walk_pinned_no_follow(path: &Path) -> io::Result<PinnedParent> {
     let (root_w, parts) = parse_walk_path(path)?;
     let (a, s, oa) = (DIR_READ_ACCESS, SHARE_NO_DELETE, OBJ_CASE_INSENSITIVE);
     Ok(PinnedParent {
-        ancestors: walk_dirs_pinned(&root_w, &parts, a, s, oa)?,
+        ancestors: walk_dirs_pinned(&root_w, &parts, a, s, oa, true)?,
+    })
+}
+
+/// Opens a directory for traverse and attribute checks without requiring list or DACL read access,
+/// pinning every walked ancestor and the leaf (`SHARE_NO_DELETE`).
+pub(crate) fn open_dir_walk_pinned_traverse_no_follow(
+    path: &Path,
+    reject_short_alias: bool,
+) -> io::Result<PinnedParent> {
+    let (root_w, parts) = parse_walk_path(path)?;
+    let acc = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    Ok(PinnedParent {
+        ancestors: walk_dirs_pinned(
+            &root_w,
+            &parts,
+            acc,
+            SHARE_NO_DELETE,
+            OBJ_CASE_INSENSITIVE,
+            reject_short_alias,
+        )?,
     })
 }
 
@@ -820,21 +850,26 @@ pub(crate) fn open_entry_walk_pinned_no_follow(
         let root = open_root_no_follow(&root_w, mid, SHARE_ALL, &|| Ok(()))?;
         return Ok((None, root));
     };
-    let ancestors = walk_dirs_pinned(&root_w, &parts, mid, SHARE_NO_DELETE, OBJ_CASE_INSENSITIVE)?;
+    let ancestors = walk_dirs_pinned(
+        &root_w,
+        &parts,
+        mid,
+        SHARE_NO_DELETE,
+        OBJ_CASE_INSENSITIVE,
+        false,
+    )?;
     let parent = PinnedParent { ancestors };
     let entry = if allow_leaf_reparse {
         open_child_metadata_allow_reparse(parent.dir(), &leaf)?
     } else {
-        let f = open_child_no_follow(
+        open_child_no_follow(
             parent.dir(),
             &leaf,
             FILE_READ_ATTRIBUTES | SYNCHRONIZE,
             SHARE_ALL,
             ChildDisposition::OpenExisting,
             ChildKind::Any,
-        )?;
-        check_component_long_name(&f, &leaf, true)?;
-        f
+        )?
     };
     Ok((Some(parent), entry))
 }
@@ -847,6 +882,18 @@ pub fn open_parent_and_leaf_no_follow(path: &Path) -> io::Result<(PinnedParent, 
     open_parent_chk(path, &|| Ok(()))
 }
 pub(crate) fn open_parent_chk(path: &Path, chk: Step<'_>) -> io::Result<(PinnedParent, OsString)> {
+    open_parent_inner(path, true, chk)
+}
+pub(crate) fn open_parent_and_leaf_traverse_no_follow(
+    path: &Path,
+) -> io::Result<(PinnedParent, OsString)> {
+    open_parent_inner(path, false, &|| Ok(()))
+}
+fn open_parent_inner(
+    path: &Path,
+    reject_short_alias: bool,
+    chk: Step<'_>,
+) -> io::Result<(PinnedParent, OsString)> {
     if path.as_os_str().encode_wide().last().is_some_and(is_sep) {
         return Err(err_k(
             ErrorKind::InvalidInput,
@@ -859,7 +906,7 @@ pub(crate) fn open_parent_chk(path: &Path, chk: Step<'_>) -> io::Result<(PinnedP
         .ok_or_else(|| err_k(ErrorKind::InvalidInput, "path has no leaf"))?;
     let trav = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let (s, oa) = (SHARE_NO_DELETE, OBJ_CASE_INSENSITIVE);
-    let ancestors = walk_dirs_chk(&root_w, &parts, trav, s, oa, chk)?;
+    let ancestors = walk_dirs_chk(&root_w, &parts, trav, s, oa, reject_short_alias, chk)?;
     Ok((PinnedParent { ancestors }, leaf))
 }
 
@@ -924,7 +971,7 @@ pub fn walk_existing_prefix_pinned_no_follow_with(
     path: &Path,
     on_retry: impl FnMut(usize),
 ) -> io::Result<(Vec<File>, Vec<OsString>)> {
-    walk_existing_prefix_pinned_inner(path, true, on_retry)
+    walk_existing_prefix_pinned_inner(path, true, true, on_retry, || {})
 }
 
 /// Like [`walk_existing_prefix_pinned_no_follow`], with one attempt per component.
@@ -935,13 +982,28 @@ pub fn walk_existing_prefix_pinned_no_follow_with(
 pub fn walk_existing_prefix_pinned_no_follow_no_retry(
     path: &Path,
 ) -> io::Result<(Vec<File>, Vec<OsString>)> {
-    walk_existing_prefix_pinned_inner(path, false, |_| {})
+    walk_existing_prefix_pinned_inner(path, false, true, |_| {}, || {})
+}
+
+pub(crate) fn walk_existing_prefix_pinned_no_follow_no_retry_allow_short(
+    path: &Path,
+) -> io::Result<(Vec<File>, Vec<OsString>)> {
+    walk_existing_prefix_pinned_inner(path, false, false, |_| {}, || {})
+}
+
+pub(crate) fn walk_existing_prefix_pinned_no_follow_no_retry_allow_short_counted(
+    path: &Path,
+    on_open_attempt: impl FnMut(),
+) -> io::Result<(Vec<File>, Vec<OsString>)> {
+    walk_existing_prefix_pinned_inner(path, false, false, |_| {}, on_open_attempt)
 }
 
 fn walk_existing_prefix_pinned_inner(
     path: &Path,
     retry: bool,
+    reject_short_alias: bool,
     mut on_retry: impl FnMut(usize),
+    mut on_open_attempt: impl FnMut(),
 ) -> io::Result<(Vec<File>, Vec<OsString>)> {
     let (root_w, mut parts) = parse_walk_path(path)?;
     if parts.is_empty() {
@@ -949,6 +1011,7 @@ fn walk_existing_prefix_pinned_inner(
     }
     let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let sh = SHARE_NO_DELETE;
+    on_open_attempt();
     let mut pinned = vec![open_root_no_follow(&root_w, mid, sh, &|| Ok(()))?];
     let (parent_count, oe, dk) = (
         parts.len() - 1,
@@ -958,19 +1021,27 @@ fn walk_existing_prefix_pinned_inner(
     for i in 0..parent_count {
         let spec = (mid, SHARE_NO_DELETE, oe, dk, OBJ_CASE_INSENSITIVE);
         let cur = pinned.last().ok_or_else(|| io::Error::other("no root"))?;
-        // SAFETY: Null security descriptor is always valid for `open_child_raw`.
-        let open = || unsafe { open_child_raw(cur, &parts[i], spec, null_mut()) };
+        let mut open = || {
+            on_open_attempt();
+            // SAFETY: Null SD pointer is always valid for `open_child_raw`.
+            unsafe { open_child_raw(cur, &parts[i], spec, null_mut()) }
+        };
         let res = if retry {
-            retry_sharing_with(open, &mut on_retry)
+            retry_sharing_with(&mut open, &mut on_retry)
         } else {
             open()
         };
         match res {
             Ok(next) => {
-                check_component_long_name(&next, &parts[i], true)?;
+                if reject_short_alias {
+                    check_component_long_name(&next, &parts[i], true)?;
+                }
                 pinned.push(next);
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
+            Err(e)
+                if e.kind() == ErrorKind::NotFound
+                    && !matches!(e.raw_os_error(), Some(53 | 67)) =>
+            {
                 let tail = parts.split_off(i);
                 return Ok((pinned, tail));
             }
@@ -1080,14 +1151,28 @@ pub(crate) fn is_proven_outside_dir_handle(target: &File, root: &File) -> io::Re
     };
     if t_parts.len() <= r_parts.len() {
         let parent_len = t_parts.len().saturating_sub(1);
-        let _pinned = walk_dirs_pinned(&t_root, &t_parts[..parent_len], mid, SHARE_NO_DELETE, 0)?;
+        let _pinned = walk_dirs_pinned(
+            &t_root,
+            &t_parts[..parent_len],
+            mid,
+            SHARE_NO_DELETE,
+            0,
+            true,
+        )?;
         let _root_pin = reopen_dir_handle_no_follow(root, mid, SHARE_NO_DELETE)?;
         if !stable()? {
             return Err(io::Error::other("containment path changed"));
         }
         return Ok(true);
     }
-    let prefix = walk_dirs_pinned(&t_root, &t_parts[..r_parts.len()], mid, SHARE_NO_DELETE, 0)?;
+    let prefix = walk_dirs_pinned(
+        &t_root,
+        &t_parts[..r_parts.len()],
+        mid,
+        SHARE_NO_DELETE,
+        0,
+        true,
+    )?;
     let boundary = prefix
         .last()
         .ok_or_else(|| io::Error::other("no boundary"))?;
@@ -1164,12 +1249,18 @@ pub fn pin_within_dir_handle(target: &File, root: &File) -> io::Result<Option<Co
     if t_parts.len() <= r_parts.len() {
         return Ok(None);
     }
-    let mut prefix =
-        match walk_dirs_pinned(&t_root, &t_parts[..r_parts.len()], mid, SHARE_NO_DELETE, 0) {
-            Ok(p) => p,
-            Err(e) if is_containment_miss(&e) => return Ok(None),
-            Err(e) => return Err(e),
-        };
+    let mut prefix = match walk_dirs_pinned(
+        &t_root,
+        &t_parts[..r_parts.len()],
+        mid,
+        SHARE_NO_DELETE,
+        0,
+        true,
+    ) {
+        Ok(p) => p,
+        Err(e) if is_containment_miss(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
     let boundary = prefix
         .pop()
         .ok_or_else(|| io::Error::other("no boundary"))?;

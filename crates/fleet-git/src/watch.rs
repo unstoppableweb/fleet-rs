@@ -693,7 +693,8 @@ impl Shared {
     fn rewatch_needed(&self, batch: &Pending) -> bool {
         batch.rewatch
             || ((batch.overflow || batch.root_hit)
-                && *self.worktrees_id.lock() != Some(dir_id(&self.mirror.join("worktrees"))))
+                && dir_id(&self.mirror.join("worktrees"))
+                    .is_none_or(|current| self.worktrees_id.lock().flatten() != Some(current)))
     }
 }
 
@@ -1587,6 +1588,18 @@ mod tests {
         let (verdict, took) = waiting.join().expect("join");
         assert_eq!(verdict, Liveness::Silent);
         assert!(took < Duration::from_secs(3), "{took:?}");
+    }
+
+    #[test]
+    fn overflow_rebuilds_when_both_directory_identities_are_unknown() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut shared = Arc::into_inner(shared_for_test()).expect("sole owner");
+        shared.mirror = tmp.path().to_owned();
+        *shared.worktrees_id.lock() = Some(dir_id(&shared.mirror.join("worktrees")));
+        assert!(shared.rewatch_needed(&Pending {
+            overflow: true,
+            ..Pending::default()
+        }));
     }
 
     /// Linux reports a full inotify queue as a rescan flag and nothing else: the

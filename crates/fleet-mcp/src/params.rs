@@ -169,7 +169,8 @@ pub(crate) struct WorktreeCreateArgs {
     /// Owning project id (`prj_…`).
     pub project: String,
     /// Slug for the directory/branch: 1-64 chars of `[a-z0-9-]`, not starting
-    /// or ending with `-`. Default: generated.
+    /// or ending with `-`, and on Windows not a reserved DOS device name.
+    /// Default: generated.
     pub slug: Option<String>,
     /// Ref to branch from (default: the project's default branch).
     pub base_ref: Option<String>,

@@ -339,11 +339,7 @@ async fn attach(
 ) -> Result<()> {
     let project = resolve::project(client, project).await?;
     let slug = slug
-        .map(|slug| {
-            Slug::parse(&slug).ok_or_else(|| {
-                anyhow!("invalid slug `{slug}`: use 1-64 chars of a-z, 0-9 and `-`, not starting or ending with `-`")
-            })
-        })
+        .map(|slug| parse_attach_worktree_slug(&slug))
         .transpose()?;
     if slug.is_some() && (paths.len() != 1 || all) {
         bail!("--slug names one worktree: give exactly one path (and no --all)");
@@ -520,9 +516,7 @@ async fn new(
 
     let mut params = CreateWorktree::new(project);
     if let Some(slug) = slug {
-        params.slug = Some(Slug::parse(&slug).ok_or_else(|| {
-            anyhow!("invalid slug `{slug}`: use 1-64 chars of a-z, 0-9 and `-`, not starting or ending with `-`")
-        })?);
+        params.slug = Some(parse_worktree_slug(&slug)?);
     }
     params.base_ref = base.map(Into::into);
     params.branch = branch.map(Into::into);
@@ -929,4 +923,41 @@ struct MoveResult {
     moved: WorktreeId,
     anchor: WorktreeId,
     place: Place,
+}
+
+fn parse_worktree_slug(slug: &str) -> Result<Slug> {
+    Slug::parse_reason(slug).map_err(|reason| anyhow!("invalid slug `{slug}`: {reason}"))
+}
+
+fn parse_attach_worktree_slug(slug: &str) -> Result<Slug> {
+    Slug::try_from(compact_str::CompactString::from(slug))
+        .map_err(|err| anyhow!("invalid slug `{slug}`: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_worktree_slug_reports_reason() {
+        let syntax_err = parse_worktree_slug("BAD").unwrap_err().to_string();
+        assert!(syntax_err.contains("1-64 chars"), "{syntax_err}");
+
+        #[cfg(windows)]
+        {
+            let err = parse_worktree_slug("con").unwrap_err().to_string();
+            assert!(err.contains("Windows reserved device name"), "{err}");
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(parse_worktree_slug("con").unwrap().as_str(), "con");
+        }
+
+        let attach_syntax_err = parse_attach_worktree_slug("BAD").unwrap_err().to_string();
+        assert!(
+            attach_syntax_err.contains("1-64 chars"),
+            "{attach_syntax_err}"
+        );
+        assert_eq!(parse_attach_worktree_slug("aux").unwrap().as_str(), "aux");
+    }
 }

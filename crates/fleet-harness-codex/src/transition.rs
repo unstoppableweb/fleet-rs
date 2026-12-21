@@ -300,6 +300,10 @@ fn seed_from_reader_limited<R: BufRead>(mut reader: R, max_bytes: u64) -> Result
 
 /// Reads the rollout at `path` (see [`seed_from_reader`]).
 pub(crate) fn read_seed(home: &Path, path: &Path) -> Result<Seed, SeedError> {
+    #[cfg(windows)]
+    let relative = fleet_core::win_fs::strip_prefix_ci(path, home)
+        .ok_or_else(|| io::Error::other("rollout path is outside codex home"))?;
+    #[cfg(not(windows))]
     let relative = path.strip_prefix(home).map_err(io::Error::other)?;
     let (file, size) = open_rollout(&home.canonicalize()?.join(relative))?;
     if size > MAX_ROLLOUT_FILE_BYTES {
@@ -326,9 +330,46 @@ fn open_rollout(path: &Path) -> io::Result<(std::fs::File, u64)> {
     Ok((file, metadata.len()))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn open_rollout(path: &Path) -> io::Result<(std::fs::File, u64)> {
+    if !path.is_absolute()
+        || path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let file = fleet_core::win_fs::open_file_walk_no_follow(
+        path,
+        fleet_core::win_fs::FILE_GENERIC_READ,
+        fleet_core::win_fs::SHARE_ALL,
+    )?;
+    let id = fleet_core::win_fs::file_identity(&file)?;
+    if id.is_reparse_point() || id.is_dir() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok((file, id.size))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn open_rollout(_path: &Path) -> io::Result<(std::fs::File, u64)> {
     Err(io::ErrorKind::Unsupported.into())
+}
+
+fn is_link_meta(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & fleet_core::win_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -361,17 +402,85 @@ fn exact_rollout(
             let mut path = home.to_path_buf();
             for part in dir {
                 path.push(part);
-                if !metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                if !metadata(&path).is_ok_and(|meta| meta.is_dir() && !is_link_meta(&meta)) {
                     return None;
                 }
             }
             path.push(&name);
-            metadata(&path).ok()?.is_file().then_some(path)
+            let meta = metadata(&path).ok()?;
+            (meta.is_file() && !is_link_meta(&meta)).then_some(path)
         })
+}
+
+#[cfg(windows)]
+fn entry_is_reparse(entry: &std::fs::DirEntry) -> bool {
+    // On Windows, `DirEntry::metadata` reads the attributes already returned by
+    // `FindNextFileW` without issuing an extra path-based metadata syscall.
+    entry.metadata().is_ok_and(|meta| is_link_meta(&meta))
+}
+
+#[cfg(any(windows, test))]
+fn is_utf8_dir_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some()
+}
+
+#[cfg(any(windows, test))]
+fn should_descend_dir(entry: &std::fs::DirEntry, kind: std::fs::FileType, depth: u8) -> bool {
+    if !kind.is_dir() || depth >= 4 {
+        return false;
+    }
+    #[cfg(windows)]
+    if entry_is_reparse(entry) {
+        return false;
+    }
+    is_utf8_dir_name(&entry.file_name())
+}
+
+#[cfg(not(windows))]
+#[derive(Debug, PartialEq, Eq)]
+enum EntryAction {
+    Skip,
+    Unreadable,
+    MatchFile,
+    DescendDir,
+}
+
+#[cfg(not(windows))]
+fn classify_entry(
+    name: &std::ffi::OsStr,
+    expected_len: usize,
+    suffix: &str,
+    depth: u8,
+    file_type: impl FnOnce() -> io::Result<std::fs::FileType>,
+) -> EntryAction {
+    let Some(name) = name.to_str() else {
+        return EntryAction::Skip;
+    };
+    let Ok(kind) = file_type() else {
+        return EntryAction::Unreadable;
+    };
+    if kind.is_file() {
+        if name.len() == expected_len && name.starts_with(ROLLOUT_PREFIX) && name.ends_with(suffix)
+        {
+            return EntryAction::MatchFile;
+        }
+    } else if kind.is_dir() && depth < 4 {
+        return EntryAction::DescendDir;
+    }
+    EntryAction::Skip
 }
 
 /// Check exact paths before the bounded search.
 pub(crate) fn find_rollout(codex_home: &Path, thread_id: &str, budget: usize) -> RolloutLookup {
+    find_rollout_with(codex_home, thread_id, budget, std::fs::DirEntry::file_type)
+}
+
+fn find_rollout_with(
+    codex_home: &Path,
+    thread_id: &str,
+    budget: usize,
+    mut entry_file_type: impl FnMut(&std::fs::DirEntry) -> io::Result<std::fs::FileType>,
+) -> RolloutLookup {
     let id = match thread_id.parse::<Uuid>() {
         Ok(id) if id.hyphenated().to_string() == thread_id => id,
         _ => return RolloutLookup::InvalidId,
@@ -390,7 +499,7 @@ pub(crate) fn find_rollout(codex_home: &Path, thread_id: &str, budget: usize) ->
         let mut stack = vec![(codex_home.join(root), 0u8)];
         let mut remaining = budget;
         while let Some((dir, depth)) = stack.pop() {
-            if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_symlink()) {
+            if std::fs::symlink_metadata(&dir).is_ok_and(|meta| is_link_meta(&meta)) {
                 continue;
             }
             let Ok(entries) = std::fs::read_dir(&dir).inspect_err(|err| {
@@ -411,21 +520,41 @@ pub(crate) fn find_rollout(codex_home: &Path, thread_id: &str, budget: usize) ->
                     unreadable.get_or_insert(root);
                     continue;
                 };
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else { continue };
-                let Ok(kind) = entry.file_type() else {
-                    unreadable.get_or_insert(root);
-                    continue;
-                };
-                if kind.is_file() {
-                    if name.len() == expected_len
-                        && name.starts_with(ROLLOUT_PREFIX)
-                        && name.ends_with(&suffix)
-                    {
-                        return RolloutLookup::Found(entry.path());
+                #[cfg(not(windows))]
+                match classify_entry(&entry.file_name(), expected_len, &suffix, depth, || {
+                    entry_file_type(&entry)
+                }) {
+                    EntryAction::Skip => {}
+                    EntryAction::Unreadable => {
+                        unreadable.get_or_insert(root);
                     }
-                } else if kind.is_dir() && depth < 4 {
-                    subdirs.push(entry.path());
+                    EntryAction::MatchFile => return RolloutLookup::Found(entry.path()),
+                    EntryAction::DescendDir => subdirs.push(entry.path()),
+                }
+                #[cfg(windows)]
+                {
+                    let Ok(kind) = entry_file_type(&entry) else {
+                        unreadable.get_or_insert(root);
+                        continue;
+                    };
+                    if kind.is_symlink() {
+                        continue;
+                    }
+                    if kind.is_file() {
+                        let name = entry.file_name();
+                        let Some(name) = name.to_str() else { continue };
+                        if name.len() == expected_len
+                            && name.starts_with(ROLLOUT_PREFIX)
+                            && name.ends_with(&suffix)
+                        {
+                            if entry_is_reparse(&entry) {
+                                continue;
+                            }
+                            return RolloutLookup::Found(entry.path());
+                        }
+                    } else if should_descend_dir(&entry, kind, depth) {
+                        subdirs.push(entry.path());
+                    }
                 }
             }
             // Pushed so the lexically greatest (newest date) pops first.
