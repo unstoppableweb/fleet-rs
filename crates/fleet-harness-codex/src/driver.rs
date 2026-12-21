@@ -1549,19 +1549,31 @@ fn discovery_profile(
     )
 }
 
+fn has_old_slot_prefix(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        name.get(..OLD_SLOT_PREFIX.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(OLD_SLOT_PREFIX))
+    }
+    #[cfg(not(windows))]
+    {
+        name.starts_with(OLD_SLOT_PREFIX)
+    }
+}
+
 fn clear_old_slots(
     env: &mut Vec<(String, Option<String>)>,
     configured: &[(String, Option<String>)],
 ) {
     for (name, value) in env.iter_mut() {
-        if name.starts_with(OLD_SLOT_PREFIX) {
+        if has_old_slot_prefix(name) {
             *value = None;
         }
     }
     env.extend(
         configured
             .iter()
-            .filter(|(name, _)| name.starts_with(OLD_SLOT_PREFIX))
+            .filter(|(name, _)| has_old_slot_prefix(name))
             .map(|(name, _)| (name.clone(), None)),
     );
 }
@@ -1573,12 +1585,26 @@ fn capability_roots(roots: &[PathBuf]) -> Result<Vec<SelectedCapabilityRoot>, Ha
         .iter()
         .map(|root| {
             let absolute = std::path::absolute(root)?;
-            let path = absolute.to_str().ok_or_else(|| {
+            let path_raw = absolute.to_str().ok_or_else(|| {
                 HarnessError::Protocol(format!(
                     "plugin root {} is not valid UTF-8, which the app-server protocol requires",
                     root.display()
                 ))
             })?;
+            #[cfg(windows)]
+            let path = match absolute.components().next() {
+                Some(std::path::Component::Prefix(p))
+                    if matches!(
+                        p.kind(),
+                        std::path::Prefix::VerbatimDisk(_) | std::path::Prefix::VerbatimUNC(..)
+                    ) =>
+                {
+                    fleet_core::win_fs::strip_verbatim(path_raw)
+                }
+                _ => path_raw.to_owned(),
+            };
+            #[cfg(not(windows))]
+            let path = path_raw;
             let id = absolute
                 .file_name()
                 .and_then(|n| n.to_str())
