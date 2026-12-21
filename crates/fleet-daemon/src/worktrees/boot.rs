@@ -293,7 +293,7 @@ pub(super) async fn boot(inner: Arc<Inner>) {
         loaded
             .iter()
             .map(|l| WatchKey::Project(l.project.id))
-            .chain(st.attached_commons().map(|c| WatchKey::Repo(c.to_owned())))
+            .chain(st.attached_commons().map(|c| WatchKey::repo(c.to_owned())))
             .collect()
     };
     inner.sweep_stale_control_dirs(&wanted).await;

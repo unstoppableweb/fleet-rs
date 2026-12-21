@@ -597,7 +597,7 @@ impl Inner {
         let fleet_git::attach::CheckoutLink::GitDir(resolved) = link else {
             return Err(refuse());
         };
-        if !super::path_eq(&resolved, &expected) {
+        if !super::same_dir_identity_async(&resolved, &expected).await {
             return Err(refuse());
         }
         let reverse = expected.join("gitdir");

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use compact_str::CompactString;
+use fleet_core::ProjectId;
 use futures::stream::{self, BoxStream, FuturesUnordered};
 use futures::{Stream, StreamExt as _, future};
 use parking_lot::Mutex;
@@ -22,7 +23,55 @@ const MAX_METADATA_CHECKS: usize = 16;
 const MAX_CHECKS_PER_DEVICE: usize = 4;
 const METADATA_DEADLINE: Duration = Duration::from_secs(5);
 
-pub(super) type BaseProbes = HashMap<TrackingScope, Arc<BaseProbe>>;
+#[derive(Debug, Default)]
+pub(super) struct BaseProbes {
+    owned: HashMap<ProjectId, Arc<BaseProbe>>,
+    attached: PathMap<(PathBuf, Arc<BaseProbe>)>,
+}
+
+impl BaseProbes {
+    pub(super) fn get(&self, scope: &TrackingScope) -> Option<&Arc<BaseProbe>> {
+        match scope {
+            TrackingScope::Owned(project) => self.owned.get(project),
+            TrackingScope::Attached { common, .. } => {
+                self.attached.get(common).map(|(_, probe)| probe)
+            }
+        }
+    }
+
+    pub(super) fn insert(&mut self, scope: TrackingScope, probe: Arc<BaseProbe>) {
+        match scope {
+            TrackingScope::Owned(project) => {
+                self.owned.insert(project, probe);
+            }
+            TrackingScope::Attached { common, .. } => {
+                self.attached.insert(&common, (common.clone(), probe));
+            }
+        }
+    }
+
+    pub(super) fn remove(&mut self, scope: &TrackingScope) {
+        match scope {
+            TrackingScope::Owned(project) => {
+                self.owned.remove(project);
+            }
+            TrackingScope::Attached { common, .. } => {
+                self.attached.remove(common);
+            }
+        }
+    }
+
+    pub(super) fn entries(&self) -> Vec<(TrackingScope, Arc<BaseProbe>)> {
+        let mut out = Vec::with_capacity(self.owned.len());
+        for (project, probe) in &self.owned {
+            out.push((TrackingScope::Owned(*project), Arc::clone(probe)));
+        }
+        for (common, probe) in self.attached.values() {
+            out.push((TrackingScope::attached(common.clone()), Arc::clone(probe)));
+        }
+        out
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct RefChecks {
@@ -296,7 +345,7 @@ impl Inner {
 fn has_probe_members(state: &super::index::Index, scope: &TrackingScope) -> bool {
     match scope {
         TrackingScope::Owned(project) => state.has_live_owned(*project),
-        TrackingScope::Attached { common } => state.has_attached_in(common),
+        TrackingScope::Attached { common, .. } => state.has_attached_in(common),
     }
 }
 
@@ -352,11 +401,11 @@ async fn poll(inner: &Inner) {
 
 fn due_probes(inner: &Inner) -> impl Stream<Item = (TrackingScope, Arc<BaseProbe>)> + Send + use<> {
     let mut by_device = HashMap::<_, Vec<_>>::new();
-    for (scope, probe) in inner.base_probes.lock().iter() {
+    for (scope, probe) in inner.base_probes.lock().entries() {
         by_device
             .entry(probe.device)
             .or_default()
-            .push((scope.clone(), Arc::clone(probe)));
+            .push((scope, probe));
     }
     stream::select_all(by_device.into_values().map(|probes| {
         let checks = Arc::clone(&inner.ref_checks);

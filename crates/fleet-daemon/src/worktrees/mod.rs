@@ -44,6 +44,7 @@ mod boot;
 mod coalesce;
 mod groups;
 mod hints;
+mod identity;
 mod index;
 mod label;
 pub(crate) mod ledger;
@@ -334,7 +335,7 @@ impl WorktreeService {
                 status_rx: Mutex::new(Some(rx)),
                 git_ahead_behind: tokio::sync::OnceCell::new(),
                 tracking_bases: Mutex::new(index::PathMap::new()),
-                base_probes: Mutex::new(HashMap::new()),
+                base_probes: Mutex::new(base_poll::BaseProbes::default()),
                 ref_checks: Arc::default(),
                 tracking_slots: tokio::sync::Semaphore::new(BASE_RESOLUTION_CONCURRENCY),
                 #[cfg(feature = "test-support")]
@@ -743,11 +744,7 @@ impl WorktreeService {
             let CheckoutLink::GitDir(dir) = resolve_link(path) else {
                 return None;
             };
-            let valid = path_eq(expected, &dir)
-                || (!attached
-                    && expected
-                        .canonicalize()
-                        .is_ok_and(|real| path_eq(&real, &dir)));
+            let valid = verify_git_dir(expected, &dir, *attached);
             valid.then_some(snapshot)
         };
         let result = tokio::task::spawn_blocking(check).await.ok().flatten();
@@ -829,23 +826,38 @@ impl WorktreeService {
         canonical_cwd: &std::path::Path,
     ) -> ServiceResult<Option<std::path::PathBuf>> {
         let index = self.inner.state.read();
-        let receiver = receiver.or_else(|| {
+        let cwd_attached: &[WorktreeId] = if receiver.is_some() {
+            &[]
+        } else {
             canonical_cwd
                 .ancestors()
-                .find_map(|ancestor| index.by_attached_path(ancestor))
-        });
+                .find_map(|ancestor| {
+                    let ids = index.attached_ids_at_path(ancestor);
+                    (!ids.is_empty()).then_some(ids)
+                })
+                .unwrap_or(&[])
+        };
         for ancestor in path.ancestors() {
-            if let Some(owner) = index
-                .owned_at_path(ancestor)
-                .or_else(|| index.by_attached_path(ancestor))
-            {
-                if Some(owner) != receiver {
-                    return Err(ServiceError::invalid(
-                        "the reference is in another worktree",
-                    ));
-                }
-                return Ok(Some(ancestor.to_owned()));
+            let owned = index.owned_ids_at_path(ancestor);
+            let attached = index.attached_ids_at_path(ancestor);
+            if owned.is_empty() && attached.is_empty() {
+                continue;
             }
+            let allowed = match receiver {
+                Some(id) => owned.contains(&id) || attached.contains(&id),
+                None => {
+                    !cwd_attached.is_empty()
+                        && cwd_attached
+                            .iter()
+                            .any(|id| owned.contains(id) || attached.contains(id))
+                }
+            };
+            if !allowed {
+                return Err(ServiceError::invalid(
+                    "the reference is in another worktree",
+                ));
+            }
+            return Ok(Some(ancestor.to_owned()));
         }
         Ok(None)
     }
@@ -1286,6 +1298,36 @@ impl Inner {
     }
 }
 
+use self::identity::{same_dir_identity, same_dir_identity_async, same_dir_key};
+
+fn verify_git_dir(expected: &Path, dir: &Path, attached: bool) -> bool {
+    #[cfg(windows)]
+    {
+        verify_git_dir_with(expected, dir, attached, same_dir_identity)
+    }
+    #[cfg(not(windows))]
+    {
+        expected == dir || (!attached && expected.canonicalize().is_ok_and(|real| real == dir))
+    }
+}
+
+#[cfg(windows)]
+fn verify_git_dir_with(
+    expected: &Path,
+    dir: &Path,
+    attached: bool,
+    same_dir: impl FnOnce(&Path, &Path) -> bool,
+) -> bool {
+    if !same_dir(expected, dir) {
+        return false;
+    }
+    path_eq(expected, dir)
+        || (!attached
+            && expected
+                .canonicalize()
+                .is_ok_and(|real| path_eq(&real, dir)))
+}
+
 pub(super) fn path_eq(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
@@ -1360,6 +1402,18 @@ mod windows_tests {
     pub(super) fn verbatim_form(path: &Path) -> PathBuf {
         let stripped = fleet_core::win_fs::strip_verbatim(&path.to_string_lossy());
         PathBuf::from(format!(r"\\?\{stripped}"))
+    }
+
+    pub(super) fn try_enable_case_sensitive(dir: &Path) -> bool {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("fsutil.exe")
+            .args(["file", "setCaseSensitiveInfo"])
+            .arg(dir)
+            .arg("enable")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .is_ok_and(|out| out.status.success())
     }
 
     #[tokio::test]
@@ -1447,6 +1501,200 @@ mod windows_tests {
         );
 
         assert!(service.verify_checkout(row.id).await.is_some());
+
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reference_checkout_isolates_distinct_case_only_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel = open_test_kernel(tmp.path()).await;
+        let service = &kernel.worktrees;
+        service.inner.ready().await.unwrap();
+
+        let project_id = ProjectId::new();
+        let make_row = |slug: &str, path: PathBuf| Worktree {
+            pinned: false,
+            base_branch: None,
+            id: WorktreeId::new(),
+            project_id,
+            slug: Slug::parse(slug).unwrap(),
+            branch: format!("fleet/{slug}").into(),
+            base_ref: "refs/heads/main".into(),
+            path,
+            state: WorktreeState::Ready,
+            created_at: Timestamp(1),
+            origin: WorktreeOrigin::Attached,
+            label: None,
+            rank: None,
+            created_by: None,
+            recyclable_since: None,
+            group: None,
+        };
+
+        // Distinct offline roots differing only in case stay isolated.
+        let offline_upper = tmp.path().join("Offline").join("Alpha");
+        let offline_lower = tmp.path().join("Offline").join("alpha");
+        let off_a = make_row("off-a", offline_upper.clone());
+        let off_b = make_row("off-b", offline_lower.clone());
+        {
+            let mut st = service.inner.state.write();
+            st.insert(off_a.clone(), None);
+            st.insert(off_b.clone(), None);
+        }
+        assert!(
+            service
+                .reference_checkout(
+                    &offline_lower.join("file.txt"),
+                    Some(off_a.id),
+                    &offline_upper
+                )
+                .is_err()
+        );
+        assert!(
+            service
+                .reference_checkout(
+                    &offline_upper.join("file.txt"),
+                    Some(off_a.id),
+                    &offline_upper
+                )
+                .unwrap()
+                .is_some()
+        );
+
+        // Real case-sensitive NTFS siblings have distinct filesystem identities and stay isolated.
+        let cs_parent = tmp.path().join("cs");
+        std::fs::create_dir(&cs_parent).unwrap();
+        if try_enable_case_sensitive(&cs_parent) {
+            let cs_upper = cs_parent.join("Checkout");
+            let cs_lower = cs_parent.join("checkout");
+            std::fs::create_dir(&cs_upper).unwrap();
+            std::fs::create_dir(&cs_lower).unwrap();
+            assert_ne!(
+                identity::dir_id(&cs_upper).unwrap(),
+                identity::dir_id(&cs_lower).unwrap()
+            );
+
+            let row_upper = make_row("cs-upper", cs_upper.clone());
+            let row_lower = make_row("cs-lower", cs_lower.clone());
+            service.inner.state.write().insert(row_upper.clone(), None);
+            // Before `row_lower` is tracked, `cs_lower` must not resolve to `row_upper`.
+            assert_eq!(
+                service
+                    .reference_checkout(&cs_lower.join("note.txt"), Some(row_upper.id), &cs_upper)
+                    .unwrap(),
+                None
+            );
+            service.inner.state.write().insert(row_lower.clone(), None);
+            assert!(
+                service
+                    .reference_checkout(&cs_lower.join("note.txt"), Some(row_upper.id), &cs_upper)
+                    .is_err()
+            );
+            assert!(
+                service
+                    .reference_checkout(&cs_upper.join("note.txt"), Some(row_upper.id), &cs_upper)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn verify_checkout_refuses_distinct_case_only_git_dir() {
+        let loc = |fid: u128| -> identity::WindowsDirId {
+            (identity::WindowsAuthority::Local, (9u64, fid))
+        };
+        let distinct_lookup = |p: &Path| match p.to_str() {
+            Some(r"C:\cs\Repo\.git\worktrees\wt" | r"\\?\c:\cs\Repo\.git\worktrees\wt") => {
+                Ok(loc(100))
+            }
+            Some(r"C:\cs\repo\.git\worktrees\wt") => Ok(loc(200)),
+            _ => Err(std::io::ErrorKind::NotFound.into()),
+        };
+        assert!(!verify_git_dir_with(
+            Path::new(r"C:\cs\Repo\.git\worktrees\wt"),
+            Path::new(r"C:\cs\repo\.git\worktrees\wt"),
+            true,
+            |a, b| identity::same_dir_identity_with(a, b, distinct_lookup),
+        ));
+        assert!(verify_git_dir_with(
+            Path::new(r"C:\cs\Repo\.git\worktrees\wt"),
+            Path::new(r"\\?\c:\cs\Repo\.git\worktrees\wt"),
+            true,
+            |a, b| identity::same_dir_identity_with(a, b, distinct_lookup),
+        ));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel = open_test_kernel(tmp.path()).await;
+        let service = &kernel.worktrees;
+        service.inner.ready().await.unwrap();
+
+        let cs_parent = tmp.path().join("cs-git");
+        std::fs::create_dir(&cs_parent).unwrap();
+        if try_enable_case_sensitive(&cs_parent) {
+            let repo_upper = cs_parent.join("Repo");
+            let repo_lower = cs_parent.join("repo");
+            let common_upper = repo_upper.join(".git");
+            let common_lower = repo_lower.join(".git");
+            let admin_upper = fleet_git::attach::admin_dir(&common_upper, "feat");
+            let admin_lower = fleet_git::attach::admin_dir(&common_lower, "feat");
+            std::fs::create_dir_all(&admin_upper).unwrap();
+            std::fs::create_dir_all(&admin_lower).unwrap();
+
+            let checkout = tmp.path().join("wt-verify");
+            std::fs::create_dir_all(&checkout).unwrap();
+            let plain_lower = fleet_core::win_fs::strip_verbatim(&admin_lower.to_string_lossy());
+            std::fs::write(
+                checkout.join(".git"),
+                format!("gitdir: {}\n", plain_lower.replace('\\', "/")),
+            )
+            .unwrap();
+
+            let row = Worktree {
+                pinned: false,
+                base_branch: None,
+                id: WorktreeId::new(),
+                project_id: ProjectId::new(),
+                slug: Slug::parse("verify-cs").unwrap(),
+                branch: "fleet/verify-cs".into(),
+                base_ref: "refs/heads/main".into(),
+                path: checkout.clone(),
+                state: WorktreeState::Ready,
+                created_at: Timestamp(1),
+                origin: WorktreeOrigin::Attached,
+                label: None,
+                rank: None,
+                created_by: None,
+                recyclable_since: None,
+                group: None,
+            };
+            {
+                let mut st = service.inner.state.write();
+                st.insert(row.clone(), None);
+                st.set_attachment(
+                    row.id,
+                    index::Attachment {
+                        common: common_upper.clone(),
+                        admin: "feat".into(),
+                    },
+                );
+            }
+
+            // `.git` points to `repo/.git/worktrees/feat` while expected is `Repo/.git/worktrees/feat`.
+            assert!(service.verify_checkout(row.id).await.is_none());
+
+            // Pointing `.git` to the matching directory verifies cleanly.
+            let plain_upper = fleet_core::win_fs::strip_verbatim(&admin_upper.to_string_lossy());
+            std::fs::write(
+                checkout.join(".git"),
+                format!("gitdir: {}\n", plain_upper.replace('\\', "/")),
+            )
+            .unwrap();
+            assert!(service.verify_checkout(row.id).await.is_some());
+        }
 
         kernel.shutdown().await;
     }

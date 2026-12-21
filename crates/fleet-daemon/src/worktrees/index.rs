@@ -11,233 +11,9 @@ use fleet_core::{ProjectId, WorktreeGroupId, WorktreeId};
 use fleet_git::{DiffBase, DiffCache};
 use fleet_protocol::response::WorktreeGroupEntry;
 
-use super::path_eq;
+pub(super) use super::identity::PathMap;
+use super::identity::same_dir_key;
 use super::snapshot::Fingerprint;
-
-#[cfg(not(windows))]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct PathKey(PathBuf);
-
-#[cfg(not(windows))]
-impl PathKey {
-    fn from_path(path: &Path) -> Self {
-        Self(path.to_path_buf())
-    }
-}
-
-#[cfg(not(windows))]
-impl std::borrow::Borrow<Path> for PathKey {
-    fn borrow(&self) -> &Path {
-        &self.0
-    }
-}
-
-#[cfg(windows)]
-#[derive(Debug, Clone)]
-pub(super) struct PathKey {
-    raw: PathBuf,
-}
-
-#[cfg(windows)]
-impl PathKey {
-    fn from_path(path: &Path) -> Self {
-        Self {
-            raw: path.to_path_buf(),
-        }
-    }
-
-    pub(super) fn hash_path<H: std::hash::Hasher>(path: &Path, state: &mut H) {
-        use std::hash::Hash as _;
-
-        let normalized = norm_sep_wide_for_hash(path);
-        let trimmed = trim_trailing_seps(&normalized);
-        trimmed.len().hash(state);
-        for &unit in trimmed {
-            let folded = u8::try_from(unit)
-                .ok()
-                .filter(u8::is_ascii)
-                .map_or(0xFFFF_u16, |b| u16::from(b.to_ascii_uppercase()));
-            folded.hash(state);
-        }
-    }
-}
-
-#[cfg(windows)]
-impl PartialEq for PathKey {
-    fn eq(&self, other: &Self) -> bool {
-        path_eq(&self.raw, &other.raw)
-    }
-}
-
-#[cfg(windows)]
-impl Eq for PathKey {}
-
-#[cfg(windows)]
-impl std::hash::Hash for PathKey {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        Self::hash_path(&self.raw, state);
-    }
-}
-
-#[cfg(windows)]
-fn eq_ascii_wide(slice: &[u16], literal: &[u8]) -> bool {
-    slice.len() == literal.len()
-        && slice
-            .iter()
-            .zip(literal)
-            .all(|(&unit, &byte)| u8::try_from(unit).is_ok_and(|c| c.eq_ignore_ascii_case(&byte)))
-}
-
-#[cfg(windows)]
-fn trim_trailing_seps(units: &[u16]) -> &[u16] {
-    let sep = u16::from(b'\\');
-    let mut end = units.len();
-    while end > 0 && units[end - 1] == sep {
-        end -= 1;
-    }
-    let trimmed = &units[..end];
-    if trimmed.is_empty() && units.first() == Some(&sep) {
-        return &units[..1];
-    }
-    let is_drive = trimmed.len() == 2
-        && u8::try_from(trimmed[0]).is_ok_and(|c| c.is_ascii_alphabetic())
-        && trimmed[1] == u16::from(b':');
-    if is_drive && units.len() > 2 {
-        &units[..3]
-    } else {
-        trimmed
-    }
-}
-
-#[cfg(windows)]
-fn norm_sep_wide_for_hash(path: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt as _;
-
-    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
-    let slash = u16::from(b'/');
-    let backslash = u16::from(b'\\');
-    if raw.len() >= 4 && eq_ascii_wide(&raw[..4], br"\\?\") {
-        if raw.contains(&slash) {
-            return raw;
-        }
-        if raw.len() >= 8 && eq_ascii_wide(&raw[..8], br"\\?\UNC\") {
-            let mut out = Vec::with_capacity(raw.len() - 6);
-            out.push(backslash);
-            out.push(backslash);
-            out.extend_from_slice(&raw[8..]);
-            return out;
-        }
-        return raw[4..].to_vec();
-    }
-    let mut out = raw;
-    for unit in &mut out {
-        if *unit == slash {
-            *unit = backslash;
-        }
-    }
-    out
-}
-
-/// Path-keyed map with lossless Windows UTF-16 case, separator, and verbatim-prefix
-/// normalization while keeping Unix lookups allocation-free.
-#[derive(Debug)]
-pub(super) struct PathMap<V>(HashMap<PathKey, V>);
-
-impl<V> Default for PathMap<V> {
-    fn default() -> Self {
-        Self(HashMap::new())
-    }
-}
-
-impl<V> PathMap<V> {
-    pub(super) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(super) fn get(&self, path: &Path) -> Option<&V> {
-        #[cfg(windows)]
-        {
-            self.0.get(&PathKey::from_path(path))
-        }
-        #[cfg(not(windows))]
-        {
-            self.0.get(path)
-        }
-    }
-
-    pub(super) fn get_mut(&mut self, path: &Path) -> Option<&mut V> {
-        #[cfg(windows)]
-        {
-            self.0.get_mut(&PathKey::from_path(path))
-        }
-        #[cfg(not(windows))]
-        {
-            self.0.get_mut(path)
-        }
-    }
-
-    pub(super) fn contains_key(&self, path: &Path) -> bool {
-        #[cfg(windows)]
-        {
-            self.0.contains_key(&PathKey::from_path(path))
-        }
-        #[cfg(not(windows))]
-        {
-            self.0.contains_key(path)
-        }
-    }
-
-    pub(super) fn insert(&mut self, path: &Path, value: V) -> Option<V> {
-        self.0.insert(PathKey::from_path(path), value)
-    }
-
-    pub(super) fn remove(&mut self, path: &Path) -> Option<V> {
-        #[cfg(windows)]
-        {
-            self.0.remove(&PathKey::from_path(path))
-        }
-        #[cfg(not(windows))]
-        {
-            self.0.remove(path)
-        }
-    }
-
-    pub(super) fn entry_or_default(&mut self, path: &Path) -> &mut V
-    where
-        V: Default,
-    {
-        self.0.entry(PathKey::from_path(path)).or_default()
-    }
-
-    pub(super) fn entry_or_insert_with(
-        &mut self,
-        path: &Path,
-        default: impl FnOnce() -> V,
-    ) -> &mut V {
-        self.0
-            .entry(PathKey::from_path(path))
-            .or_insert_with(default)
-    }
-
-    pub(super) fn values(&self) -> impl Iterator<Item = &V> {
-        self.0.values()
-    }
-
-    #[cfg(test)]
-    pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
-impl<V> FromIterator<(PathBuf, V)> for PathMap<V> {
-    fn from_iter<T: IntoIterator<Item = (PathBuf, V)>>(iter: T) -> Self {
-        let mut map = Self::new();
-        for (path, value) in iter {
-            map.insert(&path, value);
-        }
-        map
-    }
-}
 
 #[derive(Debug)]
 struct UserAdmin {
@@ -420,9 +196,10 @@ pub(super) struct Index {
     groups: HashMap<ProjectId, ProjectGroups>,
     group_projects: HashMap<WorktreeGroupId, ProjectId>,
     worktree_groups: HashMap<WorktreeId, WorktreeGroupId>,
-    /// Attached worktrees by canonical checkout path.
-    attached_paths: PathMap<WorktreeId>,
-    owned_paths: PathMap<WorktreeId>,
+    /// Attached worktrees by canonical checkout path (multi-id bucket so
+    /// stored rows sharing a directory identity never orphan each other).
+    attached_paths: PathMap<Vec<WorktreeId>>,
+    owned_paths: PathMap<Vec<WorktreeId>>,
     /// Attached worktrees by (user repo common dir, admin name).
     user_admin: PathMap<UserAdmin>,
     user_diff_bases: PathMap<HashMap<ProjectId, UserDiffBase>>,
@@ -770,7 +547,7 @@ impl Index {
             .by_id
             .get(&id)
             .and_then(|entry| entry.diff_dependency.as_ref());
-        if old.is_some_and(|(repo, old)| path_eq(repo, repository) && Some(old) == reference) {
+        if old.is_some_and(|(repo, old)| same_dir_key(repo, repository) && Some(old) == reference) {
             return;
         }
         self.clear_diff_dependency(id);
@@ -813,8 +590,40 @@ impl Index {
             .collect()
     }
 
+    fn insert_path_id(map: &mut PathMap<Vec<WorktreeId>>, path: &Path, id: WorktreeId) {
+        let ids = map.entry_or_default(path);
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+
+    fn remove_path_id(map: &mut PathMap<Vec<WorktreeId>>, path: &Path, id: WorktreeId) {
+        let empty = if let Some(ids) = map.get_mut(path) {
+            ids.retain(|existing| *existing != id);
+            ids.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            map.remove(path);
+        }
+    }
+
+    fn pick_path_id(&self, ids: &[WorktreeId], path: &Path) -> Option<WorktreeId> {
+        ids.iter()
+            .copied()
+            .find(|id| self.by_id.get(id).is_some_and(|e| e.row.path == path))
+            .or_else(|| ids.first().copied())
+    }
+
     pub(super) fn owned_at_path(&self, path: &Path) -> Option<WorktreeId> {
-        self.owned_paths.get(path).copied()
+        self.owned_paths
+            .get(path)
+            .and_then(|ids| self.pick_path_id(ids, path))
+    }
+
+    pub(super) fn owned_ids_at_path(&self, path: &Path) -> &[WorktreeId] {
+        self.owned_paths.get(path).map_or(&[], Vec::as_slice)
     }
 
     /// Inserts a freshly loaded or created row.
@@ -822,7 +631,7 @@ impl Index {
         let id = row.id;
         self.set_worktree_group(row.project_id, id, row.group);
         if row.origin == WorktreeOrigin::Owned {
-            self.owned_paths.insert(&row.path, id);
+            Self::insert_path_id(&mut self.owned_paths, &row.path, id);
         }
         let project = self.projects.entry(row.project_id).or_default();
         if project.members.insert(id) && row.origin == WorktreeOrigin::Owned {
@@ -832,7 +641,7 @@ impl Index {
             project.by_admin.insert(name.clone(), id);
         }
         if row.origin.is_attached() {
-            self.attached_paths.insert(&row.path, id);
+            Self::insert_path_id(&mut self.attached_paths, &row.path, id);
         }
         self.by_id.insert(
             id,
@@ -902,11 +711,11 @@ impl Index {
         let entry = self.by_id.remove(&id)?;
         self.set_worktree_group(entry.row.project_id, id, None);
         if entry.row.origin == WorktreeOrigin::Owned {
-            self.owned_paths.remove(&entry.row.path);
+            Self::remove_path_id(&mut self.owned_paths, &entry.row.path, id);
         }
         let project = entry.row.project_id;
         if entry.row.origin.is_attached() {
-            self.attached_paths.remove(&entry.row.path);
+            Self::remove_path_id(&mut self.attached_paths, &entry.row.path, id);
         }
         self.unbind_attachment(&entry);
         let (owned_left, any_left) = self.projects.get_mut(&project).map_or((0, false), |p| {
@@ -968,7 +777,7 @@ impl Index {
             .by_id
             .get(&id)
             .and_then(|entry| entry.attachment.as_ref())
-            .is_some_and(|old| !path_eq(&old.common, &attachment.common))
+            .is_some_and(|old| !same_dir_key(&old.common, &attachment.common))
         {
             self.clear_diff_dependency(id);
         }
@@ -979,7 +788,7 @@ impl Index {
         let old = entry.attachment.replace(attachment.clone());
         if old
             .as_ref()
-            .is_none_or(|old| !path_eq(&old.common, &attachment.common))
+            .is_none_or(|old| !same_dir_key(&old.common, &attachment.common))
         {
             if let Some(old) = &old {
                 self.remove_user_base_member(&old.common, project);
@@ -998,7 +807,7 @@ impl Index {
             }
             if repo.by_name.is_empty() {
                 self.user_admin.remove(&old.common);
-                if !path_eq(&old.common, &attachment.common) {
+                if !same_dir_key(&old.common, &attachment.common) {
                     self.user_diff_bases.remove(&old.common);
                     self.diff_choices.remove(&old.common);
                 }
@@ -1076,7 +885,13 @@ impl Index {
 
     /// The attached worktree checked out at `path`.
     pub(super) fn by_attached_path(&self, path: &Path) -> Option<WorktreeId> {
-        self.attached_paths.get(path).copied()
+        self.attached_paths
+            .get(path)
+            .and_then(|ids| self.pick_path_id(ids, path))
+    }
+
+    pub(super) fn attached_ids_at_path(&self, path: &Path) -> &[WorktreeId] {
+        self.attached_paths.get(path).map_or(&[], Vec::as_slice)
     }
 
     /// Attached worktrees whose repository has not been resolved yet.
@@ -1318,23 +1133,53 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_path_maps_match_case_verbatim_and_separators_losslessly() {
+    fn windows_path_maps_require_directory_identity_for_case_aliases() {
         use std::ffi::OsString;
         use std::os::windows::ffi::OsStringExt as _;
 
+        use super::super::identity::{
+            DirKey, ExactNormPath, LosslessCiPath, WindowsAuthority, WindowsDirId,
+        };
+        use super::super::resume::Scope;
+        use super::super::status::{TrackingScope, WatchKey};
+        use super::super::windows_tests::{toggle_ascii_case, verbatim_form};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let owned_dir = tmp.path().join("Worktrees").join("Alpha").join("One");
+        let attached_dir = tmp.path().join("Checkouts").join("Feat");
+        let common_dir = tmp.path().join("Repo").join(".git");
+        let unicode_dir = tmp.path().join("\u{00C4}pfel").join("Repo");
+        let sharp_s_dir = tmp.path().join("\u{00DF}").join(".git");
+        let double_s_dir = tmp.path().join("ss").join(".git");
+        for dir in [
+            &owned_dir,
+            &attached_dir,
+            &common_dir,
+            &unicode_dir,
+            &sharp_s_dir,
+            &double_s_dir,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
         let mut owned = worktree();
-        owned.path = PathBuf::from(r"\\?\C:\Users\Alice\Worktrees\Alpha\One");
+        owned.path = verbatim_form(&owned_dir);
         let owned_id = owned.id;
 
         let mut attached = worktree();
         attached.origin = WorktreeOrigin::Attached;
         attached.base_branch = Some("release".into());
-        attached.path = PathBuf::from(r"C:\Users\Alice\Checkouts\Feat");
+        attached.path = attached_dir.clone();
         let attached_id = attached.id;
 
-        let common_verbatim = PathBuf::from(r"\\?\C:\Users\Alice\Repo\.git");
-        let common_plain_lower = Path::new(r"c:/users/alice/repo/.git/");
-        let common_mixed = Path::new(r"C:\USERS\ALICE\REPO\.GIT");
+        let common_verbatim = verbatim_form(&common_dir);
+        let common_alt_slashes = PathBuf::from(
+            toggle_ascii_case(&common_dir)
+                .to_string_lossy()
+                .replace('\\', "/")
+                + "/",
+        );
+        let common_mixed = toggle_ascii_case(&common_dir);
 
         let mut index = Index::default();
         index.insert(owned.clone(), None);
@@ -1347,49 +1192,55 @@ mod tests {
             },
         );
 
-        // 1. owned_paths
-        assert_eq!(
-            index.owned_at_path(Path::new(r"c:/users/alice/worktrees/alpha/one/")),
-            Some(owned_id)
+        // 1. Live directories match across case, separator, and verbatim aliases.
+        let owned_alt = PathBuf::from(
+            toggle_ascii_case(&owned_dir)
+                .to_string_lossy()
+                .replace('\\', "/")
+                + "/",
         );
+        assert_eq!(index.owned_at_path(&owned_alt), Some(owned_id));
         assert_eq!(
             index.get(owned_id).map(|entry| entry.row.path.as_path()),
             Some(owned.path.as_path())
         );
 
-        // 2. attached_paths
+        let attached_alt_verbatim = verbatim_form(&toggle_ascii_case(&attached_dir));
+        let attached_alt_slashes = PathBuf::from(
+            toggle_ascii_case(&attached_dir)
+                .to_string_lossy()
+                .replace('\\', "/"),
+        );
         assert_eq!(
-            index.by_attached_path(Path::new(r"\\?\c:\users\alice\checkouts\feat\")),
+            index.by_attached_path(&attached_alt_verbatim),
             Some(attached_id)
         );
         assert_eq!(
-            index.by_attached_path(Path::new(r"C:/USERS/ALICE/CHECKOUTS/FEAT")),
+            index.by_attached_path(&attached_alt_slashes),
             Some(attached_id)
         );
 
-        // 3. user_admin + raw common path retention
         assert_eq!(
-            index.by_user_admin(common_plain_lower, "feat"),
+            index.by_user_admin(&common_alt_slashes, "feat"),
             Some(attached_id)
         );
-        assert!(index.has_attached_in(common_mixed));
+        assert!(index.has_attached_in(&common_mixed));
         let commons: Vec<&Path> = index.attached_commons().collect();
         assert_eq!(commons, vec![common_verbatim.as_path()]);
 
-        // 4. user_diff_bases + 5. diff_choices + 6. diff_dependencies
         let release_ref = CompactString::from("refs/heads/release");
         let base = DiffBase {
             reference: "release".into(),
             oid: "abc123".into(),
         };
         index.remember_user_diff_base(
-            common_plain_lower,
+            &common_alt_slashes,
             attached.project_id,
             None,
             Some(&"refs/heads/main".into()),
         );
         index.remember_diff_choices(
-            common_mixed,
+            &common_mixed,
             None,
             HashMap::from([(
                 CompactString::from("release"),
@@ -1404,42 +1255,73 @@ mod tests {
         let entry = index.get(attached_id).expect("attached entry");
         assert!(entry.diff_base_ready);
         assert_eq!(entry.diff_base.as_ref(), Some(&base));
-        assert!(index.has_diff_dependency(common_plain_lower, std::slice::from_ref(&release_ref)));
+        assert!(index.has_diff_dependency(&common_alt_slashes, std::slice::from_ref(&release_ref)));
 
-        // Re-setting attachment with alternate spelling of same common keeps bases and choices.
         index.set_attachment(
             attached_id,
             Attachment {
-                common: common_plain_lower.to_path_buf(),
+                common: common_alt_slashes.clone(),
                 admin: "feat".into(),
             },
         );
         assert!(index.has_diff_dependency(&common_verbatim, std::slice::from_ref(&release_ref)));
 
-        // Non-ASCII case folding, UNC verbatim equivalence, Volume GUID, and unpaired surrogates.
-        let mut map = PathMap::new();
-        map.insert(Path::new("C:\\Users\\\u{00C4}pfel\\Repo"), 1u32);
+        // 2. Non-ASCII live case aliases match via filesystem identity; distinct roots stay separate.
+        let mut live_map = PathMap::new();
+        live_map.insert(&unicode_dir, 1u32);
+        let unicode_lower = tmp.path().join("\u{00E4}pfel").join("repo");
+        assert_eq!(live_map.get(&verbatim_form(&unicode_lower)), Some(&1));
+
+        live_map.insert(&sharp_s_dir, 2);
+        live_map.insert(&double_s_dir, 3);
+        assert_eq!(live_map.get(&sharp_s_dir), Some(&2));
+        assert_eq!(live_map.get(&double_s_dir), Some(&3));
+
+        // 3. Distinct filesystem identities with case-only paths never collide.
+        let loc = |fid: u128| -> WindowsDirId { (WindowsAuthority::Local, (7u64, fid)) };
+        let resolver = |p: &Path| match p.to_str() {
+            Some(r"C:\cs\Alpha" | r"\\?\c:\cs\Alpha") => Some(loc(100)),
+            Some(r"C:\cs\alpha") => Some(loc(200)),
+            _ => None,
+        };
+        let mut cs_map = PathMap::new();
         assert_eq!(
-            map.get(Path::new("\\\\?\\c:\\users\\\u{00E4}pfel\\repo")),
+            cs_map.insert_with(Path::new(r"C:\cs\Alpha"), 1u32, resolver),
+            None
+        );
+        assert_eq!(
+            cs_map.insert_with(Path::new(r"C:\cs\alpha"), 2u32, resolver),
+            None
+        );
+        assert_eq!(
+            cs_map.get_with(Path::new(r"C:\cs\Alpha"), resolver),
             Some(&1)
         );
+        assert_eq!(
+            cs_map.get_with(Path::new(r"\\?\c:\cs\Alpha"), resolver),
+            Some(&1)
+        );
+        assert_eq!(
+            cs_map.get_with(Path::new(r"C:\cs\alpha"), resolver),
+            Some(&2)
+        );
+        assert_eq!(cs_map.get_with(Path::new(r"C:\cs\ALPHA"), resolver), None);
 
-        map.insert(Path::new(r"\\?\UNC\Server\Share\Tree"), 2);
-        assert_eq!(map.get(Path::new(r"//server/share/tree/")), Some(&2));
-        assert_eq!(map.get(Path::new(r"\\?\unc\server\share\tree")), Some(&2));
+        // Offline paths with distinct casing also stay distinct; exact verbatim/drive forms match.
+        let mut offline_map = PathMap::new();
+        offline_map.insert(Path::new(r"C:\Offline\Alpha"), 10u32);
+        offline_map.insert(Path::new(r"C:\Offline\alpha"), 20u32);
+        assert_eq!(
+            offline_map.get(Path::new(r"\\?\c:\Offline\Alpha\")),
+            Some(&10)
+        );
+        assert_eq!(offline_map.get(Path::new(r"C:\Offline\alpha")), Some(&20));
+        assert_eq!(offline_map.get(Path::new(r"C:\Offline\ALPHA")), None);
 
-        map.insert(Path::new(r"\\?\Volume{1234}\Data"), 3);
-        assert!(path_eq(
-            Path::new(r"\\?\Volume{1234}\Data"),
-            Path::new(r"Volume{1234}\Data")
-        ));
-        assert_eq!(map.get(Path::new(r"Volume{1234}\Data")), Some(&3));
-        assert_eq!(map.get(Path::new(r"\\?\volume{1234}\data\")), Some(&3));
-
-        map.insert(Path::new(r"C:\"), 4);
-        assert_eq!(map.get(Path::new(r"\\?\c:\")), Some(&4));
-        assert_eq!(map.get(Path::new("c:/")), Some(&4));
-        assert_eq!(map.get(Path::new("C:")), None);
+        offline_map.insert(Path::new(r"C:\"), 4);
+        assert_eq!(offline_map.get(Path::new(r"\\?\c:\")), Some(&4));
+        assert_eq!(offline_map.get(Path::new("c:/")), Some(&4));
+        assert_eq!(offline_map.get(Path::new("C:")), None);
 
         let mut bad_a: Vec<u16> = r"C:\Bad\".encode_utf16().collect();
         bad_a.push(0xD800);
@@ -1447,147 +1329,210 @@ mod tests {
         bad_b.push(0xD801);
         let path_a = PathBuf::from(OsString::from_wide(&bad_a));
         let path_b = PathBuf::from(OsString::from_wide(&bad_b));
-        map.insert(&path_a, 10);
-        map.insert(&path_b, 11);
-        assert_eq!(map.get(&path_a), Some(&10));
-        assert_eq!(map.get(&path_b), Some(&11));
+        offline_map.insert(&path_a, 10);
+        offline_map.insert(&path_b, 11);
+        assert_eq!(offline_map.get(&path_a), Some(&10));
+        assert_eq!(offline_map.get(&path_b), Some(&11));
+
+        // 4. Scope::Repo, TrackingScope::Attached, and WatchKey::Repo share DirKey identity.
+        let entry = index.get(attached_id).expect("attached entry");
+        assert!(Scope::repo(common_alt_slashes.clone()).contains(entry));
+        assert!(!Scope::repo(tmp.path().join("Other").join(".git")).contains(entry));
+
+        let scope_a = Scope::repo(common_verbatim.clone());
+        let scope_b = Scope::repo(common_alt_slashes.clone());
+        assert_eq!(scope_a, scope_b);
+        assert_eq!(
+            TrackingScope::attached(common_verbatim.clone()),
+            TrackingScope::attached(common_alt_slashes.clone())
+        );
+        assert_eq!(
+            TrackingScope::attached(common_verbatim.clone()).lock_key(),
+            TrackingScope::attached(common_alt_slashes.clone()).lock_key()
+        );
+        assert_eq!(
+            WatchKey::repo(common_verbatim),
+            WatchKey::repo(common_alt_slashes)
+        );
+        assert_ne!(
+            DirKey::from_path_with(Path::new(r"C:\cs\Alpha"), resolver),
+            DirKey::from_path_with(Path::new(r"C:\cs\alpha"), resolver)
+        );
+        assert_eq!(
+            LosslessCiPath::from_exact(&ExactNormPath::from_path(Path::new(
+                "C:\\Users\\\u{00C4}pfel"
+            ))),
+            LosslessCiPath::from_exact(&ExactNormPath::from_path(Path::new(
+                "c:/users/\u{00E4}pfel/"
+            )))
+        );
     }
 
     #[cfg(windows)]
     #[test]
-    fn windows_path_key_matches_path_eq_ci_and_attached_scope_keys() {
+    fn windows_multi_id_path_map_keeps_remaining_row_on_detach() {
+        use super::super::windows_tests::{toggle_ascii_case, verbatim_form};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let attached_dir = tmp.path().join("SharedAttached");
+        let owned_dir = tmp.path().join("SharedOwned");
+        std::fs::create_dir_all(&attached_dir).unwrap();
+        std::fs::create_dir_all(&owned_dir).unwrap();
+
+        let attached_alt = toggle_ascii_case(&attached_dir);
+        let owned_alt = verbatim_form(&toggle_ascii_case(&owned_dir));
+
+        let mut wt_a = worktree();
+        wt_a.origin = WorktreeOrigin::Attached;
+        wt_a.path = attached_dir.clone();
+        let id_a = wt_a.id;
+
+        let mut wt_b = worktree();
+        wt_b.origin = WorktreeOrigin::Attached;
+        wt_b.path = attached_alt.clone();
+        let id_b = wt_b.id;
+
+        let mut own_a = worktree();
+        own_a.origin = WorktreeOrigin::Owned;
+        own_a.path = owned_dir.clone();
+        let own_id_a = own_a.id;
+
+        let mut own_b = worktree();
+        own_b.origin = WorktreeOrigin::Owned;
+        own_b.path = owned_alt.clone();
+        let own_id_b = own_b.id;
+
+        let mut index = Index::default();
+        index.insert(wt_a, None);
+        index.insert(wt_b, None);
+        index.insert(own_a, None);
+        index.insert(own_b, None);
+
+        assert_eq!(index.attached_ids_at_path(&attached_dir), &[id_a, id_b]);
+        assert_eq!(index.by_attached_path(&attached_dir), Some(id_a));
+        assert_eq!(index.by_attached_path(&attached_alt), Some(id_b));
+
+        // Detaching the first row leaves the second row reachable via both spellings.
+        index.remove(id_a);
+        assert_eq!(index.by_attached_path(&attached_dir), Some(id_b));
+        assert_eq!(index.by_attached_path(&attached_alt), Some(id_b));
+        assert_eq!(index.attached_ids_at_path(&attached_dir), &[id_b]);
+
+        // Deleting the directory on disk before detaching the final row still clears all maps.
+        std::fs::remove_dir(&attached_dir).unwrap();
+        index.remove(id_b);
+        assert_eq!(index.by_attached_path(&attached_dir), None);
+        assert_eq!(index.by_attached_path(&attached_alt), None);
+        assert_eq!(index.attached_paths.backing_counts(), (0, 0, 0, 0));
+
+        // Owned multi-id bucket keeps the remaining row until the last id is removed.
+        index.remove(own_id_a);
+        assert_eq!(index.owned_at_path(&owned_dir), Some(own_id_b));
+        assert_eq!(index.owned_at_path(&owned_alt), Some(own_id_b));
+        index.remove(own_id_b);
+        assert_eq!(index.owned_at_path(&owned_dir), None);
+        assert_eq!(index.owned_paths.backing_counts(), (0, 0, 0, 0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_non_ascii_paths_hash_distinctly_and_consistently() {
         use std::collections::hash_map::DefaultHasher;
-        use std::ffi::OsString;
-        use std::hash::Hasher as _;
-        use std::os::windows::ffi::OsStringExt as _;
+        use std::hash::{Hash, Hasher as _};
 
-        use super::super::resume::Scope;
-        use super::super::status::{TrackingScope, WatchKey};
+        use super::super::identity::{DirKey, ExactNormPath, LosslessCiPath};
 
-        fn hash_of<T: std::hash::Hash>(value: &T) -> u64 {
-            let mut h = DefaultHasher::new();
-            value.hash(&mut h);
-            h.finish()
+        fn hash_of<T: Hash>(value: &T) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
         }
 
-        // Multi-char and special Unicode fold pairs agree with `path_eq_ci`.
-        let sharp_s = Path::new("C:\\repo\\\u{00DF}\\.git");
-        let double_s = Path::new("C:\\repo\\ss\\.git");
-        assert!(!path_eq(sharp_s, double_s));
+        // 512 same-length non-ASCII paths must hash across distinct buckets (no 0xFFFF sentinel).
+        let mut exact_hashes = HashSet::new();
+        let mut ci_hashes = HashSet::new();
+        let mut dir_hashes = HashSet::new();
+        for offset in 0..512u32 {
+            let ch = char::from_u32(0x4E00 + offset).unwrap();
+            let path = PathBuf::from(format!("C:\\worktrees\\repo-{ch}{ch}"));
+            exact_hashes.insert(hash_of(&ExactNormPath::from_path(&path)));
+            ci_hashes.insert(hash_of(&LosslessCiPath::from_path(&path)));
+            dir_hashes.insert(hash_of(&DirKey::from_path_with(&path, |_| None)));
+        }
+        assert!(
+            exact_hashes.len() > 500,
+            "expected distinct hashes for same-length Unicode ExactNormPath, got {}",
+            exact_hashes.len()
+        );
+        assert!(
+            ci_hashes.len() > 500,
+            "expected distinct hashes for same-length Unicode LosslessCiPath, got {}",
+            ci_hashes.len()
+        );
+        assert!(
+            dir_hashes.len() > 500,
+            "expected distinct hashes for same-length Unicode DirKey, got {}",
+            dir_hashes.len()
+        );
 
-        let mut map = PathMap::new();
-        map.insert(sharp_s, 1u32);
-        map.insert(double_s, 2u32);
-        assert_eq!(map.get(sharp_s), Some(&1));
-        assert_eq!(map.get(double_s), Some(&2));
-
+        // Equal folded keys always hash identically; special non-folding pairs stay distinct.
         for (a, b) in [
+            ("C:\\repo\\\u{00C4}pfel", "c:/REPO/\u{00E4}pfel/"),
+            ("C:\\repo\\caf\u{00E9}", "\\\\?\\c:\\REPO\\CAF\u{00C9}"),
+        ] {
+            let ka = LosslessCiPath::from_path(Path::new(a));
+            let kb = LosslessCiPath::from_path(Path::new(b));
+            assert_eq!(ka, kb, "{a} vs {b}");
+            assert_eq!(hash_of(&ka), hash_of(&kb), "{a} vs {b}");
+        }
+        for (a, b) in [
+            ("C:\\repo\\\u{00DF}\\.git", "C:\\repo\\ss\\.git"),
             ("C:\\repo\\\u{0130}\\.git", "C:\\repo\\i\\.git"),
             ("C:\\repo\\\u{FB01}\\.git", "C:\\repo\\fi\\.git"),
             ("C:\\repo\\\u{212A}\\.git", "C:\\repo\\k\\.git"),
             ("C:\\repo\\\u{017F}\\.git", "C:\\repo\\s\\.git"),
             ("C:\\repo\\\u{0131}\\.git", "C:\\repo\\i\\.git"),
         ] {
-            let (pa, pb) = (Path::new(a), Path::new(b));
-            let (ka, kb) = (PathKey::from_path(pa), PathKey::from_path(pb));
-            assert_eq!(ka == kb, path_eq(pa, pb), "{a} vs {b}");
-            if ka == kb {
-                assert_eq!(hash_of(&ka), hash_of(&kb));
-            }
+            assert_ne!(
+                LosslessCiPath::from_path(Path::new(a)),
+                LosslessCiPath::from_path(Path::new(b)),
+                "{a} vs {b}"
+            );
         }
+    }
 
-        // Index::set_attachment keeps both `C:\repo\u{00DF}\.git` and `C:\repo\ss\.git`.
-        let mut wt_sharp = worktree();
-        wt_sharp.origin = WorktreeOrigin::Attached;
-        wt_sharp.path = PathBuf::from("C:\\repo\\\u{00DF}\\wt");
-        let id_sharp = wt_sharp.id;
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_map_read_and_write_agree_across_distinct_lexical_aliases() {
+        use super::super::identity::{WindowsAuthority, WindowsDirId};
 
-        let mut wt_double = worktree();
-        wt_double.origin = WorktreeOrigin::Attached;
-        wt_double.path = PathBuf::from("C:\\repo\\ss\\wt");
-        let id_double = wt_double.id;
-
-        let mut index = Index::default();
-        index.insert(wt_sharp, None);
-        index.insert(wt_double, None);
-        index.set_attachment(
-            id_sharp,
-            Attachment {
-                common: sharp_s.to_path_buf(),
-                admin: "main".into(),
-            },
-        );
-        index.set_attachment(
-            id_double,
-            Attachment {
-                common: double_s.to_path_buf(),
-                admin: "main".into(),
-            },
-        );
-        assert_eq!(index.by_user_admin(sharp_s, "main"), Some(id_sharp));
-        assert_eq!(index.by_user_admin(double_s, "main"), Some(id_double));
-        assert_eq!(index.attached_commons().count(), 2);
-
-        // Live Windows soundness check: no non-ASCII BMP unit folds to an ASCII letter or dotless/long-s pair.
-        for ascii in *b"iks" {
-            let ascii_path = PathBuf::from(OsString::from_wide(&[u16::from(ascii)]));
-            for unit in 0x0080_u16..=0xFFFF_u16 {
-                let non_ascii = PathBuf::from(OsString::from_wide(&[unit]));
-                assert!(
-                    !path_eq(&ascii_path, &non_ascii),
-                    "U+{unit:04X} folded to ASCII 0x{ascii:02X}"
-                );
-            }
-        }
-        for unit in [
-            0x017F_u16, 0x212A_u16, 0x0131_u16, 0x00DF_u16, 0x0130_u16, 0xFB01_u16,
-        ] {
-            let non_ascii = PathBuf::from(OsString::from_wide(&[unit]));
-            for ascii in 0x00_u8..=0x7F_u8 {
-                let ascii_path = PathBuf::from(OsString::from_wide(&[u16::from(ascii)]));
-                assert!(
-                    !path_eq(&ascii_path, &non_ascii),
-                    "U+{unit:04X} folded to ASCII 0x{ascii:02X}"
-                );
-            }
-        }
-
-        // Scope::contains, Scope::Repo, TrackingScope::Attached, and WatchKey::Repo parity.
-        let common_a = PathBuf::from(r"\\?\C:\Users\Alice\Repo\.git");
-        let common_b = PathBuf::from(r"c:/USERS/alice/repo/.GIT/");
-        let mut wt_attached = worktree();
-        wt_attached.origin = WorktreeOrigin::Attached;
-        wt_attached.path = PathBuf::from(r"C:\Users\Alice\Repo\wt");
-        let attached_id = wt_attached.id;
-        index.insert(wt_attached, None);
-        index.set_attachment(
-            attached_id,
-            Attachment {
-                common: common_a.clone(),
-                admin: "feat".into(),
-            },
-        );
-        let entry = index.get(attached_id).expect("attached entry");
-        assert!(Scope::Repo(common_b.clone()).contains(entry));
-        assert!(!Scope::Repo(PathBuf::from(r"C:\Users\Alice\Other\.git")).contains(entry));
-
-        let scope_a = Scope::Repo(common_a.clone());
-        let scope_b = Scope::Repo(common_b.clone());
-        assert_eq!(scope_a, scope_b);
-        assert_eq!(hash_of(&scope_a), hash_of(&scope_b));
-
-        let track_a = TrackingScope::Attached {
-            common: common_a.clone(),
+        let loc = |fid: u128| -> WindowsDirId { (WindowsAuthority::Local, (11u64, fid)) };
+        let resolver = |p: &Path| match p.to_str() {
+            Some(r"C:\Work\Repo" | r"Z:\Repo") => Some(loc(500)),
+            Some(r"C:\Work\repo") => Some(loc(600)),
+            _ => None,
         };
-        let track_b = TrackingScope::Attached {
-            common: common_b.clone(),
-        };
-        assert_eq!(track_a, track_b);
-        assert_eq!(hash_of(&track_a), hash_of(&track_b));
 
-        let watch_a = WatchKey::Repo(common_a);
-        let watch_b = WatchKey::Repo(common_b);
-        assert_eq!(watch_a, watch_b);
-        assert_eq!(hash_of(&watch_a), hash_of(&watch_b));
+        let mut map = PathMap::new();
+        assert_eq!(
+            map.insert_with(Path::new(r"C:\Work\Repo"), 1u32, resolver),
+            None
+        );
+        // Distinct lexical spelling (subst/junction/short alias) with same identity matches on reads.
+        assert!(map.contains_key_with(Path::new(r"Z:\Repo"), resolver));
+        assert_eq!(map.get_with(Path::new(r"Z:\Repo"), resolver), Some(&1));
+        *map.get_mut_with(Path::new(r"Z:\Repo"), resolver).unwrap() = 2;
+        assert_eq!(map.get_with(Path::new(r"C:\Work\Repo"), resolver), Some(&2));
+        // Distinct live directory differing only in case remains isolated.
+        assert!(!map.contains_key_with(Path::new(r"C:\Work\repo"), resolver));
+        assert_eq!(map.get_with(Path::new(r"C:\Work\repo"), resolver), None);
+        // Write and remove through the alias target the same slot cleanly.
+        assert_eq!(
+            map.insert_with(Path::new(r"Z:\Repo"), 3u32, resolver),
+            Some(2)
+        );
+        assert_eq!(map.remove_with(Path::new(r"Z:\Repo"), resolver), Some(3));
+        assert!(!map.contains_key_with(Path::new(r"C:\Work\Repo"), resolver));
+        assert_eq!(map.backing_counts(), (0, 0, 0, 0));
     }
 }

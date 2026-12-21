@@ -126,7 +126,7 @@ fn stale((checkout, attachment): (PathBuf, Attachment)) -> Option<Stale> {
     match attach::resolve_link(&checkout) {
         CheckoutLink::Missing => Some(Stale::Gone),
         CheckoutLink::GitDir(dir)
-            if super::path_eq(
+            if super::same_dir_identity(
                 &dir,
                 &attach::admin_dir(&attachment.common, &attachment.admin),
             ) =>
@@ -185,7 +185,23 @@ pub(super) enum Scope {
     /// The owned worktrees of a project (its mirror watcher).
     Project(ProjectId),
     /// The attached worktrees of a user repository (by common dir).
-    Repo(PathBuf),
+    Repo {
+        common: PathBuf,
+        #[cfg(windows)]
+        key: super::identity::DirKey,
+    },
+}
+
+impl Scope {
+    pub(super) fn repo(common: PathBuf) -> Self {
+        #[cfg(windows)]
+        let key = super::identity::DirKey::from_path(&common);
+        Self::Repo {
+            common,
+            #[cfg(windows)]
+            key,
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -194,7 +210,7 @@ impl PartialEq for Scope {
         match (self, other) {
             (Self::All, Self::All) => true,
             (Self::Project(a), Self::Project(b)) => a == b,
-            (Self::Repo(a), Self::Repo(b)) => super::path_eq(a, b),
+            (Self::Repo { key: a, .. }, Self::Repo { key: b, .. }) => a == b,
             _ => false,
         }
     }
@@ -212,9 +228,9 @@ impl std::hash::Hash for Scope {
                 1_u8.hash(state);
                 project.hash(state);
             }
-            Self::Repo(common) => {
+            Self::Repo { key, .. } => {
                 2_u8.hash(state);
-                super::index::PathKey::hash_path(common, state);
+                key.hash(state);
             }
         }
     }
@@ -226,10 +242,13 @@ impl Scope {
         match self {
             Self::All => true,
             Self::Project(p) => e.row.project_id == *p && !e.row.origin.is_attached(),
-            Self::Repo(common) => e
+            #[cfg(windows)]
+            Self::Repo { key, .. } => e
                 .attachment
                 .as_ref()
-                .is_some_and(|a| super::path_eq(&a.common, common)),
+                .is_some_and(|a| super::identity::DirKey::from_path(&a.common) == *key),
+            #[cfg(not(windows))]
+            Self::Repo { common } => e.attachment.as_ref().is_some_and(|a| a.common == *common),
         }
     }
 }
@@ -398,7 +417,10 @@ impl Inner {
                 return Err(Refusal::InsideFleetDirs(inside.to_owned()));
             }
         }
-        let same_repository = old.is_some_and(|o| super::path_eq(&o.common, &probe.common_dir));
+        let same_repository = match old {
+            Some(old) => super::same_dir_identity_async(&old.common, &probe.common_dir).await,
+            None => false,
+        };
         if !same_repository
             && self
                 .check_belongs(&vetter.project, vetter.local_common.as_deref(), path, probe)
@@ -424,7 +446,7 @@ impl Inner {
                 let claim = st.claim_attachment(id, new.clone());
                 if claim.as_ref().is_ok_and(|old| {
                     old.as_ref()
-                        .is_none_or(|old| !super::path_eq(&old.common, &new.common))
+                        .is_none_or(|old| !super::same_dir_key(&old.common, &new.common))
                 }) && let Some(entry) = st.get_mut(id)
                 {
                     // A cache key is meaningful only inside its repository.
@@ -567,7 +589,7 @@ impl Inner {
                 self.refresh_tracking(*project, &self.deps.paths.mirror(*project), true)
                     .await;
             }
-            Scope::Repo(common) => {
+            Scope::Repo { common, .. } => {
                 self.refresh_user_tracking(common, true).await;
             }
         }

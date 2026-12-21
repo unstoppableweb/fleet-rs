@@ -30,7 +30,7 @@ use fleet_store::{StoreError, WriteCmd};
 use futures::StreamExt as _;
 
 use super::index::{Attachment, PathMap};
-use super::{Inner, map_git, path_eq, path_starts_with};
+use super::{Inner, map_git, path_starts_with, same_dir_identity_async};
 use crate::error::{ServiceError, ServiceResult};
 
 /// Most candidates one discovery returns (a repository with more linked
@@ -289,15 +289,14 @@ impl Inner {
             inserts.push(self.insert_attached(&batch.project, new, slug.clone(), origin.clone()));
         }
         let inserted = futures::future::join_all(inserts).await;
+        let mut seen_commons: PathMap<()> = PathMap::new();
         let mut commons: Vec<&Path> = Vec::new();
         let mut fresh: Vec<(WorktreeId, PathBuf, PathBuf)> = Vec::new();
         for ((i, new, _), inserted) in work.iter().zip(inserted) {
             outcomes[*i] = Some(match inserted {
                 Ok(row) => {
-                    if !commons
-                        .iter()
-                        .any(|common| path_eq(common, &new.probe.common_dir))
-                    {
+                    if !seen_commons.contains_key(&new.probe.common_dir) {
+                        seen_commons.insert(&new.probe.common_dir, ());
                         commons.push(&new.probe.common_dir);
                     }
                     fresh.push((row.id, row.path.clone(), new.probe.common_dir.clone()));
@@ -436,7 +435,9 @@ impl Inner {
         path: &Path,
         probe: &Probe,
     ) -> ServiceResult<()> {
-        if local_common.is_some_and(|local| path_eq(local, &probe.common_dir)) {
+        if let Some(local) = local_common
+            && same_dir_identity_async(local, &probe.common_dir).await
+        {
             return Ok(());
         }
         if let ProjectSource::Remote { url } = &project.source
@@ -651,5 +652,119 @@ mod windows_tests {
             Path::new(r"C:\Users\Alice\Projects\repo"),
             &fleet_dirs
         ));
+    }
+
+    #[tokio::test]
+    async fn check_belongs_compares_directory_identity_for_local_common() {
+        use fleet_core::model::{ProjectState, WorktreeReuse};
+        use fleet_core::{ProjectId, Timestamp};
+
+        use super::super::identity::{WindowsAuthority, WindowsDirId, same_dir_identity_with};
+        use super::super::windows_tests::{
+            open_test_kernel, toggle_ascii_case, try_enable_case_sensitive, verbatim_form,
+        };
+
+        let loc = |fid: u128| -> WindowsDirId { (WindowsAuthority::Local, (1u64, fid)) };
+        let unc = |host: &str, fid: u128| -> WindowsDirId {
+            (WindowsAuthority::Unc(host.to_owned()), (1u64, fid))
+        };
+        let lookup = |p: &Path| match p.to_str() {
+            Some(r"C:\cs\Repo\.git" | r"\\?\c:\cs\Repo\.git") => Ok(loc(100)),
+            Some(r"C:\cs\repo\.git") => Ok(loc(200)),
+            Some(r"\\srv\share\Repo\.git") => Ok(unc("srv", 100)),
+            _ => Err(std::io::ErrorKind::NotFound.into()),
+        };
+        assert!(!same_dir_identity_with(
+            Path::new(r"C:\cs\Repo\.git"),
+            Path::new(r"C:\cs\repo\.git"),
+            lookup,
+        ));
+        assert!(same_dir_identity_with(
+            Path::new(r"C:\cs\Repo\.git"),
+            Path::new(r"\\?\c:\cs\Repo\.git"),
+            lookup,
+        ));
+        assert!(!same_dir_identity_with(
+            Path::new(r"C:\cs\Repo\.git"),
+            Path::new(r"\\srv\share\Repo\.git"),
+            lookup,
+        ));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel = open_test_kernel(tmp.path()).await;
+        let inner = &kernel.worktrees.inner;
+
+        let repo_a = tmp.path().join("RepoA");
+        let common_a = repo_a.join(".git");
+        let repo_b = tmp.path().join("RepoB");
+        let common_b = repo_b.join(".git");
+        std::fs::create_dir_all(&common_a).unwrap();
+        std::fs::create_dir_all(&common_b).unwrap();
+
+        let project = Project {
+            id: ProjectId::new(),
+            slug: Slug::parse("alpha").unwrap(),
+            name: "Alpha".into(),
+            source: ProjectSource::Local {
+                path: repo_a.clone(),
+            },
+            default_branch: "main".into(),
+            mirror_path: tmp.path().join("mirror.git"),
+            local_repo: Some(repo_a.clone()),
+            state: ProjectState::Ready,
+            created_at: Timestamp(1),
+            rank: None,
+            reuse: WorktreeReuse::default(),
+        };
+
+        let probe_same_alias = Probe {
+            git_dir: verbatim_form(&toggle_ascii_case(&common_a)),
+            common_dir: verbatim_form(&toggle_ascii_case(&common_a)),
+            toplevel: repo_a.clone(),
+        };
+        assert!(
+            inner
+                .check_belongs(&project, Some(&common_a), &repo_a, &probe_same_alias)
+                .await
+                .is_ok()
+        );
+
+        let probe_other = Probe {
+            git_dir: common_b.clone(),
+            common_dir: common_b.clone(),
+            toplevel: repo_b.clone(),
+        };
+        assert!(
+            inner
+                .check_belongs(&project, Some(&common_a), &repo_b, &probe_other)
+                .await
+                .is_err()
+        );
+
+        // Real case-sensitive NTFS siblings differing only in case must be refused.
+        let cs_parent = tmp.path().join("cs-attach");
+        std::fs::create_dir(&cs_parent).unwrap();
+        if try_enable_case_sensitive(&cs_parent) {
+            let cs_upper = cs_parent.join("Repo");
+            let cs_lower = cs_parent.join("repo");
+            let cs_upper_git = cs_upper.join(".git");
+            let cs_lower_git = cs_lower.join(".git");
+            std::fs::create_dir_all(&cs_upper_git).unwrap();
+            std::fs::create_dir_all(&cs_lower_git).unwrap();
+
+            let probe_lower = Probe {
+                git_dir: cs_lower_git.clone(),
+                common_dir: cs_lower_git.clone(),
+                toplevel: cs_lower.clone(),
+            };
+            assert!(
+                inner
+                    .check_belongs(&project, Some(&cs_upper_git), &cs_lower, &probe_lower)
+                    .await
+                    .is_err()
+            );
+        }
+
+        kernel.shutdown().await;
     }
 }
