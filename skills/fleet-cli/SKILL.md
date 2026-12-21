@@ -2014,7 +2014,9 @@ for the scopes the server advertises.
 Run `fleet mcp-server login` only when the person asked for it (see Ground rules).
 For an OAuth server, `fleet mcp-server login <name>` prints the authorization
 URL, opens it with the system browser, and waits for either the loopback
-callback or a callback URL pasted on stdin. Use `--no-browser` for a headless
+callback or a callback URL pasted on stdin. On Windows, Fleet tries to open
+the authorization URL in the system browser and prints the URL if that fails.
+Use `--no-browser` for a headless
 flow: open the printed URL elsewhere, then paste the callback URL and press
 Enter. `--json` prints a JSON line with the authorization URL before waiting,
 then a tagged JSON result line. An invalid pasted callback (`InvalidRequest`)
@@ -2143,7 +2145,9 @@ that signed-out reason.
 
 Use `fleet canopy login --no-browser` on a headless host. Open the printed
 authorization URL on another device, approve the Fleet app, then paste the
-callback URL into the waiting CLI and press Enter. Ctrl-C cancels the attempt,
+callback URL into the waiting CLI and press Enter. On Windows, `fleet canopy
+login` tries to open the authorization URL in the system browser and prints
+the URL if that fails. Ctrl-C cancels the attempt,
 even while a pasted callback is being exchanged. Ctrl-C then reports what fleetd
 settled on: `cancelled`, or `signed_in` (with any cleanup) if the sign-in had
 already committed.

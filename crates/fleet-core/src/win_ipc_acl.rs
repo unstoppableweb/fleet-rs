@@ -842,10 +842,17 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[derive(Clone, Copy)]
+enum ExistingDirPolicy {
+    RequirePrivate,
+    UpdateLeaf,
+    LeaveUnchanged,
+}
+
 fn create_private_child_dir(
     parent: &File,
     name: &OsStr,
-    allow_tighten: bool,
+    existing: ExistingDirPolicy,
     deadline: std::time::Instant,
 ) -> io::Result<File> {
     let (sd, acc, all) = (
@@ -858,7 +865,7 @@ fn create_private_child_dir(
         win_fs::ChildDisposition::CreateNew,
         win_fs::ChildKind::Directory,
     );
-    // SAFETY: `sd.raw_descriptor()` is a valid Win32 security descriptor alive for the call.
+    // SAFETY: `sd.raw_descriptor()` is a valid Win32 SD alive for the call.
     match unsafe {
         win_fs::open_child_no_follow_sd(
             parent,
@@ -887,7 +894,7 @@ fn create_private_child_dir(
                 return Err(denied("directory id changed"));
             }
             drop(dir);
-            let share = if allow_tighten {
+            let share = if matches!(existing, ExistingDirPolicy::UpdateLeaf) {
                 all
             } else {
                 win_fs::SHARE_NO_DELETE
@@ -905,12 +912,34 @@ fn create_private_child_dir(
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
         Err(err) => return Err(err),
     }
-    if !allow_tighten {
-        let ro = retry_sharing_until(deadline, || {
-            win_fs::open_child_no_follow(parent, name, acc, win_fs::SHARE_NO_DELETE, oe, dir_kind)
-        })?;
-        verify_private_handle(&ro, true)?;
-        return Ok(ro);
+    match existing {
+        ExistingDirPolicy::LeaveUnchanged => {
+            return retry_sharing_until(deadline, || {
+                win_fs::open_child_no_follow(
+                    parent,
+                    name,
+                    acc,
+                    win_fs::SHARE_NO_DELETE,
+                    oe,
+                    dir_kind,
+                )
+            });
+        }
+        ExistingDirPolicy::RequirePrivate => {
+            let ro = retry_sharing_until(deadline, || {
+                win_fs::open_child_no_follow(
+                    parent,
+                    name,
+                    acc,
+                    win_fs::SHARE_NO_DELETE,
+                    oe,
+                    dir_kind,
+                )
+            })?;
+            verify_private_handle(&ro, true)?;
+            return Ok(ro);
+        }
+        ExistingDirPolicy::UpdateLeaf => {}
     }
     let ro = retry_sharing_until(deadline, || {
         win_fs::open_child_no_follow(parent, name, acc, all, oe, dir_kind)
@@ -975,10 +1004,37 @@ pub fn ensure_private_dir_until(dir: &Path, deadline: std::time::Instant) -> io:
     };
     for comp in intermediates {
         let parent = pinned.last().ok_or_else(|| io::Error::other("no parent"))?;
-        pinned.push(create_private_child_dir(parent, comp, false, deadline)?);
+        pinned.push(create_private_child_dir(
+            parent,
+            comp,
+            ExistingDirPolicy::RequirePrivate,
+            deadline,
+        )?);
     }
     let parent = pinned.last().ok_or_else(|| io::Error::other("no parent"))?;
-    let _leaf = create_private_child_dir(parent, leaf, true, deadline)?;
+    let _leaf = create_private_child_dir(parent, leaf, ExistingDirPolicy::UpdateLeaf, deadline)?;
+    drop(pinned);
+    Ok(())
+}
+
+/// Creates missing directory components under `dir` with an owner-only protected DACL
+/// (`O:{sid}D:P(A;OICI;FA;;;{sid})`) without modifying any existing or concurrently created
+/// directory's DACL.
+pub fn create_missing_private_dirs(dir: &Path) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + SHARING_RETRY_BUDGET;
+    let abs = resolve_walk_path(dir)?;
+    let (mut pinned, tail) = retry_sharing_until(deadline, || {
+        win_fs::walk_existing_prefix_pinned_no_follow_no_retry(&abs)
+    })?;
+    for comp in &tail {
+        let parent = pinned.last().ok_or_else(|| io::Error::other("no parent"))?;
+        pinned.push(create_private_child_dir(
+            parent,
+            comp,
+            ExistingDirPolicy::LeaveUnchanged,
+            deadline,
+        )?);
+    }
     drop(pinned);
     Ok(())
 }

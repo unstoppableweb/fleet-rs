@@ -57,8 +57,14 @@ async fn http(ctx: &Ctx, args: &McpArgs, spawn: SpawnOptions) -> Result<ExitCode
     let server = bind_http(args.addr, &token, options)
         .await
         .context("starting the HTTP MCP server")?;
+    let shutdown = server.shutdown_token();
+    // Register OS shutdown signals before publishing the token file so Ctrl-C
+    // during startup cancels cleanly and drops the token guard.
+    register_shutdown_signals(shutdown.clone())?;
     // Removed on every way out of here (error, Ctrl-C, normal return).
-    let _token_guard = publish_token(&token_file, &token)?;
+    let Some(_token_guard) = publish_token_if_active(&token_file, &token, &shutdown, || {})? else {
+        return Ok(ExitCode::SUCCESS);
+    };
     let url = format!("http://{}/mcp", server.local_addr()?);
     if ctx.json {
         json(&Listening {
@@ -70,31 +76,64 @@ async fn http(ctx: &Ctx, args: &McpArgs, spawn: SpawnOptions) -> Result<ExitCode
         line(&format!("bearer token file: {}", token_file.display()))?;
         note("press Ctrl-C to stop");
     }
-    let shutdown = server.shutdown_token();
-    tokio::spawn(async move {
-        // Ctrl-C or SIGTERM: stop serving so the token file is removed.
-        #[cfg(unix)]
-        {
-            let mut term =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    server.serve().await.context("serving MCP over HTTP")?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn register_shutdown_signals(shutdown: tokio_util::sync::CancellationToken) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+            .context("registering SIGINT handler")?;
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::spawn(async move {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
+                _ = sigint.recv() => {}
                 Some(()) = async {
-                    match term.as_mut() {
+                    match sigterm.as_mut() {
                         Some(term) => term.recv().await,
                         None => std::future::pending().await,
                     }
                 } => {}
             }
-        }
-        #[cfg(not(unix))]
-        {
+            shutdown.cancel();
+        });
+    }
+    #[cfg(windows)]
+    {
+        let mut ctrl_c = tokio::signal::windows::ctrl_c().context("registering Ctrl-C handler")?;
+        tokio::spawn(async move {
+            let _ = ctrl_c.recv().await;
+            shutdown.cancel();
+        });
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        tokio::spawn(async move {
             let _ = tokio::signal::ctrl_c().await;
-        }
-        shutdown.cancel();
-    });
-    server.serve().await.context("serving MCP over HTTP")?;
-    Ok(ExitCode::SUCCESS)
+            shutdown.cancel();
+        });
+    }
+    Ok(())
+}
+
+fn publish_token_if_active(
+    path: &Path,
+    token: &str,
+    shutdown: &tokio_util::sync::CancellationToken,
+    after_publish: impl FnOnce(),
+) -> Result<Option<TokenFile>> {
+    if shutdown.is_cancelled() {
+        return Ok(None);
+    }
+    let guard = publish_token(path, token)?;
+    after_publish();
+    if shutdown.is_cancelled() {
+        drop(guard);
+        return Ok(None);
+    }
+    Ok(Some(guard))
 }
 
 /// The token file of this instance: named after the process, so two
@@ -189,18 +228,29 @@ struct PublishedToken {
 }
 
 #[cfg(windows)]
-fn reject_trailing_separator(path: &Path) -> std::io::Result<()> {
+fn reject_invalid_token_leaf(path: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
 
-    let trailing_sep = path
-        .as_os_str()
-        .encode_wide()
-        .last()
-        .is_some_and(|unit| unit == u16::from(b'\\') || unit == u16::from(b'/'));
-    if trailing_sep {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let Some(&last) = wide.last() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "token file path is empty",
+        ));
+    };
+    if last == u16::from(b'\\') || last == u16::from(b'/') {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("token file path ends with a separator: {}", path.display()),
+        ));
+    }
+    if last == u16::from(b'.') || last == u16::from(b' ') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "token file path ends with a dot or space: {}",
+                path.display()
+            ),
         ));
     }
     Ok(())
@@ -250,9 +300,19 @@ fn write_token_with(
     token: &str,
     write_fn: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
 ) -> Result<PublishedToken> {
+    write_token_with_hooks(path, token, || {}, write_fn)
+}
+
+#[cfg(windows)]
+fn write_token_with_hooks(
+    path: &Path,
+    token: &str,
+    before_create_dir: impl FnOnce(),
+    write_fn: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+) -> Result<PublishedToken> {
     use fleet_core::{win_fs, win_ipc_acl};
 
-    reject_trailing_separator(path)?;
+    reject_invalid_token_leaf(path)?;
     let abs = std::path::absolute(path).with_context(|| format!("resolve {}", path.display()))?;
     let dir = abs
         .parent()
@@ -263,27 +323,20 @@ fn write_token_with(
         .filter(|n| !n.is_empty())
         .with_context(|| format!("token file {} has no file name", path.display()))?;
 
-    // Keep an existing parent directory's DACL intact; apply an owner-only
-    // DACL only to directories newly created by Fleet.
-    let (parent, created_dir) =
+    // Keep an existing or concurrently created parent directory's DACL intact;
+    // apply an owner-only DACL only to directories newly created by Fleet.
+    let parent =
         match win_fs::retry_sharing_with(|| win_fs::open_dir_walk_pinned_no_follow(dir), |_| {}) {
-            Ok(parent) => (parent, false),
+            Ok(parent) => parent,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                win_ipc_acl::ensure_private_dir(dir)
+                before_create_dir();
+                win_ipc_acl::create_missing_private_dirs(dir)
                     .with_context(|| format!("create {}", dir.display()))?;
-                let parent = win_fs::retry_sharing_with(
-                    || win_fs::open_dir_walk_pinned_no_follow(dir),
-                    |_| {},
-                )
-                .with_context(|| format!("open {}", dir.display()))?;
-                (parent, true)
+                win_fs::retry_sharing_with(|| win_fs::open_dir_walk_pinned_no_follow(dir), |_| {})
+                    .with_context(|| format!("open {}", dir.display()))?
             }
             Err(err) => return Err(err).with_context(|| format!("open {}", dir.display())),
         };
-    if created_dir {
-        win_ipc_acl::verify_private_handle(parent.dir(), true)
-            .with_context(|| format!("verify {}", dir.display()))?;
-    }
 
     let tmp_name = format!(
         ".mcp-token-{}-{:016x}.tmp",
@@ -547,5 +600,100 @@ mod tests {
         let (a, b) = (new_token(), new_token());
         assert_eq!(a.len(), 64);
         assert_ne!(a, b);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn startup_cancellation_skips_or_cleans_up_token_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run").join("cancel.token");
+
+        let pre_cancelled = tokio_util::sync::CancellationToken::new();
+        pre_cancelled.cancel();
+        let skipped = publish_token_if_active(&path, "skip-tok", &pre_cancelled, || {}).unwrap();
+        assert!(skipped.is_none());
+        assert!(!path.exists());
+
+        let during = tokio_util::sync::CancellationToken::new();
+        let cancel_on_publish = during.clone();
+        let cleaned = publish_token_if_active(&path, "during-tok", &during, move || {
+            cancel_on_publish.cancel();
+        })
+        .unwrap();
+        assert!(cleaned.is_none());
+        assert!(!path.exists());
+
+        let active = tokio_util::sync::CancellationToken::new();
+        let guard = publish_token_if_active(&path, "active-tok", &active, || {})
+            .unwrap()
+            .expect("active startup publishes token");
+        assert!(path.exists());
+        drop(guard);
+        assert!(!path.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_create_race_does_not_rewrite_concurrent_parent_dir_dacl() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = format!(
+            "fleet-mcp-race-{}-{:016x}",
+            std::process::id(),
+            rand::rng().random::<u64>()
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir(&root).unwrap();
+        let _cleanup = TempDirGuard(root.clone());
+
+        let raced_dir = root.join("raced-sub");
+        let token_path = raced_dir.join("t.token");
+        let raced_for_hook = raced_dir.clone();
+        let published = write_token_with_hooks(
+            &token_path,
+            "race-token",
+            move || {
+                std::fs::create_dir(&raced_for_hook).unwrap();
+            },
+            |file, bytes| {
+                file.write_all(bytes)?;
+                file.sync_all()
+            },
+        )
+        .unwrap();
+
+        let dir_handle = fleet_core::win_fs::open_dir_walk_no_follow(&raced_dir).unwrap();
+        assert!(
+            fleet_core::win_ipc_acl::verify_private_handle(&dir_handle, true).is_err(),
+            "concurrently created directory DACL must not be rewritten"
+        );
+        drop(dir_handle);
+        remove_published_token_file(&published.path, published.id).unwrap();
+        assert!(!token_path.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_trailing_dot_and_space_token_leaf_are_rejected_without_touching_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("tok");
+        std::fs::write(&existing, "keep-me").unwrap();
+
+        for suffix in [".", " ", ". "] {
+            let mut raw = existing.clone().into_os_string();
+            raw.push(suffix);
+            let candidate = std::path::PathBuf::from(raw);
+            let err = publish_token(&candidate, "overwrite-attempt").unwrap_err();
+            let io_err = err
+                .downcast_ref::<std::io::Error>()
+                .expect("expected io::Error cause");
+            assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(std::fs::read_to_string(&existing).unwrap(), "keep-me");
+        }
     }
 }
