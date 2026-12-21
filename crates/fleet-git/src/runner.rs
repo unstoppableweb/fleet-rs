@@ -3,7 +3,7 @@
 //! * a global concurrency budget with priority classes,
 //! * a per-repository lock for mutating operations,
 //! * a fixed, non-interactive environment,
-//! * per-call timeouts that kill the whole process group,
+//! * per-call timeouts that kill the process group or Job Object,
 //! * counters ([`GitStats`]).
 
 use std::collections::HashMap;
@@ -52,13 +52,14 @@ pub struct RunnerConfig {
     /// Allow git's filesystem monitor (`core.fsmonitor`). Off by default so
     /// a thousand status calls never spawn a thousand fsmonitor daemons.
     pub fsmonitor: bool,
-    /// Pass `-c core.hooksPath=/dev/null`: fleet-driven git operations never
-    /// run repository hooks.
+    /// Pass `-c core.hooksPath=/dev/null` on Unix or `-c core.hooksPath=nul`
+    /// on Windows: fleet-driven git operations never run repository hooks.
     pub disable_hooks: bool,
-    /// Ignore the system and global git configuration (`GIT_CONFIG_NOSYSTEM`,
-    /// `GIT_CONFIG_GLOBAL=/dev/null`). Off by default because credential
-    /// helpers, `url.<x>.insteadOf` and proxy/CA settings live there and
-    /// fetches need them; tests and hermetic deployments turn it on.
+    /// Ignore the system and global git configuration (`GIT_CONFIG_NOSYSTEM=1`,
+    /// `GIT_CONFIG_GLOBAL=/dev/null` on Unix or `GIT_CONFIG_GLOBAL=nul` on
+    /// Windows). Off by default because credential helpers,
+    /// `url.<x>.insteadOf` and proxy/CA settings live there and fetches need
+    /// them; tests and hermetic deployments turn it on.
     pub isolate_config: bool,
     /// Extra environment for every spawn (applied last).
     pub extra_env: Vec<(OsString, OsString)>,
@@ -378,8 +379,10 @@ impl GitRunner {
     }
 
     /// Runs a mutating call, serialised with every other mutating call on
-    /// the same `repo` (the mirror path as the caller spells it; callers
-    /// must use one spelling per mirror).
+    /// the same `repo`. On Windows the lock key normalises verbatim prefixes,
+    /// separators, trailing slashes and case; on other platforms it uses the
+    /// path as the caller spells it, so callers must use one spelling per
+    /// mirror.
     pub async fn run_mut(&self, repo: &Path, call: GitCall) -> Result<GitOutput, GitError> {
         let guard = self.lock_repo(repo).await;
         guard.run(call).await
@@ -677,14 +680,21 @@ fn repo_lock_key(repo: &Path) -> PathBuf {
     crate::path_key(repo)
 }
 
-/// Terminates the process group or attached Job Object when this guard drops
-/// while armed.
+/// Contains each git invocation's process tree and terminates it on timeout,
+/// cancellation, bounded-output stop, or dropped future.
 ///
-/// `kill_on_drop` reaches only git's own pid, so the helpers it started
+/// `kill_on_drop` reaches only git's own pid, so helpers it started
 /// (`git-remote-https`, `index-pack`, ssh, hooks) would outlive a cancelled
-/// call. Armed from spawn until the call has run to a result; dropped armed
-/// means the future was dropped mid-call. The leader has not been reaped
-/// then, so its pid (the group id) cannot have been reused.
+/// call. On Unix the child leads its own process group (`process_group(0)`):
+/// dropping while armed sends `SIGKILL` to that group before the leader is
+/// reaped (so its pid cannot be reused), and `disarm` clears `pgid` on normal
+/// exit. On Windows the child spawns suspended (`CREATE_SUSPENDED |
+/// CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`) and is assigned to a
+/// per-invocation Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) before
+/// its primary thread resumes; dropping while armed calls
+/// `TerminateJobObject` explicitly, and `disarm` skips that explicit call,
+/// while closing the owned Job Object handle on drop at normal exit still
+/// terminates any surviving helper processes left in the job.
 struct GroupGuard {
     #[cfg(unix)]
     pgid: Option<rustix::process::Pid>,

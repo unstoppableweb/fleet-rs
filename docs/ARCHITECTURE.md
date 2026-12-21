@@ -4801,14 +4801,34 @@ updates instead:
 - **GitRunner**: all git invocations go through one runner with a global
   semaphore (default `min(8, cpus)`), per-mirror mutex for mutating ops (not
   `fetch`: it can run for minutes and relies on git's own ref locking, so it
-  never queues `worktree add`/`prune`), and
-  priority classes (`Interactive > Visible > Background`). Env:
-  `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`, `core.hooksPath=/dev/null`
-  for fleet-driven checkouts' maintenance ops. Every spawn is counted (metric).
+  never queues `worktree add`/`prune`; Windows normalizes lock keys by
+  stripping verbatim prefixes, normalizing separators and trailing slashes, and
+  folding case), and priority classes (`Interactive > Visible > Background`).
+  Env and config: `GIT_OPTIONAL_LOCKS=0` on read-only calls,
+  `GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`, `core.hooksPath=/dev/null`
+  on Unix (`core.hooksPath=nul` on Windows, where Git for Windows expects
+  lowercase `nul`), and `-c core.longpaths=true` on Windows. Isolated mode
+  (`isolate_config`) sets `GIT_CONFIG_NOSYSTEM=1` with
+  `GIT_CONFIG_GLOBAL=/dev/null` on Unix and `GIT_CONFIG_GLOBAL=nul` on Windows.
+  On Windows, `attach.rs`, `worktree.rs`, and `watch.rs` keep canonical
+  verbatim (`\\?\`) paths for ownership checks, protected-root comparisons,
+  and filesystem watching so repository and worktree roots past `MAX_PATH`
+  work end to end, stripping `\\?\` only for Git CLI options such as
+  `--git-dir` and `GIT_CEILING_DIRECTORIES`. Every spawn is counted (metric).
   Quick calls default to 60 s; checkout, clone, fetch, and local mirror seeding
   use a one-hour budget (`RunnerConfig::long_timeout`): their cost grows with
   repository size, and a multi-GiB pack under load is not a quick operation.
-  Timeouts kill the whole process group and reap the leader.
+  On Unix, each child leads its own process group (`process_group(0)`), and
+  timeouts, cancellations, bounded-output stops, or dropped futures kill the
+  whole process group and reap the leader. On Windows, each `git` child spawns
+  suspended (`CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`)
+  and is assigned to a per-invocation Job Object
+  (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) before its primary thread resumes (a
+  failed attach or resume terminates the job and kills and reaps the child);
+  timeouts, cancellations, bounded-output stops, and dropped futures call
+  `TerminateJobObject` and reap the child, and at normal exit closing the Job
+  Object handle on `GroupGuard` drop still terminates any surviving descendant
+  helpers in the job via `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
 - **Project add**: `git clone --bare -c remote.origin.fetch=<mirror refspec>
   -c core.logAllRefUpdates=true <source> <mirror>`, the default branch read
   from the fresh `HEAD` file, and the clone's `refs/heads/*` moved to
@@ -4825,7 +4845,7 @@ updates instead:
   Every transition is persisted and announced; removing a preparing project
   cancels its clone (after the removal has succeeded, so a refused removal
   leaves the preparation running; the cancelled git call takes its whole
-  process group with it, `GroupGuard` in `fleet-git::runner`, so
+  process group or Job Object with it, `GroupGuard` in `fleet-git::runner`, so
   `git-remote-https` and `index-pack` do not outlive it); a preparation whose
   progress cannot be saved settles the project `Failed` instead of leaving it
   `Preparing` with nothing preparing it; two adds of the same repository (same
@@ -4857,6 +4877,9 @@ updates instead:
   the default branch (what `origin/HEAD` names, else `main`, `master`, the
   first by name), and `remote.origin.url` set to the **URL**, so the first
   fetch updates from upstream and nothing in the mirror points at the seed.
+  A failed seed removes the partial mirror with `remove_dir_all_repairing` on
+  every platform so read-only objects and directories are cleaned up without
+  clearing read-only attributes on surviving hard links in the seed.
   The seed's own branches and files are never imported or touched (a test
   fingerprints its refs, status and config before and after). Never shallow
   (`--depth` would break ahead/behind, merge-base and worktree bases): a
@@ -4946,10 +4969,11 @@ updates instead:
   rollback; a task retains the mirror lock through rollback even if its caller
   drops the reply. Before removing a checkout or registration, rollback checks
   for a deliberate lock: cancellation before git starts must preserve an older
-  protected registration. Failed/timed-out/cancelled checkouts remove their partial
-  directory, remove that registration's initialization lock, prune with
-  `--expire=now`, and compare-delete only the branch this call created at its
-  recorded OID, provided no checkout or symbolic ref uses it. Existing branches
+  protected registration. Failed/timed-out/cancelled checkouts remove their
+  partial directory with `remove_dir_all_repairing` (on every platform), remove
+  that registration's initialization lock, prune with `--expire=now`, and
+  compare-delete only the branch this call created at its recorded OID,
+  provided no checkout or symbolic ref uses it. Existing branches
   survive failed reattachment; rollback failures are reported explicitly.
   A retry of a missing checkout path or its branch recovers stale registrations
   (including Git's temporary `initializing` lock) and reattaches the branch.
@@ -4988,7 +5012,18 @@ updates instead:
   `$FLEET_HOME/trash/` → `git worktree prune` on the mirror (debounced per
   mirror; `create` flushes a pending prune only when it reuses a chosen slug or
   branch) → one shared background reaper per trash directory deletes with
-  bounded concurrency. Sessions hold a **lease** on their worktree
+  bounded concurrency using `remove_dir_all_repairing` (also used for failed
+  seed cleanup in `seed.rs` and failed checkout cleanup in `worktree.rs` on
+  every platform). When a delete is refused, `remove_dir_all_repairing` widens
+  owner directory permissions (`0o700`) inside the tree on Unix; on Windows it
+  retries transient sharing or lock violations (`32`/`33`), skips symlinks and
+  reparse points, unlinks multiply-linked read-only regular files via
+  `FileDispositionInfoEx` (`DELETE | POSIX_SEMANTICS |
+  IGNORE_READONLY_ATTRIBUTE`) so surviving hard links stay read-only, and
+  clears `readonly` on single-link files and directories before retrying.
+  On Windows, renaming a checkout into the trash directory also retries
+  transient sharing or access errors (`32`/`5`). Sessions hold a **lease** on
+  their worktree
   (`WorktreeService::lease`), taken *before* the cwd is resolved or admission
   is awaited and kept until the harness is gone (queued, opening and live
   sessions all count); `remove` marks the worktree *draining* (no new leases)
@@ -5157,7 +5192,18 @@ updates instead:
   `(HEAD, base oid)`, uncommitted by a digest of the
   porcelain output and the listed paths' metadata (not while a collapsed
   untracked directory is listed, unless the complete `ls-files` listing is
-  unchanged). The untracked listing is read with a per-call output cap (about
+  unchanged). Reading an untracked file marks the uncommitted diff summary
+  uncacheable only on transient I/O errors (`WouldBlock`, `Interrupted`,
+  `TimedOut`, and Windows sharing or lock violations `32` and `33`);
+  non-transient read errors such as `PermissionDenied` and `NotFound` (as well
+  as intentional file, size, and line limits) remain cacheable with
+  `untracked_capped` set so mode and metadata fingerprints stay active across
+  rescans. On Windows, metadata fingerprints open each entry without following
+  links and hash Win32 file identity, link count, attributes, and
+  `FILE_BASIC_INFO` (including non-zero `change_time`); if identity, change
+  time, or reparse checks are unavailable, or if an entry is a reparse point,
+  the fingerprint returns `None` and the scan is not cached. The untracked
+  listing is read with a per-call output cap (about
   800 KB, ~200 paths' worth): past it git is stopped, the complete entries read
   so far are used and `untracked_capped` is set, so an un-ignored
   `node_modules` costs one bounded read, never a failure. The tracking pass
@@ -12544,7 +12590,24 @@ classification. Windows `FileVault` and daemon runtime file writes use
 `StagedPrivateFile` and handle-relative no-reparse checks. `fleet-daemon`
 implements the Windows NTFS attachment directory workspace and cleanup sweeps,
 while public upload staging and attachment delivery remain unsupported on
-Windows until `fleet-core` Windows delivery preparation lands; git worktrees,
+Windows until `fleet-core` Windows delivery preparation lands. `fleet-git` and
+`fleet-github` run on Windows: `GitRunner` spawns `git.exe` suspended
+(`CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`), assigns
+each invocation to an anonymous `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object
+before resuming its primary thread (terminating surviving helpers when the job
+handle closes at normal exit as well as on timeout, cancellation, or drop),
+passes `core.hooksPath=nul`, `GIT_CONFIG_GLOBAL=nul` (when isolated), and
+`core.longpaths=true`, and keeps canonical verbatim (`\\?\`) paths in
+`attach.rs`, `worktree.rs`, and `watch.rs` for roots past `MAX_PATH`.
+Untracked diff-stat caching skips caching only on transient read errors
+(`WouldBlock`, `Interrupted`, `TimedOut`, and sharing/lock errors `32`/`33`) or
+unavailable Windows identity, change-time, or reparse checks, while
+non-transient errors such as `PermissionDenied` and `NotFound` remain
+cacheable. Seed, checkout, and trash cleanup use `remove_dir_all_repairing` on
+every platform (widening owner directory permissions on Unix; retrying sharing
+errors and unlinking multiply-linked read-only files via
+`FileDispositionInfoEx` `IGNORE_READONLY_ATTRIBUTE` on Windows). `fleet-github`
+suppresses console creation for its `gh` helper. Daemon worktree wiring,
 harness adapters, and the GUI follow in later changes.
 
 **Secure storage needs an OS keychain** (owner decision, 2026-11-10).
