@@ -94,7 +94,8 @@ type ClaimHook = fn(&Path, bool);
 struct AccessProbes {
     session_dir: std::sync::atomic::AtomicUsize,
     caller_path: std::sync::atomic::AtomicUsize,
-    cancel_undo_done: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    cancel_undo_done:
+        parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<std::thread::ThreadId>>>,
 }
 
 /// The attachments store: one folder per session under the data root.
@@ -209,12 +210,21 @@ impl Drop for PendingResolve {
         if let Some((input, _blocks, undo)) = self.inner.take() {
             // Release bound file handles before rollback (required on Windows).
             drop(input);
-            if !undo.0.is_empty() {
-                let _ = undo.apply();
-            }
             #[cfg(test)]
-            if let Some(tx) = self.probes.cancel_undo_done.lock().take() {
-                let _ = tx.send(());
+            let probes = Arc::clone(&self.probes);
+            let finish = move || {
+                if !undo.0.is_empty() {
+                    let _ = undo.apply();
+                }
+                #[cfg(test)]
+                if let Some(tx) = probes.cancel_undo_done.lock().take() {
+                    let _ = tx.send(std::thread::current().id());
+                }
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(finish);
+            } else {
+                finish();
             }
         }
     }
@@ -1011,12 +1021,20 @@ impl Attachments {
     /// recovery encounters a filesystem error.
     #[cfg(windows)]
     pub fn sweep_startup_leftovers(&self, lock: &crate::server::InstanceLock) -> io::Result<usize> {
+        self.sweep_startup_leftovers_with_guard(&lock.vault_sweep_guard())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn sweep_startup_leftovers_with_guard(
+        &self,
+        guard: &crate::server::VaultSweepGuard,
+    ) -> io::Result<usize> {
         let root = match self.cleanup_root() {
             Ok(root) => root,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
             Err(err) => return Err(err),
         };
-        if root.home_id()? != lock.vault_sweep_guard().home_id() {
+        if root.home_id()? != guard.home_id() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "attachment startup sweep root did not match locked data root",
@@ -1942,8 +1960,9 @@ mod tests {
         assert!(session_hits > 0 && path_hits > 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn cancel_resolve_rolls_back_promoted_upload() {
+        let exec_tid = std::thread::current().id();
         let (base, session) = (tempfile::tempdir().unwrap(), SessionId::new());
         let store = Attachments::new(&Paths::new(base.path()));
         let up = store
@@ -1981,13 +2000,54 @@ mod tests {
         handle.abort();
         let _ = handle.await;
         let _ = release_tx.send(());
-        done_rx.await.unwrap();
+        let rollback_tid = done_rx.await.unwrap();
+        assert_ne!(
+            rollback_tid, exec_tid,
+            "in-flight cancel rollback ran on executor thread"
+        );
 
         assert!(!store.session_dir(session).join("cancel.txt").exists());
         assert_eq!(fs::read(&up.path).unwrap(), b"payload");
         assert_eq!(
             directory::file_ino(&File::open(&up.path).unwrap()).unwrap(),
             orig_id
+        );
+
+        // Unread completed PendingResolve dropped on the Tokio executor thread also offloads rollback.
+        let up2 = store
+            .stage_local(session, "unread.txt".into(), b"unread-data".to_vec())
+            .await
+            .unwrap();
+        let orig_id2 = directory::file_ino(&File::open(&up2.path).unwrap()).unwrap();
+        let resolved = store
+            .resolve_local(
+                session,
+                TurnInput::text("u").with_attachments(vec![AttachmentRequest::new(&up2.path)]),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!up2.path.exists());
+        assert!(store.session_dir(session).join("unread.txt").exists());
+        let (done_tx2, done_rx2) = tokio::sync::oneshot::channel();
+        *store.access_probes.cancel_undo_done.lock() = Some(done_tx2);
+        let (input2, undo2) = resolved.into_parts();
+        let pending = PendingResolve {
+            inner: Some((input2, Vec::new(), undo2)),
+            probes: Arc::clone(&store.access_probes),
+        };
+        drop(pending);
+        let unread_tid = done_rx2.await.unwrap();
+        assert_ne!(
+            unread_tid, exec_tid,
+            "unread completed PendingResolve rollback ran on executor thread"
+        );
+        assert!(!store.session_dir(session).join("unread.txt").exists());
+        assert_eq!(fs::read(&up2.path).unwrap(), b"unread-data");
+        assert_eq!(
+            directory::file_ino(&File::open(&up2.path).unwrap()).unwrap(),
+            orig_id2
         );
     }
 

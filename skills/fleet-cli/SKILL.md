@@ -689,7 +689,8 @@ due time through the same path as `fleet session send`: a parked session is resu
   `--at` or `--in` sets the first due time. For daily UTC, use a UTC `--at` and `--every 24h`.
 - At most 366 days ahead, at most 64 text blocks and 1 MiB of text. Attachments must be
   absolute paths of files on disk that exist; a folder or a pasted upload is refused
-  (fleet removes uploads after a day).
+  (fleet removes uploads after a day). On Windows, scheduled sends with non-empty
+  attachments are refused with `Unsupported`.
 - Fleet allows at most 100 open sends per session and 10 000 in all. The 64 MiB
   open-queue budget includes text, attachment paths, and creator trees.
   Fleet refuses a send that exceeds a limit with `ResourceExhausted`.

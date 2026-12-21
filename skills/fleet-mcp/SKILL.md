@@ -1026,6 +1026,7 @@ and advances the schedule. Do not schedule a replacement for an accepted send.
 whether it sent the message. Schedule a replacement only after you confirm that Fleet did
 not send the original. A scheduled message does not answer
 the agent's open questions or plan. Attachments must be absolute paths of files (no folders).
+On Windows, scheduled sends with non-empty attachments are refused with `Unsupported`.
 Fleet allows at most 100 open sends per session and 10 000 in all. Fleet refuses a send
 that would exceed either limit or the 64 MiB open-queue budget with
 `ResourceExhausted`.

@@ -1073,25 +1073,45 @@ impl Kernel {
             .with_acp_defaults(drivers.get(HarnessKind::Acp).map(Arc::as_ref))
             .with_clock(Arc::clone(&clock)),
         );
+        #[cfg(windows)]
+        let attachment_sweep_paths = paths.clone();
         let vault_dir = paths.secrets.clone();
         let vault = tokio::task::spawn_blocking(move || {
-            let vault = FileVault::open(vault_dir)?;
+            let vault = FileVault::open(vault_dir)
+                .map_err(|_| ServiceError::internal("MCP vault is unavailable or not private"))?;
             #[cfg(windows)]
-            if let Some(guard) = vault_sweep_lock
-                && let Err(err) = vault.sweep_with_guard(&guard)
-            {
-                tracing::warn!(
-                    step = "vault_startup_sweep",
-                    error = %err,
-                    "MCP vault startup sweep failed"
-                );
-                return Err(err);
+            if let Some(guard) = vault_sweep_lock {
+                if let Err(err) = vault.sweep_with_guard(&guard) {
+                    tracing::warn!(
+                        step = "vault_startup_sweep",
+                        error = %err,
+                        "MCP vault startup sweep failed"
+                    );
+                    return Err(ServiceError::internal(
+                        "MCP vault is unavailable or not private",
+                    ));
+                }
+                match Attachments::new(&attachment_sweep_paths)
+                    .sweep_startup_leftovers_with_guard(&guard)
+                {
+                    Ok(recovered) if recovered > 0 => {
+                        tracing::info!(recovered, "recovered Windows attachment startup leftovers");
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            step = "attachment_startup_sweep",
+                            error = %err,
+                            "attachment startup sweep failed"
+                        );
+                        return Err(ServiceError::internal("attachment startup sweep failed"));
+                    }
+                }
             }
-            Ok::<_, crate::secrets::SecretError>(vault)
+            Ok::<_, ServiceError>(vault)
         })
         .await
-        .map_err(|_| ServiceError::internal("MCP vault open interrupted"))?
-        .map_err(|_| ServiceError::internal("MCP vault is unavailable or not private"))?;
+        .map_err(|_| ServiceError::internal("MCP vault open interrupted"))??;
         // OAuth records are sealed with a key from the OS keychain, read on
         // first use (never at boot unless a stored sign-in exists).
         // After the open: the account is derived from the created, canonical path.
@@ -3439,5 +3459,86 @@ mod earlier_children_tests {
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         writer.join().expect("writer");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_kernel_open_after_sweep_recovers_attachment_move_leftovers() {
+        use std::ffi::OsStr;
+
+        use fleet_core::win_fs::{
+            ChildDisposition, ChildKind, FILE_READ_ATTRIBUTES, READ_CONTROL, SHARE_ALL,
+            open_child_no_follow,
+        };
+
+        use super::{DaemonConfig, DriverRegistry, Kernel, Paths, RoutingConfig, Supervisor};
+
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let paths = Paths::new(base.path());
+        drop(crate::attachments::Directory::prepare_root(base.path()).unwrap());
+        let att_dir = crate::win_fs::open_existing_private_dir(&paths.attachments).unwrap();
+        let ops_path = paths.attachments.join(".operations");
+        let ops_dir = crate::win_fs::open_existing_private_dir(&ops_path).unwrap();
+        let mut claim =
+            crate::win_fs::create_private_file_new_in(&ops_dir, OsStr::new("claim.txt")).unwrap();
+        std::io::Write::write_all(&mut claim, b"staged").unwrap();
+        claim.sync_all().unwrap();
+        drop(claim);
+        let stage_leftover = paths.attachments.join(".fleet-stage-leftover");
+        std::fs::write(&stage_leftover, b"tmp").unwrap();
+        drop(att_dir);
+        let claim_path = ops_path.join("claim.txt");
+        crate::win_fs::test_apply_sddl(&claim_path, "D:P(A;;FR;;;OW)", false);
+        let acc = FILE_READ_ATTRIBUTES | READ_CONTROL;
+        let probe = open_child_no_follow(
+            &ops_dir,
+            OsStr::new("claim.txt"),
+            acc,
+            SHARE_ALL,
+            ChildDisposition::OpenExisting,
+            ChildKind::File,
+        )
+        .unwrap();
+        assert!(crate::win_fs::verify_private_handle(&probe, false, true).is_err());
+        drop((probe, ops_dir));
+
+        let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
+        let kernel = Kernel::open_after_sweep(
+            paths.clone(),
+            DaemonConfig {
+                vault_keys: crate::secrets::sealed::VaultKeys::Ephemeral,
+                ..DaemonConfig::default()
+            },
+            DriverRegistry::new(),
+            Supervisor::new(),
+            RoutingConfig::default(),
+            &fleet_proc::SweepReport::default(),
+            &lock,
+        )
+        .await
+        .unwrap();
+
+        let ops_dir = crate::win_fs::open_existing_private_dir(&ops_path).unwrap();
+        let recovered = open_child_no_follow(
+            &ops_dir,
+            OsStr::new("claim.txt"),
+            acc,
+            SHARE_ALL,
+            ChildDisposition::OpenExisting,
+            ChildKind::File,
+        )
+        .unwrap();
+        assert!(
+            crate::win_fs::verify_private_handle(&recovered, false, true).is_ok(),
+            "kernel startup must recover OW-locked attachment entry"
+        );
+        drop((recovered, ops_dir));
+        assert_eq!(std::fs::read(&claim_path).unwrap(), b"staged");
+        assert!(
+            !stage_leftover.exists(),
+            "kernel startup must sweep staging leftover"
+        );
+        kernel.deps.shutdown.cancel();
+        drop((kernel, lock));
     }
 }
