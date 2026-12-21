@@ -48,10 +48,6 @@ pub(super) fn scan(root: &Path, notes: &mut Notes) -> Vec<SourceItem> {
     if super::files::open_dir_no_follow(&skills_dir).is_err() {
         return Vec::new();
     }
-    #[cfg(not(windows))]
-    if is_symlink(&skills_dir) {
-        return Vec::new();
-    }
     let Ok(entries) = fs::read_dir(&skills_dir) else {
         return Vec::new();
     };
@@ -93,10 +89,6 @@ pub(super) fn count(root: &Path) -> usize {
     if super::files::open_dir_no_follow(&skills_dir).is_err() {
         return 0;
     }
-    #[cfg(not(windows))]
-    if is_symlink(&skills_dir) {
-        return 0;
-    }
     let Ok(entries) = fs::read_dir(&skills_dir) else {
         return 0;
     };
@@ -105,19 +97,29 @@ pub(super) fn count(root: &Path) -> usize {
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with('.') || is_builtin(&name) || is_symlink(&path) || !is_dir(&path) {
+        #[cfg(windows)]
+        if is_symlink(&path) {
             continue;
         }
-        if !is_symlink(&path.join("SKILL.md")) && path.join("SKILL.md").is_file() {
+        if name.starts_with('.') || is_builtin(&name) || !is_dir(&path) {
+            continue;
+        }
+        #[cfg(windows)]
+        let flat_skill = !is_symlink(&path.join("SKILL.md")) && path.join("SKILL.md").is_file();
+        #[cfg(not(windows))]
+        let flat_skill = path.join("SKILL.md").is_file();
+        if flat_skill {
             total += 1;
         } else if let Ok(children) = fs::read_dir(&path) {
             total += children
                 .filter_map(Result::ok)
                 .filter(|c| {
                     let cp = c.path();
-                    !is_symlink(&cp)
-                        && !is_symlink(&cp.join("SKILL.md"))
-                        && cp.join("SKILL.md").is_file()
+                    #[cfg(windows)]
+                    if is_symlink(&cp) || is_symlink(&cp.join("SKILL.md")) {
+                        return false;
+                    }
+                    cp.join("SKILL.md").is_file()
                 })
                 .count();
         }
@@ -459,6 +461,7 @@ fn count_files(dir: &Path) -> (usize, bool) {
                 return (count, true);
             }
             let child = entry.path();
+            #[cfg(windows)]
             if is_symlink(&child) {
                 continue;
             }

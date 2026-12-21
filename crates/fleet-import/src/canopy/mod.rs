@@ -17,6 +17,7 @@ mod plugins;
 mod projects;
 mod skills;
 
+#[cfg(any(not(windows), test))]
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -121,22 +122,45 @@ impl ImportSource for CanopySource {
 
     fn stamp(&self, root: &Path) -> Option<u64> {
         /// What the structure of a root comes from.
-        const WATCHED: &[&str] = &[
-            "",
-            "workspaces",
-            "workspaces/index.json",
-            "mcp-servers",
-            "mcp-servers/index.json",
-            "skills",
-            "skills/skills-lock.json",
-            "plugins-cache.json",
-            "preferences.json",
+        const WATCHED: &[(&str, bool)] = &[
+            ("", true),
+            ("workspaces", true),
+            ("workspaces/index.json", false),
+            ("mcp-servers", true),
+            ("mcp-servers/index.json", false),
+            ("skills", true),
+            ("skills/skills-lock.json", false),
+            ("plugins-cache.json", false),
+            ("preferences.json", false),
         ];
+        #[cfg(windows)]
+        let root_handle = files::open_dir_no_follow(root).ok()?;
         let mut digest = Sha256::new();
-        for rel in WATCHED {
+        for &(rel, is_dir) in WATCHED {
             digest.update(rel.as_bytes());
+            #[cfg(windows)]
+            let meta = if rel.is_empty() {
+                root_handle.metadata().ok()
+            } else {
+                let target = root.join(rel);
+                let handle = if is_dir {
+                    files::open_dir_no_follow(&target)
+                } else {
+                    files::open_regular_no_follow(&target)
+                };
+                match handle {
+                    Ok(h) => h.metadata().ok(),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(_) => return None,
+                }
+            };
+            #[cfg(not(windows))]
+            let meta = {
+                let _ = is_dir;
+                fs::metadata(root.join(rel)).ok()
+            };
             // A missing entry is part of the stamp too.
-            if let Ok(meta) = fs::metadata(root.join(rel)) {
+            if let Some(meta) = meta {
                 digest.update(meta.len().to_le_bytes());
                 let modified = meta
                     .modified()
@@ -590,6 +614,7 @@ mod win_tests {
         fs::create_dir_all(ext_skills.join("custom%3Aapp/leak")).unwrap();
         fs::write(ext_skills.join("custom%3Aapp/leak/SKILL.md"), "body").unwrap();
         create_junction(&skills_junc_root.join("skills"), &ext_skills).unwrap();
+        assert_eq!(CanopySource.stamp(&skills_junc_root), None);
         assert_eq!(skills::count(&skills_junc_root), 0);
         let skills_junc_scan = CanopySource.scan(&skills_junc_root).unwrap();
         assert!(
@@ -605,6 +630,7 @@ mod win_tests {
         fs::create_dir_all(&ext_mcp).unwrap();
         fs::write(ext_mcp.join("server-leak.json"), "{not json").unwrap();
         create_junction(&mcp_junc_root.join("mcp-servers"), &ext_mcp).unwrap();
+        assert_eq!(CanopySource.stamp(&mcp_junc_root), None);
         let mcp_junc_scan = CanopySource.scan(&mcp_junc_root).unwrap();
         assert!(
             mcp_junc_scan
@@ -621,11 +647,30 @@ mod win_tests {
             mcp_junc_scan.notes
         );
 
+        let real_root = tmp.path().join("real-canopy-root");
+        write_marker(&real_root).unwrap();
+        assert!(CanopySource.stamp(&real_root).is_some());
+        assert!(CanopySource.labels_stamp(&real_root).is_some());
+        let root_junc = tmp.path().join("root-junc");
+        create_junction(&root_junc, &real_root).unwrap();
+        assert_eq!(CanopySource.stamp(&root_junc), None);
+        assert_eq!(CanopySource.labels_stamp(&root_junc), None);
+        let ws_junc_root = tmp.path().join("ws-junc-root");
+        fs::create_dir_all(&ws_junc_root).unwrap();
+        create_junction(
+            &ws_junc_root.join("workspaces"),
+            &real_root.join("workspaces"),
+        )
+        .unwrap();
+        assert_eq!(CanopySource.stamp(&ws_junc_root), None);
+        assert_eq!(CanopySource.labels_stamp(&ws_junc_root), None);
+
         for rejected in [
             Path::new(r"\\server\share\canopy"),
             Path::new(r"\\.\C:\canopy"),
             Path::new(r"relative\canopy"),
         ] {
+            assert!(!crate::is_valid_local_root(rejected));
             assert!(
                 matches!(
                     CanopySource.scan(rejected),
@@ -645,6 +690,27 @@ mod win_tests {
                 std::io::ErrorKind::InvalidInput,
                 "{}",
                 rejected.display()
+            );
+        }
+        if let Some(unused_drive) = (b'A'..=b'Z')
+            .rev()
+            .find(|&d| fleet_core::win_fs::ensure_local_drive_letter(d).is_err())
+        {
+            let non_local = PathBuf::from(format!("{}:\\canopy", char::from(unused_drive)));
+            assert!(!crate::is_valid_local_root(&non_local));
+            assert_eq!(
+                files::local_drive_abs(&non_local).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(
+                files::open_dir_no_follow(&non_local).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(
+                files::open_regular_no_follow(&non_local.join("preferences.json"))
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
             );
         }
         assert_eq!(

@@ -48,7 +48,7 @@ pub(super) fn scan(root: &Path, notes: &mut Notes) -> Vec<SourceItem> {
         return Vec::new();
     }
     #[cfg(not(windows))]
-    if !is_real_directory(&dir) {
+    if !dir.is_dir() {
         return Vec::new();
     }
     let mut files = Vec::new();

@@ -63,31 +63,56 @@ impl<T> Loaded<T> {
 }
 
 #[cfg(windows)]
-pub(super) fn open_regular_no_follow(path: &Path) -> std::io::Result<File> {
-    if !crate::source::is_valid_env_root(path) {
-        return Err(std::io::Error::new(
+fn extract_drive_letter(path: &Path) -> std::io::Result<u8> {
+    use std::path::{Component, Prefix};
+    let invalid = || {
+        std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "path must be an absolute local drive path",
-        ));
+        )
+    };
+    if !path.is_absolute() {
+        return Err(invalid());
     }
+    match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => Ok(drive),
+            _ => Err(invalid()),
+        },
+        _ => Err(invalid()),
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn local_drive_abs(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    let drive = extract_drive_letter(path)?;
+    fleet_core::win_fs::ensure_local_drive_letter(drive)?;
     let abs = std::path::absolute(path)?;
-    fleet_core::win_fs::open_file_walk_no_follow(
+    let abs_drive = extract_drive_letter(&abs)?;
+    if !abs_drive.eq_ignore_ascii_case(&drive) {
+        fleet_core::win_fs::ensure_local_drive_letter(abs_drive)?;
+    }
+    Ok(abs)
+}
+
+#[cfg(windows)]
+pub(super) fn open_regular_no_follow(path: &Path) -> std::io::Result<File> {
+    let abs = local_drive_abs(path)?;
+    let file = fleet_core::win_fs::open_file_walk_no_follow(
         &abs,
         fleet_core::win_fs::FILE_GENERIC_READ,
         fleet_core::win_fs::SHARE_ALL,
-    )
+    )?;
+    fleet_core::win_fs::ensure_handle_on_local_disk(&file)?;
+    Ok(file)
 }
 
 #[cfg(windows)]
 pub(super) fn open_dir_no_follow(path: &Path) -> std::io::Result<File> {
-    if !crate::source::is_valid_env_root(path) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "path must be an absolute local drive path",
-        ));
-    }
-    let abs = std::path::absolute(path)?;
-    fleet_core::win_fs::open_dir_walk_no_follow(&abs)
+    let abs = local_drive_abs(path)?;
+    let dir = fleet_core::win_fs::open_dir_walk_no_follow(&abs)?;
+    fleet_core::win_fs::ensure_handle_on_local_disk(&dir)?;
+    Ok(dir)
 }
 
 /// Reads `path` as JSON (at most [`MAX_JSON_BYTES`]).

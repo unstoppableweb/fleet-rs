@@ -60,6 +60,34 @@ pub(crate) fn is_valid_env_root(path: &Path) -> bool {
     path.is_absolute()
 }
 
+/// Reports whether `path` is a valid local data root for this platform.
+///
+/// On Windows, this requires an absolute drive path (`Disk` or
+/// `VerbatimDisk`) whose drive letter identifies a local disk drive.
+#[must_use]
+pub fn is_valid_local_root(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if !path.is_absolute() {
+            return false;
+        }
+        match path.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+                    fleet_core::win_fs::ensure_local_drive_letter(drive).is_ok()
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        path.is_absolute()
+    }
+}
+
 impl DetectEnv {
     /// The environment of this process, plus `extra_roots`.
     #[must_use]
@@ -274,42 +302,126 @@ pub struct WorktreeIntent {
     pub label: Option<WorktreeLabel>,
 }
 
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum WinBucketKey {
+    Ascii(Vec<u16>),
+    NonAscii(usize),
+}
+
+#[cfg(windows)]
+fn win_bucket_key(path: &Path) -> WinBucketKey {
+    use std::os::windows::ffi::OsStrExt as _;
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let mut out = if raw.len() >= 8
+        && raw[..8]
+            .iter()
+            .zip(br"\\?\UNC\")
+            .all(|(&u, &b)| u8::try_from(u).is_ok_and(|c| c.eq_ignore_ascii_case(&b)))
+    {
+        [&[u16::from(b'\\'), u16::from(b'\\')][..], &raw[8..]].concat()
+    } else if raw.len() >= 4
+        && raw[..4]
+            .iter()
+            .zip(br"\\?\")
+            .all(|(&u, &b)| u == u16::from(b))
+    {
+        raw[4..].to_vec()
+    } else {
+        raw
+    };
+    let sep = u16::from(b'\\');
+    for u in &mut out {
+        if *u == u16::from(b'/') {
+            *u = sep;
+        }
+    }
+    let mut end = out.len();
+    while end > 0 && out[end - 1] == sep {
+        end -= 1;
+    }
+    let trimmed = &out[..end];
+    let final_len = if trimmed.is_empty() && out.first() == Some(&sep) {
+        1
+    } else {
+        let is_drive = trimmed.len() == 2
+            && u8::try_from(trimmed[0]).is_ok_and(|c| c.is_ascii_alphabetic())
+            && trimmed[1] == u16::from(b':');
+        if is_drive && out.len() > 2 { 3 } else { end }
+    };
+    out.truncate(final_len);
+    if out.iter().all(|&u| u < 0x80) {
+        for u in &mut out {
+            if (u16::from(b'a')..=u16::from(b'z')).contains(u) {
+                *u -= 32;
+            }
+        }
+        WinBucketKey::Ascii(out)
+    } else {
+        WinBucketKey::NonAscii(out.len())
+    }
+}
+
 /// The names a tool's user gave worktrees, by checkout directory.
 ///
 /// Keys are canonical paths where the directory exists (what `attach`
 /// canonicalises to), so a lookup with a canonical path finds them whichever
 /// way the source spelled the directory.
+#[cfg(not(windows))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorktreeLabels {
     by_path: HashMap<PathBuf, WorktreeLabel>,
 }
 
+/// The names a tool's user gave worktrees, by checkout directory.
+///
+/// Keys are canonical paths where the directory exists (what `attach`
+/// canonicalises to), so a lookup with a canonical path finds them whichever
+/// way the source spelled the directory.
 #[cfg(windows)]
-fn worktree_label_key(path: &Path) -> PathBuf {
-    let stripped = fleet_core::win_fs::strip_verbatim(&path.to_string_lossy()).replace('/', r"\");
-    let trimmed = stripped.trim_end_matches('\\');
-    let normalized = if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
-        format!(r"{trimmed}\")
-    } else if trimmed.is_empty() && !stripped.is_empty() {
-        r"\".to_owned()
-    } else {
-        trimmed.to_owned()
-    };
-    PathBuf::from(normalized.to_lowercase())
+#[derive(Debug, Clone, Default)]
+pub struct WorktreeLabels {
+    buckets: HashMap<WinBucketKey, Vec<(PathBuf, WorktreeLabel)>>,
+    len: usize,
 }
+
+#[cfg(windows)]
+impl PartialEq for WorktreeLabels {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        self.buckets
+            .values()
+            .flatten()
+            .all(|(path, label)| other.get(path) == Some(label))
+    }
+}
+
+#[cfg(windows)]
+impl Eq for WorktreeLabels {}
 
 impl WorktreeLabels {
     /// Records a label for a checkout directory.
     pub fn insert(&mut self, path: PathBuf, label: WorktreeLabel) {
         #[cfg(windows)]
-        let key = {
-            let normalized = worktree_label_key(&path);
-            drop(path);
-            normalized
-        };
+        {
+            let key = win_bucket_key(&path);
+            let entries = self.buckets.entry(key).or_default();
+            if let Some((_, existing)) = entries
+                .iter_mut()
+                .find(|(stored, _)| fleet_core::win_fs::path_eq_ci(stored, &path))
+            {
+                *existing = label;
+            } else {
+                entries.push((path, label));
+                self.len += 1;
+            }
+        }
         #[cfg(not(windows))]
-        let key = path;
-        self.by_path.insert(key, label);
+        {
+            self.by_path.insert(path, label);
+        }
     }
 
     /// The label of the checkout at `path`, if the source's user gave it one.
@@ -317,8 +429,10 @@ impl WorktreeLabels {
     pub fn get(&self, path: &Path) -> Option<&WorktreeLabel> {
         #[cfg(windows)]
         {
-            let key = worktree_label_key(path);
-            self.by_path.get(&key)
+            let key = win_bucket_key(path);
+            self.buckets.get(&key)?.iter().find_map(|(stored, label)| {
+                fleet_core::win_fs::path_eq_ci(stored, path).then_some(label)
+            })
         }
         #[cfg(not(windows))]
         {
@@ -328,21 +442,46 @@ impl WorktreeLabels {
 
     /// Folds `other` in; a label already here wins.
     pub fn merge(&mut self, other: Self) {
-        for (path, label) in other.by_path {
-            self.by_path.entry(path).or_insert(label);
+        #[cfg(windows)]
+        {
+            for (key, incoming) in other.buckets {
+                let entries = self.buckets.entry(key).or_default();
+                for (path, label) in incoming {
+                    if !entries
+                        .iter()
+                        .any(|(stored, _)| fleet_core::win_fs::path_eq_ci(stored, &path))
+                    {
+                        entries.push((path, label));
+                        self.len += 1;
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            for (path, label) in other.by_path {
+                self.by_path.entry(path).or_insert(label);
+            }
         }
     }
 
     /// How many checkouts have a label.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.by_path.len()
+        #[cfg(windows)]
+        {
+            self.len
+        }
+        #[cfg(not(windows))]
+        {
+            self.by_path.len()
+        }
     }
 
     /// Whether no checkout has a label.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.by_path.is_empty()
+        self.len() == 0
     }
 }
 
@@ -506,9 +645,43 @@ mod tests {
         let label = WorktreeLabel::fit("Feature Worktree").unwrap();
         let mut labels = WorktreeLabels::default();
         labels.insert(PathBuf::from(r"\\?\C:\Dev\Repo\Worktree\"), label.clone());
+        assert_eq!(labels.len(), 1);
         assert_eq!(labels.get(Path::new(r"C:\Dev\Repo\Worktree")), Some(&label));
         assert_eq!(labels.get(Path::new("c:/dev/repo/worktree")), Some(&label));
         assert_eq!(labels.get(Path::new(r"C:\DEV\REPO\WORKTREE")), Some(&label));
+
+        let mut other = WorktreeLabels::default();
+        other.insert(PathBuf::from("c:/dev/repo/worktree"), label.clone());
+        assert_eq!(labels, other);
+
+        // Distinct Unicode paths that Rust `to_lowercase()` collapses remain distinct
+        // under Windows ordinal case-insensitive path equality.
+        for (left, right) in [
+            ("C:\\wt\\\u{00DF}", r"C:\wt\ss"),
+            ("C:\\wt\\\u{0130}", "C:\\wt\\i\u{0307}"),
+            ("C:\\wt\\\u{212A}", r"C:\wt\k"),
+        ] {
+            let mut distinct = WorktreeLabels::default();
+            let l1 = WorktreeLabel::fit("first").unwrap();
+            let l2 = WorktreeLabel::fit("second").unwrap();
+            distinct.insert(PathBuf::from(left), l1.clone());
+            distinct.insert(PathBuf::from(right), l2.clone());
+            assert_eq!(distinct.len(), 2, "{left:?} vs {right:?}");
+            assert_eq!(distinct.get(Path::new(left)), Some(&l1));
+            assert_eq!(distinct.get(Path::new(right)), Some(&l2));
+        }
+
+        // Same-length Unicode case variants still fold via CompareStringOrdinal.
+        let mut cafe = WorktreeLabels::default();
+        let l1 = WorktreeLabel::fit("cafe-one").unwrap();
+        let l2 = WorktreeLabel::fit("cafe-two").unwrap();
+        cafe.insert(PathBuf::from("C:\\wt\\caf\u{00E9}"), l1.clone());
+        assert_eq!(cafe.get(Path::new("c:/WT/CAF\u{00C9}")), Some(&l1));
+        let mut merged = WorktreeLabels::default();
+        merged.insert(PathBuf::from("c:/wt/CAF\u{00C9}"), l2);
+        cafe.merge(merged);
+        assert_eq!(cafe.len(), 1);
+        assert_eq!(cafe.get(Path::new("C:\\wt\\caf\u{00E9}")), Some(&l1));
     }
 
     #[cfg(windows)]
