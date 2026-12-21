@@ -1829,7 +1829,9 @@ daemon restart without a persisted counter or deleted-child records.
   verify the opened handle against the admitted file identity), a file over 32 MiB,
   more than 10 files or 64 MiB in one message, anything inside `$FLEET_HOME`
   other than this session's own copies, and attachment metadata a client put
-  in `content` itself (only the daemon sets it). `kind` is `image` only for
+  in `content` itself (only the daemon sets it). On Windows, requests with
+  non-empty `attachments` return `Unsupported` before client-supplied metadata
+  validation because attachment delivery is disabled on Windows. `kind` is `image` only for
   PNG, JPEG, GIF and WebP recognised by content; everything else is `file`
   with a media type from the extension. Bytes with no path (a pasted
   screenshot) are uploaded first with `stage_attachment` (at most 6 MiB, one
