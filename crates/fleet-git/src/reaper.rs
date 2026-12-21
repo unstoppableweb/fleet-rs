@@ -456,6 +456,21 @@ mod tests {
             .unwrap();
         assert!(status.success(), "mklink /J failed");
 
+        // Exercise make_tree_writable directly while the junction exists: the internal
+        // read-only file becomes writable while the external target stays read-only.
+        make_tree_writable(&entry);
+        assert!(
+            !std::fs::metadata(&ro).unwrap().permissions().readonly(),
+            "internal read-only file must become writable"
+        );
+        assert!(
+            std::fs::metadata(&external_file)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "external read-only file must stay read-only"
+        );
+
         remove_dir_all_repairing(&entry).unwrap();
         assert!(!entry.exists());
         assert!(external_file.exists());

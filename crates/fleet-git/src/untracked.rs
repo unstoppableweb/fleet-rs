@@ -86,6 +86,7 @@ pub(crate) fn fingerprint(
     Ok(Some(hasher.finish()))
 }
 
+#[cfg(not(windows))]
 fn hash_path_metadata(hasher: &mut impl Hasher, worktree: &Path, relative: &Path) -> bool {
     match fs::symlink_metadata(worktree.join(relative)) {
         Ok(metadata) => {
@@ -117,6 +118,93 @@ fn hash_path_metadata(hasher: &mut impl Hasher, worktree: &Path, relative: &Path
         }
         Err(_) => false,
     }
+}
+
+#[cfg(windows)]
+fn hash_windows_entry(
+    hasher: &mut impl Hasher,
+    id: fleet_core::win_fs::FileIdentity,
+    stable_id: fleet_core::win_fs::StableFileId,
+    basic: crate::win_job::FileBasicInfo,
+    mtime_ns: u128,
+    readonly: bool,
+) {
+    true.hash(hasher);
+    id.size.hash(hasher);
+    mtime_ns.hash(hasher);
+    stable_id.hash(hasher);
+    id.links.hash(hasher);
+    id.attributes.hash(hasher);
+    basic.creation_time.hash(hasher);
+    basic.last_write_time.hash(hasher);
+    basic.change_time.hash(hasher);
+    basic.file_attributes.hash(hasher);
+    readonly.hash(hasher);
+}
+
+#[cfg(windows)]
+fn hash_path_metadata(hasher: &mut impl Hasher, worktree: &Path, relative: &Path) -> bool {
+    let dir_hint = relative
+        .as_os_str()
+        .as_encoded_bytes()
+        .last()
+        .is_some_and(|&b| b == b'/' || b == b'\\');
+    let norm_rel: std::path::PathBuf = relative.components().collect();
+    let Ok(abs) = std::path::absolute(worktree.join(norm_rel)) else {
+        return false;
+    };
+    let file = match fleet_core::win_fs::open_parent_and_leaf_no_follow(&abs) {
+        Ok((parent, leaf)) => {
+            match fleet_core::win_fs::open_child_metadata_allow_reparse(parent.dir(), &leaf) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    false.hash(hasher);
+                    return true;
+                }
+                Err(_) => return false,
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            false.hash(hasher);
+            return true;
+        }
+        Err(_) => return false,
+    };
+    let Ok(id) = fleet_core::win_fs::file_identity(&file) else {
+        return false;
+    };
+    if id.is_reparse_point() || (dir_hint && !id.is_dir()) {
+        return false;
+    }
+    let Ok(stable_id) = id.stable_id() else {
+        return false;
+    };
+    let Ok(basic) = crate::win_job::file_basic_info(&file) else {
+        return false;
+    };
+    if basic.change_time == 0 {
+        return false;
+    }
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    let Some(mtime_ns) = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+    else {
+        return false;
+    };
+    hash_windows_entry(
+        hasher,
+        id,
+        stable_id,
+        basic,
+        mtime_ns,
+        metadata.permissions().readonly(),
+    );
+    true
 }
 
 pub(crate) fn count_untracked(worktree: &Path, paths: &[u8]) -> UntrackedSummary {
@@ -400,6 +488,106 @@ mod tests {
                 .success()
         );
         assert!(read_regular_file(&path, &before).is_err());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_fingerprint_invalidates_same_size_same_mtime_replacement() -> std::io::Result<()> {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("note.txt");
+        fs::write(&path, b"a\nb\nc")?;
+        let orig_meta = fs::metadata(&path)?;
+        let orig_mtime = orig_meta.modified()?;
+        let orig_ro = orig_meta.permissions().readonly();
+
+        let mut cached: Option<(u64, u32)> = None;
+        let cached_lines = |cached: &mut Option<(u64, u32)>| -> u32 {
+            let fp = fingerprint(tmp.path(), None, b"? note.txt\0", None).unwrap();
+            if let (Some(fp), Some((prev_fp, prev_lines))) = (fp, *cached)
+                && fp == prev_fp
+            {
+                return prev_lines;
+            }
+            let lines = count_untracked(tmp.path(), b"note.txt\0").delta.added;
+            *cached = fp.map(|fp| (fp, lines));
+            lines
+        };
+
+        assert_eq!(cached_lines(&mut cached), 3);
+        assert!(cached.is_some());
+
+        // Replace file with different line count while matching size, mtime, and read-only bit.
+        fs::remove_file(&path)?;
+        fs::write(&path, b"abcde")?;
+        File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(orig_mtime)?;
+        let after_replace = fs::metadata(&path)?;
+        assert_eq!(after_replace.len(), orig_meta.len());
+        assert_eq!(after_replace.modified()?, orig_mtime);
+        assert_eq!(after_replace.permissions().readonly(), orig_ro);
+        assert_eq!(cached_lines(&mut cached), 1);
+
+        // Atomic rename replacement with identical size, mtime, and read-only bit also invalidates.
+        let staged = tmp.path().join("staged.tmp");
+        fs::write(&staged, b"x\ny\nz")?;
+        File::options()
+            .write(true)
+            .open(&staged)?
+            .set_modified(orig_mtime)?;
+        fs::rename(&staged, &path)?;
+        let after_rename = fs::metadata(&path)?;
+        assert_eq!(after_rename.len(), orig_meta.len());
+        assert_eq!(after_rename.modified()?, orig_mtime);
+        assert_eq!(after_rename.permissions().readonly(), orig_ro);
+        assert_eq!(cached_lines(&mut cached), 3);
+
+        // ChangeTime changes invalidate the hash even when FileId, size, mtime, and readonly match.
+        let opened = open_nofollow(&path)?;
+        let id = fleet_core::win_fs::file_identity(&opened)?;
+        let stable_id = id.stable_id()?;
+        let basic = crate::win_job::file_basic_info(&opened)?;
+        assert_ne!(basic.change_time, 0);
+        let mtime_ns = orig_mtime.duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let mut h1 = std::collections::hash_map::DefaultHasher::new();
+        hash_windows_entry(&mut h1, id, stable_id, basic, mtime_ns, orig_ro);
+        let mut h2 = std::collections::hash_map::DefaultHasher::new();
+        let bumped = crate::win_job::FileBasicInfo {
+            change_time: basic.change_time.wrapping_add(1),
+            ..basic
+        };
+        hash_windows_entry(&mut h2, id, stable_id, bumped, mtime_ns, orig_ro);
+        assert_ne!(h1.finish(), h2.finish());
+
+        // Reparse points fail safe and refuse to produce a cacheable fingerprint.
+        let ext = tempfile::tempdir()?;
+        fs::write(ext.path().join("x"), b"hello")?;
+        let junc = tmp.path().join("junc");
+        let st = std::process::Command::new("cmd.exe")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                junc.to_str().unwrap(),
+                ext.path().to_str().unwrap(),
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()?;
+        assert!(st.success(), "mklink /J failed");
+        assert!(
+            fingerprint(tmp.path(), None, b"? junc/\0", Some(b"junc/x\0"))
+                .unwrap()
+                .is_none()
+        );
+        fs::remove_dir(&junc)?;
         Ok(())
     }
 }

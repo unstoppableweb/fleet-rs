@@ -22,7 +22,26 @@ const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
 const THREAD_SUSPEND_RESUME: u32 = 0x0002;
 const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
 const FILE_DISPOSITION_INFO_EX: i32 = 21;
+const FILE_BASIC_INFO_CLASS: i32 = 0;
 const FILE_DISPOSITION_DELETE_POSIX_IGNORE_READONLY: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0010;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct FileBasicInfo {
+    pub(crate) creation_time: i64,
+    pub(crate) last_access_time: i64,
+    pub(crate) last_write_time: i64,
+    pub(crate) change_time: i64,
+    pub(crate) file_attributes: u32,
+}
+
+const _: () = assert!(
+    size_of::<FileBasicInfo>() == 40
+        && offset_of!(FileBasicInfo, creation_time) == 0
+        && offset_of!(FileBasicInfo, last_write_time) == 16
+        && offset_of!(FileBasicInfo, change_time) == 24
+        && offset_of!(FileBasicInfo, file_attributes) == 32
+);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -83,6 +102,12 @@ unsafe extern "system" {
         h_file: *mut c_void,
         file_information_class: i32,
         lp_file_information: *const c_void,
+        dw_buffer_size: u32,
+    ) -> i32;
+    fn GetFileInformationByHandleEx(
+        h_file: *mut c_void,
+        file_information_class: i32,
+        lp_file_information: *mut c_void,
         dw_buffer_size: u32,
     ) -> i32;
 }
@@ -223,6 +248,28 @@ pub(crate) fn unlink_readonly_file(file: &std::fs::File) -> io::Result<()> {
     };
     if ok != 0 {
         Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Queries Win32 `FILE_BASIC_INFO` (creation, write, and change stamps plus
+/// file attributes) for an open file or directory handle.
+pub(crate) fn file_basic_info(file: &std::fs::File) -> io::Result<FileBasicInfo> {
+    let mut info = FileBasicInfo::default();
+    let len = u32::try_from(size_of::<FileBasicInfo>()).unwrap_or(0);
+    // SAFETY: `file` owns a valid handle and `info` matches `FILE_BASIC_INFO`
+    // (class 0) in size and alignment.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FILE_BASIC_INFO_CLASS,
+            (&raw mut info).cast(),
+            len,
+        )
+    };
+    if ok != 0 {
+        Ok(info)
     } else {
         Err(io::Error::last_os_error())
     }
