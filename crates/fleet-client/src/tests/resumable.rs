@@ -2452,6 +2452,78 @@ async fn windows_startup_state_distinguishes_ready_bound_holder_from_starting() 
         dm.paths.windows_startup_state_until(dl).await.unwrap(),
         crate::WindowsStartupState::Starting { pid: Some(cur) }
     );
+
+    // Recheck after metadata reads: daemon releasing the lock during metadata reads
+    // classifies as NotRunning instead of returning Starting with the previous PID.
+    let dm_exit = FakeDaemon::start_private();
+    std::fs::remove_file(&dm_exit.paths.discovery).unwrap();
+    let dl_exit = tokio::time::Instant::now() + Duration::from_secs(2);
+    let state_after_exit = dm_exit
+        .paths
+        .windows_startup_state_until_after_metadata(dl_exit, || {
+            dm_exit.drop_lock();
+        })
+        .await
+        .unwrap();
+    assert_eq!(state_after_exit, crate::WindowsStartupState::NotRunning);
+
+    // Recheck after metadata reads: pipe rotation completing during metadata reads
+    // classifies the fresh holder as Ready instead of returning Starting.
+    let dm_rot = FakeDaemon::start_private();
+    write_discovery_atomic(&dm_rot.paths.discovery, old, dm_rot.pipe.0.clone());
+    let rotated_pipe = PathBuf::from(format!(r"\\.\pipe\fleetd-{cur:08x}70020001"));
+    let rotated = std::sync::atomic::AtomicBool::new(false);
+    let ct = fleet_core::win_ipc_acl::current_process_creation_time().unwrap();
+    let fresh_holder = fleet_core::win_ipc_acl::LockHolder::new(
+        cur,
+        ct,
+        rotated_pipe.to_string_lossy().into_owned(),
+        dm_rot.instance_id.as_bytes(),
+    );
+    let dl_rot = tokio::time::Instant::now() + Duration::from_secs(2);
+    let state_after_rot = dm_rot
+        .paths
+        .windows_startup_state_until_after_metadata(dl_rot, || {
+            if !rotated.swap(true, Ordering::AcqRel) {
+                dm_rot.overwrite_lock_holder(&fresh_holder);
+                write_test_file(
+                    &dm_rot.paths.run_dir.join("pipe-name"),
+                    rotated_pipe.to_string_lossy().as_bytes(),
+                );
+                write_discovery_atomic(&dm_rot.paths.discovery, cur, rotated_pipe.clone());
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        state_after_rot,
+        crate::WindowsStartupState::Ready { pid: cur }
+    );
+
+    // Recheck after metadata reads: unverified holder liveness drops the PID.
+    let dm_dead = FakeDaemon::start_private();
+    std::fs::remove_file(&dm_dead.paths.discovery).unwrap();
+    let dead_holder = fleet_core::win_ipc_acl::LockHolder::new(
+        cur,
+        ct.wrapping_add(1),
+        dm_dead.pipe.0.to_string_lossy().into_owned(),
+        dm_dead.instance_id.as_bytes(),
+    );
+    let dead_swapped = std::sync::atomic::AtomicBool::new(false);
+    let dl_dead = tokio::time::Instant::now() + Duration::from_secs(2);
+    let state_after_dead = dm_dead
+        .paths
+        .windows_startup_state_until_after_metadata(dl_dead, || {
+            if !dead_swapped.swap(true, Ordering::AcqRel) {
+                dm_dead.overwrite_lock_holder(&dead_holder);
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        state_after_dead,
+        crate::WindowsStartupState::Starting { pid: None }
+    );
 }
 
 #[cfg(windows)]
@@ -2461,23 +2533,61 @@ async fn windows_unsupported_format_confirmation_caps_reads_to_50ms_budget() {
     let paths = Paths::new(tmp.path());
     std::fs::create_dir_all(&paths.run_dir).unwrap();
 
-    // Case 1: Blocking confirmation read stops at the 50 ms confirmation deadline, not the 2 s outer deadline.
+    // Case 1a: An inconclusive 50 ms probe timeout while outer deadline remains
+    // retries inside the outer deadline and succeeds once the lock settles.
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_c = Arc::clone(&calls);
     let started = tokio::time::Instant::now();
-    let err = paths
+    let settled = paths
         .read_live_lock_holder_until_with(started + Duration::from_secs(2), move |_p, active| {
-            if calls_c.fetch_add(1, Ordering::AcqRel) == 0 {
-                return Ok(crate::paths::LiveLockHolder::UnsupportedFormat);
+            match calls_c.fetch_add(1, Ordering::AcqRel) {
+                0 => Ok(crate::paths::LiveLockHolder::UnsupportedFormat),
+                1 => {
+                    while active() {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "confirmation read timed out",
+                    ))
+                }
+                _ => Ok(crate::paths::LiveLockHolder::Unlocked),
             }
-            while active() {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "confirmation read timed out",
-            ))
         })
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(settled, crate::paths::LiveLockHolder::Unlocked);
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "inconclusive confirmation probe exceeded 50 ms retry cap: {elapsed:?}"
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 3);
+
+    // Case 1b: Repeated inconclusive 50 ms probes keep retrying until the outer deadline
+    // expires and only then return terminal Timeout.
+    let outer_calls = Arc::new(AtomicUsize::new(0));
+    let outer_calls_c = Arc::clone(&outer_calls);
+    let started = tokio::time::Instant::now();
+    let err = paths
+        .read_live_lock_holder_until_with(
+            started + Duration::from_millis(180),
+            move |_p, active| {
+                if outer_calls_c
+                    .fetch_add(1, Ordering::AcqRel)
+                    .is_multiple_of(2)
+                {
+                    return Ok(crate::paths::LiveLockHolder::UnsupportedFormat);
+                }
+                while active() {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "confirmation read timed out",
+                ))
+            },
+        )
         .await
         .unwrap_err();
     let elapsed = started.elapsed();
@@ -2489,15 +2599,19 @@ async fn windows_unsupported_format_confirmation_caps_reads_to_50ms_budget() {
                 ..
             }
         ),
-        "expected Timeout on capped blocking confirmation read, got {err:?}"
+        "expected Timeout when outer deadline expires, got {err:?}"
     );
     assert!(
-        elapsed < Duration::from_millis(400),
-        "blocking confirmation read exceeded 50 ms budget: {elapsed:?}"
+        elapsed >= Duration::from_millis(150),
+        "returned terminal Timeout before outer deadline expired: {elapsed:?}"
     );
-    assert!(calls.load(Ordering::Acquire) >= 2);
+    assert!(
+        outer_calls.load(Ordering::Acquire) >= 3,
+        "expected retry across multiple 50 ms probe periods"
+    );
 
-    // Case 2: Sharing-violation (OS error 32) retries during confirmation also stop at the 50 ms budget.
+    // Case 2: Unconfirmed sharing-violation (OS error 32) retries during confirmation
+    // stop at the 50 ms budget and return OS error 32.
     let share_calls = Arc::new(AtomicUsize::new(0));
     let share_calls_c = Arc::clone(&share_calls);
     let started = tokio::time::Instant::now();
@@ -2524,8 +2638,8 @@ async fn windows_unsupported_format_confirmation_caps_reads_to_50ms_budget() {
     );
     assert!(share_calls.load(Ordering::Acquire) >= 2);
 
-    // Case 3: After a confirmation poll has already observed UnsupportedFormat, a late poll
-    // hitting the 50 ms confirmation deadline while outer deadline remains returns UnsupportedFormat.
+    // Case 3: Confirmed UnsupportedFormat followed by a late poll timing out at the
+    // 50 ms confirmation deadline while outer deadline remains returns UnsupportedFormat.
     let late_calls = Arc::new(AtomicUsize::new(0));
     let late_calls_c = Arc::clone(&late_calls);
     let started = tokio::time::Instant::now();
@@ -2552,6 +2666,29 @@ async fn windows_unsupported_format_confirmation_caps_reads_to_50ms_budget() {
         "late confirmation read exceeded 50 ms budget: {elapsed:?}"
     );
     assert!(late_calls.load(Ordering::Acquire) >= 3);
+
+    // Case 4: Confirmed UnsupportedFormat followed by OS error 32 sharing-violation
+    // exhaustion of the 50 ms confirmation budget while outer deadline remains returns
+    // UnsupportedFormat instead of ClientError::Io(32).
+    let conf_share_calls = Arc::new(AtomicUsize::new(0));
+    let conf_share_c = Arc::clone(&conf_share_calls);
+    let started = tokio::time::Instant::now();
+    let res = paths
+        .read_live_lock_holder_until_with(started + Duration::from_secs(2), move |_p, _active| {
+            if conf_share_c.fetch_add(1, Ordering::AcqRel) < 2 {
+                return Ok(crate::paths::LiveLockHolder::UnsupportedFormat);
+            }
+            Err(std::io::Error::from_raw_os_error(32))
+        })
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(res, crate::paths::LiveLockHolder::UnsupportedFormat);
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "confirmed sharing-violation retries exceeded 50 ms budget: {elapsed:?}"
+    );
+    assert!(conf_share_calls.load(Ordering::Acquire) >= 3);
 }
 
 #[cfg(windows)]

@@ -233,49 +233,68 @@ impl Paths {
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<WindowsStartupState> {
-        match self.read_live_lock_holder_until(deadline).await? {
-            LiveLockHolder::Unlocked => Ok(WindowsStartupState::NotRunning),
-            LiveLockHolder::Starting => Ok(WindowsStartupState::Starting { pid: None }),
-            LiveLockHolder::Unbound => Err(unbound_lock_identity_error()),
-            LiveLockHolder::UnsupportedFormat => Err(unsupported_lock_format_error()),
-            LiveLockHolder::Bound(holder) => {
-                if verify_live_holder_process(&holder) {
-                    return self.classify_live_bound_holder(&holder, deadline).await;
+        self.windows_startup_state_with(deadline, || {}).await
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) async fn windows_startup_state_until_after_metadata(
+        &self,
+        deadline: tokio::time::Instant,
+        on_after_metadata: impl FnMut(),
+    ) -> Result<WindowsStartupState> {
+        self.windows_startup_state_with(deadline, on_after_metadata)
+            .await
+    }
+
+    #[cfg(windows)]
+    async fn windows_startup_state_with(
+        &self,
+        deadline: tokio::time::Instant,
+        mut on_after_metadata: impl FnMut(),
+    ) -> Result<WindowsStartupState> {
+        let mut current = self.read_live_lock_holder_until(deadline).await?;
+        let mut rechecked_dead = false;
+        loop {
+            match current {
+                LiveLockHolder::Unlocked => return Ok(WindowsStartupState::NotRunning),
+                LiveLockHolder::Starting => {
+                    return Ok(WindowsStartupState::Starting { pid: None });
                 }
-                match self.read_live_lock_holder_until(deadline).await? {
-                    LiveLockHolder::Unlocked => Ok(WindowsStartupState::NotRunning),
-                    LiveLockHolder::Starting => Ok(WindowsStartupState::Starting { pid: None }),
-                    LiveLockHolder::Unbound => Err(unbound_lock_identity_error()),
-                    LiveLockHolder::UnsupportedFormat => Err(unsupported_lock_format_error()),
-                    LiveLockHolder::Bound(fresh) => {
-                        if verify_live_holder_process(&fresh) {
-                            self.classify_live_bound_holder(&fresh, deadline).await
-                        } else {
-                            Ok(WindowsStartupState::Starting { pid: None })
+                LiveLockHolder::Unbound => return Err(unbound_lock_identity_error()),
+                LiveLockHolder::UnsupportedFormat => return Err(unsupported_lock_format_error()),
+                LiveLockHolder::Bound(holder) => {
+                    if !verify_live_holder_process(&holder) {
+                        if rechecked_dead {
+                            return Ok(WindowsStartupState::Starting { pid: None });
                         }
+                        rechecked_dead = true;
+                        current = self.read_live_lock_holder_until(deadline).await?;
+                        continue;
+                    }
+                    rechecked_dead = false;
+                    let discovery = self.read_discovery_until(deadline).await?;
+                    let pipe_name = self.read_pipe_name_until(deadline).await?;
+                    on_after_metadata();
+                    let holder_pipe = std::path::Path::new(&holder.pipe);
+                    if discovery.is_some_and(|d| d.pid == holder.pid && d.socket == holder_pipe)
+                        && pipe_name.as_deref() == Some(holder_pipe)
+                    {
+                        return Ok(WindowsStartupState::Ready { pid: holder.pid });
+                    }
+                    let fresh = self.read_live_lock_holder_until(deadline).await?;
+                    match fresh {
+                        LiveLockHolder::Bound(ref same)
+                            if *same == holder && verify_live_holder_process(same) =>
+                        {
+                            return Ok(WindowsStartupState::Starting {
+                                pid: Some(holder.pid),
+                            });
+                        }
+                        other => current = other,
                     }
                 }
             }
         }
-    }
-
-    #[cfg(windows)]
-    async fn classify_live_bound_holder(
-        &self,
-        holder: &fleet_core::win_ipc_acl::LockHolder,
-        deadline: tokio::time::Instant,
-    ) -> Result<WindowsStartupState> {
-        let discovery = self.read_discovery_until(deadline).await?;
-        let pipe_name = self.read_pipe_name_until(deadline).await?;
-        let holder_pipe = std::path::Path::new(&holder.pipe);
-        if discovery.is_some_and(|d| d.pid == holder.pid && d.socket == holder_pipe)
-            && pipe_name.as_deref() == Some(holder_pipe)
-        {
-            return Ok(WindowsStartupState::Ready { pid: holder.pid });
-        }
-        Ok(WindowsStartupState::Starting {
-            pid: Some(holder.pid),
-        })
     }
 
     #[cfg(windows)]
@@ -508,59 +527,97 @@ impl Paths {
         const UNSUPPORTED_CONFIRM_BUDGET: std::time::Duration =
             std::time::Duration::from_millis(50);
         const UNSUPPORTED_CONFIRM_POLL: std::time::Duration = std::time::Duration::from_millis(10);
-        match self
-            .read_live_lock_holder_once_with(deadline, std::sync::Arc::clone(&read_op))
-            .await?
-        {
-            LiveLockHolder::UnsupportedFormat => {
-                on_unsupported();
-                let confirm_dl =
-                    (tokio::time::Instant::now() + UNSUPPORTED_CONFIRM_BUDGET).min(deadline);
-                let mut confirmed = false;
-                loop {
-                    let now = tokio::time::Instant::now();
-                    if now >= confirm_dl {
-                        if now >= deadline || !confirmed {
-                            return Err(ClientError::Timeout {
-                                method: "connect",
-                                after: std::time::Duration::ZERO,
-                            });
-                        }
-                        return Ok(LiveLockHolder::UnsupportedFormat);
-                    }
-                    tokio::time::sleep_until((now + UNSUPPORTED_CONFIRM_POLL).min(confirm_dl))
-                        .await;
-                    let after_sleep = tokio::time::Instant::now();
-                    if after_sleep >= confirm_dl {
-                        if after_sleep >= deadline || !confirmed {
-                            return Err(ClientError::Timeout {
-                                method: "connect",
-                                after: std::time::Duration::ZERO,
-                            });
-                        }
-                        return Ok(LiveLockHolder::UnsupportedFormat);
-                    }
+        loop {
+            match self
+                .read_live_lock_holder_once_with(deadline, std::sync::Arc::clone(&read_op))
+                .await?
+            {
+                LiveLockHolder::UnsupportedFormat => {
+                    on_unsupported();
                     match self
-                        .read_live_lock_holder_once_with(
-                            confirm_dl,
+                        .confirm_unsupported_lock_holder(
+                            deadline,
+                            UNSUPPORTED_CONFIRM_BUDGET,
+                            UNSUPPORTED_CONFIRM_POLL,
                             std::sync::Arc::clone(&read_op),
                         )
-                        .await
+                        .await?
                     {
-                        Ok(LiveLockHolder::UnsupportedFormat) => confirmed = true,
-                        Ok(other) => return Ok(other),
-                        Err(ClientError::Timeout { .. })
-                            if confirmed && tokio::time::Instant::now() < deadline =>
-                        {
-                            return Ok(LiveLockHolder::UnsupportedFormat);
+                        ConfirmProbe::Resolved(holder) => return Ok(holder),
+                        ConfirmProbe::Inconclusive => {
+                            if tokio::time::Instant::now() >= deadline {
+                                return Err(ClientError::Timeout {
+                                    method: "connect",
+                                    after: std::time::Duration::ZERO,
+                                });
+                            }
                         }
-                        Err(err) => return Err(err),
                     }
                 }
+                other => return Ok(other),
             }
-            other => Ok(other),
         }
     }
+
+    #[cfg(windows)]
+    async fn confirm_unsupported_lock_holder(
+        &self,
+        deadline: tokio::time::Instant,
+        confirm_budget: std::time::Duration,
+        poll_interval: std::time::Duration,
+        read_op: LiveLockReadOp,
+    ) -> Result<ConfirmProbe> {
+        let confirm_dl = (tokio::time::Instant::now() + confirm_budget).min(deadline);
+        let mut confirmed = false;
+        let finish_probe = |confirmed: bool, now: tokio::time::Instant| {
+            if now >= deadline {
+                return Err(ClientError::Timeout {
+                    method: "connect",
+                    after: std::time::Duration::ZERO,
+                });
+            }
+            Ok(if confirmed {
+                ConfirmProbe::Resolved(LiveLockHolder::UnsupportedFormat)
+            } else {
+                ConfirmProbe::Inconclusive
+            })
+        };
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= confirm_dl {
+                return finish_probe(confirmed, now);
+            }
+            tokio::time::sleep_until((now + poll_interval).min(confirm_dl)).await;
+            let after_sleep = tokio::time::Instant::now();
+            if after_sleep >= confirm_dl {
+                return finish_probe(confirmed, after_sleep);
+            }
+            match self
+                .read_live_lock_holder_once_with(confirm_dl, std::sync::Arc::clone(&read_op))
+                .await
+            {
+                Ok(LiveLockHolder::UnsupportedFormat) => confirmed = true,
+                Ok(other) => return Ok(ConfirmProbe::Resolved(other)),
+                Err(ClientError::Timeout { .. }) => {
+                    return finish_probe(confirmed, tokio::time::Instant::now());
+                }
+                Err(ClientError::Io { ref source, .. })
+                    if source.raw_os_error() == Some(32)
+                        && confirmed
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    return Ok(ConfirmProbe::Resolved(LiveLockHolder::UnsupportedFormat));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+enum ConfirmProbe {
+    Resolved(LiveLockHolder),
+    Inconclusive,
 }
 
 /// Live Windows daemon lock classification used by non-spawning CLI commands.
