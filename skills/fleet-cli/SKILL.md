@@ -803,9 +803,11 @@ fleet project rm app
 - `project add` resolves an existing path and sends it as a local source.
   For a remote source, use a URL with `://` or `user@host:path`. To specify
   a missing local origin, use an absolute `file://` URL and a seed.
-  Local sources, `file://` targets and seeds must stay outside Fleet's home
-  and run directories. Fleet checks implicit `.git` paths, Git directories
-  and common directories on add and again on retry or restart.
+  The daemon refuses plain relative sources (`repo`, `./repo`, `../repo`)
+  and `~` forms (`~/repo`, `~user/repo`), including on retry or restart.
+  Fleet checks every existing local source and seed candidate, even if Git
+  would not use it. This includes `.git` entries and Git and common directories.
+  A missing pointer target counts as absent. A seed can still supply the mirror.
 - Adding a URL clones a mirror and waits for it. `--background` returns as soon as the
   project is registered; poll `fleet project list` until its state is `ready` (or
   `failed`, then `fleet project retry`). Sessions and worktrees need `ready`. If it
@@ -814,8 +816,9 @@ fleet project rm app
 - `--seed-from PATH` (URL sources only) builds the mirror from a local clone of the
   same repository instead of downloading it: objects are hard-linked, the clone is only
   read and becomes the project's local repository, and the first fetch from the URL
-  catches up. If the clone cannot be used, fleet falls back to cloning the URL and says
-  so. With a local path source it is an error.
+  catches up. Fleet refuses a new source or seed inside its home or run directory.
+  A missing or unsuitable clone, or a stored seed that now fails the checks,
+  causes Fleet to clone the URL instead. Local sources cannot take a seed.
 - Adding a local path sets that path as the project's local repository. Adding a URL
   does not, until you `set-repo` or seed it.
 
@@ -831,7 +834,8 @@ fleet project rm app
   Remote-helper `transport::address` wrappers are refused; use the direct URL.
   Non-file URLs must name the host immediately after `://` (no extra slashes).
   Related URL-to-URL moves work. Fleet refuses unrelated history by default.
-  Local-path targets and Fleet's own directories are always refused. An older daemon needs
+  A switch refuses plain paths, even absolute ones. A new `file://` URL gets
+  the same directory checks as an add, but no seed. An older daemon needs
   the new build and `fleet daemon restart`. `project set-repo` still sets the checkout
   used for `wt scan`; it does not change the mirror's source.
 - Add `--allow-unrelated-history` to switch to a URL with no shared history. The URL must

@@ -566,11 +566,56 @@ async fn add_refuses_git_directories_inside_fleet_home_before_clone() -> TestRes
 }
 
 #[tokio::test]
+async fn add_refuses_an_admin_directory_with_a_protected_common_directory() -> TestResult {
+    let env = Env::new().await?;
+    let admin = env.root.join("admin");
+    std::fs::create_dir(&admin)?;
+    std::fs::write(admin.join("commondir"), "../fleet/common\n")?;
+    let common = env.paths.home.join("common");
+    std::fs::create_dir_all(common.join("objects"))?;
+    std::fs::write(common.join("refs"), "ordinary file")?;
+    for head in ["ref: refs/heads/main\n", "notes\n"] {
+        std::fs::write(admin.join("HEAD"), head)?;
+        let source = ProjectSource::Remote {
+            url: admin.display().to_string(),
+        };
+        let err = env.add_in_background(source, None).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
+        assert!(err.message.contains("inside fleet's own data directory"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn add_checks_the_git_suffix_even_when_the_plain_directory_exists() -> TestResult {
+    let logdir = tempfile::tempdir()?;
+    let log = common::GitLog::install(logdir.path())?;
+    let env = Env::with_config(DaemonConfig {
+        git_bin: Some(log.wrapper.clone()),
+        ..DaemonConfig::default()
+    })
+    .await?;
+    let plain = env.root.join("plain");
+    std::fs::create_dir(&plain)?;
+    git(&env.paths.home, &["init", "--bare", "repo.git"])?;
+    std::os::unix::fs::symlink(env.paths.home.join("repo.git"), plain.with_extension("git"))?;
+    let source = ProjectSource::Remote {
+        url: plain.display().to_string(),
+    };
+    let before = log.raw();
+    let err = env.add_in_background(source, None).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert_eq!(log.raw(), before);
+    Ok(())
+}
+
+#[tokio::test]
 async fn add_accepts_ordinary_head_and_commondir_files_in_a_checkout() -> TestResult {
     let env = Env::new().await?;
     for (name, head, common) in [
         ("notes", "Heading\n", "one\ntwo\n"),
-        ("sample", "ref: refs/heads/main\n", "../../fleet\n"),
+        ("sample", "ref: refs/heads/main\n", "../../src\n"),
     ] {
         let repo = env.source(name, 1)?;
         std::fs::write(repo.join("HEAD"), head)?;
@@ -3546,6 +3591,42 @@ async fn a_background_add_is_idempotent_per_key() -> TestResult {
 }
 
 #[tokio::test]
+async fn restart_and_retry_refuse_stored_relative_sources_before_preparation() -> TestResult {
+    for url in ["../repo", "~/repo"] {
+        let env = Env::new().await?;
+        let mut project = env.add_project(&env.source("repo", 1)?).await?;
+        project.source = ProjectSource::Remote { url: url.into() };
+        project.local_repo = None;
+        project.state = ProjectState::Preparing {
+            step: PrepareStep::Queued,
+            note: None,
+        };
+        let id = project.id;
+        env.kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::UpsertProject(project))
+            .await?;
+        let (kernel, paths, _tmp) = restart(env).await?;
+        eventually("the stored source to be refused", || async {
+            kernel.projects.get(id).await.is_ok_and(|project| {
+                matches!(project.state, ProjectState::Failed { reason } if reason.contains("relative"))
+            })
+        })
+        .await?;
+        let failed = kernel.projects.get(id).await?;
+        assert_eq!(
+            code(kernel.projects.retry(id).await),
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(kernel.projects.get(id).await?, failed);
+        assert!(paths.mirror(id).join("HEAD").exists());
+        kernel.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_project_left_preparing_by_a_restart_is_prepared_again() -> TestResult {
     let env = Env::new().await?;
     let src = env.source("repo", 2)?;
@@ -3884,6 +3965,26 @@ async fn a_seed_that_is_missing_is_a_note_not_an_error() -> TestResult {
         "{states:?}"
     );
     assert_eq!(env.kernel.projects.get(project.id).await?.local_repo, None);
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+#[tokio::test]
+async fn import_uses_a_seed_with_a_non_utf8_path() -> TestResult {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let env = Env::new().await?;
+    let seeded = env.seeded()?;
+    let path = env.root.join(std::ffi::OsStr::from_bytes(b"seed-\xff"));
+    std::fs::rename(seeded.seed, &path)?;
+    let source = ProjectSource::Remote { url: seeded.url };
+    let added = env
+        .kernel
+        .projects
+        .add_imported(&Env::ctx(None), None, source, Some(path))
+        .await?;
+    assert_eq!(added.seed_used, Some(true));
+    assert!(added.project.is_ready());
     Ok(())
 }
 

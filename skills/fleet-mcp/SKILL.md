@@ -303,10 +303,14 @@ Losing authentication clears cached PRs until the daemon can fetch them again.
 Create and change things:
 
 - `fleet_project_add` - register a repository by absolute `path` or git `url`.
-  A remote `url` can also be a plain absolute filesystem path. Do not use
-  relative paths or `~`. Local paths, `file://` URLs and plain absolute paths
-  must resolve outside Fleet's home and run directories. This includes Git's
-  implicit `.git` paths, Git directories and common directories.
+  A remote `url` can also be a plain absolute path or `host:repo`. Fleet refuses
+  plain relative paths (`repo`, `./repo`, `../repo`) and `~` forms (`~/repo`,
+  `~user/repo`). Every existing local or `file://` candidate must stay outside
+  Fleet's home and run directories, even if Git would not use it. This includes
+  `.git` entries and Git and common directories. A missing pointer target
+  counts as absent. A stored seed can still supply the mirror on retry.
+  The add tool does not switch sources. A source switch requires a ready
+  project and a URL, not a plain path. New `file://` URLs get the same checks.
 - `fleet_worktree_create` - a new owned worktree (waits until ready by default).
   Optional `group` puts it in a group by id or label; an unknown label creates the group.
   Checkout uses the one-hour git budget shared with clone/fetch/mirror seeding.

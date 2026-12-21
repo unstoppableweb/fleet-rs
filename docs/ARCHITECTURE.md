@@ -4839,12 +4839,16 @@ updates instead:
   clone succeeded. A link can change between registration and a retry or
   restart. On add and before it prepares a registered project, the daemon
   checks local sources and remote sources that use a `file://` URL or a plain
-  absolute path. It refuses relative paths and `~` in place of an absolute
-  path. For a path `P`, Git's `enter_repo` tries `P/.git`, `P`,
+  absolute path. It refuses plain relative paths (`repo`, `./repo`, `../repo`)
+  and `~` forms (`~/repo`, `~user/repo`) before it queues an add or retry.
+  On restart it marks such unfinished projects failed without starting a clone.
+  SCP forms such as `host:repo` remain remote. For a path `P`, Git's
+  `enter_repo` tries `P/.git`, `P`,
   `P.git/.git` and `P.git` after it removes trailing slashes. For plain paths,
   `git clone` also checks the original spelling and `P.bundle`. The daemon
-  refuses any candidate that resolves into Fleet's home or run directory.
-  It also checks the Git directory and the common directory of each repository.
+  checks every existing candidate for sources and seeds, even those Git might
+  not use. It refuses paths into Fleet's home or run directory, including
+  `.git` entries, Git directory targets and common directory targets.
   A file cannot contain a `.git` entry. The daemon skips that probe but still
   checks the file itself, which can be a Git bundle or a Git directory pointer.
   A missing target of a `gitdir:` or `commondir` pointer counts as a missing
@@ -4910,7 +4914,9 @@ updates instead:
   (the CLI says so).
 - **Switch a project source in place** (`update_project{source: <url>}`,
   `fleet project set <project> --source <url>`, advertised as `update_project.source`):
-  Only Ready projects and URL targets are accepted. A disposable bare clone fetches the URL.
+  Only Ready projects and URL targets are accepted. Plain paths, even absolute
+  ones, are not switch targets. The same candidate checks apply to a new
+  `file://` URL. A disposable bare clone fetches the URL without a seed.
   Its default-branch commit must share a merge base with the mirror's configured default
   branch unless the caller sets `--allow-unrelated-history` (`update_project.allow_unrelated_history`).
   Only the person can use the flag. Sessions retain their access to related-source switches
