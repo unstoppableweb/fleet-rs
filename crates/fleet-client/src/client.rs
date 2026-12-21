@@ -288,12 +288,62 @@ impl Connector {
         }
     }
 
+    #[cfg(all(windows, test))]
+    pub(crate) async fn probe_status_until_with_lock(
+        &self,
+        deadline: tokio::time::Instant,
+        lock_op: impl Fn(
+            &std::path::Path,
+            &dyn Fn() -> bool,
+        ) -> io::Result<crate::paths::LiveLockHolder>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<(Option<Client>, bool)> {
+        match self
+            .connect_once_probe_until_with(
+                deadline,
+                &mut AuthBudget::new(0),
+                &ConnectTarget::LiveDaemon,
+                lock_op,
+            )
+            .await?
+        {
+            ConnectProbe::Connected(client) => Ok((Some(client), true)),
+            ConnectProbe::MissingDiscovery => Ok((None, false)),
+            ConnectProbe::LeftoverDiscovery(_) => Ok((None, true)),
+        }
+    }
+
     #[cfg(windows)]
     async fn connect_once_probe_until(
         &self,
         deadline: tokio::time::Instant,
         budget: &mut AuthBudget,
         target: &ConnectTarget,
+    ) -> Result<ConnectProbe> {
+        self.connect_once_probe_until_with(
+            deadline,
+            budget,
+            target,
+            crate::paths::read_live_lock_holder_checked,
+        )
+        .await
+    }
+
+    #[cfg(windows)]
+    async fn connect_once_probe_until_with(
+        &self,
+        deadline: tokio::time::Instant,
+        budget: &mut AuthBudget,
+        target: &ConnectTarget,
+        lock_op: impl Fn(
+            &std::path::Path,
+            &dyn Fn() -> bool,
+        ) -> io::Result<crate::paths::LiveLockHolder>
+        + Send
+        + Sync
+        + 'static,
     ) -> Result<ConnectProbe> {
         use crate::paths::LiveLockHolder;
         use fleet_core::win_ipc_acl as acl;
@@ -334,9 +384,17 @@ impl Connector {
         let holder = match target {
             ConnectTarget::ExpectedHolder(h) => h.clone(),
             ConnectTarget::LiveDaemon | ConnectTarget::ExpectedPid(_) => {
-                match paths.read_live_lock_holder_until(deadline).await? {
+                match paths
+                    .read_live_lock_holder_until_with(deadline, lock_op)
+                    .await?
+                {
                     LiveLockHolder::Unlocked => {
-                        return Ok(ConnectProbe::LeftoverDiscovery(paths.socket.clone()));
+                        return recheck_unlocked_discovery_until(
+                            paths,
+                            deadline,
+                            paths.socket.clone(),
+                        )
+                        .await;
                     }
                     LiveLockHolder::Starting => {
                         return Err(ClientError::io(
@@ -382,7 +440,9 @@ impl Connector {
             )
             .await
             {
-                ClientError::NotRunning(sock) => Ok(ConnectProbe::LeftoverDiscovery(sock)),
+                ClientError::NotRunning(sock) => {
+                    recheck_unlocked_discovery_until(paths, deadline, sock).await
+                }
                 err => Err(err),
             };
         };
@@ -396,7 +456,9 @@ impl Connector {
             )
             .await
             {
-                ClientError::NotRunning(sock) => Ok(ConnectProbe::LeftoverDiscovery(sock)),
+                ClientError::NotRunning(sock) => {
+                    recheck_unlocked_discovery_until(paths, deadline, sock).await
+                }
                 err => Err(err),
             };
         }
@@ -410,14 +472,16 @@ impl Connector {
             )
             .await
             {
-                ClientError::NotRunning(sock) => Ok(ConnectProbe::LeftoverDiscovery(sock)),
+                ClientError::NotRunning(sock) => {
+                    recheck_unlocked_discovery_until(paths, deadline, sock).await
+                }
                 err => Err(err),
             };
         }
         let token = match self.resolve_token(paths.read_token_until(deadline).await) {
             Ok(token) => token,
             Err(ClientError::NotRunning(sock)) => {
-                return Ok(ConnectProbe::LeftoverDiscovery(sock));
+                return recheck_unlocked_discovery_until(paths, deadline, sock).await;
             }
             Err(err) => return Err(err),
         };
@@ -425,7 +489,7 @@ impl Connector {
             match connect_named_pipe(&pipe_name, deadline, Some(holder.pid)).await {
                 Ok(conn) => conn,
                 Err(ClientError::NotRunning(sock)) => {
-                    return Ok(ConnectProbe::LeftoverDiscovery(sock));
+                    return recheck_unlocked_discovery_until(paths, deadline, sock).await;
                 }
                 Err(err) => return Err(err),
             };
@@ -577,6 +641,18 @@ pub(crate) async fn pipe_mismatch_error_with(
             }
         }
         Err(err) => err,
+    }
+}
+
+#[cfg(windows)]
+async fn recheck_unlocked_discovery_until(
+    paths: &Paths,
+    deadline: tokio::time::Instant,
+    socket: std::path::PathBuf,
+) -> Result<ConnectProbe> {
+    match paths.read_discovery_until(deadline).await? {
+        None => Ok(ConnectProbe::MissingDiscovery),
+        Some(_) => Ok(ConnectProbe::LeftoverDiscovery(socket)),
     }
 }
 

@@ -2560,3 +2560,138 @@ async fn windows_async_starting_marker_enforces_4kib_read_bound() {
     );
     assert_eq!(dm.paths.starting_pid_until(dl).await.unwrap(), None);
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_status_probe_rechecks_discovery_after_unlocked_lock() {
+    use crate::paths::read_live_lock_holder_checked;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+    fleet_core::win_ipc_acl::ensure_private_dir(&paths.home).unwrap();
+    fleet_core::win_ipc_acl::ensure_private_dir(&paths.run_dir).unwrap();
+    let discovery = crate::Discovery {
+        pid: std::process::id(),
+        started_at: fleet_core::Timestamp::now(),
+        version: "0.1.0".into(),
+        protocol: fleet_protocol::ProtocolRange::CURRENT,
+        socket: std::path::PathBuf::from(format!(
+            r"\\.\pipe\fleetd-{:016x}",
+            std::process::id() ^ 0x4242
+        )),
+        mcp_http: None,
+    };
+    let disc_bytes = serde_json::to_vec(&discovery).unwrap();
+    write_test_file(&paths.discovery, &disc_bytes);
+    let conn = crate::Connector::new(paths.clone(), ConnectOptions::default());
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+
+    // Clean shutdown removes discovery before releasing the lock.
+    let removed = Arc::new(AtomicBool::new(false));
+    let disc_path = paths.discovery.clone();
+    let removed_in_lock = Arc::clone(&removed);
+    let (client, has_discovery) = conn
+        .probe_status_until_with_lock(dl, move |p, a| {
+            if !removed_in_lock.swap(true, Ordering::AcqRel) {
+                std::fs::remove_file(&disc_path).unwrap();
+            }
+            read_live_lock_holder_checked(p, a)
+        })
+        .await
+        .unwrap();
+    assert!(removed.load(Ordering::Acquire));
+    assert!(client.is_none());
+    assert!(!has_discovery);
+
+    // Discovery still present after an unlocked lock probe stays classified as leftover.
+    write_test_file(&paths.discovery, &disc_bytes);
+    let (leftover_client, leftover_has_discovery) = conn
+        .probe_status_until_with_lock(dl, read_live_lock_holder_checked)
+        .await
+        .unwrap();
+    assert!(leftover_client.is_none());
+    assert!(leftover_has_discovery);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_starting_pid_until_rejects_verification_past_deadline() {
+    use crate::paths::LiveLockHolder;
+    use std::sync::{Arc, Mutex, mpsc};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+    let pid = std::process::id();
+    let ct = fleet_core::win_ipc_acl::current_process_creation_time().unwrap();
+    let holder = fleet_core::win_ipc_acl::LockHolder::new(
+        pid,
+        ct,
+        format!(r"\\.\pipe\fleetd-{pid:016x}"),
+        &[7u8; 32],
+    );
+    let marker_bytes = format!(r#"{{"pid":{pid},"state":"starting"}}"#).into_bytes();
+
+    // Verification that completes past the shared deadline returns Timeout, not Ok(Some(pid)).
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let marker_slow = marker_bytes.clone();
+    let holder_slow = holder.clone();
+    let dl = tokio::time::Instant::now() + Duration::from_millis(40);
+    let started = tokio::time::Instant::now();
+    let res = tokio::time::timeout_at(
+        dl,
+        paths.starting_pid_until_with(
+            dl,
+            move |_, _| Ok(marker_slow.clone()),
+            move |_, _| Ok(LiveLockHolder::Bound(holder_slow.clone())),
+            move |_| {
+                let _ = entered_tx.send(());
+                let rx = release_rx.lock().unwrap();
+                let _ = rx.recv_timeout(Duration::from_millis(200));
+                let _ = done_tx.send(());
+                true
+            },
+        ),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    let _ = release_tx.send(());
+    let _ = done_rx.recv_timeout(Duration::from_secs(1));
+    assert!(entered_rx.try_recv().is_ok());
+    assert!(
+        elapsed < Duration::from_millis(160),
+        "slow verification overran deadline: {elapsed:?}"
+    );
+    assert!(
+        matches!(
+            res,
+            Err(_)
+                | Ok(Err(ClientError::Timeout {
+                    method: "connect",
+                    ..
+                }))
+        ),
+        "late verification must time out: {res:?}"
+    );
+
+    // Verification that finishes within the deadline returns Ok(Some(pid)).
+    let marker_ok = marker_bytes.clone();
+    let holder_ok = holder.clone();
+    let ok_dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    assert_eq!(
+        paths
+            .starting_pid_until_with(
+                ok_dl,
+                move |_, _| Ok(marker_ok.clone()),
+                move |_, _| Ok(LiveLockHolder::Bound(holder_ok.clone())),
+                |_| true,
+            )
+            .await
+            .unwrap(),
+        Some(pid)
+    );
+}

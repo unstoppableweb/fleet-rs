@@ -310,9 +310,21 @@ impl Ctx {
             Ok(res) => res.context("could not probe starting fleet daemon")?,
             Err(_) => return Err(timeout()).context("could not connect to the fleet daemon"),
         };
-        match starting {
-            Some(pid) => Ok(StatusOutcome::Starting(pid)),
-            None => Err(outdated).context("could not connect to the fleet daemon"),
+        if let Some(pid) = starting {
+            return Ok(StatusOutcome::Starting(pid));
+        }
+        if tokio::time::Instant::now() >= dl {
+            return Err(outdated).context("could not connect to the fleet daemon");
+        }
+        match tokio::time::timeout_at(dl, probe_op(dl)).await {
+            Ok(Ok((Some(client), _))) => Ok(StatusOutcome::Connected(client)),
+            Ok(Ok((None, true))) => Err(ClientError::NotRunning(self.paths.discovery.clone()))
+                .context("discovery file does not match a running fleet daemon"),
+            Ok(Ok((None, false))) => Ok(StatusOutcome::NotRunning),
+            Ok(Err(ClientError::Timeout { .. })) | Err(_) => {
+                Err(timeout()).context("could not connect to the fleet daemon")
+            }
+            Ok(Err(error)) => Err(error).context("could not connect to the fleet daemon"),
         }
     }
 }
@@ -526,6 +538,161 @@ mod tests {
             .unwrap_err();
         assert_eq!(stall_calls.load(Ordering::Acquire), 2);
         assert_eq!(stall_start_calls.load(Ordering::Acquire), 0);
+        assert!(
+            matches!(
+                stall_err.downcast_ref::<ClientError>(),
+                Some(ClientError::Timeout { .. })
+            ),
+            "{stall_err:?}"
+        );
+    }
+
+    async fn test_connected_client(
+        pid: u32,
+    ) -> fleet_client::Result<(Client, tokio::task::JoinHandle<()>)> {
+        use fleet_protocol::{
+            ClientMessage, Codec, DaemonInfo, Epoch, Manifest, ProtocolRange, ServerCodec,
+            ServerMessage, Welcome,
+        };
+        use futures::{SinkExt as _, StreamExt as _};
+
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let daemon = tokio::spawn(async move {
+            let mut io =
+                tokio_util::codec::Framed::new(b, ServerCodec::pre_auth(Codec::MessagePack));
+            let Some(Ok(Ok(ClientMessage::Hello(hello)))) = io.next().await else {
+                return;
+            };
+            io.codec_mut().set_codec(hello.codec);
+            let nonce = fleet_protocol::Nonce::random();
+            let instance_id = fleet_protocol::Nonce::random();
+            if io
+                .send(ServerMessage::Challenge(fleet_protocol::Challenge {
+                    nonce,
+                    server_protocol: ProtocolRange::CURRENT,
+                    daemon_pid: Some(pid),
+                    instance_id: Some(instance_id),
+                    server_proof: hello.client_nonce.map(|cn| {
+                        fleet_protocol::server_token_proof(b"token", &cn, &nonce, pid, &instance_id)
+                    }),
+                    session_server_proof: None,
+                    remote_server_proof: None,
+                }))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let Some(Ok(Ok(ClientMessage::Auth(_)))) = io.next().await else {
+                return;
+            };
+            let _ = io
+                .send(ServerMessage::Welcome(Welcome {
+                    protocol: 1,
+                    epoch: Epoch(1),
+                    daemon: DaemonInfo {
+                        pid,
+                        version: "0.1.0".into(),
+                        started_at: fleet_core::Timestamp(0),
+                        build: None,
+                    },
+                    manifest: Manifest::current(),
+                }))
+                .await;
+            while io.next().await.is_some() {}
+        });
+        let options = fleet_client::ConnectOptions {
+            session_credential: None,
+            ..fleet_client::ConnectOptions::default()
+        };
+        let client = Client::handshake_over(a, b"token", &options).await?;
+        Ok((client, daemon))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn probe_status_fallback_probes_once_more_when_marker_clears_during_sleep() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let home = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(home.path());
+        let outdated = || ClientError::Io {
+            context: "verify discovery pid".into(),
+            source: fleet_core::win_ipc_acl::outdated_pipe_server_pid(1, 2),
+        };
+        let (client, daemon) = test_connected_client(4242).await.unwrap();
+
+        // Retry loop sleeps across the fallback cutoff; marker clears and successor serves before
+        // the remaining deadline expires.
+        let pre_fallback_probes = AtomicUsize::new(0);
+        let post_fallback_probes = AtomicUsize::new(0);
+        let start_calls = AtomicUsize::new(0);
+        let outcome = ctx
+            .probe_status_with_ops(
+                Duration::from_millis(160),
+                |_| {
+                    let after_start = start_calls.load(Ordering::Acquire) > 0;
+                    if after_start {
+                        post_fallback_probes.fetch_add(1, Ordering::AcqRel);
+                    } else {
+                        pre_fallback_probes.fetch_add(1, Ordering::AcqRel);
+                    }
+                    let ready = client.clone();
+                    async move {
+                        if after_start {
+                            Ok((Some(ready), true))
+                        } else {
+                            Err(outdated())
+                        }
+                    }
+                },
+                |_| {
+                    start_calls.fetch_add(1, Ordering::AcqRel);
+                    async { Ok(None) }
+                },
+            )
+            .await
+            .unwrap();
+        assert!(pre_fallback_probes.load(Ordering::Acquire) >= 1);
+        assert_eq!(start_calls.load(Ordering::Acquire), 1);
+        assert_eq!(post_fallback_probes.load(Ordering::Acquire), 1);
+        match outcome {
+            StatusOutcome::Connected(connected) => assert_eq!(connected.daemon().pid, 4242),
+            StatusOutcome::Starting(_) | StatusOutcome::NotRunning => {
+                panic!("expected Connected outcome from final fallback probe")
+            }
+        }
+        drop(client);
+        let _ = daemon.await;
+
+        // If the final fallback probe stalls past the deadline, return Timeout rather than cached
+        // outdated discovery.
+        let stall_start_calls = AtomicUsize::new(0);
+        let stall_post_probes = AtomicUsize::new(0);
+        let stall_err = ctx
+            .probe_status_with_ops(
+                Duration::from_millis(80),
+                |_| {
+                    let after_start = stall_start_calls.load(Ordering::Acquire) > 0;
+                    if after_start {
+                        stall_post_probes.fetch_add(1, Ordering::AcqRel);
+                    }
+                    async move {
+                        if after_start {
+                            std::future::pending().await
+                        } else {
+                            Err(outdated())
+                        }
+                    }
+                },
+                |_| {
+                    stall_start_calls.fetch_add(1, Ordering::AcqRel);
+                    async { Ok(None) }
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(stall_start_calls.load(Ordering::Acquire), 1);
+        assert_eq!(stall_post_probes.load(Ordering::Acquire), 1);
         assert!(
             matches!(
                 stall_err.downcast_ref::<ClientError>(),

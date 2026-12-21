@@ -223,6 +223,7 @@ impl Paths {
             deadline,
             read_starting_marker_bytes_checked,
             read_live_lock_holder_checked,
+            verify_live_holder_process,
         )
         .await
     }
@@ -233,7 +234,14 @@ impl Paths {
         deadline: tokio::time::Instant,
         marker_op: impl Fn(&Path, &dyn Fn() -> bool) -> io::Result<Vec<u8>> + Send + Sync + 'static,
         lock_op: impl Fn(&Path, &dyn Fn() -> bool) -> io::Result<LiveLockHolder> + Send + Sync + 'static,
+        verify_op: impl Fn(&fleet_core::win_ipc_acl::LockHolder) -> bool + Send + Sync + 'static,
     ) -> Result<Option<u32>> {
+        enum StartingLockProbe {
+            Matched,
+            Absent,
+            Unbound,
+            UnsupportedFormat,
+        }
         let marker = self.run_dir.join("starting.json");
         let bytes = match run_runtime_op_with(&marker, deadline, marker_op).await {
             Ok(bytes) => bytes,
@@ -256,16 +264,36 @@ impl Paths {
         let Some(pid) = Self::parse_starting_marker(&bytes) else {
             return Ok(None);
         };
-        match self
-            .read_live_lock_holder_until_with(deadline, lock_op)
-            .await?
-        {
+        let lock = self.run_dir.join("fleetd.lock");
+        match run_runtime_op_with(&lock, deadline, move |p, a| match lock_op(p, a)? {
             LiveLockHolder::Bound(holder) => {
-                Ok((holder.pid == pid && verify_live_holder_process(&holder)).then_some(pid))
+                if holder.pid != pid {
+                    return Ok(StartingLockProbe::Absent);
+                }
+                a().then_some(()).ok_or_else(runtime_read_timeout)?;
+                let verified = verify_op(&holder);
+                a().then_some(()).ok_or_else(runtime_read_timeout)?;
+                Ok(if verified {
+                    StartingLockProbe::Matched
+                } else {
+                    StartingLockProbe::Absent
+                })
             }
-            LiveLockHolder::Unlocked | LiveLockHolder::Starting => Ok(None),
-            LiveLockHolder::Unbound => Err(unbound_lock_identity_error()),
-            LiveLockHolder::UnsupportedFormat => Err(unsupported_lock_format_error()),
+            LiveLockHolder::Unlocked | LiveLockHolder::Starting => Ok(StartingLockProbe::Absent),
+            LiveLockHolder::Unbound => Ok(StartingLockProbe::Unbound),
+            LiveLockHolder::UnsupportedFormat => Ok(StartingLockProbe::UnsupportedFormat),
+        })
+        .await
+        {
+            Ok(StartingLockProbe::Matched) => Ok(Some(pid)),
+            Ok(StartingLockProbe::Absent) => Ok(None),
+            Ok(StartingLockProbe::Unbound) => Err(unbound_lock_identity_error()),
+            Ok(StartingLockProbe::UnsupportedFormat) => Err(unsupported_lock_format_error()),
+            Err(e) if is_contention_or_timeout(&e) => Err(ClientError::Timeout {
+                method: "connect",
+                after: std::time::Duration::ZERO,
+            }),
+            Err(e) => Err(ClientError::io("read daemon lock", e)),
         }
     }
 
@@ -295,8 +323,10 @@ impl Paths {
         match run_runtime_op_with(&path, deadline, move |p, a| {
             let buf = read_op(p, a)?;
             a().then_some(()).ok_or_else(runtime_read_timeout)?;
-            Ok(Self::parse_starting_marker(&buf) == Some(holder.pid)
-                && verify_live_holder_process(&holder))
+            let matched = Self::parse_starting_marker(&buf) == Some(holder.pid)
+                && verify_live_holder_process(&holder);
+            a().then_some(()).ok_or_else(runtime_read_timeout)?;
+            Ok(matched)
         })
         .await
         {
