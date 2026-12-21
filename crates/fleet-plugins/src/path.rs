@@ -15,9 +15,9 @@ pub const MAX_PATH_BYTES: usize = 1024;
 /// A relative, `/`-separated, normalized path inside a plugin.
 ///
 /// Invariants (checked once in [`RelPath::new`]): non-empty, not absolute, no
-/// `.`/`..`/empty components, no NUL or backslash, at most [`MAX_PATH_BYTES`].
-/// Ordering is plain byte order of the string, which is what the canonical
-/// hash and `BTreeMap` iteration rely on.
+/// `.`/`..`/empty components, no NUL or backslash, and at most
+/// [`MAX_PATH_BYTES`]. Ordering is plain byte order of the string, which is
+/// what the canonical hash and `BTreeMap` iteration rely on.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RelPath(String);
 
@@ -198,6 +198,8 @@ mod tests {
             "a/b.md",
             ".claude-plugin/plugin.json",
             "skills/x/SKILL.md",
+            "assets/aux.json",
+            "dir/file.",
         ] {
             assert!(RelPath::new(ok).is_ok(), "{ok}");
         }
