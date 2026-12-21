@@ -697,6 +697,54 @@ fn verify_safe_to_tighten(dacl: Raw, usid: Raw) -> io::Result<()> {
     Ok(())
 }
 
+fn verify_inherited_owner_file_dacl(sd: Raw, dacl: Raw, usid: Raw) -> io::Result<()> {
+    if dacl.is_null() {
+        return Err(denied("null DACL grants untrusted access"));
+    }
+    let (mut ctrl, mut rev) = (0u16, 0u32);
+    // SAFETY: `sd` is a valid descriptor kept alive by the caller's guard.
+    nz(unsafe { GetSecurityDescriptorControl(sd, &raw mut ctrl, &raw mut rev) } != 0)?;
+    if (ctrl & 0x1000) != 0 {
+        return Err(denied("protected DACL does not match owner-only policy"));
+    }
+    let mut owner_mask = 0u32;
+    for idx in 0..acl_ace_count(dacl, NOOP)? {
+        let (flags, mask, sid) = read_allowed_ace(dacl, idx, NOOP)?;
+        // SAFETY: `sid` is validated within ACE bounds and `usid` is valid.
+        if unsafe { EqualSid(sid, usid) != 0 } {
+            if (flags & 0x08) == 0 {
+                owner_mask |= expand_file_access(mask);
+            }
+        } else if !is_system_or_admin_sid(sid) {
+            return Err(denied(
+                "existing file grants access to an unexpected principal",
+            ));
+        }
+    }
+    if owner_mask != FILE_ALL_ACCESS {
+        return Err(denied("existing file lacks full owner access"));
+    }
+    Ok(())
+}
+
+fn reopen_file_for_dacl_update(file: &File) -> io::Result<File> {
+    let acc = WRITE_DAC | win_fs::FILE_READ_ATTRIBUTES | win_fs::READ_CONTROL | win_fs::SYNCHRONIZE;
+    // SAFETY: `file` owns a valid handle (`0x0020_0000` = `FILE_FLAG_OPEN_REPARSE_POINT`).
+    let raw = unsafe {
+        ReOpenFile(
+            file.as_raw_handle(),
+            acc,
+            win_fs::SHARE_NO_DELETE,
+            0x0020_0000,
+        )
+    };
+    if raw == ptr::without_provenance_mut(usize::MAX) || raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `ReOpenFile` succeeded and returned an owned handle.
+    Ok(unsafe { File::from_raw_handle(raw) })
+}
+
 fn apply_protected_dacl(file: &File, sd: Raw) -> io::Result<()> {
     // SAFETY: `file` has `WRITE_DAC` and `sd` is a valid self-relative security descriptor.
     nz(
@@ -1053,6 +1101,83 @@ pub fn create_private_file_new(path: &Path) -> io::Result<File> {
     }
     drop(parent);
     Ok(file)
+}
+
+/// Verifies an existing single-link regular file at `path` inside a trusted parent directory,
+/// applying a protected owner-only DACL (`O:{sid}D:P(A;;FA;;;{sid})`) directly on the open
+/// handle when the file currently carries an inherited DACL from the current user, `SYSTEM`,
+/// or `BUILTIN\Administrators`.
+///
+/// Returns `Ok(None)` when `path` does not exist. Leaves the parent directory DACL unchanged.
+pub fn ensure_private_existing_file(path: &Path) -> io::Result<Option<win_fs::StableFileId>> {
+    ensure_private_existing_file_until(path, Instant::now() + SHARING_RETRY_BUDGET)
+}
+
+/// Like [`ensure_private_existing_file`], sharing `deadline` across internal sharing retries.
+pub fn ensure_private_existing_file_until(
+    path: &Path,
+    deadline: Instant,
+) -> io::Result<Option<win_fs::StableFileId>> {
+    let abs = resolve_walk_path(path)?;
+    let (parent, leaf) =
+        retry_sharing_until(deadline, || win_fs::open_parent_and_leaf_no_follow(&abs))?;
+    verify_trusted_parent_dir(parent.dir())?;
+    let probe_acc = win_fs::FILE_READ_ATTRIBUTES | win_fs::READ_CONTROL | win_fs::SYNCHRONIZE;
+    let ro = match retry_sharing_until(deadline, || {
+        win_fs::open_child_no_follow(
+            parent.dir(),
+            &leaf,
+            probe_acc,
+            win_fs::SHARE_ALL,
+            win_fs::ChildDisposition::OpenExisting,
+            win_fs::ChildKind::Any,
+        )
+    }) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(map_dir_as_denied(err)),
+    };
+    let id = win_fs::file_identity(&ro)?;
+    if id.is_reparse_point() || id.is_dir() || id.links != 1 {
+        return Err(denied("bad type or hard link"));
+    }
+    let initial = id.stable_id()?;
+    if verify_private_handle(&ro, false).is_ok() {
+        drop(parent);
+        return Ok(Some(initial));
+    }
+    let (_ub, usid) = current_user_sid()?;
+    let (ro_sd, ro_owner, ro_dacl, _g1) = query_owner_and_dacl(&ro)?;
+    verify_strict_owner(ro_owner, usid)?;
+    verify_inherited_owner_file_dacl(ro_sd, ro_dacl, usid)?;
+
+    let sd = OwnerOnlySd::for_user_ace("A;;FA")?;
+    let dac_h = retry_sharing_until(deadline, || reopen_file_for_dacl_update(&ro))?;
+    let dac_id = win_fs::file_identity(&dac_h)?;
+    if dac_id.is_reparse_point()
+        || dac_id.is_dir()
+        || dac_id.links != 1
+        || dac_id.stable_id()? != initial
+    {
+        return Err(denied("file identity changed before ACL update"));
+    }
+    if verify_private_handle(&dac_h, false).is_err() {
+        let (rw_sd, rw_owner, rw_dacl, _g2) = query_owner_and_dacl(&dac_h)?;
+        verify_strict_owner(rw_owner, usid)?;
+        verify_inherited_owner_file_dacl(rw_sd, rw_dacl, usid)?;
+        apply_protected_dacl(&dac_h, sd.raw_descriptor())?;
+        verify_private_handle(&dac_h, false)?;
+    }
+    let after = win_fs::file_identity(&dac_h)?;
+    if after.is_reparse_point()
+        || after.is_dir()
+        || after.links != 1
+        || after.stable_id()? != initial
+    {
+        return Err(denied("file identity changed after ACL update"));
+    }
+    drop((dac_h, ro, parent));
+    Ok(Some(initial))
 }
 
 /// Opens (or creates when `create` is true) a non-reparse owner-only file without delete sharing.
@@ -2003,5 +2128,117 @@ mod tests {
         assert!(read_lock_holder_bytes(&rd).unwrap().is_none());
         unlock_range(&lk, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN).unwrap();
         unlock_range(&lk, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN).unwrap();
+    }
+
+    fn create_file_with_sddl(path: &Path, sddl: &str) {
+        let abs = resolve_walk_path(path).unwrap();
+        let (parent, leaf) = win_fs::open_parent_and_leaf_no_follow(&abs).unwrap();
+        let sd = OwnerOnlySd::from_sddl(sddl).unwrap();
+        // SAFETY: `sd.raw_descriptor()` is a valid descriptor alive for the call.
+        drop(
+            unsafe {
+                win_fs::open_child_no_follow_sd(
+                    parent.dir(),
+                    &leaf,
+                    PRIVATE_CREATE_ACCESS | win_fs::DELETE,
+                    win_fs::SHARE_ALL,
+                    win_fs::ChildDisposition::CreateNew,
+                    win_fs::ChildKind::File,
+                    sd.raw_descriptor(),
+                )
+            }
+            .unwrap(),
+        );
+    }
+
+    #[test]
+    fn ensure_private_existing_file_updates_inherited_and_rejects_foreign_acls() {
+        let sid = current_user_sid_string().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("store");
+        std::fs::create_dir(&store_dir).unwrap();
+        assert_eq!(
+            ensure_private_existing_file(&store_dir.join("absent.lock")).unwrap(),
+            None
+        );
+
+        let inherited = store_dir.join("inherited.lock");
+        std::fs::write(&inherited, b"keep").unwrap();
+        let before_id = win_fs::file_identity(
+            &win_fs::open_file_walk_no_follow(
+                &inherited,
+                win_fs::FILE_READ_ATTRIBUTES | win_fs::SYNCHRONIZE,
+                win_fs::SHARE_ALL,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .stable_id()
+        .unwrap();
+        assert_eq!(
+            ensure_private_existing_file(&inherited).unwrap(),
+            Some(before_id)
+        );
+        let opened = open_private_file(&inherited, false).unwrap();
+        verify_private_handle(&opened, false).unwrap();
+        assert_eq!(
+            win_fs::file_identity(&opened).unwrap().stable_id().unwrap(),
+            before_id
+        );
+        drop(opened);
+        assert_eq!(std::fs::read(&inherited).unwrap(), b"keep");
+        // Parent directory keeps its inherited DACL.
+        assert!(
+            verify_private_handle(&win_fs::open_dir_walk_no_follow(&store_dir).unwrap(), true)
+                .is_err()
+        );
+        // Repeated call on already-private file is idempotent.
+        assert_eq!(
+            ensure_private_existing_file(&inherited).unwrap(),
+            Some(before_id)
+        );
+
+        // Multi-link inherited file is refused and keeps its original ACL.
+        let linked = store_dir.join("linked.lock");
+        let alias = store_dir.join("linked.alias");
+        std::fs::write(&linked, b"hl").unwrap();
+        std::fs::hard_link(&linked, &alias).unwrap();
+        assert_eq!(
+            ensure_private_existing_file(&linked).unwrap_err().kind(),
+            K::PermissionDenied
+        );
+        std::fs::remove_file(&alias).unwrap();
+
+        // Files with foreign ACEs, deny ACEs, null DACL, or non-owner protected DACL are refused.
+        for (name, sddl) in [
+            ("wd", format!("O:{sid}D:(A;;FA;;;{sid})(A;;FR;;;WD)")),
+            ("bu", format!("O:{sid}D:(A;;FA;;;{sid})(A;;FW;;;BU)")),
+            ("deny", format!("O:{sid}D:(D;;FR;;;WD)(A;;FA;;;{sid})")),
+            ("null", format!("O:{sid}D:NO_ACCESS_CONTROL")),
+            ("prot_ba", format!("O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;BA)")),
+        ] {
+            let p = store_dir.join(format!("{name}.lock"));
+            create_file_with_sddl(&p, &sddl);
+            assert_eq!(
+                ensure_private_existing_file(&p).unwrap_err().kind(),
+                K::PermissionDenied,
+                "{name}"
+            );
+        }
+
+        // Inherited file inside an untrusted writable parent directory is refused.
+        let untrusted_dir = dir.path().join("untrusted");
+        drop(create_dir_with_sddl(
+            &untrusted_dir,
+            &format!("O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FW;;;WD)"),
+        ));
+        let in_untrusted = untrusted_dir.join("lock");
+        std::fs::write(&in_untrusted, b"x").unwrap();
+        assert_eq!(
+            ensure_private_existing_file(&in_untrusted)
+                .unwrap_err()
+                .kind(),
+            K::PermissionDenied
+        );
     }
 }

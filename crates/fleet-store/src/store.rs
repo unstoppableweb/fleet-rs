@@ -113,11 +113,60 @@ fn normalize_database_path(path: &Path, create_parent: bool) -> io::Result<(Path
     Ok((path, exists))
 }
 
+#[cfg(windows)]
+const SIDECAR_RETRY_BUDGET: std::time::Duration = fleet_core::win_ipc_acl::SHARING_RETRY_BUDGET;
+
+#[cfg(windows)]
+fn is_transient_sidecar_error(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32))
+}
+
+#[cfg(windows)]
+fn check_sidecar_with_retry(
+    budget: std::time::Duration,
+    mut pause: impl FnMut(std::time::Duration),
+    mut check: impl FnMut() -> io::Result<bool>,
+) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + budget;
+    let mut delay_ms = 0u64;
+    loop {
+        match check() {
+            Ok(_) => return Ok(()),
+            Err(error) if is_transient_sidecar_error(&error) => {
+                let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+                else {
+                    return Err(error);
+                };
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                if delay_ms == 0 {
+                    std::thread::yield_now();
+                    delay_ms = 1;
+                } else {
+                    let step = std::time::Duration::from_millis(delay_ms).min(remaining);
+                    pause(step);
+                    delay_ms = (delay_ms * 2).min(25);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn reject_database_sidecar_aliases(path: &Path) -> io::Result<()> {
     for suffix in ["-wal", "-shm"] {
         let mut sidecar = path.as_os_str().to_owned();
         sidecar.push(suffix);
-        let _ = reject_database_alias(Path::new(&sidecar))?;
+        let sidecar_path = Path::new(&sidecar);
+        #[cfg(windows)]
+        check_sidecar_with_retry(SIDECAR_RETRY_BUDGET, std::thread::sleep, || {
+            reject_database_alias(sidecar_path)
+        })?;
+        #[cfg(not(windows))]
+        {
+            let _ = reject_database_alias(sidecar_path)?;
+        }
     }
     Ok(())
 }
@@ -879,16 +928,9 @@ impl DatabaseLock {
 
             let probe_access =
                 win_fs::FILE_READ_ATTRIBUTES | win_fs::READ_CONTROL | win_fs::SYNCHRONIZE;
-            // Probe without write access first so foreign, hardlinked, or reparse
-            // targets are refused before opening for read and write.
-            let before = match win_fs::retry_sharing_with(
-                || win_fs::open_file_walk_no_follow(name, probe_access, win_fs::SHARE_ALL),
-                |_| {},
-            ) {
-                Ok(probe) => Some(verify_private_lock_handle(&probe)?),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error),
-            };
+            // Verify any existing lock file without write-data access and apply
+            // the protected owner-only DACL in place when its DACL is inherited.
+            let before = win_ipc_acl::ensure_private_existing_file(name)?;
             let file = win_ipc_acl::open_private_file(name, true)?;
             let opened_id = verify_private_lock_handle(&file)?;
             if before.is_some_and(|before| before != opened_id) {
@@ -932,7 +974,10 @@ impl DatabaseLock {
 mod win_tests {
     use fleet_core::{win_fs, win_ipc_acl};
 
-    use super::{DatabaseLock, LockPurpose, open_wal_for_presize, reject_database_alias};
+    use super::{
+        DatabaseLock, LockPurpose, check_sidecar_with_retry, open_wal_for_presize,
+        reject_database_alias, reject_database_sidecar_aliases,
+    };
 
     fn allow_priv(res: std::io::Result<()>) -> bool {
         match res {
@@ -1028,6 +1073,149 @@ mod win_tests {
                 )
                 .is_err()
             );
+        }
+
+        // Pre-existing inherited lock file inside a trusted store dir is updated in place.
+        let inherited_lock = store_dir.join("inherited.writer-lock");
+        std::fs::write(&inherited_lock, b"").unwrap();
+        let acquired = DatabaseLock::acquire_file(&inherited_lock, LockPurpose::Issuer).unwrap();
+        win_ipc_acl::verify_private_handle(&acquired.file, false).unwrap();
+        drop(acquired);
+        assert!(check_dir().is_err());
+    }
+
+    #[test]
+    fn sidecar_retry_recovers_delete_pending_revalidates_and_rejects_persistent_denied() {
+        use std::io;
+        use std::time::Duration;
+
+        // Deterministic seam: transient 5/32 retries until gone, valid, or alias error.
+        let mut seq = [
+            Err(io::Error::from_raw_os_error(5)),
+            Err(io::Error::from_raw_os_error(32)),
+            Ok(false),
+        ]
+        .into_iter();
+        check_sidecar_with_retry(Duration::from_millis(50), |_| {}, || seq.next().unwrap())
+            .unwrap();
+
+        let mut alias_after_pending = [
+            Err(io::Error::from_raw_os_error(5)),
+            Err(io::Error::new(io::ErrorKind::InvalidInput, "hardlink")),
+        ]
+        .into_iter();
+        let err = check_sidecar_with_retry(
+            Duration::from_millis(50),
+            |_| {},
+            || alias_after_pending.next().unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Non-transient alias error is not retried.
+        let mut calls = 0usize;
+        let err = check_sidecar_with_retry(
+            Duration::from_millis(50),
+            |_| {},
+            || {
+                calls += 1;
+                Err(io::Error::new(io::ErrorKind::InvalidInput, "reparse"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(calls, 1);
+
+        // Persistent os error 5 (unreadable ACL) fails once the retry budget elapses.
+        let err = check_sidecar_with_retry(Duration::from_millis(5), std::thread::sleep, || {
+            Err(io::Error::from_raw_os_error(5))
+        })
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(5));
+
+        // Real NTFS delete-pending sidecar through the production entry point.
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("fleet.db");
+            let wal = dir.path().join("fleet.db-wal");
+            std::fs::write(&wal, b"old-wal").unwrap();
+            let hold = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(win_fs::SHARE_ALL)
+                .open(&wal)
+                .unwrap();
+            drop(
+                std::fs::OpenOptions::new()
+                    .access_mode(win_fs::DELETE)
+                    .share_mode(win_fs::SHARE_ALL)
+                    .custom_flags(0x0400_0000)
+                    .open(&wal)
+                    .unwrap(),
+            );
+            assert_eq!(
+                reject_database_alias(&wal).unwrap_err().raw_os_error(),
+                Some(5)
+            );
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(15));
+                drop(hold);
+            });
+            reject_database_sidecar_aliases(&db).unwrap();
+            releaser.join().unwrap();
+            assert!(!wal.exists());
+        }
+
+        // Real NTFS delete-pending followed synchronously by regular vs hardlink replacement.
+        for outcome in ["regular", "hardlink"] {
+            use std::os::windows::fs::OpenOptionsExt as _;
+
+            let dir = tempfile::tempdir().unwrap();
+            let wal = dir.path().join("fleet.db-wal");
+            let foreign = dir.path().join("foreign-wal");
+            std::fs::write(&wal, b"old-wal").unwrap();
+            std::fs::write(&foreign, b"foreign").unwrap();
+            let mut hold = Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(win_fs::SHARE_ALL)
+                    .open(&wal)
+                    .unwrap(),
+            );
+            drop(
+                std::fs::OpenOptions::new()
+                    .access_mode(win_fs::DELETE)
+                    .share_mode(win_fs::SHARE_ALL)
+                    .custom_flags(0x0400_0000)
+                    .open(&wal)
+                    .unwrap(),
+            );
+            assert_eq!(
+                reject_database_alias(&wal).unwrap_err().raw_os_error(),
+                Some(5)
+            );
+
+            let res = check_sidecar_with_retry(
+                Duration::from_millis(100),
+                |_| {
+                    if let Some(h) = hold.take() {
+                        drop(h);
+                        match outcome {
+                            "regular" => std::fs::write(&wal, b"new-wal").unwrap(),
+                            "hardlink" => std::fs::hard_link(&foreign, &wal).unwrap(),
+                            _ => unreachable!("unknown replacement kind"),
+                        }
+                    }
+                },
+                || reject_database_alias(&wal),
+            );
+            assert!(hold.is_none());
+            match outcome {
+                "regular" => res.unwrap(),
+                "hardlink" => assert_eq!(res.unwrap_err().kind(), io::ErrorKind::InvalidInput),
+                _ => unreachable!("unknown replacement kind"),
+            }
         }
     }
 }

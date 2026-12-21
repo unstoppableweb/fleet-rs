@@ -2190,7 +2190,7 @@ fn win_database_and_sidecar_aliases_refuse_before_changes() {
 #[cfg(windows)]
 #[test]
 fn win_foreign_store_open_locks_refuse_without_touching_foreign_files_or_database() {
-    for kind in ["hardlink", "directory", "unprotected", "symlink"] {
+    for kind in ["hardlink", "directory", "symlink"] {
         let dir = tempfile::tempdir().unwrap();
         let path = db_path(&dir);
         let conn = older_database_with_main_and_wal_rows(&path);
@@ -2200,9 +2200,8 @@ fn win_foreign_store_open_locks_refuse_without_touching_foreign_files_or_databas
         let res = match kind {
             "hardlink" => std::fs::hard_link(&foreign, &lock),
             "directory" => std::fs::create_dir(&lock),
-            "unprotected" => std::fs::write(&lock, b"plain lock"),
             "symlink" => std::os::windows::fs::symlink_file(&foreign, &lock),
-            _ => unreachable!("unknown store-open-lock fixture"),
+            _ => unreachable!("unknown store-open-lock kind"),
         };
         if let Err(error) = res {
             assert_eq!(error.raw_os_error(), Some(1314), "{kind}: {error}");
@@ -2241,9 +2240,6 @@ fn win_foreign_store_open_locks_refuse_without_touching_foreign_files_or_databas
             "{msg}"
         );
         assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign lock sentinel");
-        if kind == "unprotected" {
-            assert_eq!(std::fs::read(&lock).unwrap(), b"plain lock");
-        }
         for (p, bytes) in &before {
             assert_eq!(std::fs::read(p).unwrap(), *bytes, "{}", p.display());
         }
@@ -2257,6 +2253,77 @@ fn win_foreign_store_open_locks_refuse_without_touching_foreign_files_or_databas
             .collect();
         assert_eq!(after_names, before_names);
     }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn win_inherited_open_and_writer_locks_upgrade_in_place_on_store_open() {
+    use fleet_core::{win_fs, win_ipc_acl};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("upgraded-store");
+    std::fs::create_dir(&store_dir).unwrap();
+    let path = store_dir.join("fleet.db");
+    let open_lock = store_dir.join("fleet.db.open-lock");
+    let writer_lock = store_dir.join("fleet.db.writer-lock");
+    std::fs::write(&open_lock, b"").unwrap();
+    std::fs::write(&writer_lock, b"").unwrap();
+
+    let probe_id = |p: &std::path::Path| {
+        let h = win_fs::open_file_walk_no_follow(
+            p,
+            win_fs::FILE_READ_ATTRIBUTES | win_fs::READ_CONTROL | win_fs::SYNCHRONIZE,
+            win_fs::SHARE_ALL,
+        )
+        .unwrap();
+        let priv_ok = win_ipc_acl::verify_private_handle(&h, false).is_ok();
+        let id = win_fs::file_identity(&h).unwrap().stable_id().unwrap();
+        (id, priv_ok)
+    };
+    let (open_before_id, open_before_priv) = probe_id(&open_lock);
+    let (writer_before_id, writer_before_priv) = probe_id(&writer_lock);
+    assert!(!open_before_priv, "open lock starts with inherited DACL");
+    assert!(
+        !writer_before_priv,
+        "writer lock starts with inherited DACL"
+    );
+
+    let store = Store::open(&path, StoreConfig::default()).unwrap();
+    let (open_after_id, open_after_priv) = probe_id(&open_lock);
+    assert_eq!(open_after_id, open_before_id);
+    assert!(open_after_priv, "open lock upgraded in place");
+    store.close().await.unwrap();
+
+    let (broker_store, issuer) =
+        Store::open_with_broker_reservations(&path, &StoreConfig::default()).unwrap();
+    let (writer_after_id, writer_after_priv) = probe_id(&writer_lock);
+    assert_eq!(writer_after_id, writer_before_id);
+    assert!(writer_after_priv, "writer lock upgraded in place");
+    assert!(matches!(
+        Store::open_with_broker_reservations(&path, &StoreConfig::default()),
+        Err(StoreError::Refused(_))
+    ));
+    assert!(
+        win_ipc_acl::verify_private_handle(
+            &win_fs::open_dir_walk_no_follow(&store_dir).unwrap(),
+            true
+        )
+        .is_err(),
+        "parent store directory keeps its inherited DACL"
+    );
+    drop(issuer);
+    broker_store.close().await.unwrap();
+
+    // Multi-link writer lock is still refused without touching the foreign file.
+    let foreign = store_dir.join("foreign-writer");
+    std::fs::write(&foreign, b"foreign").unwrap();
+    std::fs::remove_file(&writer_lock).unwrap();
+    std::fs::hard_link(&foreign, &writer_lock).unwrap();
+    assert!(matches!(
+        Store::open_with_broker_reservations(&path, &StoreConfig::default()),
+        Err(StoreError::Io(_))
+    ));
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
 }
 
 #[cfg(windows)]
