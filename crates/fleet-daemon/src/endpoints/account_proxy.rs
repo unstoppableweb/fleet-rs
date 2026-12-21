@@ -512,7 +512,7 @@ pub(super) async fn load(
     config: Vec<Connection>,
     configured_name: Option<CompactString>,
     config_names: &BTreeSet<&str>,
-    startup_env_names: &mut BTreeSet<String>,
+    startup_env_names: &mut super::StartupGatewayEnvNames,
 ) -> ProxyState {
     let stored = match kv_read::<StoredRow>(store, KV_CONNECTION).await {
         Some(row) => match normalize_url(&row.url) {
@@ -526,8 +526,8 @@ pub(super) async fn load(
                     .find_map(|(p, _)| validate_profile(p).err());
                 if let Some(error) = invalid {
                     #[cfg(windows)]
-                    super::record_rejected_env_name(
-                        startup_env_names,
+                    startup_env_names.record_rejected(
+                        super::RejectedEnvScope::for_stored_proxy(),
                         conn.key.as_ref().and_then(|key| key.0.strip_prefix("env:")),
                     );
                     tracing::warn!(
@@ -536,7 +536,7 @@ pub(super) async fn load(
                     );
                     None
                 } else {
-                    startup_env_names.extend(
+                    startup_env_names.extend_shared(
                         conn.key
                             .as_ref()
                             .and_then(|key| key.0.strip_prefix("env:"))
@@ -563,8 +563,8 @@ pub(super) async fn load(
             }
             Err(error) => {
                 #[cfg(windows)]
-                super::record_rejected_env_name(
-                    startup_env_names,
+                startup_env_names.record_rejected(
+                    super::RejectedEnvScope::for_stored_proxy(),
                     row.key_ref
                         .as_ref()
                         .and_then(|key| key.0.strip_prefix("env:")),

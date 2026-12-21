@@ -1418,7 +1418,7 @@ impl Kernel {
         let scheduled = async {
             for driver in drivers.iter() {
                 driver
-                    .set_gateway_env_names(deps.endpoints.gateway_env_names())
+                    .set_gateway_env_names(deps.endpoints.gateway_env_names_for(driver.kind()))
                     .map_err(|error| ServiceError::conflict(error.to_string()))?;
             }
             sessions.recover(previous_children_gone).await?;
