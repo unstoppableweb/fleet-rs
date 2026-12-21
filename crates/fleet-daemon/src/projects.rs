@@ -1429,8 +1429,11 @@ impl Inner {
         Ok(project)
     }
 
-    /// This operation accepts URLs only. A file URL still names a local
-    /// repository, so vet its canonical path just like a seed (including links).
+    /// A file URL or a plain absolute path still names a local repository,
+    /// so vet its canonical path just like a seed (including links). File
+    /// URLs with percent encoding are refused rather than letting git decode
+    /// a different, unvetted path. A missing plain path is allowed: an
+    /// import's seed can build the mirror without its origin.
     async fn validate_source_url(url: &str, dirs: [&Path; 2]) -> ServiceResult<()> {
         let cf = |p: PathBuf| async move { canonicalize_path(&p).await };
         Self::validate_source_url_against_with(url, dirs, cf).await
@@ -1444,15 +1447,20 @@ impl Inner {
     where
         Fut: std::future::Future<Output = std::io::Result<PathBuf>>,
     {
-        if let Some(path) = parse_remote_file_url(url)? {
-            // Local file URLs only; percent encoding is intentionally refused
-            // rather than letting git decode a different, unvetted path.
-            let canon = canon_fn(path)
-                .await
-                .map_err(|e| ServiceError::invalid(format!("source path: {e}")))?;
-            Self::refuse_fleet_dirs(&canon, dirs).await?;
+        let plain = Path::new(url);
+        let (path, allow_missing) = if let Some(path) = parse_remote_file_url(url)? {
+            (path, false)
+        } else if plain.is_absolute() {
+            require_local_path(plain, "source path")?;
+            (plain.to_owned(), true)
+        } else {
+            return Ok(());
+        };
+        match canon_fn(path).await {
+            Ok(canon) => Self::refuse_fleet_dirs(&canon, dirs).await,
+            Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(ServiceError::invalid(format!("source path: {err}"))),
         }
-        Ok(())
     }
 
     /// Canonicalises `path` and checks that it is a checkout of the

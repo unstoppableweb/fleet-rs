@@ -427,6 +427,38 @@ async fn add_refuses_sources_inside_fleet_home() -> TestResult {
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn add_refuses_a_plain_remote_path_into_fleet_home_before_clone() -> TestResult {
+    let logdir = tempfile::tempdir()?;
+    let log = common::GitLog::install(logdir.path())?;
+    let env = Env::with_config(DaemonConfig {
+        git_bin: Some(log.wrapper.clone()),
+        ..DaemonConfig::default()
+    })
+    .await?;
+    let inside = env.paths.home.join("repo");
+    make_source(&inside, 1)?;
+    let link = env.root.join("link");
+    std::os::unix::fs::symlink(&inside, &link)?;
+    for path in [inside, link] {
+        let source = ProjectSource::Remote {
+            url: path.display().to_string(),
+        };
+        let result = env
+            .kernel
+            .projects
+            .add(&Env::ctx(None), None, source, None)
+            .await;
+        assert_eq!(log.count("clone"), 0);
+        let err = result.unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
+        assert!(err.message.contains("inside fleet's own data directory"));
+    }
+    assert_eq!(count_projects(&env).await?, 0);
+    Ok(())
+}
+
 #[tokio::test]
 async fn add_project_rejects_bad_sources_without_residue() -> TestResult {
     let env = Env::new().await?;

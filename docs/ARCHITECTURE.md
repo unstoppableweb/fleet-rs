@@ -4836,10 +4836,12 @@ updates instead:
   default branch; a `Preparing` row found at start-up is prepared again; a
   project that is not `Ready` is neither fetched nor given worktrees. The
   synchronous call (no `background`) keeps its old contract: no row until the
-  clone succeeded. The daemon resolves local sources and `file://` URLs on add
-  and again before it prepares a registered project. It refuses paths that do
-  not resolve or that point into Fleet's home or run directory. A link can
-  change between registration and a retry or restart.
+  clone succeeded. A link can change between registration and a retry or
+  restart. On add and before it prepares a registered project, the daemon
+  checks local sources, `file://` URLs and absolute paths in remote URLs.
+  It refuses paths that resolve into Fleet's home or run directory. Only a
+  plain absolute remote path can be missing: an import can build the mirror
+  from a seed without access to its origin. Other path errors stop preparation.
   **Why a clone takes the time it does**
   (`docs/perf/worktrees.md`, "Adding a project"): a local source is cloned with
   git's hardlink fast path, which costs one `link` per object *file*, so a
