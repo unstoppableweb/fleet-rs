@@ -56,8 +56,8 @@ pub(super) struct EntryToken(Arc<File>);
 
 #[cfg(unix)]
 impl EntryToken {
-    pub(super) fn from_owned(file: File) -> Self {
-        Self(Arc::new(file))
+    pub(super) fn from_file(file: &File) -> io::Result<Self> {
+        Ok(Self(Arc::new(file.try_clone()?)))
     }
 
     pub(super) fn from_arc(file: &Arc<File>) -> Self {
@@ -332,7 +332,7 @@ impl Directory {
         }
     }
 
-    pub(super) fn require_private(&self) -> io::Result<()> {
+    fn require_private(&self) -> io::Result<()> {
         let info = rustix::fs::fstat(&*self.fd)?;
         if info.st_mode & 0o077 != 0
             || info.st_uid != rustix::process::geteuid().as_raw()
@@ -351,12 +351,6 @@ impl Directory {
     pub(super) fn try_lock_staged_exclusive(&self) -> io::Result<FileLock<Arc<File>>> {
         self.fd.try_lock()?;
         Ok(FileLock::adopt(Arc::clone(&self.fd)))
-    }
-
-    pub(super) fn try_lock_staged_exclusive_if_present(
-        &self,
-    ) -> io::Result<Option<FileLock<Arc<File>>>> {
-        self.try_lock_staged_exclusive().map(Some)
     }
 }
 
@@ -680,12 +674,6 @@ impl Directory {
     }
 
     pub(super) fn try_lock_staged_exclusive(&self) -> io::Result<FileLock<Arc<File>>> {
-        Err(unsupported())
-    }
-
-    pub(super) fn try_lock_staged_exclusive_if_present(
-        &self,
-    ) -> io::Result<Option<FileLock<Arc<File>>>> {
         Err(unsupported())
     }
 }
