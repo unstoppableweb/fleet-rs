@@ -2063,6 +2063,8 @@ async fn windows_startup_lock_waiting_unsupported_format_diagnostic_and_pipe_rot
 #[cfg(windows)]
 #[tokio::test]
 async fn windows_fallback_lock_probe_propagates_timeout_over_not_running() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
     let dm = FakeDaemon::start_private();
     std::fs::remove_file(&dm.paths.discovery).unwrap();
     let err = crate::client::check_unsupported_lock_or(
@@ -2081,6 +2083,57 @@ async fn windows_fallback_lock_probe_propagates_timeout_over_not_running() {
         ),
         "expected Timeout on expired fallback lock probe, got {err:?}"
     );
+
+    // Sharing violation on fleetd.lock while daemon.json is absent returns Timeout, not NotRunning.
+    let tmp = tempfile::tempdir().unwrap();
+    let held_paths = Paths::new(tmp.path());
+    std::fs::create_dir_all(&held_paths.run_dir).unwrap();
+    let lock_path = held_paths.run_dir.join("fleetd.lock");
+    let exclusive = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(&lock_path)
+        .unwrap();
+    let short_dl = tokio::time::Instant::now() + Duration::from_millis(15);
+    let share_err = crate::client::check_unsupported_lock_or(
+        &held_paths,
+        short_dl,
+        ClientError::NotRunning(held_paths.socket.clone()),
+    )
+    .await;
+    assert!(
+        matches!(
+            share_err,
+            ClientError::Timeout {
+                method: "connect",
+                ..
+            }
+        ),
+        "expected Timeout on locked fleetd.lock sharing violation, got {share_err:?}"
+    );
+    let conn = crate::Connector::new(
+        held_paths.clone(),
+        crate::ConnectOptions {
+            handshake_timeout: Duration::from_millis(15),
+            ..crate::ConnectOptions::default()
+        },
+    );
+    let conn_err = conn.connect().await.unwrap_err();
+    assert!(
+        matches!(
+            conn_err,
+            ClientError::Timeout {
+                method: "connect",
+                ..
+            }
+        ),
+        "expected Timeout from connect on locked fleetd.lock, got {conn_err:?}"
+    );
+    drop(exclusive);
+
     let fallback = crate::client::check_unsupported_lock_or(
         &dm.paths,
         tokio::time::Instant::now() + Duration::from_secs(3),

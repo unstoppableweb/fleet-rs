@@ -405,6 +405,18 @@ pub(crate) async fn check_unsupported_lock_or(
             crate::paths::unsupported_lock_format_error()
         }
         Err(err @ ClientError::Timeout { .. }) => err,
+        Err(ClientError::Io { source, .. })
+            if matches!(source.raw_os_error(), Some(32 | 33))
+                || matches!(
+                    source.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+        {
+            ClientError::Timeout {
+                method: "connect",
+                after: Duration::ZERO,
+            }
+        }
         _ => fallback,
     }
 }

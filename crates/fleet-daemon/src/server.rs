@@ -971,7 +971,7 @@ struct PendingPipeRotation {
     new_pipe: PathBuf,
     new_pipe_id: fleet_core::win_fs::StableFileId,
     #[cfg(test)]
-    on_drop: Option<tokio::sync::oneshot::Sender<()>>,
+    on_drop: Option<tokio::sync::oneshot::Sender<std::thread::ThreadId>>,
 }
 
 #[cfg(windows)]
@@ -979,17 +979,40 @@ impl PendingPipeRotation {
     fn disarm(mut self) -> Option<InstanceLock> {
         self.lock.take()
     }
-}
 
-#[cfg(windows)]
-impl Drop for PendingPipeRotation {
-    fn drop(&mut self) {
+    fn rollback_now(mut self) {
         if let Some(mut lock) = self.lock.take() {
             rollback_rotated_pipe_blocking(&mut lock, &self.run_dir, self.new_pipe_id);
         }
         #[cfg(test)]
         if let Some(tx) = self.on_drop.take() {
-            let _ = tx.send(());
+            let _ = tx.send(std::thread::current().id());
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PendingPipeRotation {
+    fn drop(&mut self) {
+        let Some(lock) = self.lock.take() else {
+            return;
+        };
+        let run_dir = std::mem::take(&mut self.run_dir);
+        let new_pipe_id = self.new_pipe_id;
+        #[cfg(test)]
+        let on_drop = self.on_drop.take();
+        let run_rollback = move || {
+            let mut lock = lock;
+            rollback_rotated_pipe_blocking(&mut lock, &run_dir, new_pipe_id);
+            #[cfg(test)]
+            if let Some(tx) = on_drop {
+                let _ = tx.send(std::thread::current().id());
+            }
+        };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(run_rollback);
+        } else {
+            run_rollback();
         }
     }
 }
@@ -1001,7 +1024,7 @@ fn rotate_pipe_name_blocking(
     pipe_name: &Path,
     fresh: &Path,
     #[cfg(test)] before_return: Option<Box<dyn FnOnce() + Send>>,
-    #[cfg(test)] on_drop: Option<tokio::sync::oneshot::Sender<()>>,
+    #[cfg(test)] on_drop: Option<tokio::sync::oneshot::Sender<std::thread::ThreadId>>,
 ) -> Result<PendingPipeRotation> {
     use fleet_core::win_ipc_acl as acl;
     let deadline = std::time::Instant::now() + files::LOCK_RETRY_BUDGET;
@@ -1180,7 +1203,7 @@ impl Server {
         lock: InstanceLock,
         mut bind_pipe: impl FnMut(PathBuf) -> win_pipe::BindResult,
         #[cfg(test)] before_rotate_return: Option<Box<dyn FnOnce() + Send>>,
-        #[cfg(test)] on_rotate_drop: Option<tokio::sync::oneshot::Sender<()>>,
+        #[cfg(test)] on_rotate_drop: Option<tokio::sync::oneshot::Sender<std::thread::ThreadId>>,
     ) -> Result<(Listener, FilesGuard, String, peer::Sessions)> {
         let token = files::new_token();
         files::write_atomic_in_dir(
@@ -1232,7 +1255,7 @@ impl Server {
                         (l, rotated_lock)
                     }
                     Err(e2) => {
-                        let _ = tokio::task::spawn_blocking(move || drop(pending)).await;
+                        let _ = tokio::task::spawn_blocking(move || pending.rollback_now()).await;
                         return Err(ServerError::io(
                             "bind named pipe from run/pipe-name",
                             &socket_buf,
@@ -1995,6 +2018,80 @@ mod win_tests {
             .unwrap()
             .unwrap();
 
+        assert!(!p.pipe_name.exists(), "replacement run/pipe-name remained");
+        assert_eq!(
+            std::fs::read(p.run_dir.join("fleetd.lock")).unwrap().len(),
+            0,
+            "fleetd.lock holder record was not truncated"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_ready_pipe_rotation_offloads_rollback_from_async_worker() {
+        use std::future::Future as _;
+        use std::task::{Context, Poll, Wake, Waker};
+        use std::time::Duration;
+        use win_pipe::{BindError, BindStage};
+
+        struct NotifyWaker(tokio::sync::Notify);
+        impl Wake for NotifyWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.notify_one();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.notify_one();
+            }
+        }
+
+        let d = crate::test_tempdir::tempdir().unwrap();
+        let p = crate::config::Paths::new(d.path());
+        let info = fleet_protocol::DaemonInfo {
+            pid: std::process::id(),
+            version: "test".into(),
+            started_at: fleet_core::Timestamp::now(),
+            build: None,
+        };
+        let lock = InstanceLock::acquire(&p).await.unwrap();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let mut fut = Box::pin(Server::publish_ipc_with_hooks(
+            &p,
+            &info,
+            None,
+            lock,
+            |_| {
+                Err(BindError(
+                    BindStage::AnchorCreate,
+                    std::io::Error::from_raw_os_error(5),
+                ))
+            },
+            None,
+            Some(dropped_tx),
+        ));
+
+        let wake = Arc::new(NotifyWaker(tokio::sync::Notify::new()));
+        let notified = wake.0.notified();
+        let waker = Waker::from(Arc::clone(&wake));
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+
+        // Wait until spawn_blocking stores the ready PendingPipeRotation into JoinHandle.
+        tokio::time::timeout(Duration::from_secs(5), notified)
+            .await
+            .unwrap();
+        assert!(p.pipe_name.exists());
+
+        // Drop the future on this async worker before polling the ready JoinHandle.
+        let cancel_tid = std::thread::current().id();
+        drop(fut);
+
+        let rollback_tid = tokio::time::timeout(Duration::from_secs(5), dropped_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            rollback_tid, cancel_tid,
+            "PendingPipeRotation::drop ran rollback inline on the cancelling async worker"
+        );
         assert!(!p.pipe_name.exists(), "replacement run/pipe-name remained");
         assert_eq!(
             std::fs::read(p.run_dir.join("fleetd.lock")).unwrap().len(),
