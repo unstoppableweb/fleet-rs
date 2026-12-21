@@ -1362,10 +1362,12 @@ mod tests {
         unlock_range(&rd, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN).unwrap();
         unlock_range(&owner_f, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN).unwrap();
 
-        // When the readiness byte stays held by a reader, Stage 3 retries across its own
-        // budget before failing closed, truncating the payload, and releasing [0, 4096).
+        // When the readiness byte stays held by a reader after the payload write exceeds
+        // the payload deadline, Stage 3 still retries across its own full budget before
+        // returning WouldBlock, truncating the payload, and releasing [0, 4096).
         assert!(try_lock_range(&rd, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, false).unwrap());
         let waits = Cell::new(0usize);
+        let readiness_start = Cell::new(None);
         let stage_err = lock_and_publish_holder_with_clock(
             &paths.run_dir,
             &owner_f,
@@ -1378,7 +1380,11 @@ mod tests {
             || {
                 (&owner_f)
                     .write_all(b"partial-holder")
-                    .map_err(|e| ServerError::io("write lock holder", &paths.run_dir, e))
+                    .map_err(|e| ServerError::io("write lock holder", &paths.run_dir, e))?;
+                let after_payload = clock.get() + LOCK_RETRY_BUDGET + Duration::from_millis(50);
+                clock.set(after_payload);
+                readiness_start.set(Some(after_payload));
+                Ok(())
             },
         )
         .unwrap_err();
@@ -1390,9 +1396,14 @@ mod tests {
                 ..
             } if source.kind() == io::ErrorKind::WouldBlock
         ));
+        let readiness_start = readiness_start.get().expect("payload write must run");
         assert!(
             waits.get() >= 2,
-            "readiness stage must retry across its budget"
+            "readiness stage must retry across its own budget"
+        );
+        assert!(
+            clock.get() >= readiness_start + LOCK_RETRY_BUDGET,
+            "readiness stage must exhaust its own full independent budget"
         );
         assert_eq!(fs::read(&lp).unwrap().len(), 0);
         assert!(try_lock_range(&rd, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, false).unwrap());
