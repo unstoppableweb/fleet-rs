@@ -88,7 +88,7 @@ pub fn render_readiness_shots(dir: &Path) -> Result<Vec<PathBuf>> {
                     !app.has_overlay(),
                     "disabled tab-bar plus does not open the picker",
                 )?;
-                app.press("cmd-t")?;
+                app.press(crate::primary_key!("t"))?;
                 expect(
                     !app.has_overlay(),
                     "Cmd-T cannot open a picker on an unready worktree",
@@ -140,7 +140,7 @@ pub fn render_readiness_shots(dir: &Path) -> Result<Vec<PathBuf>> {
         app.with_state(|s, _| s.action_error.is_none() && s.session_disabled_reason(id).is_none()),
         "Ready event clears the stale banner and enables sessions live",
     )?;
-    app.press("cmd-t")?;
+    app.press(crate::primary_key!("t"))?;
     expect(app.has_overlay(), "Ready enables Cmd-T without a reload")?;
     app.dismiss_overlay();
     app.click_at(1342., 18.);
@@ -200,7 +200,7 @@ pub fn render_readiness_shots(dir: &Path) -> Result<Vec<PathBuf>> {
     )?;
     // Cmd-T is global, including while Settings covers the selected worktree.
     app.with_state(|s, cx| s.open_settings_page(Some(crate::model::SettingsSection::General), cx));
-    app.press("cmd-t")?;
+    app.press(crate::primary_key!("t"))?;
     expect(
         app.has_overlay(),
         "Cmd-T opens the ready worktree's picker from Settings",

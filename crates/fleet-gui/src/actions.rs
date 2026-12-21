@@ -48,6 +48,37 @@ pub const NAV_SEARCH_CONTEXT: &str = "NavSearch";
 /// Key context of the sidebar's Filter button while it has the keyboard.
 pub const NAV_FILTER_CONTEXT: &str = "NavFilter";
 
+/// Builds a static keystroke with the platform's primary shortcut modifier
+/// (`"cmd-..."` on macOS, `"ctrl-..."` elsewhere).
+#[macro_export]
+macro_rules! primary_key {
+    ($suffix:literal) => {{
+        #[cfg(target_os = "macos")]
+        {
+            concat!("cmd-", $suffix)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            concat!("ctrl-", $suffix)
+        }
+    }};
+}
+
+/// Formats a keystroke using the platform's primary shortcut modifier
+/// (`cmd-<suffix>` on macOS, `ctrl-<suffix>` elsewhere).
+#[must_use]
+pub fn primary_keystroke(suffix: &str) -> String {
+    primary_keystroke_for(suffix, cfg!(target_os = "macos"))
+}
+
+fn primary_keystroke_for(suffix: &str, macos: bool) -> String {
+    if macos {
+        format!("cmd-{suffix}")
+    } else {
+        format!("ctrl-{suffix}")
+    }
+}
+
 /// Registers every key binding.
 pub fn bind_keys(cx: &mut App) {
     crate::ui::text_input::bind_keys(cx);
@@ -119,4 +150,24 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("space", OpenNavFilter, Some(NAV_FILTER_CONTEXT)),
         KeyBinding::new("down", OpenNavFilter, Some(NAV_FILTER_CONTEXT)),
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{primary_keystroke, primary_keystroke_for};
+
+    #[test]
+    fn primary_keystroke_uses_platform_modifier() {
+        assert_eq!(primary_keystroke_for("1", true), "cmd-1");
+        assert_eq!(primary_keystroke_for("shift-o", true), "cmd-shift-o");
+        assert_eq!(primary_keystroke_for("1", false), "ctrl-1");
+        assert_eq!(primary_keystroke_for("shift-o", false), "ctrl-shift-o");
+        let expected = if cfg!(target_os = "macos") {
+            "cmd-t"
+        } else {
+            "ctrl-t"
+        };
+        assert_eq!(primary_keystroke("t"), expected);
+        assert_eq!(crate::primary_key!("t"), expected);
+    }
 }

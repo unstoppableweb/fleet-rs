@@ -145,7 +145,11 @@ impl Prefs {
     ///
     /// [`PrefsError`] when the file exists but cannot be read or parsed.
     pub fn load(path: &Path) -> Result<Self, PrefsError> {
-        match std::fs::read(path) {
+        #[cfg(windows)]
+        let raw = read_prefs_bytes(path);
+        #[cfg(not(windows))]
+        let raw = std::fs::read(path);
+        match raw {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|source| PrefsError::Parse {
                 path: path.to_owned(),
                 source,
@@ -198,6 +202,34 @@ impl Prefs {
             std::fs::rename(&tmp, path).map_err(io)
         }
     }
+}
+
+#[cfg(all(test, windows))]
+type LoadRetryHook = Box<dyn FnMut(usize)>;
+
+#[cfg(all(test, windows))]
+std::thread_local! {
+    static ON_LOAD_RETRY: std::cell::RefCell<Option<LoadRetryHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(windows)]
+fn read_prefs_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    fleet_core::win_fs::retry_sharing_until(
+        deadline,
+        || std::fs::read(path),
+        |attempt| {
+            #[cfg(test)]
+            ON_LOAD_RETRY.with(|hook| {
+                if let Some(cb) = hook.borrow_mut().as_mut() {
+                    cb(attempt);
+                }
+            });
+            #[cfg(not(test))]
+            let _ = attempt;
+        },
+    )
 }
 
 #[cfg(windows)]
@@ -520,5 +552,56 @@ mod tests {
             other => panic!("expected invalid-input error, got {other:?}"),
         }
         assert!(!dir.path().join("untouched").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_load_retries_past_exclusive_sharing_violation() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, mpsc};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = path_in(dir.path());
+        let expected = Prefs {
+            theme: Some(ThemePref::Light),
+            reduce_motion: Some(true),
+            ..Prefs::default()
+        };
+        expected.save(&path).expect("save prefs");
+
+        let exclusive = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&path)
+            .expect("open exclusive handle");
+        let (release_tx, release_rx) = mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _ = release_rx.recv();
+            drop(exclusive);
+        });
+
+        let retries = Arc::new(AtomicUsize::new(0));
+        let retries_cb = Arc::clone(&retries);
+        ON_LOAD_RETRY.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |attempt| {
+                retries_cb.fetch_add(1, Ordering::AcqRel);
+                if attempt == 1 {
+                    let _ = release_tx.send(());
+                }
+            }));
+        });
+        let loaded = Prefs::load_or_default(&path);
+        ON_LOAD_RETRY.with(|hook| {
+            *hook.borrow_mut() = None;
+        });
+        holder.join().expect("holder thread");
+
+        assert!(
+            retries.load(Ordering::Acquire) >= 1,
+            "load must retry across sharing violation"
+        );
+        assert_eq!(loaded, expected);
     }
 }

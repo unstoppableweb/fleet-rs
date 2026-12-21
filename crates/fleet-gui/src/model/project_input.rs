@@ -95,13 +95,24 @@ impl ProjectInput {
 
 /// `scheme://...` or the scp-like `user@host:path`.
 fn is_url(text: &str) -> bool {
+    is_url_for(text, cfg!(windows))
+}
+
+fn is_url_for(text: &str, windows_separators: bool) -> bool {
     if text.contains("://") {
         return true;
     }
     // `git@github.com:owner/repo.git`: an `@` before a `:` and no path
     // separator before either.
     match (text.find('@'), text.find(':')) {
-        (Some(at), Some(colon)) => at < colon && !text[..colon].contains(['/', '\\']),
+        (Some(at), Some(colon)) if at < colon => {
+            let prefix = &text[..colon];
+            if windows_separators {
+                !prefix.contains(['/', '\\'])
+            } else {
+                !prefix.contains('/')
+            }
+        }
         _ => false,
     }
 }
@@ -138,7 +149,6 @@ mod tests {
             "/work/repo",
             "/work/with@sign/and:colon",
             "dir@1/file:2",
-            r"dir@1\file:2",
             "relative/dir",
         ] {
             assert_eq!(
@@ -225,6 +235,27 @@ mod tests {
             Some(ProjectInput::Local(PathBuf::from(
                 r"work\with@sign\and:colon"
             )))
+        );
+        assert_eq!(
+            ProjectInput::parse(r"dir@1\file:2", home),
+            Some(ProjectInput::Local(PathBuf::from(r"dir@1\file:2")))
+        );
+    }
+
+    #[test]
+    fn scp_backslash_username_depends_on_platform_separators() {
+        assert!(is_url_for(r"DOMAIN\user@host:repo", false));
+        assert!(!is_url_for(r"DOMAIN\user@host:repo", true));
+        assert!(!is_url_for("dir@1/file:2", false));
+        assert!(!is_url_for("dir@1/file:2", true));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_scp_backslash_username_is_remote() {
+        assert_eq!(
+            parse(r"DOMAIN\user@host:repo"),
+            Some(ProjectInput::Remote(r"DOMAIN\user@host:repo".to_owned()))
         );
     }
 
