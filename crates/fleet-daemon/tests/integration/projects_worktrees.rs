@@ -493,6 +493,67 @@ async fn add_refuses_an_implicit_git_path_inside_fleet_home_before_clone() -> Te
 }
 
 #[tokio::test]
+async fn add_accepts_a_plain_remote_path_to_a_git_bundle() -> TestResult {
+    let env = Env::new().await?;
+    let repo = env.source("repo", 1)?;
+    git(&repo, &["bundle", "create", "repo.bundle", "--all"])?;
+    let source = ProjectSource::Remote {
+        url: repo.join("repo.bundle").display().to_string(),
+    };
+    let project = env
+        .kernel
+        .projects
+        .add(&Env::ctx(None), None, source, None)
+        .await?;
+    assert!(project.is_ready());
+    assert_eq!(
+        git(
+            &project.mirror_path,
+            &["rev-parse", "refs/remotes/origin/main"]
+        )?,
+        git(&repo, &["rev-parse", "main"])?
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn add_refuses_git_directories_inside_fleet_home_before_clone() -> TestResult {
+    let logdir = tempfile::tempdir()?;
+    let log = common::GitLog::install(logdir.path())?;
+    let env = Env::with_config(DaemonConfig {
+        git_bin: Some(log.wrapper.clone()),
+        ..DaemonConfig::default()
+    })
+    .await?;
+    let repo = env.paths.home.join("repo");
+    make_source(&repo, 1)?;
+    let checkout = env.root.join("checkout");
+    std::fs::create_dir(&checkout)?;
+    let link = checkout.join(".git");
+    let admin = env.root.join("admin");
+    std::fs::create_dir(&admin)?;
+    std::fs::write(admin.join("HEAD"), "ref: refs/heads/main\n")?;
+    std::fs::write(admin.join("commondir"), "../fleet/repo/.git\n")?;
+    for target in ["../fleet/repo/.git", "../admin"] {
+        std::fs::write(&link, format!("gitdir: {target}\n"))?;
+        let source = ProjectSource::Remote {
+            url: checkout.display().to_string(),
+        };
+        let result = env
+            .kernel
+            .projects
+            .add(&Env::ctx(None), None, source, None)
+            .await;
+        assert_eq!(log.count("clone"), 0);
+        let err = result.unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
+        assert!(err.message.contains("inside fleet's own data directory"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn add_project_rejects_bad_sources_without_residue() -> TestResult {
     let env = Env::new().await?;
     let plain = env.root.join("plain");

@@ -1455,13 +1455,71 @@ impl Inner {
             .to_str()
             .ok_or_else(|| ServiceError::invalid("source path is not valid UTF-8"))?;
         for candidate in git_source_candidates(path, file.is_none()) {
-            match canon_fn(candidate).await {
-                Ok(canon) => Self::refuse_fleet_dirs(&canon, dirs).await?,
+            match canon_fn(candidate.clone()).await {
+                Ok(canon) => {
+                    Self::refuse_fleet_dirs(&canon, dirs).await?;
+                    Self::check_git_dirs(&candidate, &canon, dirs).await?;
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(ServiceError::invalid(format!("source path: {err}"))),
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::NotADirectory
+                        && candidate.ends_with(".git")
+                        && candidate != Path::new(path) => {}
+                Err(err) => return Err(source_path_error(&err)),
             }
         }
         Ok(())
+    }
+
+    async fn check_git_dirs(candidate: &Path, canon: &Path, dirs: [&Path; 2]) -> ServiceResult<()> {
+        let meta = tokio::fs::metadata(canon)
+            .await
+            .map_err(|e| source_path_error(&e))?;
+        let git_dir = if meta.is_file() {
+            let Some(target) = read_git_pointer(canon, b"gitdir: ").await? else {
+                return Ok(());
+            };
+            let parent = candidate
+                .parent()
+                .ok_or_else(|| ServiceError::invalid("missing Git file parent"))?;
+            let resolved = canonicalize_path(&parent.join(target))
+                .await
+                .map_err(|e| source_path_error(&e))?;
+            Self::refuse_fleet_dirs(&resolved, dirs).await?;
+            git_path_for(&resolved)
+                .await
+                .map_err(|e| source_path_error(&e))?
+        } else if meta.is_dir() {
+            match tokio::fs::symlink_metadata(canon.join("HEAD")).await {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(source_path_error(&err)),
+                Ok(_) => {}
+            }
+            git_path_for(canon)
+                .await
+                .map_err(|e| source_path_error(&e))?
+        } else {
+            return Err(ServiceError::invalid(
+                "source path is not a regular file or directory",
+            ));
+        };
+        let common_file = git_dir.join("commondir");
+        match tokio::fs::symlink_metadata(&common_file).await {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(source_path_error(&err)),
+            Ok(_) => {}
+        }
+        let pointer = canonicalize_path(&common_file)
+            .await
+            .map_err(|e| source_path_error(&e))?;
+        Self::refuse_fleet_dirs(&pointer, dirs).await?;
+        let common = read_git_pointer(&pointer, b"")
+            .await?
+            .ok_or_else(|| ServiceError::invalid("invalid Git common directory"))?;
+        let common = canonicalize_path(&git_dir.join(common))
+            .await
+            .map_err(|e| source_path_error(&e))?;
+        Self::refuse_fleet_dirs(&common, dirs).await
     }
 
     /// Canonicalises `path` and checks that it is a checkout of the
@@ -1918,6 +1976,51 @@ struct Prepared {
     /// Whether that clone becomes the project's `local_repo` (see
     /// [`AddRequest::adopt_seed`]).
     adopt_seed: bool,
+}
+
+fn source_path_error(err: &std::io::Error) -> ServiceError {
+    ServiceError::invalid(format!("source path: {err}"))
+}
+
+async fn read_git_pointer(path: &Path, prefix: &[u8]) -> ServiceResult<Option<PathBuf>> {
+    use tokio::io::AsyncReadExt as _;
+
+    const LIMIT: usize = 16 * 1024;
+    let invalid = || ServiceError::invalid("invalid Git directory pointer");
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(
+        i32::try_from((rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW).bits())
+            .map_err(|_| invalid())?,
+    );
+    let file = options
+        .open(path)
+        .await
+        .map_err(|e| source_path_error(&e))?;
+    if !file
+        .metadata()
+        .await
+        .map_err(|e| source_path_error(&e))?
+        .is_file()
+    {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT as u64)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|e| source_path_error(&e))?;
+    let Some(raw) = bytes.strip_prefix(prefix) else {
+        return Ok(None);
+    };
+    let target = std::str::from_utf8(raw)
+        .map_err(|_| invalid())?
+        .trim_end_matches(['\r', '\n']);
+    if target.is_empty() || target.contains(['\r', '\n']) || bytes.len() == LIMIT {
+        return Err(invalid());
+    }
+    Ok(Some(PathBuf::from(target)))
 }
 
 fn git_source_candidates(path: &str, plain: bool) -> impl Iterator<Item = PathBuf> {

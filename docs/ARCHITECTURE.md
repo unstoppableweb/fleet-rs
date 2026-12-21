@@ -4843,6 +4843,9 @@ updates instead:
   `P.git/.git` and `P.git` after it removes trailing slashes. For plain paths,
   `git clone` also checks the original spelling and `P.bundle`. The daemon
   refuses any candidate that resolves into Fleet's home or run directory.
+  It also checks the Git directory and the common directory of each repository.
+  A file cannot contain a `.git` entry. The daemon skips that probe but still
+  checks the file itself, which can be a Git bundle or a Git directory pointer.
   A seed can supply the mirror even if the remote origin is missing. Other
   path errors stop preparation.
   **Why a clone takes the time it does**
