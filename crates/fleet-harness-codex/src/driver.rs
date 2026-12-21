@@ -996,7 +996,13 @@ impl CodexDriver {
     }
 }
 
-type SourceSemMap = std::collections::HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>;
+#[derive(Debug)]
+struct SourceEntry {
+    sem: Arc<tokio::sync::Semaphore>,
+    refs: usize,
+}
+
+type SourceSemMap = std::collections::HashMap<String, SourceEntry>;
 
 /// Bounds concurrent blocking rollout reads globally and per source thread.
 #[derive(Debug, Clone)]
@@ -1014,12 +1020,11 @@ struct SourceHandle {
 impl Drop for SourceHandle {
     fn drop(&mut self) {
         let mut map = self.per_source.lock();
-        if Arc::strong_count(&self.sem) == 1
-            && map
-                .get(&self.source)
-                .is_some_and(|weak| weak.ptr_eq(&Arc::downgrade(&self.sem)))
-        {
-            map.remove(&self.source);
+        if let Some(entry) = map.get_mut(&self.source) {
+            entry.refs -= 1;
+            if entry.refs == 0 {
+                map.remove(&self.source);
+            }
         }
     }
 }
@@ -1041,14 +1046,12 @@ impl SeedReadLimiter {
 
     fn source_handle(&self, source: &str) -> SourceHandle {
         let mut map = self.per_source.lock();
-        let sem = map
-            .get(source)
-            .and_then(std::sync::Weak::upgrade)
-            .unwrap_or_else(|| {
-                let fresh = Arc::new(tokio::sync::Semaphore::new(1));
-                map.insert(source.to_owned(), Arc::downgrade(&fresh));
-                fresh
-            });
+        let entry = map.entry(source.to_owned()).or_insert_with(|| SourceEntry {
+            sem: Arc::new(tokio::sync::Semaphore::new(1)),
+            refs: 0,
+        });
+        entry.refs += 1;
+        let sem = Arc::clone(&entry.sem);
         SourceHandle {
             sem,
             per_source: Arc::clone(&self.per_source),
@@ -1084,6 +1087,37 @@ impl SeedReadLimiter {
     }
 }
 
+struct CancelOnDrop {
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    armed: bool,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+fn run_seed_blocking<F>(
+    permits: SeedReadPermits,
+    cancelled: &std::sync::atomic::AtomicBool,
+    deadline: tokio::time::Instant,
+    task: F,
+) -> Result<Seed, HarnessError>
+where
+    F: FnOnce() -> Result<Seed, HarnessError>,
+{
+    let _permits = permits;
+    if cancelled.load(std::sync::atomic::Ordering::Acquire)
+        || tokio::time::Instant::now() >= deadline
+    {
+        return Err(HarnessError::Protocol("history read timed out".to_owned()));
+    }
+    task()
+}
+
 async fn await_seed_task<F>(
     limiter: &SeedReadLimiter,
     source: &str,
@@ -1093,18 +1127,29 @@ async fn await_seed_task<F>(
 where
     F: FnOnce() -> Result<Seed, HarnessError> + Send + 'static,
 {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut cancel_guard = CancelOnDrop {
+        flag: Arc::clone(&cancelled),
+        armed: true,
+    };
     let read = async {
         let permits = limiter.acquire(source).await?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(HarnessError::Protocol("history read timed out".to_owned()));
+        }
+        let task_cancelled = Arc::clone(&cancelled);
         tokio::task::spawn_blocking(move || {
-            let _permits = permits;
-            task()
+            run_seed_blocking(permits, &task_cancelled, deadline, task)
         })
         .await
         .map_err(|e| HarnessError::Protocol(format!("history read task failed: {e}")))?
     };
-    tokio::time::timeout(timeout, read)
+    let outcome = tokio::time::timeout_at(deadline, read)
         .await
-        .map_err(|_| HarnessError::Protocol("history read timed out".to_owned()))?
+        .map_err(|_| HarnessError::Protocol("history read timed out".to_owned()))?;
+    cancel_guard.armed = false;
+    outcome
 }
 
 /// A freshly opened thread: the response, its inbox, and notices to emit.

@@ -663,6 +663,52 @@ fn windows_rollout_lookup_and_read_reject_ntfs_junctions() {
 }
 
 #[cfg(windows)]
+#[expect(unsafe_code, reason = "Windows test-only READ_CONTROL access probe")]
+fn open_read_control_only(path: &Path) -> io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+    use std::ptr;
+
+    const SHARE_ALL: u32 = 0x0000_0007;
+    const OPEN_EXISTING: u32 = 3;
+    const BACKUP_NO_FOLLOW: u32 = 0x0220_0000;
+    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            sec: *const c_void,
+            disp: u32,
+            flags: u32,
+            tmpl: *mut c_void,
+        ) -> *mut c_void;
+    }
+
+    let wide = fleet_core::win_ipc_acl::encode_wide_nul(path.as_os_str())?;
+    // SAFETY: `wide` is NUL-terminated UTF-16; owned handle is dropped on return.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            fleet_core::win_fs::READ_CONTROL,
+            SHARE_ALL,
+            ptr::null(),
+            OPEN_EXISTING,
+            BACKUP_NO_FOLLOW,
+            ptr::null_mut(),
+        )
+    };
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `CreateFileW` returned a fresh valid handle.
+    let _owned = unsafe { OwnedHandle::from_raw_handle(raw) };
+    Ok(())
+}
+
+#[cfg(windows)]
 struct DirDaclGuard {
     handle: std::os::windows::io::OwnedHandle,
     full_sd: fleet_core::win_ipc_acl::OwnerOnlySd,
@@ -671,7 +717,7 @@ struct DirDaclGuard {
 #[cfg(windows)]
 #[expect(unsafe_code, reason = "Windows test-only DACL setup and cleanup")]
 impl DirDaclGuard {
-    fn apply(path: &Path, ace_prefix: &str) -> io::Result<Self> {
+    fn apply(path: &Path, access_mask: &str) -> io::Result<Self> {
         use std::ffi::c_void;
         use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
         use std::ptr;
@@ -701,7 +747,11 @@ impl DirDaclGuard {
         }
 
         let wide = fleet_core::win_ipc_acl::encode_wide_nul(path.as_os_str())?;
-        let restricted_sd = fleet_core::win_ipc_acl::OwnerOnlySd::for_user_ace(ace_prefix)?;
+        let sid = fleet_core::win_ipc_acl::current_user_sid_string()?;
+        // Include an Owner Rights (`OW` / `S-1-3-4`) ACE with the same exact
+        // mask so Windows does not implicitly grant the owner `READ_CONTROL`.
+        let body = format!("(A;;{access_mask};;;{sid})(A;;{access_mask};;;OW)");
+        let restricted_sd = fleet_core::win_ipc_acl::OwnerOnlySd::from_dacl_body(&body)?;
         let full_sd = fleet_core::win_ipc_acl::OwnerOnlySd::for_user_ace("A;OICI;FA")?;
         // SAFETY: `wide` is NUL-terminated UTF-16 and `restricted_sd` holds a
         // valid self-relative Win32 descriptor alive across the call.
@@ -779,7 +829,11 @@ fn win_rollout_lookup_and_read_support_non_listable_home_acl() {
 
     // Grant only FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE (no
     // FILE_LIST_DIRECTORY and no READ_CONTROL) on CODEX_HOME.
-    let _home_guard = DirDaclGuard::apply(&home, "A;;0x001000A0").unwrap();
+    let _home_guard = DirDaclGuard::apply(&home, "0x001000A0").unwrap();
+    assert_eq!(
+        open_read_control_only(&home).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
     assert_eq!(
         std::fs::read_dir(&home).unwrap_err().kind(),
         io::ErrorKind::PermissionDenied
@@ -798,7 +852,11 @@ fn win_rollout_lookup_and_read_support_non_listable_home_acl() {
 
     // Fallback enumeration opens `sessions` without READ_CONTROL.
     {
-        let _sessions_list_only = DirDaclGuard::apply(&sessions, "A;;0x001000A1").unwrap();
+        let _sessions_list_only = DirDaclGuard::apply(&sessions, "0x001000A1").unwrap();
+        assert_eq!(
+            open_read_control_only(&sessions).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
         assert_eq!(
             find_rollout(&home, ROLLOUT_V4_ID, 8),
             RolloutLookup::Found(v4_rollout)
@@ -807,7 +865,11 @@ fn win_rollout_lookup_and_read_support_non_listable_home_acl() {
 
     // A non-listable `sessions` directory reports unreadable on fallback walk.
     {
-        let _sessions_no_list = DirDaclGuard::apply(&sessions, "A;;0x001000A0").unwrap();
+        let _sessions_no_list = DirDaclGuard::apply(&sessions, "0x001000A0").unwrap();
+        assert_eq!(
+            open_read_control_only(&sessions).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
         assert_eq!(
             find_rollout(&home, ROLLOUT_V4_ID, 8),
             RolloutLookup::Unreadable("sessions")
