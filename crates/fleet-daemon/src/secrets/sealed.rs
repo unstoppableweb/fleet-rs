@@ -2391,10 +2391,11 @@ mod tests {
         }
 
         let suffix = HEXLOWER.encode(&*random::<8>().unwrap());
-        let guard = CredCleanup(OsKeychain {
+        let keychain = OsKeychain {
             account: format!("vault-key-test-{}-{suffix}", std::process::id()),
-        });
-        assert_eq!(guard.0.load().unwrap(), None);
+        };
+        assert_eq!(keychain.load().unwrap(), None);
+        let guard = CredCleanup(keychain);
 
         let first = SlotKey::generate().unwrap();
         let second = SlotKey::generate().unwrap();
