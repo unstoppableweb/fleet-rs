@@ -1494,7 +1494,11 @@ impl PluginService {
         // Stubs for links this lease handed out that are now switched off, so
         // a harness that already loaded the path sees an empty plugin.
         let mut stubs: Vec<(String, PluginRef)> = Vec::new();
+        let mut restart_required = false;
         if target.links {
+            LinkFarm::validate_names(built.iter().map(|(n, _, _)| n.as_str())).map_err(|e| {
+                ServiceError::invalid(format!("conflicting plugin link names: {e}"))
+            })?;
             for linked in state.linked.keys() {
                 if !built.iter().any(|(n, _, _)| n.as_str() == linked) {
                     let stub = stub_root(&self.store, target.layout, linked).map_err(|e| {
@@ -1503,13 +1507,30 @@ impl PluginService {
                     stubs.push((linked.clone(), stub));
                 }
             }
-            LinkFarm::validate_names(
+            if LinkFarm::validate_names(
                 built
                     .iter()
                     .map(|(n, _, _)| n.as_str())
                     .chain(stubs.iter().map(|(n, _)| n.as_str())),
             )
-            .map_err(|e| ServiceError::invalid(format!("conflicting plugin link names: {e}")))?;
+            .is_err()
+            {
+                restart_required = true;
+            }
+        }
+        if restart_required {
+            drop(state);
+            return Ok(Materialized {
+                change,
+                set: PluginSet {
+                    fingerprint: String::new(),
+                    roots: Vec::new(),
+                    mcp_servers: Vec::new(),
+                },
+                warnings,
+                command_selection: target.command_selection(selection, catalog.values()),
+                restart_required: true,
+            });
         }
         let mut pins: Vec<PluginRef> = built.iter().map(|(_, e, _)| e.plugin).collect();
         pins.extend(stubs.iter().map(|(_, s)| *s));
@@ -1558,6 +1579,7 @@ impl PluginService {
             },
             warnings,
             command_selection: target.command_selection(selection, catalog.values()),
+            restart_required: false,
         })
     }
 
@@ -1606,6 +1628,9 @@ pub(crate) struct Materialized {
     pub(crate) warnings: Vec<String>,
     /// The Antigravity selection that this report may be shared with.
     pub(crate) command_selection: Option<[u8; 32]>,
+    /// True when the active selection collides with retired links in this lease
+    /// and requires a fresh harness and link farm.
+    pub(crate) restart_required: bool,
 }
 
 fn link_path(
@@ -3241,5 +3266,91 @@ mod tests {
             std::fs::write(root.join(".claude-plugin/marketplace.json"), body).unwrap();
             assert_eq!(marketplace_candidates(&root).contains(&root), want, "{src}");
         }
+    }
+
+    #[tokio::test]
+    async fn retired_link_collision_requests_restart_while_active_collision_is_invalid() {
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let paths = crate::config::Paths::new(base.path());
+        let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
+        let kernel = crate::kernel::Kernel::open_after_sweep(
+            paths,
+            crate::config::DaemonConfig {
+                vault_keys: crate::secrets::sealed::VaultKeys::Ephemeral,
+                ..crate::config::DaemonConfig::default()
+            },
+            crate::DriverRegistry::new(),
+            fleet_proc::Supervisor::new(),
+            crate::endpoints::RoutingConfig::default(),
+            &fleet_proc::SweepReport::default(),
+            &lock,
+        )
+        .await
+        .unwrap();
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let make_plugin = |dir_name: &str, plugin_name: &str, skill_name: &str| {
+            let dir = src_dir.path().join(dir_name);
+            std::fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
+            std::fs::create_dir_all(dir.join(format!("skills/{skill_name}"))).unwrap();
+            std::fs::write(
+                dir.join(".claude-plugin/plugin.json"),
+                format!(r#"{{"name":"{plugin_name}","version":"1.0.0"}}"#),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join(format!("skills/{skill_name}/SKILL.md")),
+                format!("---\nname: {skill_name}\ndescription: {skill_name}\n---\n"),
+            )
+            .unwrap();
+            dir
+        };
+        let service = &kernel.deps.plugins;
+        let colliding = format!("aux-{}", HEXLOWER.encode(&Sha256::digest(b"aux")[..4]));
+        service
+            .add(PluginSource::Path {
+                path: make_plugin("first", "aux", "aux-first"),
+                root: None,
+            })
+            .await
+            .unwrap();
+        service
+            .add(PluginSource::Path {
+                path: make_plugin("second", &colliding, "aux-second"),
+                root: None,
+            })
+            .await
+            .unwrap();
+
+        let target = Target::for_kind(HarnessKind::Claude);
+        let lease = PluginLease::new(service, SessionId::new());
+        lease
+            .state
+            .lock()
+            .linked
+            .insert("aux".to_owned(), PathBuf::from("retired-aux"));
+
+        let swap = PluginSelection::of([colliding.as_str()]);
+        let materialized = service.materialize(&lease, target, &swap).await.unwrap();
+        assert!(materialized.restart_required);
+        assert_eq!(materialized.change.pins.len(), 0);
+        assert_eq!(materialized.change.links.len(), 0);
+        assert!(lease.state.lock().linked.contains_key("aux"));
+        assert!(!lease.state.lock().linked.contains_key(&colliding));
+
+        let both = PluginSelection::of(["aux", colliding.as_str()]);
+        let err = service
+            .materialize(&lease, target, &both)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, fleet_protocol::ErrorCode::InvalidRequest);
+        assert!(
+            err.message.contains("conflicting plugin link names"),
+            "{}",
+            err.message
+        );
+
+        kernel.deps.shutdown.cancel();
+        drop((materialized, lease, kernel, lock));
     }
 }

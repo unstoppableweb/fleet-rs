@@ -5259,6 +5259,15 @@ impl Actor {
                     Err(ServiceError::conflict(MANAGED_RESTART).into())
                 };
             }
+            super::plugins::Prepared::RestartRequired { notices, reason } => {
+                for notice in notices {
+                    self.emitter.emit(EventKind::Notice { notice });
+                }
+                return Err(resolve_restart_required(
+                    self.can_restart_for_plugins(),
+                    reason,
+                ));
+            }
             super::plugins::Prepared::Switch {
                 generation,
                 change,
@@ -5370,7 +5379,17 @@ impl Actor {
             && self.live.delegates.load(Ordering::Relaxed) == 0
             && self.live.handle.parkable()
     }
+}
 
+fn resolve_restart_required(can_restart: bool, reason: &'static str) -> CallError {
+    if can_restart {
+        CallError::Reopen
+    } else {
+        ServiceError::conflict(reason).into()
+    }
+}
+
+impl Actor {
     /// Brings the harness up to date with the row's permission mode, model
     /// and reasoning effort, right before a turn starts (see
     /// `sessions::settings`). `Err(Reopen)` asks the caller to park and resume
@@ -12954,5 +12973,21 @@ mod tests {
         // The per-session HTTP route has no turn id.
         turn.note_delegation(None);
         assert_eq!(turn.delegations, 2);
+    }
+
+    #[test]
+    fn restart_required_reopens_when_allowed_and_conflicts_otherwise() {
+        const REASON: &str = "Restart the session to replace retired plugin links.";
+        assert!(matches!(
+            resolve_restart_required(true, REASON),
+            CallError::Reopen
+        ));
+        match resolve_restart_required(false, REASON) {
+            CallError::Rejected(err) => {
+                assert_eq!(err.code, fleet_protocol::ErrorCode::Conflict);
+                assert_eq!(err.message, REASON);
+            }
+            other => panic!("expected Conflict refusal, got {other:?}"),
+        }
     }
 }

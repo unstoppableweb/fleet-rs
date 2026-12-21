@@ -3611,3 +3611,84 @@ async fn a_lookup_that_never_answers_lets_the_send_go_on_without_a_warning() {
     rig.turn(session.id).await;
     assert_eq!(count_notices(&mut sub, "harness_install_stale"), 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retired_link_collision_restarts_when_parkable_and_blocks_dispatch_when_not() {
+    let rig = rig().await;
+    let src_dir = tempfile::tempdir().unwrap();
+    let make_plugin = |dir_name: &str, plugin_name: &str, skill_name: &str| {
+        let dir = src_dir.path().join(dir_name);
+        std::fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
+        std::fs::create_dir_all(dir.join(format!("skills/{skill_name}"))).unwrap();
+        std::fs::write(
+            dir.join(".claude-plugin/plugin.json"),
+            format!(r#"{{"name":"{plugin_name}","version":"1.0.0"}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(format!("skills/{skill_name}/SKILL.md")),
+            format!("---\nname: {skill_name}\ndescription: {skill_name}\n---\n"),
+        )
+        .unwrap();
+        dir
+    };
+    let colliding = "aux-321f6814";
+    let first = make_plugin("first", "aux", "aux-first");
+    let second = make_plugin("second", colliding, "aux-second");
+    rig.kernel
+        .deps
+        .plugins
+        .add(PluginSource::Path {
+            path: first,
+            root: None,
+        })
+        .await
+        .unwrap();
+    rig.kernel
+        .deps
+        .plugins
+        .add(PluginSource::Path {
+            path: second,
+            root: None,
+        })
+        .await
+        .unwrap();
+
+    // Active-vs-active link collision is rejected as an invalid request.
+    let both_session = rig.create(Some(vec!["aux", colliding]), &[]).await;
+    assert_eq!(rig.log.opens()[0].view, Vec::<String>::new());
+    rig.kernel.sessions.stop(both_session.id).await.unwrap();
+
+    // Open with "aux", then swap to the colliding link name so the retired stub collides.
+    let session = rig.create(Some(vec!["aux"]), &[]).await;
+    assert_eq!(rig.log.opens().len(), 2);
+    assert_eq!(names(&rig.log.opens()[1].view), ["aux:aux-first"]);
+
+    rig.patch(
+        session.id,
+        PluginPatch {
+            disable: vec!["aux".into()],
+            enable: vec![colliding.into()],
+            ..PluginPatch::default()
+        },
+    )
+    .await;
+
+    // While the session cannot park/reopen, dispatch is blocked with Conflict.
+    rig.log.0.lock().park_blocked = true;
+    let blocked = rig.send(session.id).await.unwrap_err();
+    assert_eq!(blocked.code, ErrorCode::Conflict);
+    assert_eq!(rig.log.turns().len(), 0, "turn must not dispatch");
+    assert_eq!(rig.log.applies().len(), 0);
+    assert_eq!(rig.log.opens().len(), 2);
+
+    // Once parkable, the turn triggers a reopen with a fresh link farm running only the replacement.
+    rig.log.0.lock().park_blocked = false;
+    rig.turn(session.id).await;
+    let opens = rig.log.opens();
+    assert_eq!(opens.len(), 3);
+    assert!(opens[2].resumed);
+    assert_eq!(names(&opens[2].view), ["aux-321f6814:aux-second"]);
+    assert_eq!(rig.log.turns().len(), 1);
+    assert_eq!(names(&rig.log.turns()[0].view), ["aux-321f6814:aux-second"]);
+}

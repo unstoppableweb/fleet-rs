@@ -14,12 +14,12 @@
 //! keystroke by the GUI.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
 
-use crate::plugins::{PluginEntry, PluginSelection, generated_skill_name};
+use crate::plugins::{PluginEntry, PluginSelection, allocate_skill_names};
 use crate::{ProjectId, SessionId};
 
 /// Most entries one set carries; the rest are dropped (alphabetically last
@@ -292,7 +292,7 @@ impl CommandReport {
                     continue;
                 }
                 if project {
-                    used.insert(skill.name.to_string());
+                    used.insert(skill.name.as_str().to_ascii_lowercase());
                 }
                 add(&skill.name, CommandKind::Skill, &skill.description);
             }
@@ -304,31 +304,44 @@ impl CommandReport {
                 }
                 continue;
             }
-            let mut unfiltered = (!self.commands.is_empty()
-                && selection.disabled_of(&plugin.name).next().is_some())
-            .then(|| {
-                plugin
-                    .inventory
-                    .skills
-                    .iter()
-                    .map(|skill| skill.name.to_string())
-                    .collect()
-            });
             let mut commands: Vec<_> = plugin.inventory.commands.iter().collect();
             commands.sort_by(|left, right| left.name.cmp(&right.name));
             commands.dedup_by(|left, right| left.name == right.name);
-            for command in commands {
-                let current = (!disabled(selection, &plugin.name, &command.name))
-                    .then(|| generated_skill_name(&command.name, &mut used));
-                if let Some(all) = &mut unfiltered {
-                    let original = generated_skill_name(&command.name, all);
-                    if current.as_ref() != Some(&original) {
+            let enabled_commands: Vec<_> = commands
+                .iter()
+                .copied()
+                .filter(|command| !disabled(selection, &plugin.name, &command.name))
+                .collect();
+            let current_names = allocate_skill_names(
+                enabled_commands.iter().map(|command| command.name.as_str()),
+                &mut used,
+            );
+            let current_by_name: BTreeMap<&str, &str> = enabled_commands
+                .iter()
+                .zip(&current_names)
+                .map(|(command, name)| (command.name.as_str(), name.as_str()))
+                .collect();
+            if !self.commands.is_empty() && selection.disabled_of(&plugin.name).next().is_some() {
+                let mut all: BTreeSet<String> = plugin
+                    .inventory
+                    .skills
+                    .iter()
+                    .map(|skill| skill.name.as_str().to_ascii_lowercase())
+                    .collect();
+                let original_names = allocate_skill_names(
+                    commands.iter().map(|command| command.name.as_str()),
+                    &mut all,
+                );
+                for (command, original) in commands.iter().zip(original_names) {
+                    if current_by_name.get(command.name.as_str()).copied()
+                        != Some(original.as_str())
+                    {
                         stale.insert(format!("{}:{original}", plugin.name));
                     }
                 }
-                if let Some(name) = current {
-                    add(&name, CommandKind::Skill, &command.description);
-                }
+            }
+            for (command, name) in enabled_commands.iter().zip(&current_names) {
+                add(name, CommandKind::Skill, &command.description);
             }
         }
         // The report's own entries come first, so a harness-reported entry
@@ -690,5 +703,28 @@ mod tests {
         let parsed: SessionCommands = serde_json::from_str(&minimal).unwrap();
         assert_eq!(parsed.commands[0].kind, CommandKind::Command);
         assert!(parsed.project.is_none() && !parsed.truncated);
+    }
+
+    #[test]
+    fn reserved_command_fallback_does_not_displace_explicit_sibling_in_dollar_menu() {
+        let mut entry = plugin("p", &[], &[]);
+        entry.inventory.commands.push(PluginMember {
+            name: "aux".into(),
+            description: "Auxiliary command".into(),
+        });
+        entry.inventory.commands.push(PluginMember {
+            name: "aux-2".into(),
+            description: "Explicit aux-2 command".into(),
+        });
+        let report = CommandReport::new(CommandSyntax::Dollar, []);
+        let merged = report.through_plugins(&PluginSelection::of(["p"]), &[entry]);
+        let by_name: BTreeMap<&str, &str> = merged
+            .commands
+            .iter()
+            .map(|cmd| (cmd.name.as_str(), cmd.description.as_str()))
+            .collect();
+        assert_eq!(by_name.get("p:aux-2"), Some(&"Explicit aux-2 command"));
+        assert_eq!(by_name.get("p:aux-3"), Some(&"Auxiliary command"));
+        assert!(!by_name.contains_key("p:aux"));
     }
 }

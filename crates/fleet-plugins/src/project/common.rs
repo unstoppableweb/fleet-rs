@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use bytes::Bytes;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -9,7 +10,10 @@ use crate::error::ProjectionError;
 use crate::filemap::{FileMap, FileMapExt, below};
 use crate::frontmatter::{self, Frontmatter};
 use crate::layout::Layout;
-use crate::markdown::{Dialect, generated_skill_name, rewrite_relative_links, title_case_kebab};
+use crate::markdown::{
+    Dialect, allocate_skill_names, rewrite_codex_invocations, rewrite_relative_links,
+    title_case_kebab,
+};
 use crate::path::RelPath;
 use crate::plugin::{Member, SkillIndex, manifest_paths, parse_manifest_layout};
 use crate::source::Author;
@@ -79,7 +83,7 @@ pub(super) fn native_command_skills(files: &FileMap) -> Result<FileMap, Projecti
     let mut used = plugin
         .skills
         .iter()
-        .map(|skill| skill.name.clone())
+        .map(|skill| skill.name.to_ascii_lowercase())
         .collect();
     let mut dirs = occupied_dirs(files, root);
     let mut listed = (container.is_none() && manifest.get("skills").is_some()).then(|| {
@@ -89,12 +93,49 @@ pub(super) fn native_command_skills(files: &FileMap) -> Result<FileMap, Projecti
             .collect::<Vec<_>>()
     });
     order_commands(&mut plugin.commands);
-    for command in &plugin.commands {
-        let generated = generated_skill_name(&command.name, &mut used);
-        let dir = format!("{root}/{}", generated_skill_name(&generated, &mut dirs));
+    let generated_names = allocate_skill_names(
+        plugin.commands.iter().map(|command| command.name.as_str()),
+        &mut used,
+    );
+    let dir_names = allocate_skill_names(generated_names.iter().map(String::as_str), &mut dirs);
+    let renamed: Vec<(String, String)> = plugin
+        .commands
+        .iter()
+        .zip(&generated_names)
+        .filter(|(command, generated)| command.name != **generated)
+        .map(|(command, generated)| {
+            (
+                format!("{}:{}", plugin.manifest.name, command.name),
+                format!("{}:{generated}", plugin.manifest.name),
+            )
+        })
+        .collect();
+    if !renamed.is_empty() {
+        let updates: Vec<(RelPath, String)> = out
+            .iter()
+            .filter_map(|(path, bytes)| {
+                if !(is_markdown(path) || is_openai_yaml(path)) {
+                    return None;
+                }
+                let text = std::str::from_utf8(bytes).ok()?;
+                let rewritten = rewrite_codex_invocations(text, &renamed);
+                (rewritten != text).then(|| (path.clone(), rewritten))
+            })
+            .collect();
+        for (path, rewritten) in updates {
+            out.insert(path, Bytes::from(rewritten));
+        }
+    }
+    for (command, (generated, dir_name)) in plugin
+        .commands
+        .iter()
+        .zip(generated_names.iter().zip(&dir_names))
+    {
+        let dir = format!("{root}/{dir_name}");
         let (meta, raw) = frontmatter::parse(files.text(&command.path).unwrap_or_default());
         let body = rewrite_relative_links(raw, &command.path, &format!("{dir}/SKILL.md"));
-        write_command_skill(&mut out, &dir, &generated, command, &meta, &body)?;
+        let body = rewrite_codex_invocations(&body, &renamed);
+        write_command_skill(&mut out, &dir, generated, command, &meta, &body)?;
         if let Some(listed) = &mut listed {
             listed.push(Value::String(format!("./{dir}")));
         }
@@ -115,6 +156,10 @@ pub(crate) fn is_excluded(path: &RelPath) -> bool {
 
 pub(crate) fn is_markdown(path: &RelPath) -> bool {
     path.extension().as_deref() == Some(".md")
+}
+
+pub(super) fn is_openai_yaml(path: &RelPath) -> bool {
+    path.as_str() == "agents/openai.yaml" || path.as_str().ends_with("/agents/openai.yaml")
 }
 
 /// Text extensions Canopy rewrites `${CLAUDE_PLUGIN_ROOT}` in.
@@ -217,4 +262,58 @@ pub(crate) fn policy_yaml(
         )]),
     ));
     Some(yaml::emit(&Yaml::Map(entries), style))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_codex_command_renames_rewrite_invocations_and_keep_sibling_and_escaped() {
+        let mut map = FileMap::new();
+        map.insert_text(
+            ".codex-plugin/plugin.json",
+            r#"{"name":"p","skills":"./skills/"}"#,
+        )
+        .unwrap();
+        map.insert_text(
+            "skills/guide/SKILL.md",
+            "---\nname: guide\ndescription: Guide\n---\nUse $p:aux, $p:aux-2, and $$p:aux.\n",
+        )
+        .unwrap();
+        map.insert_text(
+            "skills/guide/agents/openai.yaml",
+            "interface:\n  default_prompt: \"Run $p:aux then $p:aux-2\"\n",
+        )
+        .unwrap();
+        map.insert_text(
+            "commands/aux.md",
+            "---\ndescription: Auxiliary\n---\nSelf $p:aux and sibling $p:aux-2 and $$p:aux.\n",
+        )
+        .unwrap();
+        map.insert_text(
+            "commands/aux-2.md",
+            "---\ndescription: Explicit two\n---\nSibling body.\n",
+        )
+        .unwrap();
+
+        let out = native_command_skills(&map).unwrap();
+        assert!(!out.contains_key("skills/aux/SKILL.md"));
+        let sibling = out.text("skills/aux-2/SKILL.md").unwrap();
+        assert!(sibling.contains("name: aux-2\n"), "{sibling}");
+        assert!(sibling.contains("Sibling body."), "{sibling}");
+        let fallback = out.text("skills/aux-3/SKILL.md").unwrap();
+        assert!(fallback.contains("name: aux-3\n"), "{fallback}");
+        assert!(
+            fallback.contains("Self $p:aux-3 and sibling $p:aux-2 and $$p:aux."),
+            "{fallback}"
+        );
+        let guide = out.text("skills/guide/SKILL.md").unwrap();
+        assert!(
+            guide.contains("Use $p:aux-3, $p:aux-2, and $$p:aux."),
+            "{guide}"
+        );
+        let yaml = out.text("skills/guide/agents/openai.yaml").unwrap();
+        assert!(yaml.contains("Run $p:aux-3 then $p:aux-2"), "{yaml}");
+    }
 }

@@ -629,6 +629,11 @@ pub(super) enum Prepared {
         known: bool,
         notices: Vec<Notice>,
     },
+    /// Replacing retired plugin links requires a fresh harness and link farm.
+    RestartRequired {
+        notices: Vec<Notice>,
+        reason: &'static str,
+    },
     /// Nothing to do but report.
     Skip {
         generation: u64,
@@ -683,6 +688,7 @@ pub(super) async fn prepare(
     let mut mcp = Vec::new();
     let mut plugin_fingerprint = None;
     let mut plugin_failed = false;
+    let mut plugin_restart_required = false;
     let mut change = None;
     if caps.plugins {
         match service
@@ -693,13 +699,18 @@ pub(super) async fn prepare(
                 change: staged,
                 mut set,
                 warnings,
+                restart_required,
                 ..
             }) => {
                 change = Some(staged);
                 notices.extend(warning_notices(&warnings));
-                plugin_fingerprint = materialized_fingerprint(&mut set);
-                roots = set.roots;
-                mcp = set.mcp_servers;
+                if restart_required {
+                    plugin_restart_required = true;
+                } else {
+                    plugin_fingerprint = materialized_fingerprint(&mut set);
+                    roots = set.roots;
+                    mcp = set.mcp_servers;
+                }
             }
             Err(e) => {
                 notices.push(notice(
@@ -750,6 +761,11 @@ pub(super) async fn prepare(
                     known: false,
                     notices,
                 }
+            } else if plugin_restart_required {
+                Prepared::RestartRequired {
+                    notices,
+                    reason: "Restart the session to replace retired plugin links.",
+                }
             } else {
                 Prepared::Skip {
                     generation,
@@ -769,6 +785,13 @@ pub(super) async fn prepare(
         return Prepared::ManagedRestart {
             known: true,
             notices,
+        };
+    }
+    if plugin_restart_required {
+        discard_change(change).await;
+        return Prepared::RestartRequired {
+            notices,
+            reason: "Restart the session to replace retired plugin links.",
         };
     }
     if plugin_failed {
