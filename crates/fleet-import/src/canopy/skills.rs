@@ -84,8 +84,10 @@ pub(super) fn scan(root: &Path, notes: &mut Notes) -> Vec<SourceItem> {
             continue;
         }
         #[cfg(windows)]
-        let flat_v1 = !is_symlink(&dir)
-            && super::files::open_regular_no_follow(&dir.join("SKILL.md")).is_ok();
+        let flat_v1 = !is_symlink(&dir) && {
+            let skill_md = dir.join("SKILL.md");
+            is_symlink(&skill_md) || super::files::open_regular_no_follow(&skill_md).is_ok()
+        };
         #[cfg(not(windows))]
         let flat_v1 = dir.join("SKILL.md").is_file();
         if flat_v1 {
@@ -692,6 +694,73 @@ mod tests {
                 w == "skills/linked-v1: is a symbolic link, which fleet does not follow; skipped"
             }),
             "{warnings:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_legacy_skill_with_symlinked_skill_md_is_listed_as_unavailable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("canopy");
+        let legacy_dir = root.join("skills").join("legacy-linked");
+        fs::create_dir_all(&legacy_dir).unwrap();
+
+        let outside = tmp.path().join("outside-skill.md");
+        fs::write(
+            &outside,
+            "---\nname: outside\ndescription: outside secret\n---\nbody\n",
+        )
+        .unwrap();
+        let skill_md = legacy_dir.join("SKILL.md");
+        if let Err(err) = std::os::windows::fs::symlink_file(&outside, &skill_md) {
+            if err.raw_os_error() == Some(1314) {
+                use std::os::windows::process::CommandExt as _;
+                use std::process::{Command, Stdio};
+
+                let outside_dir = tmp.path().join("outside-dir");
+                fs::create_dir_all(&outside_dir).unwrap();
+                let status = Command::new("cmd.exe")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&skill_md)
+                    .arg(&outside_dir)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(0x0800_0000)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "mklink /J failed: {status}");
+            } else {
+                panic!("symlink_file failed: {err}");
+            }
+        }
+
+        let mut notes = Notes::default();
+        let items = scan(&root, &mut notes);
+        let item = items
+            .iter()
+            .find(|item| item.name == "legacy-linked")
+            .expect("legacy skill with symlinked SKILL.md should be listed");
+        assert!(
+            item.unavailable
+                .as_deref()
+                .is_some_and(|why| why.contains("symbolic link")),
+            "{:?}",
+            item.unavailable
+        );
+        assert!(
+            item.facts
+                .iter()
+                .all(|fact| !fact.value.contains("outside secret")),
+            "symlink target must not be read: {:?}",
+            item.facts
+        );
+        assert!(
+            item.facts
+                .iter()
+                .any(|fact| fact.label == "Files" && fact.value == "0"),
+            "{:?}",
+            item.facts
         );
     }
 }

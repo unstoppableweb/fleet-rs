@@ -807,14 +807,13 @@ fn unix_symlinked_mcp_servers_dir_is_scanned() {
 #[cfg(windows)]
 #[test]
 fn windows_migrations_accepts_relative_staging_path() {
-    use std::path::Component;
-
     let stdio = test_item(
         json!({"id":"s", "name":"Files", "type":"command", "command":"npx", "args":["files"]}),
         json!({"id":"default", "name":"default"}),
     );
     let scan = test_scan(vec![stdio.clone()]);
-    let temp = tempfile::tempdir().unwrap();
+    let cwd = std::env::current_dir().unwrap();
+    let temp = tempfile::tempdir_in(&cwd).unwrap();
     let staging = temp.path().join("imports").join("canopy");
     stage_wrapper(
         &staging,
@@ -823,33 +822,14 @@ fn windows_migrations_accepts_relative_staging_path() {
         &json!({"mcpServers":{"files":{"command":"npx", "args":["files"]}}}),
     );
 
-    let cwd = std::env::current_dir().unwrap();
-    let cwd_comps: Vec<_> = cwd.components().collect();
-    let tgt_comps: Vec<_> = staging.components().collect();
-    assert_eq!(
-        cwd_comps.first(),
-        tgt_comps.first(),
-        "expected tempdir on same drive as cwd"
-    );
-    let common = cwd_comps
-        .iter()
-        .zip(&tgt_comps)
-        .take_while(|(a, b)| a == b)
-        .count();
-    let mut rel = PathBuf::new();
-    for _ in common..cwd_comps.len() {
-        rel.push(Component::ParentDir);
-    }
-    for comp in &tgt_comps[common..] {
-        rel.push(comp.as_os_str());
-    }
+    let rel = staging.strip_prefix(&cwd).unwrap();
     assert!(
         !rel.is_absolute(),
         "expected relative path: {}",
         rel.display()
     );
 
-    let found = migrations(&scan, &rel);
+    let found = migrations(&scan, rel);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].id.as_str(), "mcp_migration:canopy-mcp-files");
 }
