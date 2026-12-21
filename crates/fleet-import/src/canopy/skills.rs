@@ -45,25 +45,50 @@ const MAX_SKILL_NAME: usize = 64;
 pub(super) fn scan(root: &Path, notes: &mut Notes) -> Vec<SourceItem> {
     let skills_dir = root.join("skills");
     #[cfg(windows)]
-    if super::files::open_dir_no_follow(&skills_dir).is_err() {
-        return Vec::new();
-    }
-    let Ok(entries) = fs::read_dir(&skills_dir) else {
-        return Vec::new();
+    let mut dirs: Vec<(String, PathBuf)> = {
+        let Ok(handle) = super::files::open_dir_no_follow(&skills_dir) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        if fleet_core::win_fs::visit_dir_entries(&handle, |name, attrs| {
+            if (attrs & fleet_core::win_fs::FILE_ATTRIBUTE_DIRECTORY) != 0
+                && let Ok(name_str) = name.into_string()
+            {
+                let path = skills_dir.join(&name_str);
+                found.push((name_str, path));
+            }
+            true
+        })
+        .is_err()
+        {
+            return Vec::new();
+        }
+        found
+    };
+    #[cfg(not(windows))]
+    let mut dirs: Vec<(String, PathBuf)> = {
+        let Ok(entries) = fs::read_dir(&skills_dir) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(Result::ok)
+            .filter(|e| is_dir(&e.path()))
+            .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
+            .collect()
     };
     let lock = read_lock(&skills_dir, notes);
-    let mut dirs: Vec<(String, PathBuf)> = entries
-        .filter_map(Result::ok)
-        .filter(|e| is_dir(&e.path()))
-        .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
-        .collect();
     dirs.sort();
     let mut items = Vec::new();
     for (dir_name, dir) in dirs {
         if dir_name.starts_with('.') || is_builtin(&dir_name) {
             continue;
         }
-        if dir.join("SKILL.md").is_file() {
+        #[cfg(windows)]
+        let flat_v1 = !is_symlink(&dir)
+            && super::files::open_regular_no_follow(&dir.join("SKILL.md")).is_ok();
+        #[cfg(not(windows))]
+        let flat_v1 = dir.join("SKILL.md").is_file();
+        if flat_v1 {
             // Version 1 layout: the skill sits directly under `skills/`.
             let source = legacy_source(&dir_name, &lock);
             items.extend(skill_item(&source, &dir_name, &dir, false));
@@ -86,45 +111,84 @@ pub(super) fn scan(root: &Path, notes: &mut Notes) -> Vec<SourceItem> {
 pub(super) fn count(root: &Path) -> usize {
     let skills_dir = root.join("skills");
     #[cfg(windows)]
-    if super::files::open_dir_no_follow(&skills_dir).is_err() {
-        return 0;
-    }
-    let Ok(entries) = fs::read_dir(&skills_dir) else {
-        return 0;
-    };
-    let mut total = 0;
-    for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        #[cfg(windows)]
-        if is_symlink(&path) {
-            continue;
+    {
+        let Ok(handle) = super::files::open_dir_no_follow(&skills_dir) else {
+            return 0;
+        };
+        let mut child_names = Vec::new();
+        if fleet_core::win_fs::visit_dir_entries(&handle, |name, attrs| {
+            if (attrs & fleet_core::win_fs::FILE_ATTRIBUTE_DIRECTORY) != 0
+                && (attrs & fleet_core::win_fs::FILE_ATTRIBUTE_REPARSE_POINT) == 0
+                && let Ok(name_str) = name.into_string()
+            {
+                child_names.push(name_str);
+            }
+            true
+        })
+        .is_err()
+        {
+            return 0;
         }
-        if name.starts_with('.') || is_builtin(&name) || !is_dir(&path) {
-            continue;
-        }
-        #[cfg(windows)]
-        let flat_skill = !is_symlink(&path.join("SKILL.md")) && path.join("SKILL.md").is_file();
-        #[cfg(not(windows))]
-        let flat_skill = path.join("SKILL.md").is_file();
-        if flat_skill {
-            total += 1;
-        } else if let Ok(children) = fs::read_dir(&path) {
-            total += children
-                .filter_map(Result::ok)
-                .filter(|c| {
-                    let cp = c.path();
-                    #[cfg(windows)]
-                    if is_symlink(&cp) || is_symlink(&cp.join("SKILL.md")) {
-                        return false;
+        let mut total = 0;
+        for name in child_names {
+            if name.starts_with('.') || is_builtin(&name) {
+                continue;
+            }
+            let Ok(child_h) = super::files::open_child_dir_no_follow(&handle, &name) else {
+                continue;
+            };
+            if super::files::open_child_file_no_follow(&child_h, "SKILL.md").is_ok() {
+                total += 1;
+            } else {
+                let mut grand_names = Vec::new();
+                if fleet_core::win_fs::visit_dir_entries(&child_h, |gname, attrs| {
+                    if (attrs & fleet_core::win_fs::FILE_ATTRIBUTE_DIRECTORY) != 0
+                        && (attrs & fleet_core::win_fs::FILE_ATTRIBUTE_REPARSE_POINT) == 0
+                        && let Ok(gstr) = gname.into_string()
+                    {
+                        grand_names.push(gstr);
                     }
-                    cp.join("SKILL.md").is_file()
+                    true
                 })
-                .count();
+                .is_ok()
+                {
+                    for gname in grand_names {
+                        if super::files::open_child_dir_no_follow(&child_h, &gname)
+                            .and_then(|gh| super::files::open_child_file_no_follow(&gh, "SKILL.md"))
+                            .is_ok()
+                        {
+                            total += 1;
+                        }
+                    }
+                }
+            }
         }
+        total
     }
-    total
+    #[cfg(not(windows))]
+    {
+        let Ok(entries) = fs::read_dir(&skills_dir) else {
+            return 0;
+        };
+        let mut total = 0;
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') || is_builtin(&name) || !is_dir(&path) {
+                continue;
+            }
+            if path.join("SKILL.md").is_file() {
+                total += 1;
+            } else if let Ok(children) = fs::read_dir(&path) {
+                total += children
+                    .filter_map(Result::ok)
+                    .filter(|c| c.path().join("SKILL.md").is_file())
+                    .count();
+            }
+        }
+        total
+    }
 }
 
 fn is_builtin(dir_name: &str) -> bool {
@@ -177,6 +241,10 @@ fn source_items(dir_name: &str, dir: &Path, lock: &Lock, notes: &mut Notes) -> V
     let source_linked = is_symlink(dir);
     #[cfg(windows)]
     if source_linked {
+        notes.warn(
+            &format!("skills/{dir_name}"),
+            "is a symbolic link, which fleet does not follow; skipped",
+        );
         return Vec::new();
     }
     let rel = format!("skills/{dir_name}/source.json");
@@ -561,5 +629,69 @@ mod tests {
         for bad in ["", ".hidden", "a b", "a/b", &"x".repeat(65)] {
             assert!(!valid_skill_name(bad), "{bad}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_junctioned_skills_warn_and_are_skipped_by_scan_and_count() {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        let make_junction = |link: &Path, target: &Path| {
+            let status = Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed: {status}");
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("canopy");
+        let skills_dir = root.join("skills");
+        fs::create_dir_all(skills_dir.join("github%3Ao%3Ar").join("plain")).unwrap();
+        fs::write(
+            skills_dir
+                .join("github%3Ao%3Ar")
+                .join("plain")
+                .join("SKILL.md"),
+            "body",
+        )
+        .unwrap();
+
+        let ext_modern = tmp.path().join("ext-modern");
+        fs::create_dir_all(ext_modern.join("secret-skill")).unwrap();
+        fs::write(ext_modern.join("secret-skill").join("SKILL.md"), "ext").unwrap();
+        make_junction(&skills_dir.join("linked-source"), &ext_modern);
+
+        let ext_v1 = tmp.path().join("ext-v1");
+        fs::create_dir_all(&ext_v1).unwrap();
+        fs::write(ext_v1.join("SKILL.md"), "v1").unwrap();
+        make_junction(&skills_dir.join("linked-v1"), &ext_v1);
+
+        assert_eq!(count(&root), 1);
+
+        let mut notes = Notes::default();
+        let items = scan(&root, &mut notes);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "plain");
+        let warnings: Vec<String> = notes.into_vec().into_iter().map(|n| n.text).collect();
+        assert!(
+            warnings.iter().any(|w| {
+                w == "skills/linked-source: is a symbolic link, which fleet does not follow; skipped"
+            }),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| {
+                w == "skills/linked-v1: is a symbolic link, which fleet does not follow; skipped"
+            }),
+            "{warnings:?}"
+        );
     }
 }

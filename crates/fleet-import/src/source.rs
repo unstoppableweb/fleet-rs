@@ -13,7 +13,9 @@
 //! and wrapper trees. They never run git or hand out a credential value: managed
 //! MCP values become unfilled slots inside the reader.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+#[cfg(not(windows))]
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -303,62 +305,30 @@ pub struct WorktreeIntent {
 }
 
 #[cfg(windows)]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum WinBucketKey {
-    Ascii(Vec<u16>),
-    NonAscii(usize),
+#[derive(Debug, Clone)]
+struct WinCiPath(PathBuf);
+
+#[cfg(windows)]
+impl PartialEq for WinCiPath {
+    fn eq(&self, other: &Self) -> bool {
+        fleet_core::win_fs::path_eq_ci(&self.0, &other.0)
+    }
 }
 
 #[cfg(windows)]
-fn win_bucket_key(path: &Path) -> WinBucketKey {
-    use std::os::windows::ffi::OsStrExt as _;
-    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
-    let mut out = if raw.len() >= 8
-        && raw[..8]
-            .iter()
-            .zip(br"\\?\UNC\")
-            .all(|(&u, &b)| u8::try_from(u).is_ok_and(|c| c.eq_ignore_ascii_case(&b)))
-    {
-        [&[u16::from(b'\\'), u16::from(b'\\')][..], &raw[8..]].concat()
-    } else if raw.len() >= 4
-        && raw[..4]
-            .iter()
-            .zip(br"\\?\")
-            .all(|(&u, &b)| u == u16::from(b))
-    {
-        raw[4..].to_vec()
-    } else {
-        raw
-    };
-    let sep = u16::from(b'\\');
-    for u in &mut out {
-        if *u == u16::from(b'/') {
-            *u = sep;
-        }
+impl Eq for WinCiPath {}
+
+#[cfg(windows)]
+impl PartialOrd for WinCiPath {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
-    let mut end = out.len();
-    while end > 0 && out[end - 1] == sep {
-        end -= 1;
-    }
-    let trimmed = &out[..end];
-    let final_len = if trimmed.is_empty() && out.first() == Some(&sep) {
-        1
-    } else {
-        let is_drive = trimmed.len() == 2
-            && u8::try_from(trimmed[0]).is_ok_and(|c| c.is_ascii_alphabetic())
-            && trimmed[1] == u16::from(b':');
-        if is_drive && out.len() > 2 { 3 } else { end }
-    };
-    out.truncate(final_len);
-    if out.iter().all(|&u| u < 0x80) {
-        for u in &mut out {
-            if (u16::from(b'a')..=u16::from(b'z')).contains(u) {
-                *u -= 32;
-            }
-        }
-        WinBucketKey::Ascii(out)
-    } else {
-        WinBucketKey::NonAscii(out.len())
+}
+
+#[cfg(windows)]
+impl Ord for WinCiPath {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        fleet_core::win_fs::path_cmp_ci(&self.0, &other.0)
     }
 }
 
@@ -379,44 +349,17 @@ pub struct WorktreeLabels {
 /// canonicalises to), so a lookup with a canonical path finds them whichever
 /// way the source spelled the directory.
 #[cfg(windows)]
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorktreeLabels {
-    buckets: HashMap<WinBucketKey, Vec<(PathBuf, WorktreeLabel)>>,
-    len: usize,
+    by_path: BTreeMap<WinCiPath, WorktreeLabel>,
 }
-
-#[cfg(windows)]
-impl PartialEq for WorktreeLabels {
-    fn eq(&self, other: &Self) -> bool {
-        if self.len != other.len {
-            return false;
-        }
-        self.buckets
-            .values()
-            .flatten()
-            .all(|(path, label)| other.get(path) == Some(label))
-    }
-}
-
-#[cfg(windows)]
-impl Eq for WorktreeLabels {}
 
 impl WorktreeLabels {
     /// Records a label for a checkout directory.
     pub fn insert(&mut self, path: PathBuf, label: WorktreeLabel) {
         #[cfg(windows)]
         {
-            let key = win_bucket_key(&path);
-            let entries = self.buckets.entry(key).or_default();
-            if let Some((_, existing)) = entries
-                .iter_mut()
-                .find(|(stored, _)| fleet_core::win_fs::path_eq_ci(stored, &path))
-            {
-                *existing = label;
-            } else {
-                entries.push((path, label));
-                self.len += 1;
-            }
+            self.by_path.insert(WinCiPath(path), label);
         }
         #[cfg(not(windows))]
         {
@@ -429,10 +372,7 @@ impl WorktreeLabels {
     pub fn get(&self, path: &Path) -> Option<&WorktreeLabel> {
         #[cfg(windows)]
         {
-            let key = win_bucket_key(path);
-            self.buckets.get(&key)?.iter().find_map(|(stored, label)| {
-                fleet_core::win_fs::path_eq_ci(stored, path).then_some(label)
-            })
+            self.by_path.get(&WinCiPath(path.to_path_buf()))
         }
         #[cfg(not(windows))]
         {
@@ -442,40 +382,15 @@ impl WorktreeLabels {
 
     /// Folds `other` in; a label already here wins.
     pub fn merge(&mut self, other: Self) {
-        #[cfg(windows)]
-        {
-            for (key, incoming) in other.buckets {
-                let entries = self.buckets.entry(key).or_default();
-                for (path, label) in incoming {
-                    if !entries
-                        .iter()
-                        .any(|(stored, _)| fleet_core::win_fs::path_eq_ci(stored, &path))
-                    {
-                        entries.push((path, label));
-                        self.len += 1;
-                    }
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            for (path, label) in other.by_path {
-                self.by_path.entry(path).or_insert(label);
-            }
+        for (path, label) in other.by_path {
+            self.by_path.entry(path).or_insert(label);
         }
     }
 
     /// How many checkouts have a label.
     #[must_use]
     pub fn len(&self) -> usize {
-        #[cfg(windows)]
-        {
-            self.len
-        }
-        #[cfg(not(windows))]
-        {
-            self.by_path.len()
-        }
+        self.by_path.len()
     }
 
     /// Whether no checkout has a label.
@@ -682,6 +597,24 @@ mod tests {
         cafe.merge(merged);
         assert_eq!(cafe.len(), 1);
         assert_eq!(cafe.get(Path::new("C:\\wt\\caf\u{00E9}")), Some(&l1));
+
+        // Large same-length non-ASCII set stays fast via BTreeMap<WinCiPath, _>.
+        let mut batch = WorktreeLabels::default();
+        for idx in 0..1500u32 {
+            let label = WorktreeLabel::fit(&format!("wt-{idx:04}")).unwrap();
+            batch.insert(
+                PathBuf::from(format!("C:\\wt\\caf\u{00E9}-{idx:04}")),
+                label,
+            );
+        }
+        assert_eq!(batch.len(), 1500);
+        for idx in [0u32, 749, 1499] {
+            let expected = WorktreeLabel::fit(&format!("wt-{idx:04}")).unwrap();
+            assert_eq!(
+                batch.get(Path::new(&format!("c:/WT/CAF\u{00C9}-{idx:04}"))),
+                Some(&expected)
+            );
+        }
     }
 
     #[cfg(windows)]

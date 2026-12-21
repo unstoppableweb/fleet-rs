@@ -240,56 +240,162 @@ impl ImportSource for CanopySource {
 /// The directories of `env` that hold Canopy data, each with its label, once
 /// per real directory.
 fn install_dirs(env: &DetectEnv) -> Vec<(PathBuf, String)> {
-    let mut candidates: Vec<(PathBuf, String)> = Vec::new();
-    if let Some(dir) = &env.data_dir_override {
-        candidates.push((dir.clone(), "Canopy (CANOPY_DATA_DIR)".to_owned()));
-    }
-    if let Some(home) = &env.home {
-        candidates.extend(
-            CHANNELS
-                .iter()
-                .map(|(name, label)| (home.join(name), (*label).to_owned())),
-        );
-    }
     #[cfg(windows)]
-    for base in [&env.app_data, &env.local_app_data].into_iter().flatten() {
-        candidates.extend(
-            WINDOWS_APP_DATA_DIRS
-                .iter()
-                .map(|(name, label)| (base.join(name), (*label).to_owned())),
-        );
+    {
+        install_dirs_windows(env, |_| {})
     }
-    candidates.extend(
-        env.extra_roots
-            .iter()
-            .map(|dir| (dir.clone(), label_of(dir))),
-    );
-    let mut seen: Vec<PathBuf> = Vec::new();
-    let mut installs = Vec::new();
-    for (dir, label) in candidates {
-        #[cfg(windows)]
-        let canonical = {
-            let Ok(handle) = files::open_dir_no_follow(&dir) else {
-                continue;
-            };
-            fleet_core::win_fs::handle_final_path(&handle).unwrap_or_else(|_| dir.clone())
-        };
-        #[cfg(not(windows))]
-        let canonical = {
+    #[cfg(not(windows))]
+    {
+        let mut candidates: Vec<(PathBuf, String)> = Vec::new();
+        if let Some(dir) = &env.data_dir_override {
+            candidates.push((dir.clone(), "Canopy (CANOPY_DATA_DIR)".to_owned()));
+        }
+        if let Some(home) = &env.home {
+            candidates.extend(
+                CHANNELS
+                    .iter()
+                    .map(|(name, label)| (home.join(name), (*label).to_owned())),
+            );
+        }
+        candidates.extend(
+            env.extra_roots
+                .iter()
+                .map(|dir| (dir.clone(), label_of(dir))),
+        );
+        let mut seen: Vec<PathBuf> = Vec::new();
+        let mut installs = Vec::new();
+        for (dir, label) in candidates {
             if !fs::metadata(&dir).is_ok_and(|m| m.is_dir()) {
                 continue;
             }
-            fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone())
-        };
-        if already_seen(&seen, &canonical) {
-            continue;
+            let canonical = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            if already_seen(&seen, &canonical) {
+                continue;
+            }
+            seen.push(canonical);
+            if has_install_data(&dir) {
+                installs.push((dir, label));
+            }
         }
-        seen.push(canonical);
-        if has_install_data(&dir) {
+        installs
+    }
+}
+
+#[cfg(windows)]
+fn install_dirs_windows(
+    env: &DetectEnv,
+    mut on_child_open: impl FnMut(&str),
+) -> Vec<(PathBuf, String)> {
+    use fleet_core::win_fs::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, StableFileId, file_identity,
+        handle_final_path, visit_dir_entries,
+    };
+    use std::collections::HashSet;
+
+    let mut seen_ids: HashSet<StableFileId> = HashSet::new();
+    let mut seen_paths: Vec<PathBuf> = Vec::new();
+    let mut installs: Vec<(PathBuf, String)> = Vec::new();
+
+    let mut record = |dir: PathBuf, label: String, handle: std::fs::File| {
+        if let Ok(id) = file_identity(&handle).and_then(|info| info.stable_id()) {
+            if !seen_ids.insert(id) {
+                return;
+            }
+        } else {
+            let canonical = handle_final_path(&handle).unwrap_or_else(|_| dir.clone());
+            if already_seen(&seen_paths, &canonical) {
+                return;
+            }
+            seen_paths.push(canonical);
+        }
+        if has_install_data_handle(&handle) {
             installs.push((dir, label));
+        }
+    };
+
+    if let Some(dir) = &env.data_dir_override
+        && let Ok(handle) = files::open_dir_no_follow(dir)
+    {
+        record(dir.clone(), "Canopy (CANOPY_DATA_DIR)".to_owned(), handle);
+    }
+
+    let mut seen_appdata_ids: HashSet<StableFileId> = HashSet::new();
+    let mut seen_appdata_paths: Vec<PathBuf> = Vec::new();
+    let mut scan_base =
+        |base: &Path, table: &[(&str, &str)], dedup_base: bool, on_open: &mut dyn FnMut(&str)| {
+            let Ok(base_handle) = files::open_dir_no_follow(base) else {
+                return;
+            };
+            if dedup_base {
+                if let Ok(id) = file_identity(&base_handle).and_then(|info| info.stable_id()) {
+                    if !seen_appdata_ids.insert(id) {
+                        return;
+                    }
+                } else {
+                    let canonical =
+                        handle_final_path(&base_handle).unwrap_or_else(|_| base.to_path_buf());
+                    if already_seen(&seen_appdata_paths, &canonical) {
+                        return;
+                    }
+                    seen_appdata_paths.push(canonical);
+                }
+            }
+            let mut present: HashSet<String> = HashSet::new();
+            if visit_dir_entries(&base_handle, |name, attrs| {
+                if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
+                    && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+                    && let Some(text) = name.to_str()
+                {
+                    present.insert(text.to_ascii_lowercase());
+                }
+                true
+            })
+            .is_err()
+            {
+                return;
+            }
+            for &(name, label) in table {
+                if !present.contains(&name.to_ascii_lowercase()) {
+                    continue;
+                }
+                on_open(name);
+                if let Ok(child) = files::open_child_dir_no_follow(&base_handle, name) {
+                    record(base.join(name), label.to_owned(), child);
+                }
+            }
+        };
+
+    if let Some(home) = &env.home {
+        scan_base(home, CHANNELS, false, &mut on_child_open);
+    }
+    for base in [&env.app_data, &env.local_app_data].into_iter().flatten() {
+        scan_base(base, WINDOWS_APP_DATA_DIRS, true, &mut on_child_open);
+    }
+    for dir in &env.extra_roots {
+        if let Ok(handle) = files::open_dir_no_follow(dir) {
+            record(dir.clone(), label_of(dir), handle);
         }
     }
     installs
+}
+
+#[cfg(windows)]
+fn has_relative_marker(dir: &std::fs::File, rel: &str) -> bool {
+    if let Some((parent, file)) = rel.split_once('/') {
+        files::open_child_dir_no_follow(dir, parent)
+            .and_then(|sub| files::open_child_file_no_follow(&sub, file))
+            .is_ok()
+    } else {
+        files::open_child_file_no_follow(dir, rel).is_ok()
+    }
+}
+
+#[cfg(windows)]
+fn has_install_data_handle(dir: &std::fs::File) -> bool {
+    MARKERS
+        .iter()
+        .any(|marker| has_relative_marker(dir, marker))
+        || has_relative_marker(dir, "projects.json")
 }
 
 fn already_seen(seen: &[PathBuf], candidate: &Path) -> bool {
@@ -321,10 +427,17 @@ fn lower(text: Option<&str>) -> String {
 
 /// Whether `root` has any of the files Canopy keeps.
 fn has_install_data(root: &Path) -> bool {
-    MARKERS
-        .iter()
-        .any(|marker| is_marker_file(&root.join(marker)))
-        || legacy_layout_note(root).is_some()
+    #[cfg(windows)]
+    {
+        files::open_dir_no_follow(root).is_ok_and(|handle| has_install_data_handle(&handle))
+    }
+    #[cfg(not(windows))]
+    {
+        MARKERS
+            .iter()
+            .any(|marker| is_marker_file(&root.join(marker)))
+            || legacy_layout_note(root).is_some()
+    }
 }
 
 /// Canopy before its unified layout kept `projects.json` + `projects/`; the
@@ -723,5 +836,33 @@ mod win_tests {
             }),
             Vec::<PathBuf>::new()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_install_dirs_probes_matching_children_and_deduplicates_by_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let app_data = tmp.path().join("roaming");
+        let external = tmp.path().join("external-canopy");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(app_data.join("UnrelatedDir")).unwrap();
+        let canopy = app_data.join("Canopy");
+        write_marker(&canopy).unwrap();
+        write_marker(&external).unwrap();
+        create_junction(&app_data.join("Canopy Dev"), &external).unwrap();
+
+        let alt_case_canopy = PathBuf::from(canopy.to_string_lossy().to_ascii_uppercase());
+        let env = DetectEnv {
+            home: Some(home),
+            app_data: Some(app_data.clone()),
+            local_app_data: Some(app_data),
+            data_dir_override: None,
+            extra_roots: vec![alt_case_canopy],
+        };
+        let mut opened = Vec::new();
+        let found = install_dirs_windows(&env, |name| opened.push(name.to_owned()));
+        assert_eq!(opened, vec!["Canopy".to_owned()]);
+        assert_eq!(found, vec![(canopy, "Canopy".to_owned())]);
     }
 }

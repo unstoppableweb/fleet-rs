@@ -1947,6 +1947,9 @@ short version:
   The plan can also offer `mcp_migration` items for importer-owned wrappers:
   `--mcp [names or ids]` selects servers and migrations; `--all` leaves migrations
   unselected. Migration preserves project/session selections atomically.
+  On Windows, discovery also checks `%APPDATA%` and `%LOCALAPPDATA%`, and
+  `--from` / `--canopy-home` roots must be local drive paths (UNC, device, and
+  network-drive paths are refused).
 
 ## Managed MCP servers
 

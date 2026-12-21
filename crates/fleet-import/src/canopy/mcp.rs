@@ -737,9 +737,18 @@ pub(super) fn migrations(
     scan: &super::super::source::SourceScan,
     staging: &Path,
 ) -> Vec<SourceItem> {
-    if scan.install.source != fleet_core::import::ImportSourceKind::Canopy
-        || !safe_staging_path(staging)
-    {
+    if scan.install.source != fleet_core::import::ImportSourceKind::Canopy {
+        return Vec::new();
+    }
+    #[cfg(windows)]
+    let staging_buf = match std::path::absolute(staging) {
+        Ok(abs) if super::files::open_dir_no_follow(&abs).is_ok() => abs,
+        _ => return Vec::new(),
+    };
+    #[cfg(windows)]
+    let staging = staging_buf.as_path();
+    #[cfg(not(windows))]
+    if !safe_staging_path(staging) {
         return Vec::new();
     }
     let scanned: HashMap<&str, &SourceItem> = scan
@@ -775,18 +784,12 @@ pub(super) fn migrations(
         .collect()
 }
 
+#[cfg(not(windows))]
 fn safe_staging_path(staging: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        super::files::open_dir_no_follow(staging).is_ok()
-    }
-    #[cfg(not(windows))]
-    {
-        // The staging directory is `<FLEET_HOME>/imports/canopy`; reject symlinks
-        // in those three path components so a reader cannot be redirected into
-        // Canopy's data or a user's checkout.
-        staging.ancestors().take(3).all(is_real_directory)
-    }
+    // The staging directory is `<FLEET_HOME>/imports/canopy`; reject symlinks
+    // in those three path components so a reader cannot be redirected into
+    // Canopy's data or a user's checkout.
+    staging.ancestors().take(3).all(is_real_directory)
 }
 
 fn is_real_directory(path: &Path) -> bool {

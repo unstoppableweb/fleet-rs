@@ -115,6 +115,34 @@ pub(super) fn open_dir_no_follow(path: &Path) -> std::io::Result<File> {
     Ok(dir)
 }
 
+#[cfg(windows)]
+pub(super) fn open_child_dir_no_follow(parent: &File, name: &str) -> std::io::Result<File> {
+    let dir = fleet_core::win_fs::open_child_no_follow(
+        parent,
+        name.as_ref(),
+        fleet_core::win_fs::DIR_READ_ACCESS,
+        fleet_core::win_fs::SHARE_ALL,
+        fleet_core::win_fs::ChildDisposition::OpenExisting,
+        fleet_core::win_fs::ChildKind::Directory,
+    )?;
+    fleet_core::win_fs::ensure_handle_on_local_disk(&dir)?;
+    Ok(dir)
+}
+
+#[cfg(windows)]
+pub(super) fn open_child_file_no_follow(parent: &File, name: &str) -> std::io::Result<File> {
+    let file = fleet_core::win_fs::open_child_no_follow(
+        parent,
+        name.as_ref(),
+        fleet_core::win_fs::FILE_GENERIC_READ,
+        fleet_core::win_fs::SHARE_ALL,
+        fleet_core::win_fs::ChildDisposition::OpenExisting,
+        fleet_core::win_fs::ChildKind::File,
+    )?;
+    fleet_core::win_fs::ensure_handle_on_local_disk(&file)?;
+    Ok(file)
+}
+
 /// Reads `path` as JSON (at most [`MAX_JSON_BYTES`]).
 fn read_value(path: &Path) -> Result<Option<Value>, String> {
     #[cfg(windows)]

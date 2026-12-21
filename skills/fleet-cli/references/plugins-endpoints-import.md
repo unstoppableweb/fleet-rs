@@ -250,6 +250,9 @@ fleet session route <ses>                              # requests, rejections, s
 It is **read-only on Canopy** and a plan comes first.
 Discovery checks `~/.canopy` and `~/.unstoppable-code`, each with `-rc`, `-dev`
 and `-internal` variants, plus `$CANOPY_DATA_DIR` and any explicit `--from` root.
+On Windows, discovery also checks `%APPDATA%` and `%LOCALAPPDATA%`, and
+`--from` / `--canopy-home` roots must be local drive paths (UNC, device, and
+network-drive paths are refused).
 
 ```bash
 fleet import canopy                      # the plan: what Canopy holds, what fleet has, per item state

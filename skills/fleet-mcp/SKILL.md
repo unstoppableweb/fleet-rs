@@ -874,6 +874,9 @@ Use `fleet_session_set` separately for model, effort, speed or permission change
 
 Discovery checks `~/.canopy` and `~/.unstoppable-code`, each with `-rc`, `-dev`
 and `-internal` variants, plus `$CANOPY_DATA_DIR` and explicit roots.
+On Windows, discovery also checks `%APPDATA%` and `%LOCALAPPDATA%`, and
+`fleet_import_scan` and `fleet_import_apply` roots must be local drive paths
+(UNC, device, and network-drive paths are refused).
 
 1. `fleet_import_scan {}` lists Canopy data directories found on this machine (`root`,
    `label`, counts). Choose one with the user.
