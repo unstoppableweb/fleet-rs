@@ -412,6 +412,26 @@ fn exact_rollout(
         })
 }
 
+#[cfg(windows)]
+fn entry_is_reparse(entry: &std::fs::DirEntry) -> bool {
+    // On Windows, `DirEntry::metadata` reads the attributes already returned by
+    // `FindNextFileW` without issuing an extra path-based metadata syscall.
+    entry.metadata().is_ok_and(|meta| is_link_meta(&meta))
+}
+
+fn should_descend_dir(entry: &std::fs::DirEntry, kind: std::fs::FileType, depth: u8) -> bool {
+    #[cfg(not(windows))]
+    let _ = entry;
+    if !kind.is_dir() || depth >= 4 {
+        return false;
+    }
+    #[cfg(windows)]
+    if entry_is_reparse(entry) {
+        return false;
+    }
+    true
+}
+
 /// Check exact paths before the bounded search.
 pub(crate) fn find_rollout(codex_home: &Path, thread_id: &str, budget: usize) -> RolloutLookup {
     let id = match thread_id.parse::<Uuid>() {
@@ -453,8 +473,6 @@ pub(crate) fn find_rollout(codex_home: &Path, thread_id: &str, budget: usize) ->
                     unreadable.get_or_insert(root);
                     continue;
                 };
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else { continue };
                 let Ok(kind) = entry.file_type() else {
                     unreadable.get_or_insert(root);
                     continue;
@@ -462,20 +480,21 @@ pub(crate) fn find_rollout(codex_home: &Path, thread_id: &str, budget: usize) ->
                 if kind.is_symlink() {
                     continue;
                 }
-                let path = entry.path();
-                #[cfg(windows)]
-                if std::fs::symlink_metadata(&path).is_ok_and(|meta| is_link_meta(&meta)) {
-                    continue;
-                }
                 if kind.is_file() {
+                    let name = entry.file_name();
+                    let Some(name) = name.to_str() else { continue };
                     if name.len() == expected_len
                         && name.starts_with(ROLLOUT_PREFIX)
                         && name.ends_with(&suffix)
                     {
-                        return RolloutLookup::Found(path);
+                        #[cfg(windows)]
+                        if entry_is_reparse(&entry) {
+                            continue;
+                        }
+                        return RolloutLookup::Found(entry.path());
                     }
-                } else if kind.is_dir() && depth < 4 {
-                    subdirs.push(path);
+                } else if should_descend_dir(&entry, kind, depth) {
+                    subdirs.push(entry.path());
                 }
             }
             // Pushed so the lexically greatest (newest date) pops first.

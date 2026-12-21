@@ -135,17 +135,20 @@ impl EnvScope {
             .collect();
         #[cfg(windows)]
         allowed.extend(WINDOWS_ENV_NAMES.iter().map(OsString::from));
+        #[cfg(windows)]
+        let prefixes: Vec<WinEnvKey> = CODEX_ENV_PREFIXES
+            .iter()
+            .map(|p| WinEnvKey::from_str(p))
+            .collect();
         allowed.extend(present.filter(|name| {
-            let n = name.to_string_lossy();
             #[cfg(windows)]
             {
-                CODEX_ENV_PREFIXES.iter().any(|p| {
-                    n.get(..p.len())
-                        .is_some_and(|head| head.eq_ignore_ascii_case(p))
-                })
+                let key = WinEnvKey::from_os(name);
+                prefixes.iter().any(|p| key.starts_with(p))
             }
             #[cfg(not(windows))]
             {
+                let n = name.to_string_lossy();
                 CODEX_ENV_PREFIXES.iter().any(|p| n.starts_with(p))
             }
         }));
@@ -313,10 +316,47 @@ impl SpawnProfile {
     }
 }
 
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct WinEnvKey(Vec<u16>);
+
+#[cfg(windows)]
+impl WinEnvKey {
+    fn from_wide(units: &[u16]) -> Self {
+        let mut folded = Vec::with_capacity(units.len());
+        for decoded in std::char::decode_utf16(units.iter().copied()) {
+            match decoded {
+                Ok(ch) => {
+                    for upper in ch.to_uppercase() {
+                        let mut buf = [0u16; 2];
+                        folded.extend_from_slice(upper.encode_utf16(&mut buf));
+                    }
+                }
+                Err(unpaired) => folded.push(unpaired.unpaired_surrogate()),
+            }
+        }
+        Self(folded)
+    }
+
+    fn from_os(s: &std::ffi::OsStr) -> Self {
+        use std::os::windows::ffi::OsStrExt as _;
+        let units: Vec<u16> = s.encode_wide().collect();
+        Self::from_wide(&units)
+    }
+
+    fn from_str(s: &str) -> Self {
+        Self::from_os(std::ffi::OsStr::new(s))
+    }
+
+    fn starts_with(&self, prefix: &Self) -> bool {
+        self.0.starts_with(&prefix.0)
+    }
+}
+
 fn env_name_eq(a: &str, b: &str) -> bool {
     #[cfg(windows)]
     {
-        a.eq_ignore_ascii_case(b)
+        WinEnvKey::from_str(a) == WinEnvKey::from_str(b)
     }
     #[cfg(not(windows))]
     {
@@ -333,8 +373,9 @@ fn canonicalize<V>(pairs: impl IntoIterator<Item = (String, V)>) -> Vec<(String,
     map.into_iter().collect()
 }
 
-/// Canonicalizes environment edits, folding ASCII case variants on Windows so
-/// last-write-wins yields a single entry per environment variable name.
+/// Canonicalizes environment edits, folding Unicode case variants on Windows
+/// to match `fleet-proc`'s launcher key order so last-write-wins yields one
+/// entry per environment variable name.
 fn canonicalize_env(
     pairs: impl IntoIterator<Item = (String, Option<String>)>,
 ) -> Vec<(String, Option<String>)> {
@@ -342,7 +383,7 @@ fn canonicalize_env(
     {
         let mut map = std::collections::BTreeMap::new();
         for (k, v) in pairs {
-            map.insert(k.to_ascii_uppercase(), (k, v));
+            map.insert(WinEnvKey::from_str(&k), (k, v));
         }
         map.into_values().collect()
     }
@@ -1086,11 +1127,14 @@ mod tests {
                 [
                     ("other_gateway_key".to_owned(), Some("v".to_owned())),
                     ("session_var".to_owned(), Some("old".to_owned())),
+                    ("APP_\u{00E9}".to_owned(), Some("config".to_owned())),
+                    ("REMOVE_\u{00E9}".to_owned(), Some("keep".to_owned())),
                 ],
             )
             .with_session_env(vec![
                 ("FLEET_SESSION_ONLY".into(), Some("v".into())),
                 ("SESSION_VAR".into(), Some("new".into())),
+                ("app_\u{00C9}".into(), Some("session".into())),
             ]);
             assert_eq!(
                 profile
@@ -1100,12 +1144,22 @@ mod tests {
                     .collect::<Vec<_>>(),
                 vec![&("SESSION_VAR".to_owned(), Some("new".to_owned()))]
             );
+            assert_eq!(
+                profile
+                    .env()
+                    .iter()
+                    .filter(|(k, _)| k.to_uppercase() == "APP_\u{00C9}")
+                    .collect::<Vec<_>>(),
+                vec![&("app_\u{00C9}".to_owned(), Some("session".to_owned()))]
+            );
             let removals: BTreeSet<String> = [
                 "path".to_owned(),
                 SESSION_CREDENTIAL_ENV.to_ascii_lowercase(),
                 CODEX_KEY_ENV.to_ascii_lowercase(),
                 "fleet_session_only".to_owned(),
                 "OTHER_GATEWAY_KEY".to_owned(),
+                "APP_\u{00E9}".to_owned(),
+                "remove_\u{00C9}".to_owned(),
             ]
             .into_iter()
             .collect();
@@ -1117,6 +1171,22 @@ mod tests {
                     .filter(|(k, _)| k.eq_ignore_ascii_case("OTHER_GATEWAY_KEY"))
                     .collect::<Vec<_>>(),
                 vec![&("OTHER_GATEWAY_KEY".to_owned(), None)]
+            );
+            assert_eq!(
+                updated
+                    .env()
+                    .iter()
+                    .filter(|(k, _)| k.to_uppercase() == "APP_\u{00C9}")
+                    .collect::<Vec<_>>(),
+                vec![&("app_\u{00C9}".to_owned(), Some("session".to_owned()))]
+            );
+            assert_eq!(
+                updated
+                    .env()
+                    .iter()
+                    .filter(|(k, _)| k.to_uppercase() == "REMOVE_\u{00C9}")
+                    .collect::<Vec<_>>(),
+                vec![&("remove_\u{00C9}".to_owned(), None)]
             );
             for kept in [
                 "path",

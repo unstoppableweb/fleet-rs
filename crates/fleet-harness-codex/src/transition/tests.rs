@@ -411,24 +411,97 @@ fn rollout_read_accepts_hard_linked_files() {
 }
 
 #[cfg(windows)]
+#[expect(unsafe_code, reason = "Windows test-only NTFS junction ioctl")]
 fn make_ntfs_junction(link: &Path, target: &Path) -> io::Result<()> {
-    use std::os::windows::process::CommandExt as _;
-    use std::process::{Command, Stdio};
+    use std::ffi::{OsStr, c_void};
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use std::ptr;
 
-    let status = Command::new("cmd.exe")
-        .args(["/C", "mklink", "/J"])
-        .arg(link)
-        .arg(target)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(0x0800_0000)
-        .status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!("mklink /J exited with {status}")))
+    const FILE_GENERIC_WRITE: u32 = 0x4000_0000;
+    const SHARE_ALL: u32 = 0x0000_0007;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OPEN_REPARSE_POINT_AND_BACKUP: u32 = 0x0220_0000;
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            sec: *const c_void,
+            disp: u32,
+            flags: u32,
+            tmpl: *mut c_void,
+        ) -> *mut c_void;
+        fn DeviceIoControl(
+            handle: *mut c_void,
+            code: u32,
+            in_buf: *const u8,
+            in_len: u32,
+            out_buf: *mut c_void,
+            out_len: u32,
+            returned: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
     }
+
+    std::fs::create_dir(link)?;
+    let print = fleet_core::file_uri::strip_verbatim(&target.canonicalize()?.to_string_lossy());
+    let sub = format!(r"\??\{print}");
+    let sw: Vec<u16> = OsStr::new(&sub).encode_wide().collect();
+    let pw: Vec<u16> = OsStr::new(&print).encode_wide().collect();
+    let sb = u16::try_from(sw.len() * 2)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "junction target too long"))?;
+    let pb = u16::try_from(pw.len() * 2)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "junction target too long"))?;
+    let dlen = 8u16 + sb + 2 + pb + 2;
+    let mut buf = Vec::with_capacity(8 + usize::from(dlen));
+    buf.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    for word in [dlen, 0, 0, sb, sb + 2, pb] {
+        buf.extend_from_slice(&word.to_le_bytes());
+    }
+    for unit in sw.into_iter().chain(Some(0)).chain(pw).chain(Some(0)) {
+        buf.extend_from_slice(&unit.to_le_bytes());
+    }
+    let jw: Vec<u16> = link.as_os_str().encode_wide().chain(Some(0)).collect();
+    let len = u32::try_from(buf.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "reparse buffer too large"))?;
+    let mut returned = 0u32;
+    // SAFETY: `jw` is NUL-terminated UTF-16 and `buf` holds a valid
+    // REPARSE_DATA_BUFFER of `len` bytes for `FSCTL_SET_REPARSE_POINT`.
+    unsafe {
+        let raw = CreateFileW(
+            jw.as_ptr(),
+            FILE_GENERIC_WRITE,
+            SHARE_ALL,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT_AND_BACKUP,
+            ptr::null_mut(),
+        );
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let handle = OwnedHandle::from_raw_handle(raw);
+        let ok = DeviceIoControl(
+            handle.as_raw_handle(),
+            FSCTL_SET_REPARSE_POINT,
+            buf.as_ptr(),
+            len,
+            ptr::null_mut(),
+            0,
+            &raw mut returned,
+            ptr::null_mut(),
+        );
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -511,7 +584,7 @@ fn windows_rollout_lookup_and_read_reject_ntfs_junctions() {
     assert_eq!(
         probes,
         [
-            sessions,
+            sessions.clone(),
             year.clone(),
             year_home.path().join("archived_sessions")
         ]
@@ -527,6 +600,34 @@ fn windows_rollout_lookup_and_read_reject_ntfs_junctions() {
         read_seed(year_home.path(), &via_junction),
         Err(SeedError::Io(_))
     ));
+
+    // Enumeration descent skips reparse directories via cached entry metadata
+    // while descending real directories and skipping non-matching files.
+    let real_year = sessions.join("2025");
+    std::fs::create_dir(&real_year).unwrap();
+    std::fs::write(real_year.join("notes.txt"), "ignore").unwrap();
+    let real_rollout = real_year.join(format!("rollout-2025-01-01T00-00-00-{ROLLOUT_V7_ID}.jsonl"));
+    std::fs::write(&real_rollout, rollout(&lines)).unwrap();
+    let mut saw_junction = false;
+    let mut saw_real = false;
+    for entry in std::fs::read_dir(&sessions).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        if entry.path() == year {
+            saw_junction = true;
+            assert!(entry_is_reparse(&entry));
+            assert!(!should_descend_dir(&entry, kind, 0));
+        } else if entry.path() == real_year {
+            saw_real = true;
+            assert!(!entry_is_reparse(&entry));
+            assert!(should_descend_dir(&entry, kind, 0));
+        }
+    }
+    assert!(saw_junction && saw_real);
+    assert_eq!(
+        find_rollout(year_home.path(), ROLLOUT_V7_ID, 8),
+        RolloutLookup::Found(real_rollout)
+    );
 }
 
 #[test]
