@@ -40,20 +40,48 @@ const HEAD_BYTES: u64 = 64 * 1024;
 const MAX_DESCRIPTION: usize = 200;
 /// Longest skill directory name accepted (it becomes a path in a plugin).
 const MAX_SKILL_NAME: usize = 64;
+/// Most individual skipped-link warnings emitted per skill scan.
+const MAX_SKIPPED_LINK_WARNINGS: usize = 32;
 
-#[cfg(windows)]
-fn warn_refused_dir(what: &str, path: &Path, err: &std::io::Error, notes: &mut Notes) {
-    if is_symlink(path)
-        || (err.kind() == std::io::ErrorKind::PermissionDenied
-            && err.to_string().contains("reparse"))
-    {
-        notes.warn(
-            what,
-            "is a symbolic link, which fleet does not follow; skipped",
-        );
-    } else {
-        notes.warn(what, format!("could not be read ({}); skipped", err.kind()));
+#[derive(Default)]
+struct SkippedLinkWarnings {
+    emitted: usize,
+    suppressed: usize,
+}
+
+impl SkippedLinkWarnings {
+    fn warn(&mut self, what: &str, problem: &str, notes: &mut Notes) {
+        if self.emitted < MAX_SKIPPED_LINK_WARNINGS {
+            self.emitted += 1;
+            notes.warn(what, problem);
+        } else {
+            self.suppressed += 1;
+        }
     }
+
+    fn finish(self, notes: &mut Notes) {
+        if self.suppressed > 0 {
+            notes.warn(
+                "skills",
+                format!("... and {} more skipped link(s)", self.suppressed),
+            );
+        }
+    }
+}
+
+/// Escapes control characters in a path segment before writing it into a note.
+fn escape_note_segment(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() {
+            for escaped in ch.escape_default() {
+                out.push(escaped);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Reads every skill under `root`.
@@ -65,7 +93,7 @@ pub(super) fn scan(root: &Path, notes: &mut Notes) -> Vec<SourceItem> {
             Ok(handle) => handle,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
             Err(err) => {
-                warn_refused_dir("skills", &skills_dir, &err, notes);
+                super::files::warn_refused_dir("skills", &err, notes);
                 return Vec::new();
             }
         };
@@ -101,6 +129,7 @@ pub(super) fn scan(root: &Path, notes: &mut Notes) -> Vec<SourceItem> {
     let lock = read_lock(&skills_dir, notes);
     dirs.sort();
     let mut items = Vec::new();
+    let mut link_warnings = SkippedLinkWarnings::default();
     for (dir_name, dir) in dirs {
         if dir_name.starts_with('.') || is_builtin(&dir_name) {
             continue;
@@ -108,17 +137,31 @@ pub(super) fn scan(root: &Path, notes: &mut Notes) -> Vec<SourceItem> {
         #[cfg(windows)]
         let flat_v1 = !is_symlink(&dir) && {
             let skill_md = dir.join("SKILL.md");
-            is_symlink(&skill_md) || super::files::open_regular_no_follow(&skill_md).is_ok()
+            is_symlink(&skill_md) || super::files::has_regular_file_no_follow(&skill_md)
         };
         #[cfg(not(windows))]
         let flat_v1 = dir.join("SKILL.md").is_file();
         if flat_v1 {
             // Version 1 layout: the skill sits directly under `skills/`.
             let source = legacy_source(&dir_name, &lock);
-            let rel = format!("skills/{dir_name}");
-            items.extend(skill_item(&source, &dir_name, &dir, false, &rel, notes));
+            let rel = format!("skills/{}", escape_note_segment(&dir_name));
+            items.extend(skill_item(
+                &source,
+                &dir_name,
+                &dir,
+                false,
+                &rel,
+                notes,
+                &mut link_warnings,
+            ));
         } else {
-            items.extend(source_items(&dir_name, &dir, &lock, notes));
+            items.extend(source_items(
+                &dir_name,
+                &dir,
+                &lock,
+                notes,
+                &mut link_warnings,
+            ));
         }
         if items.len() >= MAX_SKILLS {
             notes.warn(
@@ -129,6 +172,7 @@ pub(super) fn scan(root: &Path, notes: &mut Notes) -> Vec<SourceItem> {
             break;
         }
     }
+    link_warnings.finish(notes);
     items
 }
 
@@ -162,7 +206,7 @@ pub(super) fn count(root: &Path) -> usize {
             let Ok(child_h) = super::files::open_child_dir_no_follow(&handle, &name) else {
                 continue;
             };
-            if super::files::open_child_file_no_follow(&child_h, "SKILL.md").is_ok() {
+            if super::files::open_child_file_attrs_no_follow(&child_h, "SKILL.md").is_ok() {
                 total += 1;
             } else {
                 let mut grand_names = Vec::new();
@@ -179,7 +223,9 @@ pub(super) fn count(root: &Path) -> usize {
                 {
                     for gname in grand_names {
                         if super::files::open_child_dir_no_follow(&child_h, &gname)
-                            .and_then(|gh| super::files::open_child_file_no_follow(&gh, "SKILL.md"))
+                            .and_then(|gh| {
+                                super::files::open_child_file_attrs_no_follow(&gh, "SKILL.md")
+                            })
                             .is_ok()
                         {
                             total += 1;
@@ -262,17 +308,25 @@ struct Source {
     origin: Option<String>,
 }
 
-fn source_items(dir_name: &str, dir: &Path, lock: &Lock, notes: &mut Notes) -> Vec<SourceItem> {
+fn source_items(
+    dir_name: &str,
+    dir: &Path,
+    lock: &Lock,
+    notes: &mut Notes,
+    link_warnings: &mut SkippedLinkWarnings,
+) -> Vec<SourceItem> {
+    let safe_dir = escape_note_segment(dir_name);
     let source_linked = is_symlink(dir);
     #[cfg(windows)]
     if source_linked {
-        notes.warn(
-            &format!("skills/{dir_name}"),
+        link_warnings.warn(
+            &format!("skills/{safe_dir}"),
             "is a symbolic link, which fleet does not follow; skipped",
+            notes,
         );
         return Vec::new();
     }
-    let rel = format!("skills/{dir_name}/source.json");
+    let rel = format!("skills/{safe_dir}/source.json");
     let meta: SourceJson = read_plain(&dir.join("source.json"), &rel, notes)
         .found()
         .unwrap_or_default();
@@ -294,7 +348,7 @@ fn source_items(dir_name: &str, dir: &Path, lock: &Lock, notes: &mut Notes) -> V
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(err) => {
             notes.warn(
-                &format!("skills/{dir_name}"),
+                &format!("skills/{safe_dir}"),
                 format!("could not be read ({}); skipped", err.kind()),
             );
             return Vec::new();
@@ -314,9 +368,11 @@ fn source_items(dir_name: &str, dir: &Path, lock: &Lock, notes: &mut Notes) -> V
                 (m.file_attributes() & fleet_core::win_fs::FILE_ATTRIBUTE_DIRECTORY) != 0
             });
             if is_link_dir || !name.eq_ignore_ascii_case("source.json") {
-                notes.warn(
-                    &format!("skills/{dir_name}/{name}"),
+                let safe_name = escape_note_segment(&name);
+                link_warnings.warn(
+                    &format!("skills/{safe_dir}/{safe_name}"),
                     "is a symbolic link, which fleet does not follow; skipped",
+                    notes,
                 );
             }
             if is_link_dir {
@@ -327,7 +383,7 @@ fn source_items(dir_name: &str, dir: &Path, lock: &Lock, notes: &mut Notes) -> V
         #[cfg(windows)]
         let has_skill_md = {
             let skill_md = path.join("SKILL.md");
-            is_symlink(&skill_md) || super::files::open_regular_no_follow(&skill_md).is_ok()
+            is_symlink(&skill_md) || super::files::has_regular_file_no_follow(&skill_md)
         };
         #[cfg(not(windows))]
         let has_skill_md = path.join("SKILL.md").is_file();
@@ -345,8 +401,17 @@ fn source_items(dir_name: &str, dir: &Path, lock: &Lock, notes: &mut Notes) -> V
                     .map(|e| e.source_url.trim().to_owned())
                     .filter(|u| !u.is_empty());
             }
-            let rel = format!("skills/{dir_name}/{name}");
-            skill_item(&source, &name, &path, source_linked, &rel, notes)
+            let safe_name = escape_note_segment(&name);
+            let rel = format!("skills/{safe_dir}/{safe_name}");
+            skill_item(
+                &source,
+                &name,
+                &path,
+                source_linked,
+                &rel,
+                notes,
+                link_warnings,
+            )
         })
         .collect()
 }
@@ -491,6 +556,7 @@ fn skill_item(
     source_linked: bool,
     rel: &str,
     scan_notes: &mut Notes,
+    link_warnings: &mut SkippedLinkWarnings,
 ) -> Option<SourceItem> {
     if !valid_skill_name(name) {
         return None;
@@ -498,10 +564,20 @@ fn skill_item(
     // ARCHITECTURE section 10: a symbolic link is not followed. The skill is
     // still listed, so the user sees why it is not importable.
     let linked = source_linked || is_symlink(dir) || is_symlink(&dir.join("SKILL.md"));
-    let head = if linked {
-        String::new()
+    let (head, descriptor_error) = if linked {
+        (String::new(), None)
     } else {
-        read_head(&dir.join("SKILL.md"), HEAD_BYTES).unwrap_or_default()
+        match read_head(&dir.join("SKILL.md"), HEAD_BYTES) {
+            Ok(head) => (head, None),
+            Err(err) => {
+                let kind = err.kind();
+                scan_notes.warn(
+                    &format!("{rel}/SKILL.md"),
+                    format!("could not be read ({kind})"),
+                );
+                (String::new(), Some(kind))
+            }
+        }
     };
     let (front, _) = parse_frontmatter(&head);
     let description = front
@@ -519,9 +595,10 @@ fn skill_item(
         count_files(dir)
     };
     if skipped_links {
-        scan_notes.warn(
+        link_warnings.warn(
             rel,
             "contains a symbolic link, which fleet does not follow; skipped",
+            scan_notes,
         );
     }
     let mut facts = vec![ImportFact::new("Source", source.label.clone())];
@@ -555,6 +632,11 @@ fn skill_item(
             "SKILL.md names it `{member}`; that is the name it has in a plugin"
         )));
     }
+    let unavailable = if linked {
+        Some("The skill is (or sits in) a symbolic link, which fleet does not follow".to_owned())
+    } else {
+        descriptor_error.map(|kind| format!("SKILL.md could not be read ({kind})"))
+    };
     Some(SourceItem {
         id: ImportItemId::new(format!("skill:{}/{name}", source.id)),
         kind: ImportItemKind::Skill,
@@ -563,9 +645,7 @@ fn skill_item(
         facts,
         notes,
         selected: true,
-        unavailable: linked.then(|| {
-            "The skill is (or sits in) a symbolic link, which fleet does not follow".to_owned()
-        }),
+        unavailable,
         intent: Intent::Skill(SkillIntent {
             plugin: wrapper_plugin(&source.id),
             plugin_description: format!("Skills imported from Canopy ({})", source.label),
@@ -937,5 +1017,163 @@ mod tests {
             }),
             "{warnings:?}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_unreadable_skill_descriptor_is_listed_and_reported() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("canopy");
+        let v2_skill = root.join("skills").join("custom%3Aapp").join("locked-v2");
+        let v1_skill = root.join("skills").join("locked-v1");
+        fs::create_dir_all(&v2_skill).unwrap();
+        fs::create_dir_all(&v1_skill).unwrap();
+        let v2_md = v2_skill.join("SKILL.md");
+        let v1_md = v1_skill.join("SKILL.md");
+        fs::write(&v2_md, "---\nname: locked-v2\n---\nbody\n").unwrap();
+        fs::write(&v1_md, "---\nname: locked-v1\n---\nbody\n").unwrap();
+
+        let _lock_v2 = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&v2_md)
+            .unwrap();
+        let _lock_v1 = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&v1_md)
+            .unwrap();
+
+        assert_eq!(count(&root), 2);
+
+        let mut notes = Notes::default();
+        let items = scan(&root, &mut notes);
+        for name in ["locked-v2", "locked-v1"] {
+            let item = items
+                .iter()
+                .find(|item| item.name == name)
+                .unwrap_or_else(|| panic!("unreadable skill {name} must stay listed"));
+            assert!(
+                item.unavailable
+                    .as_deref()
+                    .is_some_and(|why| why.contains("SKILL.md could not be read")),
+                "{name}: {:?}",
+                item.unavailable
+            );
+        }
+        let warnings: Vec<String> = notes.into_vec().into_iter().map(|n| n.text).collect();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.starts_with("skills/custom%3Aapp/locked-v2/SKILL.md: could not be read")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.starts_with("skills/locked-v1/SKILL.md: could not be read")),
+            "{warnings:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_skipped_skill_link_warnings_are_capped_with_summary() {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("canopy");
+        let source = root.join("skills").join("custom%3Aapp");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let status = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "for ($i = 0; $i -lt 40; $i++) { $n = 'link-{0:D2}' -f $i; New-Item -ItemType Junction -Path (Join-Path $env:FLEET_TEST_SRC $n) -Target $env:FLEET_TEST_TARGET | Out-Null }",
+            ])
+            .env("FLEET_TEST_SRC", &source)
+            .env("FLEET_TEST_TARGET", &outside)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()
+            .unwrap();
+        assert!(status.success(), "junction batch creation failed: {status}");
+
+        let mut notes = Notes::default();
+        let _ = scan(&root, &mut notes);
+        let warnings: Vec<String> = notes.into_vec().into_iter().map(|n| n.text).collect();
+        assert_eq!(
+            warnings.len(),
+            MAX_SKIPPED_LINK_WARNINGS + 1,
+            "{warnings:?}"
+        );
+        assert_eq!(
+            warnings.last().map(String::as_str),
+            Some("skills: ... and 8 more skipped link(s)")
+        );
+    }
+
+    #[test]
+    fn skill_note_segments_escape_control_characters() {
+        assert_eq!(
+            escape_note_segment("a\x1bb\rc\nd\0e\u{009b}f"),
+            r"a\u{1b}b\rc\nd\u{0}e\u{9b}f"
+        );
+        assert_eq!(escape_note_segment("custom%3Aapp"), "custom%3Aapp");
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            use std::process::{Command, Stdio};
+
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("canopy");
+            let source = root.join("skills").join("custom%3Aapp");
+            let outside = tmp.path().join("outside");
+            fs::create_dir_all(&source).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            let link = source.join("bad-\u{009b}-link");
+            let status = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "New-Item -ItemType Junction -Path $env:FLEET_TEST_LINK -Target $env:FLEET_TEST_TARGET | Out-Null",
+                ])
+                .env("FLEET_TEST_LINK", &link)
+                .env("FLEET_TEST_TARGET", &outside)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000)
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "New-Item -ItemType Junction failed: {status}"
+            );
+
+            let mut notes = Notes::default();
+            let _ = scan(&root, &mut notes);
+            let warnings: Vec<String> = notes.into_vec().into_iter().map(|n| n.text).collect();
+            assert!(
+                warnings.iter().any(|w| {
+                    w == r"skills/custom%3Aapp/bad-\u{9b}-link: is a symbolic link, which fleet does not follow; skipped"
+                }),
+                "{warnings:?}"
+            );
+            assert!(warnings.iter().all(|w| !w.chars().any(char::is_control)));
+        }
     }
 }

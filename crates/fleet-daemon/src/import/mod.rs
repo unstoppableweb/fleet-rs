@@ -363,13 +363,14 @@ impl ImportService {
             // even when Canopy's source scan is reused.
             let staging = self.staging_dir(kind);
             let scan = Arc::clone(&source_scan);
-            let migrations = tokio::task::spawn_blocking(move || {
-                fleet_import::canopy::mcp_migrations(&scan, &staging)
+            let (migrations, notes) = tokio::task::spawn_blocking(move || {
+                fleet_import::canopy::mcp_migrations_with_notes(&scan, &staging)
             })
             .await
             .map_err(|e| ServiceError::internal(format!("MCP migration scan failed: {e}")))?;
             let mut combined = (*source_scan).clone();
             combined.items.extend(migrations);
+            combined.notes.extend(notes);
             Ok(Arc::new(combined))
         } else {
             Ok(source_scan)
@@ -577,6 +578,85 @@ mod tests {
             err.message.contains("local drive path"),
             "unexpected error: {err}"
         );
+        kernel.deps.shutdown.cancel();
+        drop((kernel, lock));
+    }
+
+    #[tokio::test]
+    async fn windows_plan_surfaces_mcp_staging_warnings() {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let paths = Paths::new(base.path());
+        let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
+        let kernel = Kernel::open_after_sweep(
+            paths.clone(),
+            DaemonConfig {
+                vault_keys: VaultKeys::Ephemeral,
+                ..DaemonConfig::default()
+            },
+            DriverRegistry::new(),
+            Supervisor::new(),
+            RoutingConfig::default(),
+            &fleet_proc::SweepReport::default(),
+            &lock,
+        )
+        .await
+        .unwrap();
+
+        let canopy_root = base.path().join("canopy-root");
+        std::fs::create_dir_all(canopy_root.join("workspaces")).unwrap();
+        std::fs::write(
+            canopy_root.join("workspaces").join("index.json"),
+            r#"{"version":1,"workspaces":[]}"#,
+        )
+        .unwrap();
+
+        let staging = paths.home.join("imports").join("canopy");
+        let outside = base.path().join("outside-wrapper");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("import.json"),
+            r#"{"version":1,"source":"canopy","items":["mcp:s/c"]}"#,
+        )
+        .unwrap();
+        let linked = staging.join("canopy-mcp-linked");
+        let status = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "New-Item -ItemType Junction -Path $env:FLEET_TEST_LINK -Target $env:FLEET_TEST_TARGET | Out-Null",
+            ])
+            .env("FLEET_TEST_LINK", &linked)
+            .env("FLEET_TEST_TARGET", &outside)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "New-Item -ItemType Junction failed: {status}"
+        );
+
+        let plan = kernel
+            .imports
+            .scan(ImportSourceKind::Canopy, &canopy_root)
+            .await
+            .unwrap();
+        assert!(
+            plan.notes.iter().any(|n| {
+                n.text
+                    == "mcp-migrations/canopy-mcp-linked: is a symbolic link, which fleet does not follow; skipped"
+            }),
+            "{:?}",
+            plan.notes
+        );
+
         kernel.deps.shutdown.cancel();
         drop((kernel, lock));
     }

@@ -108,11 +108,42 @@ pub(super) fn open_regular_no_follow(path: &Path) -> std::io::Result<File> {
 }
 
 #[cfg(windows)]
+pub(super) fn has_regular_file_no_follow(path: &Path) -> bool {
+    let Ok(abs) = local_drive_abs(path) else {
+        return false;
+    };
+    let Ok(file) = fleet_core::win_fs::open_file_walk_no_follow(
+        &abs,
+        fleet_core::win_fs::FILE_READ_ATTRIBUTES,
+        fleet_core::win_fs::SHARE_ALL,
+    ) else {
+        return false;
+    };
+    fleet_core::win_fs::ensure_handle_on_local_disk(&file).is_ok()
+}
+
+#[cfg(windows)]
 pub(super) fn open_dir_no_follow(path: &Path) -> std::io::Result<File> {
     let abs = local_drive_abs(path)?;
     let dir = fleet_core::win_fs::open_dir_walk_no_follow(&abs)?;
     fleet_core::win_fs::ensure_handle_on_local_disk(&dir)?;
     Ok(dir)
+}
+
+#[cfg(windows)]
+pub(super) fn warn_refused_dir(what: &str, err: &std::io::Error, notes: &mut Notes) {
+    if err.kind() == std::io::ErrorKind::PermissionDenied
+        && err
+            .get_ref()
+            .is_some_and(|src| src.to_string() == "reparse point")
+    {
+        notes.warn(
+            what,
+            "is a symbolic link, which fleet does not follow; skipped",
+        );
+    } else {
+        notes.warn(what, format!("could not be read ({}); skipped", err.kind()));
+    }
 }
 
 #[cfg(windows)]
@@ -135,6 +166,20 @@ pub(super) fn open_child_file_no_follow(parent: &File, name: &str) -> std::io::R
         parent,
         name.as_ref(),
         fleet_core::win_fs::FILE_GENERIC_READ,
+        fleet_core::win_fs::SHARE_ALL,
+        fleet_core::win_fs::ChildDisposition::OpenExisting,
+        fleet_core::win_fs::ChildKind::File,
+    )?;
+    fleet_core::win_fs::ensure_handle_on_local_disk(&file)?;
+    Ok(file)
+}
+
+#[cfg(windows)]
+pub(super) fn open_child_file_attrs_no_follow(parent: &File, name: &str) -> std::io::Result<File> {
+    let file = fleet_core::win_fs::open_child_no_follow(
+        parent,
+        name.as_ref(),
+        fleet_core::win_fs::FILE_READ_ATTRIBUTES,
         fleet_core::win_fs::SHARE_ALL,
         fleet_core::win_fs::ChildDisposition::OpenExisting,
         fleet_core::win_fs::ChildKind::File,
@@ -271,17 +316,20 @@ pub(super) fn read_plain<T: DeserializeOwned>(
 }
 
 /// Reads the first `limit` bytes of a text file (front matter), lossily.
-pub(super) fn read_head(path: &Path, limit: u64) -> Option<String> {
+pub(super) fn read_head(path: &Path, limit: u64) -> std::io::Result<String> {
     #[cfg(windows)]
-    let file = open_regular_no_follow(path).ok()?;
+    let file = open_regular_no_follow(path)?;
     #[cfg(not(windows))]
-    let file = File::open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
     }
     let mut bytes = Vec::new();
-    file.take(limit).read_to_end(&mut bytes).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    file.take(limit).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Whether `path` is an existing directory (symlinks followed).

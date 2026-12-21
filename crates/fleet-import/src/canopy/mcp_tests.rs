@@ -833,3 +833,69 @@ fn windows_migrations_accepts_relative_staging_path() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].id.as_str(), "mcp_migration:canopy-mcp-files");
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_staging_refusal_classifies_ancestor_junction_and_unc_without_reopen() {
+    use std::os::windows::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+
+    let make_junction = |link: &Path, target: &Path| {
+        let status = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "New-Item -ItemType Junction -Path $env:FLEET_TEST_LINK -Target $env:FLEET_TEST_TARGET | Out-Null",
+            ])
+            .env("FLEET_TEST_LINK", link)
+            .env("FLEET_TEST_TARGET", target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "New-Item -ItemType Junction failed: {status}"
+        );
+    };
+
+    let stdio = test_item(
+        json!({"id":"s", "name":"Files", "type":"command", "command":"npx"}),
+        json!({"id":"default", "name":"default"}),
+    );
+    let scan = test_scan(vec![stdio]);
+    let temp = tempfile::tempdir().unwrap();
+
+    // Ancestor junction whose target contains a real non-link `canopy` child:
+    // classification must still report a symbolic link solely from the walk error.
+    let target_parent = temp.path().join("target-parent");
+    fs::create_dir_all(target_parent.join("canopy")).unwrap();
+    let anc_junc = temp.path().join("anc-junc");
+    make_junction(&anc_junc, &target_parent);
+    let through_anc = anc_junc.join("canopy");
+
+    let (items, notes) = super::super::mcp_migrations_with_notes(&scan, &through_anc);
+    assert!(items.is_empty());
+    assert!(
+        notes.iter().any(|n| {
+            n.text == "mcp-migrations: is a symbolic link, which fleet does not follow; skipped"
+        }),
+        "{notes:?}"
+    );
+
+    // UNC staging path is refused before open and classified without touching the network.
+    let (unc_items, unc_notes) =
+        super::super::mcp_migrations_with_notes(&scan, Path::new(r"\\192.0.2.1\share\canopy"));
+    assert!(unc_items.is_empty());
+    let expected_unc = format!(
+        "mcp-migrations: could not be read ({}); skipped",
+        std::io::ErrorKind::InvalidInput
+    );
+    assert!(
+        unc_notes.iter().any(|n| n.text == expected_unc),
+        "{unc_notes:?}"
+    );
+}

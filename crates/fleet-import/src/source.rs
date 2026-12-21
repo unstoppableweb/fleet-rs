@@ -348,13 +348,6 @@ impl Ord for WinCiPath {
 }
 
 #[cfg(windows)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum WinLabelKey {
-    Id(fleet_core::win_fs::StableFileId),
-    Path(WinCiPath),
-}
-
-#[cfg(windows)]
 fn local_path_stable_id(path: &Path) -> Option<fleet_core::win_fs::StableFileId> {
     if !is_valid_local_root(path) {
         return None;
@@ -364,22 +357,6 @@ fn local_path_stable_id(path: &Path) -> Option<fleet_core::win_fs::StableFileId>
     fleet_core::win_fs::file_identity(&file)
         .and_then(|info| info.stable_id())
         .ok()
-}
-
-#[cfg(windows)]
-fn win_label_key_with(
-    path: PathBuf,
-    resolve_id: impl FnOnce(&Path) -> Option<fleet_core::win_fs::StableFileId>,
-) -> WinLabelKey {
-    match resolve_id(&path) {
-        Some(id) => WinLabelKey::Id(id),
-        None => WinLabelKey::Path(WinCiPath(path)),
-    }
-}
-
-#[cfg(windows)]
-fn win_label_key(path: PathBuf) -> WinLabelKey {
-    win_label_key_with(path, local_path_stable_id)
 }
 
 /// The names a tool's user gave worktrees, by checkout directory.
@@ -397,20 +374,40 @@ pub struct WorktreeLabels {
 ///
 /// Existing local checkouts are keyed by stable file identity so distinct
 /// case-sensitive NTFS directories stay separate while case-insensitive
-/// aliases resolve to the same entry. Missing or non-local paths fall back
-/// to case-insensitive path keys.
+/// aliases resolve to the same entry. Missing or non-local paths use
+/// case-insensitive path keys and stay findable if the directory appears
+/// later at the same path.
 #[cfg(windows)]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct WorktreeLabels {
-    by_path: BTreeMap<WinLabelKey, WorktreeLabel>,
+    by_id: BTreeMap<fleet_core::win_fs::StableFileId, (PathBuf, WorktreeLabel)>,
+    id_by_path: BTreeMap<WinCiPath, Vec<fleet_core::win_fs::StableFileId>>,
+    by_path: BTreeMap<WinCiPath, WorktreeLabel>,
 }
+
+#[cfg(windows)]
+impl PartialEq for WorktreeLabels {
+    fn eq(&self, other: &Self) -> bool {
+        self.by_path == other.by_path
+            && self.by_id.len() == other.by_id.len()
+            && self.by_id.iter().all(|(id, (_, label))| {
+                other
+                    .by_id
+                    .get(id)
+                    .is_some_and(|(_, other_label)| label == other_label)
+            })
+    }
+}
+
+#[cfg(windows)]
+impl Eq for WorktreeLabels {}
 
 impl WorktreeLabels {
     /// Records a label for a checkout directory.
     pub fn insert(&mut self, path: PathBuf, label: WorktreeLabel) {
         #[cfg(windows)]
         {
-            self.by_path.insert(win_label_key(path), label);
+            self.insert_with(path, label, local_path_stable_id);
         }
         #[cfg(not(windows))]
         {
@@ -423,11 +420,7 @@ impl WorktreeLabels {
     pub fn get(&self, path: &Path) -> Option<&WorktreeLabel> {
         #[cfg(windows)]
         {
-            let key = match local_path_stable_id(path) {
-                Some(id) => WinLabelKey::Id(id),
-                None => WinLabelKey::Path(WinCiPath(path.to_path_buf())),
-            };
-            self.by_path.get(&key)
+            self.get_with(path, local_path_stable_id)
         }
         #[cfg(not(windows))]
         {
@@ -435,38 +428,142 @@ impl WorktreeLabels {
         }
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     fn insert_with(
         &mut self,
         path: PathBuf,
         label: WorktreeLabel,
-        resolve_id: impl FnOnce(&Path) -> Option<fleet_core::win_fs::StableFileId>,
+        mut resolve_id: impl FnMut(&Path) -> Option<fleet_core::win_fs::StableFileId>,
     ) {
-        self.by_path
-            .insert(win_label_key_with(path, resolve_id), label);
+        let id = resolve_id(&path);
+        let path_key = WinCiPath(path.clone());
+        self.by_path.remove(&path_key);
+
+        if let Some(prev_ids) = self.id_by_path.get_mut(&path_key) {
+            let mut keep = Vec::with_capacity(prev_ids.len());
+            for old_id in prev_ids.drain(..) {
+                if Some(old_id) == id {
+                    keep.push(old_id);
+                    continue;
+                }
+                let still_bound = self
+                    .by_id
+                    .get(&old_id)
+                    .is_some_and(|(old_path, _)| resolve_id(old_path) == Some(old_id));
+                if still_bound {
+                    keep.push(old_id);
+                } else {
+                    self.by_id.remove(&old_id);
+                }
+            }
+            if keep.is_empty() {
+                self.id_by_path.remove(&path_key);
+            } else {
+                *prev_ids = keep;
+            }
+        }
+
+        match id {
+            Some(id) => {
+                if let Some((old_path, _)) = self.by_id.insert(id, (path, label)) {
+                    let old_key = WinCiPath(old_path);
+                    if old_key != path_key
+                        && let Some(bucket) = self.id_by_path.get_mut(&old_key)
+                    {
+                        bucket.retain(|&candidate| candidate != id);
+                        if bucket.is_empty() {
+                            self.id_by_path.remove(&old_key);
+                        }
+                    }
+                }
+                let bucket = self.id_by_path.entry(path_key).or_default();
+                if !bucket.contains(&id) {
+                    bucket.push(id);
+                }
+            }
+            None => {
+                self.by_path.insert(path_key, label);
+            }
+        }
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     fn get_with(
         &self,
         path: &Path,
-        resolve_id: impl FnOnce(&Path) -> Option<fleet_core::win_fs::StableFileId>,
+        mut resolve_id: impl FnMut(&Path) -> Option<fleet_core::win_fs::StableFileId>,
     ) -> Option<&WorktreeLabel> {
-        self.by_path
-            .get(&win_label_key_with(path.to_path_buf(), resolve_id))
+        if self.is_empty() {
+            return None;
+        }
+        let path_key = WinCiPath(path.to_path_buf());
+        if self.by_id.is_empty() {
+            return self.by_path.get(&path_key);
+        }
+        if let Some(id) = resolve_id(path) {
+            if let Some((_, label)) = self.by_id.get(&id) {
+                return Some(label);
+            }
+            if let Some(label) = self.by_path.get(&path_key) {
+                return Some(label);
+            }
+            if let Some(prev_ids) = self.id_by_path.get(&path_key) {
+                for &old_id in prev_ids {
+                    if let Some((old_path, label)) = self.by_id.get(&old_id)
+                        && resolve_id(old_path) == Some(id)
+                    {
+                        return Some(label);
+                    }
+                }
+            }
+            None
+        } else {
+            self.by_path.get(&path_key)
+        }
     }
 
     /// Folds `other` in; a label already here wins.
     pub fn merge(&mut self, other: Self) {
-        for (path, label) in other.by_path {
-            self.by_path.entry(path).or_insert(label);
+        #[cfg(windows)]
+        {
+            for (id, (path, label)) in other.by_id {
+                if self.by_id.contains_key(&id) {
+                    continue;
+                }
+                let path_key = WinCiPath(path.clone());
+                let label = self.by_path.remove(&path_key).unwrap_or(label);
+                self.by_id.insert(id, (path, label));
+                let bucket = self.id_by_path.entry(path_key).or_default();
+                if !bucket.contains(&id) {
+                    bucket.push(id);
+                }
+            }
+            for (path_key, label) in other.by_path {
+                if self.id_by_path.contains_key(&path_key) {
+                    continue;
+                }
+                self.by_path.entry(path_key).or_insert(label);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            for (path, label) in other.by_path {
+                self.by_path.entry(path).or_insert(label);
+            }
         }
     }
 
     /// How many checkouts have a label.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.by_path.len()
+        #[cfg(windows)]
+        {
+            self.by_id.len() + self.by_path.len()
+        }
+        #[cfg(not(windows))]
+        {
+            self.by_path.len()
+        }
     }
 
     /// Whether no checkout has a label.
@@ -718,8 +815,8 @@ mod tests {
         real_labels.insert(verbatim_trailing, l1.clone());
         real_labels.insert(dir_b.clone(), l2.clone());
         assert_eq!(real_labels.len(), 2);
-        assert!(real_labels.by_path.contains_key(&WinLabelKey::Id(id_a)));
-        assert!(real_labels.by_path.contains_key(&WinLabelKey::Id(id_b)));
+        assert!(real_labels.by_id.contains_key(&id_a));
+        assert!(real_labels.by_id.contains_key(&id_b));
         assert_eq!(real_labels.get(&dir_a), Some(&l1));
         assert_eq!(
             real_labels.get(Path::new(&dir_a.to_string_lossy().to_ascii_uppercase())),
@@ -817,10 +914,74 @@ mod tests {
         let label = WorktreeLabel::fit("alpha").unwrap();
         let mut labels = WorktreeLabels::default();
         labels.insert(real_target.clone(), label.clone());
-        assert!(labels.by_path.contains_key(&WinLabelKey::Id(real_id)));
+        assert!(labels.by_id.contains_key(&real_id));
         assert_eq!(labels.get(&real_target), Some(&label));
         assert_eq!(labels.get(&leaf_junction), None);
         assert_eq!(labels.get(&under_ancestor), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_worktree_labels_empty_map_skips_identity_probe() {
+        let empty = WorktreeLabels::default();
+        let mut probes = 0usize;
+        let got = empty.get_with(Path::new(r"C:\Dev\Repo"), |_| {
+            probes += 1;
+            Some((1, 1))
+        });
+        assert_eq!(got, None);
+        assert_eq!(probes, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_worktree_labels_keep_cached_labels_across_recreation_and_evict_replaced_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let other_live = tmp.path().join("OtherLive");
+        std::fs::create_dir(&other_live).unwrap();
+        let recreated = tmp.path().join("Recreated");
+
+        let l_other = WorktreeLabel::fit("other").unwrap();
+        let l_first = WorktreeLabel::fit("first").unwrap();
+        let l_second = WorktreeLabel::fit("second").unwrap();
+
+        // (a) Absent checkout cached by path remains findable after creation on disk,
+        // even when other live identity-keyed entries are present.
+        let mut labels = WorktreeLabels::default();
+        labels.insert(other_live, l_other);
+        labels.insert(recreated.clone(), l_first.clone());
+        assert_eq!(labels.len(), 2);
+        assert_eq!(labels.by_id.len(), 1);
+        assert_eq!(labels.by_path.len(), 1);
+
+        std::fs::create_dir(&recreated).unwrap();
+        let id_first = local_path_stable_id(&recreated).expect("recreated dir has stable id");
+        assert_eq!(labels.get(&recreated), Some(&l_first));
+        assert_eq!(
+            labels.get(Path::new(&recreated.to_string_lossy().to_ascii_uppercase())),
+            Some(&l_first)
+        );
+
+        // Re-inserting after creation migrates from path-keyed to identity-keyed without duplicating.
+        labels.insert(recreated.clone(), l_first.clone());
+        assert_eq!(labels.len(), 2);
+        assert_eq!(labels.by_id.len(), 2);
+        assert_eq!(labels.by_path.len(), 0);
+        assert!(labels.by_id.contains_key(&id_first));
+
+        // (b) Replacing a live checkout at the same path keeps lookup working and
+        // evicts the replaced identity on re-insert.
+        std::fs::remove_dir(&recreated).unwrap();
+        std::fs::create_dir(&recreated).unwrap();
+        let id_second = local_path_stable_id(&recreated).expect("replacement dir has stable id");
+        assert_ne!(id_first, id_second);
+        assert_eq!(labels.get(&recreated), Some(&l_first));
+
+        labels.insert(recreated.clone(), l_second.clone());
+        assert_eq!(labels.len(), 2);
+        assert!(!labels.by_id.contains_key(&id_first));
+        assert!(labels.by_id.contains_key(&id_second));
+        assert_eq!(labels.get(&recreated), Some(&l_second));
     }
 
     #[cfg(windows)]

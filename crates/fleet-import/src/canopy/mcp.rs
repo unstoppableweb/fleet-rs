@@ -40,28 +40,13 @@ const MAX_SERVER_NAME: usize = 64;
 /// Longest source wrapper name used to distinguish colliding configurations.
 const MAX_PLUGIN_NAME: usize = 64;
 
-#[cfg(windows)]
-fn warn_refused_dir(what: &str, path: &Path, err: &std::io::Error, notes: &mut Notes) {
-    if fs::symlink_metadata(path).is_ok_and(|m| is_link_meta(&m))
-        || (err.kind() == std::io::ErrorKind::PermissionDenied
-            && err.to_string().contains("reparse"))
-    {
-        notes.warn(
-            what,
-            "is a symbolic link, which fleet does not follow; skipped",
-        );
-    } else {
-        notes.warn(what, format!("could not be read ({}); skipped", err.kind()));
-    }
-}
-
 /// Reads every MCP server under `root`.
 pub(super) fn scan(root: &Path, notes: &mut Notes) -> Vec<SourceItem> {
     let dir = root.join("mcp-servers");
     #[cfg(windows)]
     if let Err(err) = super::files::open_dir_no_follow(&dir) {
         if err.kind() != std::io::ErrorKind::NotFound {
-            warn_refused_dir("mcp-servers", &dir, &err, notes);
+            super::files::warn_refused_dir("mcp-servers", &err, notes);
         }
         return Vec::new();
     }
@@ -775,7 +760,7 @@ pub(super) fn migrations_with_notes(
             Ok(_) => abs,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
             Err(err) => {
-                warn_refused_dir("mcp-migrations", &abs, &err, notes);
+                super::files::warn_refused_dir("mcp-migrations", &err, notes);
                 return Vec::new();
             }
         },

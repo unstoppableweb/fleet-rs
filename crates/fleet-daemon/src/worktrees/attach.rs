@@ -227,13 +227,44 @@ impl Inner {
             .collect()
             .await;
 
-        // What other tools call the new checkouts, read before the lock is
-        // taken (a read of a few small files at most, and kept for a while).
-        let hints = if checked.iter().any(|c| matches!(c, Ok(Checked::New(_)))) {
-            Some(self.label_hints.labels().await)
-        } else {
-            None
-        };
+        // What other tools call the new checkouts, resolved before the lock is
+        // taken and off the async worker thread (a read of a few small files at
+        // most, kept for a while).
+        let mut checked = checked;
+        let needs_hint = items
+            .iter()
+            .zip(&checked)
+            .any(|(item, c)| item.label.is_none() && matches!(c, Ok(Checked::New(_))));
+        if needs_hint {
+            let hints = self.label_hints.labels().await;
+            if !hints.is_empty() {
+                let paths: Vec<(usize, PathBuf)> = items
+                    .iter()
+                    .zip(&checked)
+                    .enumerate()
+                    .filter_map(|(i, (item, c))| match c {
+                        Ok(Checked::New(new)) if item.label.is_none() => {
+                            Some((i, new.canonical.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if let Ok(resolved) = tokio::task::spawn_blocking(move || {
+                    paths
+                        .into_iter()
+                        .filter_map(|(i, path)| hints.get(&path).cloned().map(|label| (i, label)))
+                        .collect::<Vec<_>>()
+                })
+                .await
+                {
+                    for (i, label) in resolved {
+                        if let Ok(Checked::New(new)) = &mut checked[i] {
+                            new.label = Some(label);
+                        }
+                    }
+                }
+            }
+        }
 
         let _guard = self.attach_lock.lock().await;
         let mut outcomes: Vec<Option<AttachOutcome>> = vec![None; items.len()];
@@ -248,11 +279,9 @@ impl Inner {
                     continue;
                 }
                 Ok(Checked::New(mut new)) => {
-                    new.label = item.label.clone().or_else(|| {
-                        hints
-                            .as_ref()
-                            .and_then(|hints| hints.get(&new.canonical).cloned())
-                    });
+                    if let Some(label) = item.label.clone() {
+                        new.label = Some(label);
+                    }
                     new
                 }
                 Ok(Checked::Tracked(canonical)) => {
