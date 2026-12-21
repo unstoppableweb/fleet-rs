@@ -2,12 +2,16 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use fleet_core::SessionId;
 use fleet_core::file_lock::FileLock;
 
 use super::{STAGED, directory::Directory};
+
+const STOP_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const STOP_LOCK_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
+const STOP_LOCK_MAX_BACKOFF: Duration = Duration::from_millis(10);
 
 pub(super) struct Root {
     home: Directory,
@@ -114,38 +118,87 @@ impl Folder {
         clean_files(staged, &self.root.dir, eligible, bound)
     }
 
-    pub(super) fn stop(&mut self) -> io::Result<()> {
+    fn try_stop(&mut self) -> io::Result<bool> {
         if self.staged.is_none() {
             if self.lock.is_none() {
-                let Some(lock) = self.dir.lock_staged_exclusive_if_present()? else {
-                    return Ok(());
-                };
-                self.lock = Some(lock);
+                match self.dir.try_lock_staged_exclusive_if_present() {
+                    Ok(Some(lock)) => self.lock = Some(lock),
+                    Ok(None) => return Ok(true),
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                    Err(err) => return Err(err),
+                }
             }
             self.verify()?;
             let Some(staged) = optional_staged_directory(&self.dir)? else {
-                return Ok(());
+                return Ok(true);
             };
             #[cfg(unix)]
             staged.require_private()?;
-            return clear_staged_dir(&self.dir, &self.root.dir, Some(staged), || self.verify());
+            clear_staged_dir(&self.dir, &self.root.dir, Some(staged), || self.verify())?;
+            return Ok(true);
         }
         if self.lock.is_none() {
-            self.lock = Some(self.dir.lock_staged_exclusive()?);
+            match self.dir.try_lock_staged_exclusive() {
+                Ok(lock) => self.lock = Some(lock),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(err) => return Err(err),
+            }
         }
         self.verify()?;
         let Some(staged) = self.staged.take() else {
-            return Ok(());
+            return Ok(true);
         };
         match self.dir.verify_child(STAGED.as_ref(), &staged) {
             Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(true),
             Err(err) => {
                 self.staged = Some(staged);
                 return Err(err);
             }
         }
-        clear_staged_dir(&self.dir, &self.root.dir, Some(staged), || self.verify())
+        clear_staged_dir(&self.dir, &self.root.dir, Some(staged), || self.verify())?;
+        Ok(true)
+    }
+
+    pub(super) async fn stop(self) -> io::Result<Self> {
+        self.stop_within(
+            STOP_LOCK_TIMEOUT,
+            #[cfg(test)]
+            || {},
+        )
+        .await
+    }
+
+    async fn stop_within(
+        mut self,
+        timeout: Duration,
+        #[cfg(test)] mut on_contended: impl FnMut(),
+    ) -> io::Result<Self> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut delay = STOP_LOCK_INITIAL_BACKOFF;
+        loop {
+            let (next, result) = tokio::task::spawn_blocking(move || {
+                let result = self.try_stop();
+                (self, result)
+            })
+            .await
+            .map_err(|err| io::Error::other(format!("attachment cleanup task: {err}")))?;
+            self = next;
+            if result? {
+                return Ok(self);
+            }
+            #[cfg(test)]
+            on_contended();
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "timed out waiting for staged attachment lock",
+                ));
+            }
+            tokio::time::sleep(delay.min(deadline - now)).await;
+            delay = (delay * 2).min(STOP_LOCK_MAX_BACKOFF);
+        }
     }
 
     pub(super) fn discard(mut self) -> io::Result<()> {
@@ -396,8 +449,8 @@ mod tests {
         assert!(sess_b.path.join(STAGED).join("keep.txt").exists());
     }
 
-    #[test]
-    fn orphan_with_regular_staged_file_is_swept() {
+    #[tokio::test]
+    async fn orphan_with_regular_staged_file_is_swept() {
         let base = tempfile::tempdir().unwrap();
         let sid = SessionId::new();
         let sess = Directory::session(base.path(), sid).unwrap();
@@ -410,15 +463,15 @@ mod tests {
         let mut folder = root.folder(sid).unwrap();
         assert!(folder.staged.is_none());
         folder.expire(SystemTime::now()).unwrap();
-        folder.stop().unwrap();
+        let folder = folder.stop().await.unwrap();
         #[cfg(windows)]
         assert!(!sess_path.join(".staged.lock").exists());
         folder.discard().unwrap();
         assert!(!sess_path.exists());
     }
 
-    #[test]
-    fn cleanup_routes_skip_while_shared_staging_lock_held() {
+    #[tokio::test]
+    async fn cleanup_routes_skip_while_shared_staging_lock_held() {
         let base = tempfile::tempdir().unwrap();
         let sid = SessionId::new();
         let sess = Directory::session(base.path(), sid).unwrap();
@@ -450,7 +503,7 @@ mod tests {
         assert_eq!(std::fs::read(&note_path).unwrap(), b"upload");
 
         drop((shared, sess));
-        root.folder(sid).unwrap().stop().unwrap();
+        root.folder(sid).unwrap().stop().await.unwrap();
         assert!(!note_path.exists());
         root.folder(sid).unwrap().discard().unwrap();
         assert!(!sess_path.exists());
@@ -458,82 +511,163 @@ mod tests {
 
     #[test]
     fn stop_waits_for_shared_staging_lock_and_rechecks_staged_identity() {
-        use std::sync::mpsc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::sync::Notify;
 
-        // 1. Contended staged directory: stop waits for the shared lock and clears all files.
-        let base = tempfile::tempdir().unwrap();
-        let sid = SessionId::new();
-        let sess = Directory::session(base.path(), sid).unwrap();
-        let staged = sess.child(STAGED).unwrap();
-        let mut f = staged.create("first.txt").unwrap();
-        std::io::Write::write_all(&mut f, b"first").unwrap();
-        let first_path = staged.path.join("first.txt");
-        let second_path = staged.path.join("second.txt");
-        let staged_path = staged.path.clone();
-        drop(f);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
 
-        let shared = sess.try_lock_staged_shared().unwrap();
-        let root = Arc::new(Root::open(base.path()).unwrap());
-        let mut folder = root.folder(sid).unwrap();
-        let (ready_tx, ready_rx) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            ready_tx.send(()).unwrap();
-            folder.stop()
+        rt.block_on(async {
+            // 1. Contended staged directory: stop releases the single blocking worker
+            //    on contention, retries after release, and clears all staged files.
+            let base = tempfile::tempdir().unwrap();
+            let sid = SessionId::new();
+            let sess = Directory::session(base.path(), sid).unwrap();
+            let staged = sess.child(STAGED).unwrap();
+            let mut f = staged.create("first.txt").unwrap();
+            std::io::Write::write_all(&mut f, b"first").unwrap();
+            let first_path = staged.path.join("first.txt");
+            let second_path = staged.path.join("second.txt");
+            let staged_path = staged.path.clone();
+            drop(f);
+
+            let shared = sess.try_lock_staged_shared().unwrap();
+            let root = Arc::new(Root::open(base.path()).unwrap());
+            let folder = root.folder(sid).unwrap();
+            let contended = Arc::new(Notify::new());
+            let seen = Arc::new(AtomicBool::new(false));
+            let notify = Arc::clone(&contended);
+            let flag = Arc::clone(&seen);
+            let worker = tokio::spawn(async move {
+                folder
+                    .stop_within(STOP_LOCK_TIMEOUT, move || {
+                        if !flag.swap(true, Ordering::SeqCst) {
+                            notify.notify_one();
+                        }
+                    })
+                    .await
+            });
+            contended.notified().await;
+            assert!(seen.load(Ordering::SeqCst));
+            tokio::task::spawn_blocking(move || {
+                let mut f2 = staged.create("second.txt").unwrap();
+                std::io::Write::write_all(&mut f2, b"second").unwrap();
+                drop((f2, staged, shared, sess));
+            })
+            .await
+            .unwrap();
+            worker.await.unwrap().unwrap();
+            assert!(!first_path.exists());
+            assert!(!second_path.exists());
+            assert!(!staged_path.exists());
+
+            // 2. Swapped staged directory while stop waits: identity recheck fails
+            //    with the specific directory-changed error and leaves replacement intact.
+            let sid_swap = SessionId::new();
+            let sess_swap = Directory::session(base.path(), sid_swap).unwrap();
+            let orig_staged = sess_swap.child(STAGED).unwrap();
+            let orig_path = orig_staged.path.clone();
+            let aside_path = sess_swap.path.join("aside-staged");
+            drop(orig_staged);
+
+            let shared_swap = sess_swap.try_lock_staged_shared().unwrap();
+            let folder_swap = root.folder(sid_swap).unwrap();
+            let swap_contended = Arc::new(Notify::new());
+            let swap_seen = Arc::new(AtomicBool::new(false));
+            let swap_notify = Arc::clone(&swap_contended);
+            let swap_flag = Arc::clone(&swap_seen);
+            let swap_worker = tokio::spawn(async move {
+                folder_swap
+                    .stop_within(STOP_LOCK_TIMEOUT, move || {
+                        if !swap_flag.swap(true, Ordering::SeqCst) {
+                            swap_notify.notify_one();
+                        }
+                    })
+                    .await
+            });
+            swap_contended.notified().await;
+            assert!(swap_seen.load(Ordering::SeqCst));
+            let keep_path = tokio::task::spawn_blocking(move || {
+                std::fs::rename(&orig_path, &aside_path).unwrap();
+                let replacement = sess_swap.child(STAGED).unwrap();
+                let mut keep = replacement.create("keep.txt").unwrap();
+                std::io::Write::write_all(&mut keep, b"swapped").unwrap();
+                let keep_path = replacement.path.join("keep.txt");
+                drop((keep, replacement, shared_swap, sess_swap));
+                keep_path
+            })
+            .await
+            .unwrap();
+            let swap_err = swap_worker.await.unwrap().map(|_| ()).unwrap_err();
+            assert_eq!(swap_err.kind(), io::ErrorKind::Other);
+            assert_eq!(swap_err.to_string(), "attachment directory changed");
+            assert_eq!(std::fs::read(&keep_path).unwrap(), b"swapped");
+
+            // 3. Staged directory created while stop waits on a held shared lock is cleared.
+            let sid_late = SessionId::new();
+            let sess_late = Directory::session(base.path(), sid_late).unwrap();
+            let shared_late = sess_late.try_lock_staged_shared().unwrap();
+            let folder_late = root.folder(sid_late).unwrap();
+            assert!(folder_late.staged.is_none());
+            let late_contended = Arc::new(Notify::new());
+            let late_seen = Arc::new(AtomicBool::new(false));
+            let late_notify = Arc::clone(&late_contended);
+            let late_flag = Arc::clone(&late_seen);
+            let late_worker = tokio::spawn(async move {
+                folder_late
+                    .stop_within(STOP_LOCK_TIMEOUT, move || {
+                        if !late_flag.swap(true, Ordering::SeqCst) {
+                            late_notify.notify_one();
+                        }
+                    })
+                    .await
+            });
+            late_contended.notified().await;
+            assert!(late_seen.load(Ordering::SeqCst));
+            let (late_path, late_dir) = tokio::task::spawn_blocking(move || {
+                let late_staged = sess_late.child(STAGED).unwrap();
+                let late_path = late_staged.path.join("late.txt");
+                let late_dir = late_staged.path.clone();
+                let mut late_file = late_staged.create("late.txt").unwrap();
+                std::io::Write::write_all(&mut late_file, b"late").unwrap();
+                drop((late_file, late_staged, shared_late, sess_late));
+                (late_path, late_dir)
+            })
+            .await
+            .unwrap();
+            late_worker.await.unwrap().unwrap();
+            assert!(!late_path.exists());
+            assert!(!late_dir.exists());
+
+            // 4. Bounded wait: returns WouldBlock when the shared lock does not release.
+            let sid_bound = SessionId::new();
+            let sess_bound = Directory::session(base.path(), sid_bound).unwrap();
+            let bound_staged = sess_bound.child(STAGED).unwrap();
+            let mut bound_file = bound_staged.create("still.txt").unwrap();
+            std::io::Write::write_all(&mut bound_file, b"held").unwrap();
+            let bound_path = bound_staged.path.join("still.txt");
+            drop((bound_file, bound_staged));
+            let _shared_bound = sess_bound.try_lock_staged_shared().unwrap();
+            let folder_bound = root.folder(sid_bound).unwrap();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&attempts);
+            let bound_err = folder_bound
+                .stop_within(Duration::from_millis(25), move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                })
+                .await
+                .map(|_| ())
+                .unwrap_err();
+            assert_eq!(bound_err.kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(
+                bound_err.to_string(),
+                "timed out waiting for staged attachment lock"
+            );
+            assert!(attempts.load(Ordering::SeqCst) >= 1);
+            assert_eq!(std::fs::read(&bound_path).unwrap(), b"held");
         });
-        ready_rx.recv().unwrap();
-        let mut f2 = staged.create("second.txt").unwrap();
-        std::io::Write::write_all(&mut f2, b"second").unwrap();
-        drop((f2, staged, shared, sess));
-        worker.join().unwrap().unwrap();
-        assert!(!first_path.exists());
-        assert!(!second_path.exists());
-        assert!(!staged_path.exists());
-
-        // 2. Swapped staged directory while stop waits: identity recheck refuses removal.
-        let sid_swap = SessionId::new();
-        let sess_swap = Directory::session(base.path(), sid_swap).unwrap();
-        let orig_staged = sess_swap.child(STAGED).unwrap();
-        let orig_path = orig_staged.path.clone();
-        let aside_path = sess_swap.path.join("aside-staged");
-        drop(orig_staged);
-
-        let shared_swap = sess_swap.try_lock_staged_shared().unwrap();
-        let mut folder_swap = root.folder(sid_swap).unwrap();
-        let (swap_ready_tx, swap_ready_rx) = mpsc::channel();
-        let swap_worker = std::thread::spawn(move || {
-            swap_ready_tx.send(()).unwrap();
-            folder_swap.stop()
-        });
-        swap_ready_rx.recv().unwrap();
-        std::fs::rename(&orig_path, &aside_path).unwrap();
-        let replacement = sess_swap.child(STAGED).unwrap();
-        let mut keep = replacement.create("keep.txt").unwrap();
-        std::io::Write::write_all(&mut keep, b"swapped").unwrap();
-        let keep_path = replacement.path.join("keep.txt");
-        drop((keep, replacement, shared_swap, sess_swap));
-        assert!(swap_worker.join().unwrap().is_err());
-        assert_eq!(std::fs::read(&keep_path).unwrap(), b"swapped");
-
-        // 3. Staged directory created while stop waits on a held shared lock is cleared.
-        let sid_late = SessionId::new();
-        let sess_late = Directory::session(base.path(), sid_late).unwrap();
-        let shared_late = sess_late.try_lock_staged_shared().unwrap();
-        let mut folder_late = root.folder(sid_late).unwrap();
-        assert!(folder_late.staged.is_none());
-        let (late_ready_tx, late_ready_rx) = mpsc::channel();
-        let late_worker = std::thread::spawn(move || {
-            late_ready_tx.send(()).unwrap();
-            folder_late.stop()
-        });
-        late_ready_rx.recv().unwrap();
-        let late_staged = sess_late.child(STAGED).unwrap();
-        let late_path = late_staged.path.join("late.txt");
-        let late_dir = late_staged.path.clone();
-        let mut late_file = late_staged.create("late.txt").unwrap();
-        std::io::Write::write_all(&mut late_file, b"late").unwrap();
-        drop((late_file, late_staged, shared_late, sess_late));
-        late_worker.join().unwrap().unwrap();
-        assert!(!late_path.exists());
-        assert!(!late_dir.exists());
     }
 }

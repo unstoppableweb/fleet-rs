@@ -823,14 +823,19 @@ impl Attachments {
     /// Removes `session`'s uploads that were never sent (it stopped).
     pub async fn discard_staged(&self, session: SessionId) {
         let store = self.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            cleanup_ok(
-                store
-                    .cleanup_root()
-                    .and_then(|root| root.folder(session)?.stop()),
-            )
+        let folder = match tokio::task::spawn_blocking(move || {
+            store.cleanup_root()?.folder(session)
         })
-        .await;
+        .await
+        {
+            Ok(Ok(folder)) => folder,
+            Ok(Err(error)) => {
+                let _ = cleanup_ok(Err(error));
+                return;
+            }
+            Err(_) => return,
+        };
+        let _ = cleanup_ok(folder.stop().await.map(|_| ()));
     }
 
     pub(crate) async fn staged_uploads(
@@ -1349,12 +1354,12 @@ mod tests {
             .stage_local(session, "note".into(), vec![1])
             .await
             .unwrap();
-        let mut folder = store
+        let folder = store
             .cleanup_root()
             .unwrap()
             .folder_for_discard(session)
             .unwrap();
-        folder.stop().unwrap();
+        let folder = folder.stop().await.unwrap();
         let files = || Some(vec![AttachmentRequest::new(&upload.path)]);
         let busy = store
             .staged_uploads_local(session, files())

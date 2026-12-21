@@ -353,15 +353,10 @@ impl Directory {
         Ok(FileLock::adopt(Arc::clone(&self.fd)))
     }
 
-    pub(super) fn lock_staged_exclusive(&self) -> io::Result<FileLock<Arc<File>>> {
-        self.fd.lock()?;
-        Ok(FileLock::adopt(Arc::clone(&self.fd)))
-    }
-
-    pub(super) fn lock_staged_exclusive_if_present(
+    pub(super) fn try_lock_staged_exclusive_if_present(
         &self,
     ) -> io::Result<Option<FileLock<Arc<File>>>> {
-        self.lock_staged_exclusive().map(Some)
+        self.try_lock_staged_exclusive().map(Some)
     }
 }
 
@@ -563,55 +558,39 @@ impl Directory {
             .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))
     }
 
-    fn lock_staged(&self, exclusive: bool, blocking: bool) -> io::Result<FileLock<Arc<File>>> {
-        for _ in 0..3 {
-            let file = self.open_staged_lock()?;
-            let locked_id = w::file_identity(&file)?.stable_id()?;
-            match (exclusive, blocking) {
-                (true, true) => file.lock()?,
-                (true, false) => file.try_lock()?,
-                (false, _) => file.try_lock_shared()?,
-            }
-            let lock = FileLock::adopt(Arc::new(file));
-            match self.recheck_staged_lock_id(locked_id) {
-                Ok(()) => return Ok(lock),
-                Err(err) if blocking && err.kind() == io::ErrorKind::WouldBlock => {}
-                Err(err) => return Err(err),
-            }
+    fn try_lock_staged(&self, exclusive: bool) -> io::Result<FileLock<Arc<File>>> {
+        let file = self.open_staged_lock()?;
+        let locked_id = w::file_identity(&file)?.stable_id()?;
+        if exclusive {
+            file.try_lock()?;
+        } else {
+            file.try_lock_shared()?;
         }
-        Err(io::Error::from(io::ErrorKind::WouldBlock))
+        let lock = FileLock::adopt(Arc::new(file));
+        self.recheck_staged_lock_id(locked_id)?;
+        Ok(lock)
     }
 
     pub(super) fn try_lock_staged_shared(&self) -> io::Result<FileLock<Arc<File>>> {
-        self.lock_staged(false, false)
+        self.try_lock_staged(false)
     }
 
     pub(super) fn try_lock_staged_exclusive(&self) -> io::Result<FileLock<Arc<File>>> {
-        self.lock_staged(true, false)
+        self.try_lock_staged(true)
     }
 
-    pub(super) fn lock_staged_exclusive(&self) -> io::Result<FileLock<Arc<File>>> {
-        self.lock_staged(true, true)
-    }
-
-    pub(super) fn lock_staged_exclusive_if_present(
+    pub(super) fn try_lock_staged_exclusive_if_present(
         &self,
     ) -> io::Result<Option<FileLock<Arc<File>>>> {
-        for _ in 0..3 {
-            let Some(file) = self.open_staged_lock_file(LOCK_ACCESS, w::SHARE_NO_DELETE)? else {
-                return Ok(None);
-            };
-            crate::win_fs::verify_private_handle(&file, false, true)?;
-            let locked_id = w::file_identity(&file)?.stable_id()?;
-            file.lock()?;
-            let lock = FileLock::adopt(Arc::new(file));
-            match self.recheck_staged_lock_id(locked_id) {
-                Ok(()) => return Ok(Some(lock)),
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-                Err(err) => return Err(err),
-            }
-        }
-        Err(io::Error::from(io::ErrorKind::WouldBlock))
+        let Some(file) = self.open_staged_lock_file(LOCK_ACCESS, w::SHARE_NO_DELETE)? else {
+            return Ok(None);
+        };
+        crate::win_fs::verify_private_handle(&file, false, true)?;
+        let locked_id = w::file_identity(&file)?.stable_id()?;
+        file.try_lock()?;
+        let lock = FileLock::adopt(Arc::new(file));
+        self.recheck_staged_lock_id(locked_id)?;
+        Ok(Some(lock))
     }
 
     pub(super) fn remove_staged_lock(&self) -> io::Result<()> {
@@ -704,11 +683,7 @@ impl Directory {
         Err(unsupported())
     }
 
-    pub(super) fn lock_staged_exclusive(&self) -> io::Result<FileLock<Arc<File>>> {
-        Err(unsupported())
-    }
-
-    pub(super) fn lock_staged_exclusive_if_present(
+    pub(super) fn try_lock_staged_exclusive_if_present(
         &self,
     ) -> io::Result<Option<FileLock<Arc<File>>>> {
         Err(unsupported())
