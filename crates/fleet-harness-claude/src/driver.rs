@@ -197,12 +197,19 @@ impl HarnessDriver for ClaudeDriver {
         let cfg = &*self.config;
         let launch = launch::plan(cfg, &spec)?;
         #[cfg(windows)]
-        let (launch_args, mcp_file_guard) = materialize_windows_mcp_config(
-            cfg,
-            &launch.session_id,
-            launch.args,
-            launch.mcp_config_file,
-        )?;
+        let (launch_args, mcp_file_guard) = {
+            spec.ensure_can_open()?;
+            materialize_windows_mcp_config_async(
+                cfg.binary.clone(),
+                cfg.runtime_dir.clone(),
+                launch.session_id.clone(),
+                launch.args,
+                launch.mcp_config_file,
+                #[cfg(test)]
+                None,
+            )
+            .await?
+        };
         #[cfg(not(windows))]
         let launch_args = launch.args;
         let fork_discard = matches!(spec.resume_mode, fleet_harness::ResumeMode::Fork { .. })
@@ -481,13 +488,61 @@ impl Drop for TempMcpConfigFile {
     }
 }
 
+#[cfg(all(windows, test))]
+struct SpillTestHooks {
+    after_write: Box<dyn FnOnce(std::thread::ThreadId) + Send>,
+    after_send: Box<dyn FnOnce() + Send>,
+}
+
+/// Offloads Windows `--mcp-config` spill file materialization onto Tokio's
+/// blocking pool with cancel-safe cleanup if the caller's future is dropped.
+#[cfg(windows)]
+async fn materialize_windows_mcp_config_async(
+    binary: std::path::PathBuf,
+    runtime_dir: Option<std::path::PathBuf>,
+    session_id: String,
+    args: Vec<std::ffi::OsString>,
+    spilled: Option<launch::SpilledMcpConfig>,
+    #[cfg(test)] hooks: Option<SpillTestHooks>,
+) -> Result<(Vec<std::ffi::OsString>, Option<TempMcpConfigFile>), HarnessError> {
+    let Some(spilled) = spilled else {
+        return Ok((args, None));
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let result = materialize_windows_mcp_config_parts(
+            &binary,
+            runtime_dir.as_deref(),
+            &session_id,
+            args,
+            Some(spilled),
+        );
+        #[cfg(test)]
+        let after_send = hooks.map(|hooks| {
+            (hooks.after_write)(std::thread::current().id());
+            hooks.after_send
+        });
+        // Dropping `result` on a closed channel runs `TempMcpConfigFile::drop`
+        // immediately on this blocking thread so cancelled opens remove the temporary file.
+        let _ = tx.send(result);
+        #[cfg(test)]
+        if let Some(after_send) = after_send {
+            after_send();
+        }
+    });
+    rx.await.map_err(|_| {
+        HarnessError::Protocol("MCP config file writer task exited unexpectedly".to_owned())
+    })?
+}
+
 /// Writes an oversized Windows `--mcp-config` payload into a private
-/// owner-only session-scoped file inside `cfg.runtime_dir` and inserts
+/// owner-only session-scoped file inside `runtime_dir` and inserts
 /// `--mcp-config=<path>` at its planned argument slot, enforcing the
 /// Windows UTF-16 command-line ceiling afterwards.
 #[cfg(windows)]
-fn materialize_windows_mcp_config(
-    cfg: &ClaudeConfig,
+fn materialize_windows_mcp_config_parts(
+    binary: &std::path::Path,
+    runtime_dir: Option<&std::path::Path>,
     session_id: &str,
     mut args: Vec<std::ffi::OsString>,
     spilled: Option<launch::SpilledMcpConfig>,
@@ -497,7 +552,7 @@ fn materialize_windows_mcp_config(
     let Some(spilled) = spilled else {
         return Ok((args, None));
     };
-    let Some(run_dir) = &cfg.runtime_dir else {
+    let Some(run_dir) = runtime_dir else {
         return Err(HarnessError::Protocol(
             "MCP server config exceeds the Windows inline command-line budget and no runtime directory is configured"
                 .to_owned(),
@@ -534,8 +589,24 @@ fn materialize_windows_mcp_config(
     flag.push(path.as_os_str());
     let insert_at = spilled.insert_at.min(args.len());
     args.insert(insert_at, flag);
-    launch::check_windows_cmdline_limit(&cfg.binary, &args)?;
+    launch::check_windows_cmdline_limit(binary, &args)?;
     Ok((args, Some(guard)))
+}
+
+#[cfg(all(windows, test))]
+fn materialize_windows_mcp_config(
+    cfg: &ClaudeConfig,
+    session_id: &str,
+    args: Vec<std::ffi::OsString>,
+    spilled: Option<launch::SpilledMcpConfig>,
+) -> Result<(Vec<std::ffi::OsString>, Option<TempMcpConfigFile>), HarnessError> {
+    materialize_windows_mcp_config_parts(
+        &cfg.binary,
+        cfg.runtime_dir.as_deref(),
+        session_id,
+        args,
+        spilled,
+    )
 }
 
 /// Enriches a handshake failure with what the process said on stderr.
@@ -743,10 +814,15 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_mcp_config_spill_cleans_up_on_spawn_and_init_failure() {
+        use std::os::windows::process::CommandExt as _;
+
         use fleet_harness::{McpServerSpec, McpTransport};
 
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
         let dir = tempfile::tempdir().unwrap();
-        let run_dir = dir.path().join("run");
+        let run_dir_spawn = dir.path().join("run-spawn");
+        let run_dir_init = dir.path().join("run-init");
         let cwd = dir.path().join("work");
         std::fs::create_dir_all(&cwd).unwrap();
 
@@ -776,34 +852,241 @@ mod tests {
         let missing_driver = ClaudeDriver::new(
             ClaudeConfig {
                 binary: dir.path().join("missing-claude.exe"),
-                runtime_dir: Some(run_dir.clone()),
+                runtime_dir: Some(run_dir_spawn.clone()),
                 ..ClaudeConfig::default()
             },
             Supervisor::new(),
         );
         let (sink, _events) = fleet_harness::sink::channel(8);
-        assert!(missing_driver.open(make_spec(), sink).await.is_err());
-        assert!(run_dir.is_dir());
+        assert!(matches!(
+            missing_driver.open(make_spec(), sink).await,
+            Err(HarnessError::Launch { .. })
+        ));
+        assert!(run_dir_spawn.is_dir());
         assert!(
-            std::fs::read_dir(&run_dir).unwrap().next().is_none(),
+            std::fs::read_dir(&run_dir_spawn).unwrap().next().is_none(),
             "spill file must be cleaned up after spawn failure"
         );
 
-        // Case 2: real process spawn followed by initialize failure cleans up spill file.
+        // Case 2: real child observes the spill file on disk and receives the
+        // `initialize` control request before refusing it; spill file is cleaned up.
+        let marker = dir.path().join("init-marker.txt");
+        let fixture_src = dir.path().join("init_fail_fixture.rs");
+        let fixture_exe = dir.path().join("init_fail_fixture.exe");
+        std::fs::write(
+            &fixture_src,
+            r#"
+use std::io::{BufRead as _, Write as _};
+
+fn main() {
+    let marker = std::path::PathBuf::from(__MARKER__);
+    let spill = std::env::args()
+        .find_map(|arg| arg.strip_prefix("--mcp-config=").map(std::path::PathBuf::from))
+        .expect("missing --mcp-config flag");
+    assert!(spill.is_file(), "spill file missing on disk");
+    let body = std::fs::read_to_string(&spill).expect("read spill file");
+    assert!(body.contains("server_000"), "spill file missing server payload");
+
+    let stdin = std::io::stdin();
+    let mut line = String::new();
+    let n = stdin.lock().read_line(&mut line).expect("read initialize line");
+    assert!(n > 0 && line.contains("\"subtype\":\"initialize\""), "unexpected line: {line}");
+    let key = "\"request_id\":\"";
+    let start = line.find(key).expect("request_id") + key.len();
+    let end = line[start..].find('"').expect("closing quote") + start;
+    let req_id = &line[start..end];
+
+    std::fs::write(&marker, format!("spill={}\ninit={req_id}\n", spill.display()))
+        .expect("write marker");
+    let mut out = std::io::stdout().lock();
+    writeln!(
+        out,
+        "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"error\",\"request_id\":\"{req_id}\",\"error\":\"fixture initialize refused\"}}}}"
+    )
+    .expect("write error response");
+    out.flush().expect("flush");
+}
+"#
+            .replace("__MARKER__", &format!("{marker:?}")),
+        )
+        .unwrap();
+        let output = std::process::Command::new("rustc")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["--edition=2024"])
+            .arg(&fixture_src)
+            .arg("-o")
+            .arg(&fixture_exe)
+            .output()
+            .expect("compile init failure fixture");
+        assert!(
+            output.status.success(),
+            "rustc init fixture failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
         let failing_driver = ClaudeDriver::new(
             ClaudeConfig {
-                binary: std::env::current_exe().unwrap(),
-                extra_args: vec!["--definitely-unknown-flag".into()],
-                runtime_dir: Some(run_dir.clone()),
+                binary: fixture_exe,
+                runtime_dir: Some(run_dir_init.clone()),
                 ..ClaudeConfig::default()
             },
             Supervisor::new(),
         );
         let (sink, _events) = fleet_harness::sink::channel(8);
-        assert!(failing_driver.open(make_spec(), sink).await.is_err());
+        let err = failing_driver.open(make_spec(), sink).await.unwrap_err();
+        match &err {
+            HarnessError::Protocol(msg) => {
+                assert!(
+                    msg.contains("fixture initialize refused"),
+                    "unexpected initialize error: {msg}"
+                );
+            }
+            other => panic!("expected Protocol initialize error, got {other:?}"),
+        }
+        let seen = std::fs::read_to_string(&marker).expect("fixture recorded spill and init");
+        assert!(seen.contains("spill="), "{seen}");
+        assert!(seen.contains("init="), "{seen}");
+        assert!(run_dir_init.is_dir());
         assert!(
-            std::fs::read_dir(&run_dir).unwrap().next().is_none(),
+            std::fs::read_dir(&run_dir_init).unwrap().next().is_none(),
             "spill file must be cleaned up after initialize failure"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_mcp_config_spill_runs_on_blocking_pool_and_cleans_up_on_cancel() {
+        use std::future::Future as _;
+        use std::sync::mpsc::sync_channel;
+        use std::task::{Context, Poll, Waker};
+
+        use fleet_harness::{McpServerSpec, McpTransport};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        // 1. Failing open-authority check returns before creating the spill directory.
+        let denied_run_dir = dir.path().join("run-denied");
+        let mut denied_spec = SessionSpec::new(
+            fleet_core::SessionId::new(),
+            HarnessKind::Claude,
+            cwd.clone(),
+        );
+        denied_spec.check_open = Some(Arc::new(|| Err(HarnessError::Closed)));
+        for i in 0..220 {
+            denied_spec.mcp_servers.push(McpServerSpec {
+                name: format!("server_{i:03}").into(),
+                transport: McpTransport::Stdio {
+                    command: "node".into(),
+                    args: vec![
+                        "--experimental-flag".into(),
+                        format!("mcp-server-script-{i:03}.mjs"),
+                    ],
+                    env: vec![("API_TOKEN".into(), format!("token-{i}"))],
+                },
+            });
+        }
+        let denied_driver = ClaudeDriver::new(
+            ClaudeConfig {
+                binary: dir.path().join("missing-claude.exe"),
+                runtime_dir: Some(denied_run_dir.clone()),
+                ..ClaudeConfig::default()
+            },
+            Supervisor::new(),
+        );
+        let (sink, _events) = fleet_harness::sink::channel(8);
+        assert!(matches!(
+            denied_driver.open(denied_spec, sink).await,
+            Err(HarnessError::Closed)
+        ));
+        assert!(
+            !denied_run_dir.exists(),
+            "failed open-authority check must prevent spill directory creation"
+        );
+
+        // 2. Cancellation while `spawn_blocking` is in flight runs on a separate
+        // blocking thread and deletes the spill file on channel drop.
+        let caller_tid = std::thread::current().id();
+        let inflight_run_dir = dir.path().join("run-inflight");
+        let (entered_tx, entered_rx) = sync_channel(1);
+        let (release_tx, release_rx) = sync_channel(1);
+        let (done_tx, done_rx) = sync_channel(1);
+        let mut fut = Box::pin(materialize_windows_mcp_config_async(
+            dir.path().join("claude.exe"),
+            Some(inflight_run_dir.clone()),
+            "sess-cancel-inflight".to_owned(),
+            Vec::new(),
+            Some(launch::SpilledMcpConfig {
+                insert_at: 0,
+                json: "{\"mcpServers\":{}}".to_owned(),
+            }),
+            Some(SpillTestHooks {
+                after_write: Box::new(move |worker_tid| {
+                    let _ = entered_tx.send(worker_tid);
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                }),
+                after_send: Box::new(move || {
+                    let _ = done_tx.send(());
+                }),
+            }),
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        let worker_tid = entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("blocking worker entered spill materialization");
+        assert_ne!(
+            worker_tid, caller_tid,
+            "spill file creation must run on Tokio's blocking pool, not the worker thread"
+        );
+        assert_eq!(std::fs::read_dir(&inflight_run_dir).unwrap().count(), 1);
+        // Drop the future before the blocking worker sends its result.
+        drop(fut);
+        release_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("blocking worker completed send and cleanup");
+        assert!(
+            std::fs::read_dir(&inflight_run_dir)
+                .unwrap()
+                .next()
+                .is_none(),
+            "in-flight cancellation must remove the spill file"
+        );
+
+        // 3. Cancellation after `tx.send` completed (before a second poll) drops
+        // the buffered guard and deletes the spill file immediately.
+        let buffered_run_dir = dir.path().join("run-buffered");
+        let (sent_tx, sent_rx) = sync_channel(1);
+        let mut fut2 = Box::pin(materialize_windows_mcp_config_async(
+            dir.path().join("claude.exe"),
+            Some(buffered_run_dir.clone()),
+            "sess-cancel-buffered".to_owned(),
+            Vec::new(),
+            Some(launch::SpilledMcpConfig {
+                insert_at: 0,
+                json: "{\"mcpServers\":{}}".to_owned(),
+            }),
+            Some(SpillTestHooks {
+                after_write: Box::new(|_| {}),
+                after_send: Box::new(move || {
+                    let _ = sent_tx.send(());
+                }),
+            }),
+        ));
+        assert!(matches!(fut2.as_mut().poll(&mut cx), Poll::Pending));
+        sent_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("blocking worker sent result into oneshot");
+        assert_eq!(std::fs::read_dir(&buffered_run_dir).unwrap().count(), 1);
+        drop(fut2);
+        assert!(
+            std::fs::read_dir(&buffered_run_dir)
+                .unwrap()
+                .next()
+                .is_none(),
+            "post-send cancellation must remove the buffered spill file"
         );
     }
 }

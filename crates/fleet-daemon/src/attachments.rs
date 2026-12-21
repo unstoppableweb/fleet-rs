@@ -377,7 +377,19 @@ impl Attachments {
                         )?)?
                         .ok_or_else(refused_reference)?;
                         *uri = if matches!(kind, HarnessKind::Claude | HarnessKind::Codex) {
-                            format!("file://{}", path.to_str().ok_or_else(refused_reference)?)
+                            #[cfg(windows)]
+                            if kind == HarnessKind::Claude {
+                                let path_str = path.to_str().ok_or_else(refused_reference)?;
+                                fleet_core::file_uri::try_path_to_literal_uri(path_str)
+                                    .filter(|uri| uri.starts_with("file:///"))
+                                    .ok_or_else(refused_reference)?
+                            } else {
+                                format!("file://{}", path.to_str().ok_or_else(refused_reference)?)
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                format!("file://{}", path.to_str().ok_or_else(refused_reference)?)
+                            }
                         } else {
                             url::Url::from_file_path(path)
                                 .map_err(|()| refused_reference())?
@@ -1114,6 +1126,18 @@ fn reference_path(
     if uri.trim().is_empty() || uri.eq_ignore_ascii_case("file://") {
         return Err(refused_reference());
     }
+    #[cfg(windows)]
+    if kind == Claude
+        && uri
+            .trim_start()
+            .get(..7)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"))
+    {
+        let parsed = fleet_core::file_uri::parse_local_file_uri(uri)
+            .filter(|path| !path.starts_with(r"\\"))
+            .ok_or_else(refused_reference)?;
+        return Ok(PathBuf::from(parsed.as_ref()));
+    }
     let target = if matches!(kind, Claude | Codex)
         && let Some(literal) = fleet_core::attachment::paths::literal_reference(uri)
     {
@@ -1437,6 +1461,16 @@ mod tests {
             let literal = dir.path().join(name);
             fs::write(&literal, b"synthetic").unwrap();
             let uri = format!("file://{}", literal.display());
+            #[cfg(windows)]
+            {
+                let claude_uri =
+                    fleet_core::file_uri::try_path_to_literal_uri(literal.to_str().unwrap())
+                        .unwrap();
+                check_reference_for(&claude_uri, &home, Claude, |_| Ok(None)).unwrap();
+                assert!(check_reference_for(&uri, &home, Claude, |_| Ok(None)).is_err());
+                check_reference_for(&uri, &home, Codex, |_| Ok(None)).unwrap();
+            }
+            #[cfg(not(windows))]
             for kind in [Claude, Codex] {
                 check_reference_for(&uri, &home, kind, |_| Ok(None)).unwrap();
             }
@@ -1846,5 +1880,199 @@ mod tests {
         );
         let (session_hits, path_hits) = store.access_counts();
         assert!(session_hits > 0 && path_hits > 0);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_claude_bound_resource_renders_as_at_mention_with_client_composed() {
+        use std::os::windows::process::CommandExt as _;
+
+        use fleet_core::TurnId;
+        use fleet_core::model::HarnessKind;
+        use fleet_harness::{CloseMode, HarnessDriver as _, SessionSpec};
+        use fleet_harness_claude::{ClaudeConfig, ClaudeDriver};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let base = tempfile::tempdir().unwrap();
+        let home = base.path().join("fleet");
+        let work = base.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let paths = Paths::new(&home);
+        let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
+        let kernel = crate::kernel::Kernel::open_after_sweep(
+            paths,
+            crate::config::DaemonConfig {
+                vault_keys: crate::secrets::sealed::VaultKeys::Ephemeral,
+                ..crate::config::DaemonConfig::default()
+            },
+            crate::DriverRegistry::new(),
+            fleet_proc::Supervisor::new(),
+            crate::endpoints::RoutingConfig::default(),
+            &fleet_proc::SweepReport::default(),
+            &lock,
+        )
+        .await
+        .unwrap();
+
+        let note = work.join("note#appendix.md");
+        fs::write(&note, b"synthetic").unwrap();
+        let expected_native =
+            fleet_core::file_uri::strip_verbatim(&note.canonicalize().unwrap().to_string_lossy());
+        let input_uri =
+            fleet_core::file_uri::try_path_to_literal_uri(note.to_str().unwrap()).unwrap();
+        let scope = ReferenceScope {
+            kind: HarnessKind::Claude,
+            owner: None,
+            cwd: work.clone(),
+        };
+        let receiver = Some((Arc::clone(&kernel.worktrees), scope));
+
+        let attachments = Attachments::new(&kernel.deps.paths);
+
+        // Reject unverified backslash, UNC, and traversal URIs for Claude.
+        for bad in [
+            format!("file://{}", note.display()),
+            "file://filesrv/share/note.md".to_owned(),
+            "file:///C:/work/../other.md".to_owned(),
+        ] {
+            let bad_input = TurnInput::blocks(vec![ContentBlock::resource(bad.clone())]);
+            assert!(
+                attachments
+                    .reference_blocks(&bad_input, receiver.clone(), false)
+                    .await
+                    .is_err(),
+                "expected refusal for {bad}"
+            );
+        }
+
+        let mut turn_input = TurnInput::blocks(vec![
+            ContentBlock::Text {
+                text: "/compact".into(),
+            },
+            ContentBlock::resource(&input_uri),
+        ]);
+        let bound = attachments
+            .reference_blocks(&turn_input, receiver, false)
+            .await
+            .unwrap();
+        assert_eq!(bound.len(), 1);
+        let (idx, block) = bound.into_iter().next().unwrap();
+        assert_eq!(idx, 1);
+        let ContentBlock::Resource { ref uri, .. } = block else {
+            panic!("expected bound resource block");
+        };
+        assert!(
+            uri.starts_with("file:///"),
+            "bound URI must be canonical: {uri}"
+        );
+        assert!(
+            !uri.contains('\\'),
+            "bound URI must not contain backslashes: {uri}"
+        );
+        turn_input.content[idx] = block;
+
+        // Send the daemon-bound TurnInput through a real ClaudeSession and inspect
+        // the exact NDJSON user frame written to Claude's stdin.
+        let frame_path = base.path().join("user-frame.json");
+        let fixture_src = base.path().join("claude_echo_fixture.rs");
+        let fixture_exe = base.path().join("claude_echo_fixture.exe");
+        fs::write(
+            &fixture_src,
+            r#"
+use std::io::{BufRead as _, Write as _};
+
+fn main() {
+    let frame_path = std::path::PathBuf::from(__FRAME_PATH__);
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let line = line.expect("stdin line");
+        if line.contains("\"subtype\":\"initialize\"") {
+            let key = "\"request_id\":\"";
+            let start = line.find(key).expect("request_id") + key.len();
+            let end = line[start..].find('"').expect("closing quote") + start;
+            let req_id = &line[start..end];
+            writeln!(
+                stdout,
+                "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"{req_id}\",\"response\":{{\"claude_code_version\":\"2.1.248\"}}}}}}"
+            )
+            .expect("write init ok");
+            stdout.flush().expect("flush");
+        } else if line.contains("\"type\":\"user\"") {
+            std::fs::write(&frame_path, &line).expect("write captured user frame");
+            writeln!(
+                stdout,
+                "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\",\"total_cost_usd\":0.0,\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}"
+            )
+            .expect("write result");
+            stdout.flush().expect("flush");
+        }
+    }
+}
+"#
+            .replace("__FRAME_PATH__", &format!("{frame_path:?}")),
+        )
+        .unwrap();
+        let output = std::process::Command::new("rustc")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["--edition=2024"])
+            .arg(&fixture_src)
+            .arg("-o")
+            .arg(&fixture_exe)
+            .output()
+            .expect("compile claude echo fixture");
+        assert!(
+            output.status.success(),
+            "rustc echo fixture failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let driver = ClaudeDriver::new(
+            ClaudeConfig {
+                binary: fixture_exe,
+                runtime_dir: Some(home.join("run")),
+                ..ClaudeConfig::default()
+            },
+            fleet_proc::Supervisor::new(),
+        );
+        let (sink, mut events) = fleet_harness::sink::channel(32);
+        let spec = SessionSpec::new(SessionId::new(), HarnessKind::Claude, work);
+        let session = driver.open(spec, sink).await.unwrap();
+        session.start_turn(TurnId::new(), turn_input).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(ev) = events.recv().await {
+                if matches!(
+                    ev,
+                    fleet_harness::HarnessEvent::Event(
+                        fleet_core::event::EventKind::TurnEnded { .. }
+                    )
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("turn completed");
+        let _ = session.close(CloseMode::Stop).await;
+        driver.shutdown().await;
+
+        let wire: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&frame_path).unwrap()).unwrap();
+        assert_eq!(
+            wire.get("client_composed"),
+            Some(&serde_json::Value::Bool(true)),
+            "daemon-bound Windows resource must set client_composed: {wire}"
+        );
+        assert_eq!(
+            wire["message"]["content"],
+            serde_json::json!([
+                {"type": "text", "text": "/compact"},
+                {"type": "text", "text": format!("@{expected_native}")}
+            ])
+        );
+
+        kernel.deps.shutdown.cancel();
+        drop((kernel, lock));
     }
 }
