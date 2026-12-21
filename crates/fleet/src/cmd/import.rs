@@ -129,7 +129,7 @@ struct VerifiedLocalDir {
 }
 
 #[cfg(windows)]
-fn open_verified_local_dir(path: &Path) -> std::io::Result<VerifiedLocalDir> {
+fn extract_drive_letter(path: &Path) -> std::io::Result<u8> {
     use std::path::{Component, Prefix};
     let invalid = || {
         std::io::Error::new(
@@ -140,15 +140,31 @@ fn open_verified_local_dir(path: &Path) -> std::io::Result<VerifiedLocalDir> {
     if !path.is_absolute() {
         return Err(invalid());
     }
-    let drive = match path.components().next() {
+    match path.components().next() {
         Some(Component::Prefix(prefix)) => match prefix.kind() {
-            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive,
-            _ => return Err(invalid()),
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => Ok(drive),
+            _ => Err(invalid()),
         },
-        _ => return Err(invalid()),
-    };
+        _ => Err(invalid()),
+    }
+}
+
+#[cfg(windows)]
+fn local_drive_abs(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    let drive = extract_drive_letter(path)?;
     fleet_core::win_fs::ensure_local_drive_letter(drive)?;
-    let dir = fleet_core::win_fs::open_dir_walk_no_follow(path)?;
+    let abs = std::path::absolute(path)?;
+    let abs_drive = extract_drive_letter(&abs)?;
+    if !abs_drive.eq_ignore_ascii_case(&drive) {
+        fleet_core::win_fs::ensure_local_drive_letter(abs_drive)?;
+    }
+    Ok(abs)
+}
+
+#[cfg(windows)]
+fn open_verified_local_dir(path: &Path) -> std::io::Result<VerifiedLocalDir> {
+    let abs = local_drive_abs(path)?;
+    let dir = fleet_core::win_fs::open_dir_walk_no_follow(&abs)?;
     fleet_core::win_fs::ensure_handle_on_local_disk(&dir)?;
     let id = fleet_core::win_fs::file_identity(&dir)?.stable_id()?;
     let final_path = fleet_core::win_fs::handle_final_path(&dir)?;
@@ -725,17 +741,19 @@ mod tests {
         };
         let two = [make(&dir_a), make(&dir_b)];
 
-        // Case, slash, trailing separator, and verbatim aliases match the local install.
+        // Case, slash, trailing separator, dot-segment, and verbatim forms match the local install.
         let lower_slash = PathBuf::from(dir_b.to_string_lossy().to_lowercase().replace('\\', "/"));
         let upper_trail = PathBuf::from(format!("{}\\", dir_b.to_string_lossy().to_uppercase()));
+        let dot_trail = dir_b.join(".");
         let verbatim = PathBuf::from(format!(
             r"\\?\{}",
             fleet_core::win_fs::strip_verbatim(&dir_b.to_string_lossy())
         ));
-        for alias in [&lower_slash, &upper_trail, &verbatim] {
+        assert!(open_verified_local_dir(&dot_trail).is_ok());
+        for alias in [&lower_slash, &upper_trail, &dot_trail, &verbatim] {
             assert!(
                 matches!(choose_install(&two, Some(alias)), Chosen::One(i) if i.root == dir_b),
-                "expected local alias to match: {}",
+                "expected local path form to match: {}",
                 alias.display()
             );
         }
@@ -749,7 +767,17 @@ mod tests {
             open_verified_local_dir(&junc_b).unwrap_err().kind(),
             std::io::ErrorKind::PermissionDenied
         );
+        assert_eq!(
+            open_verified_local_dir(&junc_b.join("."))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
         assert!(matches!(choose_install(&two, Some(&junc_b)), Chosen::None));
+        assert!(matches!(
+            choose_install(&two, Some(&junc_b.join("."))),
+            Chosen::None
+        ));
         assert!(matches!(
             choose_install(&two, Some(&junc_parent.join("CanopyB"))),
             Chosen::None

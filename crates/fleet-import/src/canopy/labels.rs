@@ -115,11 +115,36 @@ pub(super) fn read(root: &Path) -> WorktreeLabels {
 }
 
 #[cfg(windows)]
+fn handle_leaf_matches(handle: &File, expected: &std::ffi::OsStr) -> bool {
+    let Ok(final_path) = fleet_core::win_fs::handle_final_path(handle) else {
+        return false;
+    };
+    let Some(leaf) = final_path.file_name() else {
+        return false;
+    };
+    fleet_core::win_fs::path_eq_ci(Path::new(expected), Path::new(leaf))
+}
+
+#[cfg(windows)]
+fn workspaces_root_paths(root: &Path, ws_handle: &File) -> Vec<PathBuf> {
+    let mut paths = Vec::with_capacity(2);
+    let ws = root.join("workspaces");
+    if let Ok(abs) = super::files::local_drive_abs(&ws) {
+        paths.push(abs);
+    }
+    if let Ok(final_path) = fleet_core::win_fs::handle_final_path(ws_handle) {
+        paths.push(final_path);
+    }
+    paths
+}
+
+#[cfg(windows)]
 fn read_from_workspaces_handle(root: &Path, ws_handle: &File) -> WorktreeLabels {
     let Some(index): Option<WorkspaceIndex> = read_versioned_child(ws_handle, "index.json", &[1])
     else {
         return WorktreeLabels::default();
     };
+    let ws_paths = workspaces_root_paths(root, ws_handle);
     let mut out = WorktreeLabels::default();
     for entry in &index.workspaces {
         if !matches!(
@@ -132,48 +157,134 @@ fn read_from_workspaces_handle(root: &Path, ws_handle: &File) -> WorktreeLabels 
         let Ok(entry_handle) = super::files::open_child_dir_no_follow(ws_handle, &entry.id) else {
             continue;
         };
-        let Some(file): Option<WorktreesFile> =
-            read_versioned_child(&entry_handle, "worktrees.json", &[1])
-        else {
-            continue;
-        };
-        let labelled: Vec<(WorktreeRow, WorktreeLabel)> = file
-            .worktrees
-            .into_iter()
-            .filter(|row| is_safe_segment(&row.id))
-            .filter_map(|row| {
-                let label = row.label.as_deref().and_then(WorktreeLabel::fit)?;
-                Some((row, label))
-            })
-            .collect();
-        if labelled.is_empty() {
-            continue;
-        }
-        let repos = repo_ids_from_handle(&entry_handle, entry.kind);
-        insert_workspace_checkouts_windows(
+        read_workspace_entry_from_handle(
             root,
-            &entry.id,
+            ws_handle,
+            &ws_paths,
+            entry,
             &entry_handle,
-            &repos,
-            &labelled,
             &mut out,
         );
-        for (row, label) in labelled {
-            for checkout in row
-                .creation
-                .iter()
-                .flat_map(|c| &c.checkouts)
-                .filter_map(|c| c.checkout_path.as_deref())
-                .map(PathBuf::from)
-                .filter(|p| crate::is_valid_local_root(p))
-            {
-                if let Some(key) = checkout_key_windows(checkout) {
-                    out.insert(key, label.clone());
-                }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn read_workspace_entry_from_handle(
+    root: &Path,
+    ws_handle: &File,
+    ws_paths: &[PathBuf],
+    entry: &super::model::IndexEntry,
+    entry_handle: &File,
+    out: &mut WorktreeLabels,
+) {
+    if !handle_leaf_matches(entry_handle, entry.id.as_ref()) {
+        return;
+    }
+    let Some(file): Option<WorktreesFile> =
+        read_versioned_child(entry_handle, "worktrees.json", &[1])
+    else {
+        return;
+    };
+    let labelled: Vec<(WorktreeRow, WorktreeLabel)> = file
+        .worktrees
+        .into_iter()
+        .filter(|row| is_safe_segment(&row.id))
+        .filter_map(|row| {
+            let label = row.label.as_deref().and_then(WorktreeLabel::fit)?;
+            Some((row, label))
+        })
+        .collect();
+    if labelled.is_empty() {
+        return;
+    }
+    let repos = repo_ids_from_handle(entry_handle, entry.kind);
+    insert_workspace_checkouts_windows(root, &entry.id, entry_handle, &repos, &labelled, out);
+    for (row, label) in labelled {
+        for checkout in row
+            .creation
+            .iter()
+            .flat_map(|c| &c.checkouts)
+            .filter_map(|c| c.checkout_path.as_deref())
+            .map(Path::new)
+            .filter(|p| crate::is_valid_local_root(p))
+        {
+            if let Some(key) = recorded_checkout_key_windows(ws_handle, ws_paths, checkout) {
+                out.insert(key, label.clone());
             }
         }
     }
-    out
+}
+
+#[cfg(windows)]
+fn recorded_checkout_key_windows(
+    ws_handle: &File,
+    ws_paths: &[PathBuf],
+    checkout: &Path,
+) -> Option<PathBuf> {
+    let abs = super::files::local_drive_abs(checkout).ok()?;
+    if let Some(rel) = ws_paths
+        .iter()
+        .find_map(|base| fleet_core::win_fs::strip_prefix_ci(&abs, base))
+    {
+        let fallback = ws_paths.last().map_or(abs.as_path(), PathBuf::as_path);
+        return resolve_under_handle_windows(ws_handle, fallback, &rel);
+    }
+    checkout_key_windows(abs)
+}
+
+#[cfg(windows)]
+fn resolve_under_handle_windows(
+    base_handle: &File,
+    base_fallback: &Path,
+    rel: &Path,
+) -> Option<PathBuf> {
+    use std::path::Component;
+
+    use fleet_core::win_fs::{
+        ChildDisposition, ChildKind, DIR_READ_ACCESS, SHARE_ALL, ensure_handle_on_local_disk,
+        handle_final_path, open_child_no_follow,
+    };
+
+    let mut current: Option<File> = None;
+    let mut iter = rel.components();
+    while let Some(comp) = iter.next() {
+        let Component::Normal(segment) = comp else {
+            return None;
+        };
+        let parent = current.as_ref().unwrap_or(base_handle);
+        match open_child_no_follow(
+            parent,
+            segment,
+            DIR_READ_ACCESS,
+            SHARE_ALL,
+            ChildDisposition::OpenExisting,
+            ChildKind::Directory,
+        ) {
+            Ok(dir) => {
+                ensure_handle_on_local_disk(&dir).ok()?;
+                if !handle_leaf_matches(&dir, segment) {
+                    return None;
+                }
+                current = Some(dir);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut missing =
+                    handle_final_path(parent).unwrap_or_else(|_| base_fallback.to_path_buf());
+                missing.push(segment);
+                for rest in iter {
+                    let Component::Normal(part) = rest else {
+                        return None;
+                    };
+                    missing.push(part);
+                }
+                return Some(missing);
+            }
+            Err(_) => return None,
+        }
+    }
+    let reached = current.as_ref().unwrap_or(base_handle);
+    Some(handle_final_path(reached).unwrap_or_else(|_| base_fallback.join(rel)))
 }
 
 #[cfg(windows)]
@@ -188,11 +299,17 @@ fn insert_workspace_checkouts_windows(
     let fallback_entry = || root.join("workspaces").join(entry_id);
     match super::files::open_child_dir_no_follow(entry_handle, "worktrees") {
         Ok(wt_root) => {
+            if !handle_leaf_matches(&wt_root, "worktrees".as_ref()) {
+                return;
+            }
             let wt_root_base = fleet_core::win_fs::handle_final_path(&wt_root)
                 .unwrap_or_else(|_| fallback_entry().join("worktrees"));
             for (row, label) in labelled {
                 match super::files::open_child_dir_no_follow(&wt_root, &row.id) {
                     Ok(wt_dir) => {
+                        if !handle_leaf_matches(&wt_dir, row.id.as_ref()) {
+                            continue;
+                        }
                         let wt_path = fleet_core::win_fs::handle_final_path(&wt_dir)
                             .unwrap_or_else(|_| wt_root_base.join(&row.id));
                         out.insert(wt_path.clone(), label.clone());
@@ -237,11 +354,17 @@ fn insert_repo_checkouts_windows(
 ) {
     match super::files::open_child_dir_no_follow(wt_dir, "repos") {
         Ok(repos_dir) => {
+            if !handle_leaf_matches(&repos_dir, "repos".as_ref()) {
+                return;
+            }
             let repos_base = fleet_core::win_fs::handle_final_path(&repos_dir)
                 .unwrap_or_else(|_| wt_path.join("repos"));
             for repo in repos {
                 match super::files::open_child_dir_no_follow(&repos_dir, repo) {
                     Ok(repo_dir) => {
+                        if !handle_leaf_matches(&repo_dir, repo.as_ref()) {
+                            continue;
+                        }
                         let key = fleet_core::win_fs::handle_final_path(&repo_dir)
                             .unwrap_or_else(|_| repos_base.join(repo));
                         out.insert(key, label.clone());
@@ -496,14 +619,18 @@ mod tests {
         let ws = root.join("workspaces");
         let alpha = ws.join("alpha");
         let alpha_wt1 = alpha.join("worktrees/wt1");
+        let alpha_recorded = alpha.join("recorded-checkout");
         let external_ok = tmp.path().join("external-ok");
         let external_target = tmp.path().join("external-target");
         let external_junc = tmp.path().join("external-junc");
         fs::create_dir_all(&alpha_wt1).unwrap();
+        fs::create_dir_all(&alpha_recorded).unwrap();
         fs::create_dir_all(&external_ok).unwrap();
         fs::create_dir_all(&external_target).unwrap();
         create_junction(&external_junc, &external_target).unwrap();
 
+        let wt1_json = serde_json::to_string(&alpha_wt1).unwrap();
+        let recorded_json = serde_json::to_string(&alpha_recorded).unwrap();
         let ok_json = serde_json::to_string(&external_ok).unwrap();
         let junc_json = serde_json::to_string(&external_junc).unwrap();
         fs::write(
@@ -514,7 +641,7 @@ mod tests {
         fs::write(
             alpha.join("worktrees.json"),
             format!(
-                r#"{{"version":1,"worktrees":[{{"id":"wt1","label":"Original Label","creation":{{"checkouts":[{{"checkoutPath":{ok_json}}},{{"checkoutPath":{junc_json}}},{{"checkoutPath":"\\\\server\\share\\wt"}}]}}}}]}}"#
+                r#"{{"version":1,"worktrees":[{{"id":"wt1","label":"Original Label","creation":{{"checkouts":[{{"checkoutPath":{wt1_json}}},{{"checkoutPath":{recorded_json}}},{{"checkoutPath":{ok_json}}},{{"checkoutPath":{junc_json}}},{{"checkoutPath":"\\\\server\\share\\wt"}}]}}}}]}}"#
             ),
         )
         .unwrap();
@@ -526,6 +653,10 @@ mod tests {
             Some("Original Label")
         );
         assert_eq!(
+            labels.get(&alpha_recorded).map(WorktreeLabel::as_str),
+            Some("Original Label")
+        );
+        assert_eq!(
             labels.get(&external_ok).map(WorktreeLabel::as_str),
             Some("Original Label")
         );
@@ -533,17 +664,20 @@ mod tests {
         assert_eq!(labels.get(&external_target), None);
         assert_eq!(labels.get(Path::new(r"\\server\share\wt")), None);
 
-        // Hold the verified workspaces handle, then swap the path with a decoy directory.
+        // Hold the verified workspaces handle, then swap the path with a replacement directory.
         let root_h = super::super::files::open_dir_no_follow(&root).unwrap();
         let ws_h = super::super::files::open_child_dir_no_follow(&root_h, "workspaces").unwrap();
         let moved = root.join("workspaces-moved");
         fs::rename(&ws, &moved).unwrap();
         let moved_wt1 = moved.join("alpha/worktrees/wt1");
+        let moved_recorded = moved.join("alpha/recorded-checkout");
 
         let decoy_beta = ws.join("beta");
         let decoy_alpha_wt1 = ws.join("alpha/worktrees/wt1");
+        let decoy_alpha_recorded = ws.join("alpha/recorded-checkout");
         fs::create_dir_all(&decoy_beta).unwrap();
         fs::create_dir_all(&decoy_alpha_wt1).unwrap();
+        fs::create_dir_all(&decoy_alpha_recorded).unwrap();
         fs::write(
             ws.join("index.json"),
             r#"{"version":1,"workspaces":[{"id":"beta","type":"single-repo"}]}"#,
@@ -557,17 +691,81 @@ mod tests {
         )
         .unwrap();
 
-        // Both stamp and read must stay bound to `ws_h` and ignore the decoy at `ws`.
+        // Both stamp and read must stay bound to `ws_h` and ignore the replacement at `ws`.
         assert_eq!(stamp_from_workspaces_handle(&ws, &ws_h), Some(before_stamp));
         let bound_labels = read_from_workspaces_handle(&root, &ws_h);
         assert_eq!(
             bound_labels.get(&moved_wt1).map(WorktreeLabel::as_str),
             Some("Original Label")
         );
+        assert_eq!(
+            bound_labels.get(&moved_recorded).map(WorktreeLabel::as_str),
+            Some("Original Label")
+        );
         assert_eq!(bound_labels.get(&decoy_alpha_wt1), None);
+        assert_eq!(bound_labels.get(&decoy_alpha_recorded), None);
         assert_eq!(
             bound_labels.get(&external_ok).map(WorktreeLabel::as_str),
             Some("Original Label")
+        );
+    }
+
+    #[test]
+    fn workspace_entry_leaf_mismatch_is_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("canopy");
+        let ws = root.join("workspaces");
+        let alpha = ws.join("alpha");
+        let alpha_wt1 = alpha.join("worktrees/wt1");
+        fs::create_dir_all(&alpha_wt1).unwrap();
+        fs::write(
+            alpha.join("worktrees.json"),
+            r#"{"version":1,"worktrees":[{"id":"wt1","label":"Leaf Label"}]}"#,
+        )
+        .unwrap();
+
+        let root_h = super::super::files::open_dir_no_follow(&root).unwrap();
+        let ws_h = super::super::files::open_child_dir_no_follow(&root_h, "workspaces").unwrap();
+        let entry_h = super::super::files::open_child_dir_no_follow(&ws_h, "alpha").unwrap();
+        let other = ws.join("other");
+        fs::rename(&alpha, &other).unwrap();
+        let ws_paths = workspaces_root_paths(&root, &ws_h);
+
+        let mismatch_entry = super::super::model::IndexEntry {
+            id: "alpha".to_owned(),
+            name: "alpha".to_owned(),
+            kind: WorkspaceKind::SingleRepo,
+        };
+        let mut skipped = WorktreeLabels::default();
+        read_workspace_entry_from_handle(
+            &root,
+            &ws_h,
+            &ws_paths,
+            &mismatch_entry,
+            &entry_h,
+            &mut skipped,
+        );
+        assert!(skipped.is_empty());
+
+        let matched_entry = super::super::model::IndexEntry {
+            id: "other".to_owned(),
+            name: "other".to_owned(),
+            kind: WorkspaceKind::SingleRepo,
+        };
+        let mut loaded = WorktreeLabels::default();
+        read_workspace_entry_from_handle(
+            &root,
+            &ws_h,
+            &ws_paths,
+            &matched_entry,
+            &entry_h,
+            &mut loaded,
+        );
+        assert_eq!(
+            loaded
+                .get(&other.join("worktrees/wt1"))
+                .map(WorktreeLabel::as_str),
+            Some("Leaf Label")
         );
     }
 
