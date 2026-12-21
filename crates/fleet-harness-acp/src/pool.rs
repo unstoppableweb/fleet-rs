@@ -25,7 +25,7 @@
 //! before `initialize` completes. Concurrent `open`s therefore pile onto the
 //! starting process rather than each spawning their own.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -48,7 +48,7 @@ use tokio::time::Instant;
 use crate::agents::AcpAgentConfig;
 use crate::connection::{ConnParams, Connection, OnDead};
 use crate::driver::OpenStep;
-use crate::env::InheritedEnv;
+use crate::env::{CanonicalEnvEdits, InheritedEnv};
 use crate::session::CONFIRM_BUDGET;
 
 const MAX_POOLED_CHILDREN_PER_KEY: usize = 16;
@@ -75,37 +75,27 @@ impl PoolKey {
     /// Builds the key for `agent` sessions opened in `mode`, launched with
     /// the inherited daemon variables `inherited` and the environment edits
     /// `env`.
+    #[cfg(test)]
     pub(crate) fn new(
         agent: &AcpAgentConfig,
         mode: PermissionMode,
         env: &[(String, Option<String>)],
         inherited: &InheritedEnv,
     ) -> Self {
-        // Later edits win; sorted so ordering never splits a pool.
-        let mut merged: BTreeMap<std::borrow::Cow<'_, str>, Option<&str>> = BTreeMap::new();
-        for (k, v) in &agent.env {
-            merged.insert(crate::env::env_key_fold(k), Some(v));
-        }
-        for (k, v) in env {
-            merged.insert(crate::env::env_key_fold(k), v.as_deref());
-        }
+        let canonical = CanonicalEnvEdits::from_edits(&agent.env, env);
+        Self::from_canonical(agent, mode, &canonical, inherited)
+    }
+
+    /// Builds the key from already canonicalized environment edits.
+    pub(crate) fn from_canonical(
+        agent: &AcpAgentConfig,
+        mode: PermissionMode,
+        env: &CanonicalEnvEdits,
+        inherited: &InheritedEnv,
+    ) -> Self {
         let mut hasher = Sha256::new();
         inherited.hash_into(&mut hasher);
-        for (k, v) in merged {
-            if crate::env::session_identity(k.as_ref().as_ref()) {
-                continue;
-            }
-            hasher.update(k.as_bytes());
-            hasher.update([0]);
-            match v {
-                Some(v) => {
-                    hasher.update([1]);
-                    hasher.update(v.as_bytes());
-                }
-                None => hasher.update([2]),
-            }
-            hasher.update([0]);
-        }
+        env.hash_into(&mut hasher);
         Self {
             agent: agent.id.clone(),
             mode,
@@ -621,7 +611,9 @@ impl Pool {
             model_choice,
         } = placement;
         let inner = &self.inner;
-        let mut key = PoolKey::new(agent, mode, &env, &inherited).with_plugins(plugins);
+        let canonical_env = CanonicalEnvEdits::from_edits(&agent.env, &env);
+        let mut key =
+            PoolKey::from_canonical(agent, mode, &canonical_env, &inherited).with_plugins(plugins);
         key.routed = routed;
         let max = agent.effective_sessions_per_process();
         let credential = credential.filter(|_| max == 1);
@@ -762,7 +754,7 @@ impl Pool {
                                 id: inner.next_id.fetch_add(1, Ordering::Relaxed),
                                 key: key.clone(),
                                 agent: Arc::clone(agent),
-                                env,
+                                env: canonical_env,
                                 inherited,
                                 supervisor: inner.supervisor.clone(),
                                 ladder: inner.config.ladder,
@@ -1130,36 +1122,177 @@ mod tests {
         AcpAgentConfig::new(id, cmd).args(args)
     }
 
+    #[test]
+    fn canonical_env_edits_align_pool_key_and_launch_env() {
+        let base = AcpAgentConfig::new("a", "agent");
+        let inherited = InheritedEnv::Vars(Vec::new());
+        let build = |agent: &AcpAgentConfig, edits: &[(&str, Option<&str>)], windows: bool| {
+            let owned: Vec<(String, Option<String>)> = edits
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.map(str::to_owned)))
+                .collect();
+            let canonical = CanonicalEnvEdits::from_edits_for(&agent.env, &owned, windows);
+            let key = PoolKey::from_canonical(agent, PermissionMode::Ask, &canonical, &inherited);
+            let policy = crate::connection::spawn_spec_canonical(
+                agent,
+                &agent.command,
+                &inherited,
+                &canonical,
+            )
+            .env_policy()
+            .clone();
+            (key, policy)
+        };
+
+        // Windows: Set then Remove collapses to Remove; Remove then Set collapses to Set.
+        let (set_then_remove_key, set_then_remove_env) =
+            build(&base, &[("FOO", Some("1")), ("foo", None)], true);
+        let (only_remove_key, only_remove_env) = build(&base, &[("foo", None)], true);
+        let (upper_remove_key, _) = build(&base, &[("FOO", None)], true);
+        assert_eq!(set_then_remove_key, only_remove_key);
+        assert_eq!(set_then_remove_key, upper_remove_key);
+        assert_eq!(set_then_remove_env, only_remove_env);
+
+        let (remove_then_set_key, remove_then_set_env) =
+            build(&base, &[("FOO", None), ("foo", Some("2"))], true);
+        let (only_set_key, only_set_env) = build(&base, &[("foo", Some("2"))], true);
+        let (upper_set_key, _) = build(&base, &[("FOO", Some("2"))], true);
+        assert_eq!(remove_then_set_key, only_set_key);
+        assert_eq!(remove_then_set_key, upper_set_key);
+        assert_eq!(remove_then_set_env, only_set_env);
+
+        // Windows: distinct effective edits yield distinct keys and launch policies.
+        let (a_removed_key, a_removed_env) = build(&base, &[("A", Some("1")), ("a", None)], true);
+        let (a_set_key, a_set_env) = build(&base, &[("A", None), ("a", Some("1"))], true);
+        assert_ne!(a_removed_key, a_set_key);
+        assert_ne!(a_removed_env, a_set_env);
+        assert_eq!(a_removed_env, build(&base, &[("a", None)], true).1);
+        assert_eq!(a_set_env, build(&base, &[("a", Some("1"))], true).1);
+
+        // Windows: Unicode uppercase equivalence matches the Windows launcher.
+        let (umlaut_upper_key, umlaut_upper_env) = build(
+            &base,
+            &[("\u{00e4}", Some("1")), ("\u{00c4}", Some("2"))],
+            true,
+        );
+        let (umlaut_final_key, umlaut_final_env) = build(&base, &[("\u{00c4}", Some("2"))], true);
+        let (umlaut_lower_key, umlaut_lower_env) = build(
+            &base,
+            &[("\u{00c4}", Some("2")), ("\u{00e4}", Some("1"))],
+            true,
+        );
+        assert_eq!(umlaut_upper_key, umlaut_final_key);
+        assert_eq!(umlaut_upper_env, umlaut_final_env);
+        assert_ne!(umlaut_upper_key, umlaut_lower_key);
+        assert_ne!(umlaut_upper_env, umlaut_lower_env);
+
+        let (sharp_removed_key, sharp_removed_env) = build(
+            &base,
+            &[("STRA\u{00df}E", Some("1")), ("STRASSE", None)],
+            true,
+        );
+        let (sharp_set_key, sharp_set_env) = build(
+            &base,
+            &[("STRASSE", None), ("STRA\u{00df}E", Some("1"))],
+            true,
+        );
+        assert_eq!(
+            sharp_removed_key,
+            build(&base, &[("STRASSE", None)], true).0
+        );
+        assert_eq!(
+            sharp_removed_env,
+            build(&base, &[("STRASSE", None)], true).1
+        );
+        assert_eq!(
+            sharp_set_key,
+            build(&base, &[("STRA\u{00df}E", Some("1"))], true).0
+        );
+        assert_eq!(
+            sharp_set_env,
+            build(&base, &[("STRA\u{00df}E", Some("1"))], true).1
+        );
+        assert_ne!(sharp_removed_key, sharp_set_key);
+        assert_ne!(sharp_removed_env, sharp_set_env);
+
+        // Unix: keys stay case-sensitive while identical-key overrides collapse.
+        let (unix_a_removed_key, unix_a_removed_env) =
+            build(&base, &[("A", Some("1")), ("A", None)], false);
+        let (unix_a_set_key, unix_a_set_env) =
+            build(&base, &[("A", None), ("A", Some("1"))], false);
+        assert_eq!(unix_a_removed_key, build(&base, &[("A", None)], false).0);
+        assert_eq!(unix_a_removed_env, build(&base, &[("A", None)], false).1);
+        assert_eq!(unix_a_set_key, build(&base, &[("A", Some("1"))], false).0);
+        assert_eq!(unix_a_set_env, build(&base, &[("A", Some("1"))], false).1);
+        assert_ne!(unix_a_removed_key, unix_a_set_key);
+        assert_ne!(unix_a_removed_env, unix_a_set_env);
+
+        let (unix_case_ab_key, _) = build(&base, &[("A", Some("1")), ("a", None)], false);
+        let (unix_case_ba_key, _) = build(&base, &[("A", None), ("a", Some("1"))], false);
+        assert_ne!(unix_case_ab_key, unix_case_ba_key);
+
+        let (unix_u1, _) = build(
+            &base,
+            &[("\u{00e4}", Some("1")), ("\u{00c4}", Some("2"))],
+            false,
+        );
+        let (unix_u2, _) = build(
+            &base,
+            &[("\u{00c4}", Some("2")), ("\u{00e4}", Some("1"))],
+            false,
+        );
+        assert_eq!(unix_u1, unix_u2);
+    }
+
     #[cfg(windows)]
     #[test]
-    fn pool_key_merges_windows_ascii_case_env_edits() {
+    fn pool_key_merges_windows_unicode_case_env_edits() {
         let base = AcpAgentConfig::new("a", r"C:\bin\a.exe").env("Path", r"C:\first");
+        let inherited = InheritedEnv::Vars(Vec::new());
         let k1 = PoolKey::new(
             &base,
             PermissionMode::Ask,
             &[("PATH".into(), Some(r"C:\second".into()))],
-            &InheritedEnv::Vars(Vec::new()),
+            &inherited,
         );
         let k2 = PoolKey::new(
             &AcpAgentConfig::new("a", r"C:\bin\a.exe"),
             PermissionMode::Ask,
             &[("path".into(), Some(r"C:\second".into()))],
-            &InheritedEnv::Vars(Vec::new()),
+            &inherited,
         );
         assert_eq!(k1, k2);
-        let k_sharp = PoolKey::new(
-            &AcpAgentConfig::new("a", r"C:\bin\a.exe"),
-            PermissionMode::Ask,
-            &[("STRAßE".into(), Some("1".into()))],
-            &InheritedEnv::Vars(Vec::new()),
+
+        let plain = AcpAgentConfig::new("a", r"C:\bin\a.exe");
+        let edits_a = vec![
+            ("\u{00e4}".into(), Some("1".into())),
+            ("\u{00c4}".into(), Some("2".into())),
+        ];
+        let edits_b = vec![
+            ("\u{00c4}".into(), Some("2".into())),
+            ("\u{00e4}".into(), Some("1".into())),
+        ];
+        let edits_final = vec![("\u{00c4}".into(), Some("2".into()))];
+        assert_eq!(
+            PoolKey::new(&plain, PermissionMode::Ask, &edits_a, &inherited),
+            PoolKey::new(&plain, PermissionMode::Ask, &edits_final, &inherited)
         );
-        let k_double = PoolKey::new(
-            &AcpAgentConfig::new("a", r"C:\bin\a.exe"),
-            PermissionMode::Ask,
-            &[("STRASSE".into(), Some("1".into()))],
-            &InheritedEnv::Vars(Vec::new()),
+        assert_ne!(
+            PoolKey::new(&plain, PermissionMode::Ask, &edits_a, &inherited),
+            PoolKey::new(&plain, PermissionMode::Ask, &edits_b, &inherited)
         );
-        assert_ne!(k_sharp, k_double);
+        assert_eq!(
+            crate::connection::spawn_spec(&plain, &plain.command, &inherited, &edits_a)
+                .env_policy(),
+            crate::connection::spawn_spec(&plain, &plain.command, &inherited, &edits_final)
+                .env_policy()
+        );
+        assert_ne!(
+            crate::connection::spawn_spec(&plain, &plain.command, &inherited, &edits_a)
+                .env_policy(),
+            crate::connection::spawn_spec(&plain, &plain.command, &inherited, &edits_b)
+                .env_policy()
+        );
     }
 
     #[tokio::test(start_paused = true)]

@@ -46,7 +46,7 @@ use tokio::time::Instant;
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec, LinesCodecError};
 
 use crate::agents::{ANTIGRAVITY_ID, AcpAgentConfig};
-use crate::env::InheritedEnv;
+use crate::env::{CanonicalEnvEdits, InheritedEnv};
 use crate::guard::ProcessPrompts;
 use crate::pool::PoolKey;
 use crate::router::{FatalForm, FormIngress, PermissionResponder, RawSessionUpdate, Router};
@@ -68,41 +68,34 @@ pub(crate) use wire::{CancelTicket, PromptTicket};
 
 use wire::Publications;
 
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn spawn_spec(
     agent: &AcpAgentConfig,
     command: &std::path::Path,
     inherited: &InheritedEnv,
     env: &[(String, Option<String>)],
 ) -> SpawnSpec {
-    let mut policy = inherited.policy();
-    for (key, value) in &agent.env {
-        policy = policy.set(key, value);
-    }
-    for (key, value) in env {
-        policy = match value {
-            Some(value) => policy.set(key, value),
-            None => policy.remove(key),
-        };
-    }
+    let canonical = CanonicalEnvEdits::from_edits(&agent.env, env);
+    spawn_spec_canonical(agent, command, inherited, &canonical)
+}
+
+pub(crate) fn spawn_spec_canonical(
+    agent: &AcpAgentConfig,
+    command: &std::path::Path,
+    inherited: &InheritedEnv,
+    canonical: &CanonicalEnvEdits,
+) -> SpawnSpec {
+    let policy = canonical.apply_to(inherited.policy());
     let mut spec = SpawnSpec::new(command)
         .args(&agent.args)
         .env(policy.with_harness_path())
         .label(format!("acp:{}", agent.id));
-    let edited_names = agent
-        .env
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .chain(env.iter().map(|(name, _)| name.as_str()));
-    // Each name once, unless the session edits already remove it.
+    // Each name once, unless the canonical edits already remove it.
     let retired: std::collections::BTreeSet<std::ffi::OsString> = std::env::vars_os()
         .map(|(name, _)| name)
-        .chain(edited_names.map(std::ffi::OsString::from))
+        .chain(canonical.keys().map(std::ffi::OsString::from))
         .filter(|name| crate::env::env_key_starts_with(name, OLD_SLOT_PREFIX))
-        .filter(|name| {
-            !env.iter()
-                .rfind(|(key, _)| crate::env::env_key_eq_os(std::ffi::OsStr::new(key), name))
-                .is_some_and(|(_, value)| value.is_none())
-        })
+        .filter(|name| !canonical.is_removed_os(name))
         .collect();
     for name in retired {
         spec = spec.remove_env(name);
@@ -236,8 +229,9 @@ pub(crate) struct ConnParams {
     pub(crate) id: u64,
     pub(crate) key: PoolKey,
     pub(crate) agent: Arc<AcpAgentConfig>,
-    /// Final environment edits (`None` = remove), already merged.
-    pub(crate) env: Vec<(String, Option<String>)>,
+    /// Final canonicalized environment edits (`None` = remove), already merged
+    /// with `agent.env`.
+    pub(crate) env: CanonicalEnvEdits,
     /// Daemon variables the process inherits (the base of its environment).
     pub(crate) inherited: InheritedEnv,
     pub(crate) supervisor: Supervisor,
@@ -514,18 +508,15 @@ impl Connection {
             on_dead,
         } = params;
 
-        env.push((SESSION_ID_ENV.into(), None));
-        env.push((SESSION_CREDENTIAL_ENV.into(), None));
+        env.remove(SESSION_ID_ENV.into());
+        env.remove(SESSION_CREDENTIAL_ENV.into());
         let secret = credential.map(|credential| {
             let value = credential.to_env_value();
-            env.push((
-                SESSION_ID_ENV.into(),
-                Some(credential.session().to_string()),
-            ));
-            env.push((SESSION_CREDENTIAL_ENV.into(), Some(value.clone())));
+            env.set(SESSION_ID_ENV.into(), credential.session().to_string());
+            env.set(SESSION_CREDENTIAL_ENV.into(), value.clone());
             Secret::new(value)
         });
-        let spec = spawn_spec(&agent, agent.launch_command()?, &inherited, &env);
+        let spec = spawn_spec_canonical(&agent, agent.launch_command()?, &inherited, &env);
         let spec = if key.routed {
             spec.stderr(fleet_proc::StdioMode::Null)
         } else if secret.is_some() {
@@ -533,8 +524,9 @@ impl Connection {
         } else {
             spec
         };
+        let canonical_edits = env.to_edits();
         let mut child = gateway_env
-            .spawn_session(&supervisor, spec, &agent.env, &env)
+            .spawn_session(&supervisor, spec, &[], &canonical_edits)
             .map_err(|e| HarnessError::Launch {
                 program: agent.command.display().to_string(),
                 message: e.to_string(),

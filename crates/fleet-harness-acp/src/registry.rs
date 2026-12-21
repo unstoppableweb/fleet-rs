@@ -333,35 +333,47 @@ fn valid_npm_name(name: &str) -> bool {
         }
 }
 
+/// Returns whether a single relative path segment is a plain component.
+fn valid_rel_segment(segment: &str) -> bool {
+    if segment.is_empty()
+        || segment == "."
+        || segment == ".."
+        || segment.contains(['\\', ':', '\0'])
+    {
+        return false;
+    }
+    let mut components = Path::new(segment).components();
+    matches!(components.next(), Some(Component::Normal(name)) if name == segment)
+        && components.next().is_none()
+}
+
+fn valid_posix_rel(rest: &str) -> bool {
+    !rest.is_empty() && rest.split('/').all(valid_rel_segment)
+}
+
 /// A `bin` path from an installed `package.json`: relative, inside the
-/// package (only normal components after an optional `./`).
+/// package (only plain segments after an optional `./`).
 fn valid_package_bin(bin: &str) -> bool {
-    let rest = bin.strip_prefix("./").unwrap_or(bin);
-    !rest.is_empty()
-        && !rest.contains('\\')
-        && Path::new(rest)
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)))
+    valid_posix_rel(bin.strip_prefix("./").unwrap_or(bin))
 }
 
 fn valid_binary_cmd(cmd: &str) -> bool {
-    cmd.strip_prefix("./").is_some_and(|rest| {
-        !rest.is_empty()
-            && !rest.contains('\\')
-            && Path::new(rest)
-                .components()
-                .all(|c| matches!(c, Component::Normal(_)))
-    })
+    cmd.strip_prefix("./").is_some_and(valid_posix_rel)
 }
 
-fn push_posix_rel(base: &Path, rel: &str) -> PathBuf {
-    let mut path = base.to_path_buf();
-    for part in rel.strip_prefix("./").unwrap_or(rel).split('/') {
-        if !part.is_empty() {
-            path.push(part);
-        }
+fn push_posix_rel(base: &Path, rel: &str) -> Option<PathBuf> {
+    let rest = rel.strip_prefix("./").unwrap_or(rel);
+    if rest.is_empty() {
+        return None;
     }
-    path
+    let mut path = base.to_path_buf();
+    for part in rest.split('/') {
+        if !valid_rel_segment(part) {
+            return None;
+        }
+        path.push(part);
+    }
+    Some(path)
 }
 
 impl RegistryAgent {
@@ -378,18 +390,29 @@ impl RegistryAgent {
             Distribution::Npx {
                 package, args, env, ..
             } => {
-                let root = push_posix_rel(&layout.npm_prefix.join("node_modules"), package);
-                let bin = read_package_bin(&root, package).map_err(unresolvable)?;
-                if !valid_package_bin(&bin) {
+                if !valid_npm_name(package) {
                     return Err(unresolvable(format!(
-                        "package.json `bin` path `{bin}` is not a relative path inside the package"
+                        "npm package `{package}` is not a valid package name"
                     )));
                 }
+                let root = push_posix_rel(&layout.npm_prefix.join("node_modules"), package)
+                    .ok_or_else(|| {
+                        unresolvable(format!("npm package `{package}` is not a relative path"))
+                    })?;
+                let bin = read_package_bin(&root, package).map_err(unresolvable)?;
+                let bin_path = valid_package_bin(&bin)
+                    .then(|| push_posix_rel(&root, &bin))
+                    .flatten()
+                    .ok_or_else(|| {
+                        unresolvable(format!(
+                            "package.json `bin` path `{bin}` is not a relative path inside the package"
+                        ))
+                    })?;
                 let mut cfg = AcpAgentConfig::new(self.id.as_str(), &layout.node)
                     .inherit_env(preset_inherit(&self.id).iter().copied())
                     .display_name(&self.name)
                     .version(&self.version)
-                    .args([push_posix_rel(&root, &bin).to_string_lossy().into_owned()])
+                    .args([bin_path.to_string_lossy().into_owned()])
                     .args(args.iter().cloned());
                 for (k, v) in env {
                     cfg = cfg.env(k, v);
@@ -400,10 +423,20 @@ impl RegistryAgent {
                 let target = targets.get(&layout.platform).ok_or_else(|| {
                     unresolvable(format!("no binary for platform `{}`", layout.platform))
                 })?;
-                let command = push_posix_rel(
-                    &layout.binary_root.join(&self.id).join(&self.version),
-                    &target.cmd,
-                );
+                let command = valid_binary_cmd(&target.cmd)
+                    .then(|| {
+                        push_posix_rel(
+                            &layout.binary_root.join(&self.id).join(&self.version),
+                            &target.cmd,
+                        )
+                    })
+                    .flatten()
+                    .ok_or_else(|| {
+                        unresolvable(format!(
+                            "binary cmd `{}` is not a relative path inside the archive",
+                            target.cmd
+                        ))
+                    })?;
                 let mut cfg = AcpAgentConfig::new(self.id.as_str(), command)
                     .display_name(&self.name)
                     .version(&self.version)
@@ -627,6 +660,77 @@ mod tests {
             claude.to_config(&layout).unwrap().env_inherit,
             ["ANTHROPIC_*", "CLAUDE_*"]
         );
+    }
+
+    #[test]
+    fn rejects_drive_and_colon_interior_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir
+            .path()
+            .join("node_modules/@agentclientprotocol/claude-agent-acp");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let layout = InstallLayout {
+            node: "node".into(),
+            npm_prefix: dir.path().to_owned(),
+            binary_root: dir.path().join("bin"),
+            platform: "windows-x86_64".into(),
+        };
+        let reg = parse_registry(SAMPLE).unwrap();
+        let claude = reg.agents.iter().find(|a| a.id == "claude-acp").unwrap();
+        let base = dir.path().join("root");
+
+        for bad in [
+            "bin/C:tool.exe",
+            "bin/C:\\tool.exe",
+            "bin/foo:bar",
+            "C:tool.exe",
+            "bin/./tool.exe",
+            "bin//tool.exe",
+            "bin/tool.exe/",
+        ] {
+            assert!(!valid_package_bin(bad), "bin {bad:?}");
+            let with_dot = format!("./{bad}");
+            assert!(!valid_package_bin(&with_dot), "dot bin {with_dot:?}");
+            assert!(!valid_binary_cmd(&with_dot), "cmd {with_dot:?}");
+            assert_eq!(push_posix_rel(&base, bad), None, "join {bad:?}");
+            assert_eq!(push_posix_rel(&base, &with_dot), None, "join {with_dot:?}");
+
+            let manifest = serde_json::json!({ "bin": bad });
+            std::fs::write(pkg.join("package.json"), manifest.to_string()).unwrap();
+            assert!(
+                matches!(
+                    claude.to_config(&layout),
+                    Err(RegistryError::Unresolvable { .. })
+                ),
+                "npx to_config {bad:?}"
+            );
+
+            let agent = RegistryAgent {
+                id: "tool".into(),
+                name: "Tool".into(),
+                version: "1.0.0".into(),
+                description: String::new(),
+                distribution: Distribution::Binary {
+                    targets: BTreeMap::from([(
+                        "windows-x86_64".into(),
+                        BinaryTarget {
+                            archive: "https://example.invalid/tool.zip".into(),
+                            cmd: with_dot.clone(),
+                            args: Vec::new(),
+                            env: BTreeMap::new(),
+                            sha256: None,
+                        },
+                    )]),
+                },
+            };
+            assert!(
+                matches!(
+                    agent.to_config(&layout),
+                    Err(RegistryError::Unresolvable { .. })
+                ),
+                "binary to_config {with_dot:?}"
+            );
+        }
     }
 
     #[test]
