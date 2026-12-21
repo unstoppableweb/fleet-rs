@@ -1,7 +1,9 @@
 //! Canopy cloud account commands.
 
 use std::io::{self, BufRead as _, IsTerminal as _, Write as _};
-use std::process::{ExitCode, Stdio};
+use std::process::ExitCode;
+#[cfg(not(windows))]
+use std::process::Stdio;
 
 use anyhow::{Context as _, Result};
 use fleet_client::Client;
@@ -10,6 +12,7 @@ use fleet_core::canopy::{
     CanopyAccount, CanopyAccountState, CanopyKeyCleanup, CanopyRole, CanopySignInResult,
     CanopySignOutReason, CanopySignedIn, PRODUCTION_ORIGIN,
 };
+#[cfg(not(windows))]
 use tokio::process::Command as ProcessCommand;
 
 use crate::cli::{CanopyCommand, CanopyIngestCommand, CanopyTelemetryCommand};
@@ -50,9 +53,16 @@ async fn open_web(ctx: &Ctx, client: &Client, path: String) -> Result<ExitCode> 
         }
     };
 
-    // The opener briefly receives the single-use URL in argv. Keep every
-    // child stream closed and never include the URL or process error in CLI
-    // output.
+    // The opener briefly receives the single-use URL. Keep every child stream
+    // closed and never include the URL or process error in CLI output.
+    #[cfg(windows)]
+    let opened = {
+        let url = link.url.clone();
+        tokio::task::spawn_blocking(move || super::sign_in::open_browser_url(&url).is_ok())
+            .await
+            .unwrap_or(false)
+    };
+    #[cfg(not(windows))]
     let opened = if let Some(opener) = browser_opener() {
         matches!(
             ProcessCommand::new(opener)
@@ -81,6 +91,7 @@ async fn open_web(ctx: &Ctx, client: &Client, path: String) -> Result<ExitCode> 
     }
 }
 
+#[cfg(not(windows))]
 fn browser_opener() -> Option<&'static str> {
     if cfg!(target_os = "macos") {
         Some("open")

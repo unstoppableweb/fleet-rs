@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::io::{self, BufRead as _};
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::thread;
 
@@ -132,29 +133,219 @@ fn read_callback_line() -> io::Result<Option<String>> {
     }
 }
 
+#[cfg(windows)]
+mod win_browser {
+    #![expect(
+        unsafe_code,
+        reason = "ShellExecuteW browser launch for validated HTTP(S) URLs"
+    )]
+
+    use std::ffi::c_void;
+    use std::io;
+    use std::ptr::{null, null_mut};
+
+    const MAX_BROWSER_URL_BYTES: usize = 8192;
+    const SW_SHOWNORMAL: i32 = 1;
+    const OPEN_VERB: &[u16] = &[b'o' as u16, b'p' as u16, b'e' as u16, b'n' as u16, 0];
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    pub(super) fn validate_http_url(url: &str) -> Result<Vec<u16>, &'static str> {
+        if url.is_empty() || url.len() > MAX_BROWSER_URL_BYTES {
+            return Err("invalid browser URL length");
+        }
+        if url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\\'))
+        {
+            return Err("browser URL contains disallowed characters");
+        }
+        let has_http_prefix = url
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            || url
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+        if !has_http_prefix {
+            return Err("browser URL must use http:// or https://");
+        }
+        let without_fragment = url.split_once('#').map_or(url, |(head, _)| head);
+        let uri = http::Uri::try_from(without_fragment).map_err(|_| "malformed browser URL")?;
+        let scheme_ok = uri
+            .scheme_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"));
+        let host_ok = uri.authority().is_some_and(|a| !a.host().is_empty());
+        if !scheme_ok || !host_ok {
+            return Err("browser URL must include an http(s) scheme and host");
+        }
+        let mut wide: Vec<u16> = url.encode_utf16().collect();
+        wide.push(0);
+        Ok(wide)
+    }
+
+    fn shell_execute_open(verb: &[u16], target: &[u16]) -> io::Result<()> {
+        // SAFETY: Both `verb` and `target` are NUL-terminated UTF-16 slices
+        // valid for the duration of `ShellExecuteW`, and null pointers indicate
+        // no parent HWND, parameters, or working directory.
+        let code = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if code > 32 {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "ShellExecuteW failed with code {code}"
+            )))
+        }
+    }
+
+    pub(super) fn open_http_url_with(
+        url: &str,
+        launch: impl FnOnce(&[u16], &[u16]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let target = validate_http_url(url)
+            .map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))?;
+        launch(OPEN_VERB, &target)
+    }
+
+    pub(super) fn open_http_url(url: &str) -> io::Result<()> {
+        open_http_url_with(url, shell_execute_open)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn open_browser_url(url: &str) -> io::Result<()> {
+    win_browser::open_http_url(url)
+}
+
 pub(crate) fn open_authorization_url(url: &str) {
-    #[cfg(target_os = "macos")]
-    let opener = Some("/usr/bin/open");
-    #[cfg(target_os = "linux")]
-    let opener = Some("xdg-open");
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let opener: Option<&str> = None;
-
-    let Some(opener) = opener else {
-        let _ = url;
-        crate::out::note("no browser opener is configured for this platform; use the URL above");
-        return;
-    };
-
-    if let Err(error) = Command::new(opener)
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+    #[cfg(windows)]
     {
-        crate::out::note(&format!(
-            "could not open a browser ({error}); use the authorization URL printed above"
-        ));
+        if let Err(error) = open_browser_url(url) {
+            crate::out::note(&format!(
+                "could not open a browser ({error}); use the authorization URL printed above"
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        #[cfg(target_os = "macos")]
+        let opener = Some("/usr/bin/open");
+        #[cfg(target_os = "linux")]
+        let opener = Some("xdg-open");
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let opener: Option<&str> = None;
+
+        let Some(opener) = opener else {
+            let _ = url;
+            crate::out::note(
+                "no browser opener is configured for this platform; use the URL above",
+            );
+            return;
+        };
+
+        if let Err(error) = Command::new(opener)
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            crate::out::note(&format!(
+                "could not open a browser ({error}); use the authorization URL printed above"
+            ));
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod win_browser_tests {
+    use super::win_browser::{open_http_url_with, validate_http_url};
+
+    #[test]
+    fn windows_browser_launch_accepts_http_and_https_with_nul_terminated_utf16() {
+        for url in [
+            "https://example.com/desktop-auth?state=abc&code=123",
+            "http://127.0.0.1:4123/callback?ok=1",
+            "HTTPS://example.com:8443/path#frag",
+        ] {
+            let mut captured: Option<(Vec<u16>, Vec<u16>)> = None;
+            open_http_url_with(url, |verb, target| {
+                captured = Some((verb.to_vec(), target.to_vec()));
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("expected {url} to pass: {e}"));
+            let (verb, target) = captured.expect("launcher invoked");
+            assert_eq!(verb.last(), Some(&0));
+            assert_eq!(target.last(), Some(&0));
+            assert_eq!(String::from_utf16(&verb[..verb.len() - 1]).unwrap(), "open");
+            assert_eq!(
+                String::from_utf16(&target[..target.len() - 1]).unwrap(),
+                url
+            );
+        }
+    }
+
+    #[test]
+    fn windows_browser_launch_rejects_non_http_and_malformed_urls_without_invoking() {
+        let oversized = format!("https://example.com/{}", "a".repeat(9000));
+        let cases = [
+            "",
+            "file:///C:/Users/demo/notes.txt",
+            "javascript:alert(1)",
+            "cmd:/c calc",
+            "ms-settings:about",
+            "mailto:user@example.com",
+            r"\\server\share\tool.exe",
+            r"C:\Program Files\app.exe",
+            r"https://example.com\evil",
+            "https://example.com/has space",
+            "https://example.com/\"quoted\"",
+            "https://example.com/\0nul",
+            "https://example.com/\r\nline",
+            "https://",
+            "https://#frag",
+            "http:///missing-host",
+            "http://?query=only",
+            oversized.as_str(),
+        ];
+        for bad in cases {
+            assert!(validate_http_url(bad).is_err(), "should reject {bad:?}");
+            let mut invoked = false;
+            let err = open_http_url_with(bad, |_, _| {
+                invoked = true;
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{bad:?}");
+            assert!(!invoked, "launcher must not run for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn windows_browser_launch_propagates_opener_error_without_echoing_url() {
+        let url = "https://example.com/desktop-auth?token=once-only-xyz";
+        let err = open_http_url_with(url, |_, _| {
+            Err(std::io::Error::other("ShellExecuteW failed with code 5"))
+        })
+        .unwrap_err();
+        assert!(!err.to_string().contains("once-only-xyz"), "{err}");
     }
 }

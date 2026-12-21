@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 #[cfg(unix)]
 use std::fs::OpenOptions;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::io::Write as _;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
@@ -153,14 +153,69 @@ fn write_token(path: &Path, token: &str) -> Result<()> {
         .with_context(|| format!("write {}", path.display()))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn write_token(path: &Path, token: &str) -> Result<()> {
+    write_token_with(path, token, |file, bytes| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    })
+}
+
+#[cfg(windows)]
+fn write_token_with(
+    path: &Path,
+    token: &str,
+    write_fn: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+) -> Result<()> {
+    use fleet_core::{win_fs, win_ipc_acl};
+
+    let abs = std::path::absolute(path).with_context(|| format!("resolve {}", path.display()))?;
+    let dir = abs
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .with_context(|| format!("token file {} has no parent directory", path.display()))?;
+    let leaf = abs
+        .file_name()
+        .filter(|n| !n.is_empty())
+        .with_context(|| format!("token file {} has no file name", path.display()))?;
+
+    win_ipc_acl::ensure_private_dir(dir).with_context(|| format!("create {}", dir.display()))?;
+    let parent = win_fs::open_dir_walk_pinned_no_follow(dir)
+        .with_context(|| format!("open {}", dir.display()))?;
+    win_ipc_acl::verify_private_handle(parent.dir(), true)
+        .with_context(|| format!("verify {}", dir.display()))?;
+
+    let tmp_name = format!(
+        ".mcp-token-{}-{:016x}.tmp",
+        std::process::id(),
+        rand::rng().random::<u64>()
+    );
+    let tmp_path = dir.join(&tmp_name);
+    let mut file = win_ipc_acl::create_private_file_new(&tmp_path)
+        .with_context(|| format!("create {}", tmp_path.display()))?;
+
+    if let Err(err) = write_fn(&mut file, token.as_bytes()) {
+        let err = win_fs::delete_handle_on_error(&file, err);
+        drop(file);
+        return Err(err).with_context(|| format!("write {}", path.display()));
+    }
+    if let Err(err) = win_fs::rename_handle_to(&file, parent.dir(), leaf, true) {
+        let err = win_fs::delete_handle_on_error(&file, err);
+        drop(file);
+        return Err(err).with_context(|| format!("publish {}", path.display()));
+    }
+    drop((file, parent));
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 fn write_token(_path: &Path, _token: &str) -> Result<()> {
     anyhow::bail!("private token files are not implemented on this platform")
 }
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     use fleet_test_tempdir as tempfile;
 
     #[cfg(unix)]
@@ -182,6 +237,67 @@ mod tests {
         );
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_token_file_is_private_and_replaced() {
+        use std::io::Read as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let run_dir = dir.path().join("run");
+        let path = run_dir.join("t.token");
+
+        write_token(&path, "first-token-0123456789").unwrap();
+        let mut first = fleet_core::win_ipc_acl::open_private_read(&path).unwrap();
+        let mut content = String::new();
+        first.read_to_string(&mut content).unwrap();
+        drop(first);
+        assert_eq!(content, "first-token-0123456789");
+
+        write_token(&path, "second-token-0123456789").unwrap();
+        let mut second = fleet_core::win_ipc_acl::open_private_read(&path).unwrap();
+        content.clear();
+        second.read_to_string(&mut content).unwrap();
+        drop(second);
+        assert_eq!(content, "second-token-0123456789");
+
+        let entries: Vec<_> = std::fs::read_dir(&run_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("t.token")]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_token_write_and_rename_errors_clean_up_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let run_dir = dir.path().join("run");
+        let path = run_dir.join("t.token");
+
+        write_token(&path, "initial-token").unwrap();
+        let err = write_token_with(&path, "new-token", |_, _| {
+            Err(std::io::Error::other("simulated write failure"))
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("simulated write failure"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "initial-token");
+        let entries: Vec<_> = std::fs::read_dir(&run_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("t.token")]);
+
+        let target_dir = run_dir.join("dir-target");
+        std::fs::create_dir(&target_dir).unwrap();
+        assert!(write_token(&target_dir, "blocked-token").is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(&run_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".mcp-token-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files remained: {leftovers:?}");
     }
 
     #[test]
