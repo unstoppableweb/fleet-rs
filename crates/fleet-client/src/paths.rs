@@ -212,6 +212,51 @@ impl Paths {
         (holder.pid == pid && verify_live_holder_process(&holder)).then_some(pid)
     }
 
+    /// Verified PID of a daemon in startup, bounded by `deadline`.
+    #[cfg(windows)]
+    pub async fn starting_pid_until(&self, deadline: tokio::time::Instant) -> Option<u32> {
+        let LiveLockHolder::Bound(holder) =
+            self.read_live_lock_holder_until(deadline).await.ok()?
+        else {
+            return None;
+        };
+        self.starting_marker_matches_holder_until(&holder, deadline)
+            .await
+            .ok()?
+            .then_some(holder.pid)
+    }
+
+    /// Classifies the live Windows daemon lock within `deadline` without relying on
+    /// the advisory `starting.json` marker or spawning a daemon.
+    #[cfg(windows)]
+    pub async fn windows_startup_state_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<WindowsStartupState> {
+        match self.read_live_lock_holder_until(deadline).await? {
+            LiveLockHolder::Unlocked => Ok(WindowsStartupState::NotRunning),
+            LiveLockHolder::Starting => Ok(WindowsStartupState::Starting { pid: None }),
+            LiveLockHolder::Unbound => Err(unbound_lock_identity_error()),
+            LiveLockHolder::UnsupportedFormat => Err(unsupported_lock_format_error()),
+            LiveLockHolder::Bound(holder) => {
+                if verify_live_holder_process(&holder) {
+                    return Ok(WindowsStartupState::Starting {
+                        pid: Some(holder.pid),
+                    });
+                }
+                match self.read_live_lock_holder_until(deadline).await? {
+                    LiveLockHolder::Unlocked => Ok(WindowsStartupState::NotRunning),
+                    LiveLockHolder::Starting => Ok(WindowsStartupState::Starting { pid: None }),
+                    LiveLockHolder::Unbound => Err(unbound_lock_identity_error()),
+                    LiveLockHolder::UnsupportedFormat => Err(unsupported_lock_format_error()),
+                    LiveLockHolder::Bound(fresh) => Ok(WindowsStartupState::Starting {
+                        pid: verify_live_holder_process(&fresh).then_some(fresh.pid),
+                    }),
+                }
+            }
+        }
+    }
+
     #[cfg(windows)]
     pub(crate) async fn starting_marker_matches_holder_until(
         &self,
@@ -383,22 +428,13 @@ impl Paths {
     }
 
     #[cfg(windows)]
-    pub(crate) async fn read_live_lock_holder_until(
+    async fn read_live_lock_holder_once_with(
         &self,
         deadline: tokio::time::Instant,
-    ) -> Result<LiveLockHolder> {
-        self.read_live_lock_holder_until_with(deadline, |p, a| read_live_lock_holder_checked(p, a))
-            .await
-    }
-
-    #[cfg(windows)]
-    pub(crate) async fn read_live_lock_holder_until_with(
-        &self,
-        deadline: tokio::time::Instant,
-        read_op: impl Fn(&Path, &dyn Fn() -> bool) -> io::Result<LiveLockHolder> + Send + Sync + 'static,
+        read_op: LiveLockReadOp,
     ) -> Result<LiveLockHolder> {
         let path = self.run_dir.join("fleetd.lock");
-        match run_runtime_op_with(&path, deadline, read_op).await {
+        match run_runtime_op_with(&path, deadline, move |p, a| read_op(p, a)).await {
             Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(ClientError::Timeout {
                 method: "connect",
                 after: std::time::Duration::ZERO,
@@ -407,7 +443,107 @@ impl Paths {
             Ok(holder) => Ok(holder),
         }
     }
+
+    #[cfg(windows)]
+    pub(crate) async fn read_live_lock_holder_until_with(
+        &self,
+        deadline: tokio::time::Instant,
+        read_op: impl Fn(&Path, &dyn Fn() -> bool) -> io::Result<LiveLockHolder> + Send + Sync + 'static,
+    ) -> Result<LiveLockHolder> {
+        self.read_live_lock_holder_until_inner(deadline, std::sync::Arc::new(read_op), || {})
+            .await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn read_live_lock_holder_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<LiveLockHolder> {
+        self.read_live_lock_holder_until_with(deadline, |p, a| read_live_lock_holder_checked(p, a))
+            .await
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) async fn read_live_lock_holder_until_on_unsupported(
+        &self,
+        deadline: tokio::time::Instant,
+        on_unsupported: impl FnMut(),
+    ) -> Result<LiveLockHolder> {
+        self.read_live_lock_holder_until_inner(
+            deadline,
+            std::sync::Arc::new(|p, a| read_live_lock_holder_checked(p, a)),
+            on_unsupported,
+        )
+        .await
+    }
+
+    #[cfg(windows)]
+    async fn read_live_lock_holder_until_inner(
+        &self,
+        deadline: tokio::time::Instant,
+        read_op: LiveLockReadOp,
+        mut on_unsupported: impl FnMut(),
+    ) -> Result<LiveLockHolder> {
+        const UNSUPPORTED_CONFIRM_BUDGET: std::time::Duration =
+            std::time::Duration::from_millis(50);
+        const UNSUPPORTED_CONFIRM_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+        match self
+            .read_live_lock_holder_once_with(deadline, std::sync::Arc::clone(&read_op))
+            .await?
+        {
+            LiveLockHolder::UnsupportedFormat => {
+                on_unsupported();
+                let confirm_dl =
+                    (tokio::time::Instant::now() + UNSUPPORTED_CONFIRM_BUDGET).min(deadline);
+                loop {
+                    let now = tokio::time::Instant::now();
+                    if now >= confirm_dl {
+                        if now >= deadline {
+                            return Err(ClientError::Timeout {
+                                method: "connect",
+                                after: std::time::Duration::ZERO,
+                            });
+                        }
+                        return self
+                            .read_live_lock_holder_once_with(
+                                deadline,
+                                std::sync::Arc::clone(&read_op),
+                            )
+                            .await;
+                    }
+                    tokio::time::sleep_until((now + UNSUPPORTED_CONFIRM_POLL).min(confirm_dl))
+                        .await;
+                    match self
+                        .read_live_lock_holder_once_with(deadline, std::sync::Arc::clone(&read_op))
+                        .await?
+                    {
+                        LiveLockHolder::UnsupportedFormat => {}
+                        other => return Ok(other),
+                    }
+                }
+            }
+            other => Ok(other),
+        }
+    }
 }
+
+/// Live Windows daemon lock classification used by non-spawning CLI commands.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsStartupState {
+    /// No daemon holds `run/fleetd.lock`.
+    NotRunning,
+    /// A daemon holds `run/fleetd.lock`; `pid` is populated only from a
+    /// verified live `Bound` lock holder.
+    Starting {
+        /// Verified PID of the live lock holder, when bound.
+        pid: Option<u32>,
+    },
+}
+
+#[cfg(windows)]
+type LiveLockReadOp =
+    std::sync::Arc<dyn Fn(&Path, &dyn Fn() -> bool) -> io::Result<LiveLockHolder> + Send + Sync>;
 
 #[cfg(windows)]
 #[derive(Debug, Clone, PartialEq, Eq)]

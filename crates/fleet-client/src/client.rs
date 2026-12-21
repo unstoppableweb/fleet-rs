@@ -370,9 +370,15 @@ impl Connector {
             ))
         })?;
         if ct != holder.creation_time {
-            return Err(ClientError::ServerIdentity(
-                "named pipe server creation time does not match daemon lock".into(),
-            ));
+            drop((stream, server_handle));
+            return Err(pipe_mismatch_error(
+                paths,
+                deadline,
+                &holder,
+                "named pipe server creation time does not match daemon lock",
+                false,
+            )
+            .await);
         }
         let pipe = stream.as_handle().try_clone_to_owned().ok();
         Client::start_detailed(
@@ -391,6 +397,16 @@ impl Connector {
     /// [`SpawnOptions`] and the crate docs for the spawn protocol.
     pub async fn connect_or_spawn(&self, spawn: &SpawnOptions) -> Result<Client> {
         crate::spawn::connect_or_spawn(self, spawn).await
+    }
+
+    /// Like [`Connector::connect_or_spawn`], also reporting whether this call
+    /// launched the daemon process it connected to (`true`) or connected to an
+    /// already-existing daemon (`false`).
+    pub async fn connect_or_spawn_with_status(
+        &self,
+        spawn: &SpawnOptions,
+    ) -> Result<(Client, bool)> {
+        crate::spawn::connect_or_spawn_with_status(self, spawn).await
     }
 }
 
@@ -466,7 +482,7 @@ pub(crate) async fn pipe_mismatch_error(
         Ok(LiveLockHolder::Bound(fresh)) if fresh != *holder => {
             if fresh.pid == holder.pid {
                 ClientError::io(
-                    "daemon rotated pipe",
+                    "daemon lock holder updated",
                     acl::outdated_pipe_server_publishing(),
                 )
             } else {
@@ -737,6 +753,18 @@ impl Client {
     ) -> Result<Self> {
         Connector::new(paths.clone(), options.clone())
             .connect_or_spawn(spawn)
+            .await
+    }
+
+    /// Like [`Client::connect_or_spawn_with`], also reporting whether this call
+    /// launched the daemon process it connected to.
+    pub async fn connect_or_spawn_with_status(
+        paths: &Paths,
+        options: &ConnectOptions,
+        spawn: &SpawnOptions,
+    ) -> Result<(Self, bool)> {
+        Connector::new(paths.clone(), options.clone())
+            .connect_or_spawn_with_status(spawn)
             .await
     }
 

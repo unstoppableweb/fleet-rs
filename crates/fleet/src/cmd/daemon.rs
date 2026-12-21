@@ -122,9 +122,17 @@ async fn start(ctx: &Ctx, foreground: bool) -> Result<ExitCode> {
             bail!("--foreground is not implemented on this platform");
         }
     }
-    let (client, already_running) = match Ctx::running_or_handoff(ctx.running_client().await)? {
-        Some(client) => (client, true),
-        None => (ctx.client().await?, false),
+    let (client, already_running) = match Ctx::classify_running(ctx.running_client().await)? {
+        crate::ctx::RunningState::Running(client) => (client, true),
+        crate::ctx::RunningState::NotRunning => {
+            let (client, spawned) = ctx.client_with_spawned().await?;
+            (client, !spawned)
+        }
+        #[cfg(windows)]
+        crate::ctx::RunningState::Starting => {
+            let (client, spawned) = ctx.client_with_spawned().await?;
+            (client, !spawned)
+        }
     };
     let pid = client.daemon().pid;
     if ctx.json {
@@ -150,36 +158,42 @@ struct StopReport {
 }
 
 #[cfg(windows)]
-async fn stop_connect(ctx: &Ctx, timeout: Duration) -> Result<Option<Client>> {
-    let res = ctx
-        .running_client_with(&Ctx::connect_options(), timeout)
-        .await;
-    stop_connect_result(ctx, res).await
+async fn stop_connect(ctx: &Ctx) -> Result<Option<Client>> {
+    stop_connect_with(ctx, Ctx::RUNNING_CONNECT_BUDGET).await
 }
 
 #[cfg(windows)]
-async fn stop_connect_result(ctx: &Ctx, running: Result<Option<Client>>) -> Result<Option<Client>> {
+async fn stop_connect_with(ctx: &Ctx, budget: Duration) -> Result<Option<Client>> {
+    let (retry_dl, total_dl) = Ctx::split_connect_deadline(budget);
+    let res = ctx
+        .running_client_until(&Ctx::connect_options(), retry_dl, budget)
+        .await;
+    stop_connect_result(ctx, res, total_dl).await
+}
+
+#[cfg(windows)]
+async fn stop_connect_result(
+    ctx: &Ctx,
+    running: Result<Option<Client>>,
+    fallback_deadline: tokio::time::Instant,
+) -> Result<Option<Client>> {
     match running {
         Ok(client) => Ok(client),
         Err(err) if Ctx::is_outdated_discovery_error(&err) => {
-            if let Some(pid) = ctx.starting_pid_async().await {
-                bail!(
-                    "fleetd is still starting (pid {pid}); retry `fleet daemon stop` once startup finishes"
-                );
-            }
-            Err(err)
+            ctx.classify_starting_fallback("fleet daemon stop", fallback_deadline)
+                .await
         }
         Err(err) => Err(err),
     }
 }
 
 #[cfg(not(windows))]
-async fn stop_connect(ctx: &Ctx, _timeout: Duration) -> Result<Option<Client>> {
+async fn stop_connect(ctx: &Ctx) -> Result<Option<Client>> {
     ctx.running_client().await
 }
 
 async fn stop(ctx: &Ctx, timeout: Duration) -> Result<ExitCode> {
-    let Some(client) = stop_connect(ctx, timeout).await? else {
+    let Some(client) = stop_connect(ctx).await? else {
         if ctx.json {
             json(&StopReport {
                 stopped: false,
@@ -300,25 +314,45 @@ async fn restart(ctx: &Ctx, timeout: Duration) -> Result<ExitCode> {
     // Before stopping anything: an agent could stop the person's daemon but
     // not start it again.
     refuse_if_session_home(ctx, "restarting")?;
-    let stopped_pid = match Ctx::running_or_handoff(ctx.running_client().await)? {
-        Some(client) => {
+    let (stopped_pid, client, spawned) = match Ctx::classify_running(ctx.running_client().await)? {
+        crate::ctx::RunningState::Running(client) => {
             let pid = client.daemon().pid;
             client
                 .shutdown_and_wait(timeout)
                 .await
                 .with_context(|| format!("stopping fleetd (pid {pid})"))?;
-            Some(pid)
+            let (new_client, spawned) = ctx.client_with_spawned().await?;
+            (Some(pid), new_client, spawned)
         }
-        None => None,
+        crate::ctx::RunningState::NotRunning => {
+            let (client, spawned) = ctx.client_with_spawned().await?;
+            (None, client, spawned)
+        }
+        #[cfg(windows)]
+        crate::ctx::RunningState::Starting => {
+            let (client, spawned) = ctx.client_with_spawned().await?;
+            if spawned {
+                (None, client, true)
+            } else {
+                let old = client.daemon().pid;
+                client
+                    .shutdown_and_wait(timeout)
+                    .await
+                    .with_context(|| format!("stopping fleetd (pid {old})"))?;
+                let (new_client, new_spawned) = ctx.client_with_spawned().await?;
+                (Some(old), new_client, new_spawned)
+            }
+        }
     };
-    let client = ctx.client().await?;
     let pid = client.daemon().pid;
     if ctx.json {
         json(&RestartReport { stopped_pid, pid })?;
     } else if let Some(old) = stopped_pid {
         line(&format!("fleetd restarted (pid {old} -> {pid})"))?;
-    } else {
+    } else if spawned {
         line(&format!("fleetd was not running; started (pid {pid})"))?;
+    } else {
+        line(&format!("fleetd already running (pid {pid})"))?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -857,8 +891,13 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test(flavor = "current_thread")]
     async fn windows_start_restart_and_stop_handle_outdated_discovery() {
+        use crate::ctx::tests::{accept_one_mock_pipe, setup_bound_mock_home, write_private};
         use fleet_client::{ClientError, ConnectOptions, Paths, SpawnOptions};
-        use std::io::Write as _;
+        use fleet_core::win_ipc_acl::{
+            INSTANCE_MARKER_LEN as IL, INSTANCE_MARKER_OFFSET as IO, SHARING_RETRY_BUDGET,
+            open_exclusive_lock_file_in_dir, try_lock_range as lock_r,
+        };
+
         let home = fleet_test_tempdir::tempdir().unwrap();
         let dp = fleet_daemon::config::Paths::new(home.path());
         let lock = fleet_daemon::server::InstanceLock::acquire(&dp)
@@ -866,15 +905,13 @@ mod tests {
             .unwrap();
         let ctx = Ctx {
             paths: Paths::new(home.path()),
-            json: false,
+            json: true,
             spawn: SpawnOptions::default(),
         };
         let (cur, old) = (std::process::id(), u32::from(std::process::id() == 1) + 1);
         let disc = serde_json::json!({"pid": old, "started_at": 0, "version": "0.1.0",
             "protocol": fleet_protocol::ProtocolRange::CURRENT, "socket": r"\\.\pipe\fleetd-000000000000cafe"});
-        let mut f = fleet_core::win_ipc_acl::create_private_file_new(&ctx.paths.discovery).unwrap();
-        f.write_all(disc.to_string().as_bytes()).unwrap();
-        drop(f);
+        write_private(&ctx.paths.discovery, disc.to_string().as_bytes()).unwrap();
         let (opts, dt) = (ConnectOptions::default(), Duration::from_millis(200));
         let outdated = ctx.running_client_with(&opts, dt).await;
         assert!(
@@ -882,38 +919,134 @@ mod tests {
                 .as_ref()
                 .is_err_and(Ctx::is_outdated_discovery_error)
         );
-        assert!(Ctx::running_or_handoff(outdated).unwrap().is_none());
+        assert!(matches!(
+            Ctx::classify_running(outdated).unwrap(),
+            crate::ctx::RunningState::Starting
+        ));
         let id_err: Result<Option<Client>> =
             Err(anyhow::Error::new(ClientError::ServerIdentity("id".into())));
         assert!(matches!(
-            Ctx::running_or_handoff(id_err)
+            Ctx::classify_running(id_err)
                 .unwrap_err()
                 .downcast_ref::<ClientError>(),
             Some(ClientError::ServerIdentity(_))
         ));
-        let stop_err = stop_connect_result(&ctx, ctx.running_client_with(&opts, dt).await)
-            .await
-            .unwrap_err();
-        let msg = stop_err.to_string();
+
+        // Bound lock reports verified starting PID even when starting.json is absent or mismatched.
+        std::fs::remove_file(ctx.paths.run_dir.join("starting.json")).unwrap();
+        let stop_no_marker = stop_connect_with(&ctx, dt).await.unwrap_err();
+        let msg = stop_no_marker.to_string();
         assert!(
             msg.contains("still starting") && msg.contains(&cur.to_string()),
             "{msg}"
         );
-        let stop_id = stop_connect_result(
-            &ctx,
-            Err(anyhow::Error::new(ClientError::ServerIdentity("id".into()))),
+        write_private(
+            &ctx.paths.run_dir.join("starting.json"),
+            format!(r#"{{"pid":{old},"state":"starting"}}"#).as_bytes(),
         )
-        .await
-        .unwrap_err();
-        assert!(matches!(
-            stop_id.downcast_ref::<ClientError>(),
-            Some(ClientError::ServerIdentity(_))
-        ));
-        std::fs::remove_file(ctx.paths.run_dir.join("starting.json")).unwrap();
-        let stop_raw = stop_connect_result(&ctx, ctx.running_client_with(&opts, dt).await)
+        .unwrap();
+        let stop_bad_marker = stop_connect_with(&ctx, dt).await.unwrap_err();
+        assert!(
+            stop_bad_marker.to_string().contains(&format!("pid {cur})"))
+                && !stop_bad_marker.to_string().contains(&format!("pid {old})")),
+            "{stop_bad_marker}"
+        );
+        let expired_fb = ctx
+            .classify_starting_fallback("fleet daemon stop", tokio::time::Instant::now())
             .await
             .unwrap_err();
-        assert!(Ctx::is_outdated_discovery_error(&stop_raw));
+        assert!(matches!(
+            expired_fb.downcast_ref::<ClientError>(),
+            Some(ClientError::Timeout { .. })
+        ));
         drop(lock);
+
+        // Unlocked daemon before fallback reports Ok(None) (not running) instead of outdated error.
+        let stop_exited = stop_connect_result(
+            &ctx,
+            Err(anyhow::Error::new(ClientError::Io {
+                context: "verify discovery pid".into(),
+                source: fleet_core::win_ipc_acl::outdated_pipe_server_pid(old, cur),
+            })),
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert!(stop_exited.is_none());
+        assert_eq!(stop(&ctx, Duration::ZERO).await.unwrap(), ExitCode::SUCCESS);
+
+        // Starting (byte 4097 without readiness 4096) with mismatched starting.json prints no PID.
+        let dir_h = fleet_core::win_fs::open_dir_walk_no_follow(&ctx.paths.run_dir).unwrap();
+        let dl = std::time::Instant::now() + SHARING_RETRY_BUDGET;
+        let lf = open_exclusive_lock_file_in_dir(&dir_h, std::ffi::OsStr::new("fleetd.lock"), dl)
+            .unwrap();
+        assert!(lock_r(&lf, IO, IL, true).unwrap());
+        let starting_msg = stop_connect_with(&ctx, dt).await.unwrap_err().to_string();
+        assert!(
+            starting_msg.contains("still starting") && !starting_msg.contains("pid "),
+            "{starting_msg}"
+        );
+        drop((lf, dir_h));
+
+        // Real stop --timeout 0 on a ready daemon sends Shutdown; discovery catch-up connects cleanly
+        // and client_with_spawned reports spawned=false for an already-existing daemon.
+        let home2 = fleet_test_tempdir::tempdir().unwrap();
+        let pipe = std::path::PathBuf::from(format!(r"\\.\pipe\fleetd-{cur:08x}57090001"));
+        let inst = fleet_protocol::Nonce([0x33; 32]);
+        let (ctx2, lf2, dir_h2) =
+            setup_bound_mock_home(home2.path(), &pipe, b"tok-stop", inst, cur, &pipe).unwrap();
+        let srv_stop = tokio::spawn(accept_one_mock_pipe(
+            pipe.clone(),
+            b"tok-stop".to_vec(),
+            inst,
+            true,
+        ));
+        let stop_res = stop(&ctx2, Duration::ZERO).await;
+        assert!(
+            srv_stop.await.unwrap().unwrap(),
+            "stop --timeout 0 must send Shutdown"
+        );
+        assert!(
+            stop_res
+                .unwrap_err()
+                .to_string()
+                .contains("stopping fleetd"),
+            "exit wait with --timeout 0 runs only after Shutdown"
+        );
+
+        let good_disc = serde_json::json!({"pid": cur, "started_at": 0, "version": "0.1.0",
+            "protocol": fleet_protocol::ProtocolRange::CURRENT, "socket": pipe});
+        write_private(&ctx2.paths.discovery, disc.to_string().as_bytes()).unwrap();
+        let srv_catchup = tokio::spawn(accept_one_mock_pipe(
+            pipe.clone(),
+            b"tok-stop".to_vec(),
+            inst,
+            false,
+        ));
+        let disc_path = ctx2.paths.discovery.clone();
+        let good_bytes = good_disc.to_string().into_bytes();
+        let updater = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            write_private(&disc_path, &good_bytes).unwrap();
+        });
+        let caught = stop_connect_with(&ctx2, Duration::from_secs(2))
+            .await
+            .unwrap()
+            .expect("discovery catch-up must connect");
+        drop(caught);
+        updater.await.unwrap();
+        srv_catchup.await.unwrap().unwrap();
+
+        let srv_handoff = tokio::spawn(accept_one_mock_pipe(
+            pipe,
+            b"tok-stop".to_vec(),
+            inst,
+            false,
+        ));
+        let (c_handoff, spawned) = ctx2.client_with_spawned().await.unwrap();
+        assert!(!spawned, "existing daemon must not report spawned=true");
+        drop(c_handoff);
+        srv_handoff.await.unwrap().unwrap();
+        drop((lf2, dir_h2));
     }
 }

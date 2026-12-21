@@ -2032,8 +2032,8 @@ async fn windows_startup_lock_waiting_unsupported_format_diagnostic_and_pipe_rot
     let is_unsup = |e: &ClientError| matches!(e, ClientError::ServerIdentity(m) if m.contains("unsupported lock format") && m.contains("stop"));
     let dm3 = FakeDaemon::start_private();
     dm3.drop_lock();
-    let whole = open_private_file(&dm3.paths.run_dir.join("fleetd.lock"), true).unwrap();
-    whole.try_lock().unwrap();
+    let mut whole = Some(open_private_file(&dm3.paths.run_dir.join("fleetd.lock"), true).unwrap());
+    whole.as_ref().unwrap().try_lock().unwrap();
     assert!(is_unsup(&dm3.connector().connect().await.unwrap_err()));
     std::fs::remove_file(&dm3.paths.discovery).unwrap();
     assert!(is_unsup(&dm3.connector().connect().await.unwrap_err()));
@@ -2057,7 +2057,287 @@ async fn windows_startup_lock_waiting_unsupported_format_diagnostic_and_pipe_rot
     .await
     .unwrap_err();
     assert!(is_unsup(&err_wait) && ch3.is_none());
-    drop(whole);
+    // Short deadline inside the confirmation period times out instead of returning fatal ServerIdentity.
+    assert!(matches!(
+        dm3.paths
+            .read_live_lock_holder_until(tokio::time::Instant::now() + Duration::from_millis(5))
+            .await,
+        Err(ClientError::Timeout {
+            method: "connect",
+            ..
+        })
+    ));
+    // Releasing a transient whole-file lock during confirmation resolves cleanly to Unlocked.
+    let transient = dm3
+        .paths
+        .read_live_lock_holder_until_on_unsupported(tokio::time::Instant::now() + t3, || {
+            let _ = whole.take();
+        })
+        .await
+        .unwrap();
+    assert_eq!(transient, crate::paths::LiveLockHolder::Unlocked);
+
+    // Case 4: Pipe creation-time mismatch re-reads the live lock before failing closed.
+    let dm4 = Arc::new(FakeDaemon::start_private());
+    let good_ct = LockHolder::new(
+        pid,
+        ct,
+        dm4.pipe.0.to_string_lossy().into_owned(),
+        dm4.instance_id.as_bytes(),
+    );
+    let bad_ct = LockHolder::new(
+        pid,
+        ct.wrapping_add(1),
+        dm4.pipe.0.to_string_lossy().into_owned(),
+        dm4.instance_id.as_bytes(),
+    );
+    dm4.overwrite_lock_holder(&bad_ct);
+    let stable_ct = dm4.connector().connect().await.unwrap_err();
+    assert!(
+        matches!(&stable_ct, ClientError::ServerIdentity(m) if m.contains("creation time")),
+        "{stable_ct:?}"
+    );
+    // Re-arm a fresh listening server instance on the same pipe name before re-dialing.
+    let _srv4 = mk_pipe(&dm4.pipe.0, false);
+    dm4.overwrite_lock_holder(&good_ct);
+    let updated_ct = dial_old(&dm4.connector(), &bad_ct, t3).await;
+    assert!(updated_ct.is_outdated_discovery() && updated_ct.is_retryable_connect());
+    let _srv4b = mk_pipe(&dm4.pipe.0, false);
+    dm4.drop_lock();
+    assert!(matches!(
+        dial_old(&dm4.connector(), &bad_ct, t3).await,
+        ClientError::NotRunning(_)
+    ));
+
+    // Case 5: connect_or_spawn_with_status reports spawned=false for an already-running daemon.
+    let dm5 = Arc::new(FakeDaemon::start_private());
+    let sd5 = Arc::clone(&dm5);
+    let srv5 = tokio::spawn(async move { sd5.accept().await });
+    let (c5, spawned5) = dm5
+        .connector()
+        .connect_or_spawn_with_status(&crate::SpawnOptions::with_bin(
+            dm5.paths.home.join("missing-fleetd"),
+        ))
+        .await
+        .unwrap();
+    assert!(!spawned5);
+    drop(c5);
+    let _ = srv5.await.unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread")]
+async fn windows_welcome_then_exit_child_helper() {
+    use fleet_core::win_ipc_acl::{
+        INSTANCE_MARKER_LEN as IL, INSTANCE_MARKER_OFFSET as IO, LOCK_HOLDER_LEN as HL,
+        LOCK_HOLDER_OFFSET as HO, LOCK_MARKER_LEN as ML, LOCK_MARKER_OFFSET as MO, LockHolder,
+        SHARING_RETRY_BUDGET, current_process_creation_time, open_exclusive_lock_file_in_dir,
+        try_lock_range as lock_r, unlock_range as unlock_r,
+    };
+    use std::io::Write as _;
+
+    let Some(home) = std::env::var_os("FLEET_EXIT_AFTER_WELCOME_HOME") else {
+        return;
+    };
+    let hold_lock = std::env::var_os("FLEET_EXIT_HOLD_LOCK").as_deref() == Some("1".as_ref());
+    let paths = Paths::new(PathBuf::from(home));
+    let (pid, ct) = (std::process::id(), current_process_creation_time().unwrap());
+    let pipe = PathBuf::from(format!(r"\\.\pipe\fleetd-{pid:016x}"));
+    let inst = fleet_protocol::Nonce([0x5a; 32]);
+    let srv = mk_pipe(&pipe, true);
+    let lock = if hold_lock {
+        let dir_h = fleet_core::win_fs::open_dir_walk_no_follow(&paths.run_dir).unwrap();
+        let dl = std::time::Instant::now() + SHARING_RETRY_BUDGET;
+        let f = open_exclusive_lock_file_in_dir(&dir_h, std::ffi::OsStr::new("fleetd.lock"), dl)
+            .unwrap();
+        assert!(lock_r(&f, IO, IL, true).unwrap() && lock_r(&f, HO, HL, true).unwrap());
+        let h = LockHolder::new(
+            pid,
+            ct,
+            pipe.to_string_lossy().into_owned(),
+            inst.as_bytes(),
+        );
+        h.write_to_file(&f).unwrap();
+        assert!(lock_r(&f, MO, ML, true).unwrap());
+        unlock_r(&f, HO, HL).unwrap();
+        Some((f, dir_h))
+    } else {
+        None
+    };
+    write_test_file(
+        &paths.run_dir.join("pipe-name"),
+        pipe.to_string_lossy().as_bytes(),
+    );
+    write_test_file(&paths.token, b"test-token\n");
+    write_discovery_atomic(&paths.discovery, pid, pipe);
+    let ready = format!("READY {pid} {ct}\n");
+    std::io::stdout().write_all(ready.as_bytes()).unwrap();
+    std::io::stdout().flush().unwrap();
+    srv.connect().await.unwrap();
+    let sc = Script {
+        token: b"test-token".to_vec(),
+        daemon_pid: Some(pid),
+        instance_id: Some(inst),
+        ..Script::default()
+    };
+    let _ = Fake::accept(srv, &sc).await;
+    drop(lock);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_wait_routes_post_welcome_child_exit_and_rechecks_rival_after_lock_read() {
+    use fleet_core::win_ipc_acl::{
+        INSTANCE_MARKER_LEN as IL, INSTANCE_MARKER_OFFSET as IO, LOCK_HOLDER_LEN as HL,
+        LOCK_HOLDER_OFFSET as HO, LOCK_MARKER_LEN as ML, LOCK_MARKER_OFFSET as MO, LockHolder,
+        SHARING_RETRY_BUDGET, ensure_private_dir, open_exclusive_lock_file_in_dir,
+        try_lock_range as lock_r, unlock_range as unlock_r, verify_process_same_user_access,
+    };
+    use std::io::BufRead as _;
+    use std::os::windows::io::AsHandle as _;
+    use std::os::windows::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+
+    struct ChildSlot(Option<std::process::Child>);
+    impl Drop for ChildSlot {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let t5 = Duration::from_secs(5);
+    let inst = fleet_protocol::Nonce([0x5a; 32]);
+    let spawn_helper = |home: &std::path::Path, hold_lock: bool| {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "tests::resumable::windows_welcome_then_exit_child_helper",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("FLEET_EXIT_AFTER_WELCOME_HOME", home)
+            .env("FLEET_EXIT_HOLD_LOCK", if hold_lock { "1" } else { "0" })
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .unwrap();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        let (pid, ct) = loop {
+            line.clear();
+            assert!(out.read_line(&mut line).unwrap() > 0, "helper exited early");
+            if let Some(rest) = line.strip_prefix("READY ") {
+                let mut parts = rest.split_whitespace();
+                let pid: u32 = parts.next().unwrap().parse().unwrap();
+                let ct: u64 = parts.next().unwrap().parse().unwrap();
+                break (pid, ct);
+            }
+        };
+        let proc_h = verify_process_same_user_access(pid, 0x0010_0000).unwrap();
+        drop(out);
+        (child, proc_h, pid, ct)
+    };
+
+    // Branch 1: ExpectedPid child sends Welcome then exits before wait_for_daemon returns;
+    // the post-Welcome check routes through the post-exit state machine into SpawnError::Exited.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().join("home"));
+        ensure_private_dir(&paths.home).unwrap();
+        ensure_private_dir(&paths.run_dir).unwrap();
+        let (child, proc_h, _pid, _ct) = spawn_helper(&paths.home, true);
+        let mut ch = ChildSlot(Some(child));
+        let (cn, sp, mut bd) = (
+            Connector::new(paths, ConnectOptions::default()),
+            crate::SpawnOptions::default(),
+            crate::spawn::AuthBudget::new(1),
+        );
+        let hk = Arc::new(crate::spawn::WaitHook::default());
+        hk.pause.store(true, Ordering::Release);
+        let fut = crate::spawn::wait_for_daemon_with_status(
+            &cn,
+            &mut ch.0,
+            &sp,
+            tokio::time::Instant::now() + t5,
+            &mut bd,
+            || spawn_timeout_err(t5),
+        );
+        let mut wf = Box::pin(crate::spawn::WAIT_HOOK.scope(Arc::clone(&hk), fut));
+        tokio::select! { _ = &mut wf => panic!("expected post-Welcome pause"), () = hk.n[2].notified() => {} }
+        crate::process::wait_for_exit_handle(proc_h.as_handle(), t5)
+            .await
+            .unwrap();
+        hk.n[3].notify_one();
+        let err = tokio::time::timeout(t5, wf).await.unwrap().unwrap_err();
+        assert!(
+            matches!(err, ClientError::Spawn(crate::SpawnError::Exited { .. })),
+            "{err:?}"
+        );
+    }
+
+    // Branch 2: Rival handoff checks process liveness AFTER the final lock read;
+    // when the rival exits while the lock record remains Bound, NotRunning is returned.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().join("home"));
+        ensure_private_dir(&paths.home).unwrap();
+        ensure_private_dir(&paths.run_dir).unwrap();
+        let (rival, proc_h, rpid, rct) = spawn_helper(&paths.home, false);
+        let mut rival = ChildSlot(Some(rival));
+        let dir_h = fleet_core::win_fs::open_dir_walk_no_follow(&paths.run_dir).unwrap();
+        let dl = std::time::Instant::now() + SHARING_RETRY_BUDGET;
+        let lf = open_exclusive_lock_file_in_dir(&dir_h, std::ffi::OsStr::new("fleetd.lock"), dl)
+            .unwrap();
+        assert!(lock_r(&lf, IO, IL, true).unwrap() && lock_r(&lf, HO, HL, true).unwrap());
+        let rpipe = format!(r"\\.\pipe\fleetd-{rpid:016x}");
+        LockHolder::new(rpid, rct, rpipe, inst.as_bytes())
+            .write_to_file(&lf)
+            .unwrap();
+        assert!(lock_r(&lf, MO, ML, true).unwrap());
+        unlock_r(&lf, HO, HL).unwrap();
+
+        let mut exited = Command::new(std::env::current_exe().unwrap())
+            .arg("--help")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .unwrap();
+        let _ = exited.wait();
+        let mut ch = ChildSlot(Some(exited));
+        let (cn, sp, mut bd) = (
+            Connector::new(paths, ConnectOptions::default()),
+            crate::SpawnOptions::default(),
+            crate::spawn::AuthBudget::new(1),
+        );
+        let hk = Arc::new(crate::spawn::WaitHook::default());
+        hk.pause.store(true, Ordering::Release);
+        let fut = crate::spawn::wait_for_daemon_with_status(
+            &cn,
+            &mut ch.0,
+            &sp,
+            tokio::time::Instant::now() + t5,
+            &mut bd,
+            || spawn_timeout_err(t5),
+        );
+        let mut wf = Box::pin(crate::spawn::WAIT_HOOK.scope(Arc::clone(&hk), fut));
+        tokio::select! { _ = &mut wf => panic!("expected rival pause"), () = hk.n[2].notified() => {} }
+        crate::process::wait_for_exit_handle(proc_h.as_handle(), t5)
+            .await
+            .unwrap();
+        if let Some(mut r) = rival.0.take() {
+            let _ = r.wait();
+        }
+        hk.n[3].notify_one();
+        let err = tokio::time::timeout(t5, wf).await.unwrap().unwrap_err();
+        assert!(matches!(err, ClientError::NotRunning(_)), "{err:?}");
+        drop((lf, dir_h));
+    }
 }
 
 #[cfg(windows)]
