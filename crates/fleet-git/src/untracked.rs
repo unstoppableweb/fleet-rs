@@ -4,7 +4,7 @@
 use std::fs::OpenOptions;
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
-use std::io::Read as _;
+use std::io::{self, Read as _};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -238,13 +238,27 @@ pub(crate) fn count_untracked(worktree: &Path, paths: &[u8]) -> UntrackedSummary
     summary
 }
 
+fn is_transient_read_error(err: &io::Error) -> bool {
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(32 | 33)) {
+        return true;
+    }
+    matches!(
+        err.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::TimedOut
+    )
+}
+
 fn count_file(path: &Path) -> UntrackedSummary {
-    let Ok(before) = fs::symlink_metadata(path) else {
-        return UntrackedSummary {
-            delta: LineDelta::default(),
-            capped: true,
-            cacheable: false,
-        };
+    let before = match fs::symlink_metadata(path) {
+        Ok(before) => before,
+        Err(err) => {
+            return UntrackedSummary {
+                delta: LineDelta::default(),
+                capped: true,
+                cacheable: !is_transient_read_error(&err),
+            };
+        }
     };
     if !before.is_file() {
         return UntrackedSummary {
@@ -267,8 +281,10 @@ fn count_file(path: &Path) -> UntrackedSummary {
                 summary.delta.added = lines;
                 summary.capped = false;
             }
-            Err(_) => {
-                summary.cacheable = false;
+            Err(err) => {
+                if is_transient_read_error(&err) {
+                    summary.cacheable = false;
+                }
             }
         }
     }
@@ -701,5 +717,30 @@ mod tests {
         assert!(big_summary.capped);
         assert!(big_summary.cacheable);
         Ok(())
+    }
+
+    #[test]
+    fn transient_read_error_classification() {
+        assert!(!is_transient_read_error(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+        assert!(!is_transient_read_error(&io::Error::from(
+            io::ErrorKind::NotFound
+        )));
+        assert!(is_transient_read_error(&io::Error::from(
+            io::ErrorKind::WouldBlock
+        )));
+        assert!(is_transient_read_error(&io::Error::from(
+            io::ErrorKind::Interrupted
+        )));
+        assert!(is_transient_read_error(&io::Error::from(
+            io::ErrorKind::TimedOut
+        )));
+        #[cfg(windows)]
+        {
+            assert!(is_transient_read_error(&io::Error::from_raw_os_error(32)));
+            assert!(is_transient_read_error(&io::Error::from_raw_os_error(33)));
+            assert!(!is_transient_read_error(&io::Error::from_raw_os_error(5)));
+        }
     }
 }
