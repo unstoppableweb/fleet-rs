@@ -63,6 +63,8 @@ const PRIVATE_DIR: u32 = 0o700;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_READONLY: u32 = 0x0001;
 #[cfg(windows)]
+const FILE_DELETE_CHILD: u32 = 0x0040;
+#[cfg(windows)]
 const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
 
 /// The folder to pass as an additional directory, and what was left out.
@@ -97,28 +99,35 @@ fn hide_home(error: &str, home: &Path) -> String {
 fn hide_home(error: &str, home: &Path) -> String {
     use fleet_core::win_fs as w;
 
-    let verified_final = extract_local_drive_letter(home)
-        .ok()
-        .filter(|&drive| w::ensure_local_drive_letter(drive).is_ok())
-        .and_then(|_| w::open_dir_walk_no_follow(home).ok())
-        .filter(|handle| w::ensure_handle_on_local_disk(handle).is_ok())
-        .and_then(|handle| w::handle_final_path(&handle).ok());
-    let mut forms: Vec<String> = [
-        Some(home.to_path_buf()),
-        std::path::absolute(home).ok(),
-        verified_final,
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|p| extract_local_drive_letter(p).is_ok())
-    .flat_map(|p| {
-        let raw = p.to_string_lossy().into_owned();
-        let stripped = w::strip_verbatim(&raw);
-        [raw, stripped]
-    })
-    .map(|s| s.trim_end_matches(['\\', '/']).to_owned())
-    .filter(|s| w::strip_verbatim(s).len() > 3)
-    .collect();
+    // Always include the supplied home spelling lexically so non-local paths
+    // (such as UNC shares) are masked without touching the network or filesystem.
+    let mut paths = vec![home.to_path_buf()];
+    if let Ok(drive) = extract_local_drive_letter(home) {
+        if let Ok(abs) = std::path::absolute(home)
+            && extract_local_drive_letter(&abs).is_ok()
+        {
+            paths.push(abs);
+        }
+        if let Some(final_path) = w::ensure_local_drive_letter(drive)
+            .ok()
+            .and_then(|()| w::open_dir_walk_no_follow(home).ok())
+            .filter(|handle| w::ensure_handle_on_local_disk(handle).is_ok())
+            .and_then(|handle| w::handle_final_path(&handle).ok())
+            && extract_local_drive_letter(&final_path).is_ok()
+        {
+            paths.push(final_path);
+        }
+    }
+    let mut forms: Vec<String> = paths
+        .into_iter()
+        .flat_map(|p| {
+            let raw = p.to_string_lossy().into_owned();
+            let stripped = w::strip_verbatim(&raw);
+            [raw, stripped]
+        })
+        .map(|s| s.trim_end_matches(['\\', '/']).to_owned())
+        .filter(|s| w::strip_verbatim(s).len() > 3)
+        .collect();
     forms.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     forms.dedup();
     forms.into_iter().fold(error.to_owned(), |acc, form| {
@@ -730,11 +739,11 @@ fn validate_file_map(files: &FileMap) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn open_verified_dir(dir: &Path) -> std::io::Result<fs::File> {
+fn open_sealed_dir(dir: &Path) -> std::io::Result<fs::File> {
     use fleet_core::{win_fs as w, win_ipc_acl as acl};
     let handle = w::open_dir_walk_no_follow(dir)?;
     w::ensure_handle_on_local_disk(&handle)?;
-    acl::verify_private_handle(&handle, true)?;
+    acl::verify_sealed_dir_handle(&handle)?;
     Ok(handle)
 }
 
@@ -752,7 +761,7 @@ fn walk_private_tree(
             dir.display()
         )
     };
-    let root = open_verified_dir(dir).map_err(acl_err)?;
+    let root = open_sealed_dir(dir).map_err(acl_err)?;
     visit(&root, "", true)?;
     let mut stack = vec![(root, String::new())];
     while let Some((dir_h, base_rel)) = stack.pop() {
@@ -794,7 +803,11 @@ fn walk_private_tree(
                 kind,
             )
             .map_err(acl_err)?;
-            acl::verify_private_handle(&child, is_dir).map_err(acl_err)?;
+            if is_dir {
+                acl::verify_sealed_dir_handle(&child).map_err(acl_err)?;
+            } else {
+                acl::verify_private_handle(&child, false).map_err(acl_err)?;
+            }
             visit(&child, &rel, is_dir)?;
             if is_dir {
                 stack.push((child, rel));
@@ -830,6 +843,18 @@ fn folders_of(files: &FileMap) -> BTreeSet<String> {
         .collect()
 }
 
+/// Checks whether an existing folder can be reused directly.
+#[cfg(unix)]
+fn reusable_folder(dir: &Path, files: &FileMap) -> bool {
+    holds_exactly(dir, files) && refuse_write_acl_tree(dir).is_ok()
+}
+
+/// Checks content and ACLs in one pass on Windows.
+#[cfg(windows)]
+fn reusable_folder(dir: &Path, files: &FileMap) -> bool {
+    holds_exactly(dir, files)
+}
+
 /// Finds or builds a valid folder for `files` in `base`; returns its path.
 fn publish(base: &Path, hash: &str, files: &FileMap) -> Result<(PathBuf, (u64, u64)), String> {
     for n in 0..MAX_CANDIDATES {
@@ -843,7 +868,7 @@ fn publish(base: &Path, hash: &str, files: &FileMap) -> Result<(PathBuf, (u64, u
             // selection, and is never changed.
             // A write ACL anywhere in it makes it as bad as a changed file.
             Ok(_) => {
-                if holds_exactly(&dir, files) && refuse_write_acl_tree(&dir).is_ok() {
+                if reusable_folder(&dir, files) {
                     return identity(&dir).map(|id| (dir, id));
                 }
                 continue;
@@ -857,7 +882,7 @@ fn publish(base: &Path, hash: &str, files: &FileMap) -> Result<(PathBuf, (u64, u
             return Ok((dir, id));
         }
         // Lost a race: the winner's folder is reused like any other.
-        if holds_exactly(&dir, files) && refuse_write_acl_tree(&dir).is_ok() {
+        if reusable_folder(&dir, files) {
             return identity(&dir).map(|id| (dir, id));
         }
     }
@@ -880,7 +905,7 @@ fn identity(dir: &Path) -> Result<(u64, u64), String> {
     use sha2::{Digest as _, Sha256};
 
     let read_err = |e: std::io::Error| format!("reading {}: {e}", dir.display());
-    let handle = open_verified_dir(dir).map_err(read_err)?;
+    let handle = open_sealed_dir(dir).map_err(read_err)?;
     let (vol, fid) = w::file_identity(&handle)
         .and_then(|info| info.stable_id())
         .map_err(read_err)?;
@@ -1238,29 +1263,30 @@ fn seal(stage: &Path, files: &FileMap) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-fn set_dir_readonly(dir: &Path, readonly: bool) -> std::io::Result<()> {
-    use fleet_core::win_fs as w;
+fn seal_dir(dir: &Path) -> std::io::Result<()> {
+    use fleet_core::{win_fs as w, win_ipc_acl as acl};
 
     let (parent, leaf) = w::open_parent_and_leaf_no_follow(dir)?;
     let handle = w::open_child_no_follow(
         parent.dir(),
         &leaf,
-        FILE_WRITE_ATTRIBUTES | w::FILE_READ_ATTRIBUTES | w::SYNCHRONIZE,
+        w::DIR_READ_ACCESS | FILE_WRITE_ATTRIBUTES | acl::WRITE_DAC,
         w::SHARE_ALL,
         w::ChildDisposition::OpenExisting,
         w::ChildKind::Directory,
     )?;
     let mut perms = handle.metadata()?.permissions();
-    perms.set_readonly(readonly);
-    handle.set_permissions(perms)
+    perms.set_readonly(true);
+    handle.set_permissions(perms)?;
+    acl::seal_private_dir_handle(&handle)
 }
 
 #[cfg(windows)]
 fn seal(stage: &Path, files: &FileMap) -> std::io::Result<()> {
     for folder in folders_of(files).iter().rev() {
-        set_dir_readonly(&join_rel(stage, folder), true)?;
+        seal_dir(&join_rel(stage, folder))?;
     }
-    set_dir_readonly(stage, true)
+    seal_dir(stage)
 }
 
 /// Removes a staging folder this call created (its folders may be sealed).
@@ -1283,16 +1309,61 @@ fn discard(stage: &Path) -> Result<(), String> {
 
 #[cfg(windows)]
 fn clear_readonly_handle(handle: &fs::File) -> std::io::Result<()> {
-    let mut perms = handle.metadata()?.permissions();
-    if perms.readonly() {
+    let info = fleet_core::win_fs::file_identity(handle)?;
+    if (info.attributes & FILE_ATTRIBUTE_READONLY) != 0 {
+        if !info.is_dir() && info.links > 1 {
+            return Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "staged file has multiple links",
+            ));
+        }
+        let mut perms = handle.metadata()?.permissions();
         #[expect(
             clippy::permissions_set_readonly_false,
-            reason = "Windows-only: clears FILE_ATTRIBUTE_READONLY on a verified non-reparse handle"
+            reason = "Windows-only: clears FILE_ATTRIBUTE_READONLY on a single-link non-reparse handle"
         )]
         perms.set_readonly(false);
         handle.set_permissions(perms)?;
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn open_unsealed_dir_for_discard(
+    parent: &fs::File,
+    leaf: &std::ffi::OsStr,
+) -> std::io::Result<fs::File> {
+    use fleet_core::{win_fs as w, win_ipc_acl as acl};
+
+    let dir_acc = w::DIR_READ_ACCESS | w::DELETE | FILE_WRITE_ATTRIBUTES;
+    let probe_acc = dir_acc | FILE_DELETE_CHILD;
+    let handle = w::retry_sharing_with(
+        || {
+            w::open_child_no_follow(
+                parent,
+                leaf,
+                w::DIR_READ_ACCESS | acl::WRITE_DAC,
+                w::SHARE_ALL,
+                w::ChildDisposition::OpenExisting,
+                w::ChildKind::Directory,
+            )
+        },
+        |_| {},
+    )?;
+    match w::retry_sharing_with(
+        || w::reopen_dir_handle_no_follow(&handle, probe_acc, w::SHARE_ALL),
+        |_| {},
+    ) {
+        Ok(rw) => Ok(rw),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            acl::unseal_private_dir_handle(&handle)?;
+            w::retry_sharing_with(
+                || w::reopen_dir_handle_no_follow(&handle, dir_acc, w::SHARE_ALL),
+                |_| {},
+            )
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(windows)]
@@ -1355,22 +1426,8 @@ fn discard(stage: &Path) -> Result<(), String> {
         clear_readonly_handle(&file_h).map_err(rm_err)?;
         return w::retry_sharing_with(|| w::delete_handle(&file_h), |_| {}).map_err(rm_err);
     }
-    let dir_acc = w::DIR_READ_ACCESS | w::DELETE | FILE_WRITE_ATTRIBUTES;
     let file_acc = w::DELETE | FILE_WRITE_ATTRIBUTES | w::FILE_READ_ATTRIBUTES | w::SYNCHRONIZE;
-    let root_h = w::retry_sharing_with(
-        || {
-            w::open_child_no_follow(
-                parent.dir(),
-                &leaf,
-                dir_acc,
-                w::SHARE_ALL,
-                w::ChildDisposition::OpenExisting,
-                w::ChildKind::Directory,
-            )
-        },
-        |_| {},
-    )
-    .map_err(rm_err)?;
+    let root_h = open_unsealed_dir_for_discard(parent.dir(), &leaf).map_err(rm_err)?;
     drop(parent);
     let mut stack = vec![(root_h, false)];
     while let Some((dir_h, expanded)) = stack.pop() {
@@ -1390,20 +1447,7 @@ fn discard(stage: &Path) -> Result<(), String> {
             if (attrs & w::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                 unlink_reparse_child(&dir_h, &name).map_err(rm_err)?;
             } else if (attrs & w::FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                let child = w::retry_sharing_with(
-                    || {
-                        w::open_child_no_follow(
-                            &dir_h,
-                            &name,
-                            dir_acc,
-                            w::SHARE_ALL,
-                            w::ChildDisposition::OpenExisting,
-                            w::ChildKind::Directory,
-                        )
-                    },
-                    |_| {},
-                )
-                .map_err(rm_err)?;
+                let child = open_unsealed_dir_for_discard(&dir_h, &name).map_err(rm_err)?;
                 subdirs.push((child, false));
             } else {
                 let file_h = w::retry_sharing_with(
@@ -1503,6 +1547,7 @@ mod tests {
         let swap_to = moved.clone();
         AFTER_RENAME.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move |dir: &Path| {
+                #[cfg(unix)]
                 make_writable(dir);
                 std::fs::rename(dir, &swap_to).unwrap();
                 std::fs::create_dir(dir).unwrap();
@@ -1540,7 +1585,31 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn unseal_dir_dacl(dir: &Path) {
+        use fleet_core::{win_fs as w, win_ipc_acl as acl};
+        let Ok((parent, leaf)) = w::open_parent_and_leaf_no_follow(dir) else {
+            return;
+        };
+        let Ok(handle) = w::open_child_no_follow(
+            parent.dir(),
+            &leaf,
+            w::DIR_READ_ACCESS | acl::WRITE_DAC,
+            w::SHARE_ALL,
+            w::ChildDisposition::OpenExisting,
+            w::ChildKind::Directory,
+        ) else {
+            return;
+        };
+        if acl::verify_sealed_dir_handle(&handle).is_ok() {
+            acl::unseal_private_dir_handle(&handle).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
     fn make_writable(path: &Path) {
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+            unseal_dir_dacl(path);
+        }
         set_readonly(path, false);
     }
 
@@ -1710,10 +1779,19 @@ mod tests {
         if is_symlink_or_reparse(dir) {
             return;
         }
+        if meta.is_dir() {
+            unseal_dir_dacl(dir);
+        }
         set_readonly(dir, false);
         if meta.is_dir() {
             for (rel, _) in tree(dir) {
-                set_readonly(&dir.join(rel), false);
+                let path = dir.join(rel);
+                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
+                    && !is_symlink_or_reparse(&path)
+                {
+                    unseal_dir_dacl(&path);
+                }
+                set_readonly(&path, false);
             }
         }
     }
@@ -2492,13 +2570,22 @@ mod tests {
             }
             #[cfg(windows)]
             {
+                let mut dirs = Vec::new();
                 for (rel, _) in tree(&dir) {
-                    set_readonly(&dir.join(&rel), true);
+                    let path = dir.join(&rel);
+                    if path.is_dir() {
+                        dirs.push(path);
+                    } else {
+                        set_readonly(&path, true);
+                    }
                 }
-                set_readonly(&dir, true);
+                for path in dirs.into_iter().rev() {
+                    seal_dir(&path).unwrap();
+                }
+                seal_dir(&dir).unwrap();
                 match what {
-                    "writable folder" => set_readonly(&dir.join(".agents/plugins/alpha"), false),
-                    "writable top" => set_readonly(&dir, false),
+                    "writable folder" => make_writable(&dir.join(".agents/plugins/alpha")),
+                    "writable top" => make_writable(&dir),
                     _ => {}
                 }
             }
@@ -2763,11 +2850,11 @@ mod tests {
         assert!(!hidden.contains("$FLEET_HOME2"), "{hidden}");
         assert!(!hidden.contains("$FLEET_HOME-other"), "{hidden}");
 
-        // Refused UNC and junction home paths never traverse targets during formatting.
+        // Refused UNC and junction home paths are masked lexically without traversing targets.
         let unc = Path::new(r"\\server\share\home");
         assert_eq!(
             hide_home(r"the fleet home \\server\share\home: refused", unc),
-            r"the fleet home \\server\share\home: refused"
+            r"the fleet home $FLEET_HOME: refused"
         );
         let junc = tmp.path().join("home-junc");
         create_dir_link(&home, &junc);
@@ -2851,5 +2938,99 @@ mod tests {
             "junction target file readonly bit must remain set"
         );
         unseal(&external);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sealed_dir_blocks_child_creation_rejects_unsealed_reuse_and_discards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = plugin(&tmp.path().join("catalog"), "alpha", "one");
+        let home = tmp.path().join("home");
+        make_home(&home);
+
+        let dir = project(&folders(&home), std::slice::from_ref(&a))
+            .unwrap()
+            .dir
+            .unwrap()
+            .0;
+        let nested = dir.join(".agents/plugins/alpha");
+        for sealed in [&dir, &nested] {
+            let file_err = std::fs::File::create(sealed.join("extra.txt")).unwrap_err();
+            assert_eq!(
+                file_err.kind(),
+                ErrorKind::PermissionDenied,
+                "creating file in {}: {file_err}",
+                sealed.display()
+            );
+            let dir_err = std::fs::create_dir(sealed.join("extra-dir")).unwrap_err();
+            assert_eq!(
+                dir_err.kind(),
+                ErrorKind::PermissionDenied,
+                "creating subdir in {}: {dir_err}",
+                sealed.display()
+            );
+        }
+
+        // Restoring full owner access while keeping FILE_ATTRIBUTE_READONLY prevents reuse.
+        unseal_dir_dacl(&nested);
+        assert!(
+            std::fs::metadata(&nested).unwrap().permissions().readonly(),
+            "readonly attribute stays set"
+        );
+        let next = project(&folders(&home), &[a]).unwrap().dir.unwrap().0;
+        assert_eq!(next, PathBuf::from(format!("{}-1", dir.display())));
+
+        // Cleanup removes a sealed directory tree without prior manual unsealing.
+        discard(&next).unwrap();
+        assert!(!next.exists(), "sealed directory must be removed cleanly");
+        unseal(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_unc_home_error_masks_unc_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = plugin(&tmp.path().join("catalog"), "alpha", "one");
+
+        for unc in [
+            Path::new(r"\\server\share\fleet-home"),
+            Path::new(r"\\?\UNC\server\share\fleet-home"),
+        ] {
+            let err = project(&folders(unc), std::slice::from_ref(&a)).unwrap_err();
+            assert!(err.contains("$FLEET_HOME"), "{err}");
+            assert!(!err.contains("server"), "{err}");
+            assert!(!err.contains("share"), "{err}");
+            assert!(!err.contains("fleet-home"), "{err}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_discard_keeps_readonly_on_multi_link_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let external = tmp.path().join("external");
+        std::fs::create_dir(&external).unwrap();
+        let ext_link = external.join("linked.txt");
+
+        let stage = tmp.path().join(".tmp-multi-link");
+        std::fs::create_dir(&stage).unwrap();
+        let staged_file = stage.join("item.txt");
+        std::fs::write(&staged_file, "data").unwrap();
+        std::fs::hard_link(&staged_file, &ext_link).unwrap();
+        set_readonly(&staged_file, true);
+
+        let err = discard(&stage).unwrap_err();
+        assert!(err.contains("removing the staging folder"), "{err}");
+        assert!(
+            std::fs::metadata(&ext_link)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "surviving link must keep readonly attribute"
+        );
+
+        set_readonly(&ext_link, false);
+        std::fs::remove_file(&ext_link).unwrap();
+        discard(&stage).unwrap();
     }
 }

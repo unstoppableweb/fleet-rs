@@ -659,10 +659,19 @@ impl AcpAgentConfig {
         let workspace = cwd.clone();
         let (agent, workspace) = tokio::task::spawn_blocking(move || {
             let workspace = workspace.canonicalize()?;
+            #[cfg(windows)]
+            let workspace = {
+                let Some(raw) = workspace.to_str() else {
+                    return Err(HarnessError::Unsupported("ri needs UTF-8 launch paths"));
+                };
+                PathBuf::from(fleet_core::win_fs::strip_verbatim(raw))
+            };
             let home = crate::checked_fleet_home(&home).map_err(HarnessError::Unavailable)?;
             let digest = Sha256::digest(workspace.as_os_str().as_encoded_bytes());
-            let state = home.join("acp/ri").join(HEXLOWER.encode(&digest));
-            if state.starts_with(&workspace) {
+            let acp_dir = home.join("acp");
+            let ri_dir = acp_dir.join("ri");
+            let state = ri_dir.join(HEXLOWER.encode(&digest));
+            if path_is_inside(&state, &workspace) {
                 return Err(HarnessError::Unsupported("ri state inside workspace"));
             }
             let paths = [workspace.to_str(), state.to_str()];
@@ -671,7 +680,7 @@ impl AcpAgentConfig {
             };
             let args = ["--workspace", workspace_arg, "--state-dir", state_arg];
             agent.args.extend(args.map(str::to_owned));
-            for directory in [&home.join("acp"), &home.join("acp/ri"), &state] {
+            for directory in [&acp_dir, &ri_dir, &state] {
                 crate::private_level(directory).map_err(HarnessError::Unavailable)?;
             }
             Ok((agent, workspace))
@@ -850,6 +859,16 @@ fn npm_bin_path(prefix: &Path, package: &str, bin: &str) -> String {
         .into_owned()
 }
 
+#[cfg(windows)]
+fn path_is_inside(candidate: &Path, root: &Path) -> bool {
+    fleet_core::win_fs::path_starts_with_ci(candidate, root)
+}
+
+#[cfg(not(windows))]
+fn path_is_inside(candidate: &Path, root: &Path) -> bool {
+    candidate.starts_with(root)
+}
+
 fn executable_identity(path: &Path) -> std::io::Result<(PathBuf, (u64, u64))> {
     let path = path.canonicalize()?;
     let metadata = path.metadata()?;
@@ -999,5 +1018,50 @@ mod tests {
         let cfg = AcpAgentConfig::new("x", "/bin/x").env("TOKEN", "hunter2");
         let dbg = format!("{cfg:?}");
         assert!(dbg.contains("TOKEN") && !dbg.contains("hunter2"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn ri_launch_refuses_home_inside_workspace_without_creating_state_dir() {
+        let tmp = crate::test_tempdir::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+        let nested_home = workspace.join("fleet-home");
+        fleet_core::win_ipc_acl::ensure_private_dir(&nested_home).unwrap();
+
+        let agent = AcpAgentConfig::ri(PathBuf::from("ri.exe"), &nested_home);
+        let mut cwd = workspace.clone();
+        let err = agent.ri_launch(&mut cwd).await.unwrap_err();
+        assert!(
+            matches!(err, HarnessError::Unsupported("ri state inside workspace")),
+            "expected containment refusal, got {err:?}"
+        );
+        assert!(
+            !nested_home.join("acp").exists(),
+            "state directories must not be created inside workspace"
+        );
+
+        let mut same_cwd = nested_home.clone();
+        let same_err = agent.ri_launch(&mut same_cwd).await.unwrap_err();
+        assert!(
+            matches!(
+                same_err,
+                HarnessError::Unsupported("ri state inside workspace")
+            ),
+            "expected equal-root refusal, got {same_err:?}"
+        );
+        assert!(!nested_home.join("acp").exists());
+
+        let sibling_home = tmp.path().join("ws2");
+        fleet_core::win_ipc_acl::ensure_private_dir(&sibling_home).unwrap();
+        let sibling_agent = AcpAgentConfig::ri(PathBuf::from("ri.exe"), &sibling_home);
+        let mut sibling_cwd = workspace.clone();
+        let launched = sibling_agent
+            .ri_launch(&mut sibling_cwd)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(launched.args.iter().any(|arg| arg == "--state-dir"));
+        assert!(sibling_home.join("acp").join("ri").is_dir());
     }
 }
