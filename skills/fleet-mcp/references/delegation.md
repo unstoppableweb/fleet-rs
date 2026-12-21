@@ -239,6 +239,13 @@ Each retry adds a child notice. Fleet attempts the best-effort parent notice onc
 and drops it on transcript write error: `Delegate <id> generation <n>: Capacity: retry <k>/5 in <seconds> s`.
 Fleet logs write errors. Notices do not wake the parent or affect retries. The parent gets one final
 result on completion or exhaustion (`5 retries; 6 tries` after six refusals).
+When delegates exhaust capacity retries, Fleet takes a best-effort snapshot
+of active children under the broker lock. A child can appear while Fleet
+writes a stop or cancellation. With no active children, the text stays unchanged.
+Otherwise, the failure reason lists up to four child IDs in sorted order.
+For more children, it gives the extra count. Use `fleet_delegates` with
+`under` set to the failed delegate ID. Children continue to run unless they finish
+or you stop them with `fleet_delegate_stop`.
 Set `[daemon].delegate_capacity_retries` to `false` to disable these retries.
 The separate HTTP switch, `[daemon].delegate_retries`, defaults to `false`.
 

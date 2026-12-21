@@ -409,9 +409,8 @@ impl Inner {
                 next.waiting_on = None;
                 next.updated_at = fleet_core::Timestamp::now();
                 let (generation, status, phase) = (next.generation, next.status, next.phase);
-                st.runs.insert(child, Run::new(next));
+                st.insert_run(Run::new(next));
                 st.bind_notice_generation(child, generation);
-                st.add_kid(rec.parent);
                 pin = Some(rec.parent);
                 st.push_job(
                     rec.root,

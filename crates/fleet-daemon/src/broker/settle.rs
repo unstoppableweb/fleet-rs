@@ -571,9 +571,45 @@ impl Inner {
             if eligible && capacity.is_some() {
                 outcome.capacity_exhausted = true;
                 if let Some(reason) = &mut outcome.reason {
-                    let suffix = format!(" ({CAPACITY_COUNT})");
-                    let limit = MAX_REASON_CHARS - suffix.len() - 1;
-                    *reason = (fleet_core::event::clip_chars(reason, limit) + &suffix).into();
+                    let mut suffix = format!(" ({CAPACITY_COUNT})");
+                    let mut active = st
+                        .kids
+                        .get(&child)
+                        .into_iter()
+                        .flatten()
+                        .filter(|&id| {
+                            st.runs.get(id).is_some_and(|run| {
+                                !run.settlement_pending
+                                    || Self::continues(run, run.settlement_status)
+                            })
+                        })
+                        .peekable();
+                    if active.peek().is_some() {
+                        use std::fmt::Write as _;
+                        suffix += " Active children at failure (best-effort snapshot): ";
+                        for (index, id) in active.by_ref().take(4).enumerate() {
+                            if index > 0 {
+                                suffix += ", ";
+                            }
+                            let _ = write!(suffix, "{id}");
+                        }
+                        let more = active.count();
+                        if more > 0 {
+                            let _ = write!(
+                                suffix,
+                                " (+{more} more). Use fleet_delegates under {child}."
+                            );
+                        } else {
+                            suffix.push('.');
+                        }
+                    }
+                    let limit = MAX_REASON_CHARS.saturating_sub(suffix.chars().count() + 1);
+                    *reason = if limit == 0 {
+                        fleet_core::event::clip_chars(&suffix, MAX_REASON_CHARS - 1)
+                    } else {
+                        fleet_core::event::clip_chars(reason, limit) + &suffix
+                    }
+                    .into();
                 }
             }
             self.begin_durable_settlement_with(&mut st, child, outcome, Some(proof));
@@ -1569,6 +1605,7 @@ impl Inner {
         run.settling = true;
         run.report_park_pending = false;
         run.settlement_pending = true;
+        run.settlement_status = record.status;
         if let Some(end) = run.installing {
             self.release_install(run, end);
         }
@@ -2196,7 +2233,7 @@ impl Inner {
                 st.enqueue_resume(root, child, from, text, true, authority);
             }
         } else {
-            if let Some(run) = st.runs.remove(&child)
+            if let Some(run) = st.remove_run(child)
                 && away == Some(Away::Stopped)
                 && record.reason.as_deref() == Some("background_wait_timeout")
                 && run.expiry_active()
@@ -2205,7 +2242,7 @@ impl Inner {
                 st.released_waits.push_front((parent, child, generation));
             }
             st.settlement_epoch += 1;
-            if st.remove_kid(parent) == 0 && away == Some(Away::Stopped) {
+            if away == Some(Away::Stopped) && st.kids_of(parent) == 0 {
                 st.away.remove(&parent);
             }
         }

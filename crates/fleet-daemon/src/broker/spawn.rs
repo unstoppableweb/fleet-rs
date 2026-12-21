@@ -376,7 +376,7 @@ impl Inner {
             tree.created += 1;
             let mut run = Run::new(rec);
             run.planned_mode = Some(plan.permission_mode);
-            st.runs.insert(child, run);
+            st.insert_run(run);
             st.push_job(
                 parent.root,
                 Job::Spawn(Box::new(SpawnJob {
@@ -391,7 +391,6 @@ impl Inner {
                 })),
                 false,
             );
-            st.add_kid(parent.id);
             let launched = self.pump(&mut st, parent.root, run_cap);
             // Recorded once, waiting on its tree or not (the launch records
             // what happens next).

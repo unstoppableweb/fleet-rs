@@ -13823,7 +13823,7 @@ async fn cutover_end_cannot_match_a_replacement_run_with_the_same_generation() {
         {
             let mut state = inner.state.lock();
             state.trees.get_mut(&root).unwrap().running += 1;
-            state.runs.insert(child, original);
+            state.insert_run(original);
         }
         let hooks = super::Hooks(Arc::downgrade(inner));
         let end = SessionEnd {
@@ -13860,7 +13860,7 @@ async fn cutover_end_cannot_match_a_replacement_run_with_the_same_generation() {
         run.reservation = Some(replacement);
         {
             let mut state = inner.state.lock();
-            assert!(state.runs.insert(child, run).is_some());
+            assert!(state.insert_run(run).is_some());
         }
 
         write(Write::ReopenOwner(Box::new(ReopenOwner {
@@ -16169,7 +16169,7 @@ async fn codex_report_park_releases_uncharged_turn_and_launches_queued_wake() {
         assert_eq!(state.uncharged_turns.get(&parent), Some(&turn));
         let mut run = Run::new(next);
         run.wake_queued = true;
-        state.runs.insert(parent, run);
+        state.insert_run(run);
         let batch = state.notices_of(parent, Instant::now());
         assert!(!batch.redo);
         batch.delivering = true;
@@ -17354,6 +17354,10 @@ async fn retry_record(
 }
 
 async fn assert_retry_wait(rig: &Rig, parent: SessionId, child: SessionId) {
+    assert_wait_count(rig, parent, child, 0).await;
+}
+
+async fn assert_wait_count(rig: &Rig, parent: SessionId, child: SessionId, count: u32) {
     let record = retry_record(rig, parent, child).await;
     assert_eq!(
         record.status,
@@ -17366,7 +17370,7 @@ async fn assert_retry_wait(rig: &Rig, parent: SessionId, child: SessionId) {
     );
     assert!(rig.inner().deliver_now(parent).await.is_none());
     assert_eq!(rig.mentions(parent, child).await, 0);
-    assert_eq!(rig.kernel.broker.tree_stats(parent).running, 0);
+    assert_eq!(rig.kernel.broker.tree_stats(parent).running, count);
 }
 
 async fn advance_retry_time(delay: Duration) {
@@ -19553,6 +19557,161 @@ async fn codex_capacity_retries_five_times_by_default() {
     for change in [false, true] {
         capacity_case(change, false).await;
     }
+}
+
+#[tokio::test]
+async fn capacity_exhaustion_reports_running_child() {
+    check_capacity_children(1, false).await;
+    check_capacity_children(5, false).await;
+}
+
+#[tokio::test]
+async fn capacity_exhaustion_preserves_child_snapshot() {
+    check_capacity_children(1, true).await;
+}
+
+#[tokio::test]
+async fn capacity_exhaustion_excludes_committed_child_before_report() {
+    let (rig, mut attempts) = retry_rig_with_option(7, false).await;
+    let root = rig.root_with_harness(HarnessKind::Codex, "fake:").await;
+    let agent = "fake:chunks=1,steer=1,dispatch_gate=1,capacity=1";
+    let args = json!({"agent": agent, "prompt": "work", "model": "fake-deep"});
+    let (_, parent) = tokio::join!(rig.tool(root, "fleet_delegate", args), async {
+        refuse_capacity(&rig, retry_dispatch(&mut attempts).await).await
+    });
+    for number in 1..=4 {
+        assert_retry_wait(&rig, root, parent).await;
+        advance_retry_step(number, parent).await;
+        refuse_capacity(&rig, retry_dispatch(&mut attempts).await).await;
+    }
+    assert_retry_wait(&rig, root, parent).await;
+    advance_retry_step(5, parent).await;
+    let (_, turn) = start_capacity_turn(&rig, retry_dispatch(&mut attempts).await).await;
+    let mut kids = Vec::new();
+    for _ in 0..6 {
+        kids.push(rig.long_delegate(parent).await);
+    }
+    kids.sort();
+    let done = kids.remove(0);
+    let (ready, apply) = rig.inner().gates.settlement_receipt_ready.arm(done);
+    rig.kernel.sessions.interrupt(done).await.unwrap();
+    tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+    wait_for_retry_settlement(&rig, parent, done).await;
+    let continuing = kids[0];
+    let (ready, resume) = rig.inner().gates.settlement_receipt_ready.arm(continuing);
+    {
+        let mut state = rig.inner().state.lock();
+        state.runs.get_mut(&continuing).unwrap().resume_after_stop = true;
+        state.hold_accepted(continuing, parent, "continue", None);
+    }
+    rig.kernel.sessions.interrupt(continuing).await.unwrap();
+    tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+    assert_eq!(rig.inner().state.lock().kids_of(parent), 6);
+    end_capacity_turn(&rig, parent, turn).await;
+    wait_for_retry_settlement(&rig, root, parent).await;
+    let record = retry_record(&rig, root, parent).await;
+    apply.send(()).unwrap();
+    let reason = record.results[0].reason.as_deref().unwrap();
+    assert!(reason.ends_with(&format!(
+        "Active children at failure (best-effort snapshot): {}, {}, {}, {} (+1 more). Use fleet_delegates under {parent}.",
+        kids[0], kids[1], kids[2], kids[3]
+    )));
+    resume.send(()).unwrap();
+    for kid in kids.into_iter().skip(1) {
+        rig.finish(parent, kid).await;
+    }
+    rig.kernel.shutdown().await;
+}
+
+async fn check_capacity_children(count: u32, finish_early: bool) {
+    let (rig, mut attempts) = retry_rig_with_option(count + 1, false).await;
+    let other = rig.root().await;
+    let unrelated = rig.long_delegate(other).await;
+    let root = rig.root_with_harness(HarnessKind::Codex, "fake:").await;
+    let agent = "fake:chunks=1,steer=1,dispatch_gate=1,capacity=1";
+    let args = json!({"agent": agent, "prompt": "work", "model": "fake-deep"});
+    let (_, (parent, turn)) = tokio::join!(rig.tool(root, "fleet_delegate", args), async {
+        start_capacity_turn(&rig, retry_dispatch(&mut attempts).await).await
+    });
+    let inner = rig.inner();
+    let mut kids = Vec::new();
+    for _ in 0..count {
+        kids.push(rig.long_delegate(parent).await);
+    }
+    let queued = rig
+        .tool(
+            parent,
+            "fleet_delegate",
+            json!({"agent": LONG, "prompt": "cancel"}),
+        )
+        .await;
+    let stopped = rig
+        .tool(
+            parent,
+            "fleet_delegate_stop",
+            json!({"delegate": queued["delegate"]}),
+        )
+        .await;
+    assert_eq!(stopped["was_queued"], true);
+    kids.sort();
+    let check_active = || {
+        let state = inner.state.lock();
+        assert_eq!(state.kids_of(parent), count);
+        assert_eq!(json!(state.kids[&parent]), json!(kids));
+        assert_eq!(json!(state.kids[&other]), json!([unrelated]));
+        for kid in &kids {
+            assert_eq!(state.runs[kid].rec.parent, parent);
+            assert!(!state.runs[kid].settling);
+        }
+    };
+    check_active();
+    end_capacity_turn(&rig, parent, turn).await;
+    let (settling, release) = if finish_early {
+        inner.gates.settlement_receipt_ready.arm(parent)
+    } else {
+        inner.persist.before_settle.arm(parent)
+    };
+    for number in 1..=5 {
+        assert_wait_count(&rig, root, parent, count).await;
+        advance_retry_step(number, parent).await;
+        refuse_capacity(&rig, retry_dispatch(&mut attempts).await).await;
+    }
+    tokio::time::timeout(WAIT, settling).await.unwrap().unwrap();
+    check_active();
+    if finish_early {
+        rig.finish(parent, kids[0]).await;
+        assert_eq!(inner.state.lock().kids_of(parent), 0);
+    }
+    release.send(()).unwrap();
+    let record = retry_record(&rig, root, parent).await;
+    let reason = record.results[0].reason.as_deref().unwrap();
+    let list = match kids.as_slice() {
+        [only] => format!("{only}."),
+        [first, second, third, fourth, _] => format!(
+            "{first}, {second}, {third}, {fourth} (+1 more). Use fleet_delegates under {parent}."
+        ),
+        _ => unreachable!(),
+    };
+    assert!(reason.ends_with(&format!(
+        "Active children at failure (best-effort snapshot): {list}"
+    )));
+    assert!(reason.contains("5 retries") && reason.contains("6 tries)"));
+    assert!(reason.chars().count() <= 300);
+    let label = format!("failed ({reason})");
+    assert_retry_report(&rig, root, parent, DelegationStatus::Failed, &label).await;
+    assert!(!inner.state.lock().runs.contains_key(&parent));
+    if !finish_early {
+        check_active();
+        for &kid in &kids {
+            rig.finish(parent, kid).await;
+        }
+    }
+    assert_eq!(inner.state.lock().kids_of(parent), 0);
+    rig.finish(other, unrelated).await;
+    assert!(inner.state.lock().kids.is_empty());
+    inner.deliver_now(root).await;
+    assert_eq!(rig.mentions(root, parent).await, 1);
+    rig.kernel.shutdown().await;
 }
 
 async fn parent_capacity_progress(rig: &Rig, parent: SessionId) -> Vec<String> {

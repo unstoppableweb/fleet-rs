@@ -274,7 +274,8 @@ pub(crate) enum ListFilter {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub(crate) struct DelegatesArgs {
     /// List the direct delegates of this delegate instead of yours (it must
-    /// be one of your descendants).
+    /// be one of your descendants). When delegates exhaust capacity retries,
+    /// use the failed delegate ID for `under`.
     #[serde(default, alias = "under_delegation_id")]
     pub(crate) under: Option<String>,
     /// `all` (default), `active` (queued or running), or `delivery` (inspect exact delivery outcomes).
