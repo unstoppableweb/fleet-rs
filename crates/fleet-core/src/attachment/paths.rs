@@ -203,7 +203,7 @@ impl AdmittedSource {
         if !self.path.is_absolute() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let opened_id = bounded_file_identity(file, budget)?
+        let opened_id = bounded_file_identity(file, &self.path, budget)?
             .stable_id()
             .map_err(|_| io::Error::other("attachment changed before it was opened"))?;
         if opened_id != self.id {
@@ -358,7 +358,8 @@ impl<'a> SourceLocation<'a> {
             io::Error::new(io::ErrorKind::PermissionDenied, "missing source handle")
         })?;
         let real = self.real;
-        let (handle, id, real) = budget.run_bounded(move || {
+        let lane = classify_probe_lane(&real);
+        let (handle, id, real) = budget.run_bounded_in(lane, move || {
             check_handle_identity(&handle, check_single_link)?;
             if !is_unnamed_source_stream(&handle, &real)? {
                 return Err(protected());
@@ -541,11 +542,56 @@ struct CandidateAncestry {
 }
 
 #[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeLane {
+    Local,
+    Remote,
+}
+
+#[cfg(windows)]
+fn prefix_drive_letter(path: &Path) -> Option<u8> {
+    use std::path::{Component, Prefix};
+    match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => Some(drive),
+            Prefix::UNC(..)
+            | Prefix::VerbatimUNC(..)
+            | Prefix::DeviceNS(..)
+            | Prefix::Verbatim(..) => None,
+        },
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn classify_probe_lane(path: &Path) -> ProbeLane {
+    let drive = prefix_drive_letter(path).or_else(|| {
+        std::path::absolute(path)
+            .ok()
+            .and_then(|abs| prefix_drive_letter(&abs))
+    });
+    if drive.is_some_and(|d| crate::win_fs::ensure_local_drive_letter(d).is_ok()) {
+        ProbeLane::Local
+    } else {
+        ProbeLane::Remote
+    }
+}
+
+#[cfg(windows)]
+const fn combine_probe_lane(a: ProbeLane, b: ProbeLane) -> ProbeLane {
+    match (a, b) {
+        (ProbeLane::Local, ProbeLane::Local) => ProbeLane::Local,
+        _ => ProbeLane::Remote,
+    }
+}
+
+#[cfg(windows)]
 type ProbeJob = Box<dyn FnOnce() + Send + 'static>;
 
 #[cfg(windows)]
 struct QueuedProbeJob {
     cancelled: Arc<std::sync::atomic::AtomicBool>,
+    deadline: std::time::Instant,
     run: ProbeJob,
 }
 
@@ -554,59 +600,114 @@ struct ProbePoolState {
     queue: std::collections::VecDeque<QueuedProbeJob>,
     live_workers: usize,
     idle_workers: usize,
+    #[cfg(test)]
+    waiters: usize,
+}
+
+#[cfg(windows)]
+impl ProbePoolState {
+    fn prune_inactive(&mut self, now: std::time::Instant) -> bool {
+        let before = self.queue.len();
+        self.queue.retain(|entry| {
+            !entry.cancelled.load(std::sync::atomic::Ordering::Acquire) && now < entry.deadline
+        });
+        self.queue.len() < before
+    }
+
+    fn busy_or_queued(&self) -> usize {
+        self.live_workers.saturating_sub(self.idle_workers) + self.queue.len()
+    }
+}
+
+#[cfg(windows)]
+struct ProbePoolInner {
+    thread_name: &'static str,
+    max_workers: usize,
+    clock: Box<dyn Fn() -> std::time::Instant + Send + Sync>,
+    state: std::sync::Mutex<ProbePoolState>,
+    wake_worker: std::sync::Condvar,
+    wake_caller: std::sync::Condvar,
+    #[cfg(test)]
+    wake_observer: std::sync::Condvar,
 }
 
 #[cfg(windows)]
 struct ProbePool {
-    state: std::sync::Mutex<ProbePoolState>,
-    wake_worker: std::sync::Condvar,
-    wake_caller: std::sync::Condvar,
+    inner: Arc<ProbePoolInner>,
 }
 
 #[cfg(windows)]
 impl ProbePool {
-    fn global() -> &'static Self {
-        static POOL: std::sync::OnceLock<ProbePool> = std::sync::OnceLock::new();
-        POOL.get_or_init(|| Self {
-            state: std::sync::Mutex::new(ProbePoolState {
-                queue: std::collections::VecDeque::new(),
-                live_workers: 0,
-                idle_workers: 0,
-            }),
-            wake_worker: std::sync::Condvar::new(),
-            wake_caller: std::sync::Condvar::new(),
-        })
+    fn new(thread_name: &'static str, max_workers: usize) -> Self {
+        Self::with_clock(thread_name, max_workers, Box::new(std::time::Instant::now))
     }
 
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, ProbePoolState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn with_clock(
+        thread_name: &'static str,
+        max_workers: usize,
+        clock: Box<dyn Fn() -> std::time::Instant + Send + Sync>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(ProbePoolInner {
+                thread_name,
+                max_workers,
+                clock,
+                state: std::sync::Mutex::new(ProbePoolState {
+                    queue: std::collections::VecDeque::new(),
+                    live_workers: 0,
+                    idle_workers: 0,
+                    #[cfg(test)]
+                    waiters: 0,
+                }),
+                wake_worker: std::sync::Condvar::new(),
+                wake_caller: std::sync::Condvar::new(),
+                #[cfg(test)]
+                wake_observer: std::sync::Condvar::new(),
+            }),
+        }
+    }
+
+    fn for_lane(lane: ProbeLane) -> &'static Self {
+        match lane {
+            ProbeLane::Local => {
+                static LOCAL_POOL: std::sync::OnceLock<ProbePool> = std::sync::OnceLock::new();
+                LOCAL_POOL.get_or_init(|| {
+                    Self::new("fleet-attach-probe-local", MAX_WINDOWS_PROBE_WORKERS)
+                })
+            }
+            ProbeLane::Remote => {
+                static REMOTE_POOL: std::sync::OnceLock<ProbePool> = std::sync::OnceLock::new();
+                REMOTE_POOL.get_or_init(|| {
+                    Self::new("fleet-attach-probe-remote", MAX_WINDOWS_PROBE_WORKERS)
+                })
+            }
+        }
     }
 
     fn run_with_timeout<T: Send + 'static>(
-        &'static self,
+        &self,
         timeout: std::time::Duration,
         work: impl FnOnce(&std::sync::atomic::AtomicBool) -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::mpsc;
-        use std::time::Instant;
 
         if timeout.is_zero() {
             return Err(probe_timed_out());
         }
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .unwrap_or_else(Instant::now);
+        let start = (self.inner.clock)();
+        let deadline = start.checked_add(timeout).unwrap_or(start);
         if IN_PROBE_WORKER.with(std::cell::Cell::get) {
+            if (self.inner.clock)() >= deadline {
+                return Err(probe_timed_out());
+            }
             let cancelled = AtomicBool::new(false);
             let result = work(&cancelled);
             return match result {
                 Err(err) if err.kind() == io::ErrorKind::TimedOut => Err(probe_timed_out()),
                 Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Err(err),
                 other => {
-                    if Instant::now() >= deadline {
+                    if (self.inner.clock)() >= deadline {
                         Err(probe_timed_out())
                     } else {
                         other
@@ -617,11 +718,13 @@ impl ProbePool {
 
         let cancelled = Arc::new(AtomicBool::new(false));
         let job_cancel = Arc::clone(&cancelled);
+        let job_inner = Arc::clone(&self.inner);
         let (tx, rx) = mpsc::sync_channel::<io::Result<T>>(1);
         let job = QueuedProbeJob {
             cancelled: Arc::clone(&cancelled),
+            deadline,
             run: Box::new(move || {
-                if job_cancel.load(Ordering::Acquire) {
+                if job_cancel.load(Ordering::Acquire) || (job_inner.clock)() >= deadline {
                     return;
                 }
                 let res = work(&job_cancel);
@@ -631,75 +734,85 @@ impl ProbePool {
 
         let mut need_spawn = false;
         {
-            let mut state = self.lock_state();
+            let mut state = self.inner.lock_state();
             loop {
-                state
-                    .queue
-                    .retain(|entry| !entry.cancelled.load(Ordering::Acquire));
-                let busy_or_queued =
-                    state.live_workers.saturating_sub(state.idle_workers) + state.queue.len();
-                if busy_or_queued < MAX_WINDOWS_PROBE_WORKERS {
+                let now = (self.inner.clock)();
+                if state.prune_inactive(now) {
+                    self.inner.wake_caller.notify_all();
+                }
+                if now >= deadline {
+                    return Err(probe_timed_out());
+                }
+                if state.busy_or_queued() < self.inner.max_workers {
                     break;
                 }
                 let Some(rem) = deadline
-                    .checked_duration_since(Instant::now())
+                    .checked_duration_since(now)
                     .filter(|d| !d.is_zero())
                 else {
                     return Err(probe_timed_out());
                 };
+                #[cfg(test)]
+                {
+                    state.waiters += 1;
+                    self.inner.wake_observer.notify_all();
+                }
                 let (next_state, wait_res) = self
+                    .inner
                     .wake_caller
                     .wait_timeout(state, rem)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 state = next_state;
-                if wait_res.timed_out() {
-                    state
-                        .queue
-                        .retain(|entry| !entry.cancelled.load(Ordering::Acquire));
-                    let busy_or_queued =
-                        state.live_workers.saturating_sub(state.idle_workers) + state.queue.len();
-                    if busy_or_queued >= MAX_WINDOWS_PROBE_WORKERS {
-                        return Err(probe_timed_out());
-                    }
+                #[cfg(test)]
+                {
+                    state.waiters = state.waiters.saturating_sub(1);
+                    self.inner.wake_observer.notify_all();
                 }
+                let after_wait = (self.inner.clock)();
+                if state.prune_inactive(after_wait) {
+                    self.inner.wake_caller.notify_all();
+                }
+                if wait_res.timed_out() || after_wait >= deadline {
+                    return Err(probe_timed_out());
+                }
+            }
+            if (self.inner.clock)() >= deadline {
+                return Err(probe_timed_out());
             }
             state.queue.push_back(job);
             if state.queue.len() <= state.idle_workers {
-                self.wake_worker.notify_one();
-            } else if state.live_workers < MAX_WINDOWS_PROBE_WORKERS {
+                self.inner.wake_worker.notify_one();
+            } else if state.live_workers < self.inner.max_workers {
                 state.live_workers += 1;
                 need_spawn = true;
             } else {
-                self.wake_worker.notify_one();
+                self.inner.wake_worker.notify_one();
             }
         }
 
         if need_spawn {
+            let worker_inner = Arc::clone(&self.inner);
             let spawn_res = std::thread::Builder::new()
-                .name("fleet-attach-probe".into())
-                .spawn(move || self.worker_loop());
+                .name(self.inner.thread_name.into())
+                .spawn(move || worker_inner.worker_loop());
             if let Err(err) = spawn_res {
                 cancelled.store(true, Ordering::Release);
-                let mut state = self.lock_state();
-                state
-                    .queue
-                    .retain(|entry| !entry.cancelled.load(Ordering::Acquire));
+                let mut state = self.inner.lock_state();
+                state.prune_inactive((self.inner.clock)());
                 state.live_workers = state.live_workers.saturating_sub(1);
-                self.wake_caller.notify_one();
+                self.inner.wake_caller.notify_all();
                 return Err(err);
             }
         }
 
         let cancel_pending = || {
             cancelled.store(true, Ordering::Release);
-            let mut state = self.lock_state();
-            state
-                .queue
-                .retain(|entry| !entry.cancelled.load(Ordering::Acquire));
-            self.wake_caller.notify_one();
+            let mut state = self.inner.lock_state();
+            state.prune_inactive((self.inner.clock)());
+            self.inner.wake_caller.notify_all();
         };
         let Some(rem) = deadline
-            .checked_duration_since(Instant::now())
+            .checked_duration_since((self.inner.clock)())
             .filter(|d| !d.is_zero())
         else {
             cancel_pending();
@@ -715,10 +828,21 @@ impl ProbePool {
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(probe_timed_out()),
         }
     }
+}
+
+#[cfg(windows)]
+impl ProbePoolInner {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ProbePoolState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     fn worker_loop(&self) {
+        use std::sync::atomic::Ordering;
+
         struct WorkerExitGuard<'a> {
-            pool: &'a ProbePool,
+            pool: &'a ProbePoolInner,
             armed: bool,
         }
         impl Drop for WorkerExitGuard<'_> {
@@ -726,7 +850,7 @@ impl ProbePool {
                 if self.armed {
                     let mut state = self.pool.lock_state();
                     state.live_workers = state.live_workers.saturating_sub(1);
-                    self.pool.wake_caller.notify_one();
+                    self.pool.wake_caller.notify_all();
                 }
             }
         }
@@ -746,14 +870,24 @@ impl ProbePool {
         };
         let mut state = self.lock_state();
         loop {
+            let now = (self.clock)();
+            if state.prune_inactive(now) {
+                self.wake_caller.notify_all();
+            }
             if let Some(job) = state.queue.pop_front() {
+                self.wake_caller.notify_all();
+                let skip = job.cancelled.load(Ordering::Acquire) || (self.clock)() >= job.deadline;
                 drop(state);
-                (job.run)();
+                if !skip {
+                    (job.run)();
+                }
                 state = self.lock_state();
-                self.wake_caller.notify_one();
+                self.wake_caller.notify_all();
             } else {
                 state.idle_workers += 1;
-                self.wake_caller.notify_one();
+                self.wake_caller.notify_all();
+                #[cfg(test)]
+                self.wake_observer.notify_all();
                 let (next_state, wait_res) = self
                     .wake_worker
                     .wait_timeout(state, IDLE_PROBE_WORKER_TTL)
@@ -762,7 +896,7 @@ impl ProbePool {
                 state.idle_workers = state.idle_workers.saturating_sub(1);
                 if state.queue.is_empty() && wait_res.timed_out() {
                     state.live_workers = state.live_workers.saturating_sub(1);
-                    self.wake_caller.notify_one();
+                    self.wake_caller.notify_all();
                     exit_guard.armed = false;
                     break;
                 }
@@ -803,11 +937,12 @@ fn active_probe_timeout() -> std::time::Duration {
 }
 
 #[cfg(windows)]
-fn run_bounded_probe<T: Send + 'static>(
+fn run_bounded_probe_in<T: Send + 'static>(
+    lane: ProbeLane,
     timeout: std::time::Duration,
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
-    ProbePool::global().run_with_timeout(timeout, move |_| work())
+    ProbePool::for_lane(lane).run_with_timeout(timeout, move |_| work())
 }
 
 #[cfg(windows)]
@@ -849,12 +984,13 @@ impl<'a> ProbeBudget<'a> {
         self.remaining().map(|_| ())
     }
 
-    fn run_bounded<T: Send + 'static>(
+    fn run_bounded_in<T: Send + 'static>(
         &self,
+        lane: ProbeLane,
         work: impl FnOnce() -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
         let rem = self.remaining()?;
-        let res = run_bounded_probe(rem, work);
+        let res = run_bounded_probe_in(lane, rem, work);
         match res {
             Err(err) if err.kind() == io::ErrorKind::TimedOut => Err(probe_timed_out()),
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Err(err),
@@ -865,12 +1001,13 @@ impl<'a> ProbeBudget<'a> {
         }
     }
 
-    fn run_cancellable<T: Send + 'static>(
+    fn run_cancellable_in<T: Send + 'static>(
         &self,
+        lane: ProbeLane,
         work: impl FnOnce(&std::sync::atomic::AtomicBool) -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
         let rem = self.remaining()?;
-        let res = ProbePool::global().run_with_timeout(rem, work);
+        let res = ProbePool::for_lane(lane).run_with_timeout(rem, work);
         match res {
             Err(err) if err.kind() == io::ErrorKind::TimedOut => Err(probe_timed_out()),
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Err(err),
@@ -884,15 +1021,17 @@ impl<'a> ProbeBudget<'a> {
 
 #[cfg(windows)]
 fn bounded_canonicalize_path(path: &Path, budget: &ProbeBudget<'_>) -> io::Result<PathBuf> {
+    let lane = classify_probe_lane(path);
     let owned = path.to_path_buf();
-    budget.run_bounded(move || fs::canonicalize(&owned))
+    budget.run_bounded_in(lane, move || fs::canonicalize(&owned))
 }
 
 #[cfg(windows)]
 fn bounded_same_dir(a: &Path, b: &Path, budget: &ProbeBudget<'_>) -> io::Result<bool> {
+    let lane = combine_probe_lane(classify_probe_lane(a), classify_probe_lane(b));
     let left = a.to_path_buf();
     let right = b.to_path_buf();
-    budget.run_cancellable(move |cancelled| {
+    budget.run_cancellable_in(lane, move |cancelled| {
         let stop = || cancelled.load(std::sync::atomic::Ordering::Acquire);
         crate::session_credential::same_dir_checked_with(&left, &right, &stop, None, None, None)
             .ok_or_else(probe_timed_out)
@@ -902,30 +1041,39 @@ fn bounded_same_dir(a: &Path, b: &Path, budget: &ProbeBudget<'_>) -> io::Result<
 #[cfg(windows)]
 fn bounded_file_identity(
     file: &fs::File,
+    path: &Path,
     budget: &ProbeBudget<'_>,
 ) -> io::Result<crate::win_fs::FileIdentity> {
+    let lane = classify_probe_lane(path);
     let cloned = file.try_clone()?;
-    budget.run_bounded(move || crate::win_fs::file_identity(&cloned))
+    budget.run_bounded_in(lane, move || crate::win_fs::file_identity(&cloned))
 }
 
 #[cfg(windows)]
 fn windows_canonicalize_probe(path: &Path) -> io::Result<PathBuf> {
+    let lane = classify_probe_lane(path);
     let owned = path.to_path_buf();
-    run_bounded_probe(active_probe_timeout(), move || fs::canonicalize(&owned))
+    run_bounded_probe_in(lane, active_probe_timeout(), move || {
+        fs::canonicalize(&owned)
+    })
 }
 
 #[cfg(windows)]
 fn windows_plainly_absent_probe(path: &Path) -> io::Result<Option<PathBuf>> {
+    let lane = classify_probe_lane(path);
     let owned = path.to_path_buf();
-    run_bounded_probe(active_probe_timeout(), move || {
+    run_bounded_probe_in(lane, active_probe_timeout(), move || {
         Ok(resolve_plainly_absent_root(&owned))
     })
 }
 
 #[cfg(windows)]
 fn windows_lookup_entry_probe(path: &Path) -> io::Result<(bool, crate::win_fs::StableFileId)> {
+    let lane = classify_probe_lane(path);
     let owned = path.to_path_buf();
-    run_bounded_probe(active_probe_timeout(), move || windows_lookup_entry(&owned))
+    run_bounded_probe_in(lane, active_probe_timeout(), move || {
+        windows_lookup_entry(&owned)
+    })
 }
 
 #[cfg(windows)]
@@ -933,9 +1081,10 @@ fn windows_lookup_ancestors_probe(
     anchor: &Path,
     candidate_handle: Option<&fs::File>,
 ) -> io::Result<CandidateAncestry> {
+    let lane = classify_probe_lane(anchor);
     let owned = anchor.to_path_buf();
     let cloned = candidate_handle.map(fs::File::try_clone).transpose()?;
-    run_bounded_probe(active_probe_timeout(), move || {
+    run_bounded_probe_in(lane, active_probe_timeout(), move || {
         windows_lookup_ancestors(&owned, cloned.as_ref())
     })
 }
@@ -1407,8 +1556,9 @@ fn missing_location_windows_bounded(
     path: &Path,
     budget: &ProbeBudget<'_>,
 ) -> io::Result<(PathBuf, PathBuf)> {
+    let lane = classify_probe_lane(path);
     let owned = path.to_path_buf();
-    budget.run_bounded(move || missing_location_windows(&owned))
+    budget.run_bounded_in(lane, move || missing_location_windows(&owned))
 }
 
 #[cfg(not(windows))]
@@ -1428,9 +1578,12 @@ fn path_within_windows_bounded(
     if !crate::win_fs::path_starts_with_ci(path, root) {
         return Ok(false);
     }
+    let lane = combine_probe_lane(classify_probe_lane(path), classify_probe_lane(root));
     let cand_owned = path.to_path_buf();
     let root_owned = root.to_path_buf();
-    budget.run_bounded(move || Ok(path_within_windows(&cand_owned, &root_owned)))
+    budget.run_bounded_in(lane, move || {
+        Ok(path_within_windows(&cand_owned, &root_owned))
+    })
 }
 
 #[cfg(windows)]
@@ -2141,7 +2294,7 @@ fn windows_matches_protected_root(
         }
         if matches!(candidate.id, CachedFileId::Pending) {
             let resolved = if let Some(handle) = candidate.handle {
-                match bounded_file_identity(handle, budget) {
+                match bounded_file_identity(handle, candidate.real, budget) {
                     Ok(cid) => cid.stable_id().ok(),
                     Err(err) if err.kind() == io::ErrorKind::TimedOut => {
                         return Err(probe_timed_out());
@@ -2222,8 +2375,9 @@ fn open_source_for_location_bounded(
     path: &Path,
     budget: &ProbeBudget<'_>,
 ) -> io::Result<(fs::File, PathBuf, Option<io::Error>)> {
+    let lane = classify_probe_lane(path);
     let owned = path.to_path_buf();
-    budget.run_bounded(move || open_source_for_location(&owned))
+    budget.run_bounded_in(lane, move || open_source_for_location(&owned))
 }
 
 #[cfg(windows)]
@@ -2487,8 +2641,9 @@ impl PreparedAttachment {
         check_exact_canonical: bool,
         budget: &ProbeBudget<'_>,
     ) -> io::Result<PreparedGuard> {
+        let lane = classify_probe_lane(&self.path);
         let copy = self.clone();
-        budget.run_bounded(move || copy.verify_windows(check_exact_canonical))
+        budget.run_bounded_in(lane, move || copy.verify_windows(check_exact_canonical))
     }
 
     #[cfg(windows)]
@@ -2586,8 +2741,9 @@ impl PreparedAttachment {
         let size = guard.size;
         let cap = usize::try_from(size).unwrap_or(usize::MAX).min(limit);
         hook(&self.path)?;
+        let lane = classify_probe_lane(&self.path);
         let file = Arc::clone(&self.file);
-        let bytes = budget.run_bounded(move || {
+        let bytes = budget.run_bounded_in(lane, move || {
             let mut buf = vec![0; cap];
             crate::win_fs::read_exact_at(file.as_ref(), &mut buf, 0)?;
             Ok(buf)
@@ -2595,7 +2751,7 @@ impl PreparedAttachment {
         let copy = self.clone();
         let parent_clone = guard.parent.dir().try_clone()?;
         let entry_clone = guard.entry.try_clone()?;
-        budget.run_bounded(move || {
+        budget.run_bounded_in(lane, move || {
             copy.validate_handles_windows(&parent_clone, &entry_clone, true, Some(size))
                 .map(|_| ())
         })?;
@@ -2694,10 +2850,13 @@ fn bind_expected_parent_id_bounded(
     path: &Path,
     budget: &ProbeBudget<'_>,
 ) -> io::Result<(crate::win_fs::StableFileId, PathBuf)> {
+    let lane = combine_probe_lane(classify_probe_lane(home), classify_probe_lane(path));
     let owned_home = home.to_path_buf();
     let owned_session = session_name.to_owned();
     let owned_path = path.to_path_buf();
-    budget.run_bounded(move || bind_expected_parent_id(&owned_home, &owned_session, &owned_path))
+    budget.run_bounded_in(lane, move || {
+        bind_expected_parent_id(&owned_home, &owned_session, &owned_path)
+    })
 }
 
 #[cfg(windows)]
@@ -2873,8 +3032,9 @@ fn open_regular_with_budget(path: &Path, budget: &ProbeBudget<'_>) -> io::Result
     if !path.is_absolute() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    let lane = classify_probe_lane(path);
     let owned = path.to_path_buf();
-    budget.run_bounded(move || open_regular_windows(&owned))
+    budget.run_bounded_in(lane, move || open_regular_windows(&owned))
 }
 
 /// Opens a canonical path and checks the open file before a caller can read it.
@@ -5973,14 +6133,35 @@ mod tests {
         assert_eq!(denied_err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(denied_err.raw_os_error(), Some(5));
 
-        // Bounded probe runner returns path-free TimedOut when a worker blocks on a channel.
+        // Bounded probe runner proves the worker started before the caller times out.
+        let timeout_pool = ProbePool::new("test-probe-start", 1);
+        timeout_pool.run_with_timeout(Duration::from_secs(2), |_| Ok(()))?;
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let pool_err = run_bounded_probe(Duration::from_nanos(1), move || {
-            let _ = release_rx.recv();
-            Ok(())
-        })
-        .unwrap_err();
-        let _ = release_tx.send(());
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let pool_err = std::thread::scope(|scope| {
+            let caller = scope.spawn(|| {
+                timeout_pool.run_with_timeout(Duration::from_millis(40), move |_| {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                    let _ = done_tx.send(());
+                    Ok(())
+                })
+            });
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("worker must enter probe closure before caller timeout");
+            let err = caller.join().unwrap().unwrap_err();
+            assert!(
+                done_rx.try_recv().is_err(),
+                "worker must still be blocked when caller times out"
+            );
+            let _ = release_tx.send(());
+            done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("worker must finish once released");
+            err
+        });
         assert_path_free_timeout(&pool_err);
 
         // admit_attachment_in propagates path-free TimedOut from expired budget or timed-out root.
@@ -5996,6 +6177,238 @@ mod tests {
             .admit_attachment_in(&fleet, &home, sid, &ops_canon_timeout)
             .unwrap_err();
         assert_path_free_timeout(&admit_canon_err);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_probe_pool_wakes_waiter_on_dequeue_and_skips_expired_jobs() -> io::Result<()> {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let wait_until = |pool: &ProbePool, pred: &dyn Fn(&ProbePoolState) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut state = pool.inner.lock_state();
+            while !pred(&state) {
+                let rem = deadline
+                    .checked_duration_since(Instant::now())
+                    .expect("observer condition timed out");
+                let (next, _) = pool
+                    .inner
+                    .wake_observer
+                    .wait_timeout(state, rem)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state = next;
+            }
+        };
+
+        // Part A: Dequeuing a job in a starting worker wakes a waiting caller immediately.
+        let wake_pool = ProbePool::new("test-wake-dequeue", 2);
+        wake_pool.run_with_timeout(Duration::from_secs(2), |_| Ok(()))?;
+        wait_until(&wake_pool, &|s| s.idle_workers == 1 && s.live_workers == 1);
+
+        let (started_b_tx, started_b_rx) = std::sync::mpsc::channel::<()>();
+        let (release_b_tx, release_b_rx) = std::sync::mpsc::channel::<()>();
+        let (done_b_tx, done_b_rx) = std::sync::mpsc::channel::<()>();
+        {
+            let mut state = wake_pool.inner.lock_state();
+            state.queue.push_back(QueuedProbeJob {
+                cancelled: Arc::new(AtomicBool::new(false)),
+                deadline: Instant::now() + Duration::from_secs(2),
+                run: Box::new(move || {
+                    let _ = started_b_tx.send(());
+                    let _ = release_b_rx.recv();
+                    let _ = done_b_tx.send(());
+                }),
+            });
+            state.live_workers += 1;
+        }
+        std::thread::scope(|scope| {
+            let caller_c = scope
+                .spawn(|| wake_pool.run_with_timeout(Duration::from_millis(80), |_| Ok(42usize)));
+            wait_until(&wake_pool, &|s| s.waiters == 1);
+            let worker_inner = Arc::clone(&wake_pool.inner);
+            let worker2 = std::thread::Builder::new()
+                .name("test-starting-worker".into())
+                .spawn(move || worker_inner.worker_loop())
+                .unwrap();
+            started_b_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("starting worker must dequeue and start queued job");
+            assert_eq!(caller_c.join().unwrap().unwrap(), 42);
+            let _ = release_b_tx.send(());
+            done_b_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("blocking job must finish after release");
+            drop(worker2);
+        });
+
+        // Part B: Caller whose deadline expires while waiting does not enqueue when capacity frees.
+        let clock_b = Arc::new(Mutex::new(Instant::now()));
+        let clock_b_read = Arc::clone(&clock_b);
+        let exp_enq_pool = ProbePool::with_clock(
+            "test-exp-enq",
+            1,
+            Box::new(move || *clock_b_read.lock().unwrap()),
+        );
+        let (started_a_tx, started_a_rx) = std::sync::mpsc::channel::<()>();
+        let (release_a_tx, release_a_rx) = std::sync::mpsc::channel::<()>();
+        let invoked_b = Arc::new(AtomicUsize::new(0));
+        let invoked_b_job = Arc::clone(&invoked_b);
+        std::thread::scope(|scope| {
+            let holder = scope.spawn(|| {
+                exp_enq_pool.run_with_timeout(Duration::from_secs(5), move |_| {
+                    let _ = started_a_tx.send(());
+                    let _ = release_a_rx.recv();
+                    Ok(())
+                })
+            });
+            started_a_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("holder job must start");
+            let waiter = scope.spawn(|| {
+                exp_enq_pool.run_with_timeout(Duration::from_millis(50), move |_| {
+                    invoked_b_job.fetch_add(1, Ordering::AcqRel);
+                    Ok(())
+                })
+            });
+            wait_until(&exp_enq_pool, &|s| s.waiters == 1);
+            *clock_b.lock().unwrap() += Duration::from_secs(2);
+            let _ = release_a_tx.send(());
+            let err = waiter.join().unwrap().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(err.to_string(), "attachment path check timed out");
+            assert_eq!(invoked_b.load(Ordering::Acquire), 0);
+            holder.join().unwrap().unwrap();
+        });
+
+        // Part C: Worker skips a queued job whose deadline expired before invocation.
+        let start_c = Instant::now();
+        let clock_c = Arc::new(Mutex::new(start_c));
+        let clock_c_read = Arc::clone(&clock_c);
+        let exp_wrk_pool = ProbePool::with_clock(
+            "test-exp-wrk",
+            1,
+            Box::new(move || *clock_c_read.lock().unwrap()),
+        );
+        let invoked_c = Arc::new(AtomicUsize::new(0));
+        let invoked_c_job = Arc::clone(&invoked_c);
+        {
+            let mut state = exp_wrk_pool.inner.lock_state();
+            state.queue.push_back(QueuedProbeJob {
+                cancelled: Arc::new(AtomicBool::new(false)),
+                deadline: start_c + Duration::from_secs(1),
+                run: Box::new(move || {
+                    invoked_c_job.fetch_add(1, Ordering::AcqRel);
+                }),
+            });
+            state.live_workers = 1;
+        }
+        *clock_c.lock().unwrap() += Duration::from_secs(2);
+        let worker_c_inner = Arc::clone(&exp_wrk_pool.inner);
+        let _worker_c = std::thread::Builder::new()
+            .name("test-exp-worker".into())
+            .spawn(move || worker_c_inner.worker_loop())?;
+        wait_until(&exp_wrk_pool, &|s| {
+            s.queue.is_empty() && s.idle_workers == 1
+        });
+        assert_eq!(invoked_c.load(Ordering::Acquire), 0);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_remote_probe_lane_saturation_does_not_block_local_checks() -> io::Result<()> {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let home = base.join("home");
+        let fleet = home.join("fleet");
+        let work = base.join("work");
+        fs::create_dir_all(&fleet)?;
+        fs::create_dir_all(&work)?;
+        let local_note = work.join("note.txt");
+        fs::write(&local_note, b"ok")?;
+
+        assert_eq!(classify_probe_lane(&local_note), ProbeLane::Local);
+        assert_eq!(
+            classify_probe_lane(Path::new(r"\\fileserver.example\share\file.txt")),
+            ProbeLane::Remote
+        );
+        assert_eq!(
+            classify_probe_lane(Path::new(r"\\?\UNC\fileserver.example\share\file.txt")),
+            ProbeLane::Remote
+        );
+        assert_eq!(
+            classify_probe_lane(Path::new(r"\\.\UNC\fileserver.example\share\file.txt")),
+            ProbeLane::Remote
+        );
+        if let Some(non_local_drive) =
+            (b'A'..=b'Z').find(|&d| crate::win_fs::ensure_local_drive_letter(d).is_err())
+        {
+            let mapped = PathBuf::from(format!("{}:\\sub\\note.txt", char::from(non_local_drive)));
+            assert_eq!(classify_probe_lane(&mapped), ProbeLane::Remote);
+        }
+        assert_eq!(
+            combine_probe_lane(ProbeLane::Local, ProbeLane::Local),
+            ProbeLane::Local
+        );
+        assert_eq!(
+            combine_probe_lane(ProbeLane::Local, ProbeLane::Remote),
+            ProbeLane::Remote
+        );
+
+        let sid = crate::SessionId::new();
+        let isolated_ops = PolicyOps {
+            env_var: &|_| None,
+            ..PolicyOps::system()
+        };
+
+        std::thread::scope(|scope| {
+            let mut started_rxs = Vec::with_capacity(MAX_WINDOWS_PROBE_WORKERS);
+            let mut release_txs = Vec::with_capacity(MAX_WINDOWS_PROBE_WORKERS);
+            let mut holders = Vec::with_capacity(MAX_WINDOWS_PROBE_WORKERS);
+            for _ in 0..MAX_WINDOWS_PROBE_WORKERS {
+                let (st_tx, st_rx) = std::sync::mpsc::channel::<()>();
+                let (rel_tx, rel_rx) = std::sync::mpsc::channel::<()>();
+                started_rxs.push(st_rx);
+                release_txs.push(rel_tx);
+                holders.push(scope.spawn(move || {
+                    run_bounded_probe_in(ProbeLane::Remote, Duration::from_secs(5), move || {
+                        let _ = st_tx.send(());
+                        let _ = rel_rx.recv();
+                        Ok(())
+                    })
+                }));
+            }
+            for rx in started_rxs {
+                rx.recv_timeout(Duration::from_secs(2))
+                    .expect("remote probe worker must start");
+            }
+
+            let sat_err =
+                run_bounded_probe_in(ProbeLane::Remote, Duration::from_millis(20), || Ok(()))
+                    .unwrap_err();
+            assert_eq!(sat_err.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(sat_err.to_string(), "attachment path check timed out");
+
+            let canon = windows_canonicalize_probe(&local_note).unwrap();
+            assert_eq!(canon, local_note);
+            let admitted = SourceLocation::resolve(&local_note)
+                .unwrap()
+                .admit_attachment_in(&fleet, &home, sid, &isolated_ops)
+                .unwrap();
+            assert_eq!(admitted.path(), local_note);
+
+            for tx in release_txs {
+                let _ = tx.send(());
+            }
+            for h in holders {
+                h.join().unwrap().unwrap();
+            }
+        });
         Ok(())
     }
 }
