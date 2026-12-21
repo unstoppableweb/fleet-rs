@@ -647,12 +647,10 @@ impl Inner {
         } else {
             expected.join(backlink)
         };
-        if !super::path_eq(
-            &tokio::fs::canonicalize(backlink)
-                .await
-                .map_err(|_| refuse())?,
-            &dotgit,
-        ) {
+        let canonical_backlink = tokio::fs::canonicalize(backlink)
+            .await
+            .map_err(|_| refuse())?;
+        if !verify_backlink(&canonical_backlink, &dotgit).await {
             return Err(refuse());
         }
         Ok(())
@@ -1000,6 +998,19 @@ fn hint_json_len(path: &Path) -> usize {
     escaped.saturating_add(2 + HINT_FIXED_JSON)
 }
 
+async fn verify_backlink(canonical_backlink: &Path, dotgit: &Path) -> bool {
+    let same_file = super::same_file_identity_async(canonical_backlink, dotgit).await;
+    verify_backlink_with(canonical_backlink, dotgit, |_, _| same_file)
+}
+
+fn verify_backlink_with(
+    canonical_backlink: &Path,
+    dotgit: &Path,
+    same_file: impl FnOnce(&Path, &Path) -> bool,
+) -> bool {
+    super::path_eq(canonical_backlink, dotgit) && same_file(canonical_backlink, dotgit)
+}
+
 #[cfg(windows)]
 fn open_gitdir_no_follow(reverse: &Path) -> std::io::Result<std::fs::File> {
     fleet_core::win_fs::open_file_walk_no_follow(
@@ -1168,5 +1179,51 @@ mod windows_tests {
         std::fs::remove_dir(&admin_dir).unwrap();
 
         kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn verify_backlink_refuses_distinct_case_only_dotgit() {
+        use super::super::identity::{WindowsAuthority, WindowsDirId, same_dir_identity_with};
+        use super::super::windows_tests::try_enable_case_sensitive;
+
+        let loc = |fid: u128| -> WindowsDirId { (WindowsAuthority::Local, (19u64, fid)) };
+        let lookup = |p: &Path| match p.to_str() {
+            Some(r"C:\cs\Alpha\.git" | r"\\?\c:\cs\Alpha\.git" | r"C:\other\.git") => Ok(loc(10)),
+            Some(r"C:\cs\alpha\.git") => Ok(loc(20)),
+            _ => Err(std::io::ErrorKind::NotFound.into()),
+        };
+
+        assert!(!verify_backlink_with(
+            Path::new(r"C:\cs\alpha\.git"),
+            Path::new(r"C:\cs\Alpha\.git"),
+            |a, b| same_dir_identity_with(a, b, lookup),
+        ));
+        assert!(!verify_backlink_with(
+            Path::new(r"C:\other\.git"),
+            Path::new(r"C:\cs\Alpha\.git"),
+            |a, b| same_dir_identity_with(a, b, lookup),
+        ));
+        assert!(verify_backlink_with(
+            Path::new(r"\\?\c:\cs\Alpha\.git"),
+            Path::new(r"C:\cs\Alpha\.git"),
+            |a, b| same_dir_identity_with(a, b, lookup),
+        ));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cs_dir = tmp.path().join("cs-backlink");
+        std::fs::create_dir(&cs_dir).unwrap();
+        if try_enable_case_sensitive(&cs_dir) {
+            let lower_wt = cs_dir.join("beta");
+            let upper_wt = cs_dir.join("Beta");
+            std::fs::create_dir(&lower_wt).unwrap();
+            std::fs::create_dir(&upper_wt).unwrap();
+            let lower_dotgit = lower_wt.join(".git");
+            let upper_dotgit = upper_wt.join(".git");
+            std::fs::write(&lower_dotgit, "gitdir: /a\n").unwrap();
+            std::fs::write(&upper_dotgit, "gitdir: /b\n").unwrap();
+
+            assert!(!verify_backlink(&upper_dotgit, &lower_dotgit).await);
+            assert!(verify_backlink(&lower_dotgit, &lower_dotgit).await);
+        }
     }
 }

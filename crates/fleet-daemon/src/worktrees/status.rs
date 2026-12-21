@@ -53,6 +53,13 @@ struct TrackingScan {
     branches: HashMap<CompactString, BranchTracking>,
 }
 
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+pub(super) struct AttachedKey {
+    dir: super::identity::DirKey,
+    final_path: Option<super::identity::ExactNormPath>,
+}
+
 #[derive(Debug, Clone)]
 #[cfg_attr(not(windows), derive(PartialEq, Eq, Hash))]
 pub(super) enum TrackingScope {
@@ -60,7 +67,7 @@ pub(super) enum TrackingScope {
     Attached {
         common: PathBuf,
         #[cfg(windows)]
-        key: super::identity::DirKey,
+        key: Box<AttachedKey>,
     },
 }
 
@@ -68,7 +75,18 @@ impl TrackingScope {
     pub(super) fn attached(common: impl Into<PathBuf>) -> Self {
         let common = common.into();
         #[cfg(windows)]
-        let key = super::identity::DirKey::from_path(&common);
+        let key = {
+            let (dir, final_path) = match super::identity::lookup_dir_id_and_final(&common) {
+                Some((id, exact)) => (super::identity::DirKey::Live(id), Some(exact)),
+                None => (
+                    super::identity::DirKey::Path(super::identity::ExactNormPath::from_path(
+                        &common,
+                    )),
+                    None,
+                ),
+            };
+            Box::new(AttachedKey { dir, final_path })
+        };
         Self::Attached {
             common,
             #[cfg(windows)]
@@ -76,16 +94,60 @@ impl TrackingScope {
         }
     }
 
+    #[cfg(all(test, windows))]
+    pub(super) fn attached_offline(common: impl Into<PathBuf>) -> Self {
+        let common = common.into();
+        let dir = super::identity::DirKey::Path(super::identity::ExactNormPath::from_path(&common));
+        Self::Attached {
+            common,
+            key: Box::new(AttachedKey {
+                dir,
+                final_path: None,
+            }),
+        }
+    }
+
+    /// Ordered per-scope lock keys. On Windows, attached repositories acquire
+    /// path-tier keys in ascending order before the identity-tier key so
+    /// pre-recovery and post-recovery refreshes serialize without cycles.
+    pub(super) fn lock_keys(&self) -> Vec<String> {
+        match self {
+            Self::Owned(project) => vec![format!("tracking:owned:{project}")],
+            #[cfg(windows)]
+            Self::Attached { common, key } => {
+                let common_exact = super::identity::ExactNormPath::from_path(common);
+                let mut keys = Vec::with_capacity(3);
+                keys.push(format!(
+                    "tracking:attached:path:{}",
+                    common_exact.encode_hex()
+                ));
+                if let Some(final_exact) = &key.final_path
+                    && *final_exact != common_exact
+                {
+                    keys.push(format!(
+                        "tracking:attached:path:{}",
+                        final_exact.encode_hex()
+                    ));
+                    keys.sort();
+                }
+                if matches!(key.dir, super::identity::DirKey::Live(_)) {
+                    keys.push(format!("tracking:attached:{}", key.dir.lock_segment()));
+                }
+                keys
+            }
+            #[cfg(not(windows))]
+            Self::Attached { common } => vec![format!(
+                "tracking:attached:{}",
+                data_encoding::HEXLOWER.encode(common.as_os_str().as_encoded_bytes())
+            )],
+        }
+    }
+
+    #[cfg(all(test, windows))]
     pub(super) fn lock_key(&self) -> String {
         match self {
             Self::Owned(project) => format!("tracking:owned:{project}"),
-            #[cfg(windows)]
-            Self::Attached { key, .. } => format!("tracking:attached:{}", key.lock_segment()),
-            #[cfg(not(windows))]
-            Self::Attached { common } => format!(
-                "tracking:attached:{}",
-                data_encoding::HEXLOWER.encode(common.as_os_str().as_encoded_bytes())
-            ),
+            Self::Attached { key, .. } => format!("tracking:attached:{}", key.dir.lock_segment()),
         }
     }
 }
@@ -95,7 +157,7 @@ impl PartialEq for TrackingScope {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Owned(a), Self::Owned(b)) => a == b,
-            (Self::Attached { key: a, .. }, Self::Attached { key: b, .. }) => a == b,
+            (Self::Attached { key: a, .. }, Self::Attached { key: b, .. }) => a.dir == b.dir,
             _ => false,
         }
     }
@@ -114,7 +176,7 @@ impl std::hash::Hash for TrackingScope {
             }
             Self::Attached { key, .. } => {
                 1_u8.hash(state);
-                key.hash(state);
+                key.dir.hash(state);
             }
         }
     }
@@ -1335,6 +1397,14 @@ impl Inner {
         .await
     }
 
+    async fn lock_tracking_scope(&self, scope: &TrackingScope) -> Vec<super::ledger::KeyGuard> {
+        let mut guards = Vec::new();
+        for key in scope.lock_keys() {
+            guards.push(self.locks.lock(key).await);
+        }
+        guards
+    }
+
     pub(super) async fn refresh_tracking_scope_inner(
         &self,
         scope: TrackingScope,
@@ -1343,7 +1413,7 @@ impl Inner {
         expected: Option<&Arc<BaseProbe>>,
         before_publish: impl std::future::Future<Output = ()>,
     ) -> Vec<(WorktreeId, PathBuf)> {
-        let _tracking = self.locks.lock(scope.lock_key()).await;
+        let _tracking = self.lock_tracking_scope(&scope).await;
         if let Some(expected) = expected
             && !self
                 .base_probes
@@ -2065,9 +2135,11 @@ fn tracking_scope_contains(scope: &TrackingScope, entry: &super::index::Entry) -
             entry.row.project_id == *project && entry.row.origin == WorktreeOrigin::Owned
         }
         #[cfg(windows)]
-        TrackingScope::Attached { key, .. } => {
+        TrackingScope::Attached { common, key } => {
             entry.attachment.as_ref().is_some_and(|attachment| {
-                super::identity::DirKey::from_path(&attachment.common) == *key
+                super::identity::ExactNormPath::from_path(&attachment.common)
+                    == super::identity::ExactNormPath::from_path(common)
+                    || super::identity::DirKey::from_path(&attachment.common) == key.dir
             })
         }
         #[cfg(not(windows))]
@@ -2668,6 +2740,266 @@ mod tracking_tests {
             assert_ne!(s_upper, s_lower);
             assert_ne!(s_upper.lock_key(), s_lower.lock_key());
         }
+
+        kernel.shutdown().await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_refresh_tracking_serializes_pre_and_post_recovery_scopes() {
+        use std::os::windows::process::CommandExt as _;
+        use std::sync::atomic::AtomicBool;
+        use tokio::sync::Notify;
+
+        use fleet_core::Slug;
+        use fleet_core::model::{
+            ProjectSource, ProjectState, Worktree, WorktreeReuse, WorktreeState,
+        };
+        use fleet_store::WriteCmd;
+
+        use super::super::index::Attachment;
+        use super::super::windows_tests::{open_test_kernel, toggle_ascii_case, verbatim_form};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("RepoRecover");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["config", "user.name", "Test"]);
+        run_git(&repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        run_git(&repo, &["add", "README.md"]);
+        run_git(&repo, &["commit", "-m", "initial"]);
+
+        let common_canonical = std::fs::canonicalize(repo.join(".git")).unwrap();
+        let common_alias = verbatim_form(&toggle_ascii_case(&common_canonical));
+
+        let kernel = open_test_kernel(&home).await;
+        let inner = Arc::clone(&kernel.worktrees.inner);
+        inner.ready().await.unwrap();
+
+        let project = Project {
+            id: ProjectId::new(),
+            slug: Slug::parse("recover-proj").unwrap(),
+            name: "Recover".into(),
+            source: ProjectSource::Local { path: repo.clone() },
+            default_branch: "main".into(),
+            mirror_path: inner.deps.paths.mirror(ProjectId::new()),
+            local_repo: Some(repo.clone()),
+            state: ProjectState::Ready,
+            created_at: Timestamp(1),
+            rank: None,
+            reuse: WorktreeReuse::default(),
+        };
+        inner
+            .deps
+            .store
+            .write(WriteCmd::UpsertProject(project.clone()))
+            .await
+            .unwrap();
+
+        let row = Worktree {
+            pinned: false,
+            base_branch: None,
+            id: WorktreeId::new(),
+            project_id: project.id,
+            slug: Slug::parse("main-wt").unwrap(),
+            branch: "main".into(),
+            base_ref: "refs/heads/main".into(),
+            path: repo.clone(),
+            state: WorktreeState::Ready,
+            created_at: Timestamp(1),
+            origin: WorktreeOrigin::Attached,
+            label: None,
+            rank: None,
+            created_by: None,
+            recyclable_since: None,
+            group: None,
+        };
+        {
+            let mut st = inner.state.write();
+            st.insert(row.clone(), None);
+            st.set_attachment(
+                row.id,
+                Attachment {
+                    common: common_canonical.clone(),
+                    admin: fleet_git::MAIN_CHECKOUT.into(),
+                },
+            );
+        }
+
+        // Direction 1: pre-recovery path-keyed refresh holds lock while post-recovery refreshes wait.
+        let entered_offline = Arc::new(Notify::new());
+        let release_offline = Arc::new(Notify::new());
+        let offline_done = Arc::new(AtomicBool::new(false));
+        let live_overlapped = Arc::new(AtomicBool::new(false));
+        let alias_overlapped = Arc::new(AtomicBool::new(false));
+
+        let task_offline = {
+            let inner = Arc::clone(&inner);
+            let common = common_canonical.clone();
+            let entered = Arc::clone(&entered_offline);
+            let release = Arc::clone(&release_offline);
+            let done = Arc::clone(&offline_done);
+            tokio::spawn(async move {
+                let scope = TrackingScope::attached_offline(common.clone());
+                inner
+                    .refresh_tracking_scope_inner(scope, &common, false, None, async {
+                        entered.notify_one();
+                        release.notified().await;
+                    })
+                    .await;
+                done.store(true, Ordering::Release);
+            })
+        };
+        entered_offline.notified().await;
+
+        let entered_live_waiter = Arc::new(Notify::new());
+        let entered_alias_waiter = Arc::new(Notify::new());
+
+        let task_live = {
+            let inner = Arc::clone(&inner);
+            let common = common_canonical.clone();
+            let done = Arc::clone(&offline_done);
+            let overlap = Arc::clone(&live_overlapped);
+            let entered = Arc::clone(&entered_live_waiter);
+            tokio::spawn(async move {
+                let scope = TrackingScope::attached(common.clone());
+                inner
+                    .refresh_tracking_scope_inner(scope, &common, false, None, async {
+                        if !done.load(Ordering::Acquire) {
+                            overlap.store(true, Ordering::Release);
+                        }
+                        entered.notify_one();
+                    })
+                    .await;
+            })
+        };
+        let task_alias = {
+            let inner = Arc::clone(&inner);
+            let common = common_alias.clone();
+            let done = Arc::clone(&offline_done);
+            let overlap = Arc::clone(&alias_overlapped);
+            let entered = Arc::clone(&entered_alias_waiter);
+            tokio::spawn(async move {
+                let scope = TrackingScope::attached(common.clone());
+                inner
+                    .refresh_tracking_scope_inner(scope, &common, false, None, async {
+                        if !done.load(Ordering::Acquire) {
+                            overlap.store(true, Ordering::Release);
+                        }
+                        entered.notify_one();
+                    })
+                    .await;
+            })
+        };
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), async {
+                tokio::select! {
+                    () = entered_live_waiter.notified() => {},
+                    () = entered_alias_waiter.notified() => {},
+                }
+            })
+            .await
+            .is_err(),
+            "post-recovery refresh reached publish while pre-recovery refresh held lock"
+        );
+        assert!(
+            !live_overlapped.load(Ordering::Acquire),
+            "post-recovery refresh overlapped active pre-recovery refresh"
+        );
+        assert!(
+            !alias_overlapped.load(Ordering::Acquire),
+            "post-recovery alias refresh overlapped active pre-recovery refresh"
+        );
+
+        release_offline.notify_one();
+        task_offline.await.unwrap();
+        task_live.await.unwrap();
+        task_alias.await.unwrap();
+        assert!(!live_overlapped.load(Ordering::Acquire));
+        assert!(!alias_overlapped.load(Ordering::Acquire));
+
+        // Direction 2: live refresh holds lock while an offline-scope refresh waits.
+        let entered_live = Arc::new(Notify::new());
+        let release_live = Arc::new(Notify::new());
+        let live_done = Arc::new(AtomicBool::new(false));
+        let offline_overlapped = Arc::new(AtomicBool::new(false));
+        let entered_offline_waiter = Arc::new(Notify::new());
+
+        let task_live_first = {
+            let inner = Arc::clone(&inner);
+            let common = common_canonical.clone();
+            let entered = Arc::clone(&entered_live);
+            let release = Arc::clone(&release_live);
+            let done = Arc::clone(&live_done);
+            tokio::spawn(async move {
+                let scope = TrackingScope::attached(common.clone());
+                inner
+                    .refresh_tracking_scope_inner(scope, &common, false, None, async {
+                        entered.notify_one();
+                        release.notified().await;
+                    })
+                    .await;
+                done.store(true, Ordering::Release);
+            })
+        };
+        entered_live.notified().await;
+
+        let task_offline_second = {
+            let inner = Arc::clone(&inner);
+            let common = common_canonical.clone();
+            let done = Arc::clone(&live_done);
+            let overlap = Arc::clone(&offline_overlapped);
+            let entered = Arc::clone(&entered_offline_waiter);
+            tokio::spawn(async move {
+                let scope = TrackingScope::attached_offline(common.clone());
+                inner
+                    .refresh_tracking_scope_inner(scope, &common, false, None, async {
+                        if !done.load(Ordering::Acquire) {
+                            overlap.store(true, Ordering::Release);
+                        }
+                        entered.notify_one();
+                    })
+                    .await;
+            })
+        };
+
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(500),
+                entered_offline_waiter.notified()
+            )
+            .await
+            .is_err(),
+            "offline refresh reached publish while live refresh held lock"
+        );
+        assert!(
+            !offline_overlapped.load(Ordering::Acquire),
+            "offline refresh overlapped active live refresh"
+        );
+
+        release_live.notify_one();
+        task_live_first.await.unwrap();
+        task_offline_second.await.unwrap();
+        assert!(!offline_overlapped.load(Ordering::Acquire));
 
         kernel.shutdown().await;
     }

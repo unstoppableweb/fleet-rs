@@ -1535,4 +1535,65 @@ mod tests {
         assert!(!map.contains_key_with(Path::new(r"C:\Work\Repo"), resolver));
         assert_eq!(map.backing_counts(), (0, 0, 0, 0));
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_map_verifies_cached_id_after_same_volume_rename() {
+        use std::cell::RefCell;
+
+        use super::super::identity::{WindowsAuthority, WindowsDirId};
+
+        let loc = |fid: u128| -> WindowsDirId { (WindowsAuthority::Local, (17u64, fid)) };
+        let live: RefCell<HashMap<&'static str, WindowsDirId>> =
+            RefCell::new(HashMap::from([(r"C:\Repos\old-wt", loc(700))]));
+        let lookup = |p: &Path| p.to_str().and_then(|s| live.borrow().get(s).cloned());
+
+        let mut map = PathMap::new();
+        assert_eq!(
+            map.insert_with(Path::new(r"C:\Repos\old-wt"), 1u32, lookup),
+            None
+        );
+
+        // Same-volume rename keeps the file id at the new path while the old path disappears.
+        live.borrow_mut().remove(r"C:\Repos\old-wt");
+        live.borrow_mut().insert(r"C:\Repos\new-wt", loc(700));
+
+        assert_eq!(map.get_with(Path::new(r"C:\Repos\new-wt"), lookup), None);
+        assert!(!map.contains_key_with(Path::new(r"C:\Repos\new-wt"), lookup));
+
+        // Inserting the renamed path allocates a separate slot and takes over the id index.
+        assert_eq!(
+            map.insert_with(Path::new(r"C:\Repos\new-wt"), 2u32, lookup),
+            None
+        );
+        assert_eq!(
+            map.get_with(Path::new(r"C:\Repos\new-wt"), lookup),
+            Some(&2)
+        );
+        assert_eq!(
+            map.get_with(Path::new(r"C:\Repos\old-wt"), lookup),
+            Some(&1)
+        );
+
+        // Replacing the old path with a distinct directory keeps both entries isolated.
+        live.borrow_mut().insert(r"C:\Repos\old-wt", loc(800));
+        live.borrow_mut().insert(r"Z:\new-wt", loc(700));
+        assert_eq!(
+            map.get_with(Path::new(r"C:\Repos\old-wt"), lookup),
+            Some(&1)
+        );
+        assert_eq!(map.get_with(Path::new(r"Z:\new-wt"), lookup), Some(&2));
+
+        // Removing the old row leaves the renamed row and its live alias intact.
+        assert_eq!(
+            map.remove_with(Path::new(r"C:\Repos\old-wt"), lookup),
+            Some(1)
+        );
+        assert_eq!(map.get_with(Path::new(r"Z:\new-wt"), lookup), Some(&2));
+        assert_eq!(
+            map.remove_with(Path::new(r"C:\Repos\new-wt"), lookup),
+            Some(2)
+        );
+        assert_eq!(map.backing_counts(), (0, 0, 0, 0));
+    }
 }

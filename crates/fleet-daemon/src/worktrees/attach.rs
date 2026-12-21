@@ -767,4 +767,137 @@ mod windows_tests {
 
         kernel.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn attach_after_same_volume_rename_attaches_new_path() {
+        use std::os::windows::process::CommandExt as _;
+
+        use fleet_core::model::{CreatedVia, CreationKind, ProjectState, WorktreeReuse};
+
+        use super::super::identity;
+        use super::super::windows_tests::{open_test_kernel, toggle_ascii_case};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("main-repo");
+        let wt_old = tmp.path().join("wt-old");
+        let wt_new = tmp.path().join("wt-new");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["config", "user.name", "Test"]);
+        run_git(&repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        run_git(&repo, &["add", "README.md"]);
+        run_git(&repo, &["commit", "-m", "initial"]);
+        run_git(
+            &repo,
+            &["worktree", "add", "-b", "feat", wt_old.to_str().unwrap()],
+        );
+
+        let kernel = open_test_kernel(&home).await;
+        let inner = Arc::clone(&kernel.worktrees.inner);
+        inner.ready().await.unwrap();
+
+        let project = Project {
+            id: ProjectId::new(),
+            slug: Slug::parse("rename-proj").unwrap(),
+            name: "Rename".into(),
+            source: ProjectSource::Local { path: repo.clone() },
+            default_branch: "main".into(),
+            mirror_path: inner.deps.paths.mirror(ProjectId::new()),
+            local_repo: Some(repo.clone()),
+            state: ProjectState::Ready,
+            created_at: Timestamp(1),
+            rank: None,
+            reuse: WorktreeReuse::default(),
+        };
+        inner
+            .deps
+            .store
+            .write(WriteCmd::UpsertProject(project.clone()))
+            .await
+            .unwrap();
+
+        let origin = WorktreeCreation {
+            via: CreatedVia::Daemon,
+            kind: CreationKind::Attach,
+            client: None,
+            session: None,
+            worktree: None,
+            agent: false,
+            reused_from: None,
+            reused_branch: None,
+        };
+
+        let first = inner
+            .attach_many(
+                origin.clone(),
+                project.id,
+                vec![AttachItem::new(wt_old.clone())],
+            )
+            .await
+            .unwrap();
+        let old_entry = match &first[0].outcome {
+            AttachOutcome::Attached(entry) => entry.clone(),
+            other => panic!("expected Attached for initial path, got {other:?}"),
+        };
+        let old_dir_id = identity::dir_id(&wt_old).unwrap();
+
+        // Same-volume rename keeps the NTFS directory id while removing the old path.
+        std::fs::rename(&wt_old, &wt_new).unwrap();
+        assert!(!wt_old.exists());
+        assert_eq!(identity::dir_id(&wt_new).unwrap(), old_dir_id);
+
+        let second = inner
+            .attach_many(
+                origin.clone(),
+                project.id,
+                vec![AttachItem::new(wt_new.clone())],
+            )
+            .await
+            .unwrap();
+        let new_entry = match &second[0].outcome {
+            AttachOutcome::Attached(entry) => entry.clone(),
+            other => panic!("expected Attached after same-volume rename, got {other:?}"),
+        };
+        assert_ne!(new_entry.worktree.id, old_entry.worktree.id);
+        assert_eq!(
+            new_entry.worktree.path,
+            std::fs::canonicalize(&wt_new).unwrap()
+        );
+
+        // Attaching the live renamed path via a case-toggled alias is idempotent.
+        let third = inner
+            .attach_many(
+                origin,
+                project.id,
+                vec![AttachItem::new(toggle_ascii_case(&wt_new))],
+            )
+            .await
+            .unwrap();
+        match &third[0].outcome {
+            AttachOutcome::AlreadyAttached(entry) => {
+                assert_eq!(entry.worktree.id, new_entry.worktree.id);
+            }
+            other => panic!("expected AlreadyAttached for live alias, got {other:?}"),
+        }
+
+        kernel.shutdown().await;
+    }
 }

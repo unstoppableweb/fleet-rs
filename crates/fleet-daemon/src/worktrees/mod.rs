@@ -794,14 +794,11 @@ impl WorktreeService {
     /// The owned checkout containing an already canonical cwd, without
     /// leasing it (the same two-component lookup as [`Self::lease_cwd`]).
     pub(crate) fn checkout_at(&self, cwd: &std::path::Path) -> Option<WorktreeId> {
-        let root = &self.inner.owned_root;
-        let relative = strip_path_prefix(cwd, root)?;
-        let mut parts = relative.components();
-        let (project, slug) = (parts.next()?, parts.next()?);
-        self.inner
-            .state
-            .read()
-            .owned_at_path(&root.join(project).join(slug))
+        let OwnedContainment::Checkout(checkout) = owned_containment(cwd, &self.inner.owned_root)
+        else {
+            return None;
+        };
+        self.inner.state.read().owned_at_path(&checkout)
     }
 
     pub(crate) async fn wait_for_reference_index(&self) -> ServiceResult<()> {
@@ -870,9 +867,11 @@ impl WorktreeService {
         &self,
         cwd: &std::path::Path,
     ) -> ServiceResult<Option<WorktreeLease>> {
-        let root = &self.inner.owned_root;
-        let Some(relative) = strip_path_prefix(cwd, root) else {
-            return Ok(None);
+        let containment = owned_containment_async(cwd, &self.inner.owned_root).await?;
+        let checkout = match containment {
+            OwnedContainment::Outside => return Ok(None),
+            OwnedContainment::InsideRoot => None,
+            OwnedContainment::Checkout(path) => Some(path),
         };
         self.inner.ready().await?;
         // A boot whose store read failed is ready with an empty index: no
@@ -886,11 +885,9 @@ impl WorktreeService {
                 "the worktree index did not load; a session cannot start inside a fleet checkout",
             ));
         }
-        let mut parts = relative.components();
-        let (Some(project), Some(slug)) = (parts.next(), parts.next()) else {
+        let Some(checkout) = checkout else {
             return Ok(None);
         };
-        let checkout = root.join(project).join(slug);
         let mut st = self.inner.state.write();
         let Some(id) = st.owned_at_path(&checkout) else {
             return Ok(None);
@@ -1298,7 +1295,85 @@ impl Inner {
     }
 }
 
-use self::identity::{same_dir_identity, same_dir_identity_async, same_dir_key};
+use self::identity::{
+    same_dir_identity, same_dir_identity_async, same_dir_key, same_file_identity_async,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OwnedContainment {
+    Outside,
+    InsideRoot,
+    Checkout(PathBuf),
+}
+
+#[cfg(windows)]
+fn owned_containment_async(
+    cwd: &Path,
+    root: &Path,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ServiceResult<OwnedContainment>> + Send>> {
+    let cwd = cwd.to_path_buf();
+    let root = root.to_path_buf();
+    Box::pin(async move {
+        tokio::task::spawn_blocking(move || owned_containment(&cwd, &root))
+            .await
+            .map_err(|e| ServiceError::internal(format!("cwd containment check failed: {e}")))
+    })
+}
+
+#[cfg(not(windows))]
+fn owned_containment_async(
+    cwd: &Path,
+    root: &Path,
+) -> std::future::Ready<ServiceResult<OwnedContainment>> {
+    std::future::ready(Ok(owned_containment(cwd, root)))
+}
+
+#[cfg(windows)]
+fn owned_containment(cwd: &Path, root: &Path) -> OwnedContainment {
+    owned_containment_with(cwd, root, identity::lookup_dir_id)
+}
+
+#[cfg(windows)]
+fn owned_containment_with(
+    cwd: &Path,
+    root: &Path,
+    mut lookup: impl FnMut(&Path) -> Option<identity::WindowsDirId>,
+) -> OwnedContainment {
+    use std::path::Component;
+
+    if cwd
+        .components()
+        .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return OwnedContainment::Outside;
+    }
+    let Some(root_id) = lookup(root) else {
+        return OwnedContainment::Outside;
+    };
+    let ancestors: Vec<&Path> = cwd.ancestors().collect();
+    for (depth, ancestor) in ancestors.iter().enumerate() {
+        if lookup(ancestor).as_ref() == Some(&root_id) {
+            return if depth >= 2 {
+                OwnedContainment::Checkout(ancestors[depth - 2].to_path_buf())
+            } else {
+                OwnedContainment::InsideRoot
+            };
+        }
+    }
+    OwnedContainment::Outside
+}
+
+#[cfg(not(windows))]
+fn owned_containment(cwd: &Path, root: &Path) -> OwnedContainment {
+    let Ok(relative) = cwd.strip_prefix(root) else {
+        return OwnedContainment::Outside;
+    };
+    let mut parts = relative.components();
+    match (parts.next(), parts.next()) {
+        (Some(project), Some(slug)) => OwnedContainment::Checkout(root.join(project).join(slug)),
+        _ => OwnedContainment::InsideRoot,
+    }
+}
 
 fn verify_git_dir(expected: &Path, dir: &Path, attached: bool) -> bool {
     #[cfg(windows)]
@@ -1347,17 +1422,6 @@ pub(super) fn path_starts_with(path: &Path, root: &Path) -> bool {
     #[cfg(not(windows))]
     {
         path.starts_with(root)
-    }
-}
-
-pub(super) fn strip_path_prefix(path: &Path, root: &Path) -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        fleet_core::win_fs::strip_prefix_ci(path, root)
-    }
-    #[cfg(not(windows))]
-    {
-        path.strip_prefix(root).ok().map(Path::to_path_buf)
     }
 }
 
@@ -1697,5 +1761,124 @@ mod windows_tests {
         }
 
         kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn lease_cwd_and_checkout_at_require_root_directory_identity() {
+        let loc = |fid: u128| -> identity::WindowsDirId {
+            (identity::WindowsAuthority::Local, (13u64, fid))
+        };
+        let root = Path::new(r"C:\home\worktrees");
+        let lookup = |p: &Path| match p.to_str() {
+            Some(r"C:\home\worktrees" | r"Z:\" | r"\\?\c:\home\worktrees") => Some(loc(1)),
+            Some(r"C:\home\WORKTREES") => Some(loc(2)),
+            Some(r"C:\home\worktrees\alpha" | r"Z:\alpha") => Some(loc(3)),
+            Some(r"C:\home\worktrees\alpha\beta" | r"Z:\alpha\beta") => Some(loc(4)),
+            Some(r"C:\home\worktrees\alpha\beta\nested" | r"Z:\alpha\beta\nested") => Some(loc(5)),
+            Some(r"C:\home\WORKTREES\alpha") => Some(loc(21)),
+            Some(r"C:\home\WORKTREES\alpha\beta") => Some(loc(22)),
+            Some(r"C:\home\WORKTREES\alpha\beta\nested") => Some(loc(23)),
+            _ => None,
+        };
+
+        // Distinct sibling differing only in case stays outside the root.
+        assert_eq!(
+            owned_containment_with(
+                Path::new(r"C:\home\WORKTREES\alpha\beta\nested"),
+                root,
+                lookup,
+            ),
+            OwnedContainment::Outside
+        );
+        assert_eq!(
+            owned_containment_with(Path::new(r"C:\home\WORKTREES"), root, lookup),
+            OwnedContainment::Outside
+        );
+        // Non-canonical parent segments cannot match the root.
+        assert_eq!(
+            owned_containment_with(
+                Path::new(r"C:\home\worktrees\..\WORKTREES\alpha\beta"),
+                root,
+                lookup,
+            ),
+            OwnedContainment::Outside
+        );
+        // Real descendants and same-identity aliases resolve to the two-component checkout.
+        assert_eq!(
+            owned_containment_with(
+                Path::new(r"C:\home\worktrees\alpha\beta\nested"),
+                root,
+                lookup,
+            ),
+            OwnedContainment::Checkout(PathBuf::from(r"C:\home\worktrees\alpha\beta"))
+        );
+        assert_eq!(
+            owned_containment_with(Path::new(r"C:\home\worktrees\alpha\beta"), root, lookup),
+            OwnedContainment::Checkout(PathBuf::from(r"C:\home\worktrees\alpha\beta"))
+        );
+        assert_eq!(
+            owned_containment_with(Path::new(r"C:\home\worktrees\alpha"), root, lookup),
+            OwnedContainment::InsideRoot
+        );
+        assert_eq!(
+            owned_containment_with(Path::new(r"Z:\alpha\beta\nested"), root, lookup),
+            OwnedContainment::Checkout(PathBuf::from(r"Z:\alpha\beta"))
+        );
+
+        // Live case-sensitive NTFS sibling root stays outside checkout_at and lease_cwd.
+        let tmp = tempfile::tempdir().unwrap();
+        let cs_home = tmp.path().join("cs-home");
+        std::fs::create_dir(&cs_home).unwrap();
+        if try_enable_case_sensitive(&cs_home) {
+            let managed_root = cs_home.join("worktrees");
+            let sibling_root = cs_home.join("WORKTREES");
+            let managed_nested = managed_root.join("alpha").join("beta").join("nested");
+            let sibling_nested = sibling_root.join("alpha").join("beta").join("nested");
+            std::fs::create_dir_all(&managed_nested).unwrap();
+            std::fs::create_dir_all(&sibling_nested).unwrap();
+            assert_ne!(
+                identity::dir_id(&managed_root).unwrap(),
+                identity::dir_id(&sibling_root).unwrap()
+            );
+
+            let kernel = open_test_kernel(&cs_home).await;
+            let service = &kernel.worktrees;
+            service.inner.ready().await.unwrap();
+
+            let checkout = service.inner.owned_root.join("alpha").join("beta");
+            let row = Worktree {
+                pinned: false,
+                base_branch: None,
+                id: WorktreeId::new(),
+                project_id: ProjectId::new(),
+                slug: Slug::parse("beta").unwrap(),
+                branch: "fleet/beta".into(),
+                base_ref: "refs/heads/main".into(),
+                path: checkout,
+                state: WorktreeState::Ready,
+                created_at: Timestamp(1),
+                origin: WorktreeOrigin::Owned,
+                label: None,
+                rank: None,
+                created_by: None,
+                recyclable_since: None,
+                group: None,
+            };
+            service.inner.state.write().insert(row.clone(), None);
+
+            assert_eq!(service.checkout_at(&sibling_nested), None);
+            assert!(service.lease_cwd(&sibling_nested).await.unwrap().is_none());
+
+            assert_eq!(service.checkout_at(&managed_nested), Some(row.id));
+            let lease = service
+                .lease_cwd(&managed_nested)
+                .await
+                .unwrap()
+                .expect("lease inside managed root");
+            assert_eq!(lease.id(), row.id);
+            drop(lease);
+
+            kernel.shutdown().await;
+        }
     }
 }

@@ -184,7 +184,7 @@ pub(super) fn windows_authority_from_final(final_path: &Path) -> std::io::Result
 }
 
 #[cfg(windows)]
-fn handle_dir_id(file: &std::fs::File) -> std::io::Result<WindowsDirId> {
+fn handle_dir_id_and_final(file: &std::fs::File) -> std::io::Result<(WindowsDirId, ExactNormPath)> {
     let final_path = fleet_core::win_fs::handle_final_path(file)?;
     let identity = fleet_core::win_fs::file_identity(file)?;
     if !identity.is_dir() {
@@ -194,14 +194,35 @@ fn handle_dir_id(file: &std::fs::File) -> std::io::Result<WindowsDirId> {
         ));
     }
     let stable = identity.stable_id()?;
+    let authority = windows_authority_from_final(&final_path)?;
+    let exact = ExactNormPath::from_path(&final_path);
+    Ok(((authority, stable), exact))
+}
+
+#[cfg(windows)]
+fn handle_dir_id(file: &std::fs::File) -> std::io::Result<WindowsDirId> {
+    handle_dir_id_and_final(file).map(|(id, _)| id)
+}
+
+#[cfg(windows)]
+fn handle_file_id(file: &std::fs::File) -> std::io::Result<WindowsDirId> {
+    let final_path = fleet_core::win_fs::handle_final_path(file)?;
+    let identity = fleet_core::win_fs::file_identity(file)?;
+    if identity.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::IsADirectory,
+            "expected a regular file",
+        ));
+    }
+    let stable = identity.stable_id()?;
     Ok((windows_authority_from_final(&final_path)?, stable))
 }
 
 #[cfg(windows)]
-fn lookup_dir_id_with(
+fn lookup_dir_id_with<T>(
     path: &Path,
-    id_of: impl FnOnce(&std::fs::File) -> std::io::Result<WindowsDirId>,
-) -> std::io::Result<Option<WindowsDirId>> {
+    id_of: impl FnOnce(&std::fs::File) -> std::io::Result<T>,
+) -> std::io::Result<Option<T>> {
     use std::os::windows::fs::OpenOptionsExt as _;
 
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -225,6 +246,24 @@ pub(super) fn dir_id(path: &Path) -> std::io::Result<WindowsDirId> {
 #[cfg(windows)]
 pub(super) fn lookup_dir_id(path: &Path) -> Option<WindowsDirId> {
     lookup_dir_id_with(path, handle_dir_id).ok().flatten()
+}
+
+#[cfg(windows)]
+pub(super) fn lookup_dir_id_and_final(path: &Path) -> Option<(WindowsDirId, ExactNormPath)> {
+    lookup_dir_id_with(path, handle_dir_id_and_final)
+        .ok()
+        .flatten()
+}
+
+#[cfg(windows)]
+pub(super) fn file_id(path: &Path) -> std::io::Result<WindowsDirId> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let file = std::fs::OpenOptions::new()
+        .access_mode(fleet_core::win_fs::FILE_READ_ATTRIBUTES)
+        .share_mode(fleet_core::win_fs::SHARE_ALL)
+        .open(path)?;
+    handle_file_id(&file)
 }
 
 #[cfg(windows)]
@@ -256,6 +295,28 @@ pub(super) async fn same_dir_identity_async(a: &Path, b: &Path) -> bool {
         let a = a.to_path_buf();
         let b = b.to_path_buf();
         tokio::task::spawn_blocking(move || same_dir_identity(&a, &b))
+            .await
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        std::future::ready(a == b).await
+    }
+}
+
+/// Checks whether two paths refer to the same live regular file.
+#[cfg(windows)]
+pub(super) fn same_file_identity(a: &Path, b: &Path) -> bool {
+    same_dir_identity_with(a, b, file_id)
+}
+
+/// Async wrapper checking whether two paths refer to the same live regular file.
+pub(super) async fn same_file_identity_async(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let a = a.to_path_buf();
+        let b = b.to_path_buf();
+        tokio::task::spawn_blocking(move || same_file_identity(&a, &b))
             .await
             .unwrap_or(false)
     }
@@ -326,6 +387,7 @@ pub(super) fn same_dir_key(a: &Path, b: &Path) -> bool {
 #[cfg(windows)]
 #[derive(Debug)]
 struct PathSlot<V> {
+    path: PathBuf,
     ci: LosslessCiPath,
     dir_id: Option<WindowsDirId>,
     aliases: Vec<ExactNormPath>,
@@ -477,6 +539,27 @@ impl<V> PathMap<V> {
 
 #[cfg(windows)]
 impl<V> PathMap<V> {
+    fn slot_matches_id(
+        &self,
+        primary: &ExactNormPath,
+        id: &WindowsDirId,
+        lookup: &mut impl FnMut(&Path) -> Option<WindowsDirId>,
+    ) -> bool {
+        self.0
+            .by_exact
+            .get(primary)
+            .is_some_and(|slot| lookup(&slot.path).as_ref() == Some(id))
+    }
+
+    fn evict_dir_id(&mut self, id: &WindowsDirId) {
+        if let Some(primary) = self.0.by_id.remove(id)
+            && let Some(slot) = self.0.by_exact.get_mut(&primary)
+            && slot.dir_id.as_ref() == Some(id)
+        {
+            slot.dir_id = None;
+        }
+    }
+
     fn resolve_key_with(
         &self,
         path: &Path,
@@ -495,16 +578,50 @@ impl<V> PathMap<V> {
             return None;
         }
         let query_id = lookup(path)?;
-        if let Some(primary) = self.0.by_id.get(&query_id) {
+        if let Some(primary) = self.0.by_id.get(&query_id)
+            && self.slot_matches_id(primary, &query_id, &mut lookup)
+        {
             return Some(primary.clone());
         }
         for candidate in candidates.into_iter().flatten() {
-            if self
-                .0
-                .by_exact
-                .get(candidate)
-                .is_some_and(|slot| slot.dir_id.is_none())
-                && lookup(&candidate.to_path_buf()).as_ref() == Some(&query_id)
+            if let Some(slot) = self.0.by_exact.get(candidate)
+                && slot.dir_id.is_none()
+                && lookup(&slot.path).as_ref() == Some(&query_id)
+            {
+                return Some(candidate.clone());
+            }
+        }
+        None
+    }
+
+    fn resolve_key_mut_with(
+        &mut self,
+        path: &Path,
+        mut lookup: impl FnMut(&Path) -> Option<WindowsDirId>,
+    ) -> Option<ExactNormPath> {
+        let exact = ExactNormPath::from_path(path);
+        if self.0.by_exact.contains_key(&exact) {
+            return Some(exact);
+        }
+        if let Some(primary) = self.0.aliases.get(&exact) {
+            return Some(primary.clone());
+        }
+        let ci = LosslessCiPath::from_exact(&exact);
+        if self.0.by_id.is_empty() && !self.0.by_ci.contains_key(&ci) {
+            return None;
+        }
+        let query_id = lookup(path)?;
+        if let Some(primary) = self.0.by_id.get(&query_id).cloned() {
+            if self.slot_matches_id(&primary, &query_id, &mut lookup) {
+                return Some(primary);
+            }
+            self.evict_dir_id(&query_id);
+        }
+        let candidates = self.0.by_ci.get(&ci)?;
+        for candidate in candidates {
+            if let Some(slot) = self.0.by_exact.get(candidate)
+                && slot.dir_id.is_none()
+                && lookup(&slot.path).as_ref() == Some(&query_id)
             {
                 return Some(candidate.clone());
             }
@@ -526,7 +643,7 @@ impl<V> PathMap<V> {
         path: &Path,
         lookup: impl FnMut(&Path) -> Option<WindowsDirId>,
     ) -> Option<&mut V> {
-        let key = self.resolve_key_with(path, lookup)?;
+        let key = self.resolve_key_mut_with(path, lookup)?;
         self.0.by_exact.get_mut(&key).map(|slot| &mut slot.value)
     }
 
@@ -575,14 +692,22 @@ impl<V> PathMap<V> {
     ) -> Result<ExactNormPath, (ExactNormPath, LosslessCiPath, Option<WindowsDirId>)> {
         let exact = ExactNormPath::from_path(path);
         if self.0.by_exact.contains_key(&exact) {
-            if let Some(id) = lookup(path)
-                && self
-                    .0
-                    .by_id
-                    .get(&id)
-                    .is_none_or(|existing| existing == &exact)
-            {
-                self.bind_slot_id(&exact, id);
+            if let Some(id) = lookup(path) {
+                let can_bind = match self.0.by_id.get(&id).cloned() {
+                    None => true,
+                    Some(existing) if existing == exact => true,
+                    Some(existing) => {
+                        if self.slot_matches_id(&existing, &id, &mut lookup) {
+                            false
+                        } else {
+                            self.evict_dir_id(&id);
+                            true
+                        }
+                    }
+                };
+                if can_bind {
+                    self.bind_slot_id(&exact, id);
+                }
             }
             return Ok(exact);
         }
@@ -593,18 +718,19 @@ impl<V> PathMap<V> {
         let dir_id = lookup(path);
         if let Some(id) = dir_id.as_ref() {
             if let Some(primary) = self.0.by_id.get(id).cloned() {
-                self.record_alias(exact, &primary);
-                return Ok(primary);
+                if self.slot_matches_id(&primary, id, &mut lookup) {
+                    self.record_alias(exact, &primary);
+                    return Ok(primary);
+                }
+                self.evict_dir_id(id);
             }
             let matched = self.0.by_ci.get(&ci).and_then(|candidates| {
                 candidates
                     .iter()
                     .find(|candidate| {
-                        self.0
-                            .by_exact
-                            .get(*candidate)
-                            .is_some_and(|slot| slot.dir_id.is_none())
-                            && lookup(&candidate.to_path_buf()).as_ref() == Some(id)
+                        self.0.by_exact.get(*candidate).is_some_and(|slot| {
+                            slot.dir_id.is_none() && lookup(&slot.path).as_ref() == Some(id)
+                        })
                     })
                     .cloned()
             });
@@ -641,6 +767,7 @@ impl<V> PathMap<V> {
                 self.0.by_exact.insert(
                     exact,
                     PathSlot {
+                        path: path.to_path_buf(),
                         ci,
                         dir_id,
                         aliases: Vec::new(),
@@ -661,11 +788,13 @@ impl<V> PathMap<V> {
         match self.resolve_or_allocate_with(path, lookup) {
             Ok(primary) => {
                 let ci = LosslessCiPath::from_exact(&primary);
+                let fallback = primary.to_path_buf();
                 &mut self
                     .0
                     .by_exact
                     .entry(primary)
                     .or_insert_with(|| PathSlot {
+                        path: fallback,
                         ci,
                         dir_id: None,
                         aliases: Vec::new(),
@@ -687,6 +816,7 @@ impl<V> PathMap<V> {
                     .by_exact
                     .entry(exact)
                     .or_insert_with(|| PathSlot {
+                        path: path.to_path_buf(),
                         ci,
                         dir_id,
                         aliases: Vec::new(),
@@ -702,7 +832,7 @@ impl<V> PathMap<V> {
         path: &Path,
         lookup: impl FnMut(&Path) -> Option<WindowsDirId>,
     ) -> Option<V> {
-        let primary = self.resolve_key_with(path, lookup)?;
+        let primary = self.resolve_key_mut_with(path, lookup)?;
         let slot = self.0.by_exact.remove(&primary)?;
         if let Some(id) = slot.dir_id
             && self.0.by_id.get(&id) == Some(&primary)

@@ -26,7 +26,7 @@ const METADATA_DEADLINE: Duration = Duration::from_secs(5);
 #[derive(Debug, Default)]
 pub(super) struct BaseProbes {
     owned: HashMap<ProjectId, Arc<BaseProbe>>,
-    attached: PathMap<(PathBuf, Arc<BaseProbe>)>,
+    attached: PathMap<(TrackingScope, Arc<BaseProbe>)>,
 }
 
 impl BaseProbes {
@@ -40,12 +40,13 @@ impl BaseProbes {
     }
 
     pub(super) fn insert(&mut self, scope: TrackingScope, probe: Arc<BaseProbe>) {
-        match scope {
+        match &scope {
             TrackingScope::Owned(project) => {
-                self.owned.insert(project, probe);
+                self.owned.insert(*project, probe);
             }
             TrackingScope::Attached { common, .. } => {
-                self.attached.insert(&common, (common.clone(), probe));
+                let common = common.clone();
+                self.attached.insert(&common, (scope, probe));
             }
         }
     }
@@ -66,17 +67,33 @@ impl BaseProbes {
         for (project, probe) in &self.owned {
             out.push((TrackingScope::Owned(*project), Arc::clone(probe)));
         }
-        for (common, probe) in self.attached.values() {
-            out.push((TrackingScope::attached(common.clone()), Arc::clone(probe)));
+        for (scope, probe) in self.attached.values() {
+            out.push((scope.clone(), Arc::clone(probe)));
         }
         out
+    }
+}
+
+#[cfg(windows)]
+type ActiveKey = super::identity::ExactNormPath;
+#[cfg(not(windows))]
+type ActiveKey = PathBuf;
+
+fn active_key(repository: &Path) -> ActiveKey {
+    #[cfg(windows)]
+    {
+        super::identity::ExactNormPath::from_path(repository)
+    }
+    #[cfg(not(windows))]
+    {
+        repository.to_owned()
     }
 }
 
 #[derive(Debug)]
 pub(super) struct RefChecks {
     slots: Arc<Semaphore>,
-    active: Mutex<PathMap<Option<u64>>>,
+    active: Mutex<HashMap<ActiveKey, Option<u64>>>,
     capacity: Notify,
 }
 
@@ -92,7 +109,7 @@ impl Default for RefChecks {
 
 struct ActiveCheck {
     checks: Arc<RefChecks>,
-    repository: PathBuf,
+    repository: ActiveKey,
 }
 
 impl Drop for ActiveCheck {
@@ -109,14 +126,26 @@ impl RefChecks {
         device: Option<u64>,
         check: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
-        let deadline = Instant::now() + METADATA_DEADLINE;
+        self.run_with_deadline(repository, device, METADATA_DEADLINE, check)
+            .await
+    }
+
+    async fn run_with_deadline<T: Send + 'static>(
+        self: &Arc<Self>,
+        repository: &Path,
+        device: Option<u64>,
+        limit: Duration,
+        check: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let key = active_key(repository);
+        let deadline = Instant::now() + limit;
         let active = loop {
             let released = self.capacity.notified();
             tokio::pin!(released);
             released.as_mut().enable();
             {
                 let mut active = self.active.lock();
-                if !active.contains_key(repository)
+                if !active.contains_key(&key)
                     && device.is_none_or(|device| {
                         active
                             .values()
@@ -125,10 +154,10 @@ impl RefChecks {
                             < MAX_CHECKS_PER_DEVICE
                     })
                 {
-                    active.insert(repository, device);
+                    active.insert(key.clone(), device);
                     break ActiveCheck {
                         checks: Arc::clone(self),
-                        repository: repository.to_owned(),
+                        repository: key,
                     };
                 }
             }
@@ -399,34 +428,99 @@ async fn poll(inner: &Inner) {
     }
 }
 
+fn resolve_attached_scope(common: &Path) -> TrackingScope {
+    TrackingScope::attached(common)
+}
+
 fn due_probes(inner: &Inner) -> impl Stream<Item = (TrackingScope, Arc<BaseProbe>)> + Send + use<> {
+    let snapshot = inner.base_probes.lock().entries();
+    due_probes_from(
+        snapshot,
+        Arc::clone(&inner.ref_checks),
+        METADATA_DEADLINE,
+        resolve_attached_scope,
+    )
+}
+
+fn due_probes_from<F>(
+    snapshot: Vec<(TrackingScope, Arc<BaseProbe>)>,
+    checks: Arc<RefChecks>,
+    limit: Duration,
+    resolve_scope: F,
+) -> impl Stream<Item = (TrackingScope, Arc<BaseProbe>)> + Send + use<F>
+where
+    F: Fn(&Path) -> TrackingScope + Clone + Send + Sync + 'static,
+{
     let mut by_device = HashMap::<_, Vec<_>>::new();
-    for (scope, probe) in inner.base_probes.lock().entries() {
+    for (scope, probe) in snapshot {
         by_device
             .entry(probe.device)
             .or_default()
             .push((scope, probe));
     }
-    stream::select_all(by_device.into_values().map(|probes| {
-        let checks = Arc::clone(&inner.ref_checks);
+    stream::select_all(by_device.into_values().map(move |probes| {
+        let checks = Arc::clone(&checks);
+        let resolve_scope = resolve_scope.clone();
         stream::iter(probes)
             .map(move |(scope, probe)| {
                 let checks = Arc::clone(&checks);
+                let resolve_scope = resolve_scope.clone();
                 async move {
-                    let due = match probe.next {
+                    match probe.next {
                         NextCheck::OnChange(_) => {
                             let checked = Arc::clone(&probe);
-                            checks
-                                .run(&probe.repository, probe.device, move || {
-                                    matches!(&checked.next, NextCheck::OnChange(files) if files.iter()
-                                        .any(|(path, previous)| stamp(path) != *previous))
-                                })
+                            let resolved = checks
+                                .run_with_deadline(
+                                    &probe.repository,
+                                    probe.device,
+                                    limit,
+                                    move || {
+                                        let changed = matches!(
+                                            &checked.next,
+                                            NextCheck::OnChange(files)
+                                                if files.iter().any(|(path, previous)| {
+                                                    stamp(path) != *previous
+                                                })
+                                        );
+                                        if !changed {
+                                            return None;
+                                        }
+                                        Some(match scope {
+                                            TrackingScope::Owned(project) => {
+                                                TrackingScope::Owned(project)
+                                            }
+                                            TrackingScope::Attached { common, .. } => {
+                                                resolve_scope(&common)
+                                            }
+                                        })
+                                    },
+                                )
                                 .await
-                                .unwrap_or(false)
+                                .flatten();
+                            resolved.map(|scope| (scope, probe))
                         }
-                        NextCheck::Retry { at, .. } => Instant::now() >= at,
-                    };
-                    due.then_some((scope, probe))
+                        NextCheck::Retry { at, .. } => {
+                            if Instant::now() < at {
+                                return None;
+                            }
+                            match scope {
+                                TrackingScope::Owned(project) => {
+                                    Some((TrackingScope::Owned(project), probe))
+                                }
+                                TrackingScope::Attached { common, .. } => {
+                                    let resolved = checks
+                                        .run_with_deadline(
+                                            &probe.repository,
+                                            probe.device,
+                                            limit,
+                                            move || resolve_scope(&common),
+                                        )
+                                        .await?;
+                                    Some((resolved, probe))
+                                }
+                            }
+                        }
+                    }
                 }
             })
             .buffer_unordered(MAX_CHECKS_PER_DEVICE)
@@ -482,5 +576,96 @@ mod windows_tests {
         assert_eq!(after.len, before.len);
         assert_ne!(after.identity.0, before.identity.0);
         assert_ne!(after, before);
+    }
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc as std_mpsc;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn due_probes_releases_mutex_before_resolve_and_bounds_slow_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fast_common = tmp.path().join("fast.git");
+        let slow_common = tmp.path().join("slow.git");
+        std::fs::create_dir_all(&fast_common).unwrap();
+        std::fs::create_dir_all(&slow_common).unwrap();
+
+        let probes = Arc::new(Mutex::new(BaseProbes::default()));
+        let due_now = Instant::now();
+        {
+            let mut guard = probes.lock();
+            guard.insert(
+                TrackingScope::attached(&fast_common),
+                Arc::new(BaseProbe {
+                    repository: fast_common.clone(),
+                    device: Some(1),
+                    next: NextCheck::Retry {
+                        at: due_now,
+                        delay: Duration::from_secs(1),
+                    },
+                }),
+            );
+            guard.insert(
+                TrackingScope::attached(&slow_common),
+                Arc::new(BaseProbe {
+                    repository: slow_common.clone(),
+                    device: Some(2),
+                    next: NextCheck::Retry {
+                        at: due_now,
+                        delay: Duration::from_secs(1),
+                    },
+                }),
+            );
+        }
+
+        let (release_tx, release_rx) = std_mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let mutex_was_free = Arc::new(AtomicBool::new(false));
+        let slow_started = Arc::new(AtomicBool::new(false));
+
+        let snapshot = probes.lock().entries();
+        let checks = Arc::new(RefChecks::default());
+        let probes_obs = Arc::clone(&probes);
+        let fast_target = fast_common.clone();
+        let slow_target = slow_common.clone();
+        let free_obs = Arc::clone(&mutex_was_free);
+        let slow_obs = Arc::clone(&slow_started);
+        let rx_obs = Arc::clone(&release_rx);
+
+        let started = Instant::now();
+        let results: Vec<_> = due_probes_from(
+            snapshot,
+            checks,
+            Duration::from_millis(120),
+            move |common: &Path| {
+                assert!(
+                    probes_obs.try_lock().is_some(),
+                    "base_probes mutex must be released before resolving scopes"
+                );
+                free_obs.store(true, Ordering::Release);
+                if common == slow_target {
+                    slow_obs.store(true, Ordering::Release);
+                    let _ = rx_obs.lock().recv_timeout(Duration::from_secs(5));
+                }
+                TrackingScope::attached(common)
+            },
+        )
+        .collect()
+        .await;
+        let elapsed = started.elapsed();
+        let _ = release_tx.send(());
+
+        assert!(mutex_was_free.load(Ordering::Acquire));
+        assert!(slow_started.load(Ordering::Acquire));
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].1.repository, fast_target);
+        assert!(
+            elapsed < Duration::from_millis(1_500),
+            "slow scope resolution exceeded bounded metadata deadline: {elapsed:?}"
+        );
     }
 }
