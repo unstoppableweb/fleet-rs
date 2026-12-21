@@ -6131,49 +6131,49 @@ async fn dispatch_rechecks_receiver_and_authority() {
 #[cfg(unix)]
 #[tokio::test]
 async fn registered_mode_edit_blocks_held_enqueue() {
-    held_mode_edit(HeldModeChange::Queued).await;
+    Box::pin(held_mode_edit(HeldModeChange::Queued)).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn applied_mode_edit_refuses_waiting_input() {
-    held_mode_edit(HeldModeChange::Applied).await;
+    Box::pin(held_mode_edit(HeldModeChange::Applied)).await;
 }
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn provider_mode_report_blocks_held_enqueue() {
-    held_mode_edit(HeldModeChange::Provider).await;
+    Box::pin(held_mode_edit(HeldModeChange::Provider)).await;
 }
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn held_input_checks_current_mode_withdrawal() {
-    held_mode_edit(HeldModeChange::Withdrawal {
+    Box::pin(held_mode_edit(HeldModeChange::Withdrawal {
         config_option: false,
-    })
+    }))
     .await;
 }
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn held_input_checks_config_mode_withdrawal() {
-    held_mode_edit(HeldModeChange::Withdrawal {
+    Box::pin(held_mode_edit(HeldModeChange::Withdrawal {
         config_option: true,
-    })
+    }))
     .await;
 }
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn held_input_checks_config_publication() {
-    held_mode_edit(HeldModeChange::ConfigPublication).await;
+    Box::pin(held_mode_edit(HeldModeChange::ConfigPublication)).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn custom_antigravity_agent_cannot_hold_input() {
-    held_mode_edit(HeldModeChange::CustomAgent).await;
+    Box::pin(held_mode_edit(HeldModeChange::CustomAgent)).await;
 }
 
 #[cfg(unix)]

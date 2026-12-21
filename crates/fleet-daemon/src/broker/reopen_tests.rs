@@ -13823,7 +13823,7 @@ async fn cutover_end_cannot_match_a_replacement_run_with_the_same_generation() {
         {
             let mut state = inner.state.lock();
             state.trees.get_mut(&root).unwrap().running += 1;
-            state.runs.insert(child, original);
+            state.insert_run(original);
         }
         let hooks = super::Hooks(Arc::downgrade(inner));
         let end = SessionEnd {
@@ -13860,7 +13860,7 @@ async fn cutover_end_cannot_match_a_replacement_run_with_the_same_generation() {
         run.reservation = Some(replacement);
         {
             let mut state = inner.state.lock();
-            assert!(state.runs.insert(child, run).is_some());
+            assert!(state.insert_run(run).is_some());
         }
 
         write(Write::ReopenOwner(Box::new(ReopenOwner {
@@ -16169,7 +16169,7 @@ async fn codex_report_park_releases_uncharged_turn_and_launches_queued_wake() {
         assert_eq!(state.uncharged_turns.get(&parent), Some(&turn));
         let mut run = Run::new(next);
         run.wake_queued = true;
-        state.runs.insert(parent, run);
+        state.insert_run(run);
         let batch = state.notices_of(parent, Instant::now());
         assert!(!batch.redo);
         batch.delivering = true;
@@ -17354,6 +17354,10 @@ async fn retry_record(
 }
 
 async fn assert_retry_wait(rig: &Rig, parent: SessionId, child: SessionId) {
+    assert_wait_count(rig, parent, child, 0).await;
+}
+
+async fn assert_wait_count(rig: &Rig, parent: SessionId, child: SessionId, count: u32) {
     let record = retry_record(rig, parent, child).await;
     assert_eq!(
         record.status,
@@ -17366,7 +17370,7 @@ async fn assert_retry_wait(rig: &Rig, parent: SessionId, child: SessionId) {
     );
     assert!(rig.inner().deliver_now(parent).await.is_none());
     assert_eq!(rig.mentions(parent, child).await, 0);
-    assert_eq!(rig.kernel.broker.tree_stats(parent).running, 0);
+    assert_eq!(rig.kernel.broker.tree_stats(parent).running, count);
 }
 
 async fn advance_retry_time(delay: Duration) {
@@ -19040,6 +19044,230 @@ async fn capacity_retry_keeps_settings_after_refusal() {
 }
 
 #[tokio::test]
+async fn delegate_model_change_refuses_a_concurrent_incompatible_effort() {
+    check_concurrent_effort(Some("low"), "max", "invalid_request").await;
+}
+
+#[tokio::test]
+async fn delegate_model_change_refuses_a_concurrent_compatible_effort() {
+    check_concurrent_effort(Some("low"), "high", "conflict").await;
+    check_concurrent_effort(None, "high", "conflict").await;
+}
+
+async fn check_concurrent_effort(initial: Option<&str>, replacement: &str, broker_code: &str) {
+    use fleet_core::Change::{self, Keep, Set};
+
+    let rig = Rig::new().await;
+    *rig.probe.advertise_speed.lock() = true;
+    let parent = rig.root().await;
+    let child = rig.delegate(parent, "fake:chunks=1,steer=1", "!wait").await;
+    let host = rig.kernel.broker.tool_host(parent);
+    let sessions = &rig.kernel.sessions;
+    let set = |effort| sessions.update_settings(child, Keep, effort, None, None);
+    for (gate, code) in [
+        (&rig.inner().gates.retune_checked, broker_code),
+        (sessions.before_settings_edit(), "conflict"),
+    ] {
+        let before = set(Change::of(initial.map(Into::into))).await.unwrap();
+        let (ready, resume) = gate.arm(child);
+        let args = json!({"delegate": child, "message": "continue", "model": "fake-deep"});
+        let followup = host.call(ToolCallCtx::default(), "fleet_delegate_message", args);
+        tokio::pin!(followup);
+        tokio::select! {
+            result = tokio::time::timeout(WAIT, ready) => result.unwrap().unwrap(),
+            _ = &mut followup => panic!("follow-up missed the gate for {code}"),
+        }
+        set(Set(replacement.into())).await.unwrap();
+        resume.send(()).unwrap();
+        let reply = followup.await;
+        assert!(reply.is_error);
+        let out: Value = serde_json::from_str(&reply.text).unwrap();
+        assert_eq!(out["error"]["code"], code);
+        let row = stored_session(&rig, child).await;
+        assert_eq!(row.model, before.model);
+        assert_eq!(row.reasoning_effort.as_deref(), Some(replacement));
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn only_restore_checks_retained_effort() {
+    use fleet_core::Change::{Keep, Set};
+    let (rig, id) = steer_rig().await;
+    *rig.probe.advertise_speed.lock() = true;
+    let sessions = &rig.kernel.sessions;
+    let edit = |model, effort| sessions.update_settings(id, model, effort, None, None);
+    let row = edit(Keep, Set("max".into())).await.unwrap();
+    let old = (Some("fake-deep".into()), Some("max".into()));
+    let restore = sessions.restore_followup_settings(id, old, (None, Some("max".into())));
+    let code = restore.await.unwrap_err().code;
+    assert_eq!(code, fleet_protocol::ErrorCode::InvalidRequest);
+    assert_eq!(sessions.get(id).await.unwrap(), row);
+    let changed = edit(Set("fake-deep".into()), Keep).await.unwrap();
+    assert_eq!(changed.reasoning_effort, row.reasoning_effort);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn model_reports_limit_restore_retries_and_only_block_dependent_edits() {
+    use fleet_core::Change::{Keep, Set};
+    let rig = Rig::new().await;
+    let sessions = &rig.kernel.sessions;
+    let edits = [("model", 1), ("effort", 1)];
+    let restores = [("stale", 4), ("fault", 1), ("deadline", 2)];
+    for (case, limit) in edits.into_iter().chain(restores) {
+        let id = rig.root().await;
+        let sink = rig.probe.sink(id);
+        let set = |model, effort| sessions.update_settings(id, model, effort, None, None);
+        let old = (None, Some("high".into()));
+        let mut edit: std::pin::Pin<Box<dyn Future<Output = _>>> = match case {
+            "model" => Box::pin(set(Set("new".into()), Keep)),
+            "effort" => Box::pin(set(Keep, Set("high".into()))),
+            _ => Box::pin(sessions.restore_followup_settings(id, old, (None, None))),
+        };
+        for attempt in 0..=limit {
+            let (ready, resume) = sessions.before_settings_edit().arm(id);
+            tokio::select! {
+                result = &mut edit => {
+                    assert_eq!(attempt, limit, "{case}");
+                    let pair = result.map(|row| (row.model, row.reasoning_effort));
+                    let written = Ok((Some("new".into()), Some("low".into())));
+                    let conflict = Err(fleet_protocol::ErrorCode::Conflict);
+                    let expected = if case == "model" { written } else { conflict };
+                    assert_eq!(pair.map_err(|err| err.code), expected, "{case}");
+                    break;
+                }
+                _ = ready => assert!(attempt < limit, "{case}"),
+            }
+            let before = sessions.get(id).await.unwrap();
+            assert!(sink.try_send(HarnessEvent::ModelFault {
+                origin: fleet_harness::ModelReportOrigin::Observed,
+                revision: sink.model_revision(),
+                standing: case == "fault",
+                running: (case != "fault").then(|| format!("reported-{attempt}").into()),
+                running_effort: (case == "model").then(|| "low".into()),
+                reason: None,
+            }));
+            while sessions.get(id).await.unwrap() == before {
+                tokio::task::yield_now().await;
+            }
+            if case == "deadline" {
+                advance_retry_time(Duration::from_secs(16)).await;
+            }
+            resume.send(()).unwrap();
+        }
+    }
+    rig.kernel.shutdown().await;
+}
+
+async fn stored_session(rig: &Rig, id: SessionId) -> fleet_core::model::Session {
+    rig.kernel
+        .deps
+        .store
+        .read(move |conn| fleet_store::sessions::get(conn, id))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn fast_edit_refuses_a_handoff_or_model_change_after_validation() {
+    use fleet_core::Change::{Keep, Set};
+    use fleet_core::SessionSpeed::{Fast, Normal};
+
+    let rig = Rig::new().await;
+    let sessions = &rig.kernel.sessions;
+    for target in [Some(HarnessKind::Claude), Some(HarnessKind::Codex), None] {
+        *rig.probe.advertise_speed.lock() = true;
+        let id = rig
+            .root_with_harness(HarnessKind::Codex, "fake:chunks=1")
+            .await;
+        let (ready, resume) = sessions.before_settings_edit().arm(id);
+        let edit = sessions.update_settings(id, Keep, Keep, None, Some(Fast));
+        tokio::pin!(edit);
+        tokio::select! {
+            result = &mut edit => panic!("edit ended before validation: {result:?}"),
+            result = ready => result.unwrap(),
+        }
+        if let Some(kind) = target {
+            sessions.park(id).await.unwrap();
+            *rig.probe.advertise_speed.lock() = false;
+            queue_handoff(&rig, id, kind).await;
+            rig.person_writes(id, "switch").await;
+            rig.actor_idle(id).await;
+            let row = sessions.get(id).await.unwrap();
+            assert_eq!(row.harness, HarnessRef::new(kind));
+            assert_eq!(row.model, None);
+        } else {
+            sessions
+                .update_settings(id, Set("fake-deep".into()), Keep, None, None)
+                .await
+                .unwrap();
+        }
+        resume.send(()).unwrap();
+        let error = edit.await.unwrap_err();
+        assert_eq!(error.code, fleet_protocol::ErrorCode::Conflict);
+        assert!(error.stale_settings);
+        assert_eq!(sessions.get(id).await.unwrap().speed, Normal);
+        assert_eq!(stored_session(&rig, id).await.speed, Normal);
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn expired_restore_cannot_change_a_live_or_cold_row() {
+    let rig = Rig::new().await;
+    let sessions = &rig.kernel.sessions;
+    for case in ["cold", "live", "blocked", "stored"] {
+        let id = rig.root().await;
+        if case == "cold" {
+            sessions.park(id).await.unwrap();
+        }
+        let (ready, resume) = if case == "stored" {
+            crate::sessions::BEFORE_EDIT_REPLY.arm(id)
+        } else {
+            crate::sessions::BEFORE_RESTORE_APPLY.arm(id)
+        };
+        let old = (Some("fake-deep".into()), None);
+        let restore = sessions.restore_followup_settings(id, old, (None, None));
+        tokio::pin!(restore);
+        tokio::select! {
+            result = &mut restore => panic!("{case}: restore missed the gate: {result:?}"),
+            result = ready => result.unwrap(),
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        let result = if matches!(case, "blocked" | "stored") {
+            let result = tokio::time::timeout(Duration::from_secs(1), &mut restore).await;
+            tokio::time::resume();
+            resume.send(()).unwrap();
+            if case == "stored" {
+                assert!(result.is_err(), "the caller abandoned a submitted write");
+                let row = restore.await.unwrap();
+                assert_eq!(row.model.as_deref(), Some("fake-deep"));
+                continue;
+            }
+            rig.actor_idle(id).await;
+            result.expect("the caller waited for the blocked actor")
+        } else {
+            tokio::time::resume();
+            resume.send(()).unwrap();
+            if case == "live" {
+                rig.actor_idle(id).await;
+            }
+            restore.await
+        };
+        assert_eq!(
+            result.unwrap_err().code,
+            fleet_protocol::ErrorCode::Conflict
+        );
+        assert_eq!(sessions.get(id).await.unwrap().model, None);
+        assert_eq!(stored_session(&rig, id).await.model, None);
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn capacity_wait_restores_settings_of_refused_followup() {
     for (edit, park) in [(false, false), (true, false), (true, true)] {
         check_refused_settings(edit, park, Some("fake-deep"), "delegate_retry_wait").await;
@@ -19052,10 +19280,10 @@ async fn capacity_wait_restores_settings_of_refused_followup() {
 
 #[tokio::test]
 async fn capacity_wait_restores_settings_despite_cleanup_failure() {
-    check_refused_settings(false, false, Some("fake-deep"), "conflict").await;
+    check_refused_settings(false, false, Some("fake-deep"), "cleanup").await;
 }
 
-async fn check_refused_settings(edit: bool, park: bool, initial: Option<&str>, code: &str) {
+async fn check_refused_settings(edit: bool, park: bool, initial: Option<&str>, fault: &str) {
     let (rig, mut attempts) = retry_rig_with_option(1, false).await;
     *rig.probe.advertise_speed.lock() = true;
     let swap = initial == Some("other");
@@ -19075,7 +19303,7 @@ async fn check_refused_settings(edit: bool, park: bool, initial: Option<&str>, c
         "delegate": child, "message": "continue", "model": "fake-fast",
         "reasoning_effort": (swap || !edit || park || initial.is_none()).then_some("high")
     });
-    if code == "conflict" {
+    if fault == "cleanup" {
         super::control::FAIL_DISCARD_HELD.arm(child);
     }
     let followup = host.call(ToolCallCtx::default(), "fleet_delegate_message", args);
@@ -19113,7 +19341,7 @@ async fn check_refused_settings(edit: bool, park: bool, initial: Option<&str>, c
     let refused = followup.await;
     let out: Value = serde_json::from_str(&refused.text).unwrap();
     assert!(refused.is_error);
-    assert_eq!(out["error"]["code"], code);
+    assert_eq!(out["error"]["code"], "delegate_retry_wait");
     let row = rig
         .inner()
         .deps
@@ -19329,6 +19557,161 @@ async fn codex_capacity_retries_five_times_by_default() {
     for change in [false, true] {
         capacity_case(change, false).await;
     }
+}
+
+#[tokio::test]
+async fn capacity_exhaustion_reports_running_child() {
+    check_capacity_children(1, false).await;
+    check_capacity_children(5, false).await;
+}
+
+#[tokio::test]
+async fn capacity_exhaustion_preserves_child_snapshot() {
+    check_capacity_children(1, true).await;
+}
+
+#[tokio::test]
+async fn capacity_exhaustion_excludes_committed_child_before_report() {
+    let (rig, mut attempts) = retry_rig_with_option(7, false).await;
+    let root = rig.root_with_harness(HarnessKind::Codex, "fake:").await;
+    let agent = "fake:chunks=1,steer=1,dispatch_gate=1,capacity=1";
+    let args = json!({"agent": agent, "prompt": "work", "model": "fake-deep"});
+    let (_, parent) = tokio::join!(rig.tool(root, "fleet_delegate", args), async {
+        refuse_capacity(&rig, retry_dispatch(&mut attempts).await).await
+    });
+    for number in 1..=4 {
+        assert_retry_wait(&rig, root, parent).await;
+        advance_retry_step(number, parent).await;
+        refuse_capacity(&rig, retry_dispatch(&mut attempts).await).await;
+    }
+    assert_retry_wait(&rig, root, parent).await;
+    advance_retry_step(5, parent).await;
+    let (_, turn) = start_capacity_turn(&rig, retry_dispatch(&mut attempts).await).await;
+    let mut kids = Vec::new();
+    for _ in 0..6 {
+        kids.push(rig.long_delegate(parent).await);
+    }
+    kids.sort();
+    let done = kids.remove(0);
+    let (ready, apply) = rig.inner().gates.settlement_receipt_ready.arm(done);
+    rig.kernel.sessions.interrupt(done).await.unwrap();
+    tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+    wait_for_retry_settlement(&rig, parent, done).await;
+    let continuing = kids[0];
+    let (ready, resume) = rig.inner().gates.settlement_receipt_ready.arm(continuing);
+    {
+        let mut state = rig.inner().state.lock();
+        state.runs.get_mut(&continuing).unwrap().resume_after_stop = true;
+        state.hold_accepted(continuing, parent, "continue", None);
+    }
+    rig.kernel.sessions.interrupt(continuing).await.unwrap();
+    tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+    assert_eq!(rig.inner().state.lock().kids_of(parent), 6);
+    end_capacity_turn(&rig, parent, turn).await;
+    wait_for_retry_settlement(&rig, root, parent).await;
+    let record = retry_record(&rig, root, parent).await;
+    apply.send(()).unwrap();
+    let reason = record.results[0].reason.as_deref().unwrap();
+    assert!(reason.ends_with(&format!(
+        "Active children at failure (best-effort snapshot): {}, {}, {}, {} (+1 more). Use fleet_delegates under {parent}.",
+        kids[0], kids[1], kids[2], kids[3]
+    )));
+    resume.send(()).unwrap();
+    for kid in kids.into_iter().skip(1) {
+        rig.finish(parent, kid).await;
+    }
+    rig.kernel.shutdown().await;
+}
+
+async fn check_capacity_children(count: u32, finish_early: bool) {
+    let (rig, mut attempts) = retry_rig_with_option(count + 1, false).await;
+    let other = rig.root().await;
+    let unrelated = rig.long_delegate(other).await;
+    let root = rig.root_with_harness(HarnessKind::Codex, "fake:").await;
+    let agent = "fake:chunks=1,steer=1,dispatch_gate=1,capacity=1";
+    let args = json!({"agent": agent, "prompt": "work", "model": "fake-deep"});
+    let (_, (parent, turn)) = tokio::join!(rig.tool(root, "fleet_delegate", args), async {
+        start_capacity_turn(&rig, retry_dispatch(&mut attempts).await).await
+    });
+    let inner = rig.inner();
+    let mut kids = Vec::new();
+    for _ in 0..count {
+        kids.push(rig.long_delegate(parent).await);
+    }
+    let queued = rig
+        .tool(
+            parent,
+            "fleet_delegate",
+            json!({"agent": LONG, "prompt": "cancel"}),
+        )
+        .await;
+    let stopped = rig
+        .tool(
+            parent,
+            "fleet_delegate_stop",
+            json!({"delegate": queued["delegate"]}),
+        )
+        .await;
+    assert_eq!(stopped["was_queued"], true);
+    kids.sort();
+    let check_active = || {
+        let state = inner.state.lock();
+        assert_eq!(state.kids_of(parent), count);
+        assert_eq!(json!(state.kids[&parent]), json!(kids));
+        assert_eq!(json!(state.kids[&other]), json!([unrelated]));
+        for kid in &kids {
+            assert_eq!(state.runs[kid].rec.parent, parent);
+            assert!(!state.runs[kid].settling);
+        }
+    };
+    check_active();
+    end_capacity_turn(&rig, parent, turn).await;
+    let (settling, release) = if finish_early {
+        inner.gates.settlement_receipt_ready.arm(parent)
+    } else {
+        inner.persist.before_settle.arm(parent)
+    };
+    for number in 1..=5 {
+        assert_wait_count(&rig, root, parent, count).await;
+        advance_retry_step(number, parent).await;
+        refuse_capacity(&rig, retry_dispatch(&mut attempts).await).await;
+    }
+    tokio::time::timeout(WAIT, settling).await.unwrap().unwrap();
+    check_active();
+    if finish_early {
+        rig.finish(parent, kids[0]).await;
+        assert_eq!(inner.state.lock().kids_of(parent), 0);
+    }
+    release.send(()).unwrap();
+    let record = retry_record(&rig, root, parent).await;
+    let reason = record.results[0].reason.as_deref().unwrap();
+    let list = match kids.as_slice() {
+        [only] => format!("{only}."),
+        [first, second, third, fourth, _] => format!(
+            "{first}, {second}, {third}, {fourth} (+1 more). Use fleet_delegates under {parent}."
+        ),
+        _ => unreachable!(),
+    };
+    assert!(reason.ends_with(&format!(
+        "Active children at failure (best-effort snapshot): {list}"
+    )));
+    assert!(reason.contains("5 retries") && reason.contains("6 tries)"));
+    assert!(reason.chars().count() <= 300);
+    let label = format!("failed ({reason})");
+    assert_retry_report(&rig, root, parent, DelegationStatus::Failed, &label).await;
+    assert!(!inner.state.lock().runs.contains_key(&parent));
+    if !finish_early {
+        check_active();
+        for &kid in &kids {
+            rig.finish(parent, kid).await;
+        }
+    }
+    assert_eq!(inner.state.lock().kids_of(parent), 0);
+    rig.finish(other, unrelated).await;
+    assert!(inner.state.lock().kids.is_empty());
+    inner.deliver_now(root).await;
+    assert_eq!(rig.mentions(root, parent).await, 1);
+    rig.kernel.shutdown().await;
 }
 
 async fn parent_capacity_progress(rig: &Rig, parent: SessionId) -> Vec<String> {

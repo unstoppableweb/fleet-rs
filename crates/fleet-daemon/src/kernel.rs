@@ -154,6 +154,7 @@ impl Deps {
         // Watchers still proving their stream (up to 30 s under load) would
         // hold the runtime's shutdown: let them go.
         self.watch_source.stop_probing();
+        self.mcp_servers.calls.drain().await;
         if let Some(auth) = self.mcp_servers.auth() {
             auth.shutdown().await;
         }
@@ -506,6 +507,7 @@ fn bound_harness_selects(harnesses: &mut [HarnessInfo]) {
 
 #[derive(Debug)]
 pub(crate) struct McpListGuard {
+    call: Option<Arc<crate::reach::Reach>>,
     #[cfg(unix)]
     peer: Option<crate::server::ListPeer>,
     deadline: tokio::time::Instant,
@@ -516,6 +518,21 @@ pub(crate) struct McpListGuard {
 }
 
 impl McpListGuard {
+    fn call_refused() -> ServiceError {
+        ServiceError::new(
+            fleet_protocol::ErrorCode::Unauthorized,
+            "this session cannot call this managed MCP tool",
+        )
+    }
+
+    fn request_error(&self, error: ServiceError) -> ServiceError {
+        if self.call.is_some() && error.code == fleet_protocol::ErrorCode::Unauthorized {
+            Self::call_refused()
+        } else {
+            error
+        }
+    }
+
     fn refused() -> ServiceError {
         ServiceError::new(
             fleet_protocol::ErrorCode::Unauthorized,
@@ -529,6 +546,14 @@ impl McpListGuard {
 
     fn check_time_with(&self, now: impl FnOnce() -> tokio::time::Instant) -> ServiceResult<()> {
         let expired = now() >= self.deadline;
+        if self.call.is_some() {
+            return crate::mcp_servers::stdio::check_call(
+                &self.shutdown,
+                &self.server_stop,
+                &self.cancel,
+                expired,
+            );
+        }
         let cancelled = self.cancel.is_cancelled();
         if self.server_stop.is_cancelled() || self.shutdown.is_cancelled() {
             return Err(ServiceError::unavailable("daemon is shutting down"));
@@ -581,7 +606,96 @@ impl McpListGuard {
         Ok(())
     }
 
-    pub(crate) fn release<T>(
+    async fn refresh_authority(&mut self, caller: &Caller) -> ServiceResult<bool> {
+        let (Some(reach), Some((epoch, _))) = (&self.call, self.epochs) else {
+            return Ok(false);
+        };
+        if reach.authority_settled(epoch) {
+            return Ok(false);
+        }
+        let current = tokio::select! {
+            biased;
+            error = self.stopped() => return Err(error),
+            current = Kernel::mcp_authority(reach, caller) => current,
+        };
+        self.check_time()?;
+        self.epochs.as_mut().ok_or_else(Self::refused)?.0 = current?;
+        Ok(true)
+    }
+
+    pub(crate) async fn guarded<T>(
+        &mut self,
+        sessions: &SessionManager,
+        caller: &Caller,
+        generation: Option<u64>,
+        mut write: impl FnMut(&mut Context<'_>) -> Poll<T>,
+    ) -> ServiceResult<T> {
+        self.retry_guarded(caller, |guard, cx, retry| {
+            ready!(guard.release(cx, retry, sessions, caller, generation, &mut write))?.map(Ok)
+        })
+        .await
+        .map_err(|error| self.request_error(error))
+    }
+
+    pub(crate) async fn spawn(
+        &mut self,
+        sessions: &SessionManager,
+        ctx: &RequestCtx,
+        supervisor: &Supervisor,
+        spec: &fleet_proc::SpawnSpec,
+    ) -> ServiceResult<fleet_proc::Child> {
+        self.retry_guarded(&ctx.caller, |guard, cx, retry| {
+            let mut status = Poll::Ready(Ok(()));
+            let child = supervisor.spawn_guarded(spec, |start| {
+                #[cfg(all(test, unix))]
+                crate::mcp_servers::stdio::START_ATTEMPT
+                    .try_with(|probe| probe())
+                    .unwrap_or(Ok(()))?;
+                status = guard.release(
+                    cx,
+                    retry,
+                    sessions,
+                    &ctx.caller,
+                    ctx.tool_credential_generation,
+                    |_| start(),
+                );
+                Ok(())
+            });
+            ready!(status)?;
+            Poll::Ready(child.map_err(|_| {
+                ServiceError::unavailable(fleet_harness::managed_mcp::MANAGED_STDIO_UNAVAILABLE)
+            }))
+        })
+        .await
+        .map_err(|error| self.request_error(error))
+    }
+
+    async fn retry_guarded<T>(
+        &mut self,
+        caller: &Caller,
+        mut attempt: impl FnMut(&Self, &mut Context<'_>, &mut ToolRetry) -> Poll<ServiceResult<T>>,
+    ) -> ServiceResult<T> {
+        let mut refreshes = 0;
+        let mut retry = ToolRetry::default();
+        loop {
+            let result: ServiceResult<T> = tokio::select! {
+                biased;
+                error = self.stopped() => return Err(error),
+                result = poll_fn(|cx| attempt(self, cx, &mut retry)) => result,
+            };
+            if let Err(error) = &result
+                && error.code == fleet_protocol::ErrorCode::Unauthorized
+                && refreshes < crate::credentials::AUTHORITY_RECHECKS
+                && self.refresh_authority(caller).await?
+            {
+                refreshes += 1;
+                continue;
+            }
+            return result;
+        }
+    }
+
+    fn release<T>(
         &self,
         cx: &mut Context<'_>,
         retry: &mut ToolRetry,
@@ -615,11 +729,18 @@ impl Kernel {
         body: &RequestBody,
         server_stop: &CancellationToken,
     ) -> Option<McpListGuard> {
-        matches!(body, RequestBody::ListSessionMcpServers).then(|| McpListGuard {
+        let max_ms = match body {
+            RequestBody::ListSessionMcpServers => 5000,
+            RequestBody::CallSessionMcpTool(_) => 60_000,
+            _ => return None,
+        };
+        Some(McpListGuard {
+            call: matches!(body, RequestBody::CallSessionMcpTool(_))
+                .then(|| Arc::clone(&self.reach)),
             #[cfg(unix)]
             peer: ctx.list_peer,
             deadline: tokio::time::Instant::now()
-                + Duration::from_millis(ctx.meta.deadline_ms.unwrap_or(5000).min(5000)),
+                + Duration::from_millis(ctx.meta.deadline_ms.unwrap_or(max_ms).min(max_ms)),
             cancel: ctx.cancel.clone(),
             server_stop: server_stop.clone(),
             shutdown: self.deps.shutdown.clone(),
@@ -627,29 +748,32 @@ impl Kernel {
         })
     }
 
-    async fn list_session_mcp_servers(
+    async fn mcp_authority(reach: &crate::reach::Reach, caller: &Caller) -> ServiceResult<u64> {
+        let id = *caller.session().ok_or_else(McpListGuard::refused)?;
+        reach
+            .settled_check(|| async {
+                let authority = reach.authority(caller).await;
+                if authority.tree != [id]
+                    || authority.floor != Some(fleet_core::model::PermissionMode::FullAccess)
+                {
+                    return Err(McpListGuard::refused());
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    async fn admit_session_mcp(
         &self,
         ctx: &RequestCtx,
         guard: &mut McpListGuard,
-    ) -> ServiceResult<ResponseBody> {
-        use fleet_core::model::PermissionMode;
-
+    ) -> ServiceResult<(SessionId, Vec<(compact_str::CompactString, u64)>)> {
         guard.check_time()?;
         let caller = &ctx.caller;
         let id = *caller.session().ok_or_else(McpListGuard::refused)?;
         let generation = ctx.tool_credential_generation;
         let read = async {
-            let epoch = self
-                .reach
-                .settled_check(|| async {
-                    let authority = self.reach.authority(caller).await;
-                    if authority.tree != [id] || authority.floor != Some(PermissionMode::FullAccess)
-                    {
-                        return Err(McpListGuard::refused());
-                    }
-                    Ok(())
-                })
-                .await?;
+            let epoch = Self::mcp_authority(&self.reach, caller).await?;
             let lock = self.deps.plugins.selection_lock();
             let mut retry = ToolRetry::default();
             let (selection, opened) = loop {
@@ -682,25 +806,93 @@ impl Kernel {
                 drop(lock.lock().await);
                 tokio::task::yield_now().await;
             };
-            let servers = self
-                .deps
-                .mcp_servers
-                .permitted_metadata(id, opened, Arc::clone(&self.deps.config))
-                .await?;
-            Ok::<_, ServiceError>((epoch, selection, servers))
+            Ok::<_, ServiceError>((epoch, selection, opened))
         };
-        let (epoch, selection, servers) = tokio::select! {
+        let (epoch, selection, opened) = tokio::select! {
             biased;
             error = guard.stopped() => return Err(error),
             result = read => result?,
         };
         guard.epochs = Some((epoch, selection));
-        let mut retry = ToolRetry::default();
-        poll_fn(|cx| guard.release(cx, &mut retry, &self.sessions, caller, generation, |_| ()))
-            .await?;
+        Ok((id, opened))
+    }
+
+    async fn recheck_session_mcp(
+        &self,
+        ctx: &RequestCtx,
+        guard: &mut McpListGuard,
+    ) -> ServiceResult<()> {
+        guard
+            .guarded(
+                &self.sessions,
+                &ctx.caller,
+                ctx.tool_credential_generation,
+                |_| Poll::Ready(()),
+            )
+            .await
+    }
+
+    async fn list_session_mcp_servers(
+        &self,
+        ctx: &RequestCtx,
+        guard: &mut McpListGuard,
+    ) -> ServiceResult<ResponseBody> {
+        let (id, opened) = self.admit_session_mcp(ctx, guard).await?;
+        let servers = tokio::select! {
+            biased;
+            error = guard.stopped() => return Err(error),
+            result = self.deps.mcp_servers.permitted_metadata(id, opened, Arc::clone(&self.deps.config)) => result?,
+        };
+        self.recheck_session_mcp(ctx, guard).await?;
         Ok(ResponseBody::SessionMcpServers(
             fleet_protocol::SessionMcpServers { servers },
         ))
+    }
+
+    async fn call_session_mcp_tool(
+        &self,
+        ctx: &RequestCtx,
+        guard: &mut McpListGuard,
+        mut call: fleet_protocol::CallSessionMcpTool,
+    ) -> ServiceResult<ResponseBody> {
+        use crate::mcp_servers::stdio::{Dispatch, StdioCall, call_line, call_stdio};
+
+        let (id, opened) = self
+            .admit_session_mcp(ctx, guard)
+            .await
+            .map_err(|error| guard.request_error(error))?;
+        let service = &self.deps.mcp_servers;
+        let _permit = service.calls.admit(id)?;
+        let line = call_line(&call.tool, std::mem::take(&mut call.arguments));
+        if line.len() > fleet_harness::managed_mcp::MAX_MANAGED_MCP_LINE {
+            return Err(ServiceError::invalid("invalid managed MCP payload"));
+        }
+        let grants = &self.deps.config.agent_grants.mcp_cli_read;
+        let (cwd, excluded, transport) = tokio::select! {
+            biased;
+            error = guard.stopped() => return Err(error),
+            result = service.prepare_call(id, &opened, grants, &call) => result?,
+        };
+        let call = StdioCall {
+            transport,
+            line,
+            deadline: guard.deadline,
+            cancel: guard.cancel.clone(),
+            shutdown: guard.shutdown.clone(),
+            server_stop: guard.server_stop.clone(),
+        };
+        let result = call_stdio(
+            &self.deps.supervisor,
+            &cwd,
+            &excluded,
+            call,
+            Dispatch::Guarded(guard, &self.sessions, ctx),
+        )
+        .await?;
+        let result = serde_json::from_value(result)
+            .map_err(|_| ServiceError::unavailable("invalid managed MCP result"))?;
+        self.recheck_session_mcp(ctx, guard).await?;
+        Ok(ResponseBody::SessionMcpToolResult(result))
     }
 
     /// Origin-scoped Remote Control state for fleetd's host adapter.
@@ -1956,6 +2148,14 @@ impl Kernel {
                 self.list_session_mcp_servers(ctx, list.ok_or_else(McpListGuard::refused)?)
                     .await
             }
+            R::CallSessionMcpTool(call) => {
+                Box::pin(self.call_session_mcp_tool(
+                    ctx,
+                    list.ok_or_else(McpListGuard::call_refused)?,
+                    call,
+                ))
+                .await
+            }
             R::RunTool { name, args } => {
                 let result = self.broker.run_read_tool(ctx, &name, args).await?;
                 Ok(S::ToolResult {
@@ -3193,6 +3393,7 @@ async fn mcp_list_guard_stop_order() {
         (true, false, true, true, shutting_down),
     ] {
         let guard = McpListGuard {
+            call: None,
             #[cfg(unix)]
             peer: None,
             deadline: tokio::time::Instant::now() + Duration::from_secs(1),

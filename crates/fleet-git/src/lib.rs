@@ -21,7 +21,39 @@ pub mod source;
 pub mod status;
 mod untracked;
 pub mod watch;
+#[cfg(windows)]
+mod win_job;
 pub mod worktree;
+
+pub(crate) fn path_key(path: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let stripped =
+            fleet_core::win_fs::strip_verbatim(&path.to_string_lossy()).replace('/', r"\");
+        let trimmed = stripped.trim_end_matches('\\');
+        let normalized = if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+            format!(r"{trimmed}\")
+        } else if trimmed.is_empty() && !stripped.is_empty() {
+            r"\".to_owned()
+        } else {
+            trimmed.to_owned()
+        };
+        std::path::PathBuf::from(normalized.to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_owned()
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn strip_verbatim_path(path: &std::path::Path) -> std::path::PathBuf {
+    if let Some(s) = path.to_str() {
+        std::path::PathBuf::from(fleet_core::win_fs::strip_verbatim(s))
+    } else {
+        path.to_owned()
+    }
+}
 
 pub use diffstat::{
     CommittedCache, DiffBase, DiffCache, DiffInputs, DiffStats, LineDelta, UncommittedCache,

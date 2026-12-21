@@ -68,9 +68,9 @@ its own git worktree, and lets them talk to each other.
 - **macOS, for the desktop app:** the Xcode Command Line Tools
   (`xcode-select --install`). The full Xcode is not required.
 - **An available OS keychain, for the secrets fleet stores** (MCP sign-ins
-  and `fleet mcp-server secret set` values): the macOS Keychain, or an
-  unlocked Secret Service on Linux. Without one, fleet refuses to store them
-  rather than keeping them in plaintext. See
+  and `fleet mcp-server secret set` values): the macOS Keychain, an
+  unlocked Secret Service on Linux, or Windows Credential Manager. Without
+  one, fleet refuses to store them rather than keeping them in plaintext. See
   [Secure storage](#secure-storage-and-the-os-keychain).
 
 ### Install
@@ -394,7 +394,7 @@ The operating system keychain holds the encryption key:
 |---|---|
 | macOS | the login Keychain, item "fleet Safe Storage" |
 | Linux | the Secret Service default collection (for example GNOME Keyring), which must be unlocked |
-| Windows | not supported yet (fleet does not run on Windows); the Credential Manager is planned |
+| Windows | Windows Credential Manager generic credential `fleet Safe Storage/<account>` (`keychain:SERVICE/ACCOUNT` user references remain macOS-only) |
 
 **No keychain, no stored secrets.** When the keychain cannot be used, fleet
 refuses to store or read those secrets. It never falls back to plaintext, and

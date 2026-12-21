@@ -463,6 +463,7 @@ fn expand_in_with(
         let base = home_dir
             .map(std::path::Path::to_path_buf)
             .or_else(lookup_home)
+            .filter(|p| p.is_absolute())
             .ok_or_else(|| SecretError::Unavailable("home directory is unavailable".to_owned()))?;
         Ok(base.join(rest))
     }
@@ -601,7 +602,13 @@ fn read_secret_file(
     w::ensure_local_drive_letter(drive).map_err(|e| unavailable(io_kind(&e)))?;
     let mut file =
         w::open_file_walk_no_follow(&abs, w::FILE_GENERIC_READ | w::READ_CONTROL, w::SHARE_ALL)
-            .map_err(|e| unavailable(io_kind(&e)))?;
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::IsADirectory {
+                    SecretError::Unavailable(format!("{what} is not a file"))
+                } else {
+                    unavailable(io_kind(&e))
+                }
+            })?;
     w::ensure_handle_on_local_disk(&file).map_err(|e| unavailable(io_kind(&e)))?;
     let id = w::file_identity(&file).map_err(|e| unavailable(io_kind(&e)))?;
     if id.is_reparse_point() || id.is_dir() {
@@ -1560,6 +1567,80 @@ mod tests {
             vault::grant_everyone_for_test(&good, false).unwrap();
             assert!(store.resolve(&r(&drive_ref)).await.is_err());
             assert!(store.resolve(&r(r"file:~\priv\good.txt")).await.is_err());
+        }
+
+        #[tokio::test]
+        async fn windows_secret_files_enforce_size_empty_dir_dotdot_and_uncached() {
+            let root = tempfile::tempdir().unwrap();
+            let vault_dir = root.path().join("secrets");
+            let v = FileVault::open(&vault_dir).unwrap();
+            v.put("mcp/srv/env/TOK", &Secret::new("vault-val")).unwrap();
+            let vault_name = FileVault::filename("mcp/srv/env/TOK");
+            let priv_dir = root.path().join("priv");
+            let pd_h = crate::win_fs::create_private_dir(&priv_dir).unwrap();
+            let mk = |name: &str, data: &[u8]| {
+                let mut f =
+                    crate::win_fs::create_private_file_new_in(&pd_h, std::ffi::OsStr::new(name))
+                        .unwrap();
+                f.write_all(data).unwrap();
+                priv_dir.join(name)
+            };
+            let store = SecretStore::with_ttl(Duration::ZERO).with_vault_dir(vault_dir);
+            let fref = |p: &std::path::Path| {
+                r(&format!(
+                    "file:{}",
+                    fleet_core::file_uri::strip_verbatim(&p.to_string_lossy())
+                ))
+            };
+
+            let at_cap = mk("cap.txt", &vec![b'y'; MAX_SECRET_BYTES]);
+            assert_eq!(
+                store.resolve(&fref(&at_cap)).await.unwrap().expose().len(),
+                MAX_SECRET_BYTES
+            );
+            let over = mk("over.txt", &vec![b'x'; MAX_SECRET_BYTES + 1]);
+            let over_err = store.resolve(&fref(&over)).await.unwrap_err().to_string();
+            assert!(over_err.contains("too large"), "{over_err}");
+
+            let empty = mk("empty.txt", b"\n");
+            let empty_err = store.resolve(&fref(&empty)).await.unwrap_err().to_string();
+            assert!(empty_err.contains("empty"), "{empty_err}");
+
+            let dir_err = store
+                .resolve(&fref(&priv_dir))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(dir_err.contains("not a file"), "{dir_err}");
+
+            std::fs::create_dir(root.path().join("other")).unwrap();
+            let dotdot = root.path().join(r"other\..\secrets").join(&vault_name);
+            let dd_err = store.resolve(&fref(&dotdot)).await.unwrap_err();
+            assert!(
+                matches!(dd_err, SecretError::Invalid(ref m) if m.contains("secret vault")),
+                "{dd_err}"
+            );
+
+            let uncached_store = SecretStore::new().with_vault_dir(root.path().join("secrets"));
+            let mgmt = mk("mgmt.txt", b"mgmt-tok\n");
+            assert_eq!(
+                uncached_store
+                    .resolve_uncached(&fref(&mgmt))
+                    .await
+                    .unwrap()
+                    .expose(),
+                "mgmt-tok"
+            );
+            assert!(uncached_store.slots.lock().is_empty());
+
+            assert!(matches!(
+                expand_in_with(
+                    r"~\priv\mgmt.txt",
+                    Some(std::path::Path::new("rel")),
+                    || None
+                ),
+                Err(SecretError::Unavailable(_))
+            ));
         }
     }
 

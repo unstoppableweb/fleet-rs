@@ -30,6 +30,7 @@ use crate::secrets::{SecretError, SecretStore, vault::Vault};
 use crate::sessions::SessionManager;
 
 pub mod auth;
+mod calls;
 pub(crate) mod stdio;
 
 type Locks = Arc<Mutex<HashMap<McpServerName, Weak<tokio::sync::Mutex<()>>>>>;
@@ -42,6 +43,7 @@ pub struct McpServerService {
     secrets: Arc<SecretStore>,
     catalogs: CatalogEvents,
     locks: Locks,
+    pub(crate) calls: Arc<calls::ActiveCalls>,
     selection_lock: Arc<AsyncMutex<()>>,
     sessions: Arc<OnceLock<Weak<SessionManager>>>,
     auth: Arc<OnceLock<Arc<auth::McpAuthService>>>,
@@ -148,6 +150,7 @@ impl McpServerService {
             secrets,
             catalogs,
             locks: Arc::default(),
+            calls: Arc::default(),
             selection_lock,
             sessions: Arc::new(OnceLock::new()),
             auth: Arc::new(OnceLock::new()),
@@ -242,16 +245,8 @@ impl McpServerService {
         let reads = Arc::clone(&self.catalog_reads);
         self.db
             .read(move |conn| {
-                let mut selected =
-                    fleet_store::plugins::selection(conn, SelectionScope::Session(session))?
-                        .unwrap_or_default()
-                        .selection;
-                selected.validate().map_err(|_| {
-                    fleet_store::StoreError::Corrupt("invalid session selection".into())
-                })?;
-                selected.normalize();
                 let mut servers = Vec::new();
-                for name in selected.mcp_servers {
+                for name in calls::selected_names(conn, session)? {
                     let Some((_, revision)) = opened.iter().find(|(server, _)| *server == name)
                     else {
                         continue;
@@ -440,20 +435,7 @@ impl McpServerService {
                     .push((name.clone(), sign_in_id));
             }
             if claude {
-                result
-                    .env_names
-                    .extend(
-                        entry
-                            .config
-                            .slots()
-                            .into_iter()
-                            .filter_map(|(_, slot)| match slot {
-                                SecretSlot::Ref(reference) => {
-                                    reference.0.strip_prefix("env:").map(str::to_owned)
-                                }
-                                _ => None,
-                            }),
-                    );
+                result.env_names.extend(calls::env_names(&entry.config));
                 let message = match entry.config.transport {
                     McpServerTransport::Http { .. } => {
                         "Claude sessions do not use managed HTTP MCP servers."

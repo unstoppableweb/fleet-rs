@@ -277,8 +277,36 @@ Success returns exit `0` and JSON on stdout, with or without `--json`:
 `{"servers":[{"name":"docs","readiness":"configured"}]}`.
 `needs_value` means an unset slot. `configured` does not guarantee that the server runs.
 Fleet starts no server and calls no tool. Native MCP delivery stays the same.
-`refused` means the caller lacks permission. `unavailable` includes an absent or older daemon and a timeout.
-Both errors use stderr and exit `1`. Extra arguments return exit `2`.
+`refused` means the caller lacks permission. `unavailable` includes an absent or older daemon, a busy caller check and a timeout.
+Both errors use stderr and exit `1`.
+
+## Call a permitted managed MCP tool
+
+Use `fleet run mcp <server> <tool> [arguments]` in the same session.
+The exact tool must match the operator rule for the selected stdio server and revision.
+A listed server does not grant access to every tool. Fleet refuses HTTP servers.
+Omit `arguments` for `{}` or supply one JSON object. Use `-` for stdin, especially for sensitive input.
+The input and the complete MCP message must each fit in 1 MiB.
+
+For example, `fleet run mcp docs search '{"query":"install"}'` starts one server for one call.
+Fleet permits one active call per session and 16 per daemon. It rejects excess calls.
+The CLI prints JSON on stdout, with or without `--json`: `content`, optional `structuredContent` and optional `isError`.
+Treat the result as sensitive. Do not copy it to logs or public messages.
+Success returns exit `0`. `isError: true` returns exit `1` with the JSON result.
+Daemon and input errors use stderr and exit `1`. Missing the tool after a server name returns exit `2`.
+For `Unauthorized`, the daemon reports `this session cannot call this managed MCP tool` for a caller refusal or `managed MCP tool not permitted` for a grant refusal.
+The CLI reports `refused: this session cannot call this managed MCP tool` for both.
+If the complete call exceeds 1 MiB, the daemon returns `InvalidRequest` with `invalid managed MCP payload`. The CLI prints the same message.
+Fleet rechecks permission and selection until it starts writing the tool request, and again before it starts delivering the result.
+The 60-second deadline includes up to one second for the server to exit after stdin closes.
+Cleanup can add about seven seconds.
+Fleet can report `unavailable` if the caller check stays busy, even after the tool runs.
+Fleet can refuse delivery (`Unauthorized`) after the tool returns a result, including when the session starts to close.
+After a timeout, `unavailable` or `refused`, check the outcome before you retry.
+Only MCP `2025-03-26` permits nonempty batches after initialization. Fleet sends one reply array per batch with requests.
+Notifications alone get no reply. Fleet queues at most 16 reply frames for server requests.
+After Fleet sends `tools/call`, a failed reply write stops replies, not reads.
+A valid tool result ends the exchange, even in a batch. Fleet discards pending replies.
 
 ## Tracked worktree base
 
@@ -1516,10 +1544,16 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
 - `fleet session set <ses> --model M --effort E` (at least one; `default` resets). It
   applies **before the next turn**; a running turn is never touched. Some harnesses
   restart the agent process to switch, and the session stays resumable. Check valid
-  values with `fleet harnesses`. An effort the harness or the model does not list is
-  refused at once, naming the accepted levels. Model ids are advisory: a model the
-  catalog does not list is accepted and passed through (behind an endpoint, through its
-  model map).
+  values with `fleet harnesses`. If you specify an unsupported effort, Fleet
+  rejects it and lists the accepted levels. A model-only session edit keeps the
+  current effort without a new check. A delegate retune or restore that changes
+  the model checks the retained effort against that model.
+  Fleet refuses the retune if that effort changes after the broker checks it.
+  For a `delegate_retry_wait` restore, Fleet makes one initial attempt.
+  Fleet retries at most three times, only for a stale snapshot, never for a permanent conflict.
+  All attempts share one 30-second deadline to start the write. Provider capacity retries use a separate schedule.
+  Model ids are advisory. Fleet accepts unlisted models and passes them through
+  the endpoint's model map when applicable.
   For a custom ACP agent, an update that names a model requires `model_select = true`
   in its `[[acp.custom]]` entry. The setting defaults to false. `require_model`
   still controls confirmation before each prompt.
@@ -1532,6 +1566,8 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   for an explicitly selected model. A resumed thread can retain a different model
   than the catalog default, so choose `--model` before using ultrafast (or give
   `--model` and `--speed ultrafast` together). Normal and fast work with Default.
+  If the harness or model changes during a speed-only edit, Fleet returns
+  `conflict`. Check the new settings before you retry.
   Missing metadata does not enable ultrafast;
   custom endpoints and account proxies cannot use a native account's entitlement.
   The daemon refuses unavailable choices rather than silently downgrading them.
@@ -1694,6 +1730,11 @@ Every live session gets eleven tools injected by the daemon (`fleet_delegate`,
 `fleet_set_base_branch`, `fleet_session_usage`, `fleet_send_focused_response`; see the `fleet-mcp`
 skill). The `fleet_delegate` tool takes `prompt` or `prompt_file`, not both.
 Use `expect_prompt_sha256` to check the prompt before launch. These arguments apply only to MCP.
+Naming your own worktree id acts like `inherit`. Any other id must name a Fleet-created
+worktree in your project. It may hold another task's work, so even an explicit mode is
+capped at `ask`. Check the receipt's `permission_mode` and any `permission_note`.
+Use `new` or `reuse` for a fresh branch without that extra cap.
+
 The CLI is how a human or supervising agent *observes* that:
 
 Fleet retries a Codex delegate up to five times if the selected model is at capacity.
@@ -1980,10 +2021,12 @@ keeps the sign-in attempt open and asks for another callback URL; paste the
 correct callback URL to retry. Ctrl-C cancels the pending attempt. A successful
 login reports the access-token expiry; terminal typed sign-in failures produce
 a clear message and a failing exit code. Tokens stay in fleet's vault, sealed
-with a key held in the OS keychain (the macOS Keychain or the Linux Secret
-Service), and never appear in CLI output. If that keychain is unavailable or
-locked, login is refused before the browser step, and `status` shows "signed
-out" with the reason "the OS keychain is unavailable or locked". A stored grant
+with a key held in the OS keychain (the macOS Keychain, the Linux Secret
+Service, or the Windows Credential Manager), and never appear in CLI output.
+User `keychain:SERVICE/ACCOUNT` secret references remain macOS-only. If that
+keychain is unavailable or locked, login is refused before the browser step,
+and `status` shows "signed out" with the reason "the OS keychain is unavailable
+or locked". A stored grant
 is kept. If the macOS prompt is allowed late, the grant returns on its own
 within about a minute. After Deny or a locked keychain, it returns at the next
 `login` or daemon start, since fleet never prompts in the background.
@@ -2089,8 +2132,10 @@ An organization requirement is shown as a warning, but fleet does not turn
 sharing on for you. `--json` returns the current or updated `CanopyAccount`.
 
 The Canopy key lives in fleetd's sealed vault and never reaches the CLI. Fleetd
-seals the vault key with the operating system keychain (macOS Keychain or Linux
-Secret Service); that keychain must be available and unlocked for sign-in. If
+seals the vault key with the operating system keychain (macOS Keychain, Linux
+Secret Service, or Windows Credential Manager); user `keychain:SERVICE/ACCOUNT`
+secret references remain macOS-only. That keychain must be available and
+unlocked for sign-in. If
 it is unavailable or locked, `fleet canopy login` is refused before the browser
 opens so fleetd cannot obtain a key it cannot store securely. `status` reports
 that signed-out reason.

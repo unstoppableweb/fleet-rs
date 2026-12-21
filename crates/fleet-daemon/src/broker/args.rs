@@ -214,11 +214,9 @@ pub(crate) struct DelegateArgs {
     /// on a fresh branch from the base; falls back to a new worktree when none
     /// is recyclable), `none` (your working directory, not bound to a
     /// worktree; inside a fleet-owned checkout it still holds that checkout,
-    /// so it is not recycled or reused under the delegate), or the id of
-    /// another worktree of your project that fleet created
-    /// (never a checkout the user attached from their own repository). A
-    /// delegate in another explicitly named existing worktree is limited to
-    /// `ask`.
+    /// so it is not recycled or reused under the delegate), or a worktree id.
+    /// Your own worktree id acts like `inherit`. Any other id must name a
+    /// Fleet-created worktree in your project and caps the delegate at `ask`.
     #[serde(default)]
     pub(crate) worktree: Option<String>,
     /// Base ref for `worktree: "new"` or `worktree: "reuse"` (default: the
@@ -227,7 +225,9 @@ pub(crate) struct DelegateArgs {
     pub(crate) base_ref: Option<String>,
     /// Autonomy of the delegate: `plan`, `ask`, `accept_edits` or
     /// `full_access`. It can never exceed yours; the default is yours (or the
-    /// highest the delegate's agent supports below it).
+    /// highest the delegate's agent supports below it). Naming another existing
+    /// worktree caps both explicit and inherited modes at `ask`. Check the
+    /// returned `permission_mode` and `permission_note` if lowered.
     #[serde(default)]
     pub(crate) permission_mode: Option<PermissionArg>,
     /// `queue` (default): when the tree already runs its maximum number of
@@ -274,7 +274,8 @@ pub(crate) enum ListFilter {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub(crate) struct DelegatesArgs {
     /// List the direct delegates of this delegate instead of yours (it must
-    /// be one of your descendants).
+    /// be one of your descendants). When delegates exhaust capacity retries,
+    /// use the failed delegate ID for `under`.
     #[serde(default, alias = "under_delegation_id")]
     pub(crate) under: Option<String>,
     /// `all` (default), `active` (queued or running), or `delivery` (inspect exact delivery outcomes).

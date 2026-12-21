@@ -31,8 +31,8 @@ Session rows include the `labels` map. The map is `{}` when the session has no l
 1. `fleet_delegate {prompt?, prompt_file?, expect_prompt_sha256?, description?,
    harness?, model?, reasoning_effort?, worktree?,
    permission_mode?, if_busy?}` returns at once with `{ok, delegate, title, generation, depth,
-   prompt_sha256, prompt_bytes, harness, model?, reasoning_effort?, permission_mode, status, phase,
-   settings_provisional?, note}`. Save `delegate`.
+   prompt_sha256, prompt_bytes, harness, model?, reasoning_effort?, permission_mode,
+   permission_note?, status, phase, settings_provisional?, note}`. Save `delegate`.
    When it cannot start yet, `status` is `queued` with `waiting_on` (`max_tree_concurrency`
    or `max_live_sessions`), `queue_position` and `limit`: it starts by itself, in order.
    When `phase` is `queued` or `starting`, `settings_provisional: true` marks the
@@ -141,12 +141,16 @@ errors                 -> {"ok":false,"error":{"code":"invalid_request","message
 - `worktree`: `inherit` (default; shares your checkout, so concurrent edits can collide),
   `new` (a fresh worktree of your project on its own branch; use it for edits that could
   collide), `none` (your working directory, not bound to a worktree; a cwd inside a
-  fleet-owned checkout still holds it, so it is not recycled under you), or the id of another
-  worktree of your project that **fleet created**. `base_ref` applies to `new` and `reuse`.
+  fleet-owned checkout still holds it, so it is not recycled under you), or a worktree id.
+  Your own worktree id acts like `inherit`. Any other id must name a worktree in your project
+  that **Fleet created**, never an attached checkout. `base_ref` applies to `new` and `reuse`.
   `reuse` takes over a finished, recycled worktree of your project with its build output, on a
   fresh branch; it falls back to `new` when none is recyclable. See "Reusing a finished worktree".
-  The `worktree` argument is one of `inherit`, `new`, `reuse`, `none` or an id.
-- `permission_mode`: `plan`, `ask`, `accept_edits`, `full_access`. Defaults to yours.
+- `permission_mode`: `plan`, `ask`, `accept_edits`, `full_access`. Defaults to the highest
+  supported mode within yours. Naming another existing worktree caps both explicit and
+  inherited modes at `ask`; `plan` stays `plan`. Check the returned `permission_mode`.
+  A `permission_note` explains a reduction. If the agent supports neither `ask` nor `plan`,
+  the call fails with `capability_unavailable`.
 - `if_busy`: `queue` (default) or `reject`.
 
 `fleet_delegate_output`: `delegate`* (aliases `delegate_id`, `id`), `generation` (default the
@@ -216,9 +220,13 @@ have no live-task set, so their turn-end settlement stays unchanged.
 (`follow_up` default, or `steer` to inject into the run in progress where the agent supports
 it, otherwise queued like a follow-up), `if_busy`, `model` and `reasoning_effort` (aliases
 `effort`, `thinking_effort`): switch the delegate's model and/or thinking effort from its
-next run on, checked like `fleet_delegate`'s (a bad level is `invalid_request` and nothing
-is sent or changed). Omitted means unchanged; the delegate keeps the new values for later
-runs. The result echoes the effective `model` / `reasoning_effort` when you passed either.
+next run on. A model-only `fleet_session_set` keeps the current effort without a new check.
+When a delegate retune or restore changes the model, Fleet checks the retained effort
+against that model. If the agent or model rejects the effort, `fleet_delegate_message`
+returns `invalid_request` and sends or changes nothing. The delegate keeps values you
+omit and uses the new settings for later runs. The result echoes the effective `model`
+and `reasoning_effort` when you pass either.
+Fleet refuses a model-only retune if the retained effort changes after the broker checks it.
 
 By default, Fleet retries a failed Codex delegate turn if the provider message is exactly:
 `Selected model is at capacity. Please try a different model.` This does not apply to Claude or ACP.
@@ -231,12 +239,22 @@ Each retry adds a child notice. Fleet attempts the best-effort parent notice onc
 and drops it on transcript write error: `Delegate <id> generation <n>: Capacity: retry <k>/5 in <seconds> s`.
 Fleet logs write errors. Notices do not wake the parent or affect retries. The parent gets one final
 result on completion or exhaustion (`5 retries; 6 tries` after six refusals).
+When delegates exhaust capacity retries, Fleet takes a best-effort snapshot
+of active children under the broker lock. A child can appear while Fleet
+writes a stop or cancellation. With no active children, the text stays unchanged.
+Otherwise, the failure reason lists up to four child IDs in sorted order.
+For more children, it gives the extra count. Use `fleet_delegates` with
+`under` set to the failed delegate ID. Children continue to run unless they finish
+or you stop them with `fleet_delegate_stop`.
 Set `[daemon].delegate_capacity_retries` to `false` to disable these retries.
 The separate HTTP switch, `[daemon].delegate_retries`, defaults to `false`.
 
 While a delegate waits to retry, Fleet refuses new parent follow-ups with the retryable error `delegate_retry_wait`. Fleet leaves the follow-up unsent. You can send it again after the wait ends.
-Fleet restores each field the refused follow-up changed if it still holds the applied value.
-Untouched and concurrently edited fields stay intact.
+On `delegate_retry_wait`, Fleet restores only the model and effort fields that the refused follow-up changed and that still have the applied value. Fleet does this only if the resulting pair passes validation. Other fields do not change.
+Fleet makes one restore attempt and retries at most three times, only for a stale settings snapshot.
+Fleet never retries permanent conflicts. All attempts, including validation, share one 30-second deadline to start the write.
+Fleet does not use the provider capacity schedule for a restore.
+It waits for the result of a write that already started.
 During the wait, Fleet reports plain peer messages as accepted and queued.
 These messages and all previously queued peer mail stay queued after the wait ends.
 Fleet delivers them at the next event that wakes the session, not at the end of the wait. Fleet gives no delivery time.
@@ -349,9 +367,8 @@ is no tool to change them. Errors name the limit in force.
 
 - It has the same eleven tools, so it can delegate further (within depth and budget).
 - Its `permission_mode` can never exceed yours. Nothing a delegate does widens it.
-- A delegate in a checkout other than yours is limited to `ask` (a `new` worktree is not
-  "other": nobody else uses it). It cannot be placed in a checkout the user attached from
-  their own repository.
+- Another existing worktree may hold someone else's work even if Fleet created it.
+  For auto-approved edits on a fresh branch, use `new` or `reuse` instead of naming its id.
 - `fleet_send_message` is refused for another project, for yourself, for a stopped or
   failed session, and for a recipient running with more autonomy than you (a message
   makes the recipient act on its own authority).

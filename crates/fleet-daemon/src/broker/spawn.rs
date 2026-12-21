@@ -376,7 +376,7 @@ impl Inner {
             tree.created += 1;
             let mut run = Run::new(rec);
             run.planned_mode = Some(plan.permission_mode);
-            st.runs.insert(child, run);
+            st.insert_run(run);
             st.push_job(
                 parent.root,
                 Job::Spawn(Box::new(SpawnJob {
@@ -391,7 +391,6 @@ impl Inner {
                 })),
                 false,
             );
-            st.add_kid(parent.id);
             let launched = self.pump(&mut st, parent.root, run_cap);
             // Recorded once, waiting on its tree or not (the launch records
             // what happens next).
@@ -422,8 +421,9 @@ impl Inner {
         });
         if plan.permission_lowered {
             view["permission_note"] = json!(
-                "permission_mode was lowered to the most cautious one you may grant (ask) because the \
-                 delegate works in a different checkout than yours; it will ask before acting"
+                "permission_mode was lowered because you named a different checkout that may contain \
+                 someone else's work. The maximum there is `ask`. Use `new` or `reuse` for a fresh \
+                 branch with the selected mode."
             );
         }
         let planned_settings = (plan.model, plan.reasoning_effort);
@@ -810,7 +810,8 @@ impl Inner {
                     .ok_or_else(|| {
                         ToolError::new(
                             "capability_unavailable",
-                            "that agent supports no permission_mode as cautious as `ask`, which is required to work in a worktree other than yours",
+                            "that agent supports neither `ask` nor `plan`. Naming a different existing \
+                             worktree requires one of those modes. Use `new` or `reuse` for a fresh branch.",
                         )
                     })?
             };

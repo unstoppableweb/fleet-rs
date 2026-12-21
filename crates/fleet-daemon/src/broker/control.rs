@@ -409,9 +409,8 @@ impl Inner {
                 next.waiting_on = None;
                 next.updated_at = fleet_core::Timestamp::now();
                 let (generation, status, phase) = (next.generation, next.status, next.phase);
-                st.runs.insert(child, Run::new(next));
+                st.insert_run(Run::new(next));
                 st.bind_notice_generation(child, generation);
-                st.add_kid(rec.parent);
                 pin = Some(rec.parent);
                 st.push_job(
                     rec.root,
@@ -460,6 +459,10 @@ impl Inner {
                         .await
                 {
                     tracing::warn!(%child, %restore_err, "could not restore follow-up settings");
+                }
+                if error.code == "delegate_retry_wait" && cleanup.is_err() {
+                    tracing::warn!(%child, "could not discard held follow-up");
+                    return Err(error);
                 }
                 cleanup?;
                 return Err(error);
@@ -759,12 +762,16 @@ impl Inner {
                     ))
                 })?;
         }
+        #[cfg(test)]
+        if model.is_some() && effort.is_none() {
+            self.gates.retune_checked.pause(row.id).await;
+        }
         // A delegating agent never changes a delegate's autonomy.
         let model = model.map_or(Change::Keep, Change::Set);
         let effort = effort.map_or(Change::Keep, Change::Set);
         let (updated, previous) = self
             .sessions
-            .update_settings_guarded(row.id, model, effort, guard)
+            .update_settings_guarded(row, model, effort, guard)
             .await?;
         Ok(Applied {
             previous,

@@ -204,6 +204,7 @@ async fn uncommitted_delta(
             LineDelta::default()
         };
         let mut capped = false;
+        let mut cacheable = true;
         if status.untracked > 0 {
             let (paths, stdout_capped) = if let Some(listing) = preloaded_listing {
                 listing
@@ -221,13 +222,18 @@ async fn uncommitted_delta(
                 })?;
             delta = delta.saturating_add(summary.delta);
             capped = summary.capped || stdout_capped;
+            cacheable = summary.cacheable;
         }
-        let cached = cache_fingerprint.map(|fingerprint| UncommittedCache {
-            head: head.clone(),
-            fingerprint,
-            delta,
-            untracked_capped: capped,
-        });
+        let cached = if cacheable {
+            cache_fingerprint.map(|fingerprint| UncommittedCache {
+                head: head.clone(),
+                fingerprint,
+                delta,
+                untracked_capped: capped,
+            })
+        } else {
+            None
+        };
         Ok((delta, capped, cached))
     }
 }
