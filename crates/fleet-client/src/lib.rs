@@ -98,7 +98,7 @@ pub use options::{ConnectOptions, SpawnOptions};
 pub use paths::WindowsStartupState;
 pub use paths::{Discovery, FLEET_HOME_ENV, Paths};
 pub use resumable::{ResumableSubscription, ResumeOptions};
-pub use spawn::{FLEETD_BIN_ENV, resolve_fleetd};
+pub use spawn::{ConnectSpawnStatus, FLEETD_BIN_ENV, resolve_fleetd};
 pub use subscription::{Subscription, SubscriptionItem};
 pub use transcript::{DEFAULT_WINDOW, LiveText, TranscriptChange, TranscriptModel};
 pub use view::OpenedSession;

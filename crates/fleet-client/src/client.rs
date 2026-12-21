@@ -400,12 +400,12 @@ impl Connector {
     }
 
     /// Like [`Connector::connect_or_spawn`], also reporting whether this call
-    /// launched the daemon process it connected to (`true`) or connected to an
-    /// already-existing daemon (`false`).
+    /// connected to an existing daemon, connected to a daemon it launched, or
+    /// handed off to a concurrent daemon after launching.
     pub async fn connect_or_spawn_with_status(
         &self,
         spawn: &SpawnOptions,
-    ) -> Result<(Client, bool)> {
+    ) -> Result<(Client, crate::ConnectSpawnStatus)> {
         crate::spawn::connect_or_spawn_with_status(self, spawn).await
     }
 }
@@ -757,12 +757,12 @@ impl Client {
     }
 
     /// Like [`Client::connect_or_spawn_with`], also reporting whether this call
-    /// launched the daemon process it connected to.
+    /// launched a daemon process or connected to an existing one.
     pub async fn connect_or_spawn_with_status(
         paths: &Paths,
         options: &ConnectOptions,
         spawn: &SpawnOptions,
-    ) -> Result<(Self, bool)> {
+    ) -> Result<(Self, crate::ConnectSpawnStatus)> {
         Connector::new(paths.clone(), options.clone())
             .connect_or_spawn_with_status(spawn)
             .await

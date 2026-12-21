@@ -2109,18 +2109,19 @@ async fn windows_startup_lock_waiting_unsupported_format_diagnostic_and_pipe_rot
         ClientError::NotRunning(_)
     ));
 
-    // Case 5: connect_or_spawn_with_status reports spawned=false for an already-running daemon.
+    // Case 5: connect_or_spawn_with_status reports Existing for an already-running daemon.
     let dm5 = Arc::new(FakeDaemon::start_private());
     let sd5 = Arc::clone(&dm5);
     let srv5 = tokio::spawn(async move { sd5.accept().await });
-    let (c5, spawned5) = dm5
+    let (c5, status5) = dm5
         .connector()
         .connect_or_spawn_with_status(&crate::SpawnOptions::with_bin(
             dm5.paths.home.join("missing-fleetd"),
         ))
         .await
         .unwrap();
-    assert!(!spawned5);
+    assert_eq!(status5, crate::ConnectSpawnStatus::Existing);
+    assert!(!status5.launched() && !status5.connected_to_spawned());
     drop(c5);
     let _ = srv5.await.unwrap();
 }
@@ -2134,12 +2135,13 @@ async fn windows_welcome_then_exit_child_helper() {
         SHARING_RETRY_BUDGET, current_process_creation_time, open_exclusive_lock_file_in_dir,
         try_lock_range as lock_r, unlock_range as unlock_r,
     };
-    use std::io::Write as _;
+    use std::io::{Read as _, Write as _};
 
     let Some(home) = std::env::var_os("FLEET_EXIT_AFTER_WELCOME_HOME") else {
         return;
     };
     let hold_lock = std::env::var_os("FLEET_EXIT_HOLD_LOCK").as_deref() == Some("1".as_ref());
+    let wait_stdin = std::env::var_os("FLEET_EXIT_WAIT_STDIN").as_deref() == Some("1".as_ref());
     let paths = Paths::new(PathBuf::from(home));
     let (pid, ct) = (std::process::id(), current_process_creation_time().unwrap());
     let pipe = PathBuf::from(format!(r"\\.\pipe\fleetd-{pid:016x}"));
@@ -2180,7 +2182,11 @@ async fn windows_welcome_then_exit_child_helper() {
         instance_id: Some(inst),
         ..Script::default()
     };
-    let _ = Fake::accept(srv, &sc).await;
+    let _accepted = Fake::accept(srv, &sc).await;
+    if wait_stdin {
+        let mut buf = [0u8; 1];
+        let _ = std::io::stdin().read(&mut buf);
+    }
     drop(lock);
 }
 
@@ -2190,8 +2196,9 @@ async fn windows_wait_routes_post_welcome_child_exit_and_rechecks_rival_after_lo
     use fleet_core::win_ipc_acl::{
         INSTANCE_MARKER_LEN as IL, INSTANCE_MARKER_OFFSET as IO, LOCK_HOLDER_LEN as HL,
         LOCK_HOLDER_OFFSET as HO, LOCK_MARKER_LEN as ML, LOCK_MARKER_OFFSET as MO, LockHolder,
-        SHARING_RETRY_BUDGET, ensure_private_dir, open_exclusive_lock_file_in_dir,
-        try_lock_range as lock_r, unlock_range as unlock_r, verify_process_same_user_access,
+        SHARING_RETRY_BUDGET, ensure_private_dir, is_process_handle_alive,
+        open_exclusive_lock_file_in_dir, try_lock_range as lock_r, unlock_range as unlock_r,
+        verify_process_same_user_access,
     };
     use std::io::BufRead as _;
     use std::os::windows::io::AsHandle as _;
@@ -2210,7 +2217,7 @@ async fn windows_wait_routes_post_welcome_child_exit_and_rechecks_rival_after_lo
 
     let t5 = Duration::from_secs(5);
     let inst = fleet_protocol::Nonce([0x5a; 32]);
-    let spawn_helper = |home: &std::path::Path, hold_lock: bool| {
+    let spawn_helper = |home: &std::path::Path, hold_lock: bool, wait_stdin: bool| {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "tests::resumable::windows_welcome_then_exit_child_helper",
@@ -2219,7 +2226,12 @@ async fn windows_wait_routes_post_welcome_child_exit_and_rechecks_rival_after_lo
             ])
             .env("FLEET_EXIT_AFTER_WELCOME_HOME", home)
             .env("FLEET_EXIT_HOLD_LOCK", if hold_lock { "1" } else { "0" })
-            .stdin(Stdio::null())
+            .env("FLEET_EXIT_WAIT_STDIN", if wait_stdin { "1" } else { "0" })
+            .stdin(if wait_stdin {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .creation_flags(0x0800_0000)
@@ -2249,7 +2261,7 @@ async fn windows_wait_routes_post_welcome_child_exit_and_rechecks_rival_after_lo
         let paths = Paths::new(dir.path().join("home"));
         ensure_private_dir(&paths.home).unwrap();
         ensure_private_dir(&paths.run_dir).unwrap();
-        let (child, proc_h, _pid, _ct) = spawn_helper(&paths.home, true);
+        let (child, proc_h, _pid, _ct) = spawn_helper(&paths.home, true, false);
         let mut ch = ChildSlot(Some(child));
         let (cn, sp, mut bd) = (
             Connector::new(paths, ConnectOptions::default()),
@@ -2280,14 +2292,15 @@ async fn windows_wait_routes_post_welcome_child_exit_and_rechecks_rival_after_lo
     }
 
     // Branch 2: Rival handoff checks process liveness AFTER the final lock read;
-    // when the rival exits while the lock record remains Bound, NotRunning is returned.
+    // the rival stays alive until after the final lock read completes, then exits.
     {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(dir.path().join("home"));
         ensure_private_dir(&paths.home).unwrap();
         ensure_private_dir(&paths.run_dir).unwrap();
-        let (rival, proc_h, rpid, rct) = spawn_helper(&paths.home, false);
-        let mut rival = ChildSlot(Some(rival));
+        let (mut rival_child, proc_h, rpid, rct) = spawn_helper(&paths.home, false, true);
+        let rival_stdin = rival_child.stdin.take().unwrap();
+        let mut rival = ChildSlot(Some(rival_child));
         let dir_h = fleet_core::win_fs::open_dir_walk_no_follow(&paths.run_dir).unwrap();
         let dl = std::time::Instant::now() + SHARING_RETRY_BUDGET;
         let lf = open_exclusive_lock_file_in_dir(&dir_h, std::ffi::OsStr::new("fleetd.lock"), dl)
@@ -2316,28 +2329,229 @@ async fn windows_wait_routes_post_welcome_child_exit_and_rechecks_rival_after_lo
             crate::spawn::AuthBudget::new(1),
         );
         let hk = Arc::new(crate::spawn::WaitHook::default());
-        hk.pause.store(true, Ordering::Release);
+        hk.pause_after_lock_read.store(true, Ordering::Release);
+        let t2 = Duration::from_secs(2);
         let fut = crate::spawn::wait_for_daemon_with_status(
             &cn,
             &mut ch.0,
             &sp,
-            tokio::time::Instant::now() + t5,
+            tokio::time::Instant::now() + t2,
             &mut bd,
-            || spawn_timeout_err(t5),
+            || spawn_timeout_err(t2),
         );
         let mut wf = Box::pin(crate::spawn::WAIT_HOOK.scope(Arc::clone(&hk), fut));
-        tokio::select! { _ = &mut wf => panic!("expected rival pause"), () = hk.n[2].notified() => {} }
+        tokio::select! { _ = &mut wf => panic!("expected final lock read pause"), () = hk.n[2].notified() => {} }
+        assert!(
+            is_process_handle_alive(proc_h.as_handle()),
+            "rival must still be alive after the final lock read completes"
+        );
+        drop(rival_stdin);
         crate::process::wait_for_exit_handle(proc_h.as_handle(), t5)
             .await
             .unwrap();
         if let Some(mut r) = rival.0.take() {
             let _ = r.wait();
         }
+        assert!(!is_process_handle_alive(proc_h.as_handle()));
         hk.n[3].notify_one();
         let err = tokio::time::timeout(t5, wf).await.unwrap().unwrap_err();
         assert!(matches!(err, ClientError::NotRunning(_)), "{err:?}");
         drop((lf, dir_h));
     }
+
+    // Branch 3: Live rival handoff after our launched child exited reports HandedOffAfterSpawn.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().join("home"));
+        ensure_private_dir(&paths.home).unwrap();
+        ensure_private_dir(&paths.run_dir).unwrap();
+        let (mut rival_child, _proc_h, rpid, rct) = spawn_helper(&paths.home, false, true);
+        let rival_stdin = rival_child.stdin.take().unwrap();
+        let mut rival = ChildSlot(Some(rival_child));
+        let dir_h = fleet_core::win_fs::open_dir_walk_no_follow(&paths.run_dir).unwrap();
+        let dl = std::time::Instant::now() + SHARING_RETRY_BUDGET;
+        let lf = open_exclusive_lock_file_in_dir(&dir_h, std::ffi::OsStr::new("fleetd.lock"), dl)
+            .unwrap();
+        assert!(lock_r(&lf, IO, IL, true).unwrap() && lock_r(&lf, HO, HL, true).unwrap());
+        let rpipe = format!(r"\\.\pipe\fleetd-{rpid:016x}");
+        LockHolder::new(rpid, rct, rpipe, inst.as_bytes())
+            .write_to_file(&lf)
+            .unwrap();
+        assert!(lock_r(&lf, MO, ML, true).unwrap());
+        unlock_r(&lf, HO, HL).unwrap();
+
+        let mut exited = Command::new(std::env::current_exe().unwrap())
+            .arg("--help")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .unwrap();
+        let _ = exited.wait();
+        let mut ch = ChildSlot(Some(exited));
+        let (cn, sp, mut bd) = (
+            Connector::new(paths, ConnectOptions::default()),
+            crate::SpawnOptions::default(),
+            crate::spawn::AuthBudget::new(1),
+        );
+        let (client, status) = crate::spawn::wait_for_daemon_with_status(
+            &cn,
+            &mut ch.0,
+            &sp,
+            tokio::time::Instant::now() + t5,
+            &mut bd,
+            || spawn_timeout_err(t5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, crate::ConnectSpawnStatus::HandedOffAfterSpawn);
+        assert!(status.launched() && !status.connected_to_spawned());
+        assert_eq!(client.daemon().pid, rpid);
+        drop(client);
+        drop(rival_stdin);
+        if let Some(mut r) = rival.0.take() {
+            let _ = r.wait();
+        }
+        drop((lf, dir_h));
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_startup_state_distinguishes_ready_bound_holder_from_starting() {
+    let dm = FakeDaemon::start_private();
+    let cur = std::process::id();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+
+    // Live Bound holder with matching run/daemon.json and run/pipe-name is Ready, not Starting.
+    assert_eq!(
+        dm.paths.windows_startup_state_until(dl).await.unwrap(),
+        crate::WindowsStartupState::Ready { pid: cur }
+    );
+
+    // Outdated discovery with a different pipe path (rotation) classifies as Starting.
+    let other_pipe = PathBuf::from(r"\\.\pipe\fleetd-000000000000cafe");
+    write_discovery_atomic(&dm.paths.discovery, cur, other_pipe.clone());
+    assert_eq!(
+        dm.paths.windows_startup_state_until(dl).await.unwrap(),
+        crate::WindowsStartupState::Starting { pid: Some(cur) }
+    );
+
+    // Outdated discovery with an earlier PID classifies as Starting with the verified live PID.
+    let old = u32::from(cur == 1) + 1;
+    write_discovery_atomic(&dm.paths.discovery, old, dm.pipe.0.clone());
+    assert_eq!(
+        dm.paths.windows_startup_state_until(dl).await.unwrap(),
+        crate::WindowsStartupState::Starting { pid: Some(cur) }
+    );
+
+    // Missing run/daemon.json with a live Bound holder classifies as Starting.
+    std::fs::remove_file(&dm.paths.discovery).unwrap();
+    assert_eq!(
+        dm.paths.windows_startup_state_until(dl).await.unwrap(),
+        crate::WindowsStartupState::Starting { pid: Some(cur) }
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_unsupported_format_confirmation_caps_reads_to_50ms_budget() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+    std::fs::create_dir_all(&paths.run_dir).unwrap();
+
+    // Case 1: Blocking confirmation read stops at the 50 ms confirmation deadline, not the 2 s outer deadline.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = Arc::clone(&calls);
+    let started = tokio::time::Instant::now();
+    let err = paths
+        .read_live_lock_holder_until_with(started + Duration::from_secs(2), move |_p, active| {
+            if calls_c.fetch_add(1, Ordering::AcqRel) == 0 {
+                return Ok(crate::paths::LiveLockHolder::UnsupportedFormat);
+            }
+            while active() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "confirmation read timed out",
+            ))
+        })
+        .await
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(
+            err,
+            ClientError::Timeout {
+                method: "connect",
+                ..
+            }
+        ),
+        "expected Timeout on capped blocking confirmation read, got {err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "blocking confirmation read exceeded 50 ms budget: {elapsed:?}"
+    );
+    assert!(calls.load(Ordering::Acquire) >= 2);
+
+    // Case 2: Sharing-violation (OS error 32) retries during confirmation also stop at the 50 ms budget.
+    let share_calls = Arc::new(AtomicUsize::new(0));
+    let share_calls_c = Arc::clone(&share_calls);
+    let started = tokio::time::Instant::now();
+    let err = paths
+        .read_live_lock_holder_until_with(started + Duration::from_secs(2), move |_p, _active| {
+            if share_calls_c.fetch_add(1, Ordering::AcqRel) == 0 {
+                return Ok(crate::paths::LiveLockHolder::UnsupportedFormat);
+            }
+            Err(std::io::Error::from_raw_os_error(32))
+        })
+        .await
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(
+            &err,
+            ClientError::Io { source, .. } if source.raw_os_error() == Some(32)
+        ),
+        "expected sharing violation error 32 after capped confirmation retries, got {err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "sharing-violation confirmation retries exceeded 50 ms budget: {elapsed:?}"
+    );
+    assert!(share_calls.load(Ordering::Acquire) >= 2);
+
+    // Case 3: After a confirmation poll has already observed UnsupportedFormat, a late poll
+    // hitting the 50 ms confirmation deadline while outer deadline remains returns UnsupportedFormat.
+    let late_calls = Arc::new(AtomicUsize::new(0));
+    let late_calls_c = Arc::clone(&late_calls);
+    let started = tokio::time::Instant::now();
+    let res = paths
+        .read_live_lock_holder_until_with(started + Duration::from_secs(2), move |_p, active| {
+            let n = late_calls_c.fetch_add(1, Ordering::AcqRel);
+            if n < 2 {
+                return Ok(crate::paths::LiveLockHolder::UnsupportedFormat);
+            }
+            while active() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "late confirmation read timed out",
+            ))
+        })
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(res, crate::paths::LiveLockHolder::UnsupportedFormat);
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "late confirmation read exceeded 50 ms budget: {elapsed:?}"
+    );
+    assert!(late_calls.load(Ordering::Acquire) >= 3);
 }
 
 #[cfg(windows)]

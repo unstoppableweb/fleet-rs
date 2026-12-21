@@ -54,12 +54,17 @@ impl Ctx {
 
     /// Connects, starting the daemon if none is running.
     pub(crate) async fn client(&self) -> Result<Client> {
-        self.client_with_spawned().await.map(|(client, _)| client)
+        self.client_with_spawn_status()
+            .await
+            .map(|(client, _)| client)
     }
 
     /// Connects, starting the daemon if none is running, and reports whether
-    /// this call launched the daemon process it connected to.
-    pub(crate) async fn client_with_spawned(&self) -> Result<(Client, bool)> {
+    /// this call connected to an existing daemon, launched and connected to
+    /// its own daemon, or handed off after launching.
+    pub(crate) async fn client_with_spawn_status(
+        &self,
+    ) -> Result<(Client, fleet_client::ConnectSpawnStatus)> {
         let options = Self::options();
         let connect = Client::connect_or_spawn_with_status(&self.paths, &options, &self.spawn);
         tokio::pin!(connect);
@@ -154,6 +159,11 @@ impl Ctx {
             }
             Ok(fleet_client::WindowsStartupState::Starting { pid: None }) => {
                 anyhow::bail!("fleetd is still starting; retry `{cmd_name}` once startup finishes")
+            }
+            Ok(fleet_client::WindowsStartupState::Ready { pid }) => {
+                anyhow::bail!(
+                    "could not connect to fleetd (pid {pid}) before timeout; retry `{cmd_name}`"
+                )
             }
             Err(err) => Err(err).context("could not connect to the fleet daemon"),
         }

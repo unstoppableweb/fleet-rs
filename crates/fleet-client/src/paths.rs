@@ -240,21 +240,42 @@ impl Paths {
             LiveLockHolder::UnsupportedFormat => Err(unsupported_lock_format_error()),
             LiveLockHolder::Bound(holder) => {
                 if verify_live_holder_process(&holder) {
-                    return Ok(WindowsStartupState::Starting {
-                        pid: Some(holder.pid),
-                    });
+                    return self.classify_live_bound_holder(&holder, deadline).await;
                 }
                 match self.read_live_lock_holder_until(deadline).await? {
                     LiveLockHolder::Unlocked => Ok(WindowsStartupState::NotRunning),
                     LiveLockHolder::Starting => Ok(WindowsStartupState::Starting { pid: None }),
                     LiveLockHolder::Unbound => Err(unbound_lock_identity_error()),
                     LiveLockHolder::UnsupportedFormat => Err(unsupported_lock_format_error()),
-                    LiveLockHolder::Bound(fresh) => Ok(WindowsStartupState::Starting {
-                        pid: verify_live_holder_process(&fresh).then_some(fresh.pid),
-                    }),
+                    LiveLockHolder::Bound(fresh) => {
+                        if verify_live_holder_process(&fresh) {
+                            self.classify_live_bound_holder(&fresh, deadline).await
+                        } else {
+                            Ok(WindowsStartupState::Starting { pid: None })
+                        }
+                    }
                 }
             }
         }
+    }
+
+    #[cfg(windows)]
+    async fn classify_live_bound_holder(
+        &self,
+        holder: &fleet_core::win_ipc_acl::LockHolder,
+        deadline: tokio::time::Instant,
+    ) -> Result<WindowsStartupState> {
+        let discovery = self.read_discovery_until(deadline).await?;
+        let pipe_name = self.read_pipe_name_until(deadline).await?;
+        let holder_pipe = std::path::Path::new(&holder.pipe);
+        if discovery.is_some_and(|d| d.pid == holder.pid && d.socket == holder_pipe)
+            && pipe_name.as_deref() == Some(holder_pipe)
+        {
+            return Ok(WindowsStartupState::Ready { pid: holder.pid });
+        }
+        Ok(WindowsStartupState::Starting {
+            pid: Some(holder.pid),
+        })
     }
 
     #[cfg(windows)]
@@ -495,30 +516,45 @@ impl Paths {
                 on_unsupported();
                 let confirm_dl =
                     (tokio::time::Instant::now() + UNSUPPORTED_CONFIRM_BUDGET).min(deadline);
+                let mut confirmed = false;
                 loop {
                     let now = tokio::time::Instant::now();
                     if now >= confirm_dl {
-                        if now >= deadline {
+                        if now >= deadline || !confirmed {
                             return Err(ClientError::Timeout {
                                 method: "connect",
                                 after: std::time::Duration::ZERO,
                             });
                         }
-                        return self
-                            .read_live_lock_holder_once_with(
-                                deadline,
-                                std::sync::Arc::clone(&read_op),
-                            )
-                            .await;
+                        return Ok(LiveLockHolder::UnsupportedFormat);
                     }
                     tokio::time::sleep_until((now + UNSUPPORTED_CONFIRM_POLL).min(confirm_dl))
                         .await;
+                    let after_sleep = tokio::time::Instant::now();
+                    if after_sleep >= confirm_dl {
+                        if after_sleep >= deadline || !confirmed {
+                            return Err(ClientError::Timeout {
+                                method: "connect",
+                                after: std::time::Duration::ZERO,
+                            });
+                        }
+                        return Ok(LiveLockHolder::UnsupportedFormat);
+                    }
                     match self
-                        .read_live_lock_holder_once_with(deadline, std::sync::Arc::clone(&read_op))
-                        .await?
+                        .read_live_lock_holder_once_with(
+                            confirm_dl,
+                            std::sync::Arc::clone(&read_op),
+                        )
+                        .await
                     {
-                        LiveLockHolder::UnsupportedFormat => {}
-                        other => return Ok(other),
+                        Ok(LiveLockHolder::UnsupportedFormat) => confirmed = true,
+                        Ok(other) => return Ok(other),
+                        Err(ClientError::Timeout { .. })
+                            if confirmed && tokio::time::Instant::now() < deadline =>
+                        {
+                            return Ok(LiveLockHolder::UnsupportedFormat);
+                        }
+                        Err(err) => return Err(err),
                     }
                 }
             }
@@ -533,11 +569,19 @@ impl Paths {
 pub enum WindowsStartupState {
     /// No daemon holds `run/fleetd.lock`.
     NotRunning,
-    /// A daemon holds `run/fleetd.lock`; `pid` is populated only from a
-    /// verified live `Bound` lock holder.
+    /// A daemon holds `run/fleetd.lock` and has not published matching current
+    /// discovery; `pid` is populated only from a verified live `Bound` lock
+    /// holder.
     Starting {
         /// Verified PID of the live lock holder, when bound.
         pid: Option<u32>,
+    },
+    /// A verified live `Bound` lock holder has already published matching
+    /// current discovery (`run/daemon.json` and `run/pipe-name` match its PID
+    /// and pipe).
+    Ready {
+        /// Verified PID of the live lock holder.
+        pid: u32,
     },
 }
 
