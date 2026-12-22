@@ -143,24 +143,9 @@ fn has_reserved_windows_segment(tail: &str) -> bool {
     tail.split(['/', '\\'])
         .filter(|seg| !seg.is_empty() && !matches!(*seg, "." | ".."))
         .any(|seg| {
-            if seg.ends_with(['.', ' ']) || seg.contains(':') {
-                return true;
-            }
-            let stem = seg.split('.').next().unwrap_or("").trim_end_matches(' ');
-            if ["con", "prn", "aux", "nul", "conin$", "conout$"]
-                .iter()
-                .any(|name| stem.eq_ignore_ascii_case(name))
-            {
-                return true;
-            }
-            let mut chars = stem.get(3..).unwrap_or("").chars();
-            let (Some(ch), None) = (chars.next(), chars.next()) else {
-                return false;
-            };
-            let sup = matches!(ch, '\u{00B9}' | '\u{00B2}' | '\u{00B3}');
-            let head = &stem.as_bytes()[..3];
-            (head.eq_ignore_ascii_case(b"com") && (matches!(ch, '1'..='9') || sup))
-                || (head.eq_ignore_ascii_case(b"lpt") && (ch.is_ascii_digit() || sup))
+            seg.ends_with(['.', ' '])
+                || seg.contains(':')
+                || crate::slug::is_windows_reserved_name(seg)
         })
 }
 

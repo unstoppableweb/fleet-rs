@@ -259,7 +259,7 @@ fn read_packed_local_refs_inner(
 }
 
 fn parse_ref_oid(bytes: &[u8]) -> Option<CompactString> {
-    (matches!(bytes.len(), 40 | 64) && bytes.iter().all(u8::is_ascii_hexdigit))
+    crate::parse::is_full_oid(bytes)
         .then(|| std::str::from_utf8(bytes).ok().map(CompactString::from))
         .flatten()
 }

@@ -13,7 +13,10 @@
 //! and wrapper trees. They never run git or hand out a credential value: managed
 //! MCP values become unfilled slots inside the reader.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+#[cfg(not(windows))]
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -30,6 +33,15 @@ use fleet_core::mcp_servers::{McpAuth, SecretSlot};
 pub struct DetectEnv {
     /// The user's home directory.
     pub home: Option<PathBuf>,
+    /// The user's Windows profile directory (`USERPROFILE`), when also set alongside `HOME`.
+    #[cfg(windows)]
+    pub user_profile: Option<PathBuf>,
+    /// The user's roaming application data directory (`APPDATA`).
+    #[cfg(windows)]
+    pub app_data: Option<PathBuf>,
+    /// The user's local application data directory (`LOCALAPPDATA`).
+    #[cfg(windows)]
+    pub local_app_data: Option<PathBuf>,
     /// A data-directory override the tool itself honours
     /// (`CANOPY_DATA_DIR`).
     pub data_dir_override: Option<PathBuf>,
@@ -37,21 +49,87 @@ pub struct DetectEnv {
     pub extra_roots: Vec<PathBuf>,
 }
 
+#[cfg(windows)]
+pub(crate) fn is_valid_env_root(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    path.is_absolute()
+        && matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        )
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_valid_env_root(path: &Path) -> bool {
+    path.is_absolute()
+}
+
+/// Reports whether `path` is a valid local data root for this platform.
+///
+/// On Windows, this requires an absolute drive path (`Disk` or
+/// `VerbatimDisk`) whose drive letter identifies a local disk drive.
+#[must_use]
+pub fn is_valid_local_root(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if !path.is_absolute() {
+            return false;
+        }
+        match path.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+                    fleet_core::win_fs::ensure_local_drive_letter(drive).is_ok()
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        path.is_absolute()
+    }
+}
+
 impl DetectEnv {
     /// The environment of this process, plus `extra_roots`.
     #[must_use]
     pub fn from_process(extra_roots: Vec<PathBuf>) -> Self {
-        let var = |name: &str| {
-            std::env::var_os(name)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
+        Self::from_lookup(extra_roots, |name| std::env::var_os(name))
+    }
+
+    pub(crate) fn from_lookup(
+        extra_roots: Vec<PathBuf>,
+        lookup: impl Fn(&str) -> Option<OsString>,
+    ) -> Self {
+        let var = |name: &str| lookup(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+        #[cfg(windows)]
+        let (home, user_profile) = {
+            let env_home = var("HOME").filter(|p| is_valid_env_root(p));
+            let env_profile = var("USERPROFILE").filter(|p| is_valid_env_root(p));
+            match (env_home, env_profile) {
+                (Some(h), Some(p)) => (Some(h), Some(p)),
+                (Some(h), None) => (Some(h), None),
+                (None, Some(p)) => (Some(p), None),
+                (None, None) => (None, None),
+            }
         };
+        #[cfg(not(windows))]
+        let home = var("HOME").or_else(|| var("USERPROFILE"));
         Self {
-            home: var("HOME").or_else(|| var("USERPROFILE")),
-            data_dir_override: var("CANOPY_DATA_DIR").filter(|p| p.is_absolute()),
+            home,
+            #[cfg(windows)]
+            user_profile,
+            #[cfg(windows)]
+            app_data: var("APPDATA").filter(|p| is_valid_env_root(p)),
+            #[cfg(windows)]
+            local_app_data: var("LOCALAPPDATA").filter(|p| is_valid_env_root(p)),
+            data_dir_override: var("CANOPY_DATA_DIR").filter(|p| is_valid_env_root(p)),
             extra_roots: extra_roots
                 .into_iter()
-                .filter(|p| p.is_absolute())
+                .filter(|p| is_valid_env_root(p))
                 .collect(),
         }
     }
@@ -241,26 +319,80 @@ pub struct WorktreeIntent {
     pub label: Option<WorktreeLabel>,
 }
 
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+struct WinCiPath(PathBuf);
+
+#[cfg(windows)]
+impl PartialEq for WinCiPath {
+    fn eq(&self, other: &Self) -> bool {
+        fleet_core::win_fs::path_eq_ci(&self.0, &other.0)
+    }
+}
+
+#[cfg(windows)]
+impl Eq for WinCiPath {}
+
+#[cfg(windows)]
+impl PartialOrd for WinCiPath {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[cfg(windows)]
+impl Ord for WinCiPath {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        fleet_core::win_fs::path_cmp_ci(&self.0, &other.0)
+    }
+}
+
 /// The names a tool's user gave worktrees, by checkout directory.
 ///
 /// Keys are canonical paths where the directory exists (what `attach`
 /// canonicalises to), so a lookup with a canonical path finds them whichever
 /// way the source spelled the directory.
+#[cfg(not(windows))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorktreeLabels {
     by_path: HashMap<PathBuf, WorktreeLabel>,
 }
 
+/// The names a tool's user gave worktrees, by checkout directory.
+///
+/// Keys are canonical paths where the directory exists (what `attach`
+/// canonicalises to), so a lookup with a canonical path finds them whichever
+/// way the source spelled the directory.
+#[cfg(windows)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorktreeLabels {
+    by_path: BTreeMap<WinCiPath, WorktreeLabel>,
+}
+
 impl WorktreeLabels {
     /// Records a label for a checkout directory.
     pub fn insert(&mut self, path: PathBuf, label: WorktreeLabel) {
-        self.by_path.insert(path, label);
+        #[cfg(windows)]
+        {
+            self.by_path.insert(WinCiPath(path), label);
+        }
+        #[cfg(not(windows))]
+        {
+            self.by_path.insert(path, label);
+        }
     }
 
     /// The label of the checkout at `path`, if the source's user gave it one.
     #[must_use]
     pub fn get(&self, path: &Path) -> Option<&WorktreeLabel> {
-        self.by_path.get(path)
+        #[cfg(windows)]
+        {
+            self.by_path.get(&WinCiPath(path.to_path_buf()))
+        }
+        #[cfg(not(windows))]
+        {
+            self.by_path.get(path)
+        }
     }
 
     /// Folds `other` in; a label already here wins.
@@ -279,7 +411,7 @@ impl WorktreeLabels {
     /// Whether no checkout has a label.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.by_path.is_empty()
+        self.len() == 0
     }
 }
 
@@ -435,5 +567,130 @@ mod tests {
                 .to_item(ImportState::AlreadyImported, None, None, 0)
                 .selected
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_worktree_labels_match_across_case_slashes_and_verbatim() {
+        let label = WorktreeLabel::fit("Feature Worktree").unwrap();
+        let mut labels = WorktreeLabels::default();
+        labels.insert(PathBuf::from(r"\\?\C:\Dev\Repo\Worktree\"), label.clone());
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels.get(Path::new(r"C:\Dev\Repo\Worktree")), Some(&label));
+        assert_eq!(labels.get(Path::new("c:/dev/repo/worktree")), Some(&label));
+        assert_eq!(labels.get(Path::new(r"C:\DEV\REPO\WORKTREE")), Some(&label));
+
+        let mut other = WorktreeLabels::default();
+        other.insert(PathBuf::from("c:/dev/repo/worktree"), label.clone());
+        assert_eq!(labels, other);
+
+        // Distinct Unicode paths that Rust `to_lowercase()` collapses remain distinct
+        // under Windows ordinal case-insensitive path equality.
+        for (left, right) in [
+            ("C:\\wt\\\u{00DF}", r"C:\wt\ss"),
+            ("C:\\wt\\\u{0130}", "C:\\wt\\i\u{0307}"),
+            ("C:\\wt\\\u{212A}", r"C:\wt\k"),
+        ] {
+            let mut distinct = WorktreeLabels::default();
+            let l1 = WorktreeLabel::fit("first").unwrap();
+            let l2 = WorktreeLabel::fit("second").unwrap();
+            distinct.insert(PathBuf::from(left), l1.clone());
+            distinct.insert(PathBuf::from(right), l2.clone());
+            assert_eq!(distinct.len(), 2, "{left:?} vs {right:?}");
+            assert_eq!(distinct.get(Path::new(left)), Some(&l1));
+            assert_eq!(distinct.get(Path::new(right)), Some(&l2));
+        }
+
+        // Same-length Unicode case variants still fold via CompareStringOrdinal.
+        let mut cafe = WorktreeLabels::default();
+        let l1 = WorktreeLabel::fit("cafe-one").unwrap();
+        let l2 = WorktreeLabel::fit("cafe-two").unwrap();
+        cafe.insert(PathBuf::from("C:\\wt\\caf\u{00E9}"), l1.clone());
+        assert_eq!(cafe.get(Path::new("c:/WT/CAF\u{00C9}")), Some(&l1));
+        let mut merged = WorktreeLabels::default();
+        merged.insert(PathBuf::from("c:/wt/CAF\u{00C9}"), l2);
+        cafe.merge(merged);
+        assert_eq!(cafe.len(), 1);
+        assert_eq!(cafe.get(Path::new("C:\\wt\\caf\u{00E9}")), Some(&l1));
+
+        // Large same-length non-ASCII set stays fast via BTreeMap<WinCiPath, _>.
+        let mut batch = WorktreeLabels::default();
+        for idx in 0..1500u32 {
+            let label = WorktreeLabel::fit(&format!("wt-{idx:04}")).unwrap();
+            batch.insert(
+                PathBuf::from(format!("C:\\wt\\caf\u{00E9}-{idx:04}")),
+                label,
+            );
+        }
+        assert_eq!(batch.len(), 1500);
+        for idx in [0u32, 749, 1499] {
+            let expected = WorktreeLabel::fit(&format!("wt-{idx:04}")).unwrap();
+            assert_eq!(
+                batch.get(Path::new(&format!("c:/WT/CAF\u{00C9}-{idx:04}"))),
+                Some(&expected)
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_detect_env_reads_appdata_and_ignores_invalid_values() {
+        let extra_unicode = PathBuf::from("D:\\Extra\\\u{00dc}ser");
+        let env = DetectEnv::from_lookup(
+            vec![
+                PathBuf::from("relative"),
+                PathBuf::from(r"\\server\share\canopy"),
+                PathBuf::from(r"\\.\C:\device"),
+                extra_unicode.clone(),
+            ],
+            |name| match name {
+                "USERPROFILE" => Some(OsString::from(r"C:\Users\alice")),
+                "HOME" => Some(OsString::from(r"C:\msys\alice")),
+                "APPDATA" => Some(OsString::from(r"C:\Users\alice\AppData\Roaming")),
+                "LOCALAPPDATA" => Some(OsString::from(r"C:\Users\alice\AppData\Local")),
+                "CANOPY_DATA_DIR" => Some(OsString::from("relative/override")),
+                _ => None,
+            },
+        );
+        assert_eq!(env.home.as_deref(), Some(Path::new(r"C:\msys\alice")));
+        assert_eq!(
+            env.user_profile.as_deref(),
+            Some(Path::new(r"C:\Users\alice"))
+        );
+        assert_eq!(
+            env.app_data.as_deref(),
+            Some(Path::new(r"C:\Users\alice\AppData\Roaming"))
+        );
+        assert_eq!(
+            env.local_app_data.as_deref(),
+            Some(Path::new(r"C:\Users\alice\AppData\Local"))
+        );
+        assert_eq!(env.data_dir_override, None);
+        assert_eq!(env.extra_roots, vec![extra_unicode]);
+
+        let fallback = DetectEnv::from_lookup(Vec::new(), |name| match name {
+            "USERPROFILE" => Some(OsString::from(r"relative\profile")),
+            "HOME" => Some(OsString::from(r"C:\FallbackHome")),
+            "APPDATA" => Some(OsString::from("")),
+            "LOCALAPPDATA" => Some(OsString::from(r"\\server\share\local")),
+            "CANOPY_DATA_DIR" => Some(OsString::from(r"\\server\share\override")),
+            _ => None,
+        });
+        assert_eq!(
+            fallback.home.as_deref(),
+            Some(Path::new(r"C:\FallbackHome"))
+        );
+        assert_eq!(fallback.user_profile, None);
+        assert_eq!(fallback.app_data, None);
+        assert_eq!(fallback.local_app_data, None);
+        assert_eq!(fallback.data_dir_override, None);
+
+        let unc_home = DetectEnv::from_lookup(Vec::new(), |name| match name {
+            "HOME" => Some(OsString::from(r"\\server\share\home")),
+            "USERPROFILE" => Some(OsString::from(r"C:\Users\alice")),
+            _ => None,
+        });
+        assert_eq!(unc_home.home.as_deref(), Some(Path::new(r"C:\Users\alice")));
+        assert_eq!(unc_home.user_profile, None);
     }
 }

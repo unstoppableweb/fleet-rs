@@ -100,8 +100,59 @@ fn already_running_socket(dir_h: &File, lock_path: &Path) -> PathBuf {
         .unwrap_or_else(|| lock_path.to_owned())
 }
 
+#[cfg(windows)]
+async fn acquire_instance_lock_file_with<Open, Lock, Sleep, SleepFut>(
+    dir_h: &File,
+    dir: &Path,
+    budget: Duration,
+    mut now: impl FnMut() -> tokio::time::Instant,
+    mut open_lock: Open,
+    mut try_lock_owner: Lock,
+    mut sleep_until: Sleep,
+) -> Result<File, ServerError>
+where
+    Open: FnMut() -> io::Result<File>,
+    Lock: FnMut(&File) -> io::Result<bool>,
+    Sleep: FnMut(tokio::time::Instant) -> SleepFut,
+    SleepFut: std::future::Future<Output = ()>,
+{
+    let path = dir.join(LOCK_FILE);
+    let already_running = || ServerError::AlreadyRunning {
+        socket: already_running_socket(dir_h, &path),
+    };
+    let open_deadline = now() + budget;
+    let file = loop {
+        match open_lock() {
+            Ok(file) => break file,
+            Err(e) if e.raw_os_error() == Some(32) => {
+                let current = now();
+                if current >= open_deadline {
+                    return Err(already_running());
+                }
+                sleep_until((current + Duration::from_millis(10)).min(open_deadline)).await;
+            }
+            Err(e) => return Err(ServerError::io("open lock file", &path, e)),
+        }
+    };
+    let owner_deadline = now() + budget;
+    loop {
+        match try_lock_owner(&file) {
+            Ok(true) => return Ok(file),
+            Ok(false) => {
+                let current = now();
+                if current >= owner_deadline {
+                    return Err(already_running());
+                }
+                sleep_until((current + Duration::from_millis(10)).min(owner_deadline)).await;
+            }
+            Err(e) => return Err(ServerError::io("lock run dir", &path, e)),
+        }
+    }
+}
+
 /// Opens `run/fleetd.lock` with `FILE_SHARE_READ` only and takes the exclusive
-/// instance-ownership byte-range lock (`INSTANCE_MARKER_OFFSET`) within `budget`.
+/// instance-ownership byte-range lock (`INSTANCE_MARKER_OFFSET`), giving each
+/// stage its own `budget`.
 #[cfg(windows)]
 pub(super) async fn acquire_instance_lock_file(
     dir_h: &File,
@@ -112,143 +163,211 @@ pub(super) async fn acquire_instance_lock_file(
         INSTANCE_MARKER_LEN, INSTANCE_MARKER_OFFSET, open_exclusive_lock_file_in_dir,
         try_lock_range,
     };
-    let path = dir.join(LOCK_FILE);
-    let deadline = tokio::time::Instant::now() + budget;
-    let file = loop {
-        match open_exclusive_lock_file_in_dir(dir_h, LOCK_FILE.as_ref(), std::time::Instant::now())
-        {
-            Ok(file) => break file,
-            Err(e) if e.raw_os_error() == Some(32) => {
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(ServerError::AlreadyRunning {
-                        socket: already_running_socket(dir_h, &path),
-                    });
-                }
-                tokio::time::sleep_until(
-                    (tokio::time::Instant::now() + Duration::from_millis(10)).min(deadline),
-                )
-                .await;
-            }
-            Err(e) => return Err(ServerError::io("open lock file", &path, e)),
-        }
-    };
-    loop {
-        match try_lock_range(&file, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, true) {
-            Ok(true) => return Ok(file),
-            Ok(false) => {
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(ServerError::AlreadyRunning {
-                        socket: already_running_socket(dir_h, &path),
-                    });
-                }
-                tokio::time::sleep_until(
-                    (tokio::time::Instant::now() + Duration::from_millis(10)).min(deadline),
-                )
-                .await;
-            }
-            Err(e) => return Err(ServerError::io("lock run dir", &path, e)),
-        }
-    }
+    acquire_instance_lock_file_with(
+        dir_h,
+        dir,
+        budget,
+        tokio::time::Instant::now,
+        || open_exclusive_lock_file_in_dir(dir_h, LOCK_FILE.as_ref(), std::time::Instant::now()),
+        |file| try_lock_range(file, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, true),
+        tokio::time::sleep_until,
+    )
+    .await
 }
 
-/// Releases a byte-range lock on `run/fleetd.lock` when dropped.
+/// Releases a byte-range lock on `run/fleetd.lock` when dropped unless disarmed.
 #[cfg(windows)]
-pub(super) struct RangeUnlockGuard<'a>(&'a File, u64, u64);
+pub(super) struct RangeUnlockGuard<'a> {
+    file: &'a File,
+    offset: u64,
+    len: u64,
+    active: bool,
+}
+
+#[cfg(windows)]
+impl RangeUnlockGuard<'_> {
+    pub(super) fn disarm(mut self) {
+        self.active = false;
+    }
+}
 
 #[cfg(windows)]
 impl Drop for RangeUnlockGuard<'_> {
     fn drop(&mut self) {
-        let _ = fleet_core::win_ipc_acl::unlock_range(self.0, self.1, self.2);
+        if self.active {
+            let _ = fleet_core::win_ipc_acl::unlock_range(self.file, self.offset, self.len);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn wait_lock_backoff(wait: Duration) {
+    if wait.is_zero() {
+        std::thread::yield_now();
+    } else {
+        std::thread::sleep(wait);
+    }
+}
+
+#[cfg(windows)]
+fn lock_range_exclusive_with(
+    path: &Path,
+    deadline: std::time::Instant,
+    mut now: impl FnMut() -> std::time::Instant,
+    mut try_lock: impl FnMut() -> io::Result<bool>,
+    mut wait: impl FnMut(Duration),
+) -> Result<(), ServerError> {
+    let busy = || {
+        ServerError::io(
+            "lock record busy",
+            path,
+            io::Error::new(io::ErrorKind::WouldBlock, "lock record busy"),
+        )
+    };
+    let mut delay_ms = 0u64;
+    loop {
+        match try_lock() {
+            Ok(true) => return Ok(()),
+            Ok(false) => {
+                let Some(rem) = deadline.checked_duration_since(now()) else {
+                    return Err(busy());
+                };
+                if rem.is_zero() {
+                    return Err(busy());
+                }
+                if delay_ms == 0 {
+                    wait(Duration::ZERO);
+                    delay_ms = 1;
+                } else {
+                    wait(Duration::from_millis(delay_ms).min(rem));
+                    delay_ms = (delay_ms * 2).min(10);
+                }
+            }
+            Err(e) => return Err(ServerError::io("lock run dir", path, e)),
+        }
     }
 }
 
 /// Acquires an exclusive byte-range lock on `run/fleetd.lock`, retrying lock
-/// violations within `budget` and returning the remaining budget.
+/// violations within its own `budget`.
 #[cfg(windows)]
 pub(super) fn lock_range_exclusive_blocking(
-    dir_h: &File,
     dir: &Path,
     file: &File,
     offset: u64,
     len: u64,
     budget: Duration,
-) -> Result<Duration, ServerError> {
+) -> Result<(), ServerError> {
     use fleet_core::win_ipc_acl::try_lock_range;
     let path = dir.join(LOCK_FILE);
     let deadline = std::time::Instant::now() + budget;
-    let mut delay_ms = 0u64;
-    loop {
-        match try_lock_range(file, offset, len, true) {
-            Ok(true) => {
-                return Ok(deadline.saturating_duration_since(std::time::Instant::now()));
-            }
-            Ok(false) => {
-                let now = std::time::Instant::now();
-                let Some(rem) = deadline.checked_duration_since(now) else {
-                    return Err(ServerError::AlreadyRunning {
-                        socket: already_running_socket(dir_h, &path),
-                    });
-                };
-                if rem.is_zero() {
-                    return Err(ServerError::AlreadyRunning {
-                        socket: already_running_socket(dir_h, &path),
-                    });
-                }
-                if delay_ms == 0 {
-                    std::thread::yield_now();
-                    delay_ms = 1;
-                } else {
-                    std::thread::sleep(Duration::from_millis(delay_ms).min(rem));
-                    delay_ms = (delay_ms * 2).min(10);
-                }
-            }
-            Err(e) => return Err(ServerError::io("lock run dir", &path, e)),
-        }
-    }
+    lock_range_exclusive_with(
+        &path,
+        deadline,
+        std::time::Instant::now,
+        || try_lock_range(file, offset, len, true),
+        wait_lock_backoff,
+    )
 }
 
-/// Acquires the exclusive `[0, 4096)` payload write lock on `run/fleetd.lock`.
+/// Acquires the exclusive `[0, 4096)` payload write lock on `run/fleetd.lock`
+/// within its own `budget`.
 #[cfg(windows)]
 pub(super) fn lock_holder_write_guard<'a>(
-    dir_h: &File,
     dir: &Path,
     file: &'a File,
     budget: Duration,
-) -> Result<(RangeUnlockGuard<'a>, Duration), ServerError> {
+) -> Result<RangeUnlockGuard<'a>, ServerError> {
     use fleet_core::win_ipc_acl::{LOCK_HOLDER_LEN, LOCK_HOLDER_OFFSET};
-    let rem = lock_range_exclusive_blocking(
-        dir_h,
-        dir,
+    lock_range_exclusive_blocking(dir, file, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, budget)?;
+    Ok(RangeUnlockGuard {
         file,
-        LOCK_HOLDER_OFFSET,
-        LOCK_HOLDER_LEN,
-        budget,
-    )?;
-    Ok((
-        RangeUnlockGuard(file, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN),
-        rem,
-    ))
+        offset: LOCK_HOLDER_OFFSET,
+        len: LOCK_HOLDER_LEN,
+        active: true,
+    })
 }
 
 /// Acquires the exclusive byte-range holder-readiness marker lock on `run/fleetd.lock`,
-/// retrying lock violations within `budget`.
+/// retrying lock violations within its own `budget`.
 #[cfg(windows)]
 pub(super) fn lock_marker_exclusive_blocking(
-    dir_h: &File,
     dir: &Path,
     file: &File,
     budget: Duration,
 ) -> Result<(), ServerError> {
     use fleet_core::win_ipc_acl::{LOCK_MARKER_LEN, LOCK_MARKER_OFFSET};
-    lock_range_exclusive_blocking(
-        dir_h,
+    lock_range_exclusive_blocking(dir, file, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, budget)
+}
+
+#[cfg(windows)]
+fn lock_and_publish_holder_with_clock<W, N, Wait>(
+    dir: &Path,
+    file: &File,
+    budget: Duration,
+    mut now: N,
+    mut wait: Wait,
+    write_payload: W,
+) -> Result<(), ServerError>
+where
+    W: FnOnce() -> Result<(), ServerError>,
+    N: FnMut() -> std::time::Instant,
+    Wait: FnMut(Duration),
+{
+    use fleet_core::win_ipc_acl::{
+        LOCK_HOLDER_LEN, LOCK_HOLDER_OFFSET, LOCK_MARKER_LEN, LOCK_MARKER_OFFSET, try_lock_range,
+    };
+    let path = dir.join(LOCK_FILE);
+    let payload_deadline = now() + budget;
+    lock_range_exclusive_with(
+        &path,
+        payload_deadline,
+        &mut now,
+        || try_lock_range(file, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, true),
+        &mut wait,
+    )?;
+    let _write_guard = RangeUnlockGuard {
+        file,
+        offset: LOCK_HOLDER_OFFSET,
+        len: LOCK_HOLDER_LEN,
+        active: true,
+    };
+    write_payload()?;
+    let marker_deadline = now() + budget;
+    if let Err(err) = lock_range_exclusive_with(
+        &path,
+        marker_deadline,
+        &mut now,
+        || try_lock_range(file, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, true),
+        &mut wait,
+    ) {
+        let _ = file.set_len(0);
+        let _ = io::Write::flush(&mut &*file);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Acquires `[0, 4096)` exclusively, runs `write_payload`, and acquires
+/// readiness byte `4096` exclusively, giving each lock stage its own `budget`.
+#[cfg(windows)]
+pub(super) fn lock_and_publish_holder<W>(
+    dir: &Path,
+    file: &File,
+    budget: Duration,
+    write_payload: W,
+) -> Result<(), ServerError>
+where
+    W: FnOnce() -> Result<(), ServerError>,
+{
+    lock_and_publish_holder_with_clock(
         dir,
         file,
-        LOCK_MARKER_OFFSET,
-        LOCK_MARKER_LEN,
         budget,
+        std::time::Instant::now,
+        wait_lock_backoff,
+        write_payload,
     )
-    .map(|_| ())
 }
 
 /// Whether something is accepting connections on the Unix socket at `path`.
@@ -803,7 +922,8 @@ mod tests {
         use fleet_core::win_ipc_acl::{
             FULL_LOCK_PROBE_LEN, FULL_LOCK_PROBE_OFFSET, INSTANCE_MARKER_LEN,
             INSTANCE_MARKER_OFFSET, LOCK_HOLDER_LEN, LOCK_HOLDER_OFFSET, LOCK_MARKER_LEN,
-            LOCK_MARKER_OFFSET, LockHolder, SHARING_RETRY_BUDGET, open_private_read_until,
+            LOCK_MARKER_OFFSET, LockHolder, SHARING_RETRY_BUDGET,
+            is_private_file_write_exclusive_checked, open_private_read_until,
             read_lock_holder_bytes, try_lock_range, unlock_range,
         };
         use std::sync::{
@@ -811,49 +931,128 @@ mod tests {
             atomic::{AtomicBool, AtomicUsize, Ordering},
         };
 
+        struct ProberGuard {
+            stop: Arc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for ProberGuard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(handle) = self.handle.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+
         let base = crate::test_tempdir::tempdir().unwrap();
         let paths = Paths::new(base.path());
         drop(InstanceLock::acquire(&paths).await.unwrap());
 
         let lp = paths.run_dir.join(LOCK_FILE);
+
+        // Exhausted record-lock contention after byte 4097 ownership returns a retryable busy error,
+        // never ServerError::AlreadyRunning.
+        let run_h = fleet_core::win_fs::open_dir_walk_no_follow(&paths.run_dir).unwrap();
+        let owner_f = acquire_instance_lock_file(&run_h, &paths.run_dir, LOCK_RETRY_BUDGET)
+            .await
+            .unwrap();
+        let rd_hold =
+            open_private_read_until(&lp, std::time::Instant::now() + SHARING_RETRY_BUDGET).unwrap();
+        assert!(try_lock_range(&rd_hold, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, false).unwrap());
+        let busy_err = lock_holder_write_guard(&paths.run_dir, &owner_f, Duration::ZERO)
+            .err()
+            .expect("exhausted record lock must fail");
+        assert!(matches!(
+            busy_err,
+            ServerError::Io {
+                context: "lock record busy",
+                ref source,
+                ..
+            } if source.kind() == io::ErrorKind::WouldBlock
+        ));
+        assert!(
+            !busy_err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("already running")
+        );
+        unlock_range(&rd_hold, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN).unwrap();
+        let uncontended_guard = lock_holder_write_guard(&paths.run_dir, &owner_f, Duration::ZERO)
+            .expect("zero retry budget must still attempt and acquire an uncontended record lock");
+        drop(uncontended_guard);
+        drop((rd_hold, owner_f, run_h));
+
+        // Synchronized contention: prober holds the shared record lock and also runs the
+        // write-exclusive probe; cleanup is guaranteed via ProberGuard even on panic.
         let stop = Arc::new(AtomicBool::new(false));
-        let probes = Arc::new(AtomicUsize::new(0));
-        let (st, cnt, p_lp) = (Arc::clone(&stop), Arc::clone(&probes), lp.clone());
-        let prober = std::thread::spawn(move || {
-            while !st.load(Ordering::Acquire) {
-                let dl = std::time::Instant::now() + SHARING_RETRY_BUDGET;
-                if let Ok(f) = open_private_read_until(&p_lp, dl) {
-                    if let Ok(true) = try_lock_range(&f, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, false)
-                    {
-                        if let Ok(true) =
-                            try_lock_range(&f, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, false)
-                        {
-                            let _ = unlock_range(&f, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN);
-                        } else {
-                            let _ = read_lock_holder_bytes(&f);
-                            if let Ok(true) =
-                                try_lock_range(&f, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, false)
-                            {
+        let locked_probes = Arc::new(AtomicUsize::new(0));
+        let rw_probes = Arc::new(AtomicUsize::new(0));
+        let (st, cnt, rw_cnt, p_lp) = (
+            Arc::clone(&stop),
+            Arc::clone(&locked_probes),
+            Arc::clone(&rw_probes),
+            lp.clone(),
+        );
+        let handle = std::thread::spawn(move || {
+            let worker_deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while !st.load(Ordering::Acquire) && std::time::Instant::now() < worker_deadline {
+                let dl = worker_deadline.min(std::time::Instant::now() + SHARING_RETRY_BUDGET);
+                if let Ok(f) = open_private_read_until(&p_lp, dl)
+                    && let Ok(true) = try_lock_range(&f, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, false)
+                {
+                    cnt.fetch_add(1, Ordering::Release);
+                    let ready = try_lock_range(&f, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, false)
+                        .is_ok_and(|free| {
+                            if free {
                                 let _ = unlock_range(&f, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN);
                             }
-                        }
-                        if let Ok(true) =
-                            try_lock_range(&f, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, false)
-                        {
-                            let _ = unlock_range(&f, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN);
-                        }
-                        let _ = unlock_range(&f, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN);
+                            !free
+                        });
+                    if ready {
+                        let _ = read_lock_holder_bytes(&f);
                     }
-                    cnt.fetch_add(1, Ordering::Release);
+                    let _ = unlock_range(&f, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN);
+                    drop(f);
+                    if st.load(Ordering::Acquire) || std::time::Instant::now() >= worker_deadline {
+                        break;
+                    }
+                    if !ready && is_private_file_write_exclusive_checked(&p_lp, None).is_ok() {
+                        rw_cnt.fetch_add(1, Ordering::Release);
+                    }
                 }
             }
         });
-        while probes.load(Ordering::Acquire) == 0 {
+        let guard = ProberGuard {
+            stop: Arc::clone(&stop),
+            handle: Some(handle),
+        };
+        let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while locked_probes.load(Ordering::Acquire) == 0 || rw_probes.load(Ordering::Acquire) == 0 {
+            if std::time::Instant::now() >= ready_deadline {
+                let locked = locked_probes.load(Ordering::Acquire);
+                let rw = rw_probes.load(Ordering::Acquire);
+                let missing = match (locked == 0, rw == 0) {
+                    (true, true) => "locked_probes and rw_probes",
+                    (true, false) => "locked_probes",
+                    (false, true) => "rw_probes",
+                    (false, false) => "none",
+                };
+                drop(guard);
+                panic!(
+                    "prober readiness timed out waiting for {missing} \
+                     (locked_probes={locked}, rw_probes={rw})"
+                );
+            }
             tokio::task::yield_now().await;
         }
+        let loop_deadline = std::time::Instant::now() + Duration::from_secs(20);
         for _ in 0..5 {
-            let lock = InstanceLock::acquire(&paths)
+            let remaining = loop_deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("acquire loop timed out");
+            let lock = tokio::time::timeout(remaining, InstanceLock::acquire(&paths))
                 .await
+                .expect("InstanceLock::acquire timed out under contention")
                 .expect("client shared probes must not trigger AlreadyRunning");
             // `run/pipe-name` stays pinned against overwrite and delete while running.
             assert_eq!(
@@ -888,7 +1087,328 @@ mod tests {
             );
             drop((rd, lock));
         }
-        stop.store(true, Ordering::Release);
-        prober.join().unwrap();
+        drop(guard);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_lock_stages_accept_late_success_and_exhaust_real_contention() {
+        use std::cell::Cell;
+
+        use fleet_core::win_ipc_acl::{
+            INSTANCE_MARKER_LEN, INSTANCE_MARKER_OFFSET, LOCK_HOLDER_LEN, LOCK_HOLDER_OFFSET,
+            SHARING_RETRY_BUDGET, open_exclusive_lock_file_in_dir, open_private_read_until,
+            try_lock_range, unlock_range,
+        };
+
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let paths = Paths::new(base.path());
+        drop(InstanceLock::acquire(&paths).await.unwrap());
+        let lp = paths.run_dir.join(LOCK_FILE);
+        let run_h = fleet_core::win_fs::open_dir_walk_no_follow(&paths.run_dir).unwrap();
+
+        // Zero retry budget attempts once and succeeds when no other holder owns fleetd.lock.
+        let zero_owner = acquire_instance_lock_file(&run_h, &paths.run_dir, Duration::ZERO)
+            .await
+            .expect("uncontended zero-budget acquire must succeed");
+        drop(zero_owner);
+
+        // Late successful byte-4097 lock acquisition after owner_deadline must return Ok(file)
+        // with byte 4097 held exclusively, never ServerError::AlreadyRunning.
+        let async_clock = Cell::new(tokio::time::Instant::now());
+        let open_attempts = Cell::new(0usize);
+        let owner_attempts = Cell::new(0usize);
+        let sleeps = Cell::new(0usize);
+        let late_owner = acquire_instance_lock_file_with(
+            &run_h,
+            &paths.run_dir,
+            LOCK_RETRY_BUDGET,
+            || async_clock.get(),
+            || {
+                open_attempts.set(open_attempts.get() + 1);
+                let file = open_exclusive_lock_file_in_dir(
+                    &run_h,
+                    LOCK_FILE.as_ref(),
+                    std::time::Instant::now(),
+                )?;
+                async_clock.set(async_clock.get() + LOCK_RETRY_BUDGET + Duration::from_millis(50));
+                Ok(file)
+            },
+            |file| {
+                owner_attempts.set(owner_attempts.get() + 1);
+                let acquired =
+                    try_lock_range(file, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, true)?;
+                async_clock.set(async_clock.get() + LOCK_RETRY_BUDGET + Duration::from_millis(50));
+                Ok(acquired)
+            },
+            |target| {
+                sleeps.set(sleeps.get() + 1);
+                async_clock.set(target);
+                std::future::ready(())
+            },
+        )
+        .await
+        .expect("late successful instance lock must not report AlreadyRunning");
+        assert_eq!(open_attempts.get(), 1);
+        assert_eq!(owner_attempts.get(), 1);
+        assert_eq!(sleeps.get(), 0);
+        let rd =
+            open_private_read_until(&lp, std::time::Instant::now() + SHARING_RETRY_BUDGET).unwrap();
+        assert!(
+            !try_lock_range(&rd, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, false).unwrap(),
+            "byte 4097 must remain locked exclusively after late success"
+        );
+
+        // Real Stage 1 sharing contention retries across its budget before returning AlreadyRunning.
+        let stage1_attempts = Cell::new(0usize);
+        let stage1_sleeps = Cell::new(0usize);
+        let stage1_start = async_clock.get();
+        let stage1_err = acquire_instance_lock_file_with(
+            &run_h,
+            &paths.run_dir,
+            LOCK_RETRY_BUDGET,
+            || async_clock.get(),
+            || {
+                stage1_attempts.set(stage1_attempts.get() + 1);
+                open_exclusive_lock_file_in_dir(
+                    &run_h,
+                    LOCK_FILE.as_ref(),
+                    std::time::Instant::now(),
+                )
+            },
+            |file| try_lock_range(file, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, true),
+            |target| {
+                stage1_sleeps.set(stage1_sleeps.get() + 1);
+                async_clock.set(target);
+                std::future::ready(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(stage1_err, ServerError::AlreadyRunning { .. }));
+        assert!(stage1_attempts.get() >= 2);
+        assert!(stage1_sleeps.get() >= 1);
+        assert!(async_clock.get() >= stage1_start + LOCK_RETRY_BUDGET);
+        drop(late_owner);
+
+        // Real Stage 2 byte-4097 contention retries across its budget before returning AlreadyRunning.
+        assert!(try_lock_range(&rd, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, false).unwrap());
+        let stage2_attempts = Cell::new(0usize);
+        let stage2_sleeps = Cell::new(0usize);
+        let stage2_start = async_clock.get();
+        let stage2_err = acquire_instance_lock_file_with(
+            &run_h,
+            &paths.run_dir,
+            LOCK_RETRY_BUDGET,
+            || async_clock.get(),
+            || {
+                open_exclusive_lock_file_in_dir(
+                    &run_h,
+                    LOCK_FILE.as_ref(),
+                    std::time::Instant::now(),
+                )
+            },
+            |file| {
+                stage2_attempts.set(stage2_attempts.get() + 1);
+                try_lock_range(file, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, true)
+            },
+            |target| {
+                stage2_sleeps.set(stage2_sleeps.get() + 1);
+                async_clock.set(target);
+                std::future::ready(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(stage2_err, ServerError::AlreadyRunning { .. }));
+        assert!(stage2_attempts.get() >= 2);
+        assert!(stage2_sleeps.get() >= 1);
+        assert!(async_clock.get() >= stage2_start + LOCK_RETRY_BUDGET);
+        unlock_range(&rd, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN).unwrap();
+
+        // Real shared payload-lock contention must execute try_lock on zero budget and retry
+        // across a positive budget before returning WouldBlock.
+        let owner_f = acquire_instance_lock_file(&run_h, &paths.run_dir, LOCK_RETRY_BUDGET)
+            .await
+            .unwrap();
+        assert!(try_lock_range(&rd, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, false).unwrap());
+
+        let t0 = std::time::Instant::now();
+        let zero_attempts = Cell::new(0usize);
+        let zero_err = lock_range_exclusive_with(
+            &lp,
+            t0,
+            || t0,
+            || {
+                zero_attempts.set(zero_attempts.get() + 1);
+                try_lock_range(&owner_f, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, true)
+            },
+            |_| panic!("zero budget must not wait after a contended attempt"),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            zero_err,
+            ServerError::Io {
+                context: "lock record busy",
+                ref source,
+                ..
+            } if source.kind() == io::ErrorKind::WouldBlock
+        ));
+        assert_eq!(zero_attempts.get(), 1);
+
+        let clock = Cell::new(t0);
+        let retry_deadline = t0 + LOCK_RETRY_BUDGET;
+        let retry_attempts = Cell::new(0usize);
+        let retry_waits = Cell::new(0usize);
+        let retry_err = lock_range_exclusive_with(
+            &lp,
+            retry_deadline,
+            || clock.get(),
+            || {
+                retry_attempts.set(retry_attempts.get() + 1);
+                try_lock_range(&owner_f, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, true)
+            },
+            |d| {
+                retry_waits.set(retry_waits.get() + 1);
+                clock.set(clock.get() + d.max(Duration::from_millis(1)));
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            retry_err,
+            ServerError::Io {
+                context: "lock record busy",
+                ref source,
+                ..
+            } if source.kind() == io::ErrorKind::WouldBlock
+        ));
+        assert!(retry_attempts.get() >= 3);
+        assert!(retry_waits.get() >= 2);
+        assert!(clock.get() >= retry_deadline);
+        unlock_range(&rd, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN).unwrap();
+
+        // Late successful record-lock acquisition past the deadline must accept the acquired lock.
+        let late_clock = Cell::new(t0);
+        let late_deadline = t0 + LOCK_RETRY_BUDGET;
+        let late_attempts = Cell::new(0usize);
+        lock_range_exclusive_with(
+            &lp,
+            late_deadline,
+            || late_clock.get(),
+            || {
+                late_attempts.set(late_attempts.get() + 1);
+                let acquired = try_lock_range(&owner_f, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, true)?;
+                late_clock.set(late_deadline + Duration::from_millis(1));
+                Ok(acquired)
+            },
+            |_| panic!("late success must not wait"),
+        )
+        .expect("late successful record lock must succeed");
+        assert_eq!(late_attempts.get(), 1);
+        assert!(
+            !try_lock_range(&rd, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, false).unwrap(),
+            "payload record lock must remain held after late success"
+        );
+        unlock_range(&owner_f, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN).unwrap();
+        drop((rd, owner_f, run_h));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_lock_stages_receive_independent_budgets() {
+        use std::cell::Cell;
+
+        use fleet_core::win_ipc_acl::{
+            LOCK_HOLDER_LEN, LOCK_HOLDER_OFFSET, LOCK_MARKER_LEN, LOCK_MARKER_OFFSET,
+            SHARING_RETRY_BUDGET, open_private_read_until, try_lock_range, unlock_range,
+        };
+
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let paths = Paths::new(base.path());
+        drop(InstanceLock::acquire(&paths).await.unwrap());
+        let lp = paths.run_dir.join(LOCK_FILE);
+
+        let run_h = fleet_core::win_fs::open_dir_walk_no_follow(&paths.run_dir).unwrap();
+        let owner_f = acquire_instance_lock_file(&run_h, &paths.run_dir, LOCK_RETRY_BUDGET)
+            .await
+            .unwrap();
+
+        // Advance the simulated clock past the payload stage's full 250 ms budget during
+        // payload write; the readiness marker stage must still get its own fresh budget.
+        let clock = Cell::new(std::time::Instant::now());
+        lock_and_publish_holder_with_clock(
+            &paths.run_dir,
+            &owner_f,
+            LOCK_RETRY_BUDGET,
+            || clock.get(),
+            |d| clock.set(clock.get() + d.max(Duration::from_millis(1))),
+            || {
+                clock.set(clock.get() + LOCK_RETRY_BUDGET + Duration::from_millis(50));
+                Ok(())
+            },
+        )
+        .expect("readiness stage must receive its own budget");
+
+        let rd =
+            open_private_read_until(&lp, std::time::Instant::now() + SHARING_RETRY_BUDGET).unwrap();
+        assert!(
+            !try_lock_range(&rd, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, false).unwrap(),
+            "readiness marker must be held exclusively"
+        );
+        assert!(
+            try_lock_range(&rd, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, false).unwrap(),
+            "payload write guard must release after readiness succeeds"
+        );
+        unlock_range(&rd, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN).unwrap();
+        unlock_range(&owner_f, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN).unwrap();
+
+        // When the readiness byte stays held by a reader after the payload write exceeds
+        // the payload deadline, Stage 3 still retries across its own full budget before
+        // returning WouldBlock, truncating the payload, and releasing [0, 4096).
+        assert!(try_lock_range(&rd, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, false).unwrap());
+        let waits = Cell::new(0usize);
+        let readiness_start = Cell::new(None);
+        let stage_err = lock_and_publish_holder_with_clock(
+            &paths.run_dir,
+            &owner_f,
+            LOCK_RETRY_BUDGET,
+            || clock.get(),
+            |d| {
+                waits.set(waits.get() + 1);
+                clock.set(clock.get() + d.max(Duration::from_millis(1)));
+            },
+            || {
+                (&owner_f)
+                    .write_all(b"partial-holder")
+                    .map_err(|e| ServerError::io("write lock holder", &paths.run_dir, e))?;
+                let after_payload = clock.get() + LOCK_RETRY_BUDGET + Duration::from_millis(50);
+                clock.set(after_payload);
+                readiness_start.set(Some(after_payload));
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            stage_err,
+            ServerError::Io {
+                context: "lock record busy",
+                ref source,
+                ..
+            } if source.kind() == io::ErrorKind::WouldBlock
+        ));
+        let readiness_start = readiness_start.get().expect("payload write must run");
+        assert!(
+            waits.get() >= 2,
+            "readiness stage must retry across its own budget"
+        );
+        assert!(
+            clock.get() >= readiness_start + LOCK_RETRY_BUDGET,
+            "readiness stage must exhaust its own full independent budget"
+        );
+        assert_eq!(fs::read(&lp).unwrap().len(), 0);
+        assert!(try_lock_range(&rd, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, false).unwrap());
+        unlock_range(&rd, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN).unwrap();
+        unlock_range(&rd, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN).unwrap();
+        drop((rd, owner_f, run_h));
     }
 }

@@ -324,6 +324,11 @@ impl ImportService {
         reuse: bool,
     ) -> ServiceResult<Arc<SourceScan>> {
         require_absolute(root, "import root")?;
+        if !fleet_import::is_valid_local_root(root) {
+            return Err(ServiceError::invalid(
+                "import root must be an absolute local drive path",
+            ));
+        }
         let source = fleet_import::source_for(kind).ok_or_else(|| {
             ServiceError::unsupported(format!("this daemon cannot import from `{kind}`"))
         })?;
@@ -508,4 +513,71 @@ fn skipped_unknown(id: &ImportItemId, why: &str) -> fleet_core::import::ImportIt
 /// First eight hex digits of the SHA-256 of `text`.
 pub(crate) fn short_hash(text: &str) -> String {
     HEXLOWER.encode(&Sha256::digest(text.as_bytes())[..4])
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use fleet_core::import::{ImportCounts, ImportInstall};
+    use fleet_proc::Supervisor;
+
+    use super::*;
+    use crate::DriverRegistry;
+    use crate::config::{DaemonConfig, Paths};
+    use crate::endpoints::RoutingConfig;
+    use crate::kernel::Kernel;
+    use crate::secrets::sealed::VaultKeys;
+
+    #[tokio::test]
+    async fn windows_read_source_rejects_unc_before_cache_or_stamp() {
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let paths = Paths::new(base.path());
+        let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
+        let kernel = Kernel::open_after_sweep(
+            paths,
+            DaemonConfig {
+                vault_keys: VaultKeys::Ephemeral,
+                ..DaemonConfig::default()
+            },
+            DriverRegistry::new(),
+            Supervisor::new(),
+            RoutingConfig::default(),
+            &fleet_proc::SweepReport::default(),
+            &lock,
+        )
+        .await
+        .unwrap();
+
+        let unc = PathBuf::from(r"\\192.0.2.1\share\canopy");
+        let cached = Arc::new(SourceScan {
+            install: ImportInstall {
+                source: ImportSourceKind::Canopy,
+                root: unc.clone(),
+                label: "Cached".to_owned(),
+                counts: ImportCounts::default(),
+                notes: Vec::new(),
+            },
+            items: Vec::new(),
+            notes: Vec::new(),
+        });
+        *kernel.imports.scans.lock() = Some(CachedScan {
+            kind: ImportSourceKind::Canopy,
+            root: unc.clone(),
+            stamp: 42,
+            used: Instant::now(),
+            scan: cached,
+        });
+
+        let err = kernel
+            .imports
+            .read_source(ImportSourceKind::Canopy, &unc, true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, fleet_protocol::ErrorCode::InvalidRequest);
+        assert!(
+            err.message.contains("local drive path"),
+            "unexpected error: {err}"
+        );
+        kernel.deps.shutdown.cancel();
+        drop((kernel, lock));
+    }
 }

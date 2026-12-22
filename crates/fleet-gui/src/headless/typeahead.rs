@@ -331,12 +331,12 @@ fn focus_checks(app: &mut HeadlessApp, id: SessionId) -> Result<()> {
 
     app.type_in_composer("/");
     require(app.typeahead_open(), "`/` opens the list")?;
-    app.press("cmd-1")?;
+    app.press(crate::primary_key!("1"))?;
     require(
         !app.typeahead_open() && !app.composer_focused(),
         "focusing the sidebar takes the list down",
     )?;
-    app.press("cmd-l")?;
+    app.press(crate::primary_key!("l"))?;
     require(
         app.composer_focused() && app.typeahead_open(),
         "the list returns with the caret",
@@ -358,7 +358,7 @@ fn focus_checks(app: &mut HeadlessApp, id: SessionId) -> Result<()> {
     // The new-session picker by shortcut, over an open footer menu: only the
     // picker is left.
     app.open_composer_menu("model");
-    app.press("cmd-t")?;
+    app.press(crate::primary_key!("t"))?;
     require(app.has_overlay(), "cmd-t opens the picker")?;
     require(
         !app.composer_menu_open("model") && !app.typeahead_open(),

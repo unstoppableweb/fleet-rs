@@ -293,8 +293,16 @@ pub fn codex_config(ep: &ResolvedEndpoint) -> CodexEndpoint {
 /// Environment variable Codex reads the endpoint credential from.
 pub const CODEX_KEY_ENV: &str = "FLEET_ENDPOINT_API_KEY";
 
-/// Fleet-owned and process-critical names that gateway credentials and the
-/// Codex removal policy must leave alone.
+/// Fleet-owned and process-critical names that gateway credentials and
+/// account-proxy keys cannot reference via `env:`.
+///
+/// On Unix, matching is exact and the Codex removal policy leaves every listed
+/// name alone. On Windows, matching folds with Unicode uppercase; exact listed
+/// spellings and case-folded essential names (`PATH`, `FLEET_SESSION_HOME`,
+/// `FLEET_SESSION_CREDENTIAL`, `FLEET_ENDPOINT_API_KEY`) stay protected from
+/// removal, while valid non-essential mixed-case names from rejected startup
+/// profiles are recorded and suppressed in Codex launches unless set by the
+/// session.
 pub const RESERVED_CODEX_ENV_NAMES: &[&str] = &[
     SESSION_HOME_ENV,
     SESSION_CREDENTIAL_ENV,
@@ -307,6 +315,26 @@ pub const RESERVED_CODEX_ENV_NAMES: &[&str] = &[
     "TMPDIR",
     "LANG",
 ];
+
+/// Whether `name` matches an entry in [`RESERVED_CODEX_ENV_NAMES`].
+///
+/// On Windows, names fold with Unicode uppercase matching to align with
+/// process environment key handling.
+#[must_use]
+pub fn is_reserved_codex_env_name(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        RESERVED_CODEX_ENV_NAMES.iter().any(|reserved| {
+            name.chars()
+                .flat_map(char::to_uppercase)
+                .eq(reserved.chars())
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        RESERVED_CODEX_ENV_NAMES.contains(&name)
+    }
+}
 
 /// Codex configuration for an endpoint. `Debug` redacts env values.
 #[derive(Clone, PartialEq, Eq)]
@@ -497,5 +525,22 @@ mod tests {
         let e = ep(ResolvedAuth::Bearer(Secret::new("tok")));
         assert!(!format!("{e:?}").contains("tok\""));
         assert!(format!("{e:?}").contains("<redacted>"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reserved_codex_env_names_fold_case_and_unicode() {
+        for reserved in [
+            "Codex_Home",
+            "path",
+            "Fleet_Session_Credential",
+            "\u{017f}hell",
+            "FLEET_SE\u{00df}ION_CREDENTIAL",
+        ] {
+            assert!(is_reserved_codex_env_name(reserved), "{reserved}");
+        }
+        for allowed in ["CUSTOM_GATEWAY_TOKEN", "OPENAI_API_KEY", "Codex_Home_Extra"] {
+            assert!(!is_reserved_codex_env_name(allowed), "{allowed}");
+        }
     }
 }

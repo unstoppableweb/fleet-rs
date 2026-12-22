@@ -32,7 +32,7 @@ pub use canopy::CanopySource;
 pub use source::{
     DetectEnv, GitOrigin, ImportSource, Intent, MarketplaceIntent, McpIntent, McpSpec,
     PluginIntent, ProjectIntent, ScanError, SkillIntent, SourceItem, SourceScan, WorktreeIntent,
-    WorktreeLabels, slugify,
+    WorktreeLabels, is_valid_local_root, slugify,
 };
 
 use fleet_core::import::ImportSourceKind;

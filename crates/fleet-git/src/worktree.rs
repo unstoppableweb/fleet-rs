@@ -20,8 +20,9 @@ use crate::runner::{GitCall, GitRunner, Priority, RepoGuard};
 /// Creates `branch` at `base_ref` and checks it out at `path`:
 /// `git branch <branch> <base_ref>`, then `git worktree add <path> <branch>`.
 ///
-/// Refuses an existing `path`. On failure nothing is left behind: the
-/// half-created checkout is removed and, if git may have registered it, the
+/// Refuses an existing `path`. If git's exit is unconfirmed after 500 ms,
+/// rollback stops before it can race a live checkout. Otherwise, on failure
+/// the partial checkout is removed and, if git may have registered it, the
 /// stale admin entry (including its initialization lock) and owned branch
 /// are removed. Cancellation runs the same rollback asynchronously under the
 /// repository lock. Missing initialization debris is recovered on retry.
@@ -69,7 +70,7 @@ async fn add_impl(
         )));
     }
     // The task owns rollback and the repo lock even when its caller goes
-    // away. Closing the reply cancels git, then cleanup runs to completion.
+    // away. Closing the reply cancels git before the rollback decision.
     let (mut reply, result) = tokio::sync::oneshot::channel();
     let (runner, mirror, path, branch, base) = (
         runner.clone(),
@@ -128,6 +129,7 @@ async fn checkout(
             .map_err(|e| classify_add_error(e, branch, path))?;
     }
     let mut created = None;
+    let mut reap_pending = false;
     let result = async {
         if base.is_some() {
             // Fetch can advance the base without this lock, but never
@@ -152,7 +154,7 @@ async fn checkout(
                 .timeout(guard.long_timeout())
         };
         let mut result = guard
-            .run_until(call(), reply.closed())
+            .run_until(call(), reply.closed(), &mut reap_pending)
             .await
             .map_err(|e| classify_add_error(e, branch, path));
         // Look for stale metadata only after a collision: a fresh checkout
@@ -179,7 +181,7 @@ async fn checkout(
             match retry {
                 Ok(true) => {
                     result = guard
-                        .run_until(call(), reply.closed())
+                        .run_until(call(), reply.closed(), &mut reap_pending)
                         .await
                         .map_err(|e| classify_add_error(e, branch, path));
                 }
@@ -192,6 +194,12 @@ async fn checkout(
     .await;
     if let Err(error) = result {
         let cleanup = async {
+            if reap_pending {
+                return Err(GitError::io(
+                    "cannot confirm git exit",
+                    io::ErrorKind::WouldBlock.into(),
+                ));
+            }
             if may_leave_checkout(&error) && !has_deliberate_lock(mirror, path).await? {
                 let target = path.to_owned();
                 tokio::task::spawn_blocking(move || remove_dir_all_repairing(&target))
@@ -522,7 +530,12 @@ pub async fn trash_path(path: &Path, trash_dir: &Path) -> Result<Option<PathBuf>
     let dest = trash_dir.join(unique_trash_name(path));
     match rename_for_trash(path, &dest).await {
         Ok(()) => Ok(Some(dest)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            match tokio::fs::symlink_metadata(path).await {
+                Err(check) if check.kind() == io::ErrorKind::NotFound => Ok(None),
+                _ => Err(GitError::io("move checkout to trash", e)),
+            }
+        }
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
             tracing::warn!(path = %path.display(), "trash is on another filesystem; deleting in place");
             let target = path.to_owned();
@@ -611,7 +624,7 @@ fn gitdir_to_checkout(bytes: &[u8]) -> Option<PathBuf> {
 async fn rename_for_trash(src: &Path, dst: &Path) -> io::Result<()> {
     #[cfg(not(windows))]
     {
-        tokio::fs::rename(src, dst).await
+        crate::reaper::rename_into_trash(src, dst).await
     }
     #[cfg(windows)]
     {
@@ -717,6 +730,44 @@ pub async fn list_admin_dirs(mirror: &Path) -> io::Result<Vec<(CompactString, Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn rollback_preserves_checkout_when_reap_stalls() {
+        use crate::runner::RunnerConfig;
+        use crate::runner::tests::{FAIL_READ, STALL_REAP};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mirror = tmp.path();
+        let path = mirror.join("partial");
+        let runner = GitRunner::new(RunnerConfig {
+            git_bin: "/usr/bin/true".into(),
+            ..RunnerConfig::default()
+        });
+        let guard = runner.lock_repo(mirror).await;
+        let (mut reply, _receiver) = tokio::sync::oneshot::channel();
+        let add = checkout(
+            &guard,
+            mirror,
+            &path,
+            "topic",
+            None,
+            Priority::Interactive,
+            &mut reply,
+        );
+        let pending = STALL_REAP.scope((), FAIL_READ.scope((), add));
+        tokio::pin!(pending);
+        while runner.stats().spawned_total == 0 {
+            tokio::select! {
+                result = &mut pending => panic!("checkout ended before spawn: {result:?}"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        std::fs::create_dir(&path).unwrap();
+        let error = pending.await.unwrap_err();
+        assert!(path.is_dir());
+        assert!(error.to_string().contains("rollback incomplete"));
+    }
 
     #[test]
     fn gitdir_file_maps_to_checkout() {

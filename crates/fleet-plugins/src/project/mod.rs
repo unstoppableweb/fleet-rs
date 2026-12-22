@@ -9,6 +9,8 @@ mod codex_to_claude;
 mod common;
 mod from_source;
 
+use std::collections::BTreeSet;
+
 use crate::error::ProjectionError;
 use crate::extension::{MANIFEST, strip_reserved_extension_paths};
 use crate::filemap::FileMap;
@@ -17,7 +19,7 @@ use crate::mcp::strip_mcp;
 use crate::source::SourceDefaults;
 
 /// Bump when any projection rule changes output; part of [`projection_key`].
-pub const PROJECTION_VERSION: u32 = 6;
+pub const PROJECTION_VERSION: u32 = 7;
 
 /// What to do with MCP declarations while projecting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -83,14 +85,28 @@ pub fn project(
     to: Layout,
     opts: &ProjectOptions,
 ) -> Result<FileMap, ProjectionError> {
+    project_with_reserved(plugin, from, to, opts, &BTreeSet::new())
+}
+
+pub(crate) fn project_with_reserved(
+    plugin: &FileMap,
+    from: Layout,
+    to: Layout,
+    opts: &ProjectOptions,
+    reserved_skill_names: &BTreeSet<String>,
+) -> Result<FileMap, ProjectionError> {
     let mut out = match (from, to) {
         (Layout::Codex, Layout::Codex) if opts.discover_commands => {
-            common::native_command_skills(plugin)?
+            common::native_command_skills(plugin, reserved_skill_names)?
         }
         (a, b) if a == b => plugin.clone(),
         (Layout::Source, Layout::Claude) => from_source::to_claude(plugin, opts)?,
-        (Layout::Source, Layout::Codex) => from_source::to_codex(plugin, opts)?,
-        (Layout::Claude, Layout::Codex) => claude_to_codex::project(plugin, opts)?,
+        (Layout::Source, Layout::Codex) => {
+            from_source::to_codex(plugin, opts, reserved_skill_names)?
+        }
+        (Layout::Claude, Layout::Codex) => {
+            claude_to_codex::project(plugin, opts, reserved_skill_names)?
+        }
         (Layout::Codex, Layout::Claude) => codex_to_claude::project(plugin)?,
         (_, Layout::Source) => {
             return Err(ProjectionError::Unsupported {

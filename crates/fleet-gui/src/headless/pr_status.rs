@@ -673,7 +673,7 @@ pub fn render_pr_status_shots(dir: &Path) -> Result<Vec<PathBuf>> {
         app_with_events((SHOT_SIZE.0, DETAIL_HEIGHT), ThemeMode::Dark)?;
     let started_at = configure_daemon(&mut detail);
     capture_detail(&mut detail, detail_fixture.worktrees[3], dir, &mut written)?;
-    detail.press("cmd-,")?;
+    detail.press(crate::primary_key!(","))?;
     detail.with_state(|state, cx| state.show_settings_section(SettingsSection::Daemon, cx));
     expect(
         detail.rich_tip_at(TOOLTIP_AWAY.0, TOOLTIP_AWAY.1).is_none(),

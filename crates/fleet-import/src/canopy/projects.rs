@@ -281,7 +281,7 @@ fn item(spec: ItemSpec<'_>, canonical_root: &Path, worktrees: Vec<WorktreeIntent
         facts.push(ImportFact::new("Repository", repo_path));
         unavailable = Some("The folder is not a git repository".to_owned());
     } else {
-        managed = std::fs::canonicalize(path).is_ok_and(|p| p.starts_with(canonical_root));
+        managed = std::fs::canonicalize(path).is_ok_and(|p| path_within(&p, canonical_root));
         facts.push(ImportFact::new("Repository", repo_path));
         facts.push(ImportFact::new(
             "Storage",
@@ -303,7 +303,7 @@ fn item(spec: ItemSpec<'_>, canonical_root: &Path, worktrees: Vec<WorktreeIntent
     // counts as inside.
     let (private, worktrees): (Vec<WorktreeIntent>, Vec<WorktreeIntent>) =
         worktrees.into_iter().partition(|wt| {
-            !std::fs::canonicalize(&wt.path).is_ok_and(|dir| !dir.starts_with(canonical_root))
+            !std::fs::canonicalize(&wt.path).is_ok_and(|dir| !path_within(&dir, canonical_root))
         });
     if !private.is_empty() {
         notes.push(ImportNote::info(format!(
@@ -330,6 +330,17 @@ fn item(spec: ItemSpec<'_>, canonical_root: &Path, worktrees: Vec<WorktreeIntent
             remote_hint,
             worktrees,
         }),
+    }
+}
+
+fn path_within(path: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        fleet_core::win_fs::path_starts_with_ci(path, root)
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(root)
     }
 }
 

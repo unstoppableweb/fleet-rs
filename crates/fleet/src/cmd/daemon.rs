@@ -756,10 +756,53 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[test]
+    fn windows_status_live_child_helper() {
+        use std::io::Read as _;
+        if std::env::var_os("FLEET_STATUS_LIVE_CHILD").is_none() {
+            return;
+        }
+        let mut buf = [0u8; 1];
+        let _ = std::io::stdin().read(&mut buf);
+    }
+
+    #[cfg(windows)]
     #[tokio::test(flavor = "current_thread")]
     async fn windows_status_reports_live_starting_pid_with_mismatched_discovery() {
         use fleet_client::{ClientError, ConnectOptions, Paths, SpawnOptions};
         use std::io::Write as _;
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let child = ChildGuard(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "cmd::daemon::tests::windows_status_live_child_helper",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env("FLEET_STATUS_LIVE_CHILD", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000)
+                .spawn()
+                .unwrap(),
+        );
+        let (cur, other) = (std::process::id(), child.0.id());
+        assert_ne!(cur, other);
+        assert!(
+            fleet_core::win_ipc_acl::verify_process_same_user_access(other, 0x0010_0000).is_ok()
+        );
+
         let home = fleet_test_tempdir::tempdir().unwrap();
         let dp = fleet_daemon::config::Paths::new(home.path());
         let lock = fleet_daemon::server::InstanceLock::acquire(&dp)
@@ -775,8 +818,7 @@ mod tests {
             let mut f = fleet_core::win_ipc_acl::create_private_file_new(p).unwrap();
             f.write_all(b).unwrap();
         };
-        let (cur, old) = (std::process::id(), u32::from(std::process::id() == 1) + 1);
-        let disc = serde_json::json!({"pid": old, "started_at": 0, "version": "0.1.0",
+        let disc = serde_json::json!({"pid": other, "started_at": 0, "version": "0.1.0",
             "protocol": fleet_protocol::ProtocolRange::CURRENT, "socket": r"\\.\pipe\fleetd-000000000000cafe"});
         wr(&ctx.paths.discovery, disc.to_string().as_bytes());
         let (opts, dt) = (ConnectOptions::default(), Duration::from_millis(200));
@@ -789,7 +831,7 @@ mod tests {
         let r = ctx.running_client_with(&opts, dt).await;
         assert!(matches!(status_connect(&ctx, r).await.unwrap(), (None, Some(p)) if p == cur));
         let m = ctx.paths.run_dir.join("starting.json");
-        let bad = format!(r#"{{"pid":{old},"state":"starting"}}"#);
+        let bad = format!(r#"{{"pid":{other},"state":"starting"}}"#);
         wr(&m, bad.as_bytes());
         let r = ctx.running_client_with(&opts, dt).await;
         assert!(status_connect(&ctx, r).await.is_err());
@@ -797,6 +839,19 @@ mod tests {
         let r = ctx.running_client_with(&opts, dt).await;
         assert!(status_connect(&ctx, r).await.is_err());
         drop(lock);
+
+        // Missing discovery with a live whole-file lock surfaces UnsupportedFormat in status.
+        std::fs::remove_file(&ctx.paths.discovery).unwrap();
+        let lp = ctx.paths.run_dir.join("fleetd.lock");
+        let whole = fleet_core::win_ipc_acl::open_private_file(&lp, true).unwrap();
+        whole.try_lock().unwrap();
+        let r = ctx.running_client_with(&opts, dt).await;
+        let err = status_connect(&ctx, r).await.unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<ClientError>(),
+            Some(ClientError::ServerIdentity(msg)) if msg.contains("unsupported lock format")
+        ));
+        drop((whole, child));
     }
 
     #[cfg(windows)]
