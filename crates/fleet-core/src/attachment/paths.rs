@@ -1,8 +1,10 @@
 //! Filesystem boundaries for local attachments and references.
 //!
-//! In bounded Windows probe lanes, every Windows path is normalized explicitly
-//! before the last deadline or stop check, and no later `OpenOptions::open`,
-//! `std::path::absolute`, or `canonicalize` call normalizes again.
+//! In bounded Windows probe lanes, each native `GetFullPathNameW` normalization
+//! attempt and each path open checks the deadline or stop callback before
+//! running, and path opens pass validated verbatim (`\\?\`) paths. Each lane
+//! caps concurrency at eight workers; a synchronous call already in flight
+//! holds its worker, handles, and lane slot until Windows returns.
 
 use std::fs;
 use std::io;
@@ -183,7 +185,11 @@ fn classify_no_follow_lane_with_remote_checked(
     let drive = if let Some(d) = prefix_drive_letter(path) {
         Some(d)
     } else {
-        let abs = std::path::absolute(path).ok();
+        let abs = match crate::win_fs::full_path_checked(path, &mut check) {
+            Ok(p) => Some(p),
+            Err(err) if is_timed_out(&err) => return Err(err),
+            Err(_) => None,
+        };
         #[cfg(test)]
         ON_LANE_NORM.with(|slot| {
             if let Some(cb) = slot.borrow_mut().as_mut() {
@@ -1486,6 +1492,7 @@ impl<'a> SourceLocation<'a> {
         )?;
         if let Some((base, _)) = &self.missing {
             reference_mount(base)?;
+            budget.check()?;
             return Ok(None);
         }
         let admitted = self.into_admitted_with_budget(true, budget)?;
@@ -2084,6 +2091,13 @@ fn path_within_windows_bounded(
     })
 }
 
+#[cfg(all(windows, test))]
+type ContainmentWalkHook = Arc<dyn Fn(&Path) -> Option<Box<dyn std::any::Any>> + Send + Sync>;
+
+#[cfg(all(windows, test))]
+static ON_CONTAINMENT_WALK: std::sync::Mutex<Option<ContainmentWalkHook>> =
+    std::sync::Mutex::new(None);
+
 #[cfg(windows)]
 fn path_within_windows_checked(
     path: &Path,
@@ -2104,6 +2118,14 @@ fn path_within_windows_checked(
         if matches!((c, r), (Component::Normal(a), Component::Normal(b)) if a != b) {
             let cand_prefix: PathBuf = cand_parts[..=idx].iter().collect();
             let root_prefix: PathBuf = root_parts[..=idx].iter().collect();
+            #[cfg(test)]
+            let _walk_guard = {
+                let hook = ON_CONTAINMENT_WALK
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                hook.and_then(|cb| cb(&cand_prefix))
+            };
             if distinct_case_sensitive_entries_checked(&cand_prefix, &root_prefix, chk)? {
                 distinct_prefix = true;
                 break;
@@ -3730,7 +3752,7 @@ fn map_copy_open_err(err: io::Error) -> io::Error {
 }
 
 #[cfg(windows)]
-fn resolve_bind_home(home: &Path) -> io::Result<PathBuf> {
+fn resolve_bind_home(home: &Path, chk: crate::win_fs::Step<'_>) -> io::Result<PathBuf> {
     if home.as_os_str().is_empty() {
         return Err(invalid_copy());
     }
@@ -3750,7 +3772,8 @@ fn resolve_bind_home(home: &Path) -> io::Result<PathBuf> {
         }
         #[cfg(test)]
         BIND_HOME_ABS_COUNT.with(|c| c.set(c.get() + 1));
-        let abs = std::path::absolute(home).map_err(map_copy_open_err)?;
+        let abs =
+            crate::win_fs::full_path_checked(home, &mut || chk()).map_err(map_copy_open_err)?;
         #[cfg(test)]
         ON_LANE_NORM.with(|slot| {
             if let Some(cb) = slot.borrow_mut().as_mut() {
@@ -3772,7 +3795,7 @@ fn bind_expected_parent_id_bounded(
     budget: &ProbeBudget<'_>,
 ) -> io::Result<(crate::win_fs::StableFileId, PathBuf)> {
     budget.check()?;
-    let norm_home = resolve_bind_home(home)?;
+    let norm_home = resolve_bind_home(home, &|| budget.check())?;
     budget.check()?;
     let home_lane = classify_no_follow_lane_budget(&norm_home, budget)?;
     let path_lane = classify_no_follow_lane_budget(path, budget)?;
@@ -3810,7 +3833,7 @@ fn bind_expected_parent_id_checked(
         }
     };
     chk()?;
-    let norm_home = resolve_bind_home(home)?;
+    let norm_home = resolve_bind_home(home, chk)?;
     chk()?;
     let pinned_home =
         crate::win_fs::open_dir_walk_pinned_traverse_no_follow_checked(&norm_home, false, chk)
@@ -8825,6 +8848,213 @@ mod tests {
                 .kind(),
             io::ErrorKind::PermissionDenied
         );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_missing_source_checks_budget_before_returning_none() -> io::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let fleet = base.join("fleet");
+        let work = base.join("work");
+        fs::create_dir_all(&fleet)?;
+        fs::create_dir_all(&work)?;
+        let missing = work.join("absent.txt");
+        let home = std::env::home_dir().expect("home dir");
+        let now_base = Instant::now();
+
+        let policy_calls = AtomicUsize::new(0);
+        let measure_clock = || {
+            policy_calls.fetch_add(1, Ordering::Relaxed);
+            now_base
+        };
+        let measure_budget = ProbeBudget {
+            now: &measure_clock,
+            deadline: now_base + Duration::from_secs(5),
+        };
+        let loc_measure = SourceLocation::resolve(&missing)?;
+        source_policy_with_budget(
+            &loc_measure,
+            &fleet,
+            &home,
+            Some(&work),
+            None,
+            &PolicyOps::system(),
+            &measure_budget,
+        )?;
+        let policy_n = policy_calls.load(Ordering::Relaxed);
+
+        let calls = AtomicUsize::new(0);
+        let expire_clock = || {
+            let idx = calls.fetch_add(1, Ordering::Relaxed);
+            if idx > policy_n {
+                now_base + Duration::from_secs(10)
+            } else {
+                now_base
+            }
+        };
+        let expire_budget = ProbeBudget {
+            now: &expire_clock,
+            deadline: now_base + Duration::from_secs(5),
+        };
+        let err = SourceLocation::resolve(&missing)?
+            .admit_reference_with_budget(&fleet, Some(&work), &expire_budget)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(err.to_string(), "attachment path check timed out");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_direct_lane_bind_volume_root_and_post_dispatch_containment_timeouts()
+    -> io::Result<()> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        struct WalkGuardReset(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+        impl Drop for WalkGuardReset {
+            fn drop(&mut self) {
+                *ON_CONTAINMENT_WALK
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                let (lock, cvar) = &*self.0;
+                *lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+                cvar.notify_all();
+            }
+        }
+        struct WorkerCountGuard(std::sync::mpsc::SyncSender<usize>);
+        impl Drop for WorkerCountGuard {
+            fn drop(&mut self) {
+                let _ = self.0.send(crate::win_fs::native_open_count());
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let work = base.join("work");
+        fs::create_dir_all(&work)?;
+        let now_base = Instant::now();
+
+        // Direct relative-path lane check stops before GetDriveTypeW when hook expires budget.
+        let lane_expired = Arc::new(AtomicBool::new(false));
+        let lane_flag = Arc::clone(&lane_expired);
+        let lane_guard = set_lane_norm_hook(move || {
+            lane_flag.store(true, Ordering::Release);
+        });
+        let lane_clock = || {
+            if lane_expired.load(Ordering::Acquire) {
+                now_base + Duration::from_secs(5)
+            } else {
+                now_base
+            }
+        };
+        let lane_budget = ProbeBudget {
+            now: &lane_clock,
+            deadline: now_base + Duration::from_secs(1),
+        };
+        DRIVE_CLASSIFY_COUNT.with(|c| c.set(0));
+        let lane_err = classify_no_follow_lane_with_budget(
+            Path::new("rel_fleet_home"),
+            ProbeLane::RemoteCandidate,
+            &lane_budget,
+        )
+        .unwrap_err();
+        drop(lane_guard);
+        assert_eq!(lane_err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(DRIVE_CLASSIFY_COUNT.with(std::cell::Cell::get), 0);
+
+        // Pre-expired budget on bind_expected_parent_id_bounded skips relative-home normalization.
+        let sid = crate::SessionId::new();
+        let stored_copy = work.join("copy.txt");
+        let expired_clock = || now_base + Duration::from_secs(5);
+        let expired_budget = ProbeBudget {
+            now: &expired_clock,
+            deadline: now_base + Duration::from_secs(1),
+        };
+        BIND_HOME_ABS_COUNT.with(|c| c.set(0));
+        let bind_err = bind_expected_parent_id_bounded(
+            Path::new("rel_fleet_home"),
+            &sid.to_string(),
+            &stored_copy,
+            &expired_budget,
+        )
+        .unwrap_err();
+        assert_eq!(bind_err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(BIND_HOME_ABS_COUNT.with(std::cell::Cell::get), 0);
+
+        // Volume-root check returns TimedOut on both device-info and final-path expiry.
+        let root_h = crate::win_fs::open_dir_walk_no_follow(&work)?;
+        let vol_err_1 =
+            handle_is_local_volume_root_checked(&work, &root_h, &|| Err(probe_timed_out()))
+                .unwrap_err();
+        assert_eq!(vol_err_1.kind(), io::ErrorKind::TimedOut);
+        let step = AtomicUsize::new(0);
+        let vol_err_2 = handle_is_local_volume_root_checked(&work, &root_h, &|| {
+            if step.fetch_add(1, Ordering::Relaxed) >= 1 {
+                Err(probe_timed_out())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(vol_err_2.kind(), io::ErrorKind::TimedOut);
+
+        // Post-dispatch timeout inside the production containment walk stops native opens.
+        let ran_on_worker = Arc::new(AtomicBool::new(false));
+        let ran_flag = Arc::clone(&ran_on_worker);
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let release_hook = Arc::clone(&release);
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<usize>(1);
+        let upper_work = base.join("WORK");
+        let target_prefix = upper_work.clone();
+        *ON_CONTAINMENT_WALK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(Arc::new(move |prefix: &Path| {
+                if prefix != target_prefix {
+                    return None;
+                }
+                if IN_PROBE_WORKER.with(std::cell::Cell::get) {
+                    ran_flag.store(true, Ordering::Release);
+                }
+                let _ = entered_tx.try_send(());
+                let (lock, cvar) = &*release_hook;
+                let guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = cvar.wait_timeout_while(guard, Duration::from_secs(5), |done| !*done);
+                crate::win_fs::reset_native_open_count();
+                Some(Box::new(WorkerCountGuard(done_tx.clone())))
+            }));
+        let _reset = WalkGuardReset(Arc::clone(&release));
+        let upper_work_note = upper_work.join("note.txt");
+        let live_budget = ProbeBudget::from_deadline(Instant::now() + Duration::from_millis(500));
+        let walk_err = path_within_windows_bounded(
+            &upper_work_note,
+            &work,
+            ProbeLane::RemoteProtectedRoot,
+            &live_budget,
+        )
+        .unwrap_err();
+        {
+            let (lock, cvar) = &*release;
+            *lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            cvar.notify_all();
+        }
+        assert_eq!(walk_err.kind(), io::ErrorKind::TimedOut);
+        assert!(entered_rx.try_recv().is_ok());
+        assert!(ran_on_worker.load(Ordering::Acquire));
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
         Ok(())
     }
 }

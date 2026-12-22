@@ -149,9 +149,19 @@ pub fn same_dir_checked_with(
     use crate::win_fs::{
         canonicalize_checked as cc, file_identity_checked as fi,
         open_dir_walk_no_follow_checked as od, open_existing_follow_checked as oe, path_eq_ci,
+        prepare_open_follow_path_checked as prep,
     };
     use std::io::ErrorKind::{Interrupted as Int, NotFound as NF};
     let chk = || if stop() { Err(Int.into()) } else { Ok(()) };
+    let prep_one = |p: &std::path::Path| match prep(p, &chk) {
+        Ok(norm) => Some(Ok(norm)),
+        Err(e) if e.kind() == Int || stop() => None,
+        Err(e) => Some(Err(e)),
+    };
+    let pa = (!stop()).then(|| prep_one(a))??;
+    let pb = (!stop()).then(|| prep_one(b))??;
+    let a_ref = pa.as_deref().unwrap_or(a);
+    let b_ref = pb.as_deref().unwrap_or(b);
     let mt = |p: &std::path::Path| meta.map_or_else(|| oe(p, &chk).map(|_| ()), |f| f(p));
     let cn = |p: &std::path::Path| canon.map_or_else(|| cc(p, &chk), |f| f(p));
     let id = |p: &std::path::Path| {
@@ -164,17 +174,16 @@ pub fn same_dir_checked_with(
             .and_then(|f| fi(&f, &chk).and_then(|i| i.stable_id()).ok());
         (!stop()).then_some(out)
     };
-    let abs = || {
-        let aa = (!stop()).then(|| std::path::absolute(a))?;
-        let ab = (!stop()).then(|| std::path::absolute(b))?;
-        (!stop()).then(|| matches!((aa, ab), (Ok(x), Ok(y)) if path_eq_ci(&x, &y)))
-    };
-    let fb = || match ((!stop()).then(|| cn(a))?, (!stop()).then(|| cn(b))?) {
+    let abs = || (!stop()).then(|| matches!((&pa, &pb), (Ok(x), Ok(y)) if path_eq_ci(x, y)));
+    let fb = || match ((!stop()).then(|| cn(a_ref))?, (!stop()).then(|| cn(b_ref))?) {
         (Ok(x), Ok(y)) => Some(x == y),
         _ => abs(),
     };
-    match ((!stop()).then(|| mt(a))?, (!stop()).then(|| mt(b))?) {
-        (Ok(()), Ok(())) => match ((!stop()).then(|| id(a))??, (!stop()).then(|| id(b))??) {
+    match ((!stop()).then(|| mt(a_ref))?, (!stop()).then(|| mt(b_ref))?) {
+        (Ok(()), Ok(())) => match (
+            (!stop()).then(|| id(a_ref))??,
+            (!stop()).then(|| id(b_ref))??,
+        ) {
             (Some(x), Some(y)) => Some(x == y),
             _ => fb(),
         },
@@ -491,5 +500,51 @@ pub(crate) mod tests {
         };
         let ((ok, total), (mid, used)) = (run(usize::MAX), run(5));
         assert!(ok == Some(true) && total >= 34 && mid.is_none() && used <= 7);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_dir_checked_normalizes_each_input_at_most_once() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let a = std::path::PathBuf::from(crate::win_fs::strip_verbatim(
+            &dir_a.path().to_string_lossy(),
+        ));
+        let b = std::path::PathBuf::from(crate::win_fs::strip_verbatim(
+            &dir_b.path().to_string_lossy(),
+        ));
+        let never = || false;
+
+        crate::win_fs::reset_full_path_call_count();
+        assert_eq!(
+            same_dir_checked_with(&a, &b, &never, None, None, None),
+            Some(false)
+        );
+        assert_eq!(crate::win_fs::full_path_call_count(), 2);
+
+        let no_id = |_: &std::path::Path| Some(None);
+        crate::win_fs::reset_full_path_call_count();
+        assert_eq!(
+            same_dir_checked_with(&a, &a, &never, None, Some(&no_id), None),
+            Some(true)
+        );
+        assert_eq!(crate::win_fs::full_path_call_count(), 2);
+
+        let miss_a = a.join("missing");
+        let miss_b = b.join("missing");
+        crate::win_fs::reset_full_path_call_count();
+        assert_eq!(
+            same_dir_checked_with(&miss_a, &miss_b, &never, None, None, None),
+            Some(false)
+        );
+        assert_eq!(crate::win_fs::full_path_call_count(), 2);
+
+        let verb_a = dir_a.path().canonicalize().unwrap();
+        crate::win_fs::reset_full_path_call_count();
+        assert_eq!(
+            same_dir_checked_with(&verb_a, &verb_a, &never, None, None, None),
+            Some(true)
+        );
+        assert_eq!(crate::win_fs::full_path_call_count(), 0);
     }
 }
