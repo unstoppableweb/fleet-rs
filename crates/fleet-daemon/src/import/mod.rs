@@ -491,6 +491,7 @@ impl ImportService {
             staging,
             configured_staging,
             ledgers: ledger_index.items,
+            occupied: ledger_index.occupied,
             rejected_ledgers: ledger_index.rejected,
             staging_ledger_error: ledger_index.staging_error,
             home: canonical_home,
@@ -758,6 +759,34 @@ mod tests {
                 notes: Vec::new(),
             }),
         });
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wrapper_import_and_removal_accept_parent_component_home() {
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let home = base.path().join("fleet/child/..");
+        std::fs::create_dir_all(base.path().join("fleet/child")).unwrap();
+        let canopy = base.path().join("canopy");
+        write_sample_canopy(&canopy, &[]);
+        let (kernel, lock) = open_test_kernel(&home).await.unwrap();
+        let env = CanopyEnv {
+            kernel,
+            _lock: lock,
+            home,
+            canopy,
+            base,
+        };
+        let report = env
+            .apply(&[ImportItemId::from("skill:custom:app/demo")], false)
+            .await;
+        let result = &report.results[0];
+        assert_eq!(result.outcome, ImportOutcome::Imported, "{result:?}");
+        let name = result.fleet_ref.as_deref().unwrap();
+        let wrapper = env.home.join("imports/canopy").join(name);
+        assert!(wrapper.join("import.json").is_file());
+        env.kernel.deps.plugins.remove(name).await.unwrap();
+        assert!(!wrapper.exists());
     }
 
     #[cfg(windows)]
@@ -1158,7 +1187,7 @@ mod tests {
         ] {
             std::fs::write(skill_wrapper.join("import.json"), payload).unwrap();
             let err = wrapper::stage_skills(
-                &env.home,
+                &env.home.canonicalize().unwrap(),
                 "canopy",
                 &skill_plugin,
                 "desc",

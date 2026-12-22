@@ -22,21 +22,14 @@ impl Dir {
     pub(super) fn staging(home: &Path, create: bool) -> io::Result<Arc<Self>> {
         let home = std::path::absolute(home)?;
         #[cfg(unix)]
-        let (file, path) = {
-            let parent = home
-                .parent()
-                .ok_or(ErrorKind::InvalidInput)?
-                .canonicalize()?;
-            let path = parent.join(home.file_name().ok_or(ErrorKind::InvalidInput)?);
-            (fleet_core::attachment::paths::open_directory(&path)?, path)
-        };
+        let file = fleet_core::attachment::paths::open_directory(&home)?;
         #[cfg(windows)]
         let pins = win::open_dir_walk_pinned_no_follow(&home)?;
         let mut dir = Arc::new(Self {
             #[cfg(unix)]
             file,
             #[cfg(unix)]
-            home: Some(path),
+            home: Some(home),
             #[cfg(windows)]
             file: pins.dir().try_clone()?,
             #[cfg(windows)]
@@ -162,11 +155,10 @@ impl Dir {
         Ok(held)
     }
 
-    pub(super) fn discard(self: Arc<Self>) -> io::Result<()> {
+    pub(super) fn discard(self: Arc<Self>, scratch: &str) -> io::Result<()> {
         self.verify()?;
         self.walk(false, 0)?;
-        let scratch = super::scratch_name();
-        let held = self.relocate(&scratch)?;
+        let held = self.relocate(scratch)?;
         held.walk(true, 0)?;
         held.verify()?;
         #[cfg(unix)]

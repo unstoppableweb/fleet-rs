@@ -22,7 +22,7 @@
 
 mod dir;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
@@ -94,13 +94,16 @@ pub(crate) fn retire(home: &Path, name: &str, entry: &PluginEntry) -> io::Result
     {
         return Ok(None);
     }
-    let Some(wrapper) = open_existing_wrapper_no_follow(home, "canopy", name)? else {
+    let anchor = open_dir_no_follow(home)?;
+    let resolved = verified_dir_path(home, &anchor).ok_or(ErrorKind::InvalidData)?;
+    let Some(wrapper) = open_existing_wrapper_no_follow(&resolved, "canopy", name)? else {
         return Ok(None);
     };
     let configured = source_dir(home, "canopy");
-    let imports = open_child_dir_no_follow(&open_dir_no_follow(home)?, IMPORTS)?;
+    let imports = open_child_dir_no_follow(&anchor, IMPORTS)?;
     let source = open_child_dir_no_follow(&imports, "canopy")?;
-    let canonical = verified_dir_path(&configured, &source).ok_or(ErrorKind::InvalidData)?;
+    let canonical = verified_dir_path(&source_dir(&resolved, "canopy"), &source)
+        .ok_or(ErrorKind::InvalidData)?;
     if !owns(entry, name, &canonical, &configured) {
         return Err(io::Error::other(
             "catalog source does not match the staged wrapper",
@@ -579,6 +582,7 @@ fn validate_existing_wrapper_no_follow(
 /// Ownership and rejected-ledger state read from `<home>/imports/<source>`.
 #[derive(Debug, Default)]
 pub(super) struct LedgerIndex {
+    pub(super) occupied: HashSet<String>,
     /// `item id -> wrapper plugin` from every valid, bounded staging ledger.
     pub(super) items: HashMap<String, String>,
     /// Wrapper directories whose directory or `import.json` ledger was rejected
@@ -680,6 +684,7 @@ fn read_ledger_index_in_open_dir(source_dir: &fs::File, source: &str) -> LedgerI
                 continue;
             }
         };
+        out.occupied.insert(plugin.clone());
         match read_ledger_in_open_dir(&wrapper) {
             Ok(bytes) => insert_parsed_ledger(&mut out, plugin, &bytes, source),
             Err(LedgerReadError::NotFound) => {}
@@ -820,6 +825,7 @@ fn read_ledger_index(source_dir: &Path, source: &str) -> LedgerIndex {
                 continue;
             }
         }
+        out.occupied.insert(plugin.clone());
         match read_ledger_bytes(&path) {
             Ok(bytes) => insert_parsed_ledger(&mut out, plugin, &bytes, source),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -905,9 +911,22 @@ pub(super) struct Staged {
 pub(super) struct CreatedWrapper(Arc<Dir>);
 
 impl CreatedWrapper {
-    pub(super) fn rollback(self) -> io::Result<()> {
-        self.0.discard()
+    pub(super) fn rollback(self, plugin: &str) -> Result<(), String> {
+        let scratch = scratch_name();
+        self.0.discard(&scratch).map_err(|_| {
+            format!(
+                "Cleanup failed. Inspect `imports/canopy/{plugin}` and `imports/canopy/{scratch}`; \
+                 move any remaining wrapper folders aside before retrying."
+            )
+        })
     }
+}
+
+pub(super) fn occupied_message(plugin: &str) -> String {
+    format!(
+        "The folder `imports/canopy/{plugin}` has no matching catalog entry; \
+         move it aside and rescan before importing."
+    )
 }
 
 pub(super) enum Target {
@@ -987,7 +1006,7 @@ fn stage_skills_with_limits(
         .map_err(io_text("validating the staging path"))?;
     let new = matches!(target, Target::New);
     if new && existing.is_some() {
-        return Err("The wrapper directory already exists".to_owned());
+        return Err(occupied_message(plugin));
     }
     let mut ledger = read_ledger_from_open_wrapper(existing.as_deref(), source)
         .map_err(io_text("reading the ledger"))?;
@@ -1047,10 +1066,16 @@ fn stage_skills_with_limits(
             created: None,
         });
     }
-    let stage = || -> io::Result<Option<CreatedWrapper>> {
-        let wrapper = match existing {
-            Some(dir) => dir,
-            None => Dir::staging(home, true)?.directory(plugin, true)?,
+    let mut created = None;
+    let stage = || -> io::Result<()> {
+        let wrapper = if let Some(dir) = existing {
+            dir
+        } else {
+            let dir = Dir::staging(home, true)?.directory(plugin, true)?;
+            if new {
+                created = Some(CreatedWrapper(dir.clone()));
+            }
+            dir
         };
         wrapper.verify()?;
         wrapper.walk(false, 0)?;
@@ -1084,10 +1109,18 @@ fn stage_skills_with_limits(
             }
         }
         write_ledger(&wrapper, &ledger)?;
-        root.verify()?;
-        Ok(new.then_some(CreatedWrapper(wrapper)))
+        root.verify()
     };
-    let created = stage().map_err(io_text("staging the wrapper"))?;
+    if let Err(error) = stage() {
+        let mut message = io_text("staging the wrapper")(error);
+        if let Some(created) = created
+            && let Err(reason) = created.rollback(plugin)
+        {
+            message.push_str("; ");
+            message.push_str(&reason);
+        }
+        return Err(message);
+    }
     Ok(Staged {
         tree,
         results,
@@ -1229,6 +1262,10 @@ pub(super) mod tests {
     use super::Target::{New, Owned};
     use super::*;
 
+    fn staging_home() -> tempfile::TempDir {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+    }
+
     /// Skill directory names under a staged tree.
     fn staged_skill_names(tree: &Path) -> BTreeMap<String, usize> {
         fs::read_dir(tree.join("skills"))
@@ -1288,8 +1325,39 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn discovery_skips_retired_wrappers() {
+    fn failed_first_staging_allows_retry() {
         let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let dir = skill_dir(&home, "one", &[("SKILL.md", "sample")]);
+        let good = input(dir.clone(), "one");
+        let bad = input(dir, &"x".repeat(512));
+        let stage = |skills: &[SkillInput]| stage_skills(&home, "canopy", "wrap", "d", skills, New);
+        let err = stage(&[good.clone(), bad]).unwrap_err();
+        assert!(err.contains("staging the wrapper"), "{err}");
+        let staging = source_dir(&home, "canopy");
+        assert_eq!(fs::read_dir(staging).unwrap().count(), 0);
+        let retry = stage(&[good]).unwrap();
+        assert!(retry.tree.join("skills/one/SKILL.md").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_refuses_redirected_resolved_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("parent");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(parent.join("home")).unwrap();
+        fs::create_dir_all(outside.join("home")).unwrap();
+        let resolved = parent.join("home").canonicalize().unwrap();
+        fs::rename(&parent, tmp.path().join("original")).unwrap();
+        std::os::unix::fs::symlink(&outside, &parent).unwrap();
+        assert!(Dir::staging(&resolved, true).is_err());
+        assert!(!outside.join("home/imports").exists());
+    }
+
+    #[test]
+    fn discovery_skips_retired_wrappers() {
+        let tmp = staging_home();
         let home = tmp.path();
         let dir = skill_dir(home, "one", &[("SKILL.md", "sample")]);
         stage_skills(home, "canopy", "wrap", "d", &[input(dir, "one")], New).unwrap();
@@ -1302,7 +1370,7 @@ pub(super) mod tests {
 
     #[test]
     fn skills_accumulate_in_one_tree_and_restaging_is_idempotent() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = staging_home();
         let sources = source_dir(tmp.path(), "canopy");
         let a = skill_dir(
             tmp.path(),
@@ -1355,7 +1423,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_bad_skill_fails_alone() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = staging_home();
         let sources = source_dir(tmp.path(), "canopy");
         let good = skill_dir(tmp.path(), "good", &[("SKILL.md", "ok")]);
         let empty = skill_dir(tmp.path(), "empty", &[("notes.md", "no skill file")]);
@@ -1391,7 +1459,7 @@ pub(super) mod tests {
     #[cfg(unix)]
     #[test]
     fn a_symbolic_link_in_a_skill_is_refused() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = staging_home();
         let dir = skill_dir(tmp.path(), "linked", &[("SKILL.md", "ok")]);
         std::os::unix::fs::symlink("/etc/hosts", dir.join("hosts")).unwrap();
         let staged = stage_skills(
@@ -1409,7 +1477,7 @@ pub(super) mod tests {
     #[cfg(unix)]
     #[test]
     fn a_skill_folder_that_is_a_symbolic_link_is_refused() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = staging_home();
         let real = skill_dir(tmp.path(), "real", &[("SKILL.md", "ok")]);
         let link = tmp.path().join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
@@ -1432,7 +1500,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_lost_tree_is_restored_from_the_catalog_copy() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = staging_home();
         let mut seed = FileMap::new();
         seed.insert(
             fleet_plugins::RelPath::new("skills/kept/SKILL.md").unwrap(),
@@ -1583,7 +1651,7 @@ pub(super) mod tests {
 
     #[test]
     fn stage_skills_rejects_oversized_or_malformed_ledger_before_writes() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = staging_home();
         let sources = source_dir(tmp.path(), "canopy");
         let cap = usize::try_from(MAX_LEDGER_BYTES).unwrap();
 
@@ -1640,7 +1708,7 @@ pub(super) mod tests {
 
     #[test]
     fn stage_skills_and_write_ledger_enforce_publish_size_cap() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = staging_home();
         let sources = source_dir(tmp.path(), "canopy");
         let cap = usize::try_from(MAX_LEDGER_BYTES).unwrap();
 
@@ -1691,7 +1759,7 @@ pub(super) mod tests {
 
     #[test]
     fn stage_skills_stages_valid_sibling_when_unreadable_sibling_would_exceed_cap() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = staging_home();
         let sources = source_dir(tmp.path(), "canopy");
         let cap = usize::try_from(MAX_LEDGER_BYTES).unwrap();
 
@@ -1766,7 +1834,7 @@ pub(super) mod tests {
     #[cfg(any(unix, windows))]
     #[test]
     fn stage_skills_refuses_links_at_staging_ancestors_without_writes() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = staging_home();
         let skill = skill_dir(tmp.path(), "demo", &[("SKILL.md", "demo")]);
         for (idx, label) in ["imports", "source", "wrapper", "plugin"]
             .into_iter()
@@ -1960,7 +2028,7 @@ pub(super) mod tests {
 
     #[test]
     fn stage_skills_enforces_aggregate_budget_and_streams_near_cap_preflight() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = staging_home();
         let sources = source_dir(tmp.path(), "canopy");
 
         let body_600 = "a".repeat(600);
@@ -2065,7 +2133,7 @@ pub(super) mod tests {
 
     #[test]
     fn read_ledger_index_records_rejected_ledgers_and_ignores_missing_or_scratch() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = staging_home();
         let sources = source_dir(tmp.path(), "canopy");
         let cap = usize::try_from(MAX_LEDGER_BYTES).unwrap();
 

@@ -396,8 +396,14 @@ impl ImportService {
                     Target::Owned(store.read_root(&reference).map_err(|err| err.to_string())?)
                 }
             };
-            let staged =
-                wrapper::stage_skills(&home, source, &name, &description, &inputs, target)?;
+            let staged = wrapper::stage_skills(
+                &expected_home,
+                source,
+                &name,
+                &description,
+                &inputs,
+                target,
+            )?;
             Ok::<_, String>((staged, guard))
         })
         .await;
@@ -460,15 +466,16 @@ impl ImportService {
                         .await
                         .is_err_and(|err| err.code == ErrorCode::NotFound)
                 {
+                    let plugin = expected.0.to_owned();
                     let rollback = tokio::task::spawn_blocking(move || {
                         let _guard = guard;
-                        created.rollback()
+                        created.rollback(&plugin)
                     })
-                    .await;
-                    if !matches!(rollback, Ok(Ok(()))) {
-                        error
-                            .message
-                            .push_str("; could not roll back the new wrapper");
+                    .await
+                    .unwrap_or_else(|_| Err(wrapper::occupied_message(expected.0)));
+                    if let Err(reason) = rollback {
+                        error.message.push_str("; ");
+                        error.message.push_str(&reason);
                     }
                 }
                 return Err(error);

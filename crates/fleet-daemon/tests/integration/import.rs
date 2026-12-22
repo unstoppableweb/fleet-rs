@@ -992,14 +992,46 @@ async fn wrapper_refuses_uncatalogued_directory() {
     let env = Env::new().await;
     let staging = env.paths.home.join("imports/canopy");
     let wrapper = staging.join("canopy-custom-skills");
-    std::fs::create_dir_all(wrapper.join(".tmp-keep")).unwrap();
-    std::fs::write(wrapper.join("sentinel"), "keep").unwrap();
-    std::fs::write(
-        wrapper.join("import.json"),
-        r#"{"version":1,"source":"canopy","items":[]}"#,
-    )
-    .unwrap();
-    assert_wrapper_refusal(&env, &staging, &env.canopy()).await;
+    std::fs::create_dir_all(&wrapper).unwrap();
+    let ids = ["skill:custom:app/quick-fix"];
+    for ledgered in [false, true] {
+        if ledgered {
+            std::fs::create_dir_all(wrapper.join(".tmp-keep")).unwrap();
+            std::fs::write(wrapper.join("sentinel"), "keep").unwrap();
+            std::fs::write(
+                wrapper.join("import.json"),
+                r#"{"version":1,"source":"canopy","items":[]}"#,
+            )
+            .unwrap();
+        }
+        let before = (
+            env.plugins().await,
+            tree_snapshot(&staging),
+            tree_snapshot(&env.canopy()),
+        );
+        let plan = env.scan().await;
+        let skill = item(&plan, ids[0]);
+        assert_eq!(skill.state, ImportState::Conflict);
+        let reason = skill.reason.as_deref().unwrap();
+        assert!(reason.contains("canopy-custom-skills") && reason.contains("rescan"));
+        for dry_run in [true, false] {
+            let options = ImportOptions {
+                dry_run,
+                ..ImportOptions::default()
+            };
+            let report = env.apply(&ids, options).await;
+            assert_eq!(report.results[0].outcome, ImportOutcome::Skipped);
+            assert_eq!(report.results[0].message, skill.reason);
+        }
+        assert_eq!(
+            (
+                env.plugins().await,
+                tree_snapshot(&staging),
+                tree_snapshot(&env.canopy())
+            ),
+            before
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

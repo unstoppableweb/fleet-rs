@@ -39,6 +39,7 @@ pub(super) struct FleetView {
     pub(super) configured_staging: PathBuf,
     /// `item id -> wrapper plugin` from the staging ledgers.
     pub(super) ledgers: HashMap<String, String>,
+    pub(super) occupied: HashSet<String>,
     /// Wrapper plugins whose directory or staging ledger was rejected.
     pub(super) rejected_ledgers: BTreeMap<String, WrapperRejection>,
     /// Set when the staging directory itself could not be opened safely.
@@ -760,6 +761,12 @@ fn judge_skill<'a>(view: &FleetView, item: &'a SourceItem, intent: &SkillIntent)
                 format!("Already in the plugin `{}`", intent.plugin),
             );
         }
+    } else if view.occupied.contains(&intent.plugin) {
+        return Judged::settled(
+            item,
+            ImportState::Conflict,
+            super::wrapper::occupied_message(&intent.plugin),
+        );
     }
     Judged::new_item(item, Action::AddSkill)
 }
@@ -1037,6 +1044,7 @@ mod tests {
                 .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
                 .collect(),
             rejected_ledgers: BTreeMap::new(),
+            occupied: HashSet::new(),
             staging_ledger_error: None,
             home: PathBuf::from("/fleet"),
             seeding: false,

@@ -318,6 +318,8 @@ fleet import canopy --all                # everything the app would pre-select
   fleet label when it is newly tracked (`fleet wt label` changes it; never overwritten).
 - Skills become small **wrapper plugins** under `$FLEET_HOME/imports/`
   (`canopy-custom-skills`, ...). Content is copied; nothing keeps pointing at Canopy.
+  If a wrapper folder exists without a catalog entry, scan reports a conflict.
+  Inspect the folder, move it aside and rescan before importing.
 - MCP configurations become managed server records, carrying `source: import`
   provenance. Enable them afterwards with `fleet project plugins --enable-mcp NAME`
   or `fleet session new --mcp-server NAME`.
