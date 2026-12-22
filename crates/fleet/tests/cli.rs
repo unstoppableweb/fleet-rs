@@ -4649,12 +4649,80 @@ fn delegates_and_tree_show_what_an_agent_delegated() {
     assert_eq!(tree, fleet.ok(&["session", "delegates", &root, "--tree"]));
     let nested = fleet.json(&["session", "tree", &root]);
     assert_eq!(nested[0]["child"], mid_id.as_str());
+    assert_eq!(nested[0]["truncated"], false);
+    assert_eq!(nested[0]["count"], 2);
+    assert_eq!(nested[0]["limit"], 2_000);
     assert_eq!(nested[0]["children"][0]["child"], leaf_id.as_str());
     assert_eq!(nested[0]["children"][0]["children"], serde_json::json!([]));
+    assert!(nested[0]["children"][0].get("truncated").is_none());
 
     // A session that never delegated.
     let lonely = fleet.ok(&["session", "delegates", &leaf_id]);
     assert!(lonely.contains("no delegates"), "{lonely}");
+    assert_eq!(
+        fleet.json(&["session", "tree", &leaf_id]),
+        serde_json::json!([])
+    );
+}
+
+#[tokio::test]
+async fn session_tree_json_distinguishes_exact_limit_from_truncation() {
+    use fleet_core::SessionId;
+    use fleet_protocol::{MAX_PAGE, PageRequest, RequestBody, SessionFilter};
+    use serde_json::json;
+
+    let root = SessionId::new();
+    for (total, truncated) in [(2_000, false), (2_001, true)] {
+        let mut page = PageRequest::first(MAX_PAGE);
+        let mut replies = vec![(
+            RequestBody::ListSessions {
+                filter: SessionFilter {
+                    root: Some(root),
+                    include_hidden: true,
+                    ..SessionFilter::default()
+                },
+                page: page.clone(),
+            },
+            json!({"ok": {"type": "sessions", "data": {"items": []}}}),
+        )];
+        for start in (0..total).step_by(MAX_PAGE as usize) {
+            let end = (start + MAX_PAGE).min(total);
+            let items: Vec<_> = (start..end)
+                .map(|_| {
+                    json!({
+                        "child": SessionId::new(), "parent": root, "root": root, "depth": 1,
+                        "generation": 1, "status": "queued", "description": "waiting",
+                        "created_at": 0, "updated_at": 0,
+                    })
+                })
+                .collect();
+            let next = (end < total).then(|| end.to_string());
+            replies.push((
+                RequestBody::ListDelegations { parent: root, page },
+                json!({"ok": {"type": "delegations", "data": {"items": items, "next": next}}}),
+            ));
+            page = PageRequest {
+                limit: MAX_PAGE,
+                after: next,
+            };
+        }
+        let output =
+            run_scripted_cli(&["session", "tree", &root.to_string(), "--json"], replies).await;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let tree: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(tree.len(), 2_000);
+        for node in tree {
+            assert_eq!(node["truncated"], truncated);
+            assert_eq!(node["count"], 2_000);
+            assert_eq!(node["limit"], 2_000);
+            assert_eq!(node["status"], "queued");
+            assert_eq!(node["children"], json!([]));
+        }
+    }
 }
 
 #[cfg(unix)]
