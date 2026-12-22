@@ -4599,7 +4599,7 @@ fn delegates_and_tree_show_what_an_agent_delegated() {
         if let Some(m) = direct
             .as_array()
             .and_then(|a| a.first())
-            .filter(|m| m["status"] == "completed")
+            .filter(|m| m["status"] == "completed" && m["notified"] == true)
         {
             let mid_id = m["child"].as_str().unwrap().to_owned();
             let below = fleet.json(&["session", "delegates", &mid_id]);
@@ -4615,7 +4615,6 @@ fn delegates_and_tree_show_what_an_agent_delegated() {
             start.elapsed() < Duration::from_secs(30),
             "delegations did not settle"
         );
-        std::thread::sleep(Duration::from_millis(200));
     };
 
     let direct = fleet.json(&["session", "delegates", &root]);

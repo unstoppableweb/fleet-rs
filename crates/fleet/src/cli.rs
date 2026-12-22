@@ -1160,7 +1160,9 @@ pub(crate) enum DaemonCommand {
         #[arg(long, value_name = "SECS", default_value_t = 30)]
         timeout: u64,
     },
-    /// Show daemon status without starting it (exit 3 if it is not running).
+    /// Show daemon status without starting it (exit 3 if it is not running;
+    /// on Windows, exit 1 if leftover discovery exists without a live daemon
+    /// or verified startup marker).
     Status,
     /// Stop the daemon gracefully, wait for it to exit, and start it again
     /// from the `fleetd` next to `fleet` (e.g. after rebuilding).
