@@ -37,9 +37,27 @@ const READ_CTRL: u32 = win_fs::FILE_GENERIC_READ | win_fs::READ_CONTROL;
 thread_local! {
     static FORCE_NO_STREAMS: Cell<bool> = const { Cell::new(false) };
     static FORCE_NO_DIR_ADS: Cell<bool> = const { Cell::new(false) };
-    static FORCE_SYNC_DIR_ERR: Cell<bool> = const { Cell::new(false) };
+    static FORCE_SYNC_DIR_ERR: Cell<Option<&'static str>> = const { Cell::new(None) };
+    static FORCE_FILE_SYNC_ERR: Cell<Option<&'static str>> = const { Cell::new(None) };
 }
 
+#[cfg(test)]
+fn take_fault(slot: &'static std::thread::LocalKey<Cell<Option<&'static str>>>, op: &str) -> bool {
+    slot.with(|c| {
+        let hit = c.get().is_some_and(|w| w.is_empty() || w == op);
+        if hit {
+            c.set(None);
+        }
+        hit
+    })
+}
+fn sync_file(file: &File, path: &Path, op: &'static str) -> Result<()> {
+    #[cfg(test)]
+    if take_fault(&FORCE_FILE_SYNC_ERR, op) {
+        return Err(error(path, op, io::Error::other("injected file sync err")));
+    }
+    file.sync_all().bctx(path, op)
+}
 pub(super) fn error(path: &Path, op: &'static str, reason: impl std::fmt::Display) -> StoreError {
     StoreError::Backup {
         path: path.to_owned(),
@@ -67,14 +85,8 @@ fn open_file(dir: &File, name: impl AsRef<OsStr>, acc: u32, share: u32) -> io::R
     win_fs::open_child_no_follow(dir, name.as_ref(), acc, share, OE, ChildKind::File)
 }
 fn open_dir(dir: &File, name: impl AsRef<OsStr>, share: u32) -> io::Result<File> {
-    win_fs::open_child_no_follow(
-        dir,
-        name.as_ref(),
-        win_fs::DIR_READ_ACCESS,
-        share,
-        OE,
-        ChildKind::Directory,
-    )
+    let acc = win_fs::DIR_READ_ACCESS;
+    win_fs::open_child_no_follow(dir, name.as_ref(), acc, share, OE, ChildKind::Directory)
 }
 fn open_any(dir: &File, name: impl AsRef<OsStr>, acc: u32) -> io::Result<File> {
     win_fs::open_child_no_follow(dir, name.as_ref(), acc, SHARE_ALL, OE, ChildKind::Any)
@@ -93,15 +105,14 @@ fn id_from_stable(stable: win_fs::StableFileId) -> io::Result<Identity> {
     })
 }
 
-fn handle_identity(file: &File) -> io::Result<(win_fs::StableFileId, Identity)> {
+fn handle_identity(file: &File) -> io::Result<(StableFileId, Identity)> {
     let stable = win_fs::file_identity(file)?.stable_id()?;
     Ok((stable, id_from_stable(stable)?))
 }
-
 fn require_named_streams(handle: &File) -> io::Result<()> {
     #[cfg(test)]
-    let supported = !FORCE_NO_STREAMS.with(std::cell::Cell::get)
-        && win_fs::volume_supports_named_streams(handle)?;
+    let supported =
+        !FORCE_NO_STREAMS.with(Cell::get) && win_fs::volume_supports_named_streams(handle)?;
     #[cfg(not(test))]
     let supported = win_fs::volume_supports_named_streams(handle)?;
     if !supported {
@@ -112,17 +123,14 @@ fn require_named_streams(handle: &File) -> io::Result<()> {
     }
     Ok(())
 }
-
 fn encode_generation(token: Uuid) -> [u8; 17] {
     let mut b = [2u8; 17];
     b[1..].copy_from_slice(token.as_bytes());
     b
 }
-
 fn decode_generation(b: &[u8]) -> Option<Uuid> {
     (b.len() == 17 && b[0] == 2).then(|| Uuid::from_bytes(b[1..17].try_into().unwrap_or([0; 16])))
 }
-
 fn classify_generation(b: &[u8]) -> io::Result<DirGen> {
     if let Some(id) = decode_generation(b) {
         Ok(DirGen::Valid(id))
@@ -132,7 +140,6 @@ fn classify_generation(b: &[u8]) -> io::Result<DirGen> {
         Err(invalid("malformed ownership generation"))
     }
 }
-
 fn open_ads(handle: &File, is_dir: bool, acc: u32, create_new: bool) -> io::Result<File> {
     #[cfg(test)]
     if is_dir && FORCE_NO_DIR_ADS.with(Cell::get) {
@@ -144,7 +151,6 @@ fn open_ads(handle: &File, is_dir: bool, acc: u32, create_new: bool) -> io::Resu
     let _ = is_dir;
     win_fs::open_handle_ads(handle, GEN_STREAM, acc, SHARE_ALL, create_new)
 }
-
 fn read_ads_bytes(handle: &File, is_dir: bool) -> io::Result<Option<Vec<u8>>> {
     let s = match open_ads(handle, is_dir, win_fs::FILE_READ_DATA, false) {
         Ok(f) => f,
@@ -155,21 +161,14 @@ fn read_ads_bytes(handle: &File, is_dir: bool) -> io::Result<Option<Vec<u8>>> {
     s.take(18).read_to_end(&mut buf)?;
     Ok(Some(buf))
 }
-
 fn read_ads_generation(handle: &File, is_dir: bool) -> io::Result<Option<Uuid>> {
     Ok(read_ads_bytes(handle, is_dir)?.and_then(|b| decode_generation(&b)))
 }
-
 fn stamp_ads(handle: &File, is_dir: bool, token: Uuid, recover: bool) -> io::Result<()> {
-    let acc = if recover {
-        win_fs::FILE_READ_DATA | win_fs::FILE_WRITE_DATA
-    } else {
-        win_fs::FILE_WRITE_DATA
-    };
+    let acc = win_fs::FILE_WRITE_DATA | if recover { win_fs::FILE_READ_DATA } else { 0 };
     let mut s = open_ads(handle, is_dir, acc, !recover)?;
     if recover {
-        let cur = read_bounded_from_zero(&s, 18)?;
-        if classify_generation(&cur)? != DirGen::Incomplete {
+        if classify_generation(&read_bounded_from_zero(&s, 18)?)? != DirGen::Incomplete {
             return Err(invalid("existing generation is not incomplete"));
         }
         s.set_len(0)?;
@@ -178,14 +177,12 @@ fn stamp_ads(handle: &File, is_dir: bool, token: Uuid, recover: bool) -> io::Res
     s.write_all(&encode_generation(token))?;
     s.sync_all()
 }
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DirGen {
     Missing,
     Valid(Uuid),
     Incomplete,
 }
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DirGenMode {
     Ads,
@@ -227,18 +224,44 @@ fn inspect_dir_generation(dir: &File, live: &LiveFiles) -> io::Result<(DirGen, D
 
 fn sync_lock(lock: &LockedNamespace, path: &Path, op: &'static str) -> Result<()> {
     #[cfg(test)]
-    if FORCE_SYNC_DIR_ERR.with(|c| c.replace(false)) {
-        return Err(error(
-            path,
-            op,
-            io::Error::other("injected namespace sync failure"),
-        ));
+    if take_fault(&FORCE_SYNC_DIR_ERR, op) {
+        return Err(error(path, op, io::Error::other("injected dir sync err")));
     }
     lock.file.sync_all().bctx(path, op)
 }
 
+fn sync_dir_generation(
+    dir: &File,
+    m: DirGenMode,
+    exp: Uuid,
+    p: &Path,
+    lk: &LockedNamespace,
+    live: &LiveFiles,
+) -> Result<()> {
+    let (h, sp, op) = match m {
+        DirGenMode::Ads => {
+            let acc = win_fs::FILE_READ_DATA | win_fs::FILE_WRITE_DATA;
+            (
+                open_ads(dir, true, acc, false).bctx(p, "reopen dir gen")?,
+                p.to_path_buf(),
+                "sync directory generation stream",
+            )
+        }
+        DirGenMode::DotGeneration => {
+            let (gp, acc) = (p.join(DOT_GEN), win_fs::FILE_WRITE_DATA | READ_CTRL);
+            let (f, _, _, _) = open_verified_file(dir, p, OsStr::new(DOT_GEN), acc, live)?
+                .ok_or_else(|| error(&gp, "reopen .generation", "missing"))?;
+            (f, gp, "sync .generation")
+        }
+    };
+    let b = read_bounded_from_zero(&h, 18).bctx(&sp, "read dir gen")?;
+    if classify_generation(&b).bctx(&sp, "verify dir gen")? != DirGen::Valid(exp) {
+        return fail(&sp, "verify dir gen", "generation changed");
+    }
+    sync_file(&h, &sp, op)?;
+    sync_lock(lk, p, "sync directory generation")
+}
 type Hook<'a> = &'a mut dyn FnMut(Boundary, &Path) -> Result<()>;
-
 fn stamp_dir_generation(
     dir: &File,
     m: DirGenMode,
@@ -264,7 +287,7 @@ fn stamp_dir_generation(
             let (staged_id, _) = handle_identity(&f).bctx(&np, "stat gen scratch")?;
             f.write_all(&encode_generation(token))
                 .bctx(&np, "write gen scratch")?;
-            f.sync_all().bctx(&np, "sync gen scratch")?;
+            sync_file(&f, &np, "sync gen scratch")?;
             drop(f);
             let (del_h, _, cur_id, _) =
                 open_verified_file(dir, p, OsStr::new("registry.next"), DEL_ACC, live)?
@@ -782,6 +805,7 @@ pub(super) struct Namespace {
     dir_gen_mode: DirGenMode,
     root_bytes: Vec<u8>,
     pending_registry_sync: Cell<Option<Identity>>,
+    registry_synced: Cell<Option<Identity>>,
 }
 
 impl Namespace {
@@ -891,6 +915,8 @@ impl Namespace {
         let directory_identity = if bootstrap {
             match dir_gen {
                 DirGen::Valid(token) => {
+                    verify_pins(&pin, &directory).bctx(&path, "verify before syncing gen")?;
+                    sync_dir_generation(&directory, dir_gen_mode, token, &path, &lock, live)?;
                     dir_base_id.generation = Some(token);
                     dir_base_id
                 }
@@ -912,6 +938,7 @@ impl Namespace {
             let DirGen::Valid(token) = dir_gen else {
                 return fail(&path, "dir gen", "missing or incomplete generation");
             };
+            sync_dir_generation(&directory, dir_gen_mode, token, &path, &lock, live)?;
             dir_base_id.generation = Some(token);
             dir_base_id
         };
@@ -956,9 +983,13 @@ impl Namespace {
             dir_gen_mode,
             root_bytes: bytes,
             pending_registry_sync: Cell::new(None),
+            registry_synced: Cell::new(None),
         };
         if bootstrap {
             ns.finish_bootstrap(root_reserved, v1.as_deref(), pending_marker, live, hook)?;
+        } else {
+            sync_file(&ns.root, &ns.root_path, "sync root binding")?;
+            ns.sync_dir("sync bound namespace")?;
         }
         ns.verify(live)?;
         Ok(Some(ns))
@@ -1023,7 +1054,7 @@ impl Namespace {
             .write_all(tail)
             .bctx(&self.root_path, "append")?;
         hook(Boundary::AfterRootAppend, &self.root_path)?;
-        sync(&self.root).bctx(&self.root_path, "sync binding")?;
+        sync_file(&self.root, &self.root_path, "sync binding")?;
         self.sync_dir("sync binding publication")?;
         self.root_bytes = expected;
         hook(Boundary::BindingSynced, &self.root_path)?;
@@ -1082,7 +1113,14 @@ impl Namespace {
 
     pub(super) fn recover_slots(&self, registry: &Registry, live: &LiveFiles) -> Result<()> {
         self.verify(live)?;
-        sync(&self.root).bctx(&self.root_path, "sync recovered binding")?;
+        sync_file(&self.root, &self.root_path, "sync recovered binding")?;
+        self.sync_dir("sync recovered binding")?;
+        if identity_at(&self.directory, "registry.json")
+            .bctx(&self.path, "check registry")?
+            .is_some()
+        {
+            self.ensure_registry_durable(live)?;
+        }
         let mut slots = Vec::new();
         for name in ["registry.next", "stage"] {
             let sp = self.path.join(name);
@@ -1138,7 +1176,7 @@ impl Namespace {
             hook(Boundary::LegacyArchiveReserved, &next)?;
         }
         file.write_all(bytes).bctx(&next, "write scratch")?;
-        sync(&file).bctx(&next, "sync scratch")?;
+        sync_file(&file, &next, "sync scratch")?;
         drop(file);
         hook(Boundary::BeforeMetadataRename, &dst)?;
         self.rename_with_hook("registry.next", dst_name, identity, live, hook)?;
@@ -1155,7 +1193,7 @@ impl Namespace {
         let (file, _, _, _) =
             open_verified_file(&self.directory, &self.path, OsStr::new(name), acc, live)?
                 .ok_or_else(|| error(&fp, "open bootstrap", "missing"))?;
-        sync(&file).bctx(&fp, "sync resumed bootstrap")?;
+        sync_file(&file, &fp, "sync resumed bootstrap")?;
         self.sync_dir("sync bootstrap file")?;
         Ok(())
     }
@@ -1189,12 +1227,51 @@ impl Namespace {
         Ok(found.map(|(_, _, _, id)| id))
     }
 
-    pub(super) fn read_registry(&self, live: &LiveFiles) -> Result<(Vec<u8>, Identity)> {
-        let p = &self.path;
-        read_private_bytes(&self.directory, p, "registry.json", MAX_BYTES, live)?
-            .ok_or_else(|| error(&p.join("registry.json"), "open reg", "missing"))
+    fn open_reg(&self, l: &LiveFiles) -> Result<(File, StableFileId, Identity)> {
+        let (rp, acc) = (
+            self.path.join("registry.json"),
+            win_fs::FILE_WRITE_DATA | READ_CTRL,
+        );
+        let found = open_verified_file(
+            &self.directory,
+            &self.path,
+            OsStr::new("registry.json"),
+            acc,
+            l,
+        )?;
+        let (f, _, s, id) = found.ok_or_else(|| error(&rp, "open reg", "missing"))?;
+        Ok((f, s, id))
     }
-
+    fn load_synced_registry(&self, l: &LiveFiles, read: bool) -> Result<(Vec<u8>, Identity)> {
+        let rp = self.path.join("registry.json");
+        let (file, stable, id) = self.open_reg(l)?;
+        if id.generation.is_none() {
+            return fail(&rp, "read registry gen", "missing ownership generation");
+        }
+        let bytes = if read {
+            read_bounded_from_zero(&file, MAX_BYTES).bctx(&rp, "read registry")?
+        } else {
+            Vec::new()
+        };
+        if self.registry_synced.get() != Some(id) {
+            sync_file(&file, &rp, "sync loaded registry")?;
+            self.sync_dir("sync loaded registry")?;
+            self.registry_synced.set(Some(id));
+        }
+        let fresh = identity_at(&self.directory, "registry.json")
+            .bctx(&rp, "recheck")?
+            .map(|(s, _)| s);
+        if l.protects(id).bctx(&rp, "live")? || fresh != Some(stable) {
+            return fail(&rp, "verify read registry", "path changed/live alias");
+        }
+        Ok((bytes, id))
+    }
+    fn ensure_registry_durable(&self, live: &LiveFiles) -> Result<Identity> {
+        Ok(self.load_synced_registry(live, false)?.1)
+    }
+    pub(super) fn read_registry(&self, live: &LiveFiles) -> Result<(Vec<u8>, Identity)> {
+        self.load_synced_registry(live, true)
+    }
     pub(super) fn write_registry(
         &self,
         b: &[u8],
@@ -1221,19 +1298,22 @@ impl Namespace {
             if let Some(pending) = self.pending_registry_sync.get()
                 && cur == Some(pending)
                 && identity_at(&self.directory, "registry.next")
-                    .bctx(&np, "check pending registry")?
+                    .bctx(&np, "check pending")?
                     .is_none()
             {
-                let (disk_bytes, disk_id) = self.read_registry(live)?;
+                let (file, _, disk_id) = self.open_reg(live)?;
+                let disk_bytes = read_bounded_from_zero(&file, MAX_BYTES).bctx(&rp, "read reg")?;
                 if disk_id == pending
                     && disk_bytes == bytes
                     && !live.protects(disk_id).bctx(&rp, "exclude live registry")?
                 {
+                    sync_file(&file, &rp, "sync registry publication")?;
                     self.sync_dir("sync registry publication")?;
                     if self.identity(OsStr::new("registry.json"), live)? != Some(pending) {
                         return fail(&rp, "revalidate published registry", "identity changed");
                     }
                     self.pending_registry_sync.set(None);
+                    self.registry_synced.set(Some(pending));
                     return Ok(pending);
                 }
             }
@@ -1244,7 +1324,7 @@ impl Namespace {
         }
         let (mut file, id) = self.create_with_hook("registry.next", live, hook)?;
         file.write_all(bytes).bctx(&np, "write registry")?;
-        sync(&file).bctx(&np, "sync registry")?;
+        sync_file(&file, &np, "sync registry")?;
         drop(file);
         self.verify(live)?;
         if self.identity(OsStr::new("registry.next"), live)? != Some(id)
@@ -1256,9 +1336,11 @@ impl Namespace {
         let repl = previous.is_some();
         self.rename_checked("registry.next", "registry.json", id, repl, previous, live)?;
         self.pending_registry_sync.set(Some(id));
+        self.registry_synced.set(None);
         hook(Boundary::AfterMetadataRename, &rp)?;
         self.sync_dir("sync registry publication")?;
         self.pending_registry_sync.set(None);
+        self.registry_synced.set(Some(id));
         Ok(id)
     }
 
@@ -1282,14 +1364,9 @@ impl Namespace {
                 Ok(())
             }
             None => {
-                let tp = self.path.join(to);
-                let Some((_, _, _, got)) = open_verified_file(
-                    &self.directory,
-                    &self.path,
-                    OsStr::new(to),
-                    PROBE_ACC,
-                    live,
-                )?
+                let (tp, acc) = (self.path.join(to), win_fs::FILE_WRITE_DATA | PROBE_ACC);
+                let Some((published, _, _, got)) =
+                    open_verified_file(&self.directory, &self.path, OsStr::new(to), acc, live)?
                 else {
                     return fail(&tp, "revalidate published backup", "published file missing");
                 };
@@ -1300,6 +1377,7 @@ impl Namespace {
                         "published identity mismatch",
                     );
                 }
+                sync_file(&published, &tp, "sync published backup")?;
                 self.sync_dir("sync backup publication")?;
                 if self.identity(OsStr::new(to), live)? != Some(id) {
                     return fail(
@@ -1386,6 +1464,7 @@ impl Namespace {
         if candidate_identity(&file).bctx(&ep, "recheck unlink gen")? != (found_stable, found) {
             return Ok(false);
         }
+        self.ensure_registry_durable(l)?;
         win_fs::delete_handle(&file).bctx(&ep, "unlink owned file")?;
         drop(file);
         h(Boundary::AfterOwnedUnlink, &ep)?;
@@ -1401,7 +1480,9 @@ impl Namespace {
 )]
 mod tests {
     use super::*;
-    use crate::backup::{Entry, Phase, Provenance, namespace_path};
+    use crate::backup::{
+        Backups, Entry, FrozenBackup, Phase, Provenance, PrunePlan, namespace_path,
+    };
     use rusqlite::{Connection, OpenFlags};
 
     struct FlagGuard(&'static std::thread::LocalKey<std::cell::Cell<bool>>);
@@ -1788,7 +1869,7 @@ mod tests {
         let (mut f1, id1) = mk(&ns, "stage", &live);
         f1.write_all(b"snap-1").unwrap();
         drop(f1);
-        FORCE_SYNC_DIR_ERR.with(|c| c.set(true));
+        FORCE_SYNC_DIR_ERR.with(|c| c.set(Some("sync backup publication")));
         let err = mv(&ns, "stage", ".bak-v1", id1, &live)
             .unwrap_err()
             .to_string();
@@ -1800,7 +1881,7 @@ mod tests {
         let (mut f2, id2) = mk(&ns, "stage", &live);
         f2.write_all(b"snap-2").unwrap();
         drop(f2);
-        FORCE_SYNC_DIR_ERR.with(|c| c.set(true));
+        FORCE_SYNC_DIR_ERR.with(|c| c.set(Some("sync backup publication")));
         assert!(mv(&ns, "stage", ".bak-v2", id2, &live).is_err());
         fs::remove_file(ns.path.join(".bak-v2")).unwrap();
         let (mut f3, id3) = mk(&ns, "stage", &live);
@@ -1816,7 +1897,7 @@ mod tests {
         let b1 = serde_json::to_vec(&r1).unwrap();
         let mut h = |b, _: &Path| {
             if b == Boundary::AfterMetadataRename {
-                FORCE_SYNC_DIR_ERR.with(|c| c.set(true));
+                FORCE_SYNC_DIR_ERR.with(|c| c.set(Some("sync registry publication")));
             }
             Ok(())
         };
@@ -1841,5 +1922,109 @@ mod tests {
             .write_all(b" ")
             .unwrap();
         assert!(ns.write_registry(&b2, Some(id_r1), &live).is_err());
+    }
+
+    #[test]
+    fn fresh_backups_open_flushes_loaded_registry_before_unlinking_victims() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, live) = init_db(dir.path());
+        let ns = Namespace::open(&db, true, &live).unwrap().unwrap();
+        let publish = |dst: &str, body: &[u8]| -> Identity {
+            let (mut f, id) = mk(&ns, "stage", &live);
+            f.write_all(body).unwrap();
+            drop(f);
+            mv(&ns, "stage", dst, id, &live).unwrap();
+            id
+        };
+        let (id1, id2) = (
+            publish(".bak-v1", b"victim-backup"),
+            publish(".bak-v2", b"keep-backup"),
+        );
+        let mk_entry = |version: u32, dst: &str, identity: Identity| Entry {
+            version,
+            stage: format!("{dst}.tmp-{}", Uuid::now_v7()),
+            destination: dst.into(),
+            identity,
+            phase: Phase::Complete,
+            provenance: Provenance::Protected,
+            retry_cleanup_pending: false,
+            cleanup_plan: None,
+        };
+        let (e1, e2) = (mk_entry(1, ".bak-v1", id1), mk_entry(2, ".bak-v2", id2));
+        let reg = Registry {
+            pin: Some(".bak-v2".into()),
+            prune_pending: true,
+            prune_plan: Some(PrunePlan {
+                keep: vec![FrozenBackup::of(&e2)],
+                victims: vec![FrozenBackup::of(&e1)],
+            }),
+            entries: vec![e1, e2],
+            ..Registry::default()
+        };
+        let (_, prev_id) = ns.read_registry(&live).unwrap();
+        let reg_bytes = serde_json::to_vec(&reg).unwrap();
+        let mut fail_sync = |b, _: &Path| {
+            if b == Boundary::AfterMetadataRename {
+                FORCE_SYNC_DIR_ERR.with(|c| c.set(Some("sync registry publication")));
+            }
+            Ok(())
+        };
+        assert!(
+            ns.write_registry_with_hook(&reg_bytes, Some(prev_id), &live, &mut fail_sync)
+                .is_err()
+        );
+        let (victim_p, keep_p) = (ns.path.join(".bak-v1"), ns.path.join(".bak-v2"));
+        drop(ns);
+
+        // Fresh Backups open with registry file or lock flush failure leaves victims intact.
+        for slot in [&FORCE_FILE_SYNC_ERR, &FORCE_SYNC_DIR_ERR] {
+            slot.with(|c| c.set(Some("sync loaded registry")));
+            assert!(Backups::open(&db, None).is_err());
+            assert_eq!(fs::read(&victim_p).unwrap(), b"victim-backup");
+        }
+        // Clearing the fault flushes cleanly and completes recovery.
+        let mut backups = Backups::open(&db, None).unwrap();
+        backups.recover().unwrap();
+        assert!(!victim_p.exists() && fs::read(&keep_p).unwrap() == b"keep-backup");
+    }
+
+    #[test]
+    fn bootstrap_retry_flushes_existing_dir_generation_before_binding() {
+        let token = Uuid::now_v7();
+        let encoded = encode_generation(token);
+        for fallback in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (db, live) = init_db(dir.path());
+            let (ns_p, dh) = mk_ns_dir(&db);
+            let rp = db.with_file_name("fleet.db.fleet-backups.json");
+            let file_op = if fallback {
+                drop(dh);
+                win_ipc_acl::create_private_file_new(&ns_p.join(DOT_GEN))
+                    .unwrap()
+                    .write_all(&encoded)
+                    .unwrap();
+                "sync .generation"
+            } else {
+                open_ads(&dh, true, win_fs::FILE_WRITE_DATA, true)
+                    .unwrap()
+                    .write_all(&encoded)
+                    .unwrap();
+                drop(dh);
+                "sync directory generation stream"
+            };
+            let _g = fallback.then(|| set_flag(&FORCE_NO_DIR_ADS));
+            for (slot, op) in [
+                (&FORCE_FILE_SYNC_ERR, file_op),
+                (&FORCE_SYNC_DIR_ERR, "sync directory generation"),
+            ] {
+                slot.with(|c| c.set(Some(op)));
+                assert!(Namespace::open(&db, true, &live).is_err());
+                assert!(!rp.exists() && !ns_p.join("binding.pending").exists());
+            }
+            let ns = Namespace::open(&db, true, &live).unwrap().unwrap();
+            assert_eq!(ns.directory_identity.generation, Some(token));
+            drop(ns);
+            assert_eq!(open_gen(&db, &live), Some(token));
+        }
     }
 }
